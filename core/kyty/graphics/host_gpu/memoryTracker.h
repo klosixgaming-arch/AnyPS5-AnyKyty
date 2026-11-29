@@ -221,7 +221,7 @@ public:
 		    vaddr / TRACKER_REGION_SIZE != (vaddr + size - 1) / TRACKER_REGION_SIZE)
 			return 0;
 		const auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
-		return manager == nullptr ? 0 : manager->CpuModificationEpoch();
+		return manager == nullptr ? 0 : manager->CpuModificationEpoch(vaddr % TRACKER_REGION_SIZE, size);
 	}
 	[[nodiscard]] bool DeferredProtectionPending(uint64_t vaddr) const {
 		if (!GuestRange {vaddr, 1}.Valid()) return false;
@@ -486,7 +486,7 @@ private:
 		~DeferScope() {
 			if (manager == nullptr) return;
 			for (const auto& range: ranges) {
-				manager->BeginDeferredProtection();
+				manager->BeginDeferredProtection(range.address, range.size);
 				s_deferred.push_back({manager, range.address, range.size});
 			}
 		}

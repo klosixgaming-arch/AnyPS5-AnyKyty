@@ -203,17 +203,37 @@ public:
 	}
 
 	[[nodiscard]] uint64_t CpuModificationEpoch() const {
-		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
+		if (DeferredProtectionPending()) return 0;
 		return m_cpu_dirty_epoch.load(std::memory_order_acquire) + m_gpu_clean_epoch.load(std::memory_order_acquire) +
 		       m_host_write_epoch.load(std::memory_order_acquire);
 	}
-	void BeginDeferredProtection() noexcept { m_deferred_protects.fetch_add(1, std::memory_order_acq_rel); }
+	[[nodiscard]] uint64_t CpuModificationEpoch(uint64_t offset, uint64_t size) const {
+		if (DeferredProtectionPending(offset, size)) return 0;
+		return m_cpu_dirty_epoch.load(std::memory_order_acquire) + m_gpu_clean_epoch.load(std::memory_order_acquire) +
+		       m_host_write_epoch.load(std::memory_order_acquire);
+	}
+	void BeginDeferredProtection(uint64_t vaddr, uint64_t size) noexcept {
+		MarkDeferredRange(vaddr, size, true);
+		m_deferred_protects.fetch_add(1, std::memory_order_acq_rel);
+	}
 	[[nodiscard]] bool DeferredProtectionPending() const noexcept {
 		return m_deferred_protects.load(std::memory_order_acquire) != 0;
+	}
+	[[nodiscard]] bool DeferredProtectionPending(uint64_t offset, uint64_t size) const noexcept {
+		if (!DeferredProtectionPending() || size == 0) return false;
+		if (m_deferred_whole.load(std::memory_order_acquire) != 0 || offset >= TRACKER_REGION_SIZE) return true;
+		const auto first = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto last  = static_cast<size_t>(std::min<uint64_t>(offset + size - 1, TRACKER_REGION_SIZE - 1) /
+		                                      TRACKER_PAGE_SIZE);
+		for (size_t page = first; page <= last; ++page) {
+			if (m_deferred_pages[page].load(std::memory_order_acquire) != 0) return true;
+		}
+		return false;
 	}
 	void ApplyDeferredProtection(uint64_t vaddr, uint64_t size) {
 		m_page_manager.ReapplyProtection(vaddr, size);
 		m_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
+		MarkDeferredRange(vaddr, size, false);
 		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
 	}
 	void NoteHostWrite() noexcept { m_host_write_epoch.fetch_add(1, std::memory_order_release); }
@@ -692,6 +712,25 @@ private:
 		}
 	}
 
+	void MarkDeferredRange(uint64_t vaddr, uint64_t size, bool add) noexcept {
+		if (size != 0 && vaddr >= m_cpu_addr && vaddr - m_cpu_addr < TRACKER_REGION_SIZE &&
+		    size <= TRACKER_REGION_SIZE - (vaddr - m_cpu_addr)) {
+			const auto first = static_cast<size_t>((vaddr - m_cpu_addr) / TRACKER_PAGE_SIZE);
+			const auto last  = static_cast<size_t>((vaddr - m_cpu_addr + size - 1) / TRACKER_PAGE_SIZE);
+			for (size_t page = first; page <= last; ++page) {
+				if (add) {
+					m_deferred_pages[page].fetch_add(1, std::memory_order_acq_rel);
+				} else {
+					m_deferred_pages[page].fetch_sub(1, std::memory_order_acq_rel);
+				}
+			}
+		} else if (add) {
+			m_deferred_whole.fetch_add(1, std::memory_order_acq_rel);
+		} else {
+			m_deferred_whole.fetch_sub(1, std::memory_order_acq_rel);
+		}
+	}
+
 	[[nodiscard]] static std::pair<size_t, size_t> GetPageRange(uint64_t offset, uint64_t size) {
 		return {static_cast<size_t>(offset / TRACKER_PAGE_SIZE),
 		        static_cast<size_t>((offset + size + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE)};
@@ -721,8 +760,11 @@ private:
 	std::unique_ptr<BusyPages> m_busy KYTY_GUARDED_BY(lock);
 	std::atomic<BusyPages*>    m_busy_published {nullptr};
 	std::atomic<uint32_t>      m_kept_sync {0};
+	static_assert(TRACKER_REGION_SIZE == TRACKER_REGION_PAGES * TRACKER_PAGE_SIZE);
 	std::atomic<uint64_t> m_host_write_epoch {0};
 	std::atomic<uint32_t> m_deferred_protects {0};
+	std::atomic<uint32_t> m_deferred_whole {0};
+	std::array<std::atomic<uint32_t>, TRACKER_REGION_PAGES> m_deferred_pages {};
 
 	inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};
 	inline static std::atomic<uint64_t> s_gpu_clean_epoch {0};
