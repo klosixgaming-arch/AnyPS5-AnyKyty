@@ -252,8 +252,10 @@ public:
 	                    std::span<PreparedBindings* const> bindings);
 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                            const ShaderRecompiler::IR::DescriptorValue& value,
-	                                            bool        table_candidate = false,
-	                                            GuestRange* examined        = nullptr);
+	                                            bool                    table_candidate = false,
+	                                            GuestRange*             examined        = nullptr,
+	                                            TextureDescDerivation*  derived_hint    = nullptr,
+	                                            TextureDescDerivation** derived_out     = nullptr);
 
 	void NativeXprEndDraw() noexcept {
 		m_table_store = false;

@@ -1052,7 +1052,9 @@ static TextureBinding DeclineTableView(TextureCache::ImageDesc& desc, vk::Format
 
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                               const ShaderRecompiler::IR::DescriptorValue& value,
-                                              bool table_candidate, GuestRange* examined) {
+                                              bool table_candidate, GuestRange* examined,
+                                              TextureDescDerivation*  derived_hint,
+                                              TextureDescDerivation** derived_out) {
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
 	}
@@ -1067,20 +1069,27 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 
-	const auto key    = MakeTextureDescKey(resource, value);
-	auto       cached = m_texture_descs.find(key);
-	if (cached == m_texture_descs.end()) {
-		auto derived = DeriveTextureDesc(resource, descriptor);
-		if (derived.unknown_tiling) {
-			ReportDeclinedTiling(resource, value, table_candidate, derived.desc.info);
-			derived.desc = {};
+	TextureDescDerivation* derived_ptr = derived_hint;
+	if (derived_ptr == nullptr) {
+		const auto key    = MakeTextureDescKey(resource, value);
+		auto       cached = m_texture_descs.find(key);
+		if (cached == m_texture_descs.end()) {
+			auto derived = DeriveTextureDesc(resource, descriptor);
+			if (derived.unknown_tiling) {
+				ReportDeclinedTiling(resource, value, table_candidate, derived.desc.info);
+				derived.desc = {};
+			}
+			if (m_texture_descs.size() >= MaxTextureDescs) {
+				m_clear_texture_descs = true;
+			}
+			cached = m_texture_descs.emplace(key, std::move(derived)).first;
 		}
-		if (m_texture_descs.size() >= MaxTextureDescs) {
-			m_clear_texture_descs = true;
-		}
-		cached = m_texture_descs.emplace(key, std::move(derived)).first;
+		derived_ptr = &cached->second;
 	}
-	auto& derived = cached->second;
+	if (derived_out != nullptr) {
+		*derived_out = derived_ptr;
+	}
+	auto& derived = *derived_ptr;
 	const bool candidate =
 	    table_candidate || resource.heap ||
 	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
@@ -2297,23 +2306,28 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.shader_data.clear();
 	const bool same_program = prepared.last_program == &program &&
 	                          prepared.last_descs_generation == m_texture_descs_generation;
-	const bool same_images  = same_program && prepared.last_images == snapshot.images;
 	const bool same_slots = same_program && prepared.last_images.size() == snapshot.images.size() &&
-	                        prepared.image_descs.size() == program.info.images.size();
+	                        prepared.image_descs.size() == program.info.images.size() &&
+	                        snapshot.images.size() == program.info.images.size();
 	if (!same_slots) {
+		prepared.last_images = snapshot.images;
 		prepared.image_descs.assign(program.info.images.size(), nullptr);
 	}
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+		if (same_slots && prepared.last_images[i] != snapshot.images[i]) {
+			prepared.last_images[i] = snapshot.images[i];
+			prepared.image_descs[i] = nullptr;
+		}
 		if (program.info.images[i].heap) {
 			prepared.images[i] = {};
 			continue;
 		}
-		const auto& resource = program.info.images[i];
-		if (!resource.written &&
-		    resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic) {
-			auto* derived = prepared.image_descs[i];
-			if (!same_images &&
-			    (derived == nullptr || !same_slots || prepared.last_images[i] != snapshot.images[i])) {
+		const auto& resource         = program.info.images[i];
+		auto*       derived          = prepared.image_descs[i];
+		const bool  cache_derivation =
+		    resource.written || resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic;
+		if (!cache_derivation) {
+			if (derived == nullptr) {
 				const auto cached =
 				    m_texture_descs.find(MakeTextureDescKey(resource, snapshot.images[i]));
 				derived = cached != m_texture_descs.end() ? &cached->second : nullptr;
@@ -2325,15 +2339,14 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				continue;
 			}
 		}
-		auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
-		prepared.image_descs[i] = binding.lookup;
+		TextureDescDerivation* resolved_desc = nullptr;
+		auto binding = ResolveTexture(resource, snapshot.images[i], false, nullptr, derived,
+		                              cache_derivation ? &resolved_desc : nullptr);
+		prepared.image_descs[i] = cache_derivation ? resolved_desc : binding.lookup;
 		BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
 		binding.mip_views.swap(prepared.images[i].mip_views);
 		binding.mip_views.clear();
 		prepared.images[i] = std::move(binding);
-	}
-	if (!same_images) {
-		prepared.last_images = snapshot.images;
 	}
 	prepared.table_images.clear();
 	prepared.table_sources.clear();
