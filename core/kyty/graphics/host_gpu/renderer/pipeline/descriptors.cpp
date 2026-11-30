@@ -1729,8 +1729,8 @@ static bool ImageReadReady(const Image& image, const TextureBinding& texture) {
 	if (texture.layout != layout) {
 		return false;
 	}
-	const auto ready = [layout](const VulkanImageState& state) {
-		return state.layout == layout && state.access_mask == vk::AccessFlagBits2::eShaderRead;
+	const auto ready = [&](const VulkanImageState& state) {
+		return image.ReadReady(state, layout, vk::AccessFlagBits2::eShaderRead);
 	};
 	const auto& subresources = image.backing.subresource_states;
 	const auto& view         = texture.desc.view_info;

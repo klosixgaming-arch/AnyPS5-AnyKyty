@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -2334,6 +2336,68 @@ int FixedTablesContent() {
 		vk_device.destroyDescriptorPool(out_pool);
 		vk_device.destroyDescriptorSetLayout(out_layout);
 		renderer.UnmapMemory(device.address, device.bytes);
+	}
+	if (g_failures == 0) {
+		RenderContext    renderer(device.gpu.graphics);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		ImageInfo info {};
+		info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+		info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+		info.type            = Prospero::ImageType::kColor2D;
+		info.extent          = vk::Extent3D {4u, 4u, 1u};
+		info.resources       = {2u, 1u};
+		info.pitch           = 64u;
+		info.bytes_per_block = 4u;
+		info.UpdateSize();
+		info.data = {};
+
+		std::atomic<uint32_t> version {0};
+		const auto stages = vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+		{
+			Image image(device.gpu.graphics, scheduler, info);
+			image.version       = &version;
+			image.version_index = 1u;
+			const auto xfer = image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eTransferRead,
+			                                    vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+			Check(!xfer.empty(), "initial transition to transfer read emits a barrier");
+			const auto read = image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead,
+			                                    stages, std::nullopt);
+			if (device.gpu.graphics.unified_image_layouts_enabled) {
+				Check(read.empty(), "unified image layouts merge shader read with transfer read");
+				Check(image.Settled(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead),
+				      "merged transfer and shader reader access stays ReadReady and Settled");
+			}
+			const auto head_before = Image::change_journal.Head();
+			const auto repeat = image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead,
+			                                      stages, std::nullopt);
+			Check(repeat.empty() && Image::change_journal.Head() == head_before,
+			      "repeated shader read emits no barrier and no Image::change_journal push");
+
+			Image partial(device.gpu.graphics, scheduler, info);
+			partial.version       = &version;
+			partial.version_index = 2u;
+			const auto mip0 = partial.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead,
+			                                      stages, ImageSubresourceRange {0u, 1u, 0u, 1u});
+			Check(!mip0.empty() && partial.backing.subresource_states.size() == 2u,
+			      "partial mip0 transition splits subresource states");
+			const auto mip1 = partial.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead,
+			                                      stages, ImageSubresourceRange {1u, 1u, 0u, 1u});
+			Check(!mip1.empty() && partial.backing.subresource_states.empty() &&
+			          partial.Settled(partial.ReadLayout(), vk::AccessFlagBits2::eShaderRead),
+			      "matching partial mip transitions coalesce to uniform Settled state");
+			const auto partial_head = Image::change_journal.Head();
+			const auto partial_repeat =
+			    partial.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, stages,
+			                        ImageSubresourceRange {0u, 1u, 0u, 1u});
+			Check(partial_repeat.empty() && partial.backing.subresource_states.empty() &&
+			          Image::change_journal.Head() == partial_head,
+			      "repeated partial shader read stays coalesced with no Image::change_journal push");
+		}
+		scheduler.Finish();
+		scheduler.Wait(scheduler.CurrentTick());
 	}
 	return Finish();
 }

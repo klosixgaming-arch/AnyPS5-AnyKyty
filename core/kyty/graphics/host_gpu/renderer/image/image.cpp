@@ -159,21 +159,23 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	const vk::AccessFlags2 repeated_writes =
 	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eMemoryWrite |
 	    (m_graphics.unified_image_layouts_enabled ? vk::AccessFlagBits2::eShaderStorageWrite : vk::AccessFlagBits2::eNone);
-	constexpr auto reader_access = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eShaderRead |
-	                               vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead;
 	const bool shared_read = m_graphics.unified_image_layouts_enabled &&
 	                         destination_layout == vk::ImageLayout::eGeneral && destination_access &&
-	                         !(destination_access & ~reader_access);
+	                         !(destination_access & ~ReaderAccess);
 	const vk::PipelineStageFlags2 barrier_stage =
 	    shared_read ? vk::PipelineStageFlagBits2::eAllCommands : destination_stage;
 	const vk::AccessFlags2 barrier_access =
 	    shared_read ? vk::AccessFlagBits2::eMemoryRead : destination_access;
 	VulkanImageState combined {destination_stage, destination_access, destination_layout};
-	const auto merge_readers = [&](VulkanImageState& previous) {
+	bool             subresource_changed = false;
+	const auto       merge_readers       = [&](VulkanImageState& previous) {
 		if (!shared_read || previous.layout != destination_layout || !previous.access_mask ||
-		    (previous.access_mask & ~reader_access)) return false;
-		previous.pl_stage |= destination_stage;
-		previous.access_mask |= destination_access;
+		    (previous.access_mask & ~ReaderAccess)) return false;
+		const auto next_stage  = previous.pl_stage | destination_stage;
+		const auto next_access = previous.access_mask | destination_access;
+		subresource_changed |= next_stage != previous.pl_stage || next_access != previous.access_mask;
+		previous.pl_stage    = next_stage;
+		previous.access_mask = next_access;
 		combined.pl_stage |= previous.pl_stage;
 		combined.access_mask |= previous.access_mask;
 		return true;
@@ -181,6 +183,13 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	Barriers barriers;
 	if (partial || has_subresource_states) {
 		if (!has_subresource_states) {
+			const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
+			if (!repeated_write && state.layout == destination_layout &&
+			    ((shared_read && state.access_mask && !(state.access_mask & ~ReaderAccess) &&
+			      (state.pl_stage & destination_stage) == destination_stage) ||
+			     state.access_mask == destination_access)) {
+				return {};
+			}
 			subresource_states.resize(info.resources.levels * info.resources.layers, state);
 		}
 
@@ -200,6 +209,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 				                              destination_layout, destination_access)) {
 					subresource_state.access_mask |= destination_access;
 					subresource_state.pl_stage |= destination_stage;
+					subresource_changed = true;
 					continue;
 				}
 				if (subresource_state.layout != destination_layout ||
@@ -230,13 +240,28 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 					} else {
 						barriers.push_back(barrier);
 					}
-					subresource_state = {destination_stage, destination_access, destination_layout};
+					subresource_state   = {destination_stage, destination_access, destination_layout};
+					subresource_changed = true;
 				}
 			}
 		}
 
 		if (!partial) {
 			subresource_states.clear();
+		} else if (!subresource_states.empty()) {
+			const auto& first   = subresource_states.front();
+			const bool  uniform = std::ranges::all_of(subresource_states, [&](const VulkanImageState& entry) {
+				return entry.layout == first.layout && entry.access_mask == first.access_mask &&
+				       entry.pl_stage == first.pl_stage;
+			});
+			if (uniform) {
+				combined = first;
+				subresource_states.clear();
+				subresource_changed = true;
+			}
+		}
+		if (barriers.empty() && !subresource_changed) {
+			return {};
 		}
 	} else {
 		const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);

@@ -220,9 +220,22 @@ public:
 	[[nodiscard]] vk::ImageLayout ReadLayout() const noexcept {
 		return info.IsDepth() ? PreferredLayout(vk::ImageLayout::eDepthStencilReadOnlyOptimal) : vk::ImageLayout::eGeneral;
 	}
+	static constexpr vk::AccessFlags2 ReaderAccess =
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eShaderRead |
+	    vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead;
+	[[nodiscard]] bool ReadReady(const VulkanImageState& state, vk::ImageLayout layout,
+	                             vk::AccessFlags2 access) const noexcept {
+		if (state.layout != layout) {
+			return false;
+		}
+		if (m_graphics.unified_image_layouts_enabled && layout == vk::ImageLayout::eGeneral &&
+		    access && !(access & ~ReaderAccess)) {
+			return static_cast<bool>(state.access_mask) && !(state.access_mask & ~ReaderAccess);
+		}
+		return state.access_mask == access;
+	}
 	[[nodiscard]] bool Settled(vk::ImageLayout layout, vk::AccessFlags2 access) const noexcept {
-		return backing.subresource_states.empty() && backing.state.layout == layout &&
-		       backing.state.access_mask == access;
+		return backing.subresource_states.empty() && ReadReady(backing.state, layout, access);
 	}
 	struct HeapChange {
 		GuestRange data;
