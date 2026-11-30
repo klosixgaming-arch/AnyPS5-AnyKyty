@@ -1719,7 +1719,7 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
                                                ImageId image, uint64_t mappings, uint64_t backing) {
 	const auto& info = desc.info;
 	Discovery last {index, info.data, info.metadata.range, 0, mappings, backing, {}};
-	if (info.data.Empty() || info.IsDepth() || info.HasStencil() || info.IsBlock()) return last;
+	if (info.data.Empty() || info.IsDepth() || info.HasStencil() || (!image && info.IsBlock())) return last;
 	if (m_table_profiles[m_elements[index].key.profile] &&
 	    (!LibKernel::Memory::IsBackingReadable(info.data.address, info.data.size) ||
 	     (info.HasMetadata() && !info.metadata.range.Valid()))) return last;
@@ -1728,7 +1728,7 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
 	uint32_t count = 0;
 	textures.ForEachImageInRegion(info.data.address, info.data.size, [&](ImageId id, Image& owner) {
 		++count;
-		if (owner.depth_id || owner.info.IsDepth() || owner.info.HasStencil() || owner.info.IsBlock()) return;
+		if (owner.depth_id || owner.info.IsDepth() || owner.info.HasStencil() || (!image && owner.info.IsBlock())) return;
 		if (image) {
 			if (id == image && TextureCache::SameBacking(owner.info, info, true)) last.sole_image = id;
 		} else if (desc.heap && owner.heap_refs.load(std::memory_order_relaxed) != 0u &&
@@ -1778,15 +1778,42 @@ void ImageHeap::ExpandDccSettledBounds(const Discovery& last) {
 		if (range.size == 0 || range.size > UINT64_MAX - range.address) continue;
 		m_dcc_settled_min_addr = std::min(m_dcc_settled_min_addr, range.address);
 		m_dcc_settled_max_end  = std::max(m_dcc_settled_max_end, range.address + range.size);
+		const uint64_t first_page = range.address >> TextureCache::ImagePageBits;
+		const uint64_t last_page  = (range.address + range.size - 1u) >> TextureCache::ImagePageBits;
+		if (last_page - first_page >= DccSettledMaxRangePages) {
+			m_dcc_settled_has_wide = true;
+			continue;
+		}
+		for (uint64_t page = first_page; page <= last_page; ++page) {
+			const uint32_t bucket = static_cast<uint32_t>(page & (DccSettledPageBuckets - 1u));
+			m_dcc_settled_pages[bucket >> 6u] |= uint64_t {1} << (bucket & 63u);
+		}
 	}
 }
 
 void ImageHeap::RebuildDccSettledBounds() {
 	m_dcc_settled_min_addr = UINT64_MAX;
 	m_dcc_settled_max_end  = 0;
+	m_dcc_settled_has_wide = false;
+	m_dcc_settled_pages.fill(0);
 	for (const auto& entry: m_dcc_settled) {
 		ExpandDccSettledBounds(entry.last);
 	}
+}
+
+bool ImageHeap::DccSettledRangeOverlaps(GuestRange range) const noexcept {
+	if (range.size == 0 || m_dcc_settled_min_addr >= m_dcc_settled_max_end) return false;
+	const uint64_t end = range.size > UINT64_MAX - range.address ? UINT64_MAX : range.address + range.size;
+	if (end <= m_dcc_settled_min_addr || range.address >= m_dcc_settled_max_end) return false;
+	if (m_dcc_settled_has_wide) return true;
+	const uint64_t first_page = range.address >> TextureCache::ImagePageBits;
+	const uint64_t last_page  = (end - 1u) >> TextureCache::ImagePageBits;
+	if (last_page - first_page >= DccSettledMaxRangePages) return true;
+	for (uint64_t page = first_page; page <= last_page; ++page) {
+		const uint32_t bucket = static_cast<uint32_t>(page & (DccSettledPageBuckets - 1u));
+		if ((m_dcc_settled_pages[bucket >> 6u] & (uint64_t {1} << (bucket & 63u))) != 0u) return true;
+	}
+	return false;
 }
 
 bool ImageHeap::ReuseDcc(DccEntry& entry) {
@@ -1898,7 +1925,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				bool       overlaps = false;
 				const bool known    = textures.ForEachImageSetChangeSince(
 				    m_dcc_settled_image_epoch, [&](uint64_t start, uint64_t size) {
-					    overlaps |= ImageRangeOverlaps(bounds, {start, size});
+					    overlaps |= DccSettledRangeOverlaps({start, size});
 				    });
 				if (known && !overlaps) m_dcc_settled_image_epoch = image_epoch;
 			}
@@ -1910,7 +1937,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				m_backing_changes.clear();
 				if (LibKernel::Memory::BackingChangesSince(m_dcc_settled_backing_epoch, m_backing_changes) &&
 				    !std::ranges::any_of(m_backing_changes, [&](const auto& change) {
-					    return change.second != 0 && ImageRangeOverlaps(bounds, {change.first, change.second});
+					    return change.second != 0 && DccSettledRangeOverlaps({change.first, change.second});
 				    })) {
 					m_dcc_settled_backing_epoch = backing_epoch;
 				}

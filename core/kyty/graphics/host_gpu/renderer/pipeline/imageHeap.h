@@ -316,6 +316,7 @@ private:
 	bool     ReuseDcc(DccEntry& entry);
 	void     ExpandDccSettledBounds(const Discovery& last);
 	void     RebuildDccSettledBounds();
+	[[nodiscard]] bool DccSettledRangeOverlaps(GuestRange range) const noexcept;
 	void     Invalidate(uint32_t profile);
 	bool     SelectTableListVictims(const ListKey& keep, size_t slots, std::vector<ListKey>& victims);
 	void     Assign(List& list, size_t slot, uint32_t entry);
@@ -415,6 +416,10 @@ private:
 	uint64_t                                                            m_dcc_settled_gc_tick       = 0;
 	uint64_t                                                            m_dcc_settled_min_addr      = UINT64_MAX;
 	uint64_t                                                            m_dcc_settled_max_end       = 0;
+	static constexpr uint32_t                                           DccSettledPageBuckets     = 16384u;
+	static constexpr uint64_t                                           DccSettledMaxRangePages   = 256u;
+	std::array<uint64_t, DccSettledPageBuckets / 64u>                   m_dcc_settled_pages {};
+	bool                                                                m_dcc_settled_has_wide      = false;
 	std::vector<uint32_t>                                               m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
 	uint64_t                                                            m_held_serial = 0;
