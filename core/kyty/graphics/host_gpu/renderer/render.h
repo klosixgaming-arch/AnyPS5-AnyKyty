@@ -406,6 +406,14 @@ private:
 		uint64_t pending_view         = 0;
 		uint64_t pending_layout       = 0;
 		uint64_t pending_other        = 0;
+		uint64_t pending_rebind_dc    = 0;
+		uint64_t pending_rebind_sc    = 0;
+		uint64_t pending_rebind_di    = 0;
+		uint64_t pending_rebind_sp    = 0;
+		uint64_t pending_view_htile   = 0;
+		uint64_t pending_view_unreg   = 0;
+		uint64_t pending_view_dirty   = 0;
+		uint64_t pending_view_state   = 0;
 		uint64_t window_ns    = 0;
 		bool     idle_logged  = false;
 	};

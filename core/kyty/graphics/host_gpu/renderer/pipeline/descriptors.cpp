@@ -1488,7 +1488,8 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    "tables rebound over {} elements, "
 	    "{} elements checked, {} full scans; ring: inflight={} clean={} patched={} expired={} alloc={} evicted={} "
 	    "ring_transient={} copied_slots={}; watch_visits: pending={} untracked={} img={} elem={} bound={}; "
-	    "pending_stay: depth={} storage={} target={} view={} layout={} other={}\n",
+	    "pending_stay: depth={} storage={} target={} view={} layout={} other={}; "
+	    "rebind_depth=(dc={} sc={} di={} sp={}) view_why=(htile={} unreg={} dirty={} state={})\n",
 	    seconds, taken.prepared, taken.bindings, taken.reused, taken.prepared - taken.reused, taken.unfinished,
 	    taken.renewed, taken.layout, taken.left_renewed + taken.left_size, taken.left_renewed, taken.left_size,
 	    m_table_resolutions.Capacity(), cache.lookups, cache.hits, cache.created, cache.recreated, cache.evicted,
@@ -1500,7 +1501,9 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    taken.ring_cold_alloc, taken.ring_evicted, taken.ring_transient, taken.copy_descriptors,
 	    taken.cand_pending, taken.cand_untracked, taken.cand_img_journal, taken.cand_elem_journal, taken.cand_bound,
 	    taken.pending_depth, taken.pending_storage, taken.pending_target, taken.pending_view, taken.pending_layout,
-	    taken.pending_other));
+	    taken.pending_other, taken.pending_rebind_dc, taken.pending_rebind_sc, taken.pending_rebind_di,
+	    taken.pending_rebind_sp, taken.pending_view_htile, taken.pending_view_unreg, taken.pending_view_dirty,
+	    taken.pending_view_state));
 }
 
 RenderExecutor::TableResolution&
@@ -2554,6 +2557,18 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 		}
 	} else {
 		for (const auto index: m_table_checks) {
+			if (state.checked[index].image == TableBindingState::Checked::None) {
+				const auto& resolution = *state.elements[index].resolution;
+				if (const auto* image = resolution.texture.TableImage().Get(texture_cache.m_slot_images);
+				    image != nullptr) {
+					if (image->is_depth_copy) ++m_table_stats.pending_rebind_dc;
+					if (image->is_stencil_copy) ++m_table_stats.pending_rebind_sc;
+					if (image->depth_id) ++m_table_stats.pending_rebind_di;
+					if (image->info.IsDepth() && ReadsStencilPlane(*image, resolution.texture.desc)) {
+						++m_table_stats.pending_rebind_sp;
+					}
+				}
+			}
 			TrackTableElement(state, index);
 		}
 		for (const auto index: prepared.table_visits) {
@@ -4404,14 +4419,14 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
                                                                                TableBindingState::RingOutcome* outcome) {
 	constexpr size_t            BaseRingSets = 12;
 	const size_t                ring_limit =
-	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {96}
-	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {64}
-	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {32}
+	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {192}
+	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {96}
+	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {48}
 	                                                            : BaseRingSets;
 	const size_t                placement_limit =
-	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {32}
-	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {16}
-	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {8}
+	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {96}
+	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {32}
+	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {12}
 	                                                            : size_t {4};
 	auto&                       semaphore    = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto&                       heap         = m_context.GetDescriptorHeap();
@@ -4980,6 +4995,16 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				           (!image->registered || !view.valid ||
 				            ImageLookupState::Of(texture.image_id, *image) != view.state)) {
 					m_table_stats.pending_view++;
+					const auto current_state = ImageLookupState::Of(texture.image_id, *image);
+					if (image->info.metadata.kind == ImageMetadataKind::Htile) {
+						m_table_stats.pending_view_htile++;
+					} else if (!image->registered) {
+						m_table_stats.pending_view_unreg++;
+					} else if (current_state.cpu_dirty || current_state.buffer_modified) {
+						m_table_stats.pending_view_dirty++;
+					} else {
+						m_table_stats.pending_view_state++;
+					}
 				} else if (!ImageReadReady(*image, texture)) {
 					m_table_stats.pending_layout++;
 				} else {
