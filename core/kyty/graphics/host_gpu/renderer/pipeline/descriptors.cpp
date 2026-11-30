@@ -4396,7 +4396,7 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
                                                                                uint64_t signature, uint64_t placement,
                                                                                TableBindingState::RingOutcome* outcome) {
 	constexpr size_t            BaseRingSets = 12;
-	constexpr size_t            MaxRingSets  = 128;
+	constexpr size_t            MaxRingSets  = 256;
 	const size_t                ring_limit   = m_table_state_bytes < TableStateBudgetBytes * 3 / 4 ? MaxRingSets : BaseRingSets;
 	auto&                       semaphore    = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto&                       heap         = m_context.GetDescriptorHeap();
@@ -4439,33 +4439,60 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::ColdAlloc;
 		return assign(entry);
 	}
-	TableBindingState::RingSet* oldest = nullptr;
-	for (auto& entry: state.ring) {
-		if (!semaphore.IsFree(entry.tick)) continue;
-		if (entry.signature == signature) {
-			if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::Evicted;
-			return assign(entry);
+	TableBindingState::RingSet* same_dup   = nullptr;
+	TableBindingState::RingSet* other_dup  = nullptr;
+	TableBindingState::RingSet* same_sole  = nullptr;
+	TableBindingState::RingSet* other_sole = nullptr;
+	const auto                  pick_older = [](TableBindingState::RingSet*& slot, TableBindingState::RingSet& entry) {
+		if (slot == nullptr || entry.tick < slot->tick) {
+			slot = &entry;
 		}
-		if (oldest == nullptr || entry.tick < oldest->tick) oldest = &entry;
+	};
+	for (auto& entry: state.ring) {
+		if (!semaphore.IsFree(entry.tick)) {
+			continue;
+		}
+		uint32_t peers = 0;
+		for (const auto& peer: state.ring) {
+			if (peer.signature == entry.signature && peer.placement == entry.placement) {
+				if (++peers > 1u) {
+					break;
+				}
+			}
+		}
+		const bool same = entry.signature == signature;
+		if (peers > 1u) {
+			pick_older(same ? same_dup : other_dup, entry);
+		} else {
+			pick_older(same ? same_sole : other_sole, entry);
+		}
 	}
-	if (oldest == nullptr) {
+	auto* victim = same_dup != nullptr  ? same_dup
+	             : other_dup != nullptr ? other_dup
+	             : same_sole != nullptr ? same_sole
+	                                    : other_sole;
+	if (victim == nullptr) {
 		if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::TransientFallback;
 		return nullptr;
 	}
-	const uint64_t old_descriptors = oldest->descriptors;
-	heap.ReleasePersistent(oldest->set);
+	if (victim->signature == signature) {
+		if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::Evicted;
+		return assign(*victim);
+	}
+	const uint64_t old_descriptors = victim->descriptors;
+	heap.ReleasePersistent(victim->set);
 	m_table_state_bytes -= std::min(m_table_state_bytes, old_descriptors * PersistentDescriptorBytes);
-	oldest->set = heap.CommitPersistent(layout);
-	if (!oldest->set) {
-		m_table_state_bytes -= std::min(m_table_state_bytes, oldest->non_table_bytes.capacity());
-		state.ring.erase(state.ring.begin() + (oldest - state.ring.data()));
+	victim->set = heap.CommitPersistent(layout);
+	if (!victim->set) {
+		m_table_state_bytes -= std::min(m_table_state_bytes, victim->non_table_bytes.capacity());
+		state.ring.erase(state.ring.begin() + (victim - state.ring.data()));
 		if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::TransientFallback;
 		return nullptr;
 	}
-	oldest->descriptors = heap.LayoutDescriptors(layout);
-	m_table_state_bytes += oldest->descriptors * PersistentDescriptorBytes;
+	victim->descriptors = heap.LayoutDescriptors(layout);
+	m_table_state_bytes += victim->descriptors * PersistentDescriptorBytes;
 	if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::Evicted;
-	return assign(*oldest);
+	return assign(*victim);
 }
 
 bool RenderExecutor::ProveTableSlotsLive(const TableBindingState& state) {
@@ -4611,6 +4638,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 		}
 	};
 	std::vector<TableRange> table_ranges;
+	bool                    has_stream_upload = false;
 
 	for (auto* prepared: bindings) {
 		const auto& program     = prepared->runtime->module->info;
@@ -4831,9 +4859,11 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					case BindingKind::Gds: {
 						const vk::DescriptorBufferInfo* view = &descriptors.gds;
 						if (kind == BindingKind::FlattenedSrt) {
-							view = &descriptors.flattened_srt;
+							has_stream_upload = true;
+							view              = &descriptors.flattened_srt;
 						} else if (kind == BindingKind::ShaderData) {
-							view = &descriptors.shader_data_buffer;
+							has_stream_upload = true;
+							view              = &descriptors.shader_data_buffer;
 						} else if (kind == BindingKind::SharedMemory) {
 							view = &descriptors.shared_memory;
 						}
@@ -5047,71 +5077,75 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 						placement ^= placement >> 29u;
 					}
 				}
-				snapshot_ok = true;
-				m_table_non_table_bytes.clear();
-				const auto append_u32 = [&](uint32_t v) {
-					const auto at = m_table_non_table_bytes.size();
-					m_table_non_table_bytes.resize(at + sizeof(v));
-					std::memcpy(m_table_non_table_bytes.data() + at, &v, sizeof(v));
-				};
-				const auto append_u64 = [&](uint64_t v) {
-					const auto at = m_table_non_table_bytes.size();
-					m_table_non_table_bytes.resize(at + sizeof(v));
-					std::memcpy(m_table_non_table_bytes.data() + at, &v, sizeof(v));
-				};
-				for (const auto& w: m_descriptor_writes) {
-					if (w.pNext != nullptr) {
-						snapshot_ok = false;
-						break;
+				if (!has_stream_upload) {
+					snapshot_ok = true;
+					m_table_non_table_bytes.clear();
+					const auto append_u32 = [&](uint32_t v) {
+						const auto at = m_table_non_table_bytes.size();
+						m_table_non_table_bytes.resize(at + sizeof(v));
+						std::memcpy(m_table_non_table_bytes.data() + at, &v, sizeof(v));
+					};
+					const auto append_u64 = [&](uint64_t v) {
+						const auto at = m_table_non_table_bytes.size();
+						m_table_non_table_bytes.resize(at + sizeof(v));
+						std::memcpy(m_table_non_table_bytes.data() + at, &v, sizeof(v));
+					};
+					for (const auto& w: m_descriptor_writes) {
+						if (w.pNext != nullptr) {
+							snapshot_ok = false;
+							break;
+						}
+						append_u32(w.dstBinding);
+						append_u32(w.dstArrayElement);
+						append_u32(w.descriptorCount);
+						append_u32(static_cast<uint32_t>(w.descriptorType));
+						if (w.pBufferInfo != nullptr) {
+							append_u32(1u);
+							for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+								append_u64(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(w.pBufferInfo[i].buffer)));
+								append_u64(uint64_t {w.pBufferInfo[i].offset});
+								append_u64(uint64_t {w.pBufferInfo[i].range});
+							}
+						} else if (w.pImageInfo != nullptr) {
+							append_u32(2u);
+							for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+								append_u64(reinterpret_cast<uint64_t>(static_cast<VkSampler>(w.pImageInfo[i].sampler)));
+								append_u64(
+								    reinterpret_cast<uint64_t>(static_cast<VkImageView>(w.pImageInfo[i].imageView)));
+								append_u32(static_cast<uint32_t>(w.pImageInfo[i].imageLayout));
+							}
+						} else if (w.pTexelBufferView != nullptr) {
+							append_u32(3u);
+							for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+								append_u64(
+								    reinterpret_cast<uint64_t>(static_cast<VkBufferView>(w.pTexelBufferView[i])));
+							}
+						} else {
+							snapshot_ok = false;
+							break;
+						}
 					}
-					append_u32(w.dstBinding);
-					append_u32(w.dstArrayElement);
-					append_u32(w.descriptorCount);
-					append_u32(static_cast<uint32_t>(w.descriptorType));
-					if (w.pBufferInfo != nullptr) {
-						append_u32(1u);
-						for (uint32_t i = 0; i < w.descriptorCount; ++i) {
-							append_u64(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(w.pBufferInfo[i].buffer)));
-							append_u64(uint64_t {w.pBufferInfo[i].offset});
-							append_u64(uint64_t {w.pBufferInfo[i].range});
-						}
-					} else if (w.pImageInfo != nullptr) {
-						append_u32(2u);
-						for (uint32_t i = 0; i < w.descriptorCount; ++i) {
-							append_u64(reinterpret_cast<uint64_t>(static_cast<VkSampler>(w.pImageInfo[i].sampler)));
-							append_u64(reinterpret_cast<uint64_t>(static_cast<VkImageView>(w.pImageInfo[i].imageView)));
-							append_u32(static_cast<uint32_t>(w.pImageInfo[i].imageLayout));
-						}
-					} else if (w.pTexelBufferView != nullptr) {
-						append_u32(3u);
-						for (uint32_t i = 0; i < w.descriptorCount; ++i) {
-							append_u64(reinterpret_cast<uint64_t>(static_cast<VkBufferView>(w.pTexelBufferView[i])));
-						}
-					} else {
-						snapshot_ok = false;
-						break;
-					}
-				}
-				if (snapshot_ok) {
-					non_table_hash = XXH3_64bits(m_table_non_table_bytes.data(), m_table_non_table_bytes.size());
-					if (m_slot_set_writes.empty() && ring_state->slot_version != 0u) {
-						for (auto& entry: ring_state->ring) {
-							if (entry.signature == sig_key && entry.placement == placement &&
-							    entry.version == ring_state->slot_version &&
-							    entry.non_table_hash == non_table_hash &&
-							    entry.non_table_bytes.size() == m_table_non_table_bytes.size() &&
-							    (m_table_non_table_bytes.empty() ||
-							     std::memcmp(entry.non_table_bytes.data(), m_table_non_table_bytes.data(),
-							                 m_table_non_table_bytes.size()) == 0)) {
-								const bool was_inflight =
-								    !m_context.GetCommandScheduler().GetMasterSemaphore().IsFree(entry.tick);
-								entry.tick = m_context.GetCommandScheduler().CurrentTick();
-								(was_inflight ? m_table_stats.ring_reused_inflight
-								              : m_table_stats.ring_reused_clean)++;
-								vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout,
-								                             target.index, 1, &entry.set, 0, nullptr);
-								ring_bound_exact = true;
-								break;
+					if (snapshot_ok) {
+						non_table_hash = XXH3_64bits(m_table_non_table_bytes.data(), m_table_non_table_bytes.size());
+						if (m_slot_set_writes.empty() && ring_state->slot_version != 0u) {
+							for (auto& entry: ring_state->ring) {
+								if (entry.signature == sig_key && entry.placement == placement &&
+								    entry.version == ring_state->slot_version &&
+								    entry.non_table_hash == non_table_hash &&
+								    entry.non_table_bytes.size() == m_table_non_table_bytes.size() &&
+								    (m_table_non_table_bytes.empty() ||
+								     std::memcmp(entry.non_table_bytes.data(), m_table_non_table_bytes.data(),
+								                 m_table_non_table_bytes.size()) == 0)) {
+									const bool was_inflight =
+									    !m_context.GetCommandScheduler().GetMasterSemaphore().IsFree(entry.tick);
+									entry.tick = m_context.GetCommandScheduler().CurrentTick();
+									(was_inflight ? m_table_stats.ring_reused_inflight
+									              : m_table_stats.ring_reused_clean)++;
+									vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout,
+									                             target.index, 1, &entry.set, 0, nullptr);
+									ring_bound_exact = true;
+									break;
+								}
 							}
 						}
 					}
