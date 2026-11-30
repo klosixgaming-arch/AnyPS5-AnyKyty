@@ -1415,7 +1415,7 @@ size_t RenderExecutor::TrimTableBindings() {
 		bytes += TableStateBytes(state);
 	}
 	m_table_state_bytes = bytes;
-	constexpr size_t RingTrimTarget = TableStateBudgetBytes * 7 / 8;
+	constexpr size_t RingTrimTarget = TableStateBudgetBytes * 3 / 4;
 	if (bytes <= RingTrimTarget) {
 		return slots;
 	}
@@ -1483,6 +1483,10 @@ size_t RenderExecutor::TrimTableBindings() {
 		}
 	};
 	trim_rings(false, 1u, RingTrimTarget);
+	constexpr size_t RecentTrimTarget = TableStateBudgetBytes * 15 / 16;
+	if (bytes > RecentTrimTarget) {
+		trim_rings(true, 8u, RecentTrimTarget);
+	}
 	if (bytes > TableStateBudgetBytes) {
 		trim_rings(true, 4u, TableStateBudgetBytes);
 	}
@@ -4482,16 +4486,14 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
                                                                                TableBindingState::RingOutcome* outcome) {
 	constexpr size_t            BaseRingSets = 12;
 	const size_t                ring_limit =
-	    m_table_state_bytes < TableStateBudgetBytes / 2        ? size_t {128}
-	    : m_table_state_bytes < TableStateBudgetBytes * 3 / 4  ? size_t {96}
-	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {64}
-	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {32}
+	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {160}
+	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {96}
+	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {48}
 	                                                            : BaseRingSets;
 	const size_t                placement_limit =
-	    m_table_state_bytes < TableStateBudgetBytes / 2        ? size_t {48}
-	    : m_table_state_bytes < TableStateBudgetBytes * 3 / 4  ? size_t {32}
-	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {16}
-	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {8}
+	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {64}
+	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {32}
+	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {16}
 	                                                            : size_t {4};
 	auto&                       semaphore    = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto&                       heap         = m_context.GetDescriptorHeap();
@@ -4527,8 +4529,8 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 	};
 	const uint64_t layout_descriptors = heap.LayoutDescriptors(layout);
 	const size_t   needed_bytes       = layout_descriptors * PersistentDescriptorBytes;
-	if ((state.ring.size() < ring_limit && placement_count < placement_limit) ||
-	    (placement_count == 0u && m_table_state_bytes + needed_bytes < TableStateBudgetBytes * 15 / 16)) {
+	if (m_table_state_bytes + needed_bytes < TableStateBudgetBytes * 15 / 16 &&
+	    ((state.ring.size() < ring_limit && placement_count < placement_limit) || placement_count == 0u)) {
 		const auto set = heap.CommitPersistent(layout);
 		if (!set) {
 			if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::TransientFallback;
