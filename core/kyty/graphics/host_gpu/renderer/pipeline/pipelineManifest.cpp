@@ -858,6 +858,7 @@ bool PipelineCache::TakeReleasedGraphics(const GraphicsPipelineKey& key) {
 
 bool PipelineCache::TakeReleasedCompute(uint64_t module_id) {
 	std::scoped_lock lock(m_async_mutex);
+	m_released_compute_modules.erase(module_id);
 	return m_released_compute.erase(module_id) != 0;
 }
 
@@ -4256,6 +4257,10 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 #if defined(ANYPS5_KYTY)
 		if (release) {
 			m_released_graphics.insert(key);
+			const uint64_t anchor = stages[3] != nullptr ? stages[3]->id : (stages[0] != nullptr ? stages[0]->id : 0u);
+			if (anchor != 0u) {
+				m_released_graphics_by_stage[anchor].push_back({key, stages});
+			}
 		} else if (created) {
 			m_async_ready.try_emplace(key, pipeline);
 			if (cache_hit) m_cached_ready_graphics.insert(key);
@@ -4402,6 +4407,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 #if defined(ANYPS5_KYTY)
 		if (release) {
 			m_released_compute.insert(module.id);
+			m_released_compute_modules[module.id] = &module;
 		} else if (created) {
 			m_async_ready_compute.try_emplace(module.id, pipeline);
 			if (cache_hit) m_cached_ready_compute.insert(module.id);

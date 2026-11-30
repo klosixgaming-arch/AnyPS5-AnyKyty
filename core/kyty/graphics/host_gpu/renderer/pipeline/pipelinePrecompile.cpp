@@ -510,6 +510,16 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		if (m_libraries != nullptr) {
 			m_libraries->Tick();
 		}
+		{
+#if defined(__GLIBC__)
+			const auto headroom_mem = Common::ReadSystemMemory();
+			const bool has_headroom =
+			    !headroom_mem || headroom_mem->available > ManifestAdmission::Reserve(headroom_mem->total) * 2u;
+#else
+			const bool has_headroom = true;
+#endif
+			PreRehydrateWarmPipelines(has_headroom);
+		}
 		if (Clock::now() - stats_logged >= LogPeriod) {
 			stats_logged = Clock::now();
 			LogStallStats(false);
