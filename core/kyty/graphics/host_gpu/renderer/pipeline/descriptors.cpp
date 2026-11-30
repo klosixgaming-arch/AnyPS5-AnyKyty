@@ -4403,15 +4403,27 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
                                                                                uint64_t signature, uint64_t placement,
                                                                                TableBindingState::RingOutcome* outcome) {
 	constexpr size_t            BaseRingSets = 12;
-	constexpr size_t            MaxRingSets  = 256;
-	const size_t                ring_limit   = m_table_state_bytes < TableStateBudgetBytes * 3 / 4 ? MaxRingSets : BaseRingSets;
+	const size_t                ring_limit =
+	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {96}
+	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {64}
+	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {32}
+	                                                            : BaseRingSets;
+	const size_t                placement_limit =
+	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {32}
+	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {16}
+	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {8}
+	                                                            : size_t {4};
 	auto&                       semaphore    = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto&                       heap         = m_context.GetDescriptorHeap();
 	TableBindingState::RingSet* best         = nullptr;
+	size_t                      placement_count = 0;
 	for (int pass = 0; pass < 2; pass++) {
 		for (auto& entry: state.ring) {
-			if (entry.signature == signature && entry.placement == placement && semaphore.IsFree(entry.tick)) {
-				if (best == nullptr || entry.version > best->version) {
+			if (entry.signature == signature && entry.placement == placement) {
+				if (pass == 0) {
+					++placement_count;
+				}
+				if (semaphore.IsFree(entry.tick) && (best == nullptr || entry.version > best->version)) {
 					best = &entry;
 				}
 			}
@@ -4433,7 +4445,10 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		entry.non_table_bytes.clear();
 		return &entry;
 	};
-	if (state.ring.size() < ring_limit) {
+	const uint64_t layout_descriptors = heap.LayoutDescriptors(layout);
+	const size_t   needed_bytes       = layout_descriptors * PersistentDescriptorBytes;
+	if ((state.ring.size() < ring_limit && placement_count < placement_limit) ||
+	    (placement_count == 0u && m_table_state_bytes + needed_bytes < TableStateBudgetBytes * 15 / 16)) {
 		const auto set = heap.CommitPersistent(layout);
 		if (!set) {
 			if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::TransientFallback;
@@ -4441,8 +4456,8 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		}
 		auto& entry       = state.ring.emplace_back();
 		entry.set         = set;
-		entry.descriptors = heap.LayoutDescriptors(layout);
-		m_table_state_bytes += entry.descriptors * PersistentDescriptorBytes;
+		entry.descriptors = layout_descriptors;
+		m_table_state_bytes += needed_bytes;
 		if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::ColdAlloc;
 		return assign(entry);
 	}
