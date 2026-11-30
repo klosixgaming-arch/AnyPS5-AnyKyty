@@ -272,6 +272,65 @@ void CommittedAndRemap() {
 	      "remap: subsequent slot change wakes remapped index");
 }
 
+void ScratchDeduplicatesJournal() {
+	auto                       images   = std::make_unique<ImageChangeJournal>();
+	auto                       elements = std::make_unique<TableElementJournal>();
+	TableWatch                 watch;
+	TableWatch::CollectScratch scratch;
+	watch.Begin(2u);
+	watch.BeginTracking(true);
+	watch.Track(0u, true, true, 42u, 7u);
+	watch.Track(1u, true, true, 42u, 7u);
+	watch.Finish(images->Head(), elements->Head());
+
+	for (int i = 0; i < 50; ++i) {
+		images->Push(42u);
+		elements->Push(7u);
+	}
+	const std::vector<uint32_t> bound {42u, 42u};
+	watch.Begin(2u);
+	const auto               image_head   = images->Head();
+	const auto               element_head = elements->Head();
+	TableWatch::CollectStats stats {};
+	std::vector<uint32_t>    visited;
+	const bool               known = watch.Collect(
+	    *images, image_head, *elements, element_head, bound,
+	    [&](uint32_t element) {
+		    if (watch.Consider(element)) {
+			    visited.push_back(element);
+		    }
+	    },
+	    &stats, &scratch);
+	std::ranges::sort(visited);
+	Check(known && visited == std::vector<uint32_t> {0u, 1u},
+	      "scratch: deduplicated journal still visits both watched elements");
+	Check(stats.image_journal == 2u && stats.bound == 0u && stats.element_journal == 2u,
+	      "scratch: duplicate image and slot pushes only invoke callbacks once per key");
+
+	watch.BeginTracking(false);
+	watch.Track(0u, true, true, 42u, 7u);
+	watch.Track(1u, true, true, 42u, 7u);
+	watch.Finish(image_head, element_head);
+
+	images->Push(42u);
+	watch.Begin(2u);
+	const auto image_head2   = images->Head();
+	const auto element_head2 = elements->Head();
+	stats                    = {};
+	visited.clear();
+	const bool known2 = watch.Collect(
+	    *images, image_head2, *elements, element_head2, {},
+	    [&](uint32_t element) {
+		    if (watch.Consider(element)) {
+			    visited.push_back(element);
+		    }
+	    },
+	    &stats, &scratch);
+	std::ranges::sort(visited);
+	Check(known2 && visited == std::vector<uint32_t> {0u, 1u} && stats.image_journal == 2u,
+	      "scratch: subsequent Collect wakes newly pushed changes");
+}
+
 uint64_t g_rounds_fast = 0;
 uint64_t g_rounds_full = 0;
 uint64_t g_considered  = 0;
@@ -302,6 +361,7 @@ void Simulate(uint32_t seed, uint32_t images, uint32_t elements, uint32_t rounds
 		checked.slot_version  = world.slot_versions[checked.slot];
 		return checked;
 	};
+	TableWatch::CollectScratch scratch;
 	for (uint32_t round = 0; round < rounds; round++) {
 		const auto changes = pick(6);
 		for (uint32_t change = 0; change < changes; change++) {
@@ -346,12 +406,14 @@ void Simulate(uint32_t seed, uint32_t images, uint32_t elements, uint32_t rounds
 		const auto            element_head = world.elements->Head();
 		std::vector<uint32_t> fast;
 		uint64_t              considered = 0;
-		const bool            known =
-		    table.watch.Collect(*world.images, image_head, *world.elements, element_head, bound, [&](uint32_t element) {
+		const bool            known = table.watch.Collect(
+		    *world.images, image_head, *world.elements, element_head, bound,
+		    [&](uint32_t element) {
 			    if (!table.watch.Consider(element)) return;
 			    considered++;
 			    if (marked[element] == 0 && !unchanged(element)) fast.push_back(element);
-		    });
+		    },
+		    nullptr, (round & 1u) == 0u ? &scratch : nullptr);
 		if (known) {
 			std::ranges::sort(fast);
 			Check(fast == reference, "simulation seed " + std::to_string(seed) + " round " + std::to_string(round) +
@@ -425,6 +487,7 @@ extern "C" int RunKytyTableWatchTest(int, char**) {
 	JournalThreads();
 	SharedSlots();
 	CommittedAndRemap();
+	ScratchDeduplicatesJournal();
 	for (uint32_t seed = 1; seed <= 12; seed++) {
 		Simulate(seed, 4 + seed * 7, 40 + seed * 50, 3000, seed % 3 == 0);
 	}

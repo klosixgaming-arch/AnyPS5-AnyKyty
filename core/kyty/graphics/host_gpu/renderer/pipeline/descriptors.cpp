@@ -1492,7 +1492,8 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    "{} shader bindings retained with {} slots ({:.1f} MiB of a {} MiB ceiling), {} bindings retired; {} reused "
 	    "tables rebound over {} elements, "
 	    "{} elements checked, {} full scans; ring: inflight={} clean={} patched={} expired={} alloc={} evicted={} "
-	    "transient={} copied_slots={}; watch_visits: pending={} untracked={} img={} elem={} bound={}\n",
+	    "ring_transient={} copied_slots={}; watch_visits: pending={} untracked={} img={} elem={} bound={}; "
+	    "pending_stay: depth={} storage={} target={} view={} layout={} other={}\n",
 	    seconds, taken.prepared, taken.bindings, taken.reused, taken.prepared - taken.reused, taken.unfinished,
 	    taken.renewed, taken.layout, taken.left_renewed + taken.left_size, taken.left_renewed, taken.left_size,
 	    m_table_resolutions.Capacity(), cache.lookups, cache.hits, cache.created, cache.recreated, cache.evicted,
@@ -1502,7 +1503,9 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    taken.retired_bindings, taken.rebinds, taken.elements, taken.candidates, taken.full_scans,
 	    taken.ring_reused_inflight, taken.ring_reused_clean, taken.ring_patched, taken.ring_log_expired,
 	    taken.ring_cold_alloc, taken.ring_evicted, taken.ring_transient, taken.copy_descriptors,
-	    taken.cand_pending, taken.cand_untracked, taken.cand_img_journal, taken.cand_elem_journal, taken.cand_bound));
+	    taken.cand_pending, taken.cand_untracked, taken.cand_img_journal, taken.cand_elem_journal, taken.cand_bound,
+	    taken.pending_depth, taken.pending_storage, taken.pending_target, taken.pending_view, taken.pending_layout,
+	    taken.pending_other));
 }
 
 RenderExecutor::TableResolution&
@@ -2416,7 +2419,7 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 			                                 m_table_checks.push_back(index);
 		                                 }
 	                                 },
-	                                 &watch_stats);
+	                                 &watch_stats, &m_table_watch_scratch);
 	m_table_stats.cand_pending += watch_stats.pending;
 	m_table_stats.cand_untracked += watch_stats.untracked;
 	m_table_stats.cand_img_journal += watch_stats.image_journal;
@@ -2914,7 +2917,11 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 		for (size_t i = 0; i < ranges.size(); ++i) {
 			if (state.ranges[i].table != ranges[i].table) DiffRuntimeTable(state, i, ranges[i].table, stamp, prepared);
 		}
-		const auto mark_image = [&](uint32_t image) {
+		const uint32_t seen_stamp = m_table_watch_scratch.NextStamp();
+		const auto     mark_image = [&](uint32_t image) {
+			if (state.image_slots.empty() || !m_table_watch_scratch.MarkImage(image, seen_stamp)) {
+				return;
+			}
 			if (const auto found = state.image_slots.find(image); found != state.image_slots.end()) {
 				for (const auto slot: found->second) MarkRuntimeSlot(state, prepared, slot);
 			}
@@ -2924,6 +2931,9 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 		}
 		if (element_head != state.element_seq &&
 		    !m_table_element_journal->ForEach(state.element_seq, element_head, [&](uint32_t version) {
+			    if (state.element_slots.empty() || !m_table_watch_scratch.MarkSlot(version, seen_stamp)) {
+				    return;
+			    }
 			    if (const auto found = state.element_slots.find(version); found != state.element_slots.end()) {
 				    for (const auto slot: found->second) MarkRuntimeSlot(state, prepared, slot);
 			    }
@@ -4905,6 +4915,23 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					                               texture_cache.ImageVersion(texture.image_id), slot,
 					                               m_table_element_versions[slot]};
 					table_state->watch.TrackCommitted(index, true, texture.image_id.index, slot);
+				} else if (image == nullptr) {
+					m_table_stats.pending_other++;
+				} else if (image->info.IsDepth() || image->is_depth_copy) {
+					m_table_stats.pending_depth++;
+				} else if (texture.desc.type == TextureCache::BindingType::Storage || image->binding.shader_write ||
+				           image->binding.force_general) {
+					m_table_stats.pending_storage++;
+				} else if (image->binding.is_target || image->binding.needs_rebind) {
+					m_table_stats.pending_target++;
+				} else if (!image->info.data.Empty() &&
+				           (!image->registered || !view.valid ||
+				            ImageLookupState::Of(texture.image_id, *image) != view.state)) {
+					m_table_stats.pending_view++;
+				} else if (!ImageReadReady(*image, texture)) {
+					m_table_stats.pending_layout++;
+				} else {
+					m_table_stats.pending_other++;
 				}
 			}
 			m_table_dirty_slots.clear();

@@ -400,6 +400,12 @@ private:
 		uint64_t cand_img_journal     = 0;
 		uint64_t cand_elem_journal    = 0;
 		uint64_t cand_bound           = 0;
+		uint64_t pending_depth        = 0;
+		uint64_t pending_storage      = 0;
+		uint64_t pending_target       = 0;
+		uint64_t pending_view         = 0;
+		uint64_t pending_layout       = 0;
+		uint64_t pending_other        = 0;
 		uint64_t window_ns    = 0;
 		bool     idle_logged  = false;
 	};
@@ -869,6 +875,7 @@ private:
 	std::vector<uint8_t>                               m_table_flags;
 	std::vector<uint32_t>                              m_table_element_versions;
 	std::unique_ptr<TableElementJournal>               m_table_element_journal = std::make_unique<TableElementJournal>();
+	TableWatch::CollectScratch                         m_table_watch_scratch;
 	std::vector<uint32_t>                              m_bound_image_indices;
 	std::vector<uint32_t>                              m_table_patch_indices;
 	std::vector<uint32_t>                              m_free_table_element_versions;
