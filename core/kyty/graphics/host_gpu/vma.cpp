@@ -195,7 +195,9 @@ static uint64_t MemoryBudgetCap() {
 }
 
 static std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> HeapSizeLimits(const GraphicContext& graphics) {
-	constexpr uint64_t DesktopReserve = 3072ull << 20u;
+	constexpr uint64_t DesktopReserve        = 3072ull << 20u;
+	constexpr uint64_t HeadlessReserve       = 1024ull << 20u;
+	constexpr uint64_t HeadlessExternalUsage = 768ull << 20u;
 	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits {};
 	limits.fill(VK_WHOLE_SIZE);
 	if (graphics.physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) {
@@ -216,13 +218,18 @@ static std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> HeapSizeLimits(const Graphi
 		const uint64_t available = graphics.memory_budget_ext_enabled && budgets.heapBudget[heap] != 0
 		                               ? std::min<uint64_t>(budgets.heapBudget[heap], size)
 		                               : size;
-		const uint64_t forced  = MemoryBudgetCap();
-		const uint64_t reserve = std::min(DesktopReserve, available / 4);
-		const uint64_t limit   = forced != UINT64_MAX ? std::min(forced, size) : available - reserve;
+		const bool     headless = graphics.memory_budget_ext_enabled && budgets.heapBudget[heap] != 0 &&
+		                          size - available < HeadlessExternalUsage;
+		const uint64_t forced   = MemoryBudgetCap();
+		const uint64_t base_res = headless ? HeadlessReserve : DesktopReserve;
+		const uint64_t reserve  = std::min(base_res, available / 4);
+		const uint64_t limit    = forced != UINT64_MAX ? std::min(forced, size) : available - reserve;
 		limits[heap] = limit;
 		std::fprintf(stderr, "Vulkan memory: device-local heap %u of %" PRIu64 " MiB limited to %" PRIu64 " MiB (%s)\n",
 		             heap, size >> 20u, limit >> 20u,
-		             forced != UINT64_MAX ? "KYTY_MEMORY_BUDGET_MB" : "budget less the desktop reserve");
+		             forced != UINT64_MAX
+		                 ? "KYTY_MEMORY_BUDGET_MB"
+		                 : (headless ? "budget less the headless reserve" : "budget less the desktop reserve"));
 	}
 	return limits;
 }
