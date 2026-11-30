@@ -413,13 +413,13 @@ private:
 
 	struct TableBindingState {
 		struct Range {
-			TableResolution*        resolution = nullptr;
-			uint32_t                capacity   = 0;
-			uint64_t                slots_id   = 0;
-			uint64_t                generation = 0;
-			uint64_t                identity   = 0;
-			std::array<uint64_t, 4> known_ids {};
-			uint32_t                known_next = 0;
+			TableResolution*         resolution = nullptr;
+			uint32_t                 capacity   = 0;
+			uint64_t                 slots_id   = 0;
+			uint64_t                 generation = 0;
+			uint64_t                 identity   = 0;
+			std::array<uint64_t, 16> known_ids {};
+			uint32_t                 known_next = 0;
 		};
 		struct Element {
 			TableElementResolution*               resolution = nullptr;
@@ -442,8 +442,12 @@ private:
 		std::vector<uint32_t>                slots;
 		std::vector<vk::DescriptorImageInfo> infos;
 		std::vector<vk::DescriptorImageInfo> slot_infos;
-		std::vector<uint32_t>                element_slot_begin;
-		std::vector<uint32_t>                element_slots;
+		std::vector<uint32_t>                element_slot_head;
+		std::vector<uint32_t>                element_slot_count;
+		std::vector<uint32_t>                slot_prev;
+		std::vector<uint32_t>                slot_next;
+		uint32_t                             unused_elements = 0;
+		std::unordered_map<uint32_t, uint32_t> version_to_element;
 		std::vector<PageSpan>                spans;
 		uint64_t                             max_span = 0;
 		std::vector<uint32_t>                always;
@@ -503,7 +507,11 @@ private:
 	void RebuildTableSpans(TableBindingState& state);
 	static void AddTableSpans(TableBindingState& state, uint32_t element);
 	void MergeTableSpans(TableBindingState& state, size_t sorted);
+	static void AttachTableSlot(TableBindingState& state, uint32_t slot, uint32_t element);
+	static void DetachTableSlot(TableBindingState& state, uint32_t slot);
 	static void IndexTableSlots(TableBindingState& state);
+	std::vector<uint64_t> m_table_ring_seen;
+	uint64_t              m_table_ring_stamp = 0;
 	void PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
 	                     TableBindingState& state, PreparedBindings& prepared, uint64_t stamp);

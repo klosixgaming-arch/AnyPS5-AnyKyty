@@ -207,6 +207,71 @@ void SharedSlots() {
 	      "shared slots: previous shared slot no longer wakes elements that moved away");
 }
 
+void CommittedAndRemap() {
+	auto               images   = std::make_unique<ImageChangeJournal>();
+	auto               elements = std::make_unique<TableElementJournal>();
+	TableWatch         watch;
+	constexpr uint32_t Slot0 = 10u;
+	constexpr uint32_t Slot1 = 20u;
+	const auto collect = [&](uint32_t count, std::vector<uint32_t>& visited) {
+		visited.clear();
+		watch.Begin(count);
+		const auto image_head   = images->Head();
+		const auto element_head = elements->Head();
+		const bool known = watch.Collect(*images, image_head, *elements, element_head, {}, [&](uint32_t element) {
+			if (watch.Consider(element)) {
+				visited.push_back(element);
+			}
+		});
+		if (known) {
+			std::ranges::sort(visited);
+		}
+		return std::tuple {known, image_head, element_head};
+	};
+
+	watch.Begin(2u);
+	watch.BeginTracking(true);
+	watch.Track(0u, false, false, 0u, Slot0);
+	watch.Track(1u, true, true, 50u, Slot1);
+	watch.Finish(images->Head(), elements->Head());
+	Check(watch.Pending() == 1u, "committed: unchecked element starts pending");
+
+	watch.TrackCommitted(0u, true, 40u, Slot0);
+	Check(watch.Pending() == 0u, "committed: TrackCommitted removes element from pending");
+
+	std::vector<uint32_t> visited;
+	auto [known, image_head, element_head] = collect(2u, visited);
+	Check(known && visited.empty(), "committed: Collect skips promoted element while unchanged");
+
+	watch.BeginTracking(false);
+	watch.Finish(image_head, element_head);
+	images->Push(40u);
+	std::tie(known, image_head, element_head) = collect(2u, visited);
+	Check(known && visited == std::vector<uint32_t> {0u},
+	      "committed: image change wakes element promoted via TrackCommitted");
+
+	watch.BeginTracking(false);
+	watch.Track(0u, true, true, 40u, Slot0);
+	watch.Finish(image_head, element_head);
+
+	images->Push(50u);
+	watch.Remap(1u);
+	watch.Track(0u, true, true, 50u, Slot1);
+	Check(watch.Valid(), "remap: preserves valid watch across compaction");
+
+	std::tie(known, image_head, element_head) = collect(1u, visited);
+	Check(known && visited == std::vector<uint32_t> {0u},
+	      "remap: journal change before compaction still wakes remapped index without full scan");
+
+	watch.BeginTracking(false);
+	watch.Track(0u, true, true, 50u, Slot1);
+	watch.Finish(image_head, element_head);
+	elements->Push(Slot1);
+	std::tie(known, image_head, element_head) = collect(1u, visited);
+	Check(known && visited == std::vector<uint32_t> {0u},
+	      "remap: subsequent slot change wakes remapped index");
+}
+
 uint64_t g_rounds_fast = 0;
 uint64_t g_rounds_full = 0;
 uint64_t g_considered  = 0;
@@ -359,6 +424,7 @@ extern "C" int RunKytyTableWatchTest(int, char**) {
 	JournalOverflow();
 	JournalThreads();
 	SharedSlots();
+	CommittedAndRemap();
 	for (uint32_t seed = 1; seed <= 12; seed++) {
 		Simulate(seed, 4 + seed * 7, 40 + seed * 50, 3000, seed % 3 == 0);
 	}

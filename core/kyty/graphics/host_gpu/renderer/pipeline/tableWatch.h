@@ -26,6 +26,7 @@ public:
 		m_images.Resize(count);
 		m_slots.Resize(count);
 		m_considered.resize(count, 0);
+		m_is_pending.resize(count, 0);
 		m_count = count;
 		m_stamp++;
 	}
@@ -46,7 +47,9 @@ public:
 			return false;
 		}
 		for (const auto element: m_pending) {
-			visit(element);
+			if (element < m_is_pending.size() && m_is_pending[element] != 0) {
+				visit(element);
+			}
 		}
 		for (auto element = m_tracked; element < m_count; element++) {
 			visit(element);
@@ -67,19 +70,38 @@ public:
 	}
 
 	void BeginTracking(bool rebuild) {
-		m_pending.clear();
 		if (rebuild) {
+			m_is_pending.assign(m_count, 0);
 			m_images.Reset(m_count);
 			m_slots.Reset(m_count);
+		} else {
+			for (const auto element: m_pending) {
+				if (element < m_is_pending.size()) {
+					m_is_pending[element] = 0;
+				}
+			}
 		}
+		m_pending.clear();
+		m_pending_count = 0;
 	}
 
 	void Track(uint32_t element, bool checked, bool has_image, uint32_t image, uint32_t slot) {
+		if (element >= m_is_pending.size()) {
+			m_is_pending.resize(size_t {element} + 1, 0);
+		}
 		if (!checked) {
 			m_images.Unwatch(element);
 			m_slots.Unwatch(element);
-			m_pending.push_back(element);
+			if (m_is_pending[element] == 0) {
+				m_is_pending[element] = 1;
+				m_pending_count++;
+				m_pending.push_back(element);
+			}
 			return;
+		}
+		if (m_is_pending[element] != 0) {
+			m_is_pending[element] = 0;
+			m_pending_count--;
 		}
 		if (has_image) {
 			m_images.Watch(element, image);
@@ -93,6 +115,42 @@ public:
 		}
 	}
 
+	void TrackCommitted(uint32_t element, bool has_image, uint32_t image, uint32_t slot) {
+		if (!m_valid || element >= m_count) {
+			return;
+		}
+		if (element < m_is_pending.size() && m_is_pending[element] != 0) {
+			m_is_pending[element] = 0;
+			m_pending_count--;
+		}
+		if (has_image) {
+			m_images.Watch(element, image);
+		} else {
+			m_images.Unwatch(element);
+		}
+		if (slot != None) {
+			m_slots.Watch(element, slot);
+		} else {
+			m_slots.Unwatch(element);
+		}
+	}
+
+	void Remap(uint32_t new_count) {
+		if (!m_valid) {
+			m_count   = new_count;
+			m_tracked = 0;
+			return;
+		}
+		m_images.Reset(new_count);
+		m_slots.Reset(new_count);
+		m_pending.clear();
+		m_pending_count = 0;
+		m_is_pending.assign(new_count, 0);
+		m_considered.assign(new_count, 0);
+		m_count   = new_count;
+		m_tracked = new_count;
+	}
+
 	void Finish(uint64_t image_head, uint64_t element_head) {
 		m_image_seq   = image_head;
 		m_element_seq = element_head;
@@ -100,11 +158,11 @@ public:
 		m_valid       = true;
 	}
 
-	[[nodiscard]] size_t Pending() const noexcept { return m_pending.size(); }
+	[[nodiscard]] size_t Pending() const noexcept { return m_pending_count; }
 
 	[[nodiscard]] size_t Bytes() const noexcept {
 		return m_images.Bytes() + m_slots.Bytes() + m_considered.capacity() * sizeof(uint64_t) +
-		       m_pending.capacity() * sizeof(uint32_t);
+		       m_pending.capacity() * sizeof(uint32_t) + m_is_pending.capacity() * sizeof(uint8_t);
 	}
 
 private:
@@ -185,6 +243,8 @@ private:
 	KeyedElements         m_slots;
 	std::vector<uint64_t> m_considered;
 	std::vector<uint32_t> m_pending;
+	std::vector<uint8_t>  m_is_pending;
+	uint32_t              m_pending_count = 0;
 };
 
 }
