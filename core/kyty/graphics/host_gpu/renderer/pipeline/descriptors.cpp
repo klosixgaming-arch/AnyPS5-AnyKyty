@@ -1402,7 +1402,8 @@ size_t RenderExecutor::TableStateBytes(const TableBindingState& state) {
 	return sizeof(state) + bytes(state.ranges) + bytes(state.values) + bytes(state.elements) + bytes(state.slots) +
 	       bytes(state.infos) + bytes(state.slot_infos) + bytes(state.element_slot_head) +
 	       bytes(state.element_slot_count) + bytes(state.slot_prev) + bytes(state.slot_next) + version_map_bytes +
-	       bytes(state.spans) + bytes(state.always) + bytes(state.unchecked_backing) + bytes(state.marks) +
+	       bytes(state.spans) + bytes(state.always) + bytes(state.always_settled) +
+	       bytes(state.unchecked_backing) + bytes(state.marks) +
 	       bytes(state.checked) + bytes(state.ring) + bytes(state.slot_log) + state.watch.Bytes() +
 	       descriptors * PersistentDescriptorBytes;
 }
@@ -2080,6 +2081,7 @@ void RenderExecutor::DropUnusedTableElements(TableBindingState& state, PreparedB
 		}
 	};
 	renumber(state.always);
+	renumber(state.always_settled);
 	renumber(state.unchecked_backing);
 	renumber(prepared.table_visits);
 	std::erase_if(state.spans, [&](const auto& span) { return remap[span.element] == UINT32_MAX; });
@@ -2118,6 +2120,8 @@ void RenderExecutor::FinishTableBindings(TableBindingState& state,
 	}
 	IndexTableSlots(state);
 	state.always.clear();
+	state.always_settled.clear();
+	state.settled_dirty = false;
 	state.unchecked_backing.clear();
 	for (uint32_t index = 0; index < state.elements.size(); index++) {
 		auto&       element    = state.elements[index];
@@ -2221,22 +2225,35 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 			return;
 		}
 		const auto& table = *snapshot.image_tables.at(root.table);
+		static_assert(sizeof(ShaderRecompiler::IR::DescriptorValue) == 9 * sizeof(uint32_t) &&
+		              std::has_unique_object_representations_v<ShaderRecompiler::IR::DescriptorValue>);
 		if (table.slots_id != 0 &&
 		    (table.slots_id == cached.slots_id || std::ranges::find(cached.known_ids, table.slots_id) != cached.known_ids.end())) {
 			slot_index += root.table_capacity;
 			return;
 		}
 		cached.slots_id     = table.slots_id;
-		const auto changed  = m_table_changed_slots.size();
-		for (uint32_t slot = 0; slot < root.table_capacity; slot++) {
-			const auto& value =
-			    slot != 0u && slot < table.slots.size() ? table.slots[slot] : null_value;
-			if (!(state.values[slot_index] == value)) {
-				m_table_changed_slots.push_back(
-				    {static_cast<uint32_t>(slot_index), static_cast<uint32_t>(range_index - 1), slot});
-			}
-			slot_index++;
+		const uint32_t new_active =
+		    std::min<uint32_t>(root.table_capacity, static_cast<uint32_t>(table.slots.size()));
+		if (cached.active_slots == new_active &&
+		    (new_active <= 1u ||
+		     std::memcmp(state.values.data() + slot_index + 1, table.slots.data() + 1,
+		                 size_t {new_active - 1u} * sizeof(ShaderRecompiler::IR::DescriptorValue)) == 0)) {
+			if (table.slots_id != 0) cached.known_ids[cached.known_next++ % cached.known_ids.size()] = table.slots_id;
+			slot_index += root.table_capacity;
+			return;
 		}
+		const auto     changed   = m_table_changed_slots.size();
+		const uint32_t check_end = std::max(cached.active_slots, new_active);
+		for (uint32_t slot = 1; slot < check_end; slot++) {
+			const auto& value = slot < table.slots.size() ? table.slots[slot] : null_value;
+			if (!(state.values[slot_index + slot] == value)) {
+				m_table_changed_slots.push_back(
+				    {static_cast<uint32_t>(slot_index + slot), static_cast<uint32_t>(range_index - 1), slot});
+			}
+		}
+		cached.active_slots = new_active;
+		slot_index += root.table_capacity;
 		if (m_table_changed_slots.size() != changed) {
 			cached.known_ids.fill(0);
 			cached.known_next = 0;
@@ -2257,16 +2274,59 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 	if (!m_table_changed_slots.empty()) {
 		PatchTableSlots(program, snapshot, state, prepared, stamp);
 	}
-	auto& texture_cache = m_context.GetTextureCache();
-	for (const auto element: state.always) {
+	auto&      texture_cache = m_context.GetTextureCache();
+	const auto is_settleable = [&](uint32_t element) {
 		auto& resolution = *state.elements[element].resolution;
-		if (resolution.volatile_dcc &&
-		    (state.compute || !DepthTableElement(texture_cache, resolution.texture)) &&
-		    texture_cache.ColorClearSettled(resolution.texture.desc, resolution.clear_memo)) {
-			continue;
+		return resolution.volatile_dcc &&
+		       (state.compute || !DepthTableElement(texture_cache, resolution.texture)) &&
+		       texture_cache.ColorClearSettled(resolution.texture.desc, resolution.clear_memo);
+	};
+	const auto clear_epoch   = texture_cache.ColorClearEpoch();
+	const auto backing_epoch = Libs::LibKernel::Memory::BackingEpoch();
+	const auto set_epoch     = texture_cache.ImageSetEpoch();
+	if (!state.always_settled.empty() &&
+	    (state.settled_dirty || clear_epoch != state.settled_clear_epoch ||
+	     backing_epoch != state.settled_backing_epoch || set_epoch != state.settled_set_epoch)) {
+		std::erase_if(state.always_settled, [&](uint32_t element) {
+			if (is_settleable(element)) {
+				return false;
+			}
+			state.always.push_back(element);
+			prepared.MarkTableElement(state.marks, state.mark_stamp, element);
+			return true;
+		});
+		const auto post_clear   = texture_cache.ColorClearEpoch();
+		const auto post_backing = Libs::LibKernel::Memory::BackingEpoch();
+		const auto post_set     = texture_cache.ImageSetEpoch();
+		if (post_clear == clear_epoch && post_backing == backing_epoch && post_set == set_epoch) {
+			state.settled_clear_epoch   = post_clear;
+			state.settled_backing_epoch = post_backing;
+			state.settled_set_epoch     = post_set;
+			state.settled_dirty         = false;
+		} else {
+			state.settled_dirty = true;
+		}
+	}
+	std::erase_if(state.always, [&](uint32_t element) {
+		if (is_settleable(element)) {
+			const auto cur_clear   = texture_cache.ColorClearEpoch();
+			const auto cur_backing = Libs::LibKernel::Memory::BackingEpoch();
+			const auto cur_set     = texture_cache.ImageSetEpoch();
+			if (state.always_settled.empty()) {
+				state.settled_clear_epoch   = cur_clear;
+				state.settled_backing_epoch = cur_backing;
+				state.settled_set_epoch     = cur_set;
+				state.settled_dirty         = false;
+			} else if (cur_clear != state.settled_clear_epoch || cur_backing != state.settled_backing_epoch ||
+			           cur_set != state.settled_set_epoch) {
+				state.settled_dirty = true;
+			}
+			state.always_settled.push_back(element);
+			return true;
 		}
 		prepared.MarkTableElement(state.marks, state.mark_stamp, element);
-	}
+		return false;
+	});
 	MarkTableChanges(state, prepared);
 	for (const auto element: prepared.table_visits) {
 		auto& entry = state.elements[element];
@@ -3345,11 +3405,12 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		static constexpr ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
 		EXIT_IF(table_state->ranges.size() >= m_fixed_resolutions.size());
 		auto& resolution = *m_fixed_resolutions[table_state->ranges.size()];
-		table_state->ranges.push_back({.resolution = &resolution,
-		                               .capacity   = root.table_capacity,
-		                               .slots_id   = table.slots_id,
-		                               .generation = resolution.generation,
-		                               .identity   = TableIdentity(table)});
+		table_state->ranges.push_back({.resolution   = &resolution,
+		                               .capacity     = root.table_capacity,
+		                               .active_slots = std::min<uint32_t>(root.table_capacity, static_cast<uint32_t>(table.slots.size())),
+		                               .slots_id     = table.slots_id,
+		                               .generation   = resolution.generation,
+		                               .identity     = TableIdentity(table)});
 		const auto add = [&](TableElementResolution&                      element,
 		                     const ShaderRecompiler::IR::DescriptorValue& value) {
 			if (element.prepared_stamp != stamp) {
@@ -4307,10 +4368,12 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(TableBindingState&      state,
                                                                                vk::DescriptorSetLayout layout,
                                                                                uint64_t signature, uint64_t placement) {
-	constexpr size_t            MaxRingSets = 12;
-	auto&                       semaphore   = m_context.GetCommandScheduler().GetMasterSemaphore();
-	auto&                       heap        = m_context.GetDescriptorHeap();
-	TableBindingState::RingSet* best        = nullptr;
+	constexpr size_t            BaseRingSets = 12;
+	constexpr size_t            MaxRingSets  = 64;
+	const size_t                ring_limit   = m_table_state_bytes < TableStateBudgetBytes * 3 / 4 ? MaxRingSets : BaseRingSets;
+	auto&                       semaphore    = m_context.GetCommandScheduler().GetMasterSemaphore();
+	auto&                       heap         = m_context.GetDescriptorHeap();
+	TableBindingState::RingSet* best         = nullptr;
 	for (int pass = 0; pass < 2; pass++) {
 		for (auto& entry: state.ring) {
 			if (entry.signature == signature && entry.placement == placement && semaphore.IsFree(entry.tick)) {
@@ -4333,12 +4396,13 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		entry.version   = 0;
 		return &entry;
 	};
-	if (state.ring.size() < MaxRingSets) {
+	if (state.ring.size() < ring_limit) {
 		const auto set = heap.CommitPersistent(layout);
 		if (!set) return nullptr;
 		auto& entry       = state.ring.emplace_back();
 		entry.set         = set;
 		entry.descriptors = heap.LayoutDescriptors(layout);
+		m_table_state_bytes += entry.descriptors * PersistentDescriptorBytes;
 		return assign(entry);
 	}
 	TableBindingState::RingSet* oldest = nullptr;
@@ -4350,13 +4414,16 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 	if (oldest == nullptr) {
 		return nullptr;
 	}
+	const uint64_t old_descriptors = oldest->descriptors;
 	heap.ReleasePersistent(oldest->set);
+	m_table_state_bytes -= std::min(m_table_state_bytes, old_descriptors * PersistentDescriptorBytes);
 	oldest->set = heap.CommitPersistent(layout);
 	if (!oldest->set) {
 		state.ring.erase(state.ring.begin() + (oldest - state.ring.data()));
 		return nullptr;
 	}
 	oldest->descriptors = heap.LayoutDescriptors(layout);
+	m_table_state_bytes += oldest->descriptors * PersistentDescriptorBytes;
 	return assign(*oldest);
 }
 
@@ -4473,6 +4540,34 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 		uint32_t           first_slot;
 		bool               copied;
 		uint32_t           source_base;
+	};
+	const auto append_coalesced_writes = [&](std::span<const uint32_t>                sorted_slots,
+	                                         std::span<const TableRange>              ranges,
+	                                         std::span<const vk::DescriptorImageInfo> slot_infos,
+	                                         vk::DescriptorSet dst_set, bool use_source_base,
+	                                         std::vector<vk::WriteDescriptorSet>& out) {
+		for (size_t i = 0; i < sorted_slots.size();) {
+			const uint32_t start = sorted_slots[i];
+			const auto     table = std::ranges::find_if(ranges, [&](const TableRange& range) {
+				return start >= range.first_slot && start - range.first_slot < range.capacity;
+			});
+			EXIT_IF(table == ranges.end());
+			const uint32_t table_end = table->first_slot + table->capacity;
+			size_t         end       = i + 1;
+			while (end < sorted_slots.size() && sorted_slots[end] == start + (end - i) &&
+			       sorted_slots[end] < table_end) {
+				end++;
+			}
+			vk::WriteDescriptorSet write {};
+			write.dstSet          = dst_set;
+			write.dstBinding      = table->binding;
+			write.dstArrayElement = (use_source_base ? table->source_base : table->base) + (start - table->first_slot);
+			write.descriptorCount = static_cast<uint32_t>(end - i);
+			write.descriptorType  = NativeDescriptorType(table->kind);
+			write.pImageInfo      = &slot_infos[start];
+			out.push_back(write);
+			i = end;
+		}
 	};
 	std::vector<TableRange> table_ranges;
 
@@ -4781,6 +4876,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					table_state->watch.TrackCommitted(index, true, texture.image_id.index, slot);
 				}
 			}
+			m_table_dirty_slots.clear();
 			const auto write_slot = [&](uint32_t slot, const vk::DescriptorImageInfo& info) {
 				auto&      slot_info = table_state->slot_infos[slot];
 				const bool changed   = slot_info.sampler != info.sampler ||
@@ -4788,19 +4884,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				                     slot_info.imageLayout != info.imageLayout;
 				if (copy_tables && changed) {
 					table_state->slot_log.emplace_back(++table_state->slot_version, slot);
-					const auto table =
-					    std::ranges::find_if(stage_tables, [&](const TableRange& range) {
-						    return slot >= range.first_slot && slot - range.first_slot < range.capacity;
-					    });
-					EXIT_IF(table == stage_tables.end());
-					vk::WriteDescriptorSet write {};
-					write.dstSet          = table_state->slot_set;
-					write.dstBinding      = table->binding;
-					write.dstArrayElement = table->source_base + (slot - table->first_slot);
-					write.descriptorCount = 1;
-					write.descriptorType  = NativeDescriptorType(table->kind);
-					write.pImageInfo      = &slot_info;
-					m_slot_set_writes.push_back(write);
+					m_table_dirty_slots.push_back(slot);
 				}
 				slot_info = info;
 			};
@@ -4813,6 +4897,15 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			}
 			for (const auto slot: descriptors.table_moved_slots) {
 				write_slot(slot, table_state->infos[table_state->slots[slot]]);
+			}
+			if (copy_tables && !m_table_dirty_slots.empty()) {
+				if (m_table_dirty_slots.size() > 1) {
+					std::ranges::sort(m_table_dirty_slots);
+					const auto [first, last] = std::ranges::unique(m_table_dirty_slots);
+					m_table_dirty_slots.erase(first, last);
+				}
+				append_coalesced_writes(m_table_dirty_slots, stage_tables, table_state->slot_infos,
+				                        table_state->slot_set, true, m_slot_set_writes);
 			}
 		}
 		ForEachImageTable(program.info.images, [&](uint32_t root_index, BindingKind kind) {
@@ -4896,6 +4989,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				if (m_table_ring_seen.size() < ring_state->slot_infos.size()) {
 					m_table_ring_seen.resize(ring_state->slot_infos.size(), 0);
 				}
+				m_table_ring_slots.clear();
 				const auto seen_stamp = ++m_table_ring_stamp;
 				for (auto change = std::ranges::upper_bound(ring_state->slot_log, ring->version, {},
 				                                            [](const auto& entry) { return entry.first; });
@@ -4905,17 +4999,14 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 						continue;
 					}
 					m_table_ring_seen[slot] = seen_stamp;
-					const auto table = std::ranges::find_if(table_ranges, [&](const TableRange& range) {
-						return slot >= range.first_slot && slot - range.first_slot < range.capacity;
-					});
-					EXIT_IF(table == table_ranges.end());
-					vk::WriteDescriptorSet write {};
-					write.dstBinding      = table->binding;
-					write.dstArrayElement = table->base + (slot - table->first_slot);
-					write.descriptorCount = 1;
-					write.descriptorType  = NativeDescriptorType(table->kind);
-					write.pImageInfo      = &ring_state->slot_infos[slot];
-					m_descriptor_writes.push_back(write);
+					m_table_ring_slots.push_back(slot);
+				}
+				if (!m_table_ring_slots.empty()) {
+					if (m_table_ring_slots.size() > 1) {
+						std::ranges::sort(m_table_ring_slots);
+					}
+					append_coalesced_writes(m_table_ring_slots, table_ranges, ring_state->slot_infos, nullptr, false,
+					                        m_descriptor_writes);
 				}
 			} else {
 				AppendTableBindingFills(

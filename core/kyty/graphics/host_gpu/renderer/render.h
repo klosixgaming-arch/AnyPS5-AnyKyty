@@ -413,11 +413,12 @@ private:
 
 	struct TableBindingState {
 		struct Range {
-			TableResolution*         resolution = nullptr;
-			uint32_t                 capacity   = 0;
-			uint64_t                 slots_id   = 0;
-			uint64_t                 generation = 0;
-			uint64_t                 identity   = 0;
+			TableResolution*         resolution   = nullptr;
+			uint32_t                 capacity     = 0;
+			uint32_t                 active_slots = 0;
+			uint64_t                 slots_id     = 0;
+			uint64_t                 generation   = 0;
+			uint64_t                 identity     = 0;
 			std::array<uint64_t, 16> known_ids {};
 			uint32_t                 known_next = 0;
 		};
@@ -451,6 +452,11 @@ private:
 		std::vector<PageSpan>                spans;
 		uint64_t                             max_span = 0;
 		std::vector<uint32_t>                always;
+		std::vector<uint32_t>                always_settled;
+		uint64_t                             settled_clear_epoch   = 0;
+		uint64_t                             settled_backing_epoch = 0;
+		uint64_t                             settled_set_epoch     = 0;
+		bool                                 settled_dirty         = false;
 		std::vector<uint32_t>                unchecked_backing;
 		bool                                 compute = false;
 		std::vector<uint64_t>                marks;
@@ -510,6 +516,8 @@ private:
 	static void AttachTableSlot(TableBindingState& state, uint32_t slot, uint32_t element);
 	static void DetachTableSlot(TableBindingState& state, uint32_t slot);
 	static void IndexTableSlots(TableBindingState& state);
+	std::vector<uint32_t> m_table_dirty_slots;
+	std::vector<uint32_t> m_table_ring_slots;
 	std::vector<uint64_t> m_table_ring_seen;
 	uint64_t              m_table_ring_stamp = 0;
 	void PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderInfo& program,
