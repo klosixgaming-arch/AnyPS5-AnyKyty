@@ -4044,7 +4044,9 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		const bool linked = call_source != nullptr;
 		auto       entry  = m_program_cache.find(key);
 		if (entry == m_program_cache.end()) {
+			auto call_cache = call_source ? std::make_unique<Program::CallCache>() : nullptr;
 			entry = m_program_cache.try_emplace(key, Program {.call_source   = std::move(call_source),
+			                                                  .call_cache    = std::move(call_cache),
 			                                                  .resource_plan = std::move(*plan)}).first;
 		}
 		auto& program = entry->second;

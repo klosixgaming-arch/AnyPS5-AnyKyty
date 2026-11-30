@@ -1291,11 +1291,197 @@ void PipelineCache::Program::PromoteEmptyBuffers(const ShaderRecompiler::IR::Res
 }
 #endif
 
+namespace {
+
+struct ExpandReadCaptureContext {
+	void*                                 userdata = nullptr;
+	ShaderRecompiler::IR::SrtMemoryReader reader   = nullptr;
+	void*                                 reads    = nullptr;
+	void (*push_read)(void*, uint64_t, std::span<const uint32_t>) = nullptr;
+};
+
+bool CaptureExpandRead(void* userdata, uint64_t address, std::span<uint32_t> words) {
+	const auto* ctx = static_cast<const ExpandReadCaptureContext*>(userdata);
+	if (ctx->reader == nullptr || !ctx->reader(ctx->userdata, address, words)) return false;
+	ctx->push_read(ctx->reads, address, words);
+	return true;
+}
+
+}
+
+bool PipelineCache::Program::ExpandSnapshotsMatch(std::span<const ExpandReadSnapshot> reads,
+                                                  const ShaderRecompiler::IR::SrtRuntime& runtime) {
+	if (runtime.read_specialization_memory == nullptr) {
+		return false;
+	}
+	std::vector<uint32_t> scratch;
+	for (const auto& snap: reads) {
+		scratch.resize(snap.words.size());
+		if (!runtime.read_specialization_memory(runtime.userdata, snap.address, scratch) ||
+		    !std::ranges::equal(scratch, snap.words)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void PipelineCache::Program::RefreshShaderSourceWithCache(ShaderRecompiler::ShaderSource& source, CallCache& cache,
+                                                          const ShaderRecompiler::IR::SrtRuntime& runtime) {
+	if (source.expand_calls) {
+		if (source.linked && !source.refresh_failed && source.expander) {
+			const auto current_fn = std::span(source.linked->code).subspan(source.code.size());
+			for (auto it = cache.expand_variants.rbegin(); it != cache.expand_variants.rend(); ++it) {
+				if (it->base == runtime.shader_base && std::ranges::equal(it->user_data, runtime.user_data) &&
+				    ExpandSnapshotsMatch(it->reads, runtime)) {
+					if (std::ranges::equal(current_fn, it->function_code)) {
+						source.call_words = it->call_words;
+						return;
+					}
+					break;
+				}
+			}
+		}
+		std::vector<ExpandReadSnapshot> captured_reads;
+		ExpandReadCaptureContext capture {
+		    .userdata  = runtime.userdata,
+		    .reader    = runtime.read_specialization_memory,
+		    .reads     = &captured_reads,
+		    .push_read = [](void* target, uint64_t address, std::span<const uint32_t> words) {
+			    static_cast<std::vector<ExpandReadSnapshot>*>(target)->push_back(
+			        {address, {words.begin(), words.end()}});
+		    },
+		};
+		auto capturing_runtime                       = runtime;
+		capturing_runtime.userdata                   = &capture;
+		capturing_runtime.read_specialization_memory = CaptureExpandRead;
+		ShaderRecompiler::RefreshShaderSource(source, capturing_runtime);
+		if (!source.refresh_failed && source.linked) {
+			const auto fn_code = std::span(source.linked->code).subspan(source.code.size());
+			std::erase_if(cache.expand_variants, [&](const ExpandVariant& existing) {
+				return existing.base == runtime.shader_base &&
+				       std::ranges::equal(existing.user_data, runtime.user_data) &&
+				       existing.reads.size() == captured_reads.size() &&
+				       std::ranges::equal(existing.reads, captured_reads, [](const auto& a, const auto& b) {
+					       return a.address == b.address && a.words == b.words;
+				       });
+			});
+			if (cache.expand_variants.size() >= MaxCallVariants) {
+				cache.expand_variants.erase(cache.expand_variants.begin());
+			}
+			cache.expand_variants.push_back({
+			    .base          = runtime.shader_base,
+			    .user_data     = {runtime.user_data.begin(), runtime.user_data.end()},
+			    .reads         = std::move(captured_reads),
+			    .call_words    = source.call_words,
+			    .function_code = {fn_code.begin(), fn_code.end()},
+			});
+		}
+		return;
+	}
+	ShaderRecompiler::RefreshShaderSource(source, runtime);
+	if (!source.refresh_failed && source.linked && source.linked->functions.size() >= source.calls.size()) {
+		const auto&             linked = *source.linked;
+		std::vector<uint64_t>   addresses(source.calls.size());
+		std::vector<ExpandReadSnapshot> functions;
+		functions.reserve(source.calls.size());
+		for (size_t i = 0; i < source.calls.size(); ++i) {
+			addresses[i]         = source.calls[i].address;
+			const auto& function = linked.functions[i];
+			const auto  expected = std::span(linked.code).subspan(function.offset, function.size);
+			functions.push_back({addresses[i], {expected.begin(), expected.end()}});
+		}
+		const auto fn_code = std::span(linked.code).subspan(source.code.size());
+		std::erase_if(cache.linked_variants, [&](const LinkedVariant& existing) {
+			return existing.addresses == addresses;
+		});
+		if (cache.linked_variants.size() >= MaxCallVariants) {
+			cache.linked_variants.erase(cache.linked_variants.begin());
+		}
+		cache.linked_variants.push_back({
+		    .addresses     = std::move(addresses),
+		    .functions     = std::move(functions),
+		    .call_words    = source.call_words,
+		    .function_code = {fn_code.begin(), fn_code.end()},
+		});
+	}
+}
+
 bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime) {
-	const auto revision = call_source->revision;
-	ShaderRecompiler::RefreshShaderSource(*call_source, runtime);
-	resource_plan.source_reads = call_source->reads;
+	if (!call_cache) call_cache = std::make_unique<CallCache>();
+	std::scoped_lock lock(call_cache->mutex);
+	const auto       revision = call_source->revision;
+	RefreshShaderSourceWithCache(*call_source, *call_cache, runtime);
+	if (revision != call_source->revision) {
+		resource_plan.source_reads = call_source->reads;
+	}
 	return revision != call_source->revision;
+}
+
+bool PipelineCache::Program::ValidateCallSourceAhead(const ShaderRecompiler::IR::SrtRuntime& runtime,
+                                                     std::vector<uint32_t>& call_words_out,
+                                                     std::vector<uint32_t>& function_code_out) const {
+	if (!call_source || !call_cache || runtime.read_specialization_memory == nullptr) {
+		return false;
+	}
+	std::unique_lock lock(call_cache->mutex, std::try_to_lock);
+	if (!lock.owns_lock() || !call_source->linked || call_source->refresh_failed) {
+		return false;
+	}
+	const auto& linked = *call_source->linked;
+	if (call_source->expand_calls) {
+		for (auto it = call_cache->expand_variants.rbegin(); it != call_cache->expand_variants.rend(); ++it) {
+			if (it->base == runtime.shader_base && std::ranges::equal(it->user_data, runtime.user_data) &&
+			    ExpandSnapshotsMatch(it->reads, runtime)) {
+				call_words_out    = it->call_words;
+				function_code_out = it->function_code;
+				return true;
+			}
+		}
+		return false;
+	}
+	std::vector<uint32_t> flat;
+	if (!ShaderRecompiler::IR::WalkSrt(call_source->call_targets, runtime, flat, nullptr)) {
+		return false;
+	}
+	std::vector<uint64_t> addresses(call_source->calls.size());
+	for (size_t i = 0; i < call_source->calls.size(); ++i) {
+		uint32_t low = 0, high = 0;
+		if (!ShaderRecompiler::IR::WalkedValue(call_source->call_targets, call_source->calls[i].target[0], low) ||
+		    !ShaderRecompiler::IR::WalkedValue(call_source->call_targets, call_source->calls[i].target[1], high)) {
+			return false;
+		}
+		const auto address = ((uint64_t {high} << 32u) | low) & ~uint64_t {3};
+		if (address == 0u) return false;
+		addresses[i] = address;
+	}
+	bool matches_current = linked.functions.size() >= call_source->calls.size();
+	if (matches_current) {
+		std::vector<uint32_t> scratch;
+		for (size_t i = 0; i < call_source->calls.size(); ++i) {
+			const auto& function = linked.functions[i];
+			const auto  expected = std::span(linked.code).subspan(function.offset, function.size);
+			scratch.resize(function.size);
+			if (!runtime.read_specialization_memory(runtime.userdata, addresses[i], scratch) ||
+			    !std::ranges::equal(expected, scratch)) {
+				matches_current = false;
+				break;
+			}
+		}
+	}
+	if (matches_current) {
+		call_words_out = call_source->call_words;
+		function_code_out.assign(linked.code.begin() + static_cast<ptrdiff_t>(call_source->code.size()),
+		                         linked.code.end());
+		return true;
+	}
+	for (auto it = call_cache->linked_variants.rbegin(); it != call_cache->linked_variants.rend(); ++it) {
+		if (it->addresses == addresses && ExpandSnapshotsMatch(it->functions, runtime)) {
+			call_words_out    = it->call_words;
+			function_code_out = it->function_code;
+			return true;
+		}
+	}
+	return false;
 }
 
 template <bool HasCalls>
@@ -2194,11 +2380,13 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 	}
 	auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
+	std::unique_ptr<Program::CallCache> cold_call_cache;
 	ShaderRecompiler::TranslateResult translated;
 	if (current != nullptr) {
 		if (current->HasCalls()) {
 			if (entry == m_program_cache.end()) {
-				ShaderRecompiler::RefreshShaderSource(*current, runtime);
+				cold_call_cache = std::make_unique<Program::CallCache>();
+				Program::RefreshShaderSourceWithCache(*current, *cold_call_cache, runtime);
 				if (current->refresh_failed) {
 					SkipCallExpansionFailure(params.hash, *current);
 					m_program_cache.emplace(m_lookup_key,
@@ -2221,6 +2409,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		                    : nullptr;
 		entry = m_program_cache.emplace(m_lookup_key, Program {
 		    .call_source   = std::move(retained),
+		    .call_cache    = std::move(cold_call_cache),
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
@@ -3151,7 +3340,6 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		const auto refusal =
 		    entry == m_program_cache.end()                ? AheadRefusal::Compiling
 		    : ahead.stages == ProgramResolution::MaxStages || entry->second.skip_dispatch ? AheadRefusal::Shape
-		    : entry->second.call_source                   ? AheadRefusal::Calls
 		    : std::ranges::any_of(entry->second.modules,
 		                          [](const ShaderModule& module) { return module.info.info.uses_image_heap; })
 		        ? AheadRefusal::ImageHeap
@@ -3185,6 +3373,15 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	runtime.runtime_stride = RuntimeStride(key.stage, params.hash);
 	t_ahead_unread_load = false;
 	t_ahead_unknown_write = false;
+	std::vector<uint32_t> ahead_call_words;
+	std::vector<uint32_t> ahead_function_code;
+	if (program->call_source != nullptr) {
+		if (!program->ValidateCallSourceAhead(runtime, ahead_call_words, ahead_function_code)) {
+			ahead.reads.Fail(AheadRefusal::Calls);
+			return nullptr;
+		}
+		runtime.call_words = ahead_call_words;
+	}
 #if defined(ANYPS5_KYTY)
 	runtime.defer_flat_loads  = true;
 	runtime.note_around_loads = true;
@@ -3213,10 +3410,16 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	}
 	const auto matches = [&](const ShaderModule& candidate) {
 		const auto& layout = candidate.info.bindings;
-		return layout.push_data_start_dword ==
-		           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor,
-		                                                    layout.ShaderDataDwords()) &&
-		       candidate.specialization == specialization;
+		if (layout.push_data_start_dword !=
+		        ShaderRecompiler::IR::PushData::StartFor(push_data_cursor,
+		                                                 layout.ShaderDataDwords()) ||
+		    candidate.specialization != specialization) {
+			return false;
+		}
+		if (program->call_source != nullptr && !std::ranges::equal(candidate.function_code, ahead_function_code)) {
+			return false;
+		}
+		return true;
 	};
 	const ProgramLockMaybe lock(m_program_lock, unlocked);
 	auto&                  modules = program->modules;
@@ -3225,7 +3428,8 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	                    ? modules.begin() + static_cast<std::ptrdiff_t>(last)
 	                    : std::ranges::find_if(modules, matches);
 #if defined(ANYPS5_KYTY)
-	if (module == modules.end() && program->ShareModule(specialization, resources, push_data_cursor, false)) {
+	if (module == modules.end() && program->call_source == nullptr &&
+	    program->ShareModule(specialization, resources, push_data_cursor, false)) {
 		module = modules.end() - 1;
 	}
 	if (module != modules.end() && module->info.info.uses_image_heap) {
@@ -3248,6 +3452,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	}
 #endif
 	if (module == modules.end()) {
+		if (program->call_source != nullptr) {
+			ahead.reads.Fail(AheadRefusal::Calls);
+			return nullptr;
+		}
 #if defined(ANYPS5_KYTY)
 		if (!program->failed_variants.empty() && program->Failed(specialization, push_data_cursor)) {
 			ahead.reads.Fail(AheadRefusal::Variant);

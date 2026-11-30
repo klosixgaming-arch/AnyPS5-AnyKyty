@@ -619,8 +619,32 @@ private:
 	                                    MemoryTelemetry::PipelineAllocator<std::pair<const Key, Value>>>;
 
 	struct Program {
+		static constexpr size_t MaxCallVariants = 16;
+		struct ExpandReadSnapshot {
+			uint64_t              address = 0;
+			std::vector<uint32_t> words;
+		};
+		struct ExpandVariant {
+			uint64_t                        base = 0;
+			std::vector<uint32_t>           user_data;
+			std::vector<ExpandReadSnapshot> reads;
+			std::vector<uint32_t>           call_words;
+			std::vector<uint32_t>           function_code;
+		};
+		struct LinkedVariant {
+			std::vector<uint64_t>           addresses;
+			std::vector<ExpandReadSnapshot> functions;
+			std::vector<uint32_t>           call_words;
+			std::vector<uint32_t>           function_code;
+		};
+		struct CallCache {
+			std::mutex                 mutex;
+			std::vector<ExpandVariant> expand_variants;
+			std::vector<LinkedVariant> linked_variants;
+		};
 		const ShaderModule* GenericModule(uint32_t cursor) const;
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
+		std::unique_ptr<CallCache>                      call_cache;
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
@@ -670,7 +694,14 @@ private:
 #endif
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
+		[[nodiscard]] static bool ExpandSnapshotsMatch(std::span<const ExpandReadSnapshot> reads,
+		                                               const ShaderRecompiler::IR::SrtRuntime& runtime);
+		static void               RefreshShaderSourceWithCache(ShaderRecompiler::ShaderSource& source, CallCache& cache,
+		                                                       const ShaderRecompiler::IR::SrtRuntime& runtime);
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
+		[[nodiscard]] bool ValidateCallSourceAhead(const ShaderRecompiler::IR::SrtRuntime& runtime,
+		                                           std::vector<uint32_t>& call_words_out,
+		                                           std::vector<uint32_t>& function_code_out) const;
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         uint32_t push_data_cursor, bool& failed);
