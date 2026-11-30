@@ -1351,9 +1351,13 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		const auto requested = descriptor.Stride() != 0 ? uint64_t {descriptor.Stride()} * descriptor.NumRecords()
 		                                                : uint64_t {descriptor.NumRecords()};
 		const auto address   = descriptor.Base48();
-		return {address, descriptor.Type() != 0 || address == 0 || requested == 0
-		                     ? 0
-		                     : Libs::LibKernel::Memory::ClampRangeSizeOrZero(address, requested)};
+		if (descriptor.Type() != 0 || requested == 0 || !GuestRange {address, 1}.Valid()) {
+			return {address, 0};
+		}
+		const uint64_t aperture_end = address < GuestLowerEnd ? GuestLowerEnd : GuestExtendedEnd;
+		const uint64_t capped       = std::min(requested, aperture_end - address);
+		const uint64_t clamped      = Libs::LibKernel::Memory::ClampRangeSizeOrZero(address, capped);
+		return {address, GuestRange {address, clamped}.Valid() ? clamped : 0};
 	};
 	const auto specialized = [&](uint32_t st, size_t i, const std::array<uint32_t, 4>& words4) {
 		const auto& resources = pair.programs[st]->info.buffers;

@@ -3862,7 +3862,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			if (size >= (uint64_t {1} << 30u) || descriptor.NumRecords() == UINT32_MAX ||
 			    !GuestRange {address, size}.Valid()) {
 #if defined(ANYPS5_KYTY)
-				if (!Libs::LibKernel::Memory::IsFullyMapped(address, 1)) {
+				if (!GuestRange {address, 1}.Valid() || !Libs::LibKernel::Memory::IsFullyMapped(address, 1)) {
 					if (!NullBufferNoticed(program.shader_hash)) {
 						::Log::WriteToConsoleAndLog(fmt::format(
 						    "Buffer: a V# whose base is outside guest memory is bound as a null buffer "
@@ -3875,7 +3875,19 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 					continue;
 				}
 #endif
+				if (!GuestRange {address, 1}.Valid()) {
+					source = {};
+					continue;
+				}
+				const uint64_t aperture_end = address < GuestLowerEnd ? GuestLowerEnd : GuestExtendedEnd;
+				if (size > aperture_end - address) {
+					size = aperture_end - address;
+				}
 				size = Libs::LibKernel::Memory::ClampRangeSize(address, size);
+				if (size == 0 || !GuestRange {address, size}.Valid()) {
+					source = {};
+					continue;
+				}
 			}
 			if (program.stage == ShaderType::Compute && program.info.uses_dma) {
 				const auto* mirror = m_context.GetBufferCache().GetGuestMirror();
