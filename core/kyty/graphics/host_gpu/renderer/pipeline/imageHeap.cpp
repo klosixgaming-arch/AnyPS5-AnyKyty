@@ -1771,7 +1771,8 @@ bool ImageHeap::ReuseDcc(DccEntry& entry) {
 		if (image.serial != m_elements[entry.last.index].serial || image.info.metadata != desc.info.metadata ||
 		    textures.m_surface_metas.contains(desc.info.metadata.range.address)) return false;
 	}
-	if (!textures.ColorClearSettled(desc)) return false;
+	if (!textures.ColorClearSettled(desc) &&
+	    !textures.ColorClearApplied(entry.last.sole_image, desc)) return false;
 	textures.GetImage(entry.last.sole_image).tick_accessed_last = textures.m_gc_tick;
 	return true;
 }
@@ -1931,6 +1932,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	std::ranges::sort(m_away);
 	m_away.erase(std::ranges::unique(m_away).begin(), m_away.end());
 	auto& textures = m_context.GetTextureCache();
+	Image::Barriers pending;
 	std::erase_if(m_away, [&](const std::pair<uint64_t, ImageId>& away) {
 		auto* image = textures.m_slot_images.try_get(away.second);
 		if (image == nullptr || image->serial != away.first ||
@@ -1941,10 +1943,21 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		    image->binding.force_general) {
 			return false;
 		}
-		image->Transit(image->ReadLayout(), vk::AccessFlagBits2::eShaderRead, std::nullopt,
-		               buffer.Handle());
+		auto barriers = image->GetBarriers(
+		    image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
+		    std::nullopt);
+		if (!barriers.empty()) {
+			pending.insert(pending.end(), barriers.begin(), barriers.end());
+		}
 		return true;
 	});
+	if (!pending.empty()) {
+		buffer.EndRendering();
+		vk::DependencyInfo dependency {};
+		dependency.setImageMemoryBarriers(pending);
+		buffer.Handle().pipelineBarrier2(dependency);
+	}
 	buffer.Handle().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
 }

@@ -143,6 +143,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	    vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eMemoryWrite;
 	if (destination_access & WriteAccess) {
 		write_count++;
+		ContentChanged();
 	}
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;
@@ -276,13 +277,13 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		                ? static_cast<bool>(barrier.srcAccessMask & vk::AccessFlagBits2::eShaderRead)
 		                : barrier.srcAccessMask == vk::AccessFlagBits2::eShaderRead);
 	    })) {
-		HeapChanged();
+		LayoutChanged(true);
 	} else if (state.layout != destination_layout || state.access_mask != destination_access ||
 	           std::ranges::any_of(barriers, [](const vk::ImageMemoryBarrier2& barrier) {
 		           return barrier.oldLayout != barrier.newLayout ||
 		                  barrier.srcAccessMask != barrier.dstAccessMask;
 	           })) {
-		StateChanged();
+		LayoutChanged(false);
 	}
 	state = combined;
 	return barriers;

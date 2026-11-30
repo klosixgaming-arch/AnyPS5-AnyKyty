@@ -178,6 +178,7 @@ public:
 		if (settled) memo = epoch;
 		return settled;
 	}
+	[[nodiscard]] bool ColorClearApplied(ImageId id, const ImageDesc& desc);
 	void NoteMetadataWrite(uint64_t vaddr, uint64_t size) {
 		DropPendingMetaClears(vaddr, size);
 		if (vaddr < m_settled_end.load(std::memory_order_acquire) &&
@@ -233,8 +234,7 @@ private:
 	struct ColorClearMemo {
 		ColorClearKey key {};
 		uint64_t clear_epoch = 0, cpu_epoch = 0, gpu_epoch = 0, mapping = 0, writes = 0;
-		uint64_t viewed_stamp = 0, image_stamp = 0;
-		uint32_t version = 0;
+		uint64_t viewed_stamp = 0, image_stamp = 0, content_version = 0;
 		bool settled = false, sole_image = false, sole_backing = false;
 		std::vector<uint8_t> codes;
 	};

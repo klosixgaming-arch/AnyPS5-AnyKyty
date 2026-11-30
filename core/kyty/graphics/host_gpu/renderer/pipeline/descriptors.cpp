@@ -1560,7 +1560,8 @@ RenderExecutor::ResolveTableElement(TableResolution&                            
 	const auto set_epoch = texture_cache.ImageSetEpoch();
 	const bool settled =
 	    !element.volatile_dcc ||
-	    texture_cache.ColorClearSettled(element.texture.desc, element.clear_memo);
+	    texture_cache.ColorClearSettled(element.texture.desc, element.clear_memo) ||
+	    texture_cache.ColorClearApplied(element.texture.image_id, element.texture.desc);
 	if (!inserted && settled) {
 		if (element.permanent ||
 		    (element.checked_epoch == set_epoch && element.backing_epoch == backing_epoch)) {
@@ -2224,7 +2225,8 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 		auto& resolution = *state.elements[element].resolution;
 		if (resolution.volatile_dcc &&
 		    (state.compute || !DepthTableElement(texture_cache, resolution.texture)) &&
-		    texture_cache.ColorClearSettled(resolution.texture.desc, resolution.clear_memo)) {
+		    (texture_cache.ColorClearSettled(resolution.texture.desc, resolution.clear_memo) ||
+		     texture_cache.ColorClearApplied(resolution.texture.image_id, resolution.texture.desc))) {
 			continue;
 		}
 		prepared.MarkTableElement(state.marks, state.mark_stamp, element);

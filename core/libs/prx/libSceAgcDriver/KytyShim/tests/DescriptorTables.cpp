@@ -641,6 +641,37 @@ void CheckHeapDiscovery(GraphicContext& graphics, uint64_t address, uint64_t byt
 		Check(!ImageHeapTestAccess::CanReuseDcc(heap), "CPU-written DCC clear needs materialization");
 	}
 	heap.Rebind(executor);
+	if (verify) {
+		auto&      textures            = renderer.GetTextureCache();
+		auto&      img                 = textures.GetImage(dcc_image);
+		const auto writes_after_clear  = img.write_count;
+		const auto content_after_clear = img.ContentVersion();
+		const auto ver_after_clear     = textures.ImageVersion(dcc_image);
+		(void)img.GetBarriers(img.ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+		                      vk::PipelineStageFlagBits2::eAllGraphics |
+		                          vk::PipelineStageFlagBits2::eComputeShader,
+		                      std::nullopt);
+		Check(textures.ImageVersion(dcc_image) != ver_after_clear &&
+		          img.ContentVersion() == content_after_clear &&
+		          img.write_count == writes_after_clear,
+		      "read-only layout barrier keeps image content version constant");
+		Check(ImageHeapTestAccess::CanReuseDcc(heap),
+		      "applied DCC clear is reused across read-only layout transitions");
+		heap.Rebind(executor);
+		Check(img.write_count == writes_after_clear,
+		      "applied DCC clear avoids redundant GPU clear on rebind");
+		const auto ver_before_heap_notify = textures.ImageVersion(dcc_image);
+		img.LayoutChanged(true);
+		Check(textures.ImageVersion(dcc_image) != ver_before_heap_notify &&
+		          img.ContentVersion() == content_after_clear,
+		      "LayoutChanged(true) bumps ImageVersion without bumping ContentVersion");
+		(void)img.GetBarriers(img.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+		                      vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+		Check(img.write_count == writes_after_clear + 1u &&
+		          img.ContentVersion() != content_after_clear &&
+		          !ImageHeapTestAccess::CanReuseDcc(heap),
+		      "write barrier bumps ContentVersion and invalidates applied DCC clear");
+	}
 	values[1] = {};
 	heap.BeginDraw();
 	Check(heap.AcquireList({.owner = &values, .root = &root, .values = values}, view), "release the conflicting extent");

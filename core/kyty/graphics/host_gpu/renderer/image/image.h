@@ -229,7 +229,25 @@ public:
 		uint64_t   serial = 0;
 	};
 
+	[[nodiscard]] uint64_t ContentVersion() const noexcept {
+		return content_version.load(std::memory_order_acquire);
+	}
+	void ContentChanged() const noexcept {
+		content_version.fetch_add(1u, std::memory_order_release);
+	}
+	void LayoutChanged(bool notify_heap) const {
+		state_epoch.fetch_add(1u, std::memory_order_relaxed);
+		if (version != nullptr) {
+			change_journal.Push(version_index);
+			version->fetch_add(1u, std::memory_order_release);
+		}
+		if (notify_heap && heap_refs.load(std::memory_order_relaxed) != 0u) {
+			std::scoped_lock lock {heap_mutex};
+			heap_changes.push_back({info.data, serial});
+		}
+	}
 	void StateChanged() const noexcept {
+		ContentChanged();
 		state_epoch.fetch_add(1u, std::memory_order_relaxed);
 		if (version != nullptr) {
 			change_journal.Push(version_index);
@@ -240,11 +258,8 @@ public:
 	static inline ImageChangeJournal    change_journal;
 	[[nodiscard]] static uint64_t       StateEpoch() noexcept { return state_epoch.load(std::memory_order_relaxed); }
 	void HeapChanged() const {
-		StateChanged();
-		if (heap_refs.load(std::memory_order_relaxed) != 0u) {
-			std::scoped_lock lock {heap_mutex};
-			heap_changes.push_back({info.data, serial});
-		}
+		ContentChanged();
+		LayoutChanged(true);
 	}
 
 	static inline std::mutex              heap_mutex;
@@ -286,8 +301,9 @@ public:
 #if defined(ANYPS5_KYTY)
 	std::array<uint64_t, 4> target_frames {};
 #endif
-	std::atomic<uint32_t>* version       = nullptr;
-	uint32_t               version_index = 0;
+	std::atomic<uint32_t>*        version         = nullptr;
+	uint32_t                      version_index   = 0;
+	mutable std::atomic<uint64_t> content_version {0};
 
 private:
 	friend struct ImageTestAccess;
