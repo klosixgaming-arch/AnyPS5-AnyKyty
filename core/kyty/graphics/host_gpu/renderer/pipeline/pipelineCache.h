@@ -1159,6 +1159,7 @@ private:
 	void StartManifestWorkers();
 	bool WantManifestGraphics(const GraphicsPipelineKey& key);
 	bool WantManifestCompute(uint64_t module_id);
+	bool TakeQueuedManifestCompute(uint64_t module_id);
 	[[nodiscard]] bool ManifestStartupLoading() const;
 	bool LoadStartupComputeNow(const ShaderModule& module);
 	void NoteStartupFirstUseLoad();

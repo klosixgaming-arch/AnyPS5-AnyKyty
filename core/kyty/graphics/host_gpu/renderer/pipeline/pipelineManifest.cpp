@@ -385,7 +385,8 @@ struct PipelineCache::ManifestState {
 	struct DeferredCompile {
 		std::function<void(const std::stop_token&)> run;
 		std::function<bool()>                       wanted;
-		bool                                        counted = false;
+		uint64_t                                    compute_module_id = 0;
+		bool                                        counted           = false;
 	};
 	ManifestCompileQueue<DeferredCompile> compile_queue {
 	    ManifestAdmission::PlayingDriverJobs - ManifestAdmission::PromotedDriverJobs, ManifestAdmission::PromotedDriverJobs};
@@ -1083,6 +1084,22 @@ bool PipelineCache::WantManifestCompute(uint64_t module_id) {
 		state.available.notify_all();
 	}
 	return want != ManifestWant::Unknown;
+}
+
+bool PipelineCache::TakeQueuedManifestCompute(uint64_t module_id) {
+	if (m_manifest == nullptr || module_id == 0) return false;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	auto stolen = state.compile_queue.Steal(
+	    [module_id](const ManifestState::DeferredCompile& job) { return job.compute_module_id == module_id; });
+	if (!stolen) return false;
+	state.compute_promotion.End(module_id);
+	if (state.startup && stolen->counted) {
+		++state.startup_done;
+		if (state.startup_wait) state.startup_wait->last_progress = std::chrono::steady_clock::now();
+	}
+	FinishStartupIfIdle();
+	return true;
 }
 
 bool PipelineCache::ManifestStartupLoading() const {
@@ -4376,7 +4393,8 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		state.Defer({.run    = [this, &module, from_assets](const std::stop_token& token) {
 			             CreateManifestComputePipeline(module, from_assets, token, true);
 		             },
-		             .wanted = [&state, id = module.id] { return state.compute_promotion.Wanted(id); }});
+		             .wanted            = [&state, id = module.id] { return state.compute_promotion.Wanted(id); },
+		             .compute_module_id = module.id});
 		return;
 	}
 	{

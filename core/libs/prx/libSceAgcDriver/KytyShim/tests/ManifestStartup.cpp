@@ -404,6 +404,16 @@ void CompileQueueKeepsLoadsAndTitleFirst() {
 	queue.Done();
 	const auto third = queue.Next(false, nobody);
 	Check(third && queue.Take(*third) == 3 && queue.Empty(), "the older compile job runs once a background place frees");
+	queue.Push(10);
+	queue.Push(20);
+	queue.Push(30);
+	const auto running_before = queue.Running();
+	Check(!queue.Steal([](int job) { return job == 99; }).has_value(), "stealing an absent job returns nothing");
+	const auto stolen = queue.Steal([](int job) { return job == 20; });
+	Check(stolen.has_value() && *stolen == 20 && queue.Running() == running_before && queue.Size() == 2u,
+	      "stealing removes the matching queued job without taking a worker slot");
+	Check(queue.Take(*queue.Front()) == 10 && queue.Take(*queue.Front()) == 30 && queue.Empty(),
+	      "remaining queued jobs stay in order after a steal");
 	queue.SetWorkers(4);
 	Check(queue.BackgroundLimit() == 3, "four workers keep one for driver cache loads");
 	queue.SetWorkers(2);

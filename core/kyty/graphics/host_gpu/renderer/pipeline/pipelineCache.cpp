@@ -5411,6 +5411,12 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				m_async_finished.notify_all();
 				break;
 			}
+			if (m_manifest_warm && TakeQueuedManifestCompute(module.id)) {
+				m_async_pending_compute.erase(module.id);
+				ClaimComputePipeline(module.id);
+				m_async_finished.notify_all();
+				break;
+			}
 			if (!stall) {
 #if defined(ANYPS5_KYTY)
 				stall.emplace(*this, "compute-wait", module);

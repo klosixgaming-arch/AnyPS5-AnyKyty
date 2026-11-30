@@ -231,6 +231,18 @@ public:
 		return job;
 	}
 
+	template <class Matches>
+	[[nodiscard]] std::optional<Job> Steal(Matches&& matches) {
+		for (size_t i = 0; i < m_jobs.size(); ++i) {
+			if (matches(m_jobs[i])) {
+				auto job = std::move(m_jobs[i]);
+				m_jobs.erase(m_jobs.begin() + static_cast<std::ptrdiff_t>(i));
+				return job;
+			}
+		}
+		return std::nullopt;
+	}
+
 	void Done() {
 		if (m_running != 0) --m_running;
 	}
