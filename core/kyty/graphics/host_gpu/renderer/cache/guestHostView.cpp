@@ -354,9 +354,12 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 }
 
 void GuestHostView::ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
-                                    std::vector<HoleRun>& holes) {
+                                    std::vector<HoleRun>& holes,
+                                    LibKernel::Memory::PopulatedRunsCursor* cursor_cache) {
 	std::vector<std::pair<uint64_t, uint64_t>> runs;
-	const bool available = LibKernel::Memory::TryGetPopulatedRuns(host, bytes, JoinBytes, runs);
+	const bool available = cursor_cache != nullptr
+	                           ? LibKernel::Memory::TryGetPopulatedRuns(host, bytes, JoinBytes, runs, *cursor_cache)
+	                           : LibKernel::Memory::TryGetPopulatedRuns(host, bytes, JoinBytes, runs);
 	ImportAudit* audit   = nullptr;
 	if (HostImportAuditEnabled()) {
 		audit = available ? &m_populated_import_audit : &m_fallback_import_audit;
@@ -482,6 +485,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 		return (!in_guest || hole.blocks == guest_blocks) && (!in_direct || hole.direct_blocks == direct_blocks);
 	};
 	std::vector<std::pair<uint64_t, Hole>> stale;
+	uint64_t                               holes_version_before = 0;
 	{
 		std::lock_guard lock(m_mutex);
 		m_hole_checks.refreshes++;
@@ -503,6 +507,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 			}
 			stale.emplace_back(*at);
 		}
+		holes_version_before = m_holes_version;
 		m_hole_checks.checked += stale.size();
 		if (counted && stale.empty()) {
 			m_quiet = {.begin   = vaddr,
@@ -514,6 +519,9 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	if (stale.empty()) return;
+	std::sort(stale.begin(), stale.end(),
+	          [](const auto& a, const auto& b) { return a.second.host < b.second.host; });
+	LibKernel::Memory::PopulatedRunsCursor cursor_cache;
 	std::vector<Imported>                  made;
 	std::vector<HoleRun>                   holes;
 	std::vector<std::pair<uint64_t, Hole>> written;
@@ -522,7 +530,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 		const auto& [guest, hole] = entry;
 		const auto made_before    = made.size();
 		const auto holes_before   = holes.size();
-		ImportPopulated(hole.host, guest, hole.end - guest, made, holes);
+		ImportPopulated(hole.host, guest, hole.end - guest, made, holes, &cursor_cache);
 		if (made.size() == made_before && holes.size() == holes_before + 1 && holes.back().guest == guest && holes.back().end == hole.end) {
 			holes.pop_back();
 			unchanged.push_back(entry);
@@ -542,6 +550,14 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 		}
 		for (const auto& [guest, hole]: written) DropHolesLocked(guest, hole.end);
 		KeepHolesLocked(holes, guest_blocks, direct_blocks, epoch);
+		if (counted && written.empty() && made.empty() && m_holes_version == holes_version_before) {
+			m_quiet = {.begin   = vaddr,
+			           .end     = end,
+			           .guest   = guest_blocks,
+			           .direct  = direct_blocks,
+			           .epoch   = epoch,
+			           .version = m_holes_version};
+		}
 		if (!made.empty()) {
 			m_arrivals.insert(m_arrivals.end(), made.begin(), made.end());
 			m_arrived.store(true, std::memory_order_release);

@@ -140,7 +140,15 @@ bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t
 [[nodiscard]] bool GuestViewRange(const uint8_t** base, uint64_t* guest_bytes, uint64_t* view_bytes);
 bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
+struct PopulatedRunsCursor {
+	uint64_t guest_empty_begin  = 0;
+	uint64_t guest_empty_end    = 0;
+	uint64_t direct_empty_begin = 0;
+	uint64_t direct_empty_end   = 0;
+};
 bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs);
+bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs,
+                         PopulatedRunsCursor& cursor_cache);
 bool TryGetZeroRuns(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& runs);
 [[nodiscard]] uint64_t BackingFileBlocks();
 [[nodiscard]] bool     TryGetBackingFileBlocks(uint64_t& guest, uint64_t& direct);

@@ -16,6 +16,10 @@
 #include <utility>
 #include <vector>
 
+namespace Libs::LibKernel::Memory {
+struct PopulatedRunsCursor;
+}
+
 namespace Libs::Graphics {
 
 struct GraphicContext;
@@ -164,7 +168,8 @@ private:
 	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
 	                             ImportAudit* audit = nullptr);
 	void               ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
-	                                   std::vector<HoleRun>& holes);
+	                                   std::vector<HoleRun>& holes,
+	                                   LibKernel::Memory::PopulatedRunsCursor* cursor_cache = nullptr);
 	void               ReportImportAudit(bool final = false);
 	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
 	                                   uint64_t epoch);

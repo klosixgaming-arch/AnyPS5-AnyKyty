@@ -1049,12 +1049,14 @@ bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::p
 	return true;
 }
 
-bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs,
+                         PopulatedRunsCursor& cursor_cache) {
 	runs.clear();
 #ifdef _WIN32
 	static_cast<void>(host);
 	static_cast<void>(size);
 	static_cast<void>(join);
+	static_cast<void>(cursor_cache);
 	return false;
 #else
 	const auto& state = State();
@@ -1067,13 +1069,28 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 		const auto file = guest ? state.guest_file : state.direct_file;
 		const auto file_start = guest ? 0 : state.guest_bytes;
 		const auto file_stop = guest ? std::min(end, state.guest_bytes) : end;
+		auto&      empty_begin = guest ? cursor_cache.guest_empty_begin : cursor_cache.direct_empty_begin;
+		auto&      empty_end   = guest ? cursor_cache.guest_empty_end : cursor_cache.direct_empty_end;
 		const auto seek = [&](uint64_t at, uint64_t& data) {
+			if (at >= empty_begin && at < empty_end) {
+				data = empty_end == UINT64_MAX ? PopulatedRuns::None : empty_end;
+				return true;
+			}
 			const auto found = ::lseek(file, static_cast<off_t>(at - file_start), SEEK_DATA);
 			if (found < 0) {
 				data = PopulatedRuns::None;
-				return errno == ENXIO;
+				if (errno == ENXIO) {
+					empty_begin = at;
+					empty_end   = UINT64_MAX;
+					return true;
+				}
+				return false;
 			}
 			data = file_start + static_cast<uint64_t>(found);
+			if (data > at) {
+				empty_begin = at;
+				empty_end   = data;
+			}
 			return true;
 		};
 		if (!PopulatedRuns::Append(seek, PageSize, join, offset, end, cursor, file_stop, runs)) return false;
@@ -1081,6 +1098,11 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 	}
 	return true;
 #endif
+}
+
+bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+	PopulatedRunsCursor cursor_cache;
+	return TryGetPopulatedRuns(host, size, join, runs, cursor_cache);
 }
 
 bool TryGetZeroRuns(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
