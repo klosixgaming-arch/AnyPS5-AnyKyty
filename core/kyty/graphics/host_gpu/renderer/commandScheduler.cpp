@@ -393,9 +393,11 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
 }
 
 void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
-                                       uint64_t size, uint64_t value, LabelProducer producer) {
+                                       uint64_t size, uint64_t value, LabelProducer producer,
+                                       bool gpu_ordered) {
 	EXIT_IF(size != sizeof(uint32_t) && size != sizeof(uint64_t));
-	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, value, true, producer));
+	QueuePriorityOperation(
+	    TrackGuestOperation(std::move(operation), address, size, value, true, producer, {}, gpu_ordered));
 }
 
 void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
@@ -492,7 +494,8 @@ void CommandScheduler::DrainFlipCompletions() {
 Common::UniqueFunction<void>
 CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, uint64_t address,
                                       uint64_t size, std::optional<uint64_t> label, bool priority,
-                                      LabelProducer producer, std::span<const uint32_t> words) {
+                                      LabelProducer producer, std::span<const uint32_t> words,
+                                      bool gpu_ordered) {
 	EXIT_IF(!operation);
 	uint64_t id = 0;
 	{
@@ -500,7 +503,10 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, 
 		id = ++m_next_guest_write;
 		m_guest_writes.push_back(
 		    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
-		     label, priority, producer, words});
+		     label, priority, producer, words, gpu_ordered});
+		if (gpu_ordered) {
+			m_gpu_ordered_labels.fetch_add(1, std::memory_order_release);
+		}
 	}
 	return [this, id, operation = std::move(operation)]() mutable {
 		operation();
@@ -508,9 +514,27 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, 
 		const auto it = std::find_if(m_guest_writes.begin(), m_guest_writes.end(),
 		                             [id](const GuestWrite& write) { return write.id == id; });
 		EXIT_IF(it == m_guest_writes.end());
+		if (it->gpu_ordered) {
+			m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+		}
 		m_guest_writes.erase(it);
 		m_guest_writes_changed.notify_all();
 	};
+}
+
+void CommandScheduler::InvalidateGpuOrderedLabels(uint64_t address, uint64_t size) {
+	if (size == 0 || !HasGpuOrderedLabels()) {
+		return;
+	}
+	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	Common::ScopedLock lock(m_guest_writes_mutex);
+	for (auto& entry: m_guest_writes) {
+		if (entry.gpu_ordered && entry.begin < end && address < entry.end) {
+			entry.gpu_ordered = false;
+			entry.label.reset();
+			m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+		}
+	}
 }
 
 Common::UniqueFunction<void>
@@ -610,7 +634,7 @@ std::optional<CommandScheduler::PendingLabel> CommandScheduler::FindPendingLabel
 		uint64_t value = 0;
 		const void* data = it->label ? static_cast<const void*>(&*it->label) : it->words.data();
 		std::memcpy(&value, static_cast<const uint8_t*>(data) + (address - it->begin), size);
-		result = PendingLabel {it->tick, value, it->producer};
+		result = PendingLabel {it->tick, value, it->producer, it->gpu_ordered};
 	}
 	return result;
 }

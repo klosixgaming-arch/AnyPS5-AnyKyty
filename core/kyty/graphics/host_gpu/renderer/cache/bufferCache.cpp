@@ -2542,7 +2542,9 @@ void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
 		const auto word_address = it->first;
 		m_wait_labels.erase(it);
 		if (const auto label = m_scheduler.FindPendingLabel(word_address, sizeof(uint32_t))) {
-			WriteWaitLabel(word_address, static_cast<uint32_t>(label->value));
+			if (!label->gpu_ordered) {
+				WriteWaitLabel(word_address, static_cast<uint32_t>(label->value));
+			}
 		} else if (const auto tick = m_scheduler.PendingGuestTick(word_address, sizeof(uint32_t)); tick != 0) {
 			KYTY_FRAME_STAGE(Label);
 			if (tick == m_scheduler.CurrentTick()) {
@@ -2553,16 +2555,38 @@ void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
 	}
 }
 
-void BufferCache::WriteWaitLabel(uint64_t address, uint32_t value) {
-	constexpr auto bytes = sizeof(value);
-	m_scheduler.Context().CollectHotPageWrites(address, bytes);
-	m_texture_cache.InvalidateMemoryFromGPU(address, bytes);
-	const auto [buffer, offset] = ObtainSynchronizedRange(address, bytes, true, true);
+void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t size) {
+	m_scheduler.Context().CollectHotPageWrites(address, size);
+	m_texture_cache.InvalidateMemoryFromGPU(address, size);
+	const auto [buffer, offset] = ObtainSynchronizedRange(address, size, true, true);
 	if (m_upload_batching) FlushUploadBatch();
-	m_texture_cache.ProtectPendingImageWriteBacks(address, bytes);
-	const auto source_offset = StreamUpload(&value, bytes, sizeof(uint32_t));
-	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, bytes);
-	m_texture_cache.ApplyPartialBufferCopy(address, bytes, *buffer, offset);
+	m_texture_cache.ProtectPendingImageWriteBacks(address, size);
+	const auto source_offset = StreamUpload(data, size, sizeof(uint32_t));
+	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, size);
+	m_texture_cache.ApplyPartialBufferCopy(address, size, *buffer, offset);
+}
+
+void BufferCache::InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size) {
+	if (m_scheduler.HasGpuOrderedLabels()) {
+		m_scheduler.InvalidateGpuOrderedLabels(vaddr, size);
+	}
+}
+
+void BufferCache::WriteWaitLabel(uint64_t address, uint32_t value) {
+	WriteStreamLabel(address, &value, sizeof(value));
+}
+
+bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t size) {
+	if (data == nullptr || (size != sizeof(uint32_t) && size != sizeof(uint64_t)) ||
+	    (address & 3u) != 0 || !GuestRange {address, size}.Valid() ||
+	    m_storage == nullptr || m_guest_mirror == nullptr || !Holds(address, size) ||
+	    (m_texture_cache.MayHoldImages(address, size) &&
+	     m_texture_cache.IsRegionRegistered(address, size)) ||
+	    (!m_inflight_readbacks.empty() && InFlightReadbackTick(address, address + size) != 0)) {
+		return false;
+	}
+	WriteStreamLabel(address, data, size);
+	return true;
 }
 
 void BufferCache::CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask,

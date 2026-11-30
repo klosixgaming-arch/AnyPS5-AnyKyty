@@ -197,6 +197,7 @@ public:
 	static void NoteReplayAfterReadback(bool replayed) noexcept;
 	void        WaitReadbackRelease();
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size);
+	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);
 	}
@@ -404,8 +405,11 @@ private:
 	void FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size);
 	void WaitReadbackQueueCopies();
 	void DrainHostCopies();
+	void WriteStreamLabel(uint64_t address, const void* data, uint64_t size);
 	void WriteWaitLabel(uint64_t address, uint32_t value);
+	void InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size);
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
+		InvalidateGpuOrderedLabels(vaddr, size);
 		if (!m_wait_labels.empty()) {
 			m_wait_labels.erase(m_wait_labels.lower_bound(vaddr & ~uint64_t {3}),
 			                    m_wait_labels.lower_bound(vaddr + size));

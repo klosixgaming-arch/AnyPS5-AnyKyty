@@ -516,6 +516,131 @@ extern "C" int RunKytyCpuKickTest() {
 	return RunProbe("kyty_shim_cross_queue_cpu_kick", ProbeCpuKick);
 }
 
+const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
+	constexpr uint64_t Block = 0x10000;
+	constexpr uint64_t Mapped = 2 * Block;
+	constexpr int CpuReadWrite = 0x03;
+	constexpr uint32_t FillPattern = 0xaaaa5555u;
+	constexpr uint32_t OverwritePattern = 0xdeadbeefu;
+	constexpr uint32_t Value32 = 0x11223344u;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, Mapped, CpuReadWrite, 0) == 0 && guest != nullptr,
+	        "could not map guest test memory");
+	const auto raw = reinterpret_cast<uint64_t>(guest);
+	const auto block = (raw + Block - 1) / Block * Block;
+	const auto label32 = block;
+	const auto label64 = block + 8;
+	const auto label_overwritten = block + 32;
+	const char* failure = nullptr;
+
+	{
+		RenderContext renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		CommandProcessor consumer(renderer, 0x20);
+		producer.Reset();
+		consumer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		auto& buffers = renderer.GetBufferCache();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+		uint64_t dummy = ReleaseValue;
+		Require(!buffers.WriteGpuLabel(block, nullptr, sizeof(uint32_t)), "WriteGpuLabel accepted null data");
+		Require(!buffers.WriteGpuLabel(block, &dummy, 0), "WriteGpuLabel accepted zero size");
+		Require(!buffers.WriteGpuLabel(block, &dummy, 12), "WriteGpuLabel accepted unsupported size");
+		Require(!buffers.WriteGpuLabel(block + 2, &dummy, sizeof(uint32_t)),
+		        "WriteGpuLabel accepted unaligned address");
+		Require(!buffers.WriteGpuLabel(0, &dummy, sizeof(uint32_t)), "WriteGpuLabel accepted null address");
+		Require(!buffers.WriteGpuLabel(block, &dummy, sizeof(uint32_t)),
+		        "WriteGpuLabel accepted an unowned range");
+
+		TimelineGate gate(graphics.device);
+		(void)buffers.ObtainRange(block, 64, true, true);
+		buffers.FillBuffer(block, 64, FillPattern, false);
+
+		const auto tick_before = scheduler.CurrentTick();
+		producer.ReleaseMem(1, 0, reinterpret_cast<void*>(label32), Value32, 0, false);
+		Require(scheduler.CurrentTick() == tick_before, "32-bit RELEASE_MEM drained the command buffer");
+		producer.ReleaseMem(2, 0, reinterpret_cast<void*>(label64), ReleaseValue, 0, false);
+		Require(scheduler.CurrentTick() == tick_before, "64-bit RELEASE_MEM drained the command buffer");
+		producer.ReleaseMem(1, 0, reinterpret_cast<void*>(label_overwritten), Value32, 0, false);
+		Require(scheduler.CurrentTick() == tick_before, "overwritten RELEASE_MEM drained the command buffer");
+		Require(scheduler.FindPendingLabel(label_overwritten, sizeof(Value32)).has_value(),
+		        "overwritten slot did not record GPU-ordered pending label before FillBuffer");
+		buffers.FillBuffer(label_overwritten, sizeof(OverwritePattern), OverwritePattern, false);
+		Require(!scheduler.FindPendingLabel(label_overwritten, sizeof(OverwritePattern)).has_value(),
+		        "intervening GPU write did not invalidate pending GPU-ordered label");
+
+		const auto pending32 = scheduler.FindPendingLabel(label32, sizeof(Value32));
+		const auto pending64 = scheduler.FindPendingLabel(label64, sizeof(ReleaseValue));
+		Require(pending32.has_value() && pending32->value == Value32 && pending32->gpu_ordered,
+		        "32-bit GPU-ordered label did not record pending metadata");
+		Require(pending64.has_value() && pending64->value == ReleaseValue && pending64->gpu_ordered,
+		        "64-bit GPU-ordered label did not record pending metadata");
+		Require(buffers.HasGpuDirtyBytes(label32, sizeof(Value32)) &&
+		            buffers.HasGpuDirtyBytes(label64, sizeof(ReleaseValue)),
+		        "GPU-ordered RELEASE_MEM unexpectedly cleared dirty cache tracking");
+
+		const auto [src_buf, src_offset] = buffers.ObtainRange(block, 64, false, false);
+		Buffer download(graphics, scheduler, MemoryUsage::Download, 0,
+		                vk::BufferUsageFlagBits::eTransferDst, 64);
+		download.CopyFrom(scheduler.Current(), *src_buf, src_offset, 0, 64);
+
+		SubmitInfo submission;
+		submission.AddWait(gate.Handle(), ProducerSignal);
+		scheduler.Flush(submission);
+
+		constexpr uint32_t MemEqual = 0x13;
+		const std::array<uint32_t, 9> wait {
+		    KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0), MemEqual,
+		    static_cast<uint32_t>(label64), static_cast<uint32_t>(label64 >> 32u),
+		    static_cast<uint32_t>(ReleaseValue), static_cast<uint32_t>(ReleaseValue >> 32u),
+		    UINT32_MAX, UINT32_MAX, 0};
+		Pm4Execution waiting;
+		const auto before = consumer.Process(waiting, wait);
+
+		gate.Signal(ProducerSignal);
+		WaitForTick(scheduler, tick_before);
+		scheduler.WaitPriorityOperations(tick_before);
+
+		download.Invalidate(0, 64);
+		uint32_t got32 = 0;
+		uint64_t got64 = 0;
+		uint32_t got_tail = 0;
+		uint32_t got_overwritten = 0;
+		std::memcpy(&got32, download.Mapped().data(), sizeof(got32));
+		std::memcpy(&got64, download.Mapped().data() + 8, sizeof(got64));
+		std::memcpy(&got_tail, download.Mapped().data() + 16, sizeof(got_tail));
+		std::memcpy(&got_overwritten, download.Mapped().data() + 32, sizeof(got_overwritten));
+		Require(got32 == Value32, "GPU buffer missed the 32-bit GPU-ordered label");
+		Require(got64 == ReleaseValue, "GPU buffer missed the 64-bit GPU-ordered label");
+		Require(got_tail == FillPattern, "GPU-ordered label overwrote adjacent GPU data");
+		Require(got_overwritten == OverwritePattern, "GPU buffer missed the intervening GPU write over label");
+		if (before != Pm4ProcessResult::Blocked) {
+			failure = "WAIT_REG_MEM passed before the gated GPU-ordered label completed";
+		} else {
+			const auto compare_tick = scheduler.CurrentTick();
+			const auto after_first = consumer.Process(waiting, {});
+			if (after_first == Pm4ProcessResult::Blocked) {
+				WaitForTick(scheduler, compare_tick);
+				if (consumer.Process(waiting, {}) != Pm4ProcessResult::Complete) {
+					failure = "WAIT_REG_MEM stayed blocked after the GPU-ordered label compare completed";
+				}
+			} else if (after_first != Pm4ProcessResult::Complete) {
+				failure = "WAIT_REG_MEM failed unexpectedly after the GPU-ordered label completed";
+			}
+		}
+		BufferCacheTestAccess::DiscardGpuWrites(buffers, block, 64);
+		scheduler.Finish();
+	}
+
+	Require(sceKernelMunmap(raw, Mapped) == 0, "could not unmap the guest test memory");
+	return failure;
+}
+
+extern "C" int RunKytyGpuOrderedReleaseMemTest() {
+	return RunProbe("kyty_shim_gpu_ordered_release_mem", ProbeGpuOrderedReleaseMem);
+}
+
 extern "C" int RunKytyGuestCpuReadTest() {
 	return RunProbe("kyty_shim_cross_queue_label_guest_cpu_read", ProbeGuestCpuRead);
 }

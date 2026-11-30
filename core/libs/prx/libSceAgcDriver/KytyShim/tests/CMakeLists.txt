@@ -243,6 +243,11 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test(NAME kyty_shim_renderer_shutdown COMMAND kyty_shim_cross_queue_label_order_tests renderer-shutdown)
     set_tests_properties(kyty_shim_renderer_shutdown PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_renderer_shutdown: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_gpu_ordered_release_mem
+             COMMAND kyty_shim_cross_queue_label_order_tests gpu-ordered-release-mem)
+    set_tests_properties(kyty_shim_gpu_ordered_release_mem PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            LABELS "cross_queue_order"
+            PASS_REGULAR_EXPRESSION "kyty_shim_gpu_ordered_release_mem: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)

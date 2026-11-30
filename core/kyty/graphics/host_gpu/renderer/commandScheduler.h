@@ -69,15 +69,21 @@ public:
 	                            uint64_t size = UINT64_MAX);
 	enum class LabelProducer : uint8_t { ReleaseMem, WriteData, DmaData };
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address, uint64_t size,
-	                     uint64_t value, LabelProducer producer = LabelProducer::ReleaseMem);
+	                     uint64_t value, LabelProducer producer = LabelProducer::ReleaseMem,
+	                     bool gpu_ordered = false);
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
 	                     std::span<const uint32_t> words, LabelProducer producer);
 	struct PendingLabel {
-		uint64_t tick;
-		uint64_t value;
+		uint64_t      tick;
+		uint64_t      value;
 		LabelProducer producer;
+		bool          gpu_ordered = false;
 	};
 	[[nodiscard]] std::optional<PendingLabel> FindPendingLabel(uint64_t address, uint32_t size);
+	[[nodiscard]] bool HasGpuOrderedLabels() const noexcept {
+		return m_gpu_ordered_labels.load(std::memory_order_acquire) != 0;
+	}
+	void InvalidateGpuOrderedLabels(uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t OldestPriorityTick();
 	[[nodiscard]] bool PriorityOperationsPendingThrough(uint64_t tick);
 	void DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
@@ -123,7 +129,8 @@ private:
 	                                                 std::optional<uint64_t> label = std::nullopt,
 	                                                 bool priority = false,
 	                                                 LabelProducer producer = LabelProducer::ReleaseMem,
-	                                                 std::span<const uint32_t> words = {});
+	                                                 std::span<const uint32_t> words = {},
+	                                                 bool gpu_ordered = false);
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&&                     operation,
 	                                                 const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 
@@ -218,6 +225,7 @@ private:
 		bool priority = false;
 		LabelProducer producer = LabelProducer::ReleaseMem;
 		std::span<const uint32_t> words {};
+		bool gpu_ordered = false;
 	};
 	Common::AnnotatedMutex       m_guest_writes_mutex;
 	std::condition_variable      m_guest_writes_changed;
@@ -245,6 +253,7 @@ private:
 	std::atomic<uint32_t> m_submit_stage {0};
 	std::atomic<uint64_t> m_submit_tick {0};
 	std::atomic<uint64_t> m_submit_since {0};
+	std::atomic<uint32_t> m_gpu_ordered_labels {0};
 	std::jthread m_recording_thread;
 };
 
