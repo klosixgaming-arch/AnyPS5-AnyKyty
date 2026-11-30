@@ -529,7 +529,8 @@ private:
 	[[nodiscard]] TableBindingState::RingSet* AcquireTableRingSet(TableBindingState& state, vk::DescriptorSetLayout layout,
 	                                                              uint64_t signature, uint64_t placement,
 	                                                              TableBindingState::RingOutcome* outcome = nullptr);
-	void ReclaimIdleRingBytes(const TableBindingState* exclude, size_t target_bytes);
+	void ReclaimIdleRingBytes(const TableBindingState* current_state, uint64_t current_signature,
+	                          uint64_t current_placement, size_t target_bytes);
 	std::vector<TableResolution*> m_fixed_resolutions;
 	[[nodiscard]] uint64_t FixedTableKey(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot);

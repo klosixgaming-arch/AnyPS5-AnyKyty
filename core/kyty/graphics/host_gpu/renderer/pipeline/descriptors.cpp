@@ -1554,6 +1554,10 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 		return;
 	}
 	stats.idle_logged = taken.prepared == 0;
+	size_t max_ring   = 0;
+	for (const auto& [program, state]: m_table_states) {
+		max_ring = std::max(max_ring, state.ring.size());
+	}
 	::Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-tables] summary of the last {:.0f} s: {} of {} binding preparations had image tables; {} reused "
 	    "their table state, {} rebuilt it ({} without a finished state, {} after a table entry it used was "
@@ -1564,7 +1568,7 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    "{} shader bindings retained with {} slots ({:.1f} MiB of a {} MiB ceiling), {} bindings retired; {} reused "
 	    "tables rebound over {} elements, "
 	    "{} elements checked, {} full scans; ring: inflight={} clean={} patched={} expired={} alloc={} evicted={} "
-	    "ring_transient={} copied_slots={}; watch_visits: pending={} untracked={} img={} elem={} bound={}; "
+	    "ring_transient={} copied_slots={} max_ring={}; watch_visits: pending={} untracked={} img={} elem={} bound={}; "
 	    "pending_stay: depth={} storage={} target={} view={} layout={} other={}; "
 	    "rebind_depth=(dc={} sc={} di={} sp={}) view_why=(htile={} unreg={} dirty={} state={})\n",
 	    seconds, taken.prepared, taken.bindings, taken.reused, taken.prepared - taken.reused, taken.unfinished,
@@ -1575,7 +1579,7 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u), TableStateBudgetBytes >> 20u,
 	    taken.retired_bindings, taken.rebinds, taken.elements, taken.candidates, taken.full_scans,
 	    taken.ring_reused_inflight, taken.ring_reused_clean, taken.ring_patched, taken.ring_log_expired,
-	    taken.ring_cold_alloc, taken.ring_evicted, taken.ring_transient, taken.copy_descriptors,
+	    taken.ring_cold_alloc, taken.ring_evicted, taken.ring_transient, taken.copy_descriptors, max_ring,
 	    taken.cand_pending, taken.cand_untracked, taken.cand_img_journal, taken.cand_elem_journal, taken.cand_bound,
 	    taken.pending_depth, taken.pending_storage, taken.pending_target, taken.pending_view, taken.pending_layout,
 	    taken.pending_other, taken.pending_rebind_dc, taken.pending_rebind_sc, taken.pending_rebind_di,
@@ -4490,7 +4494,8 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 	}
 }
 
-void RenderExecutor::ReclaimIdleRingBytes(const TableBindingState* exclude, size_t target_bytes) {
+void RenderExecutor::ReclaimIdleRingBytes(const TableBindingState* current_state, uint64_t current_signature,
+                                          uint64_t current_placement, size_t target_bytes) {
 	auto&        semaphore   = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto&        heap        = m_context.GetDescriptorHeap();
 	size_t       freed_total = 0;
@@ -4505,17 +4510,29 @@ void RenderExecutor::ReclaimIdleRingBytes(const TableBindingState* exclude, size
 			size_t             best_idx     = 0;
 			uint64_t           best_prepare = UINT64_MAX;
 			for (auto& [program, other]: m_table_states) {
-				if (&other == exclude || other.ring.empty()) {
+				if (other.ring.empty()) {
 					continue;
 				}
-				const uint64_t stale_prep =
+				const bool     is_current_state = (&other == current_state);
+				const uint64_t state_stale_prep =
 				    m_table_prepare_stamp >= other.last_prepared ? m_table_prepare_stamp - other.last_prepared : 0u;
-				if (pass == 1 && stale_prep <= 16u) {
+				if (!is_current_state && pass == 1 && state_stale_prep <= 16u) {
 					continue;
 				}
 				for (size_t i = 0; i < other.ring.size(); ++i) {
 					const auto& entry = other.ring[i];
 					if (!semaphore.IsFree(entry.tick)) {
+						continue;
+					}
+					if (is_current_state && entry.signature == current_signature &&
+					    entry.placement == current_placement) {
+						continue;
+					}
+					const uint64_t entry_stale_prep = m_table_prepare_stamp >= entry.last_used_prepare
+					                                      ? m_table_prepare_stamp - entry.last_used_prepare
+					                                      : 0u;
+					const uint64_t stale_prep = is_current_state ? entry_stale_prep : state_stale_prep;
+					if (pass == 1 && stale_prep <= 16u) {
 						continue;
 					}
 					if (pass == 0 && stale_prep <= 128u) {
@@ -4555,10 +4572,10 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
                                                                                uint64_t signature, uint64_t placement,
                                                                                TableBindingState::RingOutcome* outcome) {
 	const auto ring_limits = [](size_t bytes) noexcept -> std::pair<size_t, size_t> {
-		if (bytes < TableStateBudgetBytes * 3 / 4) return {size_t {128}, size_t {96}};
-		if (bytes < TableStateBudgetBytes * 7 / 8) return {size_t {96}, size_t {72}};
-		if (bytes < TableStateBudgetBytes * 15 / 16) return {size_t {64}, size_t {48}};
-		return {size_t {32}, size_t {24}};
+		if (bytes < TableStateBudgetBytes * 3 / 4) return {size_t {512}, size_t {96}};
+		if (bytes < TableStateBudgetBytes * 7 / 8) return {size_t {384}, size_t {64}};
+		if (bytes < TableStateBudgetBytes * 15 / 16) return {size_t {256}, size_t {48}};
+		return {size_t {128}, size_t {24}};
 	};
 	auto [ring_limit, placement_limit] = ring_limits(m_table_state_bytes);
 	auto&                       semaphore    = m_context.GetCommandScheduler().GetMasterSemaphore();
@@ -4598,7 +4615,7 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 	const size_t   needed_bytes       = layout_descriptors * PersistentDescriptorBytes;
 	if (m_table_state_bytes + needed_bytes >= TableStateBudgetBytes * 15 / 16 &&
 	    ((state.ring.size() < ring_limit && placement_count < placement_limit) || placement_count == 0u)) {
-		ReclaimIdleRingBytes(&state, needed_bytes);
+		ReclaimIdleRingBytes(&state, signature, placement, needed_bytes);
 		const auto updated = ring_limits(m_table_state_bytes);
 		ring_limit         = updated.first;
 		placement_limit    = updated.second;
@@ -4622,7 +4639,8 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 	TableBindingState::RingSet* same_sole  = nullptr;
 	TableBindingState::RingSet* other_sole = nullptr;
 	const auto                  pick_older = [](TableBindingState::RingSet*& slot, TableBindingState::RingSet& entry) {
-		if (slot == nullptr || entry.tick < slot->tick) {
+		if (slot == nullptr || entry.last_used_prepare < slot->last_used_prepare ||
+		    (entry.last_used_prepare == slot->last_used_prepare && entry.tick < slot->tick)) {
 			slot = &entry;
 		}
 	};
