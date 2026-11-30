@@ -151,6 +151,7 @@ private:
 	struct DccEntry {
 		Discovery               last;
 		TextureCache::ImageDesc desc;
+		uint64_t                clear_memo = 0;
 	};
 
 	struct Readback {
@@ -399,7 +400,16 @@ private:
 	std::vector<uint32_t>                                               m_released;
 	std::vector<Discovery>                                              m_held;
 	std::vector<uint32_t>                                               m_declined;
-	std::vector<DccEntry>                                               m_dcc;
+	std::vector<DccEntry>                                               m_dcc_active;
+	std::vector<DccEntry>                                               m_dcc_settled;
+	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
+	bool                                                                m_dcc_settled_dirty         = false;
+	uint64_t                                                            m_dcc_settled_image_epoch   = 0;
+	uint64_t                                                            m_dcc_settled_mapping_epoch = 0;
+	uint64_t                                                            m_dcc_settled_backing_epoch = 0;
+	uint64_t                                                            m_dcc_settled_clear_epoch   = 0;
+	uint64_t                                                            m_dcc_settled_meta_epoch    = 0;
+	uint64_t                                                            m_dcc_settled_gc_tick       = 0;
 	std::vector<uint32_t>                                               m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
 	uint64_t                                                            m_held_serial = 0;

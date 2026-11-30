@@ -1,0 +1,138 @@
+#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_SETTLEDMETADATA_H_
+#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_SETTLEDMETADATA_H_
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <mutex>
+
+namespace Libs::Graphics {
+
+class SettledMetadataTracker {
+public:
+	static constexpr size_t   DefaultMaxRanges = 65536;
+	static constexpr uint32_t GranuleBits      = 16;
+	static constexpr size_t   GranuleWords     = 256;
+	static constexpr size_t   GranuleBitCount  = GranuleWords * 64u;
+	static constexpr uint64_t GranuleMask      = GranuleBitCount - 1u;
+
+	explicit SettledMetadataTracker(size_t max_ranges = DefaultMaxRanges) noexcept
+	    : m_max_ranges(std::max<size_t>(max_ranges, 1u)) {}
+
+	[[nodiscard]] uint64_t Epoch() const noexcept { return m_epoch.load(std::memory_order_acquire); }
+
+	[[nodiscard]] bool MaybeSettled(uint64_t vaddr, uint64_t size) const noexcept {
+		if (size == 0) return false;
+		const uint64_t end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+		if (vaddr >= m_end.load(std::memory_order_acquire) || end <= m_begin.load(std::memory_order_acquire)) {
+			return false;
+		}
+		const auto first = vaddr >> GranuleBits;
+		const auto last  = (end - 1u) >> GranuleBits;
+		if (last - first >= GranuleWords) return true;
+		for (auto granule = first; granule <= last; ++granule) {
+			const auto bit = granule & GranuleMask;
+			if (((m_granules[bit >> 6u].load(std::memory_order_acquire) >> (bit & 63u)) & 1u) != 0) return true;
+		}
+		return false;
+	}
+
+	void Note(uint64_t address, uint64_t size) {
+		if (size == 0) return;
+		const uint64_t begin = address;
+		const uint64_t end   = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+		if (end <= begin) return;
+
+		std::scoped_lock lock {m_lock};
+		auto             it           = m_ranges.upper_bound(begin);
+		uint64_t         merged_begin = begin;
+		uint64_t         merged_end   = end;
+		if (it != m_ranges.begin()) {
+			const auto prev = std::prev(it);
+			if (prev->second >= end) return;
+			if (prev->second >= begin) {
+				merged_begin = prev->first;
+				merged_end   = std::max(prev->second, end);
+				it           = prev;
+			}
+		}
+		if (m_ranges.size() >= m_max_ranges) {
+			m_ranges.clear();
+			m_begin.store(UINT64_MAX, std::memory_order_release);
+			m_end.store(0, std::memory_order_release);
+			for (auto& word: m_granules) word.store(0, std::memory_order_relaxed);
+			m_epoch.fetch_add(1, std::memory_order_acq_rel);
+			merged_begin = begin;
+			merged_end   = end;
+		} else {
+			while (it != m_ranges.end() && it->first <= merged_end) {
+				merged_end = std::max(merged_end, it->second);
+				it         = m_ranges.erase(it);
+			}
+		}
+		m_ranges.emplace(merged_begin, merged_end);
+
+		const auto first_granule = begin >> GranuleBits;
+		const auto last_granule  = (end - 1u) >> GranuleBits;
+		if (last_granule - first_granule >= GranuleBitCount) {
+			for (auto& word: m_granules) word.store(UINT64_MAX, std::memory_order_release);
+		} else {
+			for (auto granule = first_granule; granule <= last_granule; ++granule) {
+				const auto bit = granule & GranuleMask;
+				m_granules[bit >> 6u].fetch_or(uint64_t {1} << (bit & 63u), std::memory_order_release);
+			}
+		}
+		m_begin.store(m_ranges.begin()->first, std::memory_order_release);
+		m_end.store(m_ranges.rbegin()->second, std::memory_order_release);
+	}
+
+	bool Forget(uint64_t vaddr, uint64_t size) {
+		if (size == 0) return false;
+		const uint64_t end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+
+		std::scoped_lock lock {m_lock};
+		auto             it = m_ranges.lower_bound(vaddr);
+		if (it != m_ranges.begin() && std::prev(it)->second > vaddr) --it;
+		bool changed = false;
+		while (it != m_ranges.end() && it->first < end) {
+			const uint64_t r_begin = it->first;
+			const uint64_t r_end   = it->second;
+			it                     = m_ranges.erase(it);
+			changed                = true;
+			if (r_begin < vaddr) m_ranges.emplace(r_begin, vaddr);
+			if (r_end > end) m_ranges.emplace(end, r_end);
+		}
+		if (!changed) return false;
+
+		if (m_ranges.empty()) {
+			m_begin.store(UINT64_MAX, std::memory_order_release);
+			m_end.store(0, std::memory_order_release);
+			for (auto& word: m_granules) word.store(0, std::memory_order_relaxed);
+		} else {
+			m_begin.store(m_ranges.begin()->first, std::memory_order_release);
+			m_end.store(m_ranges.rbegin()->second, std::memory_order_release);
+		}
+		m_epoch.fetch_add(1, std::memory_order_acq_rel);
+		return true;
+	}
+
+	[[nodiscard]] size_t RangeCount() const {
+		std::scoped_lock lock {m_lock};
+		return m_ranges.size();
+	}
+
+private:
+	size_t                                          m_max_ranges = DefaultMaxRanges;
+	mutable std::mutex                              m_lock;
+	std::map<uint64_t, uint64_t>                    m_ranges;
+	std::atomic<uint64_t>                           m_begin {UINT64_MAX};
+	std::atomic<uint64_t>                           m_end {0};
+	std::atomic<uint64_t>                           m_epoch {1};
+	std::array<std::atomic<uint64_t>, GranuleWords> m_granules {};
+};
+
+} // namespace Libs::Graphics
+
+#endif

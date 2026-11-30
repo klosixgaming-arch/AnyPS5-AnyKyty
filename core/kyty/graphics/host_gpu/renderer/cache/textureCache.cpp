@@ -425,43 +425,13 @@ bool TextureCache::ColorClearSettled(const ImageDesc& desc) {
 }
 
 void TextureCache::NoteSettledMetadata(GuestRange range) {
-	std::scoped_lock lock {m_settled_lock};
-	for (const auto& held: m_settled_ranges) {
-		if (held.address <= range.address && range.End() <= held.End()) return;
-	}
-	if (m_settled_ranges.size() >= MaxSettledMetadata) {
-		m_settled_ranges.clear();
-		m_settled_begin.store(UINT64_MAX, std::memory_order_release);
-		m_settled_end.store(0, std::memory_order_release);
-		for (auto& word: m_settled_granules) word.store(0, std::memory_order_relaxed);
-		m_color_clear_epoch.fetch_add(1, std::memory_order_acq_rel);
-	}
-	for (auto granule = range.address >> SettledGranuleBits; granule <= (range.End() - 1) >> SettledGranuleBits; ++granule) {
-		const auto bit = granule & 4095u;
-		m_settled_granules[bit >> 6u].fetch_or(uint64_t {1} << (bit & 63u), std::memory_order_release);
-	}
-	m_settled_ranges.push_back(range);
-	if (range.address < m_settled_begin.load(std::memory_order_relaxed))
-		m_settled_begin.store(range.address, std::memory_order_release);
-	if (range.End() > m_settled_end.load(std::memory_order_relaxed))
-		m_settled_end.store(range.End(), std::memory_order_release);
+	m_settled.Note(range.address, range.size);
 }
 
 void TextureCache::ForgetSettledMetadata(uint64_t vaddr, uint64_t size) {
-	std::scoped_lock lock {m_settled_lock};
-	const auto before = m_settled_ranges.size();
-	std::erase_if(m_settled_ranges, [&](const GuestRange& held) { return held.address < vaddr + size && vaddr < held.End(); });
-	if (m_settled_ranges.size() == before) return;
-	uint64_t begin = UINT64_MAX;
-	uint64_t end   = 0;
-	for (const auto& held: m_settled_ranges) {
-		begin = std::min(begin, held.address);
-		end   = std::max(end, held.End());
+	if (m_settled.Forget(vaddr, size)) {
+		m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 	}
-	m_settled_begin.store(begin, std::memory_order_release);
-	m_settled_end.store(end, std::memory_order_release);
-	m_color_clear_epoch.fetch_add(1, std::memory_order_acq_rel);
-	m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool TextureCache::IsTargetCurrent(ImageId id, const ImageInfo& requested) {
@@ -1958,7 +1928,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	const uint64_t memo_slot = ((uint64_t {id.index} << 24u) ^ (uint64_t {view.base_level} << 16u) ^
 	                            (uint64_t {image_first} << 8u) ^ count) * 0x9E3779B97F4A7C15ull;
 	auto& memo = (*m_clear_memos)[(memo_slot >> 32u) % m_clear_memos->size()];
-	const auto clear_epoch = m_color_clear_epoch.load(std::memory_order_acquire);
+	const auto clear_epoch = m_settled.Epoch();
 	const auto mapping = LibKernel::Memory::BackingEpoch();
 	const auto sole_stamps = [&](uint64_t& viewed_stamp, uint64_t& image_stamp) {
 		return LibKernel::Memory::SoleBackingStamp(viewed.address, viewed.size, &viewed_stamp) ==
@@ -3097,6 +3067,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 	image.info.metadata = desc.info.metadata;
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
+		if (inserted) m_surface_meta_insert_epoch.fetch_add(1, std::memory_order_release);
 		if (inserted || metadata->second.owner != id) {
 			metadata->second.clear_mask.reset();
 			ApplyPendingMetaClears(image.info, metadata->second);
@@ -3952,6 +3923,9 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool inc
 
 bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	DropPendingMetaClearsAround(address, size);
+	if (m_settled.MaybeSettled(address, size)) {
+		ForgetSettledMetadata(address, size);
+	}
 	ImagePageTable::PageRange pages {};
 	if (ImagePageTable::TryGetPageRange(address, size, pages) &&
 	    !m_registered_pages.Any(pages.first, pages.last_exclusive)) {

@@ -493,6 +493,7 @@ BufferCache::~BufferCache() {
 }
 
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool guest_fault) {
+	m_texture_cache.NoteMetadataWrite(vaddr, size);
 	for (;;) {
 		bool gpu_modified = false;
 		m_memory_tracker.InvalidateRegion(vaddr, size, [&gpu_modified] { gpu_modified = true; });
@@ -507,6 +508,7 @@ void BufferCache::InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid memory-invalidation range\n");
 	}
+	m_texture_cache.NoteMetadataWrite(vaddr, size);
 	bool requested = false;
 	m_memory_tracker.InvalidateRegion(vaddr, size, [&] {
 		if (std::exchange(requested, true)) return;
@@ -545,6 +547,7 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noexcept {
 	if (GuestRange {vaddr, size}.Valid()) {
+		m_texture_cache.NoteMetadataWrite(vaddr, size);
 		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(vaddr, size);
 	}
 }
@@ -570,6 +573,7 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vad
 	    !m_memory_tracker.IsRegionGpuModified(page, end - page) && MayMarkAhead()) {
 		mark = end - page;
 	}
+	m_texture_cache.NoteMetadataWrite(page, mark);
 	auto& stats   = g_write_block_stats;
 	bool  gpu_any = false;
 	if (m_memory_tracker.WriteFaultFindsOpen(page, FaultBlockSize, open_block, mark, &gpu_any)) {

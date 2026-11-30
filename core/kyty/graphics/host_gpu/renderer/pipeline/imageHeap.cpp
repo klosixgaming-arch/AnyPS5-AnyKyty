@@ -601,7 +601,8 @@ void ImageHeap::UnpinImage(uint32_t index) {
 void ImageHeap::Free(uint32_t index) {
 	UnpinImage(index);
 	m_elements[index].freed = true;
-	m_capacity_changed = true;
+	m_dcc_settled_dirty     = true;
+	m_capacity_changed      = true;
 	m_released.push_back(index);
 }
 
@@ -789,7 +790,10 @@ void ImageHeap::Retire() {
 	if (m_released.empty()) return;
 	const auto released = [&](uint32_t index) { return m_elements[index].freed; };
 	std::erase_if(m_held, [&](const Discovery& entry) { return released(entry.index); });
-	std::erase_if(m_dcc, [&](const DccEntry& entry) { return released(entry.last.index); });
+	std::erase_if(m_dcc_active, [&](const DccEntry& entry) { return released(entry.last.index); });
+	if (std::erase_if(m_dcc_settled, [&](const DccEntry& entry) { return released(entry.last.index); }) != 0u) {
+		m_dcc_settled_dirty = true;
+	}
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) m_retired.emplace_back(tick, index);
 	m_released.clear();
@@ -798,6 +802,7 @@ void ImageHeap::Retire() {
 void ImageHeap::Mark(uint32_t index, State state) {
 	auto& element = m_elements[index];
 	element.state = state;
+	m_dcc_settled_dirty = true;
 	if (!m_uses[index].empty()) m_marked.push_back(index);
 	if (const auto found = m_index.find(element.key);
 	    found != m_index.end() && found->second == index) {
@@ -1545,6 +1550,7 @@ bool ImageHeap::StepSweep() {
 				}
 				element.evicting = true;
 				element.hashed   = false;
+				m_dcc_settled_dirty = true;
 				for (const auto profile: element.table_profiles) {
 					(void)m_directory.Erase(element.key.value.dwords, profile);
 					invalidate[profile] = true;
@@ -1576,6 +1582,7 @@ bool ImageHeap::StepSweep() {
 				auto& element = m_elements[index];
 				if (!element.evicting) continue;
 				element.evicting = false;
+				m_dcc_settled_dirty = true;
 				if (element.freed || !element.table) continue;
 				uint32_t stamp = 0;
 				std::memcpy(&stamp, second + index, sizeof(stamp));
@@ -1749,9 +1756,9 @@ bool ImageHeap::RangeUnchanged(Discovery& last) {
 	}
 	const auto backing = LibKernel::Memory::BackingEpoch();
 	if (backing != last.backing_epoch) {
-		std::vector<std::pair<uint64_t, uint64_t>> changes;
-		if (!LibKernel::Memory::BackingChangesSince(last.backing_epoch, changes) ||
-		    std::ranges::any_of(changes, [&](const auto& change) {
+		m_backing_changes.clear();
+		if (!LibKernel::Memory::BackingChangesSince(last.backing_epoch, m_backing_changes) ||
+		    std::ranges::any_of(m_backing_changes, [&](const auto& change) {
 			    const GuestRange range {change.first, change.second};
 			    return ImageRangeOverlaps(last.data, range) ||
 			           (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
@@ -1771,7 +1778,7 @@ bool ImageHeap::ReuseDcc(DccEntry& entry) {
 		if (image.serial != m_elements[entry.last.index].serial || image.info.metadata != desc.info.metadata ||
 		    textures.m_surface_metas.contains(desc.info.metadata.range.address)) return false;
 	}
-	if (!textures.ColorClearSettled(desc)) return false;
+	if (!textures.ColorClearSettled(desc, entry.clear_memo)) return false;
 	textures.GetImage(entry.last.sole_image).tick_accessed_last = textures.m_gc_tick;
 	return true;
 }
@@ -1803,13 +1810,15 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 		return executor.ResolveTexture(IR::ImageHeapResource(profile, element.kind), element.key.value);
 	};
-	const auto retry = [&](Discovery& last, DccEntry* dcc) {
+	const auto retry = [&](Discovery& last, DccEntry* dcc, bool* kept_out = nullptr) {
+		if (kept_out != nullptr) *kept_out = false;
 		const auto index = last.index;
 		const auto& element = m_elements[index];
 		if (element.state != State::Live || element.freed) return true;
 		if (element.evicting) return false;
 		const bool kept = dcc != nullptr ? ReuseDcc(*dcc) :
 		    RangeUnchanged(last) && textures.m_slot_images[last.sole_image].heap_refs.load(std::memory_order_relaxed) != 0;
+		if (kept_out != nullptr) *kept_out = kept;
 		if (kept && !m_verify_discovery) return false;
 		const auto mappings = m_context.MappingEpoch();
 		const auto backing = LibKernel::Memory::BackingEpoch();
@@ -1825,7 +1834,10 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		if (same) {
 			if (!leaves) {
 				last = RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing);
-				if (dcc != nullptr) dcc->desc = binding.desc;
+				if (dcc != nullptr) {
+					dcc->desc       = binding.desc;
+					dcc->clear_memo = 0;
+				}
 			}
 			return leaves;
 		}
@@ -1833,7 +1845,85 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		stale = true;
 		return true;
 	};
-	std::erase_if(m_dcc, [&](DccEntry& entry) { return retry(entry.last, &entry); });
+	const auto settled_matches = [&](uint64_t image_epoch, uint64_t mapping_epoch, uint64_t backing_epoch,
+	                                 uint64_t clear_epoch, uint64_t meta_epoch, uint64_t gc_tick) {
+		return image_epoch == m_dcc_settled_image_epoch && mapping_epoch == m_dcc_settled_mapping_epoch &&
+		       backing_epoch == m_dcc_settled_backing_epoch && clear_epoch == m_dcc_settled_clear_epoch &&
+		       meta_epoch == m_dcc_settled_meta_epoch && gc_tick == m_dcc_settled_gc_tick;
+	};
+	const auto capture_settled_epochs = [&](uint64_t image_epoch, uint64_t mapping_epoch, uint64_t backing_epoch,
+	                                        uint64_t clear_epoch, uint64_t meta_epoch, uint64_t gc_tick) {
+		m_dcc_settled_image_epoch   = image_epoch;
+		m_dcc_settled_mapping_epoch = mapping_epoch;
+		m_dcc_settled_backing_epoch = backing_epoch;
+		m_dcc_settled_clear_epoch   = clear_epoch;
+		m_dcc_settled_meta_epoch    = meta_epoch;
+		m_dcc_settled_gc_tick       = gc_tick;
+		m_dcc_settled_dirty         = false;
+	};
+	std::vector<DccEntry> demoted;
+	{
+		const auto image_epoch   = textures.ImageSetEpoch();
+		const auto mapping_epoch = m_context.MappingEpoch();
+		const auto backing_epoch = LibKernel::Memory::BackingEpoch();
+		const auto clear_epoch   = textures.ColorClearEpoch();
+		const auto meta_epoch    = textures.SurfaceMetaInsertEpoch();
+		const auto gc_tick       = textures.m_gc_tick;
+		if (!m_dcc_settled.empty() &&
+		    (m_verify_discovery || m_dcc_settled_dirty || stale ||
+		     !settled_matches(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick))) {
+			std::erase_if(m_dcc_settled, [&](DccEntry& entry) {
+				bool kept = false;
+				if (retry(entry.last, &entry, &kept)) return true;
+				if (!kept || m_verify_discovery) {
+					demoted.push_back(std::move(entry));
+					return true;
+				}
+				return false;
+			});
+			const auto post_image_epoch   = textures.ImageSetEpoch();
+			const auto post_mapping_epoch = m_context.MappingEpoch();
+			const auto post_backing_epoch = LibKernel::Memory::BackingEpoch();
+			const auto post_clear_epoch   = textures.ColorClearEpoch();
+			const auto post_meta_epoch    = textures.SurfaceMetaInsertEpoch();
+			const auto post_gc_tick       = textures.m_gc_tick;
+			if (post_image_epoch == image_epoch && post_mapping_epoch == mapping_epoch &&
+			    post_backing_epoch == backing_epoch && post_clear_epoch == clear_epoch &&
+			    post_meta_epoch == meta_epoch && post_gc_tick == gc_tick) {
+				capture_settled_epochs(post_image_epoch, post_mapping_epoch, post_backing_epoch, post_clear_epoch,
+				                       post_meta_epoch, post_gc_tick);
+			} else {
+				m_dcc_settled_dirty = true;
+			}
+		}
+	}
+	std::erase_if(m_dcc_active, [&](DccEntry& entry) {
+		bool kept = false;
+		if (retry(entry.last, &entry, &kept)) return true;
+		if (kept && !m_verify_discovery) {
+			const auto image_epoch   = textures.ImageSetEpoch();
+			const auto mapping_epoch = m_context.MappingEpoch();
+			const auto backing_epoch = LibKernel::Memory::BackingEpoch();
+			const auto clear_epoch   = textures.ColorClearEpoch();
+			const auto meta_epoch    = textures.SurfaceMetaInsertEpoch();
+			const auto gc_tick       = textures.m_gc_tick;
+			if (m_dcc_settled.empty()) {
+				capture_settled_epochs(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick);
+				m_dcc_settled.push_back(std::move(entry));
+				return true;
+			}
+			if (!m_dcc_settled_dirty &&
+			    settled_matches(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick)) {
+				m_dcc_settled.push_back(std::move(entry));
+				return true;
+			}
+		}
+		return false;
+	});
+	if (!demoted.empty()) {
+		m_dcc_active.insert(m_dcc_active.end(), std::make_move_iterator(demoted.begin()),
+		                    std::make_move_iterator(demoted.end()));
+	}
 	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
 	    m_held_serial != serial) {
 		m_held_serial = serial;
@@ -1868,7 +1958,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
 			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
-				m_dcc.push_back({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing), binding.desc});
+				m_dcc_active.push_back({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing),
+				                        binding.desc, 0});
 			}
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (binding.declined) {

@@ -42,7 +42,9 @@ struct ImageHeapTestAccess {
 	}
 
 	static bool CanReuseDcc(ImageHeap& heap) {
-		return heap.m_dcc.size() == 1 && heap.ReuseDcc(heap.m_dcc.front());
+		if (heap.m_dcc_active.size() + heap.m_dcc_settled.size() != 1u) return false;
+		return !heap.m_dcc_active.empty() ? heap.ReuseDcc(heap.m_dcc_active.front())
+		                                  : heap.ReuseDcc(heap.m_dcc_settled.front());
 	}
 
 	static bool CanReuseHeld(ImageHeap& heap) {
