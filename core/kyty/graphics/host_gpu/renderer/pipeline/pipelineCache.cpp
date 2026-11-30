@@ -4321,7 +4321,7 @@ void PipelineCache::PreRehydrateWarmPipelines(bool has_headroom) {
 	}
 	size_t queued = 0;
 	{
-		constexpr size_t MaxPreRehydrate = 4200u;
+		constexpr size_t MaxPreRehydrate = 12000u;
 		constexpr size_t MaxBatchPerTick = 128u;
 		std::lock_guard lock(m_async_mutex);
 		if (m_pre_rehydrated >= MaxPreRehydrate || m_rehydrate_jobs.size() >= 64u ||
@@ -4333,10 +4333,7 @@ void PipelineCache::PreRehydrateWarmPipelines(bool has_headroom) {
 			ranked_compute.reserve(m_released_compute_modules.size());
 			for (const auto& [id, mod]: m_released_compute_modules) {
 				if (mod != nullptr) {
-					const uint32_t rank = UseRank(mod->info.shader_hash);
-					if (rank != NoRank) {
-						ranked_compute.emplace_back(rank, mod);
-					}
+					ranked_compute.emplace_back(UseRank(mod->info.shader_hash), mod);
 				}
 			}
 			const size_t limit = std::min<size_t>(64u, ranked_compute.size());
@@ -4369,9 +4366,7 @@ void PipelineCache::PreRehydrateWarmPipelines(bool has_headroom) {
 				const auto& stages = entries.front().stages;
 				const ShaderModule* anchor_mod = stages[3] != nullptr ? stages[3] : stages[0];
 				const uint32_t rank = anchor_mod != nullptr ? UseRank(anchor_mod->info.shader_hash) : NoRank;
-				if (rank != NoRank) {
-					ranked_anchors.emplace_back(rank, anchor);
-				}
+				ranked_anchors.emplace_back(rank, anchor);
 			}
 			std::sort(ranked_anchors.begin(), ranked_anchors.end(),
 			          [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -4393,9 +4388,6 @@ void PipelineCache::PreRehydrateWarmPipelines(bool has_headroom) {
 					m_pre_rehydrated++;
 				}
 			}
-		}
-		if (queued == 0 && ranked_compute.empty() && ranked_anchors.empty()) {
-			m_pre_rehydrated = MaxPreRehydrate;
 		}
 	}
 	if (queued > 0) {
