@@ -43,7 +43,7 @@ private:
 	std::array<std::atomic<uint64_t>, Capacity> m_entries {};
 };
 
-using ImageChangeJournal = ChangeJournal<20>;
+using ImageChangeJournal = ChangeJournal<21>;
 
 }
 

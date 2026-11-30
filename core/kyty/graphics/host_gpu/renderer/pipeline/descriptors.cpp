@@ -1582,16 +1582,35 @@ RenderExecutor::ResolveTableElement(TableResolution&                            
 	const auto prepared_stamp = element.prepared_stamp;
 	const auto prepared_index = element.prepared_index;
 	const auto version_slot   = element.version_slot;
+	const auto old_image      = element.texture.TableImage();
+	const bool old_declined   = element.texture.declined;
+	const auto old_view_h     = element.texture.image_view;
+	const auto old_layout     = element.texture.layout;
+	const auto old_desc_type  = element.texture.desc.type;
+	const auto old_view_info  = element.texture.desc.view_info;
+	const auto old_view       = element.view;
 	element                   = {};
 	element.prepared_stamp    = prepared_stamp;
 	element.prepared_index    = prepared_index;
 	element.version_slot      = version_slot;
-	TableElementChanged(element);
 	element.image_epoch       = set_epoch;
-	element.checked_epoch = set_epoch;
-	element.backing_epoch = backing_epoch;
+	element.checked_epoch     = set_epoch;
+	element.backing_epoch     = backing_epoch;
 	TableTextureRanges examined {};
-	element.texture  = ResolveTableTexture(table.root, value, &examined);
+	element.texture = ResolveTableTexture(table.root, value, &examined);
+	const bool same_binding = !inserted && element.texture.TableImage() == old_image &&
+	                          element.texture.declined == old_declined &&
+	                          element.texture.desc.type == old_desc_type &&
+	                          element.texture.desc.view_info == old_view_info;
+	if (same_binding) {
+		if (element.texture.image_id) {
+			element.texture.image_view = old_view_h;
+			element.texture.layout     = old_layout;
+			element.view               = old_view;
+		}
+	} else {
+		TableElementChanged(element);
+	}
 	const auto& data = element.texture.desc.info.data;
 	if (!data.Empty()) {
 		element.range        = data;
@@ -2370,35 +2389,48 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 	size_t visited = 0;
 	for (;;) {
 		for (; visited < prepared.table_visits.size(); visited++) {
-			auto& element = state.elements[prepared.table_visits[visited]];
-			auto& texture = element.resolution->texture;
-			auto& view    = element.resolution->view;
+			auto& element            = state.elements[prepared.table_visits[visited]];
+			auto& texture            = element.resolution->texture;
+			auto& view               = element.resolution->view;
+			bool  resolution_changed = false;
 			if (stale(texture)) {
 				if (auto* old_image = texture.TableImage().Get(texture_cache.m_slot_images)) {
 					old_image->binding = {};
 				}
-				texture = ResolveTableTexture(element.table->root, element.source);
-				view.valid = false;
+				texture            = ResolveTableTexture(element.table->root, element.source);
+				view.valid         = false;
+				resolution_changed = true;
 			}
 			BindImage(texture.image_id, false);
 			if (!texture.image_id) {
+				if (texture.image_view != nullptr || view.valid) {
+					resolution_changed = true;
+				}
 				view.valid = false;
 			} else if (auto* image = texture.TableImage().Get(texture_cache.m_slot_images);
 			    image != nullptr && TableViewCurrent(texture_cache, *image, texture, view)) {
 				image->tick_accessed_last = tick;
 				texture_cache.TouchImage(*image);
 			} else {
-				texture.image_view  = texture_cache.FindTexture(texture.image_id, texture.desc);
-				auto& acquired         = texture_cache.GetImage(texture.image_id);
-				view.state             = ImageLookupState::Of(texture.image_id, acquired);
-				view.valid             = TableViewKeepable(view.state, acquired);
+				const auto old_view_h = texture.image_view;
+				const auto old_state  = view.state;
+				const bool old_valid  = view.valid;
+				texture.image_view    = texture_cache.FindTexture(texture.image_id, texture.desc);
+				auto& acquired        = texture_cache.GetImage(texture.image_id);
+				view.state            = ImageLookupState::Of(texture.image_id, acquired);
+				view.valid            = TableViewKeepable(view.state, acquired);
+				if (texture.image_view != old_view_h || view.state != old_state || view.valid != old_valid) {
+					resolution_changed = true;
+				}
 			}
 			if (texture.TableImage() != element.pinned) {
 				texture_cache.UnpinImage(element.pinned);
 				element.pinned = texture.TableImage();
 				texture_cache.PinImage(element.pinned);
 			}
-			TableElementChanged(*element.resolution);
+			if (resolution_changed) {
+				TableElementChanged(*element.resolution);
+			}
 			state.checked[prepared.table_visits[visited]] = {};
 		}
 		MarkTableChanges(state, prepared);
@@ -2429,8 +2461,10 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 			TrackTableElement(state, index);
 		}
 	} else {
-		for (const auto index: m_table_checks) {
-			TrackTableElement(state, index);
+		for (uint32_t check = 0; check < check_count; check++) {
+			if (m_table_flags[check] == 0) {
+				TrackTableElement(state, m_table_checks[check]);
+			}
 		}
 		for (const auto index: prepared.table_visits) {
 			TrackTableElement(state, index);
