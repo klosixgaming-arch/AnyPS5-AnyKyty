@@ -275,6 +275,9 @@ void PromotedJobsKeepTheCap() {
 	Check(admission.PromotedWaiting() == 1, "the waiting promoted pipeline is counted");
 	Check(!admission.Admit(now, Small, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
 	      "background driver compilations wait while a promoted pipeline waits for the driver");
+	Check(!admission.AdmitForeground(now, Large, true, id, now) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "foreground driver compilations wait while a promoted pipeline waits for the driver");
 	const auto light = admission.Admit(now, 100'000, false, id, now);
 	Check(light.has_value(), "translations still run while a promoted pipeline waits for the driver");
 	running.push_back(*light);
@@ -287,6 +290,9 @@ void PromotedJobsKeepTheCap() {
 	const auto background = admission.Admit(now, Small, true, id, now);
 	Check(background.has_value(), "background driver compilations resume once the promoted pipeline started");
 	running.push_back(*background);
+	const auto foreground = admission.AdmitForeground(now, Small, true, id, now);
+	Check(foreground.has_value(), "foreground driver compilations resume once promoted waiting clears");
+	running.push_back(*foreground);
 	for (const auto ticket: running) admission.Finish(ticket);
 
 	ManifestAdmission waiting(2, nullptr);

@@ -329,8 +329,12 @@ private:
 		const bool foreground = cls != Class::Background;
 		const auto estimate   = Estimate(words, driver);
 		m_refusal             = Decide(now, estimate, caller, waiting_since, foreground);
-		if (m_refusal == Refusal::None && cls != Class::Foreground && driver && m_playing) {
-			m_refusal = DecideDriver(now, words, caller, waiting_since, cls);
+		if (m_refusal == Refusal::None && driver && m_playing) {
+			if (cls == Class::Foreground) {
+				if (m_promoted_waiting != 0) m_refusal = Refusal::Driver;
+			} else {
+				m_refusal = DecideDriver(now, words, caller, waiting_since, cls);
+			}
 		}
 		if (m_refusal != Refusal::None) return std::nullopt;
 		if (m_reservation && m_reservation->caller == caller) m_reservation.reset();
