@@ -2918,6 +2918,14 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 				}
 				return true;
 			}
+			auto&       element = *state.elements[slot];
+			const auto& ref     = state.pinned[slot];
+			const auto* image   = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
+			if (element.volatile_dcc && element.view.valid && image != nullptr && !image->is_depth_copy &&
+			    element.texture.image_id == ref.id &&
+			    texture_cache.ColorClearApplied(ref.id, element.texture.desc)) {
+				return false;
+			}
 			m_runtime_stats.always++;
 			MarkRuntimeSlot(state, prepared, slot);
 			return false;

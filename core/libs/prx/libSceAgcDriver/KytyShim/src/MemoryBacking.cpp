@@ -1135,21 +1135,37 @@ uint64_t BackingEpoch() noexcept {
 	return g_backing_epoch.load(std::memory_order_acquire);
 }
 
-BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
+namespace {
+
+BackingShare ScanBackingStamp(uint64_t vaddr, uint64_t size, bool stop_on_alias, uint64_t* stamp) {
 	if (!ValidRange(vaddr, size) || !Shim::ViewEnabled()) return BackingShare::Unmapped;
-	const auto& pages = Pages();
-	const auto& shares = Shares();
-	uint64_t mixed = 0xcbf29ce484222325ull;
+	const auto& pages   = Pages();
+	const auto& shares  = Shares();
+	uint64_t    mixed   = 0xcbf29ce484222325ull;
+	bool        aliased = false;
 	for (auto page = vaddr >> PageBits; page <= (vaddr + size - 1u) >> PageBits; ++page) {
 		const auto entry = pages.Load(page);
 		if (entry == 0) return BackingShare::Unmapped;
 		if (entry == PrivateEntry || entry == ZeroEntry) return BackingShare::Private;
 		const auto word = shares.Load(entry);
-		if ((word & ShareTable::CountMask) != 1u) return BackingShare::Aliased;
+		if ((word & ShareTable::CountMask) != 1u) {
+			if (stop_on_alias) return BackingShare::Aliased;
+			aliased = true;
+		}
 		mixed = (mixed ^ ((uint64_t {entry} << 32u) | word)) * 0x100000001b3ull;
 	}
-	*stamp = mixed;
-	return BackingShare::Sole;
+	if (stamp != nullptr) *stamp = mixed;
+	return aliased ? BackingShare::Aliased : BackingShare::Sole;
+}
+
+}
+
+BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
+	return ScanBackingStamp(vaddr, size, true, stamp);
+}
+
+BackingShare BackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
+	return ScanBackingStamp(vaddr, size, false, stamp);
 }
 
 bool BackingChangesSince(uint64_t epoch, std::vector<std::pair<uint64_t, uint64_t>>& changes) {

@@ -216,19 +216,30 @@ struct ColorClearView {
 	return static_cast<size_t>((slot >> 32u) % capacity);
 }
 
-[[nodiscard]] bool SoleMetadataStamps(GuestRange viewed, GuestRange image_data,
-                                      uint64_t& viewed_stamp, uint64_t& image_stamp) {
-	return LibKernel::Memory::SoleBackingStamp(viewed.address, viewed.size, &viewed_stamp) ==
-	           LibKernel::Memory::BackingShare::Sole &&
-	       LibKernel::Memory::SoleBackingStamp(image_data.address, image_data.size, &image_stamp) ==
-	           LibKernel::Memory::BackingShare::Sole;
+[[nodiscard]] bool BackingMetadataStamps(GuestRange viewed, GuestRange image_data,
+                                         uint64_t& viewed_stamp, uint64_t& image_stamp, bool& sole) {
+	const auto viewed_share = LibKernel::Memory::BackingStamp(viewed.address, viewed.size, &viewed_stamp);
+	if (viewed_share != LibKernel::Memory::BackingShare::Sole &&
+	    viewed_share != LibKernel::Memory::BackingShare::Aliased) {
+		sole = false;
+		return false;
+	}
+	const auto image_share = LibKernel::Memory::BackingStamp(image_data.address, image_data.size, &image_stamp);
+	if (image_share != LibKernel::Memory::BackingShare::Sole &&
+	    image_share != LibKernel::Memory::BackingShare::Aliased) {
+		sole = false;
+		return false;
+	}
+	sole = viewed_share == LibKernel::Memory::BackingShare::Sole &&
+	       image_share == LibKernel::Memory::BackingShare::Sole;
+	return true;
 }
 
-[[nodiscard]] bool ColorClearBackingKept(uint64_t memo_mapping, bool memo_sole_backing,
+[[nodiscard]] bool ColorClearBackingKept(uint64_t memo_mapping, bool memo_has_stamps,
                                          uint64_t memo_viewed_stamp, uint64_t memo_image_stamp,
                                          GuestRange viewed, GuestRange image_data, uint64_t mapping) {
 	if (memo_mapping == mapping) return true;
-	if (!memo_sole_backing) return false;
+	if (!memo_has_stamps) return false;
 	std::vector<std::pair<uint64_t, uint64_t>> changes;
 	if (!LibKernel::Memory::BackingChangesSince(memo_mapping, changes)) return false;
 	if (std::ranges::any_of(changes, [&](const auto& change) {
@@ -241,8 +252,30 @@ struct ColorClearView {
 	}
 	uint64_t viewed_stamp = 0;
 	uint64_t image_stamp  = 0;
-	return SoleMetadataStamps(viewed, image_data, viewed_stamp, image_stamp) &&
+	bool     sole         = false;
+	return BackingMetadataStamps(viewed, image_data, viewed_stamp, image_stamp, sole) &&
 	       viewed_stamp == memo_viewed_stamp && image_stamp == memo_image_stamp;
+}
+
+[[nodiscard]] bool IsUniformBytes(const uint8_t* data, size_t size, uint8_t code) noexcept {
+	if (size <= 1) {
+		return true;
+	}
+	const uint64_t splat  = uint64_t {code} * 0x0101010101010101ull;
+	size_t         offset = 0;
+	for (; offset + sizeof(uint64_t) <= size; offset += sizeof(uint64_t)) {
+		uint64_t word = 0;
+		std::memcpy(&word, data + offset, sizeof(word));
+		if (word != splat) {
+			return false;
+		}
+	}
+	for (; offset < size; ++offset) {
+		if (data[offset] != code) {
+			return false;
+		}
+	}
+	return true;
 }
 
 [[nodiscard]] uint8_t ReadUniformColorClearCode(const TextureCache::ImageDesc& desc,
@@ -250,6 +283,13 @@ struct ColorClearView {
                                                 std::vector<uint8_t>& bytes,
                                                 vk::ClearValue& clear, bool& readable) {
 	readable = true;
+	if (const auto* direct =
+	        static_cast<const uint8_t*>(LibKernel::Memory::FindBackingPointer(slice_addr, mip_size));
+	    direct != nullptr) {
+		const uint8_t code = *direct;
+		if (!DecodeColorClear(desc, code, clear.color)) return 0xff;
+		return IsUniformBytes(direct, mip_size, code) ? code : 0xff;
+	}
 	uint8_t code = 0;
 	if (!LibKernel::Memory::TryReadBacking(slice_addr, &code, sizeof(code))) {
 		readable = false;
@@ -261,10 +301,7 @@ struct ColorClearView {
 		readable = false;
 		return 0xff;
 	}
-	const bool uniform = bytes.empty() ||
-	                     (bytes.front() == code &&
-	                      std::memcmp(bytes.data(), bytes.data() + 1, bytes.size() - 1) == 0);
-	return uniform ? code : 0xff;
+	return IsUniformBytes(bytes.data(), bytes.size(), code) ? code : 0xff;
 }
 
 }
@@ -2049,7 +2086,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	std::optional<bool> kept_backing;
 	const auto backing_kept = [&]() {
 		if (!kept_backing) {
-			kept_backing = ColorClearBackingKept(memo.mapping, memo.sole_backing, memo.viewed_stamp,
+			kept_backing = ColorClearBackingKept(memo.mapping, memo.has_stamps, memo.viewed_stamp,
 			                                     memo.image_stamp, viewed, image_data, mapping);
 		}
 		return *kept_backing;
@@ -2060,20 +2097,22 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	if (cpu_epoch != 0) {
 		Common::ScopedLock lock {m_lock};
 		const auto& image = m_slot_images[id];
-		if (memo.clear_epoch == clear_epoch && memo.cpu_epoch == cpu_epoch && memo.key == key &&
+		if (memo.sole_backing && memo.clear_epoch == clear_epoch && memo.cpu_epoch == cpu_epoch &&
+		    memo.key == key &&
 		    m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, viewed.address, viewed.size) &&
 		    backing_kept() && LibKernel::Memory::BackingEpoch() == mapping) {
 			memo.mapping = mapping;
 			if (memo.settled) return;
-			if (memo.sole_image && FullyWatched(image) && !image.IsCpuDirty() && !image.IsBufferModified() &&
-			    memo.content_version == image.ContentVersion() && memo.writes == image.write_count &&
+			if (memo.applied_clear && FullyWatched(image) && !image.IsCpuDirty() && !image.IsBufferModified() &&
+			    image.IsGpuModified() && memo.content_version == image.ContentVersion() &&
+			    memo.writes == image.write_count &&
 			    m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size)) return;
 			codes = memo.codes;
 		}
 	}
-	const bool expand = desc.type != BindingType::VideoOut && !desc.candidate;
-	const bool independent = (image_data.End() <= viewed.address || viewed.End() <= image_data.address) &&
-	                         HasSoleBacking(viewed);
+	const bool expand      = desc.type != BindingType::VideoOut && !desc.candidate;
+	const bool disjoint    = image_data.End() <= viewed.address || viewed.End() <= image_data.address;
+	const bool independent = disjoint && HasSoleBacking(viewed);
 	const bool tracked = independent && cpu_epoch != 0;
 	if (tracked) NoteSettledMetadata(viewed);
 	if (gpu_owned) {
@@ -2168,7 +2207,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				           {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
 				            view.base_level, 1, image_first + slice, 1}, clear);
 			}
-			std::fill(bytes.begin(), bytes.end(), uint8_t {0xff});
+			bytes.assign(mip_size, uint8_t {0xff});
 			consume(slice);
 		}
 		return;
@@ -2185,10 +2224,17 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		Common::ScopedLock lock {m_lock};
 		auto& image = m_slot_images[id];
 		const bool same_image = memo.key.serial == serial && backing_kept();
-		const bool sole_image = !settled && !expand && independent &&
-		                        ((same_image && memo.sole_image) || HasSoleBacking(image_data));
-		const bool applied = sole_image && memo.sole_image && FullyWatched(image) && !m_page_manager.HasHotPages() &&
-		                     !image.IsCpuDirty() && !image.IsBufferModified() &&
+		bool       has_stamps = same_image && memo.has_stamps;
+		bool       both_sole  = same_image && memo.sole_backing;
+		uint64_t   viewed_stamp = memo.viewed_stamp;
+		uint64_t   image_stamp  = memo.image_stamp;
+		if (!same_image || !memo.has_stamps) {
+			has_stamps = BackingMetadataStamps(viewed, image_data, viewed_stamp, image_stamp, both_sole);
+		}
+		const bool can_reuse_applied = !settled && !expand && disjoint && has_stamps;
+		const bool applied = can_reuse_applied && memo.applied_clear && FullyWatched(image) &&
+		                     !m_page_manager.HasHotPages() && !image.IsCpuDirty() && !image.IsBufferModified() &&
+		                     image.IsGpuModified() &&
 		                     m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size) &&
 		                     memo.key == key && memo.content_version == image.ContentVersion() &&
 		                     memo.writes == image.write_count && memo.codes == codes && backing_kept();
@@ -2212,17 +2258,17 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				                  view.base_level, 1, image_first, count}, runs);
 			}
 		}
-		if (memo.key != key || !backing_kept()) {
-			uint64_t viewed_stamp = 0;
-			uint64_t image_stamp  = 0;
-			memo.sole_backing = SoleMetadataStamps(viewed, image_data, viewed_stamp, image_stamp);
+		if (memo.key != key || !backing_kept() || !memo.has_stamps) {
+			memo.has_stamps   = has_stamps;
+			memo.sole_backing = both_sole;
 			memo.viewed_stamp = viewed_stamp;
 			memo.image_stamp  = image_stamp;
 		}
 		memo.key = key;
-		memo.cpu_epoch = tracked && (settled || !expand) ? cpu_epoch : 0;
+		memo.cpu_epoch = tracked && both_sole && (settled || !expand) ? cpu_epoch : 0;
 		memo.settled = settled;
-		memo.sole_image = sole_image;
+		memo.applied_clear = can_reuse_applied && FullyWatched(image) && !image.IsCpuDirty() &&
+		                     !image.IsBufferModified() && image.IsGpuModified();
 		memo.gpu_epoch = m_buffer_cache.GpuWriteGeneration();
 		memo.clear_epoch = clear_epoch;
 		memo.mapping = mapping;
@@ -2231,7 +2277,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		if (!expand) memo.codes = std::move(codes);
 	}
 	if (expand && !settled) {
-		std::fill(bytes.begin(), bytes.end(), uint8_t {0xff});
+		bytes.assign(mip_size, uint8_t {0xff});
 		for (uint32_t slice = 0; slice < count; ++slice) {
 			if (codes[slice] == 0xff) continue;
 			consume(slice);
@@ -2261,12 +2307,12 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc) {
 	const auto clear_epoch = m_color_clear_epoch.load(std::memory_order_acquire);
 	const auto mapping     = LibKernel::Memory::BackingEpoch();
 	const auto cpu_epoch   = TrackedCpuEpoch(m_buffer_cache, m_page_manager, viewed);
-	std::vector<uint8_t> expected;
+	Common::SmallVector<uint8_t, 16> expected;
 	{
 		Common::ScopedLock lock {m_lock};
 		const auto*        image = m_slot_images.try_get(id);
 		if (image == nullptr || !image->registered || !FullyWatched(*image) || image->IsCpuDirty() ||
-		    image->IsBufferModified()) {
+		    image->IsBufferModified() || !image->IsGpuModified()) {
 			return false;
 		}
 		const auto          image_data = image->info.data;
@@ -2277,21 +2323,23 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc) {
 		    desc.info.metadata.dcc_alpha_msb, desc.info.metadata.clear_register_valid, desc.candidate};
 		auto& memo = (*m_clear_memos)[ColorClearMemoSlot(id, view.base_level, clear_view.image_first,
 		                                                 clear_view.count, view.format, m_clear_memos->size())];
-		if (memo.settled || !memo.sole_image || !(memo.key == key) ||
+		if (memo.settled || !memo.applied_clear || !(memo.key == key) ||
 		    memo.content_version != image->ContentVersion() || memo.writes != image->write_count ||
 		    memo.codes.size() != clear_view.count ||
 		    !m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, viewed.address, viewed.size) ||
 		    !m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size) ||
-		    !ColorClearBackingKept(memo.mapping, memo.sole_backing, memo.viewed_stamp, memo.image_stamp,
+		    !ColorClearBackingKept(memo.mapping, memo.has_stamps, memo.viewed_stamp, memo.image_stamp,
 		                           viewed, image_data, mapping) ||
 		    LibKernel::Memory::BackingEpoch() != mapping) {
 			return false;
 		}
-		if (cpu_epoch != 0 && memo.clear_epoch == clear_epoch && memo.cpu_epoch == cpu_epoch) {
-			memo.mapping = mapping;
+		memo.mapping = mapping;
+		if (memo.sole_backing && cpu_epoch != 0 && memo.clear_epoch == clear_epoch && memo.cpu_epoch == cpu_epoch) {
 			return true;
 		}
-		expected = memo.codes;
+		for (const auto code: memo.codes) {
+			expected.push_back(code);
+		}
 	}
 	std::vector<uint8_t> bytes;
 	for (uint32_t slice = 0; slice < clear_view.count; ++slice) {
@@ -2299,7 +2347,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc) {
 		vk::ClearValue clear {};
 		const auto     code = ReadUniformColorClearCode(desc, viewed.address + clear_view.slice_size * slice,
 		                                                clear_view.mip_size, bytes, clear, readable);
-		if (!readable || code != expected[slice]) {
+		if (!readable || code != expected.begin()[slice]) {
 			return false;
 		}
 	}

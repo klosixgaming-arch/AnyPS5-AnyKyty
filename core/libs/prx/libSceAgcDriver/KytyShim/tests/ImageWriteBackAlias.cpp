@@ -1516,6 +1516,130 @@ const char* CheckAdoptedStencilKeepsContent(GraphicContext& graphics, uint64_t a
 	return nullptr;
 }
 
+const char* CheckAliasedCandidateColorClear(GraphicContext& graphics) {
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures  = renderer.GetTextureCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	constexpr uint32_t Width = 32;
+	constexpr uint32_t Slice = 4096;
+	constexpr uint64_t MetaOffset = 0x40000;
+	constexpr uint64_t Bytes = 0x80000;
+	const auto direct_size = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+	int64_t phys = -1;
+	if (sceKernelAllocateDirectMemory(0, direct_size, Bytes, 0, 0, &phys) != 0 || phys < 0) {
+		return "could not allocate direct memory for aliased candidate DCC clear";
+	}
+	void* mapped1 = nullptr;
+	void* mapped2 = nullptr;
+	if (sceKernelMapDirectMemory(&mapped1, Bytes, CpuReadWrite | GpuReadWrite, 0, phys, 0) != 0 || mapped1 == nullptr ||
+	    sceKernelMapDirectMemory(&mapped2, Bytes, CpuReadWrite | GpuReadWrite, 0, phys, 0) != 0 || mapped2 == nullptr) {
+		return "could not map direct memory twice for aliased candidate DCC clear";
+	}
+	const auto va1 = reinterpret_cast<uint64_t>(mapped1);
+	const auto va2 = reinterpret_cast<uint64_t>(mapped2);
+	const auto meta1 = va1 + MetaOffset;
+	const auto meta2 = va2 + MetaOffset;
+
+	uint64_t stamp = 0;
+	uint64_t data_stamp = 0;
+	uint64_t meta_stamp = 0;
+	if (Libs::LibKernel::Memory::SoleBackingStamp(va1, 0x10000, &stamp) != Libs::LibKernel::Memory::BackingShare::Aliased ||
+	    Libs::LibKernel::Memory::SoleBackingStamp(meta1, Slice, &stamp) != Libs::LibKernel::Memory::BackingShare::Aliased ||
+	    Libs::LibKernel::Memory::BackingStamp(va1, 0x10000, &data_stamp) != Libs::LibKernel::Memory::BackingShare::Aliased ||
+	    Libs::LibKernel::Memory::BackingStamp(meta1, Slice, &meta_stamp) != Libs::LibKernel::Memory::BackingShare::Aliased) {
+		return "BackingStamp did not report aliased direct memory";
+	}
+
+	TextureCache::ImageDesc desc {};
+	desc.info.data.address = va1;
+	desc.info.pixel_format = vk::Format::eR8G8B8A8Unorm;
+	desc.info.guest_format = Prospero::BufferFormat::k8_8_8_8UNorm;
+	desc.info.extent = vk::Extent3D {Width, Width, 1};
+	desc.info.resources.layers = 1;
+	desc.info.UpdateSize();
+	desc.info.metadata.kind = ImageMetadataKind::Dcc;
+	desc.info.metadata.range = {meta1, Slice};
+	desc.view_info.format = desc.info.pixel_format;
+	desc.view_info.type = vk::ImageViewType::e2D;
+	desc.view_info.layer_count = 1;
+	desc.candidate = true;
+
+	std::array<uint8_t, Slice> codes {};
+	codes.fill(0x00);
+	Libs::LibKernel::Memory::WriteBacking(meta1, codes.data(), codes.size());
+	const auto id = textures.FindImage(desc);
+	auto& image = textures.GetImage(id);
+	const auto initial = image.write_count;
+	const char* failure = nullptr;
+	if (initial != 1) {
+		failure = "aliased candidate DCC clear did not perform initial clear";
+	} else if (!textures.ColorClearApplied(id, desc)) {
+		failure = "aliased candidate DCC clear did not report ColorClearApplied";
+	}
+	(void)image.GetBarriers(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+	                      vk::PipelineStageFlagBits2::eFragmentShader, std::nullopt);
+	if (failure == nullptr && (!textures.ColorClearApplied(id, desc) || textures.FindImage(desc) != id ||
+	                           image.write_count != initial)) {
+		failure = "aliased candidate DCC clear repeated GPU clear after read-only layout barrier";
+	}
+
+	codes.fill(0xc0);
+	Libs::LibKernel::Memory::WriteBacking(meta2, codes.data(), codes.size());
+	if (failure == nullptr && textures.ColorClearApplied(id, desc)) {
+		failure = "aliased candidate DCC clear ignored silent metadata write through second mapping";
+	}
+	(void)textures.FindImage(desc);
+	if (failure == nullptr && image.write_count != initial + 1) {
+		failure = "aliased candidate DCC clear did not re-clear after alias metadata write";
+	}
+
+	constexpr uint64_t DownloadBytes = uint64_t {Width} * Width * sizeof(uint32_t);
+	Buffer output(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, DownloadBytes);
+	const std::array copies {vk::BufferImageCopy {0, 0, 0, {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+	                                              {}, desc.info.extent}};
+	image.Download(copies, output.Handle(), 0, DownloadBytes);
+	scheduler.Finish();
+	output.Invalidate(0, DownloadBytes);
+	const auto* pixels = reinterpret_cast<const uint32_t*>(output.Mapped().data());
+	if (failure == nullptr &&
+	    !std::all_of(pixels, pixels + Width * Width, [](uint32_t pixel) { return pixel == 0xffffffffu; })) {
+		failure = "aliased candidate DCC clear produced wrong cleared texels after alias write";
+	}
+
+	void* unrelated = nullptr;
+	if (failure == nullptr &&
+	    (sceKernelMapFlexibleMemory(&unrelated, 0x4000, CpuReadWrite, 0) != 0 || unrelated == nullptr ||
+	     sceKernelMunmap(reinterpret_cast<uint64_t>(unrelated), 0x4000) != 0)) {
+		failure = "could not exercise unrelated BackingEpoch bump";
+	}
+	if (failure == nullptr && !textures.ColorClearApplied(id, desc)) {
+		failure = "aliased candidate DCC clear lost reuse across unrelated BackingEpoch change";
+	}
+
+	if (sceKernelMunmap(va2, Bytes) != 0 && failure == nullptr) {
+		failure = "could not unmap second direct memory alias";
+	}
+	uint64_t after_unmap_stamp = 0;
+	if (failure == nullptr &&
+	    (Libs::LibKernel::Memory::BackingStamp(meta1, Slice, &after_unmap_stamp) !=
+	         Libs::LibKernel::Memory::BackingShare::Sole ||
+	     after_unmap_stamp == meta_stamp || textures.ColorClearApplied(id, desc))) {
+		failure = "aliased candidate DCC clear kept stale stamps after alias unmap";
+	}
+	scheduler.Finish();
+	if (sceKernelMunmap(va1, Bytes) != 0 && failure == nullptr) {
+		failure = "could not unmap primary direct memory mapping";
+	}
+	if (sceKernelReleaseDirectMemory(phys, Bytes) != 0 && failure == nullptr) {
+		failure = "could not release direct memory for aliased candidate DCC clear";
+	}
+	return failure;
+}
+
 extern "C" int RunKytyImageWriteBackAliasTest() {
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -1630,6 +1754,9 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 	}
 	if (failure == nullptr) {
 		failure = CheckSharedBackingFill(graphics);
+	}
+	if (failure == nullptr) {
+		failure = CheckAliasedCandidateColorClear(graphics);
 	}
 	if (sceKernelMunmap(address, GuestBytes) != 0) {
 		std::fputs("kyty_shim_image_write_back_alias: FAILED: could not unmap guest backing\n", stderr);
