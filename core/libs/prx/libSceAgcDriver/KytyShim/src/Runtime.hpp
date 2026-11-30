@@ -15,7 +15,7 @@ inline constexpr int GraphicsInterruptEvent = 0;
 inline constexpr int FirstComputeInterruptEvent = 0x20;
 inline constexpr int ComputeInterruptEvents = 7 * 8;
 
-void StartRuntime();
+void StartRuntime(bool persistentPipelineCache = true);
 
 void ReportNativeRayTracing(const Libs::Graphics::GraphicContext& graphics);
 

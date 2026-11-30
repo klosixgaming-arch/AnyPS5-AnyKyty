@@ -77,7 +77,7 @@ void DllReportHost(const void* properties, const void* driver, const void* memor
 
 namespace KytyShim {
 
-void StartRuntime();
+void StartRuntime(bool persistentPipelineCache = true);
 void ReportNativeRayTracing(const Libs::Graphics::GraphicContext& graphics);
 void RouteInterrupts(Libs::Graphics::RenderContext& renderer);
 void InstallFaultChain();
@@ -439,7 +439,7 @@ Libs::Graphics::RenderContext& Renderer() {
     Libs::Graphics::RenderContext* started = nullptr;
     auto thread = Libc::StartHostThread([&failure, &started] {
         try {
-            KytyShim::StartRuntime();
+            KytyShim::StartRuntime(!KytyShim::Replay::Tracking() || std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr);
             Common::InitializeThreads();
             Libs::Graphics::Initialize();
             started = g_renderer;
@@ -624,7 +624,7 @@ extern "C" void AgcDriverSuspendPoint_nid_postfix() try {
 }
 
 extern "C" bool AgcDriverHasStartupPipelineData_nid_postfix() {
-    KytyShim::StartRuntime();
+    KytyShim::StartRuntime(!KytyShim::Replay::Tracking() || std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr);
     return Libs::Graphics::PipelineCache::HasStartupPipelineData();
 }
 

@@ -1,6 +1,5 @@
 #include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/NativeRt.hpp"
-#include "prx/libSceAgcDriver/KytyShim/src/Replay.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/ShaderCachePolicy.hpp"
 #include "prx/libSceVideoOut/include/VblankSchedule.hpp"
 
@@ -227,8 +226,7 @@ NativeRt::DeviceSupport QueryDeviceSupport(vk::PhysicalDevice device) {
     return support;
 }
 
-void ConfigureDriverShaderDiskCache() {
-    const bool persistentPipelineCache = !KytyShim::Replay::Tracking() || std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
+void ConfigureDriverShaderDiskCache(bool persistentPipelineCache) {
 #ifdef _WIN32
     const auto getEnv = [](const wchar_t* name) -> std::wstring {
         const DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
@@ -296,16 +294,16 @@ void ConfigureDriverShaderDiskCache() {
 
 }
 
-void StartRuntime() {
+void StartRuntime(bool persistentPipelineCache) {
     static std::once_flag started;
-    std::call_once(started, [] {
+    std::call_once(started, [persistentPipelineCache] {
         std::string applied;
         const auto options = OptionsFromEnvironment(applied);
         Common::Ab::Start();
         Config::Initialize();
         Config::Load(options);
         Log::Initialize();
-        ConfigureDriverShaderDiskCache();
+        ConfigureDriverShaderDiskCache(persistentPipelineCache);
         std::fprintf(stderr, "[kyty] runtime started, settings: %s\n", applied.empty() ? "Kyty's defaults" : applied.c_str());
     });
 }
