@@ -1415,24 +1415,87 @@ size_t RenderExecutor::TrimTableBindings() {
 		bytes += TableStateBytes(state);
 	}
 	m_table_state_bytes = bytes;
-	if (bytes <= TableStateBudgetBytes) {
+	constexpr size_t RingTrimTarget = TableStateBudgetBytes * 7 / 8;
+	if (bytes <= RingTrimTarget) {
 		return slots;
 	}
 	constexpr uint64_t RecentPreparations = 256;
 	std::vector<std::tuple<bool, uint64_t, uint64_t>> candidates;
+	candidates.reserve(m_table_states.size());
+	const auto frame = CurrentFrame();
 	for (const auto& [program, state]: m_table_states) {
 		if (state.last_prepared > m_table_reset_stamp) {
 			continue;
 		}
-		const auto frame  = CurrentFrame();
 		const bool recent = frame != 0u ? state.last_frame + 1u >= frame
 		                                : m_table_prepare_stamp - state.last_prepared < RecentPreparations;
-		candidates.emplace_back(recent, recent ? UINT64_MAX - state.last_prepared : state.last_prepared, program);
+		candidates.emplace_back(recent, state.last_prepared, program);
 	}
 	std::ranges::sort(candidates);
 	auto& semaphore = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto& heap      = m_context.GetDescriptorHeap();
 	semaphore.Refresh();
+	const auto trim_rings = [&](bool trim_recent, size_t keep_per_key, size_t target_bytes) {
+		for (const auto& [recent, stamp, program]: candidates) {
+			if (bytes <= target_bytes) {
+				break;
+			}
+			if (recent != trim_recent) {
+				continue;
+			}
+			const auto found = m_table_states.find(program);
+			if (found == m_table_states.end() || found->second.ring.size() <= keep_per_key) {
+				continue;
+			}
+			auto& state = found->second;
+			for (;;) {
+				if (bytes <= target_bytes || state.ring.size() <= keep_per_key) {
+					break;
+				}
+				size_t victim_idx = state.ring.size();
+				for (size_t i = 0; i < state.ring.size(); i++) {
+					const auto& entry = state.ring[i];
+					if (!semaphore.IsFree(entry.tick)) {
+						continue;
+					}
+					size_t peers = 0;
+					for (const auto& peer: state.ring) {
+						if (peer.signature == entry.signature && peer.placement == entry.placement) {
+							++peers;
+						}
+					}
+					if (peers <= keep_per_key) {
+						continue;
+					}
+					if (victim_idx == state.ring.size() || entry.tick < state.ring[victim_idx].tick) {
+						victim_idx = i;
+					}
+				}
+				if (victim_idx == state.ring.size()) {
+					break;
+				}
+				const auto freed_bytes = state.ring[victim_idx].descriptors * PersistentDescriptorBytes +
+				                         state.ring[victim_idx].non_table_bytes.capacity();
+				heap.ReleasePersistent(state.ring[victim_idx].set);
+				state.ring.erase(state.ring.begin() + static_cast<std::ptrdiff_t>(victim_idx));
+				bytes -= std::min(bytes, freed_bytes);
+			}
+		}
+	};
+	trim_rings(false, 1u, RingTrimTarget);
+	if (bytes > TableStateBudgetBytes) {
+		trim_rings(true, 4u, TableStateBudgetBytes);
+	}
+	m_table_state_bytes = bytes;
+	if (bytes <= TableStateBudgetBytes) {
+		return slots;
+	}
+	for (auto& [recent, order, program]: candidates) {
+		if (recent) {
+			order = UINT64_MAX - order;
+		}
+	}
+	std::ranges::sort(candidates);
 	for (const auto& [recent, stamp, program]: candidates) {
 		if (bytes <= TableStateBudgetBytes) {
 			break;
@@ -1448,7 +1511,7 @@ size_t RenderExecutor::TrimTableBindings() {
 			heap.ReleasePersistent(entry.set);
 		}
 		slots -= state.values.capacity();
-		bytes -= TableStateBytes(state);
+		bytes -= std::min(bytes, TableStateBytes(state));
 		m_table_states.erase(found);
 		m_table_stats.retired_bindings++;
 		m_runtime_stats.fixed_retired++;
@@ -4419,14 +4482,16 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
                                                                                TableBindingState::RingOutcome* outcome) {
 	constexpr size_t            BaseRingSets = 12;
 	const size_t                ring_limit =
-	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {192}
-	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {96}
-	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {48}
+	    m_table_state_bytes < TableStateBudgetBytes / 2        ? size_t {128}
+	    : m_table_state_bytes < TableStateBudgetBytes * 3 / 4  ? size_t {96}
+	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {64}
+	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {32}
 	                                                            : BaseRingSets;
 	const size_t                placement_limit =
-	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {96}
-	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {32}
-	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {12}
+	    m_table_state_bytes < TableStateBudgetBytes / 2        ? size_t {48}
+	    : m_table_state_bytes < TableStateBudgetBytes * 3 / 4  ? size_t {32}
+	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {16}
+	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {8}
 	                                                            : size_t {4};
 	auto&                       semaphore    = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto&                       heap         = m_context.GetDescriptorHeap();
