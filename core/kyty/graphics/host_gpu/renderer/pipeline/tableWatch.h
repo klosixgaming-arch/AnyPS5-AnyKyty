@@ -39,32 +39,63 @@ public:
 		return true;
 	}
 
+	struct CollectStats final {
+		uint64_t pending         = 0;
+		uint64_t untracked       = 0;
+		uint64_t image_journal   = 0;
+		uint64_t element_journal = 0;
+		uint64_t bound           = 0;
+	};
+
 	template <typename Fn>
 	[[nodiscard]] bool Collect(const ImageChangeJournal& images, uint64_t image_head,
 	                           const TableElementJournal& elements, uint64_t element_head,
-	                           std::span<const uint32_t> bound_images, Fn&& visit) {
+	                           std::span<const uint32_t> bound_images, Fn&& visit, CollectStats* stats = nullptr) {
 		if (!m_valid) {
 			return false;
 		}
 		for (const auto element: m_pending) {
 			if (element < m_is_pending.size() && m_is_pending[element] != 0) {
+				if (stats != nullptr) {
+					stats->pending++;
+				}
 				visit(element);
 			}
 		}
 		for (auto element = m_tracked; element < m_count; element++) {
+			if (stats != nullptr) {
+				stats->untracked++;
+			}
 			visit(element);
 		}
-		const auto visit_image = [&](uint32_t image) { m_images.ForEach(image, visit); };
-		if (!images.ForEach(m_image_seq, image_head, visit_image)) {
+		if (!images.ForEach(m_image_seq, image_head, [&](uint32_t image) {
+			    m_images.ForEach(image, [&](uint32_t element) {
+				    if (stats != nullptr) {
+					    stats->image_journal++;
+				    }
+				    visit(element);
+			    });
+		    })) {
 			return false;
 		}
-		const bool known =
-		    elements.ForEach(m_element_seq, element_head, [&](uint32_t slot) { m_slots.ForEach(slot, visit); });
+		const bool known = elements.ForEach(m_element_seq, element_head, [&](uint32_t slot) {
+			m_slots.ForEach(slot, [&](uint32_t element) {
+				if (stats != nullptr) {
+					stats->element_journal++;
+				}
+				visit(element);
+			});
+		});
 		if (!known) {
 			return false;
 		}
 		for (const auto image: bound_images) {
-			visit_image(image);
+			m_images.ForEach(image, [&](uint32_t element) {
+				if (stats != nullptr) {
+					stats->bound++;
+				}
+				visit(element);
+			});
 		}
 		return true;
 	}

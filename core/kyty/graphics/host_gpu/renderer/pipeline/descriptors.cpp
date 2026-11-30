@@ -1394,8 +1394,12 @@ void RenderExecutor::TrimTableResolutions() {
 
 size_t RenderExecutor::TableStateBytes(const TableBindingState& state) {
 	const auto bytes = [](const auto& items) { return items.capacity() * sizeof(*items.data()); };
-	uint64_t   descriptors = static_cast<bool>(state.slot_set) ? state.slot_set_descriptors : 0u;
-	for (const auto& entry: state.ring) descriptors += entry.descriptors;
+	uint64_t   descriptors    = static_cast<bool>(state.slot_set) ? state.slot_set_descriptors : 0u;
+	size_t     ring_snap_bytes = 0;
+	for (const auto& entry: state.ring) {
+		descriptors += entry.descriptors;
+		ring_snap_bytes += entry.non_table_bytes.capacity();
+	}
 	const size_t version_map_bytes =
 	    state.version_to_element.bucket_count() * sizeof(void*) +
 	    state.version_to_element.size() * (sizeof(std::pair<const uint32_t, uint32_t>) + 2 * sizeof(void*));
@@ -1404,7 +1408,7 @@ size_t RenderExecutor::TableStateBytes(const TableBindingState& state) {
 	       bytes(state.element_slot_count) + bytes(state.slot_prev) + bytes(state.slot_next) + version_map_bytes +
 	       bytes(state.spans) + bytes(state.always) + bytes(state.always_settled) +
 	       bytes(state.unchecked_backing) + bytes(state.marks) +
-	       bytes(state.checked) + bytes(state.ring) + bytes(state.slot_log) + state.watch.Bytes() +
+	       bytes(state.checked) + bytes(state.ring) + ring_snap_bytes + bytes(state.slot_log) + state.watch.Bytes() +
 	       descriptors * PersistentDescriptorBytes;
 }
 
@@ -1487,14 +1491,18 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    "budget, {} generation bumps; {} entries in use, {} keys seen, {} elements; "
 	    "{} shader bindings retained with {} slots ({:.1f} MiB of a {} MiB ceiling), {} bindings retired; {} reused "
 	    "tables rebound over {} elements, "
-	    "{} elements checked, {} full scans\n",
+	    "{} elements checked, {} full scans; ring: inflight={} clean={} patched={} expired={} alloc={} evicted={} "
+	    "transient={} copied_slots={}; watch_visits: pending={} untracked={} img={} elem={} bound={}\n",
 	    seconds, taken.prepared, taken.bindings, taken.reused, taken.prepared - taken.reused, taken.unfinished,
 	    taken.renewed, taken.layout, taken.left_renewed + taken.left_size, taken.left_renewed, taken.left_size,
 	    m_table_resolutions.Capacity(), cache.lookups, cache.hits, cache.created, cache.recreated, cache.evicted,
 	    cache.overflowed, MaxTableElements, cache.trimmed, cache.generations, m_table_resolutions.Size(),
 	    m_table_resolutions.KnownKeys(), m_table_element_count, m_table_states.size(), binding_slots,
 	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u), TableStateBudgetBytes >> 20u,
-	    taken.retired_bindings, taken.rebinds, taken.elements, taken.candidates, taken.full_scans));
+	    taken.retired_bindings, taken.rebinds, taken.elements, taken.candidates, taken.full_scans,
+	    taken.ring_reused_inflight, taken.ring_reused_clean, taken.ring_patched, taken.ring_log_expired,
+	    taken.ring_cold_alloc, taken.ring_evicted, taken.ring_transient, taken.copy_descriptors,
+	    taken.cand_pending, taken.cand_untracked, taken.cand_img_journal, taken.cand_elem_journal, taken.cand_bound));
 }
 
 RenderExecutor::TableResolution&
@@ -2394,9 +2402,11 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 	watch.Begin(element_count);
 	const auto image_seq   = Image::change_journal.Head();
 	const auto element_seq = m_table_element_journal->Head();
-	uint64_t   considered  = 0;
+	uint64_t                 considered = 0;
+	TableWatch::CollectStats watch_stats;
 	const bool full = !watch.Collect(Image::change_journal, image_seq, *m_table_element_journal, element_seq,
-	                                 m_bound_image_indices, [&](uint32_t index) {
+	                                 m_bound_image_indices,
+	                                 [&](uint32_t index) {
 		                                 if (!watch.Consider(index)) {
 			                                 return;
 		                                 }
@@ -2405,7 +2415,13 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 		                                     !still_unchanged(state.checked[index])) {
 			                                 m_table_checks.push_back(index);
 		                                 }
-	                                 });
+	                                 },
+	                                 &watch_stats);
+	m_table_stats.cand_pending += watch_stats.pending;
+	m_table_stats.cand_untracked += watch_stats.untracked;
+	m_table_stats.cand_img_journal += watch_stats.image_journal;
+	m_table_stats.cand_elem_journal += watch_stats.element_journal;
+	m_table_stats.cand_bound += watch_stats.bound;
 	if (!full) {
 		std::ranges::sort(m_table_checks);
 	} else {
@@ -4367,9 +4383,10 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 
 RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(TableBindingState&      state,
                                                                                vk::DescriptorSetLayout layout,
-                                                                               uint64_t signature, uint64_t placement) {
+                                                                               uint64_t signature, uint64_t placement,
+                                                                               TableBindingState::RingOutcome* outcome) {
 	constexpr size_t            BaseRingSets = 12;
-	constexpr size_t            MaxRingSets  = 64;
+	constexpr size_t            MaxRingSets  = 128;
 	const size_t                ring_limit   = m_table_state_bytes < TableStateBudgetBytes * 3 / 4 ? MaxRingSets : BaseRingSets;
 	auto&                       semaphore    = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto&                       heap         = m_context.GetDescriptorHeap();
@@ -4383,6 +4400,7 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 			}
 		}
 		if (best != nullptr) {
+			if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::MatchedFree;
 			return best;
 		}
 		if (pass == 0) {
@@ -4390,28 +4408,38 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		}
 	}
 	const auto assign = [&](TableBindingState::RingSet& entry) {
-		entry.layout    = layout;
-		entry.signature = signature;
-		entry.placement = placement;
-		entry.version   = 0;
+		entry.layout         = layout;
+		entry.signature      = signature;
+		entry.placement      = placement;
+		entry.version        = 0;
+		entry.non_table_hash = 0;
+		entry.non_table_bytes.clear();
 		return &entry;
 	};
 	if (state.ring.size() < ring_limit) {
 		const auto set = heap.CommitPersistent(layout);
-		if (!set) return nullptr;
+		if (!set) {
+			if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::TransientFallback;
+			return nullptr;
+		}
 		auto& entry       = state.ring.emplace_back();
 		entry.set         = set;
 		entry.descriptors = heap.LayoutDescriptors(layout);
 		m_table_state_bytes += entry.descriptors * PersistentDescriptorBytes;
+		if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::ColdAlloc;
 		return assign(entry);
 	}
 	TableBindingState::RingSet* oldest = nullptr;
 	for (auto& entry: state.ring) {
 		if (!semaphore.IsFree(entry.tick)) continue;
-		if (entry.signature == signature) return assign(entry);
+		if (entry.signature == signature) {
+			if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::Evicted;
+			return assign(entry);
+		}
 		if (oldest == nullptr || entry.tick < oldest->tick) oldest = &entry;
 	}
 	if (oldest == nullptr) {
+		if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::TransientFallback;
 		return nullptr;
 	}
 	const uint64_t old_descriptors = oldest->descriptors;
@@ -4419,11 +4447,14 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 	m_table_state_bytes -= std::min(m_table_state_bytes, old_descriptors * PersistentDescriptorBytes);
 	oldest->set = heap.CommitPersistent(layout);
 	if (!oldest->set) {
+		m_table_state_bytes -= std::min(m_table_state_bytes, oldest->non_table_bytes.capacity());
 		state.ring.erase(state.ring.begin() + (oldest - state.ring.data()));
+		if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::TransientFallback;
 		return nullptr;
 	}
 	oldest->descriptors = heap.LayoutDescriptors(layout);
 	m_table_state_bytes += oldest->descriptors * PersistentDescriptorBytes;
+	if (outcome != nullptr) *outcome = TableBindingState::RingOutcome::Evicted;
 	return assign(*oldest);
 }
 
@@ -4970,122 +5001,270 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				ring_ok    = ring_ok && table.copied && (ring_state == nullptr || ring_state == table.state);
 				ring_state = table.state;
 			}
-			TableBindingState::RingSet* ring = nullptr;
+			TableBindingState::RingSet*    ring             = nullptr;
+			uint64_t                       sig_key          = 0;
+			uint64_t                       placement        = 0;
+			uint64_t                       non_table_hash   = 0;
+			bool                           snapshot_ok      = false;
+			bool                           ring_bound_exact = false;
+			TableBindingState::RingOutcome ring_outcome     = TableBindingState::RingOutcome::TransientFallback;
 			if (ring_ok) {
 				const auto signature = DescriptorHeap::LayoutSignature(target.layout);
-				uint64_t   placement = signature != 0u ? signature : reinterpret_cast<uintptr_t>(static_cast<VkDescriptorSetLayout>(target.layout));
+				sig_key              = signature != 0u
+				                           ? signature
+				                           : reinterpret_cast<uintptr_t>(static_cast<VkDescriptorSetLayout>(target.layout));
+				placement            = sig_key;
 				for (const auto& table: table_ranges) {
 					for (const uint64_t value: {uint64_t {table.binding}, uint64_t {table.base}, uint64_t {table.capacity}}) {
 						placement = (placement ^ value) * 0x100000001b3ull;
 						placement ^= placement >> 29u;
 					}
 				}
-				ring = AcquireTableRingSet(*ring_state, target.layout,
-				                           signature != 0u ? signature : reinterpret_cast<uintptr_t>(static_cast<VkDescriptorSetLayout>(target.layout)),
-				                           placement);
-			}
-			const auto set = ring != nullptr ? ring->set : heap.Commit(target.layout);
-			if (ring != nullptr && ring->version >= ring_state->slot_log_floor) {
-				if (m_table_ring_seen.size() < ring_state->slot_infos.size()) {
-					m_table_ring_seen.resize(ring_state->slot_infos.size(), 0);
-				}
-				m_table_ring_slots.clear();
-				const auto seen_stamp = ++m_table_ring_stamp;
-				for (auto change = std::ranges::upper_bound(ring_state->slot_log, ring->version, {},
-				                                            [](const auto& entry) { return entry.first; });
-				     change != ring_state->slot_log.end(); ++change) {
-					const auto slot = change->second;
-					if (m_table_ring_seen[slot] == seen_stamp) {
-						continue;
+				snapshot_ok = true;
+				m_table_non_table_bytes.clear();
+				const auto append_u32 = [&](uint32_t v) {
+					const auto at = m_table_non_table_bytes.size();
+					m_table_non_table_bytes.resize(at + sizeof(v));
+					std::memcpy(m_table_non_table_bytes.data() + at, &v, sizeof(v));
+				};
+				const auto append_u64 = [&](uint64_t v) {
+					const auto at = m_table_non_table_bytes.size();
+					m_table_non_table_bytes.resize(at + sizeof(v));
+					std::memcpy(m_table_non_table_bytes.data() + at, &v, sizeof(v));
+				};
+				for (const auto& w: m_descriptor_writes) {
+					if (w.pNext != nullptr) {
+						snapshot_ok = false;
+						break;
 					}
-					m_table_ring_seen[slot] = seen_stamp;
-					m_table_ring_slots.push_back(slot);
-				}
-				if (!m_table_ring_slots.empty()) {
-					if (m_table_ring_slots.size() > 1) {
-						std::ranges::sort(m_table_ring_slots);
+					append_u32(w.dstBinding);
+					append_u32(w.dstArrayElement);
+					append_u32(w.descriptorCount);
+					append_u32(static_cast<uint32_t>(w.descriptorType));
+					if (w.pBufferInfo != nullptr) {
+						append_u32(1u);
+						for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+							append_u64(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(w.pBufferInfo[i].buffer)));
+							append_u64(uint64_t {w.pBufferInfo[i].offset});
+							append_u64(uint64_t {w.pBufferInfo[i].range});
+						}
+					} else if (w.pImageInfo != nullptr) {
+						append_u32(2u);
+						for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+							append_u64(reinterpret_cast<uint64_t>(static_cast<VkSampler>(w.pImageInfo[i].sampler)));
+							append_u64(reinterpret_cast<uint64_t>(static_cast<VkImageView>(w.pImageInfo[i].imageView)));
+							append_u32(static_cast<uint32_t>(w.pImageInfo[i].imageLayout));
+						}
+					} else if (w.pTexelBufferView != nullptr) {
+						append_u32(3u);
+						for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+							append_u64(reinterpret_cast<uint64_t>(static_cast<VkBufferView>(w.pTexelBufferView[i])));
+						}
+					} else {
+						snapshot_ok = false;
+						break;
 					}
-					append_coalesced_writes(m_table_ring_slots, table_ranges, ring_state->slot_infos, nullptr, false,
-					                        m_descriptor_writes);
 				}
-			} else {
-				AppendTableBindingFills(
-				    m_table_fills, fill_writes,
-				    [&](const void* state) {
-					    return ProveTableSlotsLive(*static_cast<const TableBindingState*>(state))
-					               ? std::span<const uint8_t> {}
-					               : std::span<const uint8_t> {m_table_slot_live};
-				    },
-				    m_table_writes, m_descriptor_copies);
-			}
-			if (ring != nullptr) {
-				ring->tick    = m_context.GetCommandScheduler().CurrentTick();
-				ring->version = ring_state->slot_version;
-			}
-			for (const auto& table: table_ranges) {
-				auto& log = table.state->slot_log;
-				if (log.size() > 65536) {
-					const auto keep             = log.end() - 32768;
-					table.state->slot_log_floor = (keep - 1)->first;
-					log.erase(log.begin(), keep);
-				}
-			}
-			PatchTableSetUpdate(set, m_descriptor_writes, m_table_writes, m_descriptor_copies, m_slot_set_writes);
-			m_table_writes.clear();
-			Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten,
-			                            m_descriptor_writes.size() + m_descriptor_copies.size());
-			if (table_ranges.empty() && m_descriptor_copies.empty() && m_slot_set_writes.empty()) {
-				vk_buffer.updateAndBindDescriptorSet(device, pipeline_bind_point, pipeline.pipeline_layout, target.index,
-				                                     set, static_cast<uint32_t>(m_descriptor_writes.size()),
-				                                     m_descriptor_writes.data());
-			} else {
-				device.updateDescriptorSets(static_cast<uint32_t>(m_descriptor_writes.size()),
-				                            m_descriptor_writes.data(),
-				                            static_cast<uint32_t>(m_descriptor_copies.size()),
-				                            m_descriptor_copies.data());
-				m_descriptor_copies.clear();
-				for (const auto& table: table_ranges) {
-					auto& state = *table.state;
-					if (table.copied || !state.valid) {
-						continue;
-					}
-					if (!state.source_layout) {
-						std::vector<vk::DescriptorSetLayoutBinding> sources;
-						for (const auto& other: table_ranges) {
-							if (other.state != &state) continue;
-							const auto found = std::ranges::find(sources, other.binding, &vk::DescriptorSetLayoutBinding::binding);
-							const auto end   = other.source_base + other.capacity;
-							if (found == sources.end()) {
-								sources.push_back({other.binding, NativeDescriptorType(other.kind), end, vk::ShaderStageFlagBits::eAll});
-							} else {
-								found->descriptorCount = std::max(found->descriptorCount, end);
+				if (snapshot_ok) {
+					non_table_hash = XXH3_64bits(m_table_non_table_bytes.data(), m_table_non_table_bytes.size());
+					if (m_slot_set_writes.empty() && ring_state->slot_version != 0u) {
+						for (auto& entry: ring_state->ring) {
+							if (entry.signature == sig_key && entry.placement == placement &&
+							    entry.version == ring_state->slot_version &&
+							    entry.non_table_hash == non_table_hash &&
+							    entry.non_table_bytes.size() == m_table_non_table_bytes.size() &&
+							    (m_table_non_table_bytes.empty() ||
+							     std::memcmp(entry.non_table_bytes.data(), m_table_non_table_bytes.data(),
+							                 m_table_non_table_bytes.size()) == 0)) {
+								const bool was_inflight =
+								    !m_context.GetCommandScheduler().GetMasterSemaphore().IsFree(entry.tick);
+								entry.tick = m_context.GetCommandScheduler().CurrentTick();
+								(was_inflight ? m_table_stats.ring_reused_inflight
+								              : m_table_stats.ring_reused_clean)++;
+								vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout,
+								                             target.index, 1, &entry.set, 0, nullptr);
+								ring_bound_exact = true;
+								break;
 							}
 						}
-						std::ranges::sort(sources, {}, &vk::DescriptorSetLayoutBinding::binding);
-						state.source_layout        = TableSourceLayout(sources);
-						state.slot_set             = heap.CommitPersistent(state.source_layout);
-						if (state.slot_set) state.slot_set_descriptors = heap.LayoutDescriptors(state.source_layout);
 					}
-					if (!state.slot_set) continue;
-					AppendImageTableSeed(table.binding, NativeDescriptorType(table.kind),
-					                     {.base        = table.base,
-					                      .capacity    = table.capacity,
-					                      .first_slot  = table.first_slot,
-					                      .source_base = table.source_base},
-					                     fill_writes, set, state.slot_set, state.slot_infos, m_table_writes,
-					                     m_descriptor_copies);
-					state.slot_set_current = true;
 				}
-				if (!m_table_writes.empty() || !m_descriptor_copies.empty()) {
-					Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten,
-					                            m_table_writes.size() + m_descriptor_copies.size());
-					device.updateDescriptorSets(static_cast<uint32_t>(m_table_writes.size()),
-					                            m_table_writes.data(),
+				if (ring_bound_exact) {
+					m_descriptor_writes.clear();
+					m_table_writes.clear();
+					m_descriptor_copies.clear();
+					m_slot_set_writes.clear();
+				} else {
+					ring = AcquireTableRingSet(*ring_state, target.layout, sig_key, placement, &ring_outcome);
+					if (ring == nullptr) {
+						m_table_stats.ring_transient++;
+					} else if (ring_outcome == TableBindingState::RingOutcome::ColdAlloc) {
+						m_table_stats.ring_cold_alloc++;
+					} else if (ring_outcome == TableBindingState::RingOutcome::Evicted) {
+						m_table_stats.ring_evicted++;
+					} else if (ring->version >= ring_state->slot_log_floor) {
+						m_table_stats.ring_patched++;
+					} else {
+						m_table_stats.ring_log_expired++;
+					}
+				}
+			}
+			if (!ring_bound_exact) {
+				const auto set = ring != nullptr ? ring->set : heap.Commit(target.layout);
+				if (ring != nullptr && ring->version >= ring_state->slot_log_floor) {
+					if (m_table_ring_seen.size() < ring_state->slot_infos.size()) {
+						m_table_ring_seen.resize(ring_state->slot_infos.size(), 0);
+					}
+					m_table_ring_slots.clear();
+					const auto seen_stamp = ++m_table_ring_stamp;
+					for (auto change = std::ranges::upper_bound(ring_state->slot_log, ring->version, {},
+					                                            [](const auto& entry) { return entry.first; });
+					     change != ring_state->slot_log.end(); ++change) {
+						const auto slot = change->second;
+						if (m_table_ring_seen[slot] == seen_stamp) {
+							continue;
+						}
+						m_table_ring_seen[slot] = seen_stamp;
+						m_table_ring_slots.push_back(slot);
+					}
+					if (!m_table_ring_slots.empty()) {
+						if (m_table_ring_slots.size() > 1) {
+							std::ranges::sort(m_table_ring_slots);
+						}
+						append_coalesced_writes(m_table_ring_slots, table_ranges, ring_state->slot_infos, nullptr, false,
+						                        m_descriptor_writes);
+					}
+				} else {
+					AppendTableBindingFills(
+					    m_table_fills, fill_writes,
+					    [&](const void* state) {
+						    return ProveTableSlotsLive(*static_cast<const TableBindingState*>(state))
+						               ? std::span<const uint8_t> {}
+						               : std::span<const uint8_t> {m_table_slot_live};
+					    },
+					    m_table_writes, m_descriptor_copies);
+				}
+				if (ring != nullptr) {
+					ring->tick    = m_context.GetCommandScheduler().CurrentTick();
+					ring->version = ring_state->slot_version;
+					const size_t prev_cap = ring->non_table_bytes.capacity();
+					if (snapshot_ok) {
+						ring->non_table_hash = non_table_hash;
+						ring->non_table_bytes.assign(m_table_non_table_bytes.begin(), m_table_non_table_bytes.end());
+					} else {
+						ring->non_table_hash = 0;
+						ring->non_table_bytes.clear();
+					}
+					const size_t new_cap = ring->non_table_bytes.capacity();
+					if (new_cap >= prev_cap) {
+						m_table_state_bytes += new_cap - prev_cap;
+					} else {
+						m_table_state_bytes -= std::min(m_table_state_bytes, prev_cap - new_cap);
+					}
+				}
+				for (const auto& table: table_ranges) {
+					auto& state = *table.state;
+					auto& log   = state.slot_log;
+					if (log.size() > 4096 && !state.ring.empty()) {
+						uint64_t oldest_live = state.slot_version;
+						for (const auto& entry: state.ring) {
+							if (entry.version >= state.slot_log_floor) {
+								oldest_live = std::min(oldest_live, entry.version);
+							}
+						}
+						if (oldest_live > state.slot_log_floor) {
+							const auto erase_end = std::ranges::upper_bound(
+							    log, oldest_live, {}, &std::pair<uint64_t, uint32_t>::first);
+							log.erase(log.begin(), erase_end);
+							state.slot_log_floor = oldest_live;
+						}
+					}
+					if (log.size() > 65536) {
+						if (m_table_ring_seen.size() < state.slot_infos.size()) {
+							m_table_ring_seen.resize(state.slot_infos.size(), 0);
+						}
+						const auto seen_stamp = ++m_table_ring_stamp;
+						m_table_log_compact.clear();
+						for (auto it = log.rbegin(); it != log.rend(); ++it) {
+							if (it->second < m_table_ring_seen.size() &&
+							    m_table_ring_seen[it->second] != seen_stamp) {
+								m_table_ring_seen[it->second] = seen_stamp;
+								m_table_log_compact.push_back(*it);
+							}
+						}
+						std::ranges::reverse(m_table_log_compact);
+						log.swap(m_table_log_compact);
+					}
+					if (log.size() > 65536) {
+						const auto keep      = log.end() - 32768;
+						state.slot_log_floor = (keep - 1)->first;
+						log.erase(log.begin(), keep);
+					}
+				}
+				PatchTableSetUpdate(set, m_descriptor_writes, m_table_writes, m_descriptor_copies, m_slot_set_writes);
+				m_table_writes.clear();
+				Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten,
+				                            m_descriptor_writes.size() + m_descriptor_copies.size());
+				if (table_ranges.empty() && m_descriptor_copies.empty() && m_slot_set_writes.empty()) {
+					vk_buffer.updateAndBindDescriptorSet(device, pipeline_bind_point, pipeline.pipeline_layout,
+					                                     target.index, set,
+					                                     static_cast<uint32_t>(m_descriptor_writes.size()),
+					                                     m_descriptor_writes.data());
+				} else {
+					for (const auto& copy: m_descriptor_copies) {
+						m_table_stats.copy_descriptors += copy.descriptorCount;
+					}
+					device.updateDescriptorSets(static_cast<uint32_t>(m_descriptor_writes.size()),
+					                            m_descriptor_writes.data(),
 					                            static_cast<uint32_t>(m_descriptor_copies.size()),
 					                            m_descriptor_copies.data());
+					m_descriptor_copies.clear();
+					for (const auto& table: table_ranges) {
+						auto& state = *table.state;
+						if (table.copied || !state.valid) {
+							continue;
+						}
+						if (!state.source_layout) {
+							std::vector<vk::DescriptorSetLayoutBinding> sources;
+							for (const auto& other: table_ranges) {
+								if (other.state != &state) continue;
+								const auto found = std::ranges::find(sources, other.binding, &vk::DescriptorSetLayoutBinding::binding);
+								const auto end   = other.source_base + other.capacity;
+								if (found == sources.end()) {
+									sources.push_back({other.binding, NativeDescriptorType(other.kind), end, vk::ShaderStageFlagBits::eAll});
+								} else {
+									found->descriptorCount = std::max(found->descriptorCount, end);
+								}
+							}
+							std::ranges::sort(sources, {}, &vk::DescriptorSetLayoutBinding::binding);
+							state.source_layout        = TableSourceLayout(sources);
+							state.slot_set             = heap.CommitPersistent(state.source_layout);
+							if (state.slot_set) state.slot_set_descriptors = heap.LayoutDescriptors(state.source_layout);
+						}
+						if (!state.slot_set) continue;
+						AppendImageTableSeed(table.binding, NativeDescriptorType(table.kind),
+						                     {.base        = table.base,
+						                      .capacity    = table.capacity,
+						                      .first_slot  = table.first_slot,
+						                      .source_base = table.source_base},
+						                     fill_writes, set, state.slot_set, state.slot_infos, m_table_writes,
+						                     m_descriptor_copies);
+						state.slot_set_current = true;
+					}
+					if (!m_table_writes.empty() || !m_descriptor_copies.empty()) {
+						Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten,
+						                            m_table_writes.size() + m_descriptor_copies.size());
+						for (const auto& copy: m_descriptor_copies) {
+							m_table_stats.copy_descriptors += copy.descriptorCount;
+						}
+						device.updateDescriptorSets(static_cast<uint32_t>(m_table_writes.size()),
+						                            m_table_writes.data(),
+						                            static_cast<uint32_t>(m_descriptor_copies.size()),
+						                            m_descriptor_copies.data());
+					}
+					vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, target.index, 1, &set,
+					                             0, nullptr);
 				}
-				vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, target.index, 1, &set,
-				                             0, nullptr);
 			}
 		}
 	}
