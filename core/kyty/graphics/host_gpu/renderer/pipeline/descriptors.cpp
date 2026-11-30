@@ -358,11 +358,6 @@ bool MarkLiveTableSlots(std::span<const uint32_t> slots, std::span<const vk::Des
 	return all_live;
 }
 
-static bool DepthTableElement(TextureCache& texture_cache, const TextureBinding& texture) {
-	if (!texture.image_id) return false;
-	return texture_cache.GetImage(texture.image_id).info.IsDepth();
-}
-
 static Prospero::ImageType TextureType(const ShaderTextureResource& descriptor) {
 	const auto type = descriptor.Type();
 	return type == Prospero::ImageType::kCube ? Prospero::ImageType::kColor2DArray : type;
@@ -1738,6 +1733,18 @@ static bool ReadsStencilPlane(const Image& image, const TextureCache::ImageDesc&
 	       desc.info.data.End() <= image.info.stencil.End();
 }
 
+static bool TableWatchDepthUnsafe(const Image& image, const TextureBinding& texture) {
+	return image.is_depth_copy || image.is_stencil_copy || static_cast<bool>(image.depth_id) ||
+	       (image.info.IsDepth() && ReadsStencilPlane(image, texture.desc));
+}
+
+static bool DepthTableElement(TextureCache& texture_cache, const TextureBinding& texture) {
+	if (!texture.image_id) return false;
+	const auto& image = texture_cache.GetImage(texture.image_id);
+	return image.info.IsDepth() &&
+	       (TableWatchDepthUnsafe(image, texture) || image.info.metadata.kind == ImageMetadataKind::Htile);
+}
+
 static bool ImageReadReady(const Image& image, const TextureBinding& texture) {
 	const auto layout = image.info.IsDepth() && (!image.info.data.Empty() || image.is_depth_copy)
 	                        ? image.ReadLayout()
@@ -2472,7 +2479,7 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 			}
 			const auto* image = image_id ? texture_cache.m_slot_images.try_get(image_id) : nullptr;
 			if (slot >= m_table_element_versions.size() ||
-			    (image != nullptr && (image->info.IsDepth() || image->is_depth_copy))) {
+			    (image != nullptr && TableWatchDepthUnsafe(*image, resolution.texture))) {
 				checked = {};
 				continue;
 			}
@@ -4940,14 +4947,14 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				    (image->info.data.Empty() ||
 				     (image->registered && view.valid &&
 				      ImageLookupState::Of(texture.image_id, *image) == view.state)) &&
-				    !image->info.IsDepth() && !image->is_depth_copy && ImageReadReady(*image, texture)) {
+				    !TableWatchDepthUnsafe(*image, texture) && ImageReadReady(*image, texture)) {
 					table_state->checked[index] = {texture.image_id.index,
 					                               texture_cache.ImageVersion(texture.image_id), slot,
 					                               m_table_element_versions[slot]};
 					table_state->watch.TrackCommitted(index, true, texture.image_id.index, slot);
 				} else if (image == nullptr) {
 					m_table_stats.pending_other++;
-				} else if (image->info.IsDepth() || image->is_depth_copy) {
+				} else if (TableWatchDepthUnsafe(*image, texture)) {
 					m_table_stats.pending_depth++;
 				} else if (texture.desc.type == TextureCache::BindingType::Storage || image->binding.shader_write ||
 				           image->binding.force_general) {
