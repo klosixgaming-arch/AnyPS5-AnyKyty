@@ -1904,10 +1904,7 @@ void RenderExecutor::TrackTableElement(TableBindingState& state, uint32_t elemen
 	using Checked       = TableBindingState::Checked;
 	const auto& checked = state.checked[element];
 	state.watch.Track(element, checked.image != Checked::None, checked.image < Checked::NullImage, checked.image,
-	                  checked.element, [&](uint32_t other, uint32_t slot) {
-		                  return other < state.checked.size() && state.checked[other].image != Checked::None &&
-		                         state.checked[other].element == slot;
-	                  });
+	                  checked.element);
 }
 
 void RenderExecutor::IndexTableSlots(TableBindingState& state) {

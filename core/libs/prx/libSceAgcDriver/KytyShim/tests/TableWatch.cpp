@@ -9,6 +9,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -132,11 +133,78 @@ struct Table {
 
 void Track(Table& table, uint32_t element) {
 	const auto& checked = table.checked[element];
-	table.watch.Track(element, checked.valid, !checked.null_image, checked.image, checked.slot,
-	                  [&](uint32_t other, uint32_t slot) {
-		                  return other < table.checked.size() && table.checked[other].valid &&
-		                         table.checked[other].slot == slot;
-	                  });
+	table.watch.Track(element, checked.valid, !checked.null_image, checked.image, checked.slot);
+}
+
+void SharedSlots() {
+	auto                    images   = std::make_unique<ImageChangeJournal>();
+	auto                    elements = std::make_unique<TableElementJournal>();
+	TableWatch              watch;
+	constexpr uint32_t      SharedSlot = 11u;
+	constexpr uint32_t      OtherSlot  = 22u;
+	constexpr uint32_t      MovedSlot  = 33u;
+	const auto collect = [&](std::vector<uint32_t>& visited) {
+		visited.clear();
+		watch.Begin(3u);
+		const auto image_head   = images->Head();
+		const auto element_head = elements->Head();
+		const bool known = watch.Collect(*images, image_head, *elements, element_head, {}, [&](uint32_t element) {
+			if (watch.Consider(element)) {
+				visited.push_back(element);
+			}
+		});
+		if (known) {
+			std::ranges::sort(visited);
+		}
+		return std::tuple {known, image_head, element_head};
+	};
+
+	watch.Begin(3u);
+	watch.BeginTracking(true);
+	watch.Track(0u, true, true, 100u, SharedSlot);
+	watch.Track(1u, true, true, 101u, SharedSlot);
+	watch.Track(2u, true, false, 0u, OtherSlot);
+	watch.Finish(images->Head(), elements->Head());
+	Check(watch.Valid(), "shared slots: duplicate version slots keep the watch valid");
+
+	elements->Push(SharedSlot);
+	std::vector<uint32_t> visited;
+	auto [known, image_head, element_head] = collect(visited);
+	Check(known && visited == std::vector<uint32_t> {0u, 1u},
+	      "shared slots: bumping a shared version slot wakes all elements watching it");
+
+	watch.BeginTracking(false);
+	watch.Track(0u, true, true, 100u, MovedSlot);
+	watch.Finish(image_head, element_head);
+	Check(watch.Valid(), "shared slots: moving one element off a shared slot keeps the watch valid");
+
+	elements->Push(SharedSlot);
+	std::tie(known, image_head, element_head) = collect(visited);
+	Check(known && visited == std::vector<uint32_t> {1u},
+	      "shared slots: bumping the old shared slot after move wakes only the remaining element");
+	watch.BeginTracking(false);
+	watch.Finish(image_head, element_head);
+
+	elements->Push(MovedSlot);
+	std::tie(known, image_head, element_head) = collect(visited);
+	Check(known && visited == std::vector<uint32_t> {0u},
+	      "shared slots: bumping the destination slot wakes the moved element");
+
+	watch.BeginTracking(false);
+	watch.Track(1u, false, false, 0u, SharedSlot);
+	watch.Finish(image_head, element_head);
+	elements->Push(SharedSlot);
+	std::tie(known, image_head, element_head) = collect(visited);
+	Check(known && visited == std::vector<uint32_t> {1u},
+	      "shared slots: unchecking an element moves it from slot watch to pending");
+
+	watch.BeginTracking(false);
+	watch.Track(1u, true, true, 101u, OtherSlot);
+	watch.Finish(image_head, element_head);
+	elements->Push(SharedSlot);
+	std::tie(known, image_head, element_head) = collect(visited);
+	Check(known && visited.empty(),
+	      "shared slots: previous shared slot no longer wakes elements that moved away");
 }
 
 uint64_t g_rounds_fast = 0;
@@ -144,7 +212,8 @@ uint64_t g_rounds_full = 0;
 uint64_t g_considered  = 0;
 uint64_t g_elements    = 0;
 
-void Simulate(uint32_t seed, uint32_t images, uint32_t elements, uint32_t rounds, bool overflows) {
+void Simulate(uint32_t seed, uint32_t images, uint32_t elements, uint32_t rounds, bool overflows,
+              bool share_slots = false) {
 	std::mt19937 random {seed};
 	const auto   pick = [&](uint32_t count) { return static_cast<uint32_t>(random() % count); };
 	World        world;
@@ -153,7 +222,8 @@ void Simulate(uint32_t seed, uint32_t images, uint32_t elements, uint32_t rounds
 	Table table;
 	const auto add_element = [&] {
 		table.checked.emplace_back();
-		table.slots.push_back(static_cast<uint32_t>(table.slots.size()));
+		table.slots.push_back(share_slots ? pick(std::max(1u, elements / 4u))
+		                                  : static_cast<uint32_t>(table.slots.size()));
 		table.images.push_back(pick(images));
 	};
 	for (uint32_t element = 0; element < elements; element++) {
@@ -288,11 +358,13 @@ extern "C" int RunKytyTableWatchTest(int, char**) {
 	JournalOrder();
 	JournalOverflow();
 	JournalThreads();
+	SharedSlots();
 	for (uint32_t seed = 1; seed <= 12; seed++) {
 		Simulate(seed, 4 + seed * 7, 40 + seed * 50, 3000, seed % 3 == 0);
 	}
 	Simulate(97, 3, 600, 2000, false);
 	Simulate(98, 5000, 3000, 1500, true);
+	Simulate(99, 16, 200, 2000, false, true);
 	Check(g_rounds_fast > g_rounds_full * 10, "simulation: the journal path serves most rounds (" +
 	                                              std::to_string(g_rounds_fast) + " fast, " +
 	                                              std::to_string(g_rounds_full) + " full)");
