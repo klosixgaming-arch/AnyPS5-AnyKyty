@@ -1997,15 +1997,13 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		Common::ScopedLock lock {m_lock};
 		const auto& image = m_slot_images[id];
 		if (memo.clear_epoch == clear_epoch && memo.cpu_epoch == cpu_epoch && memo.key == key &&
-		    (memo.gpu_epoch == m_buffer_cache.GpuWriteGeneration() ||
-		     m_buffer_cache.NeverGpuWritten(viewed.address, viewed.size)) &&
+		    m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, viewed.address, viewed.size) &&
 		    backing_kept() && LibKernel::Memory::BackingEpoch() == mapping) {
 			memo.mapping = mapping;
 			if (memo.settled) return;
 			if (memo.sole_image && FullyWatched(image) && !image.IsCpuDirty() && !image.IsBufferModified() &&
 			    memo.version == ImageVersion(id) && memo.writes == image.write_count &&
-			    (memo.gpu_epoch == m_buffer_cache.GpuWriteGeneration() ||
-			     m_buffer_cache.NeverGpuWritten(image_data.address, image_data.size))) return;
+			    m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size)) return;
 			codes = memo.codes;
 		}
 	}
@@ -2133,8 +2131,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		                        ((same_image && memo.sole_image) || HasSoleBacking(image_data));
 		const bool applied = sole_image && memo.sole_image && FullyWatched(image) && !m_page_manager.HasHotPages() &&
 		                     !image.IsCpuDirty() && !image.IsBufferModified() &&
-		                     (memo.gpu_epoch == m_buffer_cache.GpuWriteGeneration() ||
-		                      m_buffer_cache.NeverGpuWritten(image_data.address, image_data.size)) &&
+		                     m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size) &&
 		                     memo.key == key && memo.version == ImageVersion(id) &&
 		                     memo.writes == image.write_count && memo.codes == codes && backing_kept();
 		if (!settled && !applied) {

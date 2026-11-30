@@ -723,10 +723,12 @@ private:
 			uint64_t          tick    = 0;
 			uint64_t          version = 0;
 		};
-		static constexpr uint8_t Always         = 1u;
-		static constexpr uint8_t AlwaysListed   = 2u;
-		static constexpr uint8_t Unchecked      = 4u;
-		static constexpr uint8_t UncheckedListed = 8u;
+		static constexpr uint8_t Always            = 1u;
+		static constexpr uint8_t AlwaysListed      = 2u;
+		static constexpr uint8_t Unchecked         = 4u;
+		static constexpr uint8_t UncheckedListed   = 8u;
+		static constexpr uint8_t AlwaysSettled     = 16u;
+		static constexpr uint8_t AlwaysSettledListed = 32u;
 		std::vector<Range>                                  ranges;
 		std::vector<TableElementResolution*>                elements;
 		std::vector<vk::DescriptorImageInfo>                infos;
@@ -741,6 +743,7 @@ private:
 		size_t                                              sorted_spans = 0;
 		uint64_t                                            max_span     = 0;
 		std::vector<uint32_t>                               always;
+		std::vector<uint32_t>                               always_settled;
 		std::vector<uint32_t>                               unchecked;
 		std::vector<Set>                                    ring;
 		std::vector<std::pair<uint64_t, uint32_t>>          log;
@@ -749,6 +752,9 @@ private:
 		uint64_t                                            element_seq   = 0;
 		uint64_t                                            set_epoch     = 0;
 		uint64_t                                            backing_epoch = 0;
+		uint64_t                                            settled_clear_epoch   = 0;
+		uint64_t                                            settled_backing_epoch = 0;
+		uint64_t                                            settled_set_epoch     = 0;
 		uint64_t                                            version       = 1;
 		uint64_t                                            log_floor     = 1;
 		uint64_t                                            last_used     = 0;
@@ -757,6 +763,7 @@ private:
 		uint32_t                                            total         = 0;
 		uint32_t                                            current       = UINT32_MAX;
 		bool                                                built         = false;
+		bool                                                settled_dirty = false;
 	};
 	struct RuntimeTableStats {
 		uint64_t dispatches    = 0;

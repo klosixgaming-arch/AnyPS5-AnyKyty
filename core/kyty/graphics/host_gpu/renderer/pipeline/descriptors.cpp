@@ -73,7 +73,7 @@ constexpr size_t   MaxRuntimeStates             = 64;
 constexpr size_t   MaxRuntimeRingSets           = 8;
 constexpr uint32_t MinRuntimeStateCapacity      = 4096;
 constexpr uint32_t RuntimeResolutionElements    = 1u << 18u;
-constexpr uint64_t IdleTableFrames              = 8;
+constexpr uint64_t IdleTableFrames              = 120;
 
 uint64_t RuntimeStateDescriptorBudget() {
 	static const bool legacy = [] {
@@ -2689,8 +2689,13 @@ void RenderExecutor::BuildRuntimeTableState(RuntimeTableState& state, uint32_t t
 	state.spans.clear();
 	state.max_span = 0;
 	state.always.clear();
+	state.always_settled.clear();
 	state.unchecked.clear();
 	state.log.clear();
+	state.settled_clear_epoch   = 0;
+	state.settled_backing_epoch = 0;
+	state.settled_set_epoch     = 0;
+	state.settled_dirty         = false;
 	state.version++;
 	state.log_floor = state.version;
 	for (const auto& range: state.ranges) {
@@ -2743,6 +2748,7 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 	const auto element_head  = m_table_element_journal->Head();
 	const auto set_epoch     = texture_cache.ImageSetEpoch();
 	const auto backing_epoch = Libs::LibKernel::Memory::BackingEpoch();
+	const auto clear_epoch   = texture_cache.ColorClearEpoch();
 	auto&      ranges        = m_runtime_ranges;
 	ranges.clear();
 	uint64_t   key = 0xcbf29ce484222325ull;
@@ -2837,16 +2843,83 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 				mark_all();
 			}
 		}
-		for (const auto slot: state.always) {
-			if ((state.flags[slot] & RuntimeTableState::Always) == 0) continue;
+		const auto is_settleable = [&](uint32_t slot) {
+			if ((state.flags[slot] & RuntimeTableState::Always) == 0) return false;
 			auto& element = *state.elements[slot];
-			if (element.volatile_dcc && element.view.valid &&
-			    texture_cache.ColorClearSettled(element.texture.desc, element.clear_memo)) {
-				continue;
+			if (!element.volatile_dcc || !element.view.valid) return false;
+			const auto& ref   = state.pinned[slot];
+			const auto* image = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
+			if (image != nullptr && image->is_depth_copy) return false;
+			return texture_cache.ColorClearSettled(element.texture.desc, element.clear_memo);
+		};
+		if (!state.always_settled.empty() &&
+		    (state.settled_dirty || clear_epoch != state.settled_clear_epoch ||
+		     backing_epoch != state.settled_backing_epoch || set_epoch != state.settled_set_epoch)) {
+			std::erase_if(state.always_settled, [&](uint32_t slot) {
+				auto& flags = state.flags[slot];
+				if ((flags & RuntimeTableState::AlwaysSettled) == 0) {
+					flags &= ~RuntimeTableState::AlwaysSettledListed;
+					return true;
+				}
+				if (is_settleable(slot)) return false;
+				flags &= ~(RuntimeTableState::AlwaysSettled | RuntimeTableState::AlwaysSettledListed);
+				if ((flags & RuntimeTableState::Always) != 0) {
+					m_runtime_stats.always++;
+					MarkRuntimeSlot(state, prepared, slot);
+					if ((flags & RuntimeTableState::AlwaysListed) == 0) {
+						flags |= RuntimeTableState::AlwaysListed;
+						state.always.push_back(slot);
+					}
+				}
+				return true;
+			});
+			const auto post_clear_epoch   = texture_cache.ColorClearEpoch();
+			const auto post_backing_epoch = Libs::LibKernel::Memory::BackingEpoch();
+			const auto post_set_epoch     = texture_cache.ImageSetEpoch();
+			if (post_clear_epoch == clear_epoch && post_backing_epoch == backing_epoch &&
+			    post_set_epoch == set_epoch) {
+				state.settled_clear_epoch   = post_clear_epoch;
+				state.settled_backing_epoch = post_backing_epoch;
+				state.settled_set_epoch     = post_set_epoch;
+				state.settled_dirty         = false;
+			} else {
+				state.settled_dirty = true;
+			}
+		}
+		std::erase_if(state.always, [&](uint32_t slot) {
+			auto& flags = state.flags[slot];
+			if ((flags & RuntimeTableState::Always) == 0) {
+				flags &= ~RuntimeTableState::AlwaysListed;
+				return true;
+			}
+			if (is_settleable(slot)) {
+				const auto cur_clear   = texture_cache.ColorClearEpoch();
+				const auto cur_backing = Libs::LibKernel::Memory::BackingEpoch();
+				const auto cur_set     = texture_cache.ImageSetEpoch();
+				flags &= ~RuntimeTableState::AlwaysListed;
+				flags |= RuntimeTableState::AlwaysSettled;
+				if ((flags & RuntimeTableState::AlwaysSettledListed) == 0) {
+					flags |= RuntimeTableState::AlwaysSettledListed;
+					if (state.always_settled.empty()) {
+						state.settled_clear_epoch   = cur_clear;
+						state.settled_backing_epoch = cur_backing;
+						state.settled_set_epoch     = cur_set;
+						state.settled_dirty         = false;
+					} else if (cur_clear != state.settled_clear_epoch || cur_backing != state.settled_backing_epoch ||
+					           cur_set != state.settled_set_epoch) {
+						state.settled_dirty = true;
+					}
+					state.always_settled.push_back(slot);
+				} else if (cur_clear != state.settled_clear_epoch || cur_backing != state.settled_backing_epoch ||
+				           cur_set != state.settled_set_epoch) {
+					state.settled_dirty = true;
+				}
+				return true;
 			}
 			m_runtime_stats.always++;
 			MarkRuntimeSlot(state, prepared, slot);
-		}
+			return false;
+		});
 		for (const auto ref: m_bound_images) {
 			if (ref.id) mark_image(ref.id.index);
 		}
@@ -2935,9 +3008,17 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 		const bool  always    = element.volatile_dcc || (image != nullptr && (image->is_depth_copy || !element.view.valid));
 		const bool  unchecked = !element.permanent && !element.backing_checkable;
 		auto&       flags     = state.flags[slot];
-		flags = static_cast<uint8_t>((flags & ~(RuntimeTableState::Always | RuntimeTableState::Unchecked)) |
+		const bool  settled_still = !renewed && always && element.volatile_dcc && element.view.valid &&
+		                           (image == nullptr || !image->is_depth_copy) &&
+		                           (flags & RuntimeTableState::AlwaysSettled) != 0 && !state.settled_dirty &&
+		                           element.clear_memo != 0 && element.clear_memo == state.settled_clear_epoch &&
+		                           texture_cache.ColorClearEpoch() == state.settled_clear_epoch &&
+		                           Libs::LibKernel::Memory::BackingEpoch() == state.settled_backing_epoch &&
+		                           texture_cache.ImageSetEpoch() == state.settled_set_epoch;
+		flags = static_cast<uint8_t>((flags & ~(RuntimeTableState::Always | RuntimeTableState::Unchecked |
+		                                        (settled_still ? 0u : RuntimeTableState::AlwaysSettled))) |
 		                             (always ? RuntimeTableState::Always : 0u) | (unchecked ? RuntimeTableState::Unchecked : 0u));
-		if (always && (flags & RuntimeTableState::AlwaysListed) == 0) {
+		if (always && (flags & (RuntimeTableState::AlwaysListed | RuntimeTableState::AlwaysSettled)) == 0) {
 			flags |= RuntimeTableState::AlwaysListed;
 			state.always.push_back(slot);
 		}
@@ -3094,7 +3175,7 @@ size_t RenderExecutor::RuntimeStateBytes(const RuntimeTableState& state) {
 	for (const auto& [element, slots]: state.element_slots) links += bytes(slots) + 64u;
 	return sizeof(state) + bytes(state.ranges) + bytes(state.elements) + bytes(state.infos) + bytes(state.pinned) +
 	       bytes(state.span_ranges) + bytes(state.flags) + bytes(state.marks) + bytes(state.spans) + bytes(state.always) +
-	       bytes(state.unchecked) + bytes(state.ring) + bytes(state.log) + links;
+	       bytes(state.always_settled) + bytes(state.unchecked) + bytes(state.ring) + bytes(state.log) + links;
 }
 
 void RenderExecutor::ReleaseTableBindingState(TableBindingState& state) {

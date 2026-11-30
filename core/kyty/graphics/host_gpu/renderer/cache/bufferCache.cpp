@@ -2171,7 +2171,7 @@ std::optional<uint64_t> BufferCache::FindStreamCopy(uint64_t vaddr, uint64_t siz
 	const auto& stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
 	if (stream.vaddr == vaddr && stream.size == size &&
 	    stream.window == m_scheduler.Context().GetRenderExecutor().DrawWindow() &&
-	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == m_gpu_write_generation) {
+	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration()) {
 		return stream.offset;
 	}
 	return std::nullopt;
@@ -2183,7 +2183,7 @@ void BufferCache::NoteStreamCopy(uint64_t vaddr, uint64_t size, uint64_t offset)
 	    .size             = size,
 	    .window           = m_scheduler.Context().GetRenderExecutor().DrawWindow(),
 	    .lap              = m_stream_buffer.Lap(),
-	    .write_generation = m_gpu_write_generation,
+	    .write_generation = GpuWriteGeneration(),
 	    .offset           = offset};
 }
 
@@ -2252,7 +2252,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		const auto window = m_scheduler.Context().GetRenderExecutor().DrawWindow();
 		auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
 		if (stream.vaddr == vaddr && stream.size == size && stream.window == window && stream.lap == m_stream_buffer.Lap() &&
-		    stream.write_generation == m_gpu_write_generation) {
+		    stream.write_generation == GpuWriteGeneration()) {
 			return {&m_stream_buffer, stream.offset};
 		}
 		if (m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
@@ -2266,7 +2266,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 				          .size             = size,
 				          .window           = window,
 				          .lap              = m_stream_buffer.Lap(),
-				          .write_generation = m_gpu_write_generation,
+				          .write_generation = GpuWriteGeneration(),
 				          .offset           = offset};
 				return {&m_stream_buffer, offset};
 			}
@@ -2290,7 +2290,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		(void)SynchronizeRange(vaddr, size, true, is_texel_buffer);
 		memo = now;
 	}
-	m_gpu_write_generation++;
+	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	if (m_gpu_modified_ranges.Add(vaddr, size)) {
 		NoteGpuModifiedChange(vaddr, size, true);
 	}
@@ -2308,8 +2308,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 	RequestRange(vaddr, size);
 	(void)SynchronizeRange(vaddr, size, false, false);
 
-	++m_gpu_write_generation;
 	for (const auto& range: writes) {
+		m_gpu_write_epochs.NoteWrite(range.address, range.size);
 		m_scheduler.Context().CollectHotPageWrites(range.address, range.size);
 		(void)SynchronizeRange(range.address, range.size, true, false);
 		if (m_gpu_modified_ranges.Add(range.address, range.size)) {
@@ -2365,7 +2365,6 @@ void BufferCache::DrainHostCopies() {
 }
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
-	m_gpu_write_generation++;
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
 	}
@@ -2373,12 +2372,14 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		if (vaddr > m_gds_buffer.Size() || size > m_gds_buffer.Size() - vaddr) {
 			EXIT("BufferCache: GDS fill range is out of bounds\n");
 		}
+		m_gpu_write_epochs.NoteNonGuest();
 		m_gds_buffer.Fill(vaddr, size, value);
 		return;
 	}
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
+	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	if ((value & 0xfu) == 0) {
 		(void)m_texture_cache.ClearMeta({vaddr, size});
 	}
@@ -2411,7 +2412,7 @@ bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t
 	    m_texture_cache.FindImageFromRange(source, from)) {
 		return false;
 	}
-	m_gpu_write_generation++;
+	m_gpu_write_epochs.NoteWrite(destination, size);
 	(void)m_texture_cache.ClearMeta({destination, size});
 	InvalidateMemory(destination, size);
 	m_texture_cache.InvalidateMemory(destination, size);
@@ -2430,7 +2431,6 @@ bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
-	m_gpu_write_generation++;
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
 	if ((dst_memory && dst_vaddr == 0) || (src_memory && src_vaddr == 0) || size == 0 ||
@@ -2441,6 +2441,11 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		EXIT("BufferCache: invalid copy range, src=0x%016" PRIx64 " dst=0x%016" PRIx64
 		     " size=0x%016" PRIx64 " src_gds=%d dst_gds=%d\n",
 		     src_vaddr, dst_vaddr, size, static_cast<int>(src_gds), static_cast<int>(dst_gds));
+	}
+	if (dst_memory) {
+		m_gpu_write_epochs.NoteWrite(dst_vaddr, size);
+	} else {
+		m_gpu_write_epochs.NoteNonGuest();
 	}
 	if (src_memory && dst_memory && !IsRegionRegistered(dst_vaddr, size) &&
 	    m_texture_cache.CopyToImage(dst_vaddr, src_vaddr, size)) {
@@ -3077,7 +3082,7 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
-	m_gpu_write_generation++;
+	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	if (m_inflight_readbacks.empty() || InFlightReadbackTick(vaddr, vaddr + size) == 0) {
 		if (m_gpu_modified_ranges.Subtract(vaddr, size)) {
 			NoteGpuModifiedChange(vaddr, size, false);
@@ -3551,7 +3556,9 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs) {
 	}
 	m_registration_epoch.store(epoch, std::memory_order_release);
 	m_guest_mirror->Release(runs);
-	m_gpu_write_generation++;
+	for (const auto& [begin, end]: runs) {
+		m_gpu_write_epochs.NoteWrite(begin, end - begin);
+	}
 }
 
 void BufferCache::ProcessFaultBuffer() {
@@ -3567,10 +3574,10 @@ void BufferCache::ProcessUseBuffer() {
 }
 
 void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource writer) {
-	m_gpu_write_generation++;
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid GPU write range\n");
 	}
+	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	m_scheduler.Context().CollectHotPageWrites(vaddr, size);
 	const auto written = [&](uint64_t start, uint64_t finish) {
 		m_guest_mirror->Use(start, finish - start);

@@ -252,6 +252,13 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_label_order COMMAND kyty_shim_label_order_tests)
     set_tests_properties(kyty_shim_label_order PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "kyty_shim_label_order: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+    add_test_executable(kyty_shim_gpu_write_epochs_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuWriteEpochs.cpp)
+    configure_host_test_executable(kyty_shim_gpu_write_epochs_tests)
+    target_include_directories(kyty_shim_gpu_write_epochs_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
+    add_test(NAME kyty_shim_gpu_write_epochs COMMAND kyty_shim_gpu_write_epochs_tests)
+    set_tests_properties(kyty_shim_gpu_write_epochs PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "kyty_shim_gpu_write_epochs: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
