@@ -1427,7 +1427,7 @@ size_t RenderExecutor::TrimTableBindings() {
 		if (state.last_prepared > m_table_reset_stamp) {
 			continue;
 		}
-		const bool recent = frame != 0u ? state.last_frame + 1u >= frame
+		const bool recent = frame != 0u ? state.last_frame >= frame
 		                                : m_table_prepare_stamp - state.last_prepared < RecentPreparations;
 		candidates.emplace_back(recent, state.last_prepared, program);
 	}
@@ -1435,7 +1435,8 @@ size_t RenderExecutor::TrimTableBindings() {
 	auto& semaphore = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto& heap      = m_context.GetDescriptorHeap();
 	semaphore.Refresh();
-	const auto trim_rings = [&](bool trim_recent, size_t keep_per_key, size_t target_bytes) {
+	const auto trim_rings = [&](bool trim_recent, size_t keep_per_key, size_t target_bytes,
+	                            uint64_t min_idle_prepares = 0u) {
 		for (const auto& [recent, stamp, program]: candidates) {
 			if (bytes <= target_bytes) {
 				break;
@@ -1456,6 +1457,11 @@ size_t RenderExecutor::TrimTableBindings() {
 				for (size_t i = 0; i < state.ring.size(); i++) {
 					const auto& entry = state.ring[i];
 					if (!semaphore.IsFree(entry.tick)) {
+						continue;
+					}
+					if (min_idle_prepares != 0u &&
+					    (m_table_prepare_stamp < entry.last_used_prepare ||
+					     m_table_prepare_stamp - entry.last_used_prepare <= min_idle_prepares)) {
 						continue;
 					}
 					size_t peers = 0;
@@ -1483,6 +1489,10 @@ size_t RenderExecutor::TrimTableBindings() {
 		}
 	};
 	trim_rings(false, 1u, RingTrimTarget);
+	constexpr size_t IdleExcessTarget = TableStateBudgetBytes * 7 / 8;
+	if (bytes > IdleExcessTarget) {
+		trim_rings(true, 8u, IdleExcessTarget, 256u);
+	}
 	constexpr size_t RecentTrimTarget = TableStateBudgetBytes * 15 / 16;
 	if (bytes > RecentTrimTarget) {
 		trim_rings(true, 8u, RecentTrimTarget);
@@ -2714,7 +2724,7 @@ void RenderExecutor::ResetBindings() {
 	if (m_table_element_count > TableElementBudget) {
 		TrimTableResolutions();
 	}
-	if ((++m_table_stats.resets & 255u) == 0) {
+	if ((++m_table_stats.resets & 63u) == 0) {
 		m_context.GetDescriptorHeap().TrimCompletedPools();
 		LogTableSummary(TrimTableBindings());
 	}
@@ -4480,21 +4490,77 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 	}
 }
 
+void RenderExecutor::ReclaimIdleRingBytes(const TableBindingState* exclude, size_t target_bytes) {
+	auto&        semaphore   = m_context.GetCommandScheduler().GetMasterSemaphore();
+	auto&        heap        = m_context.GetDescriptorHeap();
+	size_t       freed_total = 0;
+	const size_t goal        = std::max(target_bytes, size_t {32} << 20u);
+	semaphore.Refresh();
+	for (int pass = 0; pass < 2; ++pass) {
+		if (pass == 1 && freed_total >= target_bytes) {
+			break;
+		}
+		while (freed_total < goal) {
+			TableBindingState* best_state   = nullptr;
+			size_t             best_idx     = 0;
+			uint64_t           best_prepare = UINT64_MAX;
+			for (auto& [program, other]: m_table_states) {
+				if (&other == exclude || other.ring.empty()) {
+					continue;
+				}
+				const uint64_t stale_prep =
+				    m_table_prepare_stamp >= other.last_prepared ? m_table_prepare_stamp - other.last_prepared : 0u;
+				if (pass == 1 && stale_prep <= 16u) {
+					continue;
+				}
+				for (size_t i = 0; i < other.ring.size(); ++i) {
+					const auto& entry = other.ring[i];
+					if (!semaphore.IsFree(entry.tick)) {
+						continue;
+					}
+					if (pass == 0 && stale_prep <= 128u) {
+						size_t peers = 0;
+						for (const auto& peer: other.ring) {
+							if (peer.signature == entry.signature && peer.placement == entry.placement && ++peers > 1u) {
+								break;
+							}
+						}
+						if (peers <= 1u) {
+							continue;
+						}
+					}
+					if (best_state == nullptr || entry.last_used_prepare < best_prepare) {
+						best_state   = &other;
+						best_idx     = i;
+						best_prepare = entry.last_used_prepare;
+					}
+				}
+			}
+			if (best_state == nullptr) {
+				break;
+			}
+			auto&        victim      = best_state->ring[best_idx];
+			const size_t freed_bytes = victim.descriptors * PersistentDescriptorBytes +
+			                           victim.non_table_bytes.capacity();
+			heap.ReleasePersistent(victim.set);
+			best_state->ring.erase(best_state->ring.begin() + static_cast<std::ptrdiff_t>(best_idx));
+			m_table_state_bytes -= std::min(m_table_state_bytes, freed_bytes);
+			freed_total += freed_bytes;
+		}
+	}
+}
+
 RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(TableBindingState&      state,
                                                                                vk::DescriptorSetLayout layout,
                                                                                uint64_t signature, uint64_t placement,
                                                                                TableBindingState::RingOutcome* outcome) {
-	constexpr size_t            BaseRingSets = 12;
-	const size_t                ring_limit =
-	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {160}
-	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {96}
-	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {48}
-	                                                            : BaseRingSets;
-	const size_t                placement_limit =
-	    m_table_state_bytes < TableStateBudgetBytes * 3 / 4    ? size_t {64}
-	    : m_table_state_bytes < TableStateBudgetBytes * 7 / 8  ? size_t {32}
-	    : m_table_state_bytes < TableStateBudgetBytes * 15 / 16 ? size_t {16}
-	                                                            : size_t {4};
+	const auto ring_limits = [](size_t bytes) noexcept -> std::pair<size_t, size_t> {
+		if (bytes < TableStateBudgetBytes * 3 / 4) return {size_t {128}, size_t {96}};
+		if (bytes < TableStateBudgetBytes * 7 / 8) return {size_t {96}, size_t {72}};
+		if (bytes < TableStateBudgetBytes * 15 / 16) return {size_t {64}, size_t {48}};
+		return {size_t {32}, size_t {24}};
+	};
+	auto [ring_limit, placement_limit] = ring_limits(m_table_state_bytes);
 	auto&                       semaphore    = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto&                       heap         = m_context.GetDescriptorHeap();
 	TableBindingState::RingSet* best         = nullptr;
@@ -4519,16 +4585,24 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		}
 	}
 	const auto assign = [&](TableBindingState::RingSet& entry) {
-		entry.layout         = layout;
-		entry.signature      = signature;
-		entry.placement      = placement;
-		entry.version        = 0;
-		entry.non_table_hash = 0;
+		entry.layout            = layout;
+		entry.signature         = signature;
+		entry.placement         = placement;
+		entry.version           = 0;
+		entry.non_table_hash    = 0;
+		entry.last_used_prepare = m_table_prepare_stamp;
 		entry.non_table_bytes.clear();
 		return &entry;
 	};
 	const uint64_t layout_descriptors = heap.LayoutDescriptors(layout);
 	const size_t   needed_bytes       = layout_descriptors * PersistentDescriptorBytes;
+	if (m_table_state_bytes + needed_bytes >= TableStateBudgetBytes * 15 / 16 &&
+	    ((state.ring.size() < ring_limit && placement_count < placement_limit) || placement_count == 0u)) {
+		ReclaimIdleRingBytes(&state, needed_bytes);
+		const auto updated = ring_limits(m_table_state_bytes);
+		ring_limit         = updated.first;
+		placement_limit    = updated.second;
+	}
 	if (m_table_state_bytes + needed_bytes < TableStateBudgetBytes * 15 / 16 &&
 	    ((state.ring.size() < ring_limit && placement_count < placement_limit) || placement_count == 0u)) {
 		const auto set = heap.CommitPersistent(layout);
@@ -5252,7 +5326,8 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 								                 m_table_non_table_bytes.size()) == 0)) {
 									const bool was_inflight =
 									    !m_context.GetCommandScheduler().GetMasterSemaphore().IsFree(entry.tick);
-									entry.tick = m_context.GetCommandScheduler().CurrentTick();
+									entry.tick              = m_context.GetCommandScheduler().CurrentTick();
+									entry.last_used_prepare = m_table_prepare_stamp;
 									(was_inflight ? m_table_stats.ring_reused_inflight
 									              : m_table_stats.ring_reused_clean)++;
 									vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout,
@@ -5320,8 +5395,9 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					    m_table_writes, m_descriptor_copies);
 				}
 				if (ring != nullptr) {
-					ring->tick    = m_context.GetCommandScheduler().CurrentTick();
-					ring->version = ring_state->slot_version;
+					ring->tick              = m_context.GetCommandScheduler().CurrentTick();
+					ring->last_used_prepare = m_table_prepare_stamp;
+					ring->version           = ring_state->slot_version;
 					const size_t prev_cap = ring->non_table_bytes.capacity();
 					if (snapshot_ok) {
 						ring->non_table_hash = non_table_hash;

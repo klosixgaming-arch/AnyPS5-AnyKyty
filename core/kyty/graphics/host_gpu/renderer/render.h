@@ -509,12 +509,13 @@ private:
 		struct RingSet {
 			vk::DescriptorSet       set;
 			vk::DescriptorSetLayout layout;
-			uint64_t                signature      = 0;
-			uint64_t                placement      = 0;
-			uint64_t                tick           = 0;
-			uint64_t                version        = 0;
-			uint64_t                descriptors    = 0;
-			uint64_t                non_table_hash = 0;
+			uint64_t                signature         = 0;
+			uint64_t                placement         = 0;
+			uint64_t                tick              = 0;
+			uint64_t                version           = 0;
+			uint64_t                descriptors       = 0;
+			uint64_t                non_table_hash    = 0;
+			uint64_t                last_used_prepare = 0;
 			std::vector<uint8_t>    non_table_bytes;
 		};
 		enum class RingOutcome : uint8_t { MatchedFree, ColdAlloc, Evicted, TransientFallback };
@@ -528,6 +529,7 @@ private:
 	[[nodiscard]] TableBindingState::RingSet* AcquireTableRingSet(TableBindingState& state, vk::DescriptorSetLayout layout,
 	                                                              uint64_t signature, uint64_t placement,
 	                                                              TableBindingState::RingOutcome* outcome = nullptr);
+	void ReclaimIdleRingBytes(const TableBindingState* exclude, size_t target_bytes);
 	std::vector<TableResolution*> m_fixed_resolutions;
 	[[nodiscard]] uint64_t FixedTableKey(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot);
