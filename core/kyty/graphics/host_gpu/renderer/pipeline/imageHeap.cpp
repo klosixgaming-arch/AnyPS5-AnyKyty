@@ -601,7 +601,7 @@ void ImageHeap::UnpinImage(uint32_t index) {
 void ImageHeap::Free(uint32_t index) {
 	UnpinImage(index);
 	m_elements[index].freed = true;
-	m_dcc_settled_dirty     = true;
+	if (m_elements[index].dcc_settled) m_dcc_settled_dirty = true;
 	m_capacity_changed      = true;
 	m_released.push_back(index);
 }
@@ -791,8 +791,13 @@ void ImageHeap::Retire() {
 	const auto released = [&](uint32_t index) { return m_elements[index].freed; };
 	std::erase_if(m_held, [&](const Discovery& entry) { return released(entry.index); });
 	std::erase_if(m_dcc_active, [&](const DccEntry& entry) { return released(entry.last.index); });
-	if (std::erase_if(m_dcc_settled, [&](const DccEntry& entry) { return released(entry.last.index); }) != 0u) {
+	if (std::erase_if(m_dcc_settled, [&](const DccEntry& entry) {
+		    if (!released(entry.last.index)) return false;
+		    m_elements[entry.last.index].dcc_settled = false;
+		    return true;
+	    }) != 0u) {
 		m_dcc_settled_dirty = true;
+		RebuildDccSettledBounds();
 	}
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) m_retired.emplace_back(tick, index);
@@ -802,7 +807,7 @@ void ImageHeap::Retire() {
 void ImageHeap::Mark(uint32_t index, State state) {
 	auto& element = m_elements[index];
 	element.state = state;
-	m_dcc_settled_dirty = true;
+	if (element.dcc_settled) m_dcc_settled_dirty = true;
 	if (!m_uses[index].empty()) m_marked.push_back(index);
 	if (const auto found = m_index.find(element.key);
 	    found != m_index.end() && found->second == index) {
@@ -1550,7 +1555,7 @@ bool ImageHeap::StepSweep() {
 				}
 				element.evicting = true;
 				element.hashed   = false;
-				m_dcc_settled_dirty = true;
+				if (element.dcc_settled) m_dcc_settled_dirty = true;
 				for (const auto profile: element.table_profiles) {
 					(void)m_directory.Erase(element.key.value.dwords, profile);
 					invalidate[profile] = true;
@@ -1582,7 +1587,7 @@ bool ImageHeap::StepSweep() {
 				auto& element = m_elements[index];
 				if (!element.evicting) continue;
 				element.evicting = false;
-				m_dcc_settled_dirty = true;
+				if (element.dcc_settled) m_dcc_settled_dirty = true;
 				if (element.freed || !element.table) continue;
 				uint32_t stamp = 0;
 				std::memcpy(&stamp, second + index, sizeof(stamp));
@@ -1768,6 +1773,22 @@ bool ImageHeap::RangeUnchanged(Discovery& last) {
 	return true;
 }
 
+void ImageHeap::ExpandDccSettledBounds(const Discovery& last) {
+	for (const auto& range: {last.data, last.metadata}) {
+		if (range.size == 0 || range.size > UINT64_MAX - range.address) continue;
+		m_dcc_settled_min_addr = std::min(m_dcc_settled_min_addr, range.address);
+		m_dcc_settled_max_end  = std::max(m_dcc_settled_max_end, range.address + range.size);
+	}
+}
+
+void ImageHeap::RebuildDccSettledBounds() {
+	m_dcc_settled_min_addr = UINT64_MAX;
+	m_dcc_settled_max_end  = 0;
+	for (const auto& entry: m_dcc_settled) {
+		ExpandDccSettledBounds(entry.last);
+	}
+}
+
 bool ImageHeap::ReuseDcc(DccEntry& entry) {
 	if (!RangeUnchanged(entry.last)) return false;
 	auto& textures = m_context.GetTextureCache();
@@ -1869,18 +1890,57 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		const auto clear_epoch   = textures.ColorClearEpoch();
 		const auto meta_epoch    = textures.SurfaceMetaInsertEpoch();
 		const auto gc_tick       = textures.m_gc_tick;
+		if (!m_dcc_settled.empty() && !m_verify_discovery && !m_dcc_settled_dirty &&
+		    clear_epoch == m_dcc_settled_clear_epoch && meta_epoch == m_dcc_settled_meta_epoch &&
+		    m_dcc_settled_min_addr < m_dcc_settled_max_end) {
+			const GuestRange bounds {m_dcc_settled_min_addr, m_dcc_settled_max_end - m_dcc_settled_min_addr};
+			if (image_epoch != m_dcc_settled_image_epoch) {
+				bool       overlaps = false;
+				const bool known    = textures.ForEachImageSetChangeSince(
+				    m_dcc_settled_image_epoch, [&](uint64_t start, uint64_t size) {
+					    overlaps |= ImageRangeOverlaps(bounds, {start, size});
+				    });
+				if (known && !overlaps) m_dcc_settled_image_epoch = image_epoch;
+			}
+			if (mapping_epoch != m_dcc_settled_mapping_epoch &&
+			    !m_context.UnmappedSince(m_dcc_settled_mapping_epoch, bounds.address, bounds.size)) {
+				m_dcc_settled_mapping_epoch = mapping_epoch;
+			}
+			if (backing_epoch != m_dcc_settled_backing_epoch) {
+				m_backing_changes.clear();
+				if (LibKernel::Memory::BackingChangesSince(m_dcc_settled_backing_epoch, m_backing_changes) &&
+				    !std::ranges::any_of(m_backing_changes, [&](const auto& change) {
+					    return change.second != 0 && ImageRangeOverlaps(bounds, {change.first, change.second});
+				    })) {
+					m_dcc_settled_backing_epoch = backing_epoch;
+				}
+			}
+			if (image_epoch == m_dcc_settled_image_epoch && mapping_epoch == m_dcc_settled_mapping_epoch &&
+			    backing_epoch == m_dcc_settled_backing_epoch && gc_tick != m_dcc_settled_gc_tick) {
+				for (const auto& entry: m_dcc_settled) {
+					textures.GetImage(entry.last.sole_image).tick_accessed_last = gc_tick;
+				}
+				m_dcc_settled_gc_tick = gc_tick;
+			}
+		}
 		if (!m_dcc_settled.empty() &&
-		    (m_verify_discovery || m_dcc_settled_dirty || stale ||
+		    (m_verify_discovery || m_dcc_settled_dirty ||
 		     !settled_matches(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick))) {
+			const size_t before = m_dcc_settled.size();
 			std::erase_if(m_dcc_settled, [&](DccEntry& entry) {
 				bool kept = false;
-				if (retry(entry.last, &entry, &kept)) return true;
+				if (retry(entry.last, &entry, &kept)) {
+					m_elements[entry.last.index].dcc_settled = false;
+					return true;
+				}
 				if (!kept || m_verify_discovery) {
+					m_elements[entry.last.index].dcc_settled = false;
 					demoted.push_back(std::move(entry));
 					return true;
 				}
 				return false;
 			});
+			if (m_dcc_settled.size() != before) RebuildDccSettledBounds();
 			const auto post_image_epoch   = textures.ImageSetEpoch();
 			const auto post_mapping_epoch = m_context.MappingEpoch();
 			const auto post_backing_epoch = LibKernel::Memory::BackingEpoch();
@@ -1909,11 +1969,15 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			const auto gc_tick       = textures.m_gc_tick;
 			if (m_dcc_settled.empty()) {
 				capture_settled_epochs(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick);
+				m_elements[entry.last.index].dcc_settled = true;
+				ExpandDccSettledBounds(entry.last);
 				m_dcc_settled.push_back(std::move(entry));
 				return true;
 			}
 			if (!m_dcc_settled_dirty &&
 			    settled_matches(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick)) {
+				m_elements[entry.last.index].dcc_settled = true;
+				ExpandDccSettledBounds(entry.last);
 				m_dcc_settled.push_back(std::move(entry));
 				return true;
 			}

@@ -133,9 +133,10 @@ private:
 		State    state    = State::Live;
 		bool     table    = false;
 		bool     hashed   = false;
-		bool     freed    = false;
-		bool     evicting = false;
-		bool     parked   = false;
+		bool     freed       = false;
+		bool     evicting    = false;
+		bool     parked      = false;
+		bool     dcc_settled = false;
 	};
 
 	struct Discovery {
@@ -313,6 +314,8 @@ private:
 	                   uint64_t mappings, uint64_t backing);
 	bool     RangeUnchanged(Discovery& last);
 	bool     ReuseDcc(DccEntry& entry);
+	void     ExpandDccSettledBounds(const Discovery& last);
+	void     RebuildDccSettledBounds();
 	void     Invalidate(uint32_t profile);
 	bool     SelectTableListVictims(const ListKey& keep, size_t slots, std::vector<ListKey>& victims);
 	void     Assign(List& list, size_t slot, uint32_t entry);
@@ -410,6 +413,8 @@ private:
 	uint64_t                                                            m_dcc_settled_clear_epoch   = 0;
 	uint64_t                                                            m_dcc_settled_meta_epoch    = 0;
 	uint64_t                                                            m_dcc_settled_gc_tick       = 0;
+	uint64_t                                                            m_dcc_settled_min_addr      = UINT64_MAX;
+	uint64_t                                                            m_dcc_settled_max_end       = 0;
 	std::vector<uint32_t>                                               m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
 	uint64_t                                                            m_held_serial = 0;
