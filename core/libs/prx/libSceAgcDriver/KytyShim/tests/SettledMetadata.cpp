@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -88,6 +90,44 @@ void OverflowClearsAndBumpsEpoch() {
 	Check(tracker.MaybeSettled(0x50000000ull, 0x1000), "post-overflow range missing from MaybeSettled");
 }
 
+void ForgetHistoryTracksRangesAndOverflow() {
+	SettledMetadataTracker tracker(8);
+	for (uint32_t i = 0; i < 4; ++i) {
+		tracker.Note(0x60000000ull + uint64_t {i} * 0x10000, 0x4000);
+	}
+	const auto e0 = tracker.Epoch();
+	Check(!tracker.Forget(0x70000000ull, 0x1000), "no-op forget modified state");
+	std::vector<std::pair<uint64_t, uint64_t>> seen;
+	Check(tracker.ForEachForgetSince(e0, [&](uint64_t a, uint64_t s) { seen.emplace_back(a, s); }) && seen.empty(),
+	      "no-op forget emitted history entry");
+
+	Check(tracker.Forget(0x60000000ull, 0x2000), "first disjoint forget failed");
+	Check(tracker.Forget(0x60020000ull, 0x1000), "second disjoint forget failed");
+	Check(tracker.ForEachForgetSince(e0, [&](uint64_t a, uint64_t s) { seen.emplace_back(a, s); }),
+	      "ForEachForgetSince failed after two forgets");
+	Check(seen.size() == 2u && seen[0] == std::pair<uint64_t, uint64_t> {0x60000000ull, 0x2000} &&
+	          seen[1] == std::pair<uint64_t, uint64_t> {0x60020000ull, 0x1000},
+	      "ForEachForgetSince order/range mismatch");
+
+	const auto pre_overflow = tracker.Epoch();
+	for (uint32_t i = 0; i < 8; ++i) {
+		tracker.Note(0x80000000ull + uint64_t {i} * 0x20000, 0x1000);
+	}
+	Check(!tracker.ForEachForgetSince(pre_overflow, [](uint64_t, uint64_t) {}),
+	      "Note overflow did not invalidate forget history");
+
+	SettledMetadataTracker big(2048);
+	for (uint32_t i = 0; i < 1100; ++i) {
+		big.Note(0x90000000ull + uint64_t {i} * 0x10000, 0x1000);
+	}
+	const auto start_big = big.Epoch();
+	for (uint32_t i = 0; i < 1050; ++i) {
+		Check(big.Forget(0x90000000ull + uint64_t {i} * 0x10000, 0x1000), "big forget failed");
+	}
+	Check(!big.ForEachForgetSince(start_big, [](uint64_t, uint64_t) {}),
+	      "more than ForgetHistory forgets still returned true");
+}
+
 }
 
 int main() {
@@ -95,6 +135,7 @@ int main() {
 	CoalescesAdjacentAndOverlapping();
 	ForgetUnsettledIsNoOpAndHoleSplits();
 	OverflowClearsAndBumpsEpoch();
+	ForgetHistoryTracksRangesAndOverflow();
 	if (g_failures != 0) {
 		return 1;
 	}

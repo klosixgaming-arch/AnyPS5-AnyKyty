@@ -45,6 +45,73 @@ namespace BcAlias {
 void Resolve(TextureCache& cache, ImageId cached, ImageId merged);
 }
 
+class GuestPageFilter final {
+public:
+	static constexpr uint32_t PageBits      = 20u;
+	static constexpr uint32_t PageBuckets   = 16384u;
+	static constexpr uint64_t MaxRangePages = 256u;
+
+	void Reset() noexcept {
+		m_min_addr = UINT64_MAX;
+		m_max_end  = 0;
+		m_has_wide = false;
+		m_pages.fill(0);
+	}
+
+	void Expand(GuestRange range) noexcept {
+		if (range.size == 0 || range.size > UINT64_MAX - range.address) {
+			return;
+		}
+		m_min_addr                = std::min(m_min_addr, range.address);
+		m_max_end                 = std::max(m_max_end, range.address + range.size);
+		const uint64_t first_page = range.address >> PageBits;
+		const uint64_t last_page  = (range.address + range.size - 1u) >> PageBits;
+		if (last_page - first_page >= MaxRangePages) {
+			m_has_wide = true;
+			return;
+		}
+		for (uint64_t page = first_page; page <= last_page; ++page) {
+			const uint32_t bucket = static_cast<uint32_t>(page & (PageBuckets - 1u));
+			m_pages[bucket >> 6u] |= uint64_t {1} << (bucket & 63u);
+		}
+	}
+
+	[[nodiscard]] bool     Empty() const noexcept { return m_min_addr >= m_max_end; }
+	[[nodiscard]] uint64_t MinAddr() const noexcept { return m_min_addr; }
+	[[nodiscard]] uint64_t MaxEnd() const noexcept { return m_max_end; }
+
+	[[nodiscard]] bool Overlaps(GuestRange range) const noexcept {
+		if (range.size == 0 || m_min_addr >= m_max_end) {
+			return false;
+		}
+		const uint64_t end = range.size > UINT64_MAX - range.address ? UINT64_MAX : range.address + range.size;
+		if (end <= m_min_addr || range.address >= m_max_end) {
+			return false;
+		}
+		if (m_has_wide) {
+			return true;
+		}
+		const uint64_t first_page = range.address >> PageBits;
+		const uint64_t last_page  = (end - 1u) >> PageBits;
+		if (last_page - first_page >= MaxRangePages) {
+			return true;
+		}
+		for (uint64_t page = first_page; page <= last_page; ++page) {
+			const uint32_t bucket = static_cast<uint32_t>(page & (PageBuckets - 1u));
+			if ((m_pages[bucket >> 6u] & (uint64_t {1} << (bucket & 63u))) != 0u) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+private:
+	uint64_t                                 m_min_addr = UINT64_MAX;
+	uint64_t                                 m_max_end  = 0;
+	std::array<uint64_t, PageBuckets / 64u> m_pages {};
+	bool                                     m_has_wide = false;
+};
+
 class TextureCache {
 public:
 	enum class BindingType : uint8_t { Texture, Storage, RenderTarget, DepthTarget, VideoOut };
@@ -141,6 +208,23 @@ public:
 	[[nodiscard]] uint64_t CurrentFrame() const noexcept { return m_gc_tick; }
 	[[nodiscard]] uint64_t SurfaceMetaInsertEpoch() const noexcept {
 		return m_surface_meta_insert_epoch.load(std::memory_order_acquire);
+	}
+	template <typename Function>
+	[[nodiscard]] bool ForEachSurfaceMetaInsertSince(uint64_t epoch, Function&& function) {
+		Common::ScopedLock lock {m_lock};
+		const auto         current = m_surface_meta_insert_epoch.load(std::memory_order_acquire);
+		if (epoch > current || current - epoch > SurfaceMetaInsertHistory) {
+			return false;
+		}
+		for (auto change = epoch + 1u; change <= current; ++change) {
+			const auto& range = m_surface_meta_inserts[change % SurfaceMetaInsertHistory];
+			function(range.first, range.second);
+		}
+		return true;
+	}
+	template <typename Function>
+	[[nodiscard]] bool ForEachColorClearChangeSince(uint64_t epoch, Function&& function) const {
+		return m_settled.ForEachForgetSince(epoch, std::forward<Function>(function));
 	}
 	[[nodiscard]] bool     RegistrationsSince(uint64_t address, uint64_t size, uint64_t epoch) {
         return ImageEpochInRegion(address, size) > epoch;
@@ -583,6 +667,8 @@ private:
 	void CollectAt(std::chrono::steady_clock::time_point now);
 	uint64_t         m_gc_tick                = 0;
 	std::atomic<uint32_t> m_partial_candidates {0};
+	static constexpr uint64_t SurfaceMetaInsertHistory = 1024;
+	std::array<std::pair<uint64_t, uint64_t>, SurfaceMetaInsertHistory> m_surface_meta_inserts {};
 	uint64_t         m_image_set_epoch        = 0;
 	static constexpr uint64_t ImageSetChangeHistory = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, ImageSetChangeHistory> m_image_set_changes {};

@@ -3067,7 +3067,12 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 	image.info.metadata = desc.info.metadata;
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
-		if (inserted) m_surface_meta_insert_epoch.fetch_add(1, std::memory_order_release);
+		if (inserted) {
+			const auto next = m_surface_meta_insert_epoch.load(std::memory_order_relaxed) + 1u;
+			m_surface_meta_inserts[next % SurfaceMetaInsertHistory] = {
+			    desc.info.metadata.range.address, std::max<uint64_t>(desc.info.metadata.range.size, uint64_t {1})};
+			m_surface_meta_insert_epoch.store(next, std::memory_order_release);
+		}
 		if (inserted || metadata->second.owner != id) {
 			metadata->second.clear_mask.reset();
 			ApplyPendingMetaClears(image.info, metadata->second);

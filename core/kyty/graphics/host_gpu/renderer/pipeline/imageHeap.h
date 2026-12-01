@@ -276,6 +276,20 @@ private:
 		uint32_t reported        = 0;
 	};
 
+	struct RebindStats {
+		uint64_t rebinds           = 0;
+		uint64_t changes           = 0;
+		uint64_t away_pending      = 0;
+		uint64_t pending           = 0;
+		uint64_t writes            = 0;
+		uint64_t dcc_settled_skips = 0;
+		uint64_t dcc_settled_scans = 0;
+		uint64_t dcc_active_checks = 0;
+		uint64_t held_skips        = 0;
+		uint64_t held_scans        = 0;
+		uint64_t window_ns         = 0;
+	};
+
 	struct CheckStats {
 		uint64_t views      = 0;
 		uint64_t slots      = 0;
@@ -314,9 +328,10 @@ private:
 	                   uint64_t mappings, uint64_t backing);
 	bool     RangeUnchanged(Discovery& last);
 	bool     ReuseDcc(DccEntry& entry);
-	void     ExpandDccSettledBounds(const Discovery& last);
-	void     RebuildDccSettledBounds();
-	[[nodiscard]] bool DccSettledRangeOverlaps(GuestRange range) const noexcept;
+	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
+	void               RebuildDccSettledBounds() noexcept;
+	void               RebuildHeldBounds() noexcept;
+	void               LogRebindStats();
 	void     Invalidate(uint32_t profile);
 	bool     SelectTableListVictims(const ListKey& keep, size_t slots, std::vector<ListKey>& victims);
 	void     Assign(List& list, size_t slot, uint32_t entry);
@@ -414,15 +429,17 @@ private:
 	uint64_t                                                            m_dcc_settled_clear_epoch   = 0;
 	uint64_t                                                            m_dcc_settled_meta_epoch    = 0;
 	uint64_t                                                            m_dcc_settled_gc_tick       = 0;
-	uint64_t                                                            m_dcc_settled_min_addr      = UINT64_MAX;
-	uint64_t                                                            m_dcc_settled_max_end       = 0;
-	static constexpr uint32_t                                           DccSettledPageBuckets     = 16384u;
-	static constexpr uint64_t                                           DccSettledMaxRangePages   = 256u;
-	std::array<uint64_t, DccSettledPageBuckets / 64u>                   m_dcc_settled_pages {};
-	bool                                                                m_dcc_settled_has_wide      = false;
+	GuestPageFilter                                                     m_dcc_settled_filter;
 	std::vector<uint32_t>                                               m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
-	uint64_t                                                            m_held_serial = 0;
+	uint64_t                                                            m_held_serial         = 0;
+	uint64_t                                                            m_held_image_epoch    = 0;
+	uint64_t                                                            m_held_mapping_epoch  = 0;
+	uint64_t                                                            m_held_backing_epoch  = 0;
+	bool                                                                m_held_dirty          = false;
+	bool                                                                m_held_has_unsoled    = false;
+	GuestPageFilter                                                     m_held_filter;
+	RebindStats                                                         m_rebind_stats;
 	std::unordered_map<uint64_t, std::vector<uint32_t>>                 m_by_serial;
 	std::vector<uint32_t>                                               m_changed;
 	bool                                                                m_verify_discovery = false;

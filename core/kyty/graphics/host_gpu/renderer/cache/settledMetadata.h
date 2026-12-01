@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -63,7 +64,9 @@ public:
 			m_begin.store(UINT64_MAX, std::memory_order_release);
 			m_end.store(0, std::memory_order_release);
 			for (auto& word: m_granules) word.store(0, std::memory_order_relaxed);
-			m_epoch.fetch_add(1, std::memory_order_acq_rel);
+			const uint64_t next                  = m_epoch.load(std::memory_order_relaxed) + 1u;
+			m_forget_history[next % ForgetHistory] = {0u, 0u};
+			m_epoch.store(next, std::memory_order_release);
 			merged_begin = begin;
 			merged_end   = end;
 		} else {
@@ -114,7 +117,26 @@ public:
 			m_begin.store(m_ranges.begin()->first, std::memory_order_release);
 			m_end.store(m_ranges.rbegin()->second, std::memory_order_release);
 		}
-		m_epoch.fetch_add(1, std::memory_order_acq_rel);
+		const uint64_t next                  = m_epoch.load(std::memory_order_relaxed) + 1u;
+		m_forget_history[next % ForgetHistory] = {vaddr, size};
+		m_epoch.store(next, std::memory_order_release);
+		return true;
+	}
+
+	template <typename Fn>
+	[[nodiscard]] bool ForEachForgetSince(uint64_t since, Fn&& fn) const {
+		std::scoped_lock lock {m_lock};
+		const uint64_t   cur = m_epoch.load(std::memory_order_acquire);
+		if (since > cur || cur - since > ForgetHistory) {
+			return false;
+		}
+		for (uint64_t e = since + 1u; e <= cur; ++e) {
+			const auto [addr, sz] = m_forget_history[e % ForgetHistory];
+			if (sz == 0u) {
+				return false;
+			}
+			fn(addr, sz);
+		}
 		return true;
 	}
 
@@ -124,9 +146,11 @@ public:
 	}
 
 private:
-	size_t                                          m_max_ranges = DefaultMaxRanges;
+	static constexpr size_t                         ForgetHistory = 1024;
+	size_t                                          m_max_ranges  = DefaultMaxRanges;
 	mutable std::mutex                              m_lock;
 	std::map<uint64_t, uint64_t>                    m_ranges;
+	std::array<std::pair<uint64_t, uint64_t>, ForgetHistory> m_forget_history {};
 	std::atomic<uint64_t>                           m_begin {UINT64_MAX};
 	std::atomic<uint64_t>                           m_end {0};
 	std::atomic<uint64_t>                           m_epoch {1};
