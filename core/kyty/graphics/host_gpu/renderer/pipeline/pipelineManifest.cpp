@@ -644,7 +644,9 @@ struct PipelineCache::ManifestState {
 			return hash != 0 ? code.at(hash).words->size() : size_t {0};
 		};
 		module_words[index] = words(module.code_hash) + words(module.back_hash);
-		const auto priority = [this](uint32_t i) { return std::pair {module_rank[i], module_words[i]}; };
+		const auto priority = [this](uint32_t i) {
+			return std::tuple {module_rank[i], !warm_modules[i].generic_graphics, module_words[i]};
+		};
 		module_jobs.insert(std::upper_bound(module_jobs.begin(), module_jobs.end(), priority(index),
 		                                    [&](const auto& value, uint32_t job) { return value < priority(job); }),
 		                   index);
@@ -992,6 +994,21 @@ int PipelineCache::KnownProgram(uint64_t program) const {
 	return state.known_code_read ? 0 : -1;
 }
 #endif
+
+std::vector<uint32_t> PipelineCache::RecordedTablesFor(uint64_t program_hash) const {
+	if (m_manifest == nullptr) return {};
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	const auto       found = state.recorded_tables.find(program_hash);
+	return found != state.recorded_tables.end() ? found->second : std::vector<uint32_t> {};
+}
+
+void PipelineCache::NoteGenericRefusal(uint64_t program_hash, std::string_view reason) {
+	if (m_manifest == nullptr) return;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	state.refused_generics.insert_or_assign(program_hash, std::string(reason));
+}
 
 PipelineCache::ProgramKey PipelineCache::ManifestProgramKey(const ManifestModule& record, bool guest_traversal,
                                                           const ShaderComputeInputInfo* compute_input) {

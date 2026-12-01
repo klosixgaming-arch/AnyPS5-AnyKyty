@@ -137,12 +137,30 @@ ShaderProgramKey WithoutRuntimeSamplers(ShaderProgramKey key) {
 	return key;
 }
 
+ShaderProgramKey WithGenericGraphics(ShaderProgramKey key) {
+	key.static_state.push_back(GenericGraphicsKey);
+	return key;
+}
+
 ShaderKeySwitches RuntimeDescriptorSwitches(std::span<const uint32_t> static_state) {
 	ShaderKeySwitches switches;
-	switches.runtime_samplers = !static_state.empty() && static_state.back() == RuntimeSamplersKey;
-	const size_t buffers_marker = switches.runtime_samplers ? 2u : 1u;
-	switches.runtime_buffers =
-	    static_state.size() >= buffers_marker && static_state[static_state.size() - buffers_marker] == RuntimeBuffersKey;
+	size_t            end = static_state.size();
+	if (end > 0 && static_state[end - 1] == RuntimeSamplersKey) {
+		switches.runtime_samplers = true;
+		--end;
+	}
+	if (end > 0 && static_state[end - 1] == RuntimeBuffersKey) {
+		switches.runtime_buffers = true;
+		--end;
+	}
+	if (end > 0 && static_state[end - 1] == GenericGraphicsKey) {
+		switches.generic_graphics = true;
+		--end;
+	}
+	if (end > 0 && static_state[end - 1] == LanePairsKey) {
+		switches.lane_pairs = true;
+		--end;
+	}
 	return switches;
 }
 

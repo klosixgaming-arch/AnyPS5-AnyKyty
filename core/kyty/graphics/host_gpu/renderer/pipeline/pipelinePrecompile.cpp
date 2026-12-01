@@ -174,10 +174,19 @@ std::string PipelineCache::ProgramWaitCause(const ProgramKey& key, const Program
 	}
 	facts.other_variant = closest != SIZE_MAX;
 	if (!facts.compute) {
-		auto generic_key = key;
-		const auto generic     = FindGenericGraphicsProgram(m_program_cache, generic_key);
-		facts.generic_prepared = generic != m_program_cache.end() && !generic->second.modules.empty();
-		facts.generic_refusal  = StartupRefusal(key.hash, true);
+		const auto has_marker = [&](uint32_t marker) {
+			return std::ranges::find(key.static_state, marker) != key.static_state.end();
+		};
+		if (has_marker(RuntimeSamplersKey)) {
+			facts.generic_refusal = "runtime_samplers";
+		} else if (has_marker(RuntimeBuffersKey)) {
+			facts.generic_refusal = "runtime_buffers";
+		} else {
+			auto       generic_key = key;
+			const auto generic     = FindGenericGraphicsProgram(m_program_cache, generic_key);
+			facts.generic_prepared = generic != m_program_cache.end() && !generic->second.modules.empty();
+			facts.generic_refusal  = StartupRefusal(key.hash, true);
+		}
 	}
 	facts.recipe_refusal = StartupRefusal(key.hash, false);
 	std::set<std::string> keys;

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -1438,6 +1439,20 @@ int main() {
 			          live.images[0].numeric_class == Prospero::TextureNumericClass::Uint,
 			      "direct image specialization derives the type after binding inactive views");
 		}
+	}
+
+	{
+		std::vector<uint32_t> state;
+		AppendShaderKeySwitches(state, {.lane_pairs = true, .generic_graphics = true, .runtime_buffers = true, .runtime_samplers = true});
+		const auto decoded = RuntimeDescriptorSwitches(state);
+		Check(decoded.lane_pairs && decoded.generic_graphics && decoded.runtime_buffers && decoded.runtime_samplers,
+		      "RuntimeDescriptorSwitches decodes all trailing switches");
+		std::vector<uint32_t> generic_only;
+		AppendShaderKeySwitches(generic_only, {.generic_graphics = true});
+		const auto generic_decoded = RuntimeDescriptorSwitches(generic_only);
+		Check(!generic_decoded.lane_pairs && generic_decoded.generic_graphics && !generic_decoded.runtime_buffers &&
+		          !generic_decoded.runtime_samplers,
+		      "RuntimeDescriptorSwitches decodes generic_graphics alone");
 	}
 
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());

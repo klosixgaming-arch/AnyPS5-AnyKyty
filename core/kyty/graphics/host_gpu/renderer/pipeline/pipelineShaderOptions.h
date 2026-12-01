@@ -25,6 +25,7 @@ void AppendShaderKeySwitches(std::vector<uint32_t>& static_state, const ShaderKe
 [[nodiscard]] ShaderKeySwitches RuntimeDescriptorSwitches(std::span<const uint32_t> static_state);
 
 [[nodiscard]] ShaderProgramKey WithoutRuntimeSamplers(ShaderProgramKey key);
+[[nodiscard]] ShaderProgramKey WithGenericGraphics(ShaderProgramKey key);
 
 template <typename Programs>
 auto FindGenericGraphicsProgram(Programs& programs, ShaderProgramKey& key) {
