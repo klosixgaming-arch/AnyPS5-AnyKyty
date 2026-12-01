@@ -613,7 +613,13 @@ void RenderContext::CacheIndexedBufferReads(const ShaderStageRuntime& runtime) {
 }
 
 void RenderContext::CacheDmaBases(const ShaderStageRuntime& runtime) {
-	const auto&      program   = runtime.module->info;
+	const auto& program = runtime.module->info;
+	RayTracing::TlasSource tlas_source;
+	const bool has_tlas = RayTracing::FindGuestTlasSource(program.info, tlas_source);
+	if (program.info.dma_base_registers.empty() && program.info.vsharp_base_registers.empty() &&
+	    program.info.address_bases.empty() && !has_tlas) {
+		return;
+	}
 	const auto&      resources = *runtime.resources;
 	std::shared_lock lock(m_mapped_ranges_mutex);
 
@@ -653,7 +659,9 @@ void RenderContext::CacheDmaBases(const ShaderStageRuntime& runtime) {
 			cache_range(base, BufferCache::CACHING_PAGESIZE, false);
 		}
 	}
-	CacheTlasMemory(runtime);
+	if (has_tlas) {
+		CacheTlasMemory(runtime);
+	}
 }
 
 bool RenderContext::CacheSelfSizedBuffers(const ShaderStageRuntime& runtime) {

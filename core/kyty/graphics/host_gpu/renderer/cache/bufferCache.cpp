@@ -3744,30 +3744,40 @@ struct BufferCache::UploadBatch {
 };
 
 void BufferCache::SynchronizeBuffersInSpans(std::span<const std::pair<uint64_t, uint64_t>> spans) {
-	const UploadBatch batch {*this};
-	m_sync_spans.assign(spans.begin(), spans.end());
-	std::ranges::sort(m_sync_spans);
-	size_t merged = 0;
-	for (const auto& span: m_sync_spans) {
-		if (merged != 0 && span.first <= m_sync_spans[merged - 1].second) {
-			m_sync_spans[merged - 1].second = std::max(m_sync_spans[merged - 1].second, span.second);
-		} else {
-			m_sync_spans[merged++] = span;
-		}
+	if (spans.empty()) {
+		return;
 	}
-	m_sync_spans.resize(merged);
+	const UploadBatch batch {*this};
+	auto              active = spans;
+	if (spans.size() > 1) {
+		m_sync_spans.assign(spans.begin(), spans.end());
+		std::ranges::sort(m_sync_spans);
+		size_t merged = 0;
+		for (const auto& span: m_sync_spans) {
+			if (merged != 0 && span.first <= m_sync_spans[merged - 1].second) {
+				m_sync_spans[merged - 1].second = std::max(m_sync_spans[merged - 1].second, span.second);
+			} else {
+				m_sync_spans[merged++] = span;
+			}
+		}
+		m_sync_spans.resize(merged);
+		active = m_sync_spans;
+	}
 	m_span_ranges.clear();
 	RegionBits dirty;
 	uint64_t   dirty_region = UINT64_MAX;
 	bool       region_dirty = false;
-	for (const auto& [first, last]: m_sync_spans) {
+	for (const auto& [first, last]: active) {
 		for (auto at = first; at < last;) {
 			const auto index = at / TRACKER_REGION_SIZE;
 			const auto base  = index * TRACKER_REGION_SIZE;
 			const auto end   = std::min(last, base + TRACKER_REGION_SIZE);
 			if (index != dirty_region) {
-				dirty_region = index;
-				region_dirty = m_memory_tracker.CopyRegionCpuDirty(index, dirty);
+				dirty_region        = index;
+				const auto word     = index / 64;
+				const bool has_bufs = word < m_buffer_region_bits.size() &&
+				                      ((m_buffer_region_bits[word] & (uint64_t {1} << (index % 64))) != 0);
+				region_dirty = has_bufs && m_memory_tracker.CopyRegionCpuDirty(index, dirty);
 			}
 			const auto end_page = (end - base + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE;
 			for (auto page = (at - base) / TRACKER_PAGE_SIZE; region_dirty && page < end_page;) {
