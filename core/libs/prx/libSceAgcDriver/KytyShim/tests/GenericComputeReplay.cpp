@@ -609,7 +609,8 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
                 store_stats.log.find("native ray tracing on") != std::string::npos &&
                 cacheFiles(store) == normal_store_files &&
                 std::filesystem::is_regular_file(store / "rt-stats" / "PREP00001.shaders") &&
-                readFile(store / "rt-stats" / "PREP00001.shaders") != store_bytes &&
+                readFile(default_store) == store_bytes &&
+                readFile(store / "rt-stats" / "PREP00001.shaders") == store_bytes &&
                 store_stats.log.find("Vulkan pipeline cache: initializing " + stats_driver) != std::string::npos &&
                 count(store_stats.log, BuildLine) != 0,
             "the statistics run changed the normal shader or Vulkan pipeline cache", store_stats);
@@ -631,7 +632,8 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     writeFile(normal_use, "# kyty shader use order v1\nS\n1111111111111111\n");
     const auto manifest_seed = run("manifest", "normal-seed", false);
     require(manifest_seed.completed &&
-                manifest_seed.log.find("1 shaders used in 1 earlier sessions go first (" +
+                manifest_seed.log.find("1 shaders used in 1 earlier sessions go first, 0 of them in the first minute "
+                                       "of the last one (" +
                                        (std::filesystem::path("_PipelineCache") / normal_use.filename()).string()) !=
                     std::string::npos,
             "the normal manifest run did not read its use order", manifest_seed);
@@ -648,7 +650,8 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     const auto manifest_stats = run("manifest", "stats", false);
     require(manifest_stats.completed && manifest_stats.dump == manifest_seed.dump &&
                 cacheFiles(cache) == normal_manifest_files &&
-                manifest_stats.log.find("1 shaders used in 1 earlier sessions go first (" +
+                manifest_stats.log.find("1 shaders used in 1 earlier sessions go first, 0 of them in the first minute "
+                                        "of the last one (" +
                                         (std::filesystem::path("_PipelineCache") / "rt-stats" /
                                          stats_use.filename()).string()) != std::string::npos &&
                 manifest_stats.log.find("Vulkan pipeline cache: initializing " + stats_driver) != std::string::npos &&
