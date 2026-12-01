@@ -2345,6 +2345,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	           natural;
 	const auto build = [&]() KYTY_REQUIRES(m_program_lock) -> const ShaderModule* {
 		const ProgramKey lookup_key = saved_lookup_key;
+		entry                       = m_program_cache.find(lookup_key);
 		SetShaderCompileOptions(options, params.hash, user_data, params.back_code,
 		                        RayTracing::NativeTraversals() && !m_guest_traversal, switches);
 		const bool                    had_entry            = (entry != m_program_cache.end());
@@ -2556,7 +2557,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			program.NoteFailed(push_data_cursor);
 		}
 		program.serve_runtime_samplers = serve_runtime_samplers;
-		if (program.modules.empty() && !m_in_flight.contains(found->first)) {
+		if (program.modules.empty() && !m_in_flight.contains(saved_lookup_key)) {
 			program.skip_dispatch = true;
 			program.skip_cause    = Common::SkipLog::Cause::RecompilerStopped;
 		}
