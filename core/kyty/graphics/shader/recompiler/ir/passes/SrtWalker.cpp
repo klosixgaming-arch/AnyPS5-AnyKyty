@@ -16,6 +16,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -357,7 +358,7 @@ public:
 		const bool valid = Validate(value);
 		if (!valid) {
 			for (const auto& [uniform, inst]: m_inserted) {
-				(uniform ? m_validated_uniform : m_validated_dependencies).erase(inst);
+				m_states.FindExisting(inst) &= static_cast<uint8_t>(~(uniform ? ValidatedUniform : ValidatedDependencies));
 			}
 		}
 		m_inserted.clear();
@@ -365,6 +366,76 @@ public:
 	}
 
 private:
+	static constexpr uint8_t Visiting              = 1u << 0;
+	static constexpr uint8_t ValidatedDependencies = 1u << 1;
+	static constexpr uint8_t ValidatedUniform      = 1u << 2;
+
+	class InstStateTable {
+	public:
+		uint8_t& Emplace(const Inst* inst) {
+			if ((m_count + 1u) * 2u > Capacity()) Grow();
+			const auto mask  = Capacity() - 1u;
+			auto*      slots = Data();
+			for (auto slot = Hash(inst) & mask;; slot = (slot + 1u) & mask) {
+				if (slots[slot].inst == nullptr) {
+					slots[slot] = {inst, 0u};
+					++m_count;
+					return slots[slot].flags;
+				}
+				if (slots[slot].inst == inst) return slots[slot].flags;
+			}
+		}
+
+		uint8_t& FindExisting(const Inst* inst) {
+			const auto mask  = Capacity() - 1u;
+			auto*      slots = Data();
+			for (auto slot = Hash(inst) & mask;; slot = (slot + 1u) & mask) {
+				if (slots[slot].inst == inst) return slots[slot].flags;
+			}
+		}
+
+	private:
+		struct Slot {
+			const Inst* inst  = nullptr;
+			uint8_t     flags = 0u;
+		};
+
+		static size_t Hash(const Inst* inst) {
+			auto hash = (reinterpret_cast<uintptr_t>(inst) >> 4u) * 0x9e3779b97f4a7c15ull;
+			hash ^= hash >> 32u;
+			return static_cast<size_t>(hash);
+		}
+
+		[[nodiscard]] Slot* Data() {
+			return m_overflow.empty() ? m_inline.data() : m_overflow.data();
+		}
+
+		[[nodiscard]] size_t Capacity() const {
+			return m_overflow.empty() ? m_inline.size() : m_overflow.size();
+		}
+
+		void Grow() {
+			const size_t      old_cap = Capacity();
+			const size_t      new_cap = old_cap * 2u;
+			std::vector<Slot> next(new_cap);
+			const size_t      mask = new_cap - 1u;
+			const Slot*       old  = Data();
+			for (size_t i = 0; i < old_cap; ++i) {
+				if (old[i].inst == nullptr) continue;
+				for (auto slot = Hash(old[i].inst) & mask;; slot = (slot + 1u) & mask) {
+					if (next[slot].inst == nullptr) {
+						next[slot] = old[i];
+						break;
+					}
+				}
+			}
+			m_overflow = std::move(next);
+		}
+
+		std::array<Slot, 64> m_inline {};
+		std::vector<Slot>    m_overflow;
+		size_t               m_count = 0u;
+	};
 	bool ValidateArguments(const Inst& inst, bool require_uniform) {
 		for (size_t index = 0; index < inst.NumArgs(); index++) {
 			if (!Validate(inst.Arg(index), require_uniform)) return false;
@@ -392,17 +463,21 @@ private:
 			}
 		}
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
-		auto&      validated = require_uniform ? m_validated_uniform : m_validated_dependencies;
-		const bool cacheable = !require_uniform || m_active_mask.IsEmpty();
-		if (cacheable && validated.contains(inst)) return true;
-		if (!m_visiting.insert(inst).second) {
+		const uint8_t valid_bit = require_uniform ? ValidatedUniform : ValidatedDependencies;
+		const bool    cacheable = !require_uniform || m_active_mask.IsEmpty();
+		auto&         flags     = m_states.Emplace(inst);
+		if (cacheable && (flags & valid_bit) != 0u) return true;
+		if ((flags & Visiting) != 0u) {
 			return !require_uniform;
 		}
+		flags |= Visiting;
 		const auto lane_reads = m_lane_reads;
 		const auto finish     = [&](bool valid) {
-			m_visiting.erase(inst);
+			auto& done_flags = m_states.FindExisting(inst);
+			done_flags &= static_cast<uint8_t>(~Visiting);
 			if (valid && cacheable && (!require_uniform || lane_reads == m_lane_reads) &&
-			    validated.insert(inst).second) {
+			    (done_flags & valid_bit) == 0u) {
+				done_flags |= valid_bit;
 				m_inserted.emplace_back(require_uniform, inst);
 			}
 			return valid;
@@ -546,11 +621,9 @@ private:
 	RuntimeValueType                m_type;
 	bool                            m_wave_uniform;
 	Value                           m_active_mask;
-	std::unordered_set<const Inst*>            m_visiting;
-	std::unordered_set<const Inst*>            m_validated_dependencies;
-	std::unordered_set<const Inst*>            m_validated_uniform;
-	std::vector<std::pair<bool, const Inst*>>  m_inserted;
-	size_t                                     m_lane_reads = 0;
+	InstStateTable                            m_states;
+	std::vector<std::pair<bool, const Inst*>> m_inserted;
+	size_t                                    m_lane_reads = 0;
 };
 
 
@@ -572,14 +645,62 @@ private:
 		Operand operand;
 		bool    masked = false;
 	};
+	class SmallArgs {
+	public:
+		using value_type = Operand;
+
+		void push_back(const Operand& operand) {
+			if (m_overflow.empty()) {
+				if (m_size < m_inline.size()) {
+					m_inline[m_size++] = operand;
+					return;
+				}
+				m_overflow.reserve(8u);
+				m_overflow.assign(m_inline.begin(), m_inline.begin() + m_size);
+			}
+			m_overflow.push_back(operand);
+			++m_size;
+		}
+		void resize(size_t n) {
+			if (!m_overflow.empty()) m_overflow.resize(n);
+			m_size = static_cast<uint32_t>(n);
+		}
+		SmallArgs& operator=(std::initializer_list<Operand> list) {
+			m_overflow.clear();
+			m_size = 0;
+			for (const auto& operand: list) push_back(operand);
+			return *this;
+		}
+		[[nodiscard]] size_t size() const { return m_size; }
+		[[nodiscard]] bool empty() const { return m_size == 0u; }
+		[[nodiscard]] Operand* data() {
+			return m_overflow.empty() ? m_inline.data() : m_overflow.data();
+		}
+		[[nodiscard]] const Operand* data() const {
+			return m_overflow.empty() ? m_inline.data() : m_overflow.data();
+		}
+		[[nodiscard]] Operand& operator[](size_t index) { return data()[index]; }
+		[[nodiscard]] const Operand& operator[](size_t index) const { return data()[index]; }
+		[[nodiscard]] Operand& back() { return data()[m_size - 1u]; }
+		[[nodiscard]] const Operand& back() const { return data()[m_size - 1u]; }
+		[[nodiscard]] Operand* begin() { return data(); }
+		[[nodiscard]] const Operand* begin() const { return data(); }
+		[[nodiscard]] Operand* end() { return data() + m_size; }
+		[[nodiscard]] const Operand* end() const { return data() + m_size; }
+
+	private:
+		std::array<Operand, 4> m_inline {};
+		std::vector<Operand>   m_overflow;
+		uint32_t               m_size = 0;
+	};
 	struct Node {
-		const Inst*          inst    = nullptr;
-		uint32_t             context = 0;
-		Operand              result;
-		std::vector<Operand> args;
-		uint32_t             slot = 0, state = 0;
-		Xbyak::Label         label;
-		bool                 pending = true, referenced = false, masked = false, called = false;
+		const Inst*  inst    = nullptr;
+		uint32_t     context = 0;
+		Operand      result;
+		SmallArgs    args;
+		uint32_t     slot = 0, state = 0;
+		Xbyak::Label label;
+		bool         pending = true, referenced = false, masked = false, called = false;
 	};
 	struct Stub {
 		Operand             operand;
@@ -601,10 +722,31 @@ private:
 
 	uint32_t Context(Value mask) {
 		mask = mask.Resolve();
+		if (m_masks.size() > 8u) {
+			if (m_mask_index.empty()) {
+				for (uint32_t i = 0; i < m_masks.size(); ++i) {
+					if (const auto* inst = m_masks[i].TryInstruction()) m_mask_index.emplace(inst, i);
+				}
+			}
+			if (const auto* inst = mask.TryInstruction()) {
+				const auto it = m_mask_index.find(inst);
+				if (it == m_mask_index.end()) {
+					const auto id = static_cast<uint32_t>(m_masks.size());
+					m_masks.push_back(mask);
+					m_mask_index.emplace(inst, id);
+					return id;
+				}
+				if (m_masks[it->second] == mask) return it->second;
+			}
+		}
 		const auto found = std::ranges::find(m_masks, mask);
 		if (found != m_masks.end()) return static_cast<uint32_t>(found - m_masks.begin());
+		const auto id = static_cast<uint32_t>(m_masks.size());
 		m_masks.push_back(mask);
-		return static_cast<uint32_t>(m_masks.size() - 1u);
+		if (!m_mask_index.empty()) {
+			if (const auto* inst = mask.TryInstruction()) m_mask_index.emplace(inst, id);
+		}
+		return id;
 	}
 
 	void AddOutput(Value value, uint32_t gate);
@@ -632,6 +774,7 @@ private:
 	ResourcePlan&                                     m_plan;
 	Xbyak::CodeGenerator&                             m_code;
 	std::vector<Value>                                m_masks {Value {}};
+	std::unordered_map<const Inst*, uint32_t>         m_mask_index;
 	std::deque<Node>                                  m_nodes;
 	class Memo {
 	public:
@@ -681,7 +824,7 @@ private:
 	uint32_t m_user_data = 0, m_captures = 0;
 	bool     m_body = true;
 	std::vector<uint32_t> m_flat_slots;
-	std::vector<bool>     m_zero_tested;
+	std::vector<uint8_t>  m_zero_tested;
 	std::vector<uint32_t> m_gpu_control;
 };
 
@@ -747,8 +890,8 @@ void WalkerCompiler::FindFlatOnlyNodes(std::span<const Operand> conditions,
                                        std::span<const std::vector<Operand>> descriptors,
                                        std::span<const Operand> outputs) {
 	m_flat_slots.assign(m_nodes.size(), NoFlatSlot);
-	std::vector<bool>     used(m_nodes.size(), false);
-	std::vector<bool>     other_use(m_nodes.size(), false);
+	std::vector<uint8_t>  used(m_nodes.size(), 0u);
+	std::vector<uint8_t>  other_use(m_nodes.size(), 0u);
 	std::vector<uint32_t> word_uses(m_nodes.size(), 0);
 	std::vector<uint32_t> word_slot(m_nodes.size(), NoFlatSlot);
 	std::vector<uint32_t> flat_reads(m_nodes.size(), 0);
@@ -756,8 +899,8 @@ void WalkerCompiler::FindFlatOnlyNodes(std::span<const Operand> conditions,
 	m_plan.descriptor_word_flat.assign(descriptors.size() * 8u, NoFlatSlot);
 	const auto use = [&](const Operand& operand) {
 		if (operand.kind == Kind::Node && operand.value < used.size()) {
-			used[operand.value]      = true;
-			other_use[operand.value] = true;
+			used[operand.value]      = 1u;
+			other_use[operand.value] = 1u;
 		}
 	};
 	for (const auto& node: m_nodes) {
@@ -770,27 +913,40 @@ void WalkerCompiler::FindFlatOnlyNodes(std::span<const Operand> conditions,
 		for (uint32_t word = 0; word < descriptors[source].size(); ++word) {
 			const auto& operand = descriptors[source][word];
 			if (operand.kind != Kind::Node || operand.value >= used.size()) continue;
-			used[operand.value] = true;
+			used[operand.value] = 1u;
 			word_uses[operand.value]++;
 			if (DescriptorRefreshMask(kind, word) != 0) {
 				word_slot[operand.value] = DescriptorSlot(source, word);
 			} else {
-				other_use[operand.value] = true;
+				other_use[operand.value] = 1u;
 			}
 		}
 	}
 	for (const auto& operand: outputs) use(operand);
-	std::unordered_set<const Inst*> masks;
-	for (const auto& mask: m_masks) {
-		if (const auto* inst = mask.Resolve().TryInstruction()) masks.insert(inst);
+	std::vector<const Inst*>        mask_list;
+	std::unordered_set<const Inst*> mask_set;
+	if (m_masks.size() > 1u) {
+		mask_list.reserve(m_masks.size() - 1u);
+		for (size_t i = 1; i < m_masks.size(); ++i) {
+			if (const auto* inst = m_masks[i].Resolve().TryInstruction()) mask_list.push_back(inst);
+		}
+		if (mask_list.size() > 8u) {
+			mask_set.reserve(mask_list.size());
+			for (const auto* inst: mask_list) mask_set.insert(inst);
+		}
 	}
+	const auto is_mask = [&](const Inst* inst) -> bool {
+		if (mask_list.empty()) return false;
+		if (!mask_set.empty()) return mask_set.contains(inst);
+		return std::ranges::find(mask_list, inst) != mask_list.end();
+	};
 	for (uint32_t slot = 0; slot < reads.size(); ++slot) {
 		const auto& operand = reads[slot];
 		if (operand.kind != Kind::Node || operand.value >= m_nodes.size()) continue;
 		const auto index = static_cast<size_t>(operand.value);
 		flat_reads[index]++;
 		flat_of[index] = m_plan.srt_reads[slot].flat_offset;
-		if (m_flat_slots[index] != NoFlatSlot) used[index] = true;
+		if (m_flat_slots[index] != NoFlatSlot) used[index] = 1u;
 		m_flat_slots[index] = m_plan.srt_reads[slot].flat_offset;
 	}
 	std::vector<uint32_t> uses(m_nodes.size(), 0), zero_uses(m_nodes.size(), 0);
@@ -816,9 +972,17 @@ void WalkerCompiler::FindFlatOnlyNodes(std::span<const Operand> conditions,
 	}
 	for (const auto& operand: outputs) count_use(operand);
 	for (const auto& operand: reads) count_use(operand);
-	std::vector<bool> control(m_nodes.size(), true);
+	std::vector<uint8_t>  control(m_nodes.size(), 1u);
+	std::vector<uint32_t> not_control_pending;
+	const auto            mark_not_control = [&](size_t index) {
+		if (index >= control.size() || control[index] == 0u) return;
+		control[index] = 0u;
+		if (m_nodes[index].result == Operand {Kind::Node, index}) {
+			not_control_pending.push_back(static_cast<uint32_t>(index));
+		}
+	};
 	const auto not_control = [&](const Operand& operand) {
-		if (operand.kind == Kind::Node && operand.value < control.size()) control[operand.value] = false;
+		if (operand.kind == Kind::Node) mark_not_control(operand.value);
 	};
 	for (const auto& words: descriptors) {
 		for (const auto& operand: words) not_control(operand);
@@ -826,42 +990,36 @@ void WalkerCompiler::FindFlatOnlyNodes(std::span<const Operand> conditions,
 	for (const auto& operand: outputs) not_control(operand);
 	for (const auto& operand: reads) not_control(operand);
 	for (size_t index = 0; index < m_nodes.size(); ++index) {
-		if (m_nodes[index].referenced || masks.contains(m_nodes[index].inst)) control[index] = false;
+		if (m_nodes[index].referenced || is_mask(m_nodes[index].inst)) mark_not_control(index);
 	}
-	for (bool changed = true; changed;) {
-		changed = false;
-		for (size_t index = 0; index < m_nodes.size(); ++index) {
-			const auto& node = m_nodes[index];
-			if (node.result != Operand {Kind::Node, index} || control[index]) continue;
-			const auto op        = node.inst->GetOpcode();
-			const bool zero_test = (op == ValueOpcode::ULessThan32 || op == ValueOpcode::ULessThanEqual32) &&
-			                       node.args.size() == 2 && node.args[1].kind == Kind::Unknown;
-			for (size_t k = 0; k < node.args.size(); ++k) {
-				const auto& arg = node.args[k];
-				if ((zero_test && k == 0) || arg.kind != Kind::Node || arg.value >= control.size() ||
-				    !control[arg.value]) {
-					continue;
-				}
-				control[arg.value] = false;
-				changed            = true;
-			}
+	while (!not_control_pending.empty()) {
+		const auto  index = not_control_pending.back();
+		const auto& node  = m_nodes[index];
+		not_control_pending.pop_back();
+		const auto op        = node.inst->GetOpcode();
+		const bool zero_test = (op == ValueOpcode::ULessThan32 || op == ValueOpcode::ULessThanEqual32) &&
+		                       node.args.size() == 2 && node.args[1].kind == Kind::Unknown;
+		for (size_t k = 0; k < node.args.size(); ++k) {
+			if (zero_test && k == 0) continue;
+			not_control(node.args[k]);
 		}
 	}
-	m_zero_tested.assign(m_nodes.size(), false);
+	m_zero_tested.assign(m_nodes.size(), 0u);
 	for (size_t index = 0; index < m_nodes.size(); ++index) {
 		const auto& node = m_nodes[index];
 		const auto  op   = node.inst->GetOpcode();
-		const bool  load = !node.referenced && !masks.contains(node.inst) &&
+		const bool  load = !node.referenced && !is_mask(node.inst) &&
 		                  (op == ValueOpcode::LoadAddressU32 || op == ValueOpcode::ReadConstBuffer ||
 		                   op == ValueOpcode::LoadBufferU32);
-		m_zero_tested[index] = load && uses[index] != 0 && (uses[index] == zero_uses[index] || control[index]);
-		if (used[index] || !load) {
+		m_zero_tested[index] =
+		    (load && uses[index] != 0 && (uses[index] == zero_uses[index] || control[index] != 0u)) ? 1u : 0u;
+		if (used[index] != 0u || !load) {
 			m_flat_slots[index] = NoFlatSlot;
 		}
 		if (load && uses[index] != 0 && uses[index] == zero_uses[index] && m_flat_slots[index] == NoFlatSlot) {
 			m_flat_slots[index] = ZeroTestSlot;
 		}
-		if (load && m_flat_slots[index] == NoFlatSlot && !other_use[index] &&
+		if (load && m_flat_slots[index] == NoFlatSlot && other_use[index] == 0u &&
 		    word_uses[index] == 1 && word_slot[index] != NoFlatSlot && flat_reads[index] <= 1) {
 			m_flat_slots[index] = word_slot[index];
 			if (flat_reads[index] == 1) {
@@ -871,11 +1029,11 @@ void WalkerCompiler::FindFlatOnlyNodes(std::span<const Operand> conditions,
 			}
 		}
 	}
-	std::vector<bool>     data(m_nodes.size(), false);
+	std::vector<uint8_t>  data(m_nodes.size(), 0u);
 	std::vector<uint32_t> pending;
 	const auto            need_data = [&](const Operand& operand) {
-		if (operand.kind != Kind::Node || operand.value >= data.size() || data[operand.value]) return;
-		data[operand.value] = true;
+		if (operand.kind != Kind::Node || operand.value >= data.size() || data[operand.value] != 0u) return;
+		data[operand.value] = 1u;
 		pending.push_back(static_cast<uint32_t>(operand.value));
 	};
 	const auto is_load = [&](size_t index) {
@@ -912,8 +1070,8 @@ void WalkerCompiler::FindFlatOnlyNodes(std::span<const Operand> conditions,
 	m_gpu_control.assign(m_nodes.size(), NoFlatSlot);
 	for (size_t index = 0; index < m_nodes.size(); ++index) {
 		const auto& node = m_nodes[index];
-		if (!is_load(index) || node.referenced || masks.contains(node.inst) || data[index] || m_zero_tested[index] ||
-		    uses[index] <= flat_reads[index]) {
+		if (!is_load(index) || node.referenced || is_mask(node.inst) || data[index] != 0u ||
+		    m_zero_tested[index] != 0u || uses[index] <= flat_reads[index]) {
 			continue;
 		}
 		if (flat_reads[index] == 0) {
@@ -1782,26 +1940,29 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			for (const auto slot: blocks[block].srt_reads) flat(slot);
 			c.L(skip);
 		}
-		for (uint32_t index = 0; index < sources.size() + m_plan.info.images.size(); ++index) {
-			const bool     image = index >= sources.size();
-			const uint32_t id    = image ? index - static_cast<uint32_t>(sources.size()) : index;
-			bool listed = false;
-			for (uint32_t block = 0; block < blocks.size(); ++block) {
-				const auto& list = image ? blocks[block].images : blocks[block].sources;
-				if (std::ranges::find(list, id) == list.end()) continue;
-				if (listed) {
-					c.or_(c.al, c.byte[At(m_reach + block)]);
-				} else {
-					c.mov(c.al, c.byte[At(m_reach + block)]);
+		std::vector<std::vector<uint32_t>> active_blocks(sources.size() + m_plan.info.images.size());
+		for (uint32_t block = 0; block < blocks.size(); ++block) {
+			for (const auto id: blocks[block].sources) {
+				if (id < sources.size() && (active_blocks[id].empty() || active_blocks[id].back() != block)) {
+					active_blocks[id].push_back(block);
 				}
-				listed = true;
 			}
-			const auto active = c.byte[At(ActiveOffset(m_plan) + index)];
-			if (listed) {
-				c.mov(active, c.al);
-			} else {
+			for (const auto id: blocks[block].images) {
+				if (id >= m_plan.info.images.size()) continue;
+				auto& dst = active_blocks[sources.size() + id];
+				if (dst.empty() || dst.back() != block) dst.push_back(block);
+			}
+		}
+		for (uint32_t index = 0; index < active_blocks.size(); ++index) {
+			const auto& list   = active_blocks[index];
+			const auto  active = c.byte[At(ActiveOffset(m_plan) + index)];
+			if (list.empty()) {
 				c.mov(active, 1);
+				continue;
 			}
+			c.mov(c.al, c.byte[At(m_reach + list[0])]);
+			for (size_t i = 1; i < list.size(); ++i) c.or_(c.al, c.byte[At(m_reach + list[i])]);
+			c.mov(active, c.al);
 		}
 		for (uint32_t source = 0; source < sources.size(); ++source) {
 			if (gates[source].empty()) continue;
