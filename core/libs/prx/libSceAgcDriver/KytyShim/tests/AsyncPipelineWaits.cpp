@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -200,6 +201,22 @@ struct PipelineCacheTestAccess {
 	}
 	static void ApplyDecideRuntimeStrides(PipelineCache& cache, std::span<PipelineManifest*> manifests) {
 		cache.DecideRuntimeStrides(manifests);
+	}
+	static bool RuntimeTableSpecializationCovers(const ShaderRecompiler::IR::ResourceSpecialization& candidate,
+	                                             const ShaderRecompiler::IR::ResourceSpecialization& fallback) {
+		return PipelineCache::RuntimeTableSpecializationCovers(candidate, fallback);
+	}
+	static std::vector<uint64_t> PrioritizeRestoredCompute(std::span<const ShaderModule* const> modules,
+	                                                       bool runtime_tables_enabled) {
+		std::deque<PipelineCache::AsyncPipelineJob> jobs;
+		for (const auto* module: modules) jobs.push_back({.compute = true, .module = module});
+		PipelineCache::PrioritizeRestoredComputeJobs(jobs, runtime_tables_enabled);
+		std::vector<uint64_t> ids;
+		for (const auto& job: jobs) ids.push_back(job.module != nullptr ? job.module->id : 0u);
+		return ids;
+	}
+	static std::pair<uint32_t, uint32_t> AddManifestRecords(PipelineCache& cache, PipelineManifest& loaded) {
+		return cache.AddManifestRecords(loaded);
 	}
 };
 
@@ -1506,6 +1523,262 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;
+	const auto make_fallback_shape = [] {
+		ShaderRecompiler::IR::ResourceSpecialization spec;
+		spec.samplers.push_back({});
+		spec.buffers.push_back({
+		    .packed_stride = ShaderRecompiler::IR::RuntimeStrideKey(0u) | ShaderRecompiler::IR::RuntimeBufferFormat,
+		});
+		spec.buffers.push_back({.packed_stride = 16u | ShaderRecompiler::IR::RuntimeBufferStride});
+		spec.buffers.push_back({.packed_stride = 32u});
+		spec.images.push_back({
+		    .numeric_class           = Prospero::TextureNumericClass::Float,
+		    .dimension               = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+		    .indirect_root           = 0u,
+		    .indirect_mapping_offset = ShaderRecompiler::IR::RuntimeImageBank,
+		});
+		spec.images.push_back({
+		    .numeric_class        = Prospero::TextureNumericClass::Float,
+		    .dimension            = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+		    .table                = 0u,
+		    .table_capacity       = ShaderRecompiler::IR::RuntimeTableCapacity,
+		    .table_mapping_offset = ShaderRecompiler::IR::RuntimeTableMapping,
+		    .table_entry_mask     = 0x7ffffffu,
+		    .skip_degamma         = true,
+		});
+		spec.images.push_back({
+		    .numeric_class        = Prospero::TextureNumericClass::Float,
+		    .dimension            = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray,
+		    .table                = 1u,
+		    .table_capacity       = ShaderRecompiler::IR::RuntimeTableCapacity,
+		    .table_mapping_offset = ShaderRecompiler::IR::RuntimeTableMapping,
+		    .table_entry_mask     = 0x7ffffffu,
+		    .cube                 = true,
+		});
+		spec.images.push_back({
+		    .numeric_class           = Prospero::TextureNumericClass::Float,
+		    .dimension               = ShaderRecompiler::Decoder::ImageDimension::Dim1D,
+		    .indirect_root           = 3u,
+		    .indirect_mapping_offset = 100u,
+		    .heap                    = true,
+		});
+		spec.images.push_back({
+		    .numeric_class = Prospero::TextureNumericClass::Float,
+		    .dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+		});
+		spec.images.push_back({
+		    .numeric_class           = Prospero::TextureNumericClass::Float,
+		    .dimension               = ShaderRecompiler::Decoder::ImageDimension::Dim1D,
+		    .indirect_root           = 3u,
+		    .indirect_mapping_offset = 100u,
+		    .heap                    = true,
+		});
+		spec.images.push_back({
+		    .numeric_class           = Prospero::TextureNumericClass::Uint,
+		    .dimension               = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+		    .indirect_root           = 0u,
+		    .indirect_mapping_offset = ShaderRecompiler::IR::RuntimeImageBank,
+		});
+		return spec;
+	};
+	const auto make_covered_candidate = [] {
+		ShaderRecompiler::IR::ResourceSpecialization spec;
+		spec.samplers.push_back({});
+		spec.buffers.push_back({
+		    .packed_stride      = 0u,
+		    .descriptor_format  = Prospero::BufferFormat::k32UInt,
+		    .descriptor_swizzle = DstSel(0u, 1u, 2u, 3u),
+		    .zero_stride_oob    = true,
+		    .scalar_empty       = true,
+		});
+		spec.buffers.push_back({.packed_stride = 4u | ShaderRecompiler::IR::ExactBufferBounds});
+		spec.buffers.push_back({.packed_stride = 32u});
+		spec.images.push_back({
+		    .numeric_class = Prospero::TextureNumericClass::Float,
+		    .dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+		    .srgb_decode   = Prospero::BufferFormat::k8Srgb,
+		    .skip_degamma  = true,
+		});
+		spec.images.push_back({
+		    .numeric_class           = Prospero::TextureNumericClass::Float,
+		    .dimension               = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+		    .indirect_root           = 1u,
+		    .indirect_mapping_offset = 24u,
+		    .heap                    = true,
+		});
+		spec.images.push_back({
+		    .numeric_class        = Prospero::TextureNumericClass::Float,
+		    .dimension            = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray,
+		    .table                = 1u,
+		    .table_capacity       = 32768u,
+		    .table_mapping_offset = 64u,
+		    .table_entry_mask     = 0x7ffffffu,
+		    .cube                 = true,
+		});
+		spec.images.push_back({
+		    .numeric_class           = Prospero::TextureNumericClass::Float,
+		    .dimension               = ShaderRecompiler::Decoder::ImageDimension::Dim1D,
+		    .indirect_root           = 3u,
+		    .indirect_mapping_offset = 200u,
+		    .heap                    = true,
+		});
+		spec.images.push_back({
+		    .numeric_class = Prospero::TextureNumericClass::Float,
+		    .dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+		});
+		spec.images.push_back({
+		    .numeric_class           = Prospero::TextureNumericClass::Float,
+		    .dimension               = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+		    .indirect_root           = 1u,
+		    .indirect_mapping_offset = 24u,
+		    .heap                    = true,
+		});
+		spec.images.push_back({
+		    .numeric_class           = Prospero::TextureNumericClass::Float,
+		    .dimension               = ShaderRecompiler::Decoder::ImageDimension::Dim1D,
+		    .indirect_root           = 3u,
+		    .indirect_mapping_offset = 200u,
+		    .heap                    = true,
+		});
+		return spec;
+	};
+	{
+		const auto fallback  = make_fallback_shape();
+		const auto candidate = make_covered_candidate();
+		Check(Access::RuntimeTableSpecializationCovers(candidate, fallback),
+		      "runtime table fallback covers mixed heap, bounded table, bank arm, shifted heap, and runtime buffers");
+		auto bank_arm = candidate;
+		bank_arm.images[0].numeric_class = Prospero::TextureNumericClass::Uint;
+		bank_arm.images[0].srgb_decode   = Prospero::BufferFormat::kInvalid;
+		bank_arm.images[0].skip_degamma  = false;
+		Check(Access::RuntimeTableSpecializationCovers(bank_arm, fallback),
+		      "runtime table fallback covers alternate image bank arm");
+
+		auto bad_sampler = candidate;
+		bad_sampler.samplers[0].indirect_mapping_offset = 4u;
+		Check(!Access::RuntimeTableSpecializationCovers(bad_sampler, fallback),
+		      "mismatched sampler prevents runtime table coverage");
+
+		auto bad_buffer = candidate;
+		bad_buffer.buffers[2].packed_stride = 64u;
+		Check(!Access::RuntimeTableSpecializationCovers(bad_buffer, fallback),
+		      "mismatched non-runtime buffer prevents runtime table coverage");
+
+		auto bad_swizzle = candidate;
+		bad_swizzle.buffers[0].packed_stride = 1u << 14u;
+		Check(!Access::RuntimeTableSpecializationCovers(bad_swizzle, fallback),
+		      "swizzled buffer prevents runtime buffer format coverage");
+
+		auto bad_scalar_empty = candidate;
+		bad_scalar_empty.buffers[1].scalar_empty = true;
+		Check(!Access::RuntimeTableSpecializationCovers(bad_scalar_empty, fallback),
+		      "scalar empty mismatch prevents runtime stride only coverage");
+
+		auto bad_mask = candidate;
+		bad_mask.images[2].table_entry_mask ^= 1u;
+		Check(!Access::RuntimeTableSpecializationCovers(bad_mask, fallback),
+		      "mismatched table entry mask prevents runtime table coverage");
+
+		auto multi_kind = candidate;
+		auto extra_child = candidate.images[5];
+		extra_child.numeric_class = Prospero::TextureNumericClass::Uint;
+		multi_kind.images.push_back(extra_child);
+		Check(!Access::RuntimeTableSpecializationCovers(multi_kind, fallback),
+		      "multi-kind heap child prevents runtime table heap conversion");
+
+		auto missing_arm = candidate;
+		missing_arm.images[0].numeric_class = Prospero::TextureNumericClass::Sint;
+		missing_arm.images[0].srgb_decode   = Prospero::BufferFormat::kInvalid;
+		Check(!Access::RuntimeTableSpecializationCovers(missing_arm, fallback),
+		      "missing bank arm prevents runtime table coverage");
+
+		auto banked_candidate = candidate;
+		banked_candidate.images[0].indirect_root           = 0u;
+		banked_candidate.images[0].indirect_mapping_offset = ShaderRecompiler::IR::RuntimeImageBank;
+		Check(!Access::RuntimeTableSpecializationCovers(banked_candidate, fallback),
+		      "already-banked candidate is not lifted again by runtime table fallback");
+
+		Check(!Access::RuntimeTableSpecializationCovers(fallback, fallback),
+		      "runtime table fallback does not treat another runtime table variant as redundant");
+	}
+	{
+		ShaderRecompiler::IR::ResourcePlan plan;
+		Module                             covered(graphics, code, 10u);
+		Module                             trun(graphics, code, 20u);
+		Module                             uncovered(graphics, code, 30u);
+		covered.module.plan   = &plan;
+		trun.module.plan      = &plan;
+		uncovered.module.plan = &plan;
+		covered.module.specialization   = make_covered_candidate();
+		trun.module.specialization      = make_fallback_shape();
+		uncovered.module.specialization = make_covered_candidate();
+		uncovered.module.specialization.buffers[2].packed_stride = 64u;
+		const std::array<const ShaderModule*, 3> jobs {&covered.module, &trun.module, &uncovered.module};
+		const auto kept = Access::PrioritizeRestoredCompute(jobs, true);
+		Check(kept == std::vector<uint64_t> {20u, 30u},
+		      "restored compute prioritization drops runtime-table covered variant and puts fallback first");
+		const auto preserved = Access::PrioritizeRestoredCompute(jobs, false);
+		Check(preserved == std::vector<uint64_t> {10u, 20u, 30u},
+		      "restored compute prioritization preserves all variants when runtime tables are disabled");
+	}
+	{
+		const auto saved_limit = graphics.runtime_table_limit;
+		NoImageHeap heap;
+		{
+			graphics.runtime_table_limit = 4096u;
+			PipelineCache cache(graphics, &heap, {}, false, 1, 1);
+			ManifestModule covered {};
+			covered.stage          = ShaderType::Compute;
+			covered.code_hash      = 0x5501ull;
+			covered.specialization = make_covered_candidate();
+			ManifestModule trun {};
+			trun.stage             = ShaderType::Compute;
+			trun.code_hash         = 0x5501ull;
+			trun.specialization    = make_fallback_shape();
+			ManifestModule uncovered = covered;
+			uncovered.specialization.buffers[2].packed_stride = 64u;
+			PipelineManifest first;
+			first.modules = {covered, trun, uncovered};
+			const auto added1 = Access::AddManifestRecords(cache, first);
+			Check(added1.first == 2u,
+			      "manifest admission skips compute variant covered by later runtime table fallback");
+			ManifestModule table_variant = covered;
+			table_variant.specialization.images[1].table                = 0u;
+			table_variant.specialization.images[1].table_capacity       = 32768u;
+			table_variant.specialization.images[1].table_mapping_offset = 16u;
+			table_variant.specialization.images[1].table_entry_mask     = 0x7ffffffu;
+			table_variant.specialization.images[1].skip_degamma         = true;
+			table_variant.specialization.images[1].heap                 = false;
+			table_variant.specialization.images[1].indirect_root        = ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+			table_variant.specialization.images[1].indirect_mapping_offset = 0u;
+			table_variant.specialization.images.erase(table_variant.specialization.images.begin() + 5);
+			PipelineManifest second;
+			second.modules.push_back(table_variant);
+			const auto added2 = Access::AddManifestRecords(cache, second);
+			Check(added2.first == 0u,
+			      "manifest admission skips later compute variant covered by already-warmed runtime table fallback");
+		}
+		{
+			graphics.runtime_table_limit = 0u;
+			PipelineCache cache(graphics, &heap, {}, false, 1, 1);
+			ManifestModule covered {};
+			covered.stage          = ShaderType::Compute;
+			covered.code_hash      = 0x5501ull;
+			covered.specialization = make_covered_candidate();
+			ManifestModule trun {};
+			trun.stage             = ShaderType::Compute;
+			trun.code_hash         = 0x5501ull;
+			trun.specialization    = make_fallback_shape();
+			ManifestModule uncovered = covered;
+			uncovered.specialization.buffers[2].packed_stride = 64u;
+			PipelineManifest manifest;
+			manifest.modules = {covered, trun, uncovered};
+			const auto added = Access::AddManifestRecords(cache, manifest);
+			Check(added.first == 3u,
+			      "manifest admission keeps all compute variants when runtime tables are disabled");
+		}
+		graphics.runtime_table_limit = saved_limit;
+	}
 	if (g_failures != 0) return 1;
 	std::printf("%s: ok\n", Name);
 	return 0;

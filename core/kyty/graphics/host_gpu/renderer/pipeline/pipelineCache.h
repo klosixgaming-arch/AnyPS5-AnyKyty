@@ -903,6 +903,9 @@ private:
 #if defined(ANYPS5_KYTY)
 	bool ComputePipelineReady(const ShaderModule& module, bool ahead = false);
 	static bool CanCoverEmptyComputePipeline(const ShaderModule& empty, const ShaderModule& populated);
+	static bool UsesRuntimeComputeTables(const ShaderRecompiler::IR::ResourceSpecialization& specialization);
+	static bool RuntimeTableSpecializationCovers(const ShaderRecompiler::IR::ResourceSpecialization& candidate,
+	                                             const ShaderRecompiler::IR::ResourceSpecialization& fallback);
 	void NoteInstalledComputeReady(uint64_t module_id, const Pipeline& pipeline);
 	std::vector<ShaderRecompiler::IR::ComputeModuleState> ComputeModuleStates(const Program& program);
 	ShaderRecompiler::IR::ComputeModuleProbe ComputeModuleProbeOf(const Program& program, bool ahead);
@@ -1267,6 +1270,9 @@ private:
 	bool LoadStartupComputeNow(const ShaderModule& module);
 	void NoteStartupFirstUseLoad();
 	std::pair<uint32_t, uint32_t> AddManifestRecords(PipelineManifest& loaded);
+#if defined(ANYPS5_KYTY)
+	static void PrioritizeRestoredComputeJobs(std::deque<AsyncPipelineJob>& jobs, bool runtime_tables_enabled);
+#endif
 	void ReloadSharedManifest();
 	void BuildManifestModule(uint32_t index, std::span<const uint32_t> code,
 	                         std::span<const uint32_t> back_code, const std::stop_token& stop, bool guest_traversal = false);
