@@ -115,6 +115,87 @@ extern "C" int RunKytyStoredSpirvRecordTest() {
 	std::filesystem::remove(path, error);
 	Check(StoreFile::Open(path) == nullptr, "a missing store file does not open");
 
+	{
+		constexpr uint32_t SpirvMagic        = 0x07230203u;
+		constexpr uint32_t OpTypeVoid        = 19;
+		constexpr uint32_t OpTypeBool        = 20;
+		constexpr uint32_t OpTypeInt         = 21;
+		constexpr uint32_t OpConstant        = 43;
+		constexpr uint32_t OpSelect          = 169;
+		constexpr uint32_t OpINotEqual       = 171;
+		constexpr uint32_t OpBitwiseAnd      = 199;
+		constexpr uint32_t U32               = 1;
+		constexpr uint32_t Bool              = 2;
+		constexpr uint32_t Zero              = 3;
+		constexpr uint32_t Active            = 4;
+		constexpr uint32_t Mask              = 5;
+		constexpr uint32_t Other             = 6;
+		constexpr uint32_t Cond              = 7;
+		constexpr uint32_t Inner             = 8;
+		constexpr uint32_t AndVal            = 9;
+		constexpr uint32_t Out               = 10;
+
+		const std::vector<uint32_t> direct_spv {
+		    SpirvMagic, 0x00010300u, 0, 16, 0,
+		    (4u << 16u) | OpTypeInt, U32, 32, 0,
+		    (2u << 16u) | OpTypeBool, Bool,
+		    (2u << 16u) | OpTypeVoid, 11,
+		    (4u << 16u) | OpConstant, U32, Zero, 0,
+		    (4u << 16u) | OpConstant, U32, Active, 1,
+		    (4u << 16u) | OpConstant, U32, Mask, 2,
+		    (5u << 16u) | OpINotEqual, Bool, Cond, Zero, Active,
+		    (5u << 16u) | OpBitwiseAnd, U32, AndVal, Active, Mask,
+		    (6u << 16u) | OpSelect, U32, Out, Cond, AndVal, Active,
+		};
+		const auto direct_out = SimplifyRedundantActiveMaskSelectSpirv(direct_spv);
+		Check(direct_out.size() == direct_spv.size() - 1,
+		      "direct active-mask select folds to a 5-word bitwise-and instruction");
+		if (direct_out.size() >= 5) {
+			const size_t tail = direct_out.size() - 5;
+			Check(direct_out[tail] == ((5u << 16u) | OpBitwiseAnd) && direct_out[tail + 1] == U32 &&
+			          direct_out[tail + 2] == Out && direct_out[tail + 3] == Active && direct_out[tail + 4] == Mask,
+			      "folded instruction computes Active & Mask directly");
+		}
+
+		const std::vector<uint32_t> nested_spv {
+		    SpirvMagic, 0x00010300u, 0, 16, 0,
+		    (4u << 16u) | OpTypeInt, U32, 32, 0,
+		    (2u << 16u) | OpTypeBool, Bool,
+		    (4u << 16u) | OpConstant, U32, Zero, 0,
+		    (4u << 16u) | OpConstant, U32, Active, 1,
+		    (4u << 16u) | OpConstant, U32, Mask, 2,
+		    (4u << 16u) | OpConstant, U32, Other, 3,
+		    (5u << 16u) | OpINotEqual, Bool, Cond, Zero, Active,
+		    (6u << 16u) | OpSelect, U32, Inner, Cond, Mask, Other,
+		    (5u << 16u) | OpBitwiseAnd, U32, AndVal, Active, Inner,
+		    (6u << 16u) | OpSelect, U32, Out, Cond, AndVal, Active,
+		};
+		const auto nested_out = SimplifyRedundantActiveMaskSelectSpirv(nested_spv);
+		Check(nested_out.size() == nested_spv.size() - 1,
+		      "nested active-mask select folds directly to inner mask");
+		if (nested_out.size() >= 5) {
+			const size_t tail = nested_out.size() - 5;
+			Check(nested_out[tail] == ((5u << 16u) | OpBitwiseAnd) && nested_out[tail + 1] == U32 &&
+			          nested_out[tail + 2] == Out && nested_out[tail + 3] == Active && nested_out[tail + 4] == Mask,
+			      "nested select folds to Active & inner Mask");
+		}
+
+		const std::vector<uint32_t> unrelated_spv {
+		    SpirvMagic, 0x00010300u, 0, 16, 0,
+		    (4u << 16u) | OpTypeInt, U32, 32, 0,
+		    (2u << 16u) | OpTypeBool, Bool,
+		    (4u << 16u) | OpConstant, U32, Zero, 0,
+		    (4u << 16u) | OpConstant, U32, Active, 1,
+		    (4u << 16u) | OpConstant, U32, Mask, 2,
+		    (4u << 16u) | OpConstant, U32, Other, 3,
+		    (5u << 16u) | OpINotEqual, Bool, Cond, Zero, Active,
+		    (5u << 16u) | OpBitwiseAnd, U32, AndVal, Active, Mask,
+		    (6u << 16u) | OpSelect, U32, Out, Cond, AndVal, Other,
+		};
+		Check(SimplifyRedundantActiveMaskSelectSpirv(unrelated_spv).empty(),
+		      "non-matching select passes through without allocation");
+	}
+
 	if (g_failed) return 1;
 	std::puts("kyty_shim_stored_spirv_record: ok");
 	return 0;
