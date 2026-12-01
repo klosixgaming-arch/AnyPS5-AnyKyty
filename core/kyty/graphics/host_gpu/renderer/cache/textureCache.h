@@ -322,6 +322,9 @@ public:
 	                                     ColorClearWatchAliases* watch_aliases_out = nullptr);
 	[[nodiscard]] bool     HasHotPages() const noexcept { return m_page_manager.HasHotPages(); }
 	[[nodiscard]] uint64_t HotPromotionCount() const noexcept { return m_page_manager.HotPromotionCount(); }
+	[[nodiscard]] uint64_t DccWatchClearEpoch() const noexcept {
+		return m_dcc_watch_clear_epoch.load(std::memory_order_acquire);
+	}
 	void NoteMetadataWrite(uint64_t vaddr, uint64_t size) {
 		DisarmDccMetadataWatch(vaddr, size, true);
 		DropPendingMetaClears(vaddr, size);
@@ -745,6 +748,7 @@ private:
 	std::atomic<uint64_t>                             m_dcc_watch_begin {UINT64_MAX};
 	std::atomic<uint64_t>                             m_dcc_watch_end {0};
 	std::atomic<uint64_t>                             m_dcc_watch_count {0};
+	std::atomic<uint64_t>                             m_dcc_watch_clear_epoch {0};
 	struct DccWatchDiagCounters {
 		std::atomic<uint64_t> ok {0};
 		std::atomic<uint64_t> fail_hot {0};

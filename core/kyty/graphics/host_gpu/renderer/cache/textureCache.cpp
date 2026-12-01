@@ -919,6 +919,7 @@ void TextureCache::ClearDccMetadataWatch() {
 	m_dcc_watch_begin.store(UINT64_MAX, std::memory_order_release);
 	m_dcc_watch_end.store(0, std::memory_order_release);
 	m_dcc_watch_count.store(0, std::memory_order_release);
+	m_dcc_watch_clear_epoch.fetch_add(1u, std::memory_order_release);
 	for (const auto& [begin, span]: runs) {
 		m_page_manager.UpdatePageWatchers<false>(begin, span);
 	}
@@ -2855,12 +2856,23 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 					memo_has_stamps   = found->has_stamps;
 					memo_viewed_stamp = found->viewed_stamp;
 					memo_watched      = fmt_ok && found->has_stamps && found->watched && found->hot_gen == cur_hot_gen;
-					memo_can_rearm    = found->sole_backing && (disjoint || found->cpu_epoch != 0);
-					memo_cpu_epoch    = found->cpu_epoch;
-					memo_clear_epoch  = found->clear_epoch;
-					check_sole_cpu    = fmt_ok && found->sole_backing && found->cpu_epoch != 0;
-					for (const auto code: found->codes) {
-						expected.push_back(code);
+					if (memo_watched) {
+						image->dcc_clear_watched.store(true, std::memory_order_seq_cst);
+						if (!found->settled &&
+						    (!image->registered || !FullyWatched(*image) || image->IsCpuDirty() ||
+						     image->IsBufferModified() || !image->IsGpuModified() ||
+						     found->content_version != image->ContentVersion())) {
+							lock_fail = ColorClearFailReason::VerDiff;
+						}
+					}
+					if (lock_fail == ColorClearFailReason::None) {
+						memo_can_rearm   = found->sole_backing && (disjoint || found->cpu_epoch != 0);
+						memo_cpu_epoch   = found->cpu_epoch;
+						memo_clear_epoch = found->clear_epoch;
+						check_sole_cpu   = fmt_ok && found->sole_backing && found->cpu_epoch != 0;
+						for (const auto code: found->codes) {
+							expected.push_back(code);
+						}
 					}
 				}
 			}
@@ -2943,28 +2955,45 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 	    m_page_manager.HotPromotionCount() == watch_hot_gen &&
 	    ColorClearEpochKept(watch_clear_epoch, m_settled.Epoch(), viewed) &&
 	    IsDccMetadataWatched(viewed, armed_aliases)) {
-		const auto post_clear_epoch = m_settled.Epoch();
+		const auto post_clear_epoch  = m_settled.Epoch();
+		bool       armed_ok          = false;
+		bool       image_invalidated = false;
 		{
 			Common::ScopedLock lock {m_lock};
-			auto& memo = (*m_clear_memos)[ColorClearMemoSlot(
+			const auto*        image = m_slot_images.try_get(id);
+			auto&              memo  = (*m_clear_memos)[ColorClearMemoSlot(
 			    id, view.base_level, clear_view.image_first, clear_view.count, matched_format,
 			    desc.type, desc.candidate, m_clear_memos->size())];
-			if (memo.key == matched_key && memo.has_stamps && memo.viewed_stamp == memo_viewed_stamp) {
-				memo.watched     = true;
-				memo.hot_gen     = watch_hot_gen;
-				memo.clear_epoch = post_clear_epoch;
-				memo.mapping     = mapping;
-				memo.watch_aliases.assign(armed_aliases.ranges.begin(),
-				                          armed_aliases.ranges.begin() + armed_aliases.count);
+			if (image != nullptr && image->serial == matched_key.serial && memo.key == matched_key &&
+			    memo.has_stamps && memo.viewed_stamp == memo_viewed_stamp) {
+				image->dcc_clear_watched.store(true, std::memory_order_seq_cst);
+				const bool image_still_ok =
+				    memo.settled || (image->registered && FullyWatched(*image) && !image->IsCpuDirty() &&
+				                     !image->IsBufferModified() && image->IsGpuModified() &&
+				                     memo.content_version == image->ContentVersion());
+				if (image_still_ok) {
+					memo.watched     = true;
+					memo.hot_gen     = watch_hot_gen;
+					memo.clear_epoch = post_clear_epoch;
+					memo.mapping     = mapping;
+					memo.watch_aliases.assign(armed_aliases.ranges.begin(),
+					                          armed_aliases.ranges.begin() + armed_aliases.count);
+					armed_ok = true;
+				} else {
+					image_invalidated = true;
+				}
 			}
+		}
+		if (image_invalidated) {
+			return fail(ColorClearFailReason::VerDiff);
 		}
 		if (is_memo_settled && settled_out != nullptr) {
 			*settled_out = true;
 		}
-		if (fast_cpu_out != nullptr) {
+		if (armed_ok && fast_cpu_out != nullptr) {
 			*fast_cpu_out = true;
 		}
-		if (watch_aliases_out != nullptr) {
+		if (armed_ok && watch_aliases_out != nullptr) {
 			*watch_aliases_out = armed_aliases;
 		}
 	} else {
@@ -3982,7 +4011,10 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 		                             desc.info.resources.layers};
 	}
 	image.info.stencil = desc.info.stencil;
-	image.info.metadata = desc.info.metadata;
+	if (image.info.metadata != desc.info.metadata) {
+		image.info.metadata = desc.info.metadata;
+		image.NotifyDccClearWatched();
+	}
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
 		if (inserted) {

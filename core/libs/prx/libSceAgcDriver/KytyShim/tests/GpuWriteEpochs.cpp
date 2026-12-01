@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -87,12 +89,46 @@ void GlobalNonGuestAndEdges() {
 	Check(!tracker.UnwrittenSince(epoch2, 4 * RegionSize, 0x1000), "wrapping write triggers NoteGlobal");
 }
 
+void ForEachWriteSinceChecks() {
+	constexpr uint64_t RegionSize = 0x100000;
+	GpuWriteEpochTracker tracker(16, RegionSize, 8);
+	const uint64_t       epoch0 = tracker.Generation();
+	std::vector<std::pair<uint64_t, uint64_t>> seen;
+	const auto collect = [&](uint64_t begin, uint64_t size) { seen.emplace_back(begin, size); };
+	Check(tracker.ForEachWriteSince(epoch0, collect) && seen.empty(), "same epoch yields no writes");
+
+	tracker.NoteWrite(RegionSize + 0x1000, 0x800);
+	tracker.NoteNonGuest();
+	tracker.NoteWrite(2 * RegionSize + 0x4000, 0x1000);
+	tracker.NoteWrite(RegionSize + 0x2000, 0);
+	const uint64_t epoch1 = tracker.Generation();
+	seen.clear();
+	Check(tracker.ForEachWriteSince(epoch0, collect) && seen.size() == 2 &&
+	          seen[0] == std::pair<uint64_t, uint64_t> {RegionSize + 0x1000, 0x800} &&
+	          seen[1] == std::pair<uint64_t, uint64_t> {2 * RegionSize + 0x4000, 0x1000},
+	      "ForEachWriteSince reports exact guest ranges and skips non-guest entries");
+	Check(!tracker.ForEachWriteSince(epoch1 + 5, collect), "future epoch returns false");
+
+	for (uint32_t i = 0; i < 9; ++i) {
+		tracker.NoteWrite(3 * RegionSize + i * 0x100, 0x80);
+	}
+	Check(!tracker.ForEachWriteSince(epoch1, collect), "journal overflow returns false");
+
+	const uint64_t epoch2 = tracker.Generation();
+	tracker.NoteGlobal();
+	Check(!tracker.ForEachWriteSince(epoch2, collect), "NoteGlobal invalidates prior epochs");
+	const uint64_t epoch3 = tracker.Generation();
+	seen.clear();
+	Check(tracker.ForEachWriteSince(epoch3, collect) && seen.empty(), "post-global epoch succeeds");
+}
+
 }
 
 int main() {
 	SameEpochAndDisjointRegionHit();
 	SameRegionJournalAndOverlap();
 	GlobalNonGuestAndEdges();
+	ForEachWriteSinceChecks();
 	if (g_failures != 0) {
 		return 1;
 	}

@@ -285,6 +285,10 @@ public:
 	[[nodiscard]] bool GpuUnwrittenSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const noexcept {
 		return m_gpu_write_epochs.UnwrittenSince(epoch, vaddr, size) || NeverGpuWritten(vaddr, size);
 	}
+	template <typename Fn>
+	[[nodiscard]] bool ForEachGpuWriteSince(uint64_t epoch, Fn&& fn) const noexcept {
+		return m_gpu_write_epochs.ForEachWriteSince(epoch, std::forward<Fn>(fn));
+	}
 	[[nodiscard]] uint64_t CpuDirtyEpoch(uint64_t vaddr, uint64_t size) const {
 		uint64_t epoch = 0;
 		for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size;

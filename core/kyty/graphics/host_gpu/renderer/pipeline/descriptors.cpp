@@ -1368,7 +1368,7 @@ size_t RenderExecutor::TableStateBytes(const TableBindingState& state) {
 	return sizeof(state) + bytes(state.ranges) + bytes(state.values) + bytes(state.elements) + bytes(state.slots) +
 	       bytes(state.infos) + bytes(state.slot_infos) + bytes(state.element_slot_head) +
 	       bytes(state.element_slot_count) + bytes(state.slot_prev) + bytes(state.slot_next) + version_map_bytes +
-	       bytes(state.spans) + bytes(state.always) + bytes(state.always_settled) +
+	       bytes(state.spans) + bytes(state.always) + bytes(state.always_settled) + bytes(state.always_watched) +
 	       bytes(state.unchecked_backing) + bytes(state.marks) +
 	       bytes(state.checked) + bytes(state.ring) + ring_snap_bytes + bytes(state.slot_log) + state.watch.Bytes() +
 	       descriptors * PersistentDescriptorBytes;
@@ -2172,6 +2172,24 @@ void RenderExecutor::DropUnusedTableElements(TableBindingState& state, PreparedB
 	};
 	renumber(state.always);
 	renumber(state.always_settled);
+	if (std::erase_if(state.always_watched, [&](TableBindingState::WatchedAlways& entry) {
+		    if (remap[entry.element] == UINT32_MAX) {
+			    return true;
+		    }
+		    entry.element = remap[entry.element];
+		    return false;
+	    }) != 0u) {
+		state.watched_dirty = true;
+	}
+	state.watched_filter.Reset();
+	for (const auto& entry: state.always_watched) {
+		const auto& resolution = *state.elements[entry.element].resolution;
+		state.watched_filter.Expand(resolution.range);
+		state.watched_filter.Expand(resolution.metadata_range);
+		for (uint8_t i = 0; i < entry.aliases.count; ++i) {
+			state.watched_filter.Expand(entry.aliases.ranges[i]);
+		}
+	}
 	renumber(state.unchecked_backing);
 	renumber(prepared.table_visits);
 	std::erase_if(state.spans, [&](const auto& span) { return remap[span.element] == UINT32_MAX; });
@@ -2211,7 +2229,18 @@ void RenderExecutor::FinishTableBindings(TableBindingState& state,
 	IndexTableSlots(state);
 	state.always.clear();
 	state.always_settled.clear();
-	state.settled_dirty = false;
+	state.always_watched.clear();
+	state.watched_filter.Reset();
+	state.settled_dirty             = false;
+	state.watched_clear_epoch       = 0;
+	state.watched_backing_epoch     = 0;
+	state.watched_set_epoch         = 0;
+	state.watched_meta_epoch        = 0;
+	state.watched_gpu_epoch         = 0;
+	state.watched_hot_gen           = 0;
+	state.watched_clear_watch_epoch = 0;
+	state.watched_image_epoch       = 0;
+	state.watched_dirty             = false;
 	state.unchecked_backing.clear();
 	for (uint32_t index = 0; index < state.elements.size(); index++) {
 		auto&       element    = state.elements[index];
@@ -2277,6 +2306,108 @@ vk::DescriptorSetLayout RenderExecutor::TableSourceLayout(std::span<const vk::De
 	DescriptorHeap::RegisterLayout(layout, bindings);
 	m_table_source_layouts.emplace(std::move(signature), layout);
 	return layout;
+}
+
+namespace {
+
+struct WatchedClearSnapshot {
+	uint64_t clear       = 0;
+	uint64_t backing     = 0;
+	uint64_t set         = 0;
+	uint64_t meta        = 0;
+	uint64_t gpu         = 0;
+	uint64_t hot_gen     = 0;
+	uint64_t clear_watch = 0;
+	uint64_t image       = 0;
+	bool     has_hot     = false;
+
+	static WatchedClearSnapshot Read(const TextureCache& texture_cache, const BufferCache& buffer_cache) {
+		return {
+		    .clear       = texture_cache.ColorClearEpoch(),
+		    .backing     = Libs::LibKernel::Memory::BackingEpoch(),
+		    .set         = texture_cache.ImageSetEpoch(),
+		    .meta        = texture_cache.SurfaceMetaInsertEpoch(),
+		    .gpu         = buffer_cache.GpuWriteGeneration(),
+		    .hot_gen     = texture_cache.HotPromotionCount(),
+		    .clear_watch = texture_cache.DccWatchClearEpoch(),
+		    .image       = Image::DccWatchedChangeEpoch(),
+		    .has_hot     = texture_cache.HasHotPages(),
+		};
+	}
+
+	bool operator==(const WatchedClearSnapshot&) const = default;
+};
+
+static void ExpandTableWatchedFilter(GuestPageFilter& filter, const GuestRange& range,
+                                     const GuestRange&                           metadata_range,
+                                     const TextureCache::ColorClearWatchAliases& aliases) noexcept {
+	filter.Expand(range);
+	filter.Expand(metadata_range);
+	for (uint8_t i = 0; i < aliases.count; ++i) {
+		filter.Expand(aliases.ranges[i]);
+	}
+}
+
+template <typename State>
+static bool WatchedEpochsMatch(const State& state, const WatchedClearSnapshot& snap) noexcept {
+	return snap.clear == state.watched_clear_epoch && snap.backing == state.watched_backing_epoch &&
+	       snap.set == state.watched_set_epoch && snap.meta == state.watched_meta_epoch &&
+	       snap.gpu == state.watched_gpu_epoch && snap.hot_gen == state.watched_hot_gen &&
+	       snap.clear_watch == state.watched_clear_watch_epoch && snap.image == state.watched_image_epoch;
+}
+
+template <typename State>
+static void StoreWatchedEpochs(State& state, const WatchedClearSnapshot& snap) noexcept {
+	state.watched_clear_epoch       = snap.clear;
+	state.watched_backing_epoch     = snap.backing;
+	state.watched_set_epoch         = snap.set;
+	state.watched_meta_epoch        = snap.meta;
+	state.watched_gpu_epoch         = snap.gpu;
+	state.watched_hot_gen           = snap.hot_gen;
+	state.watched_clear_watch_epoch = snap.clear_watch;
+	state.watched_image_epoch       = snap.image;
+	state.watched_dirty             = false;
+}
+
+template <typename State>
+static void AdvanceTableWatchedEpochs(State& state, TextureCache& texture_cache, const BufferCache& buffer_cache,
+                                      const WatchedClearSnapshot& snap) {
+	if (state.watched_dirty || snap.has_hot || state.watched_filter.Empty() ||
+	    snap.backing != state.watched_backing_epoch || snap.hot_gen != state.watched_hot_gen ||
+	    snap.clear_watch != state.watched_clear_watch_epoch || snap.image != state.watched_image_epoch) {
+		return;
+	}
+	const auto& filter = state.watched_filter;
+	if (snap.clear != state.watched_clear_epoch) {
+		bool       overlaps = false;
+		const bool known    = texture_cache.ForEachColorClearChangeSince(
+		    state.watched_clear_epoch,
+		    [&](uint64_t start, uint64_t size) { overlaps |= filter.Overlaps({start, size}); });
+		if (known && !overlaps) state.watched_clear_epoch = snap.clear;
+	}
+	if (snap.set != state.watched_set_epoch) {
+		bool       overlaps = false;
+		const bool known    = texture_cache.ForEachImageSetChangeSince(
+		    state.watched_set_epoch,
+		    [&](uint64_t start, uint64_t size) { overlaps |= filter.Overlaps({start, size}); });
+		if (known && !overlaps) state.watched_set_epoch = snap.set;
+	}
+	if (snap.meta != state.watched_meta_epoch) {
+		bool       overlaps = false;
+		const bool known    = texture_cache.ForEachSurfaceMetaInsertSince(
+		    state.watched_meta_epoch,
+		    [&](uint64_t start, uint64_t size) { overlaps |= filter.Overlaps({start, size}); });
+		if (known && !overlaps) state.watched_meta_epoch = snap.meta;
+	}
+	if (snap.gpu != state.watched_gpu_epoch) {
+		bool       overlaps = false;
+		const bool known    = buffer_cache.ForEachGpuWriteSince(
+		    state.watched_gpu_epoch,
+		    [&](uint64_t start, uint64_t size) { overlaps |= filter.Overlaps({start, size}); });
+		if (known && !overlaps) state.watched_gpu_epoch = snap.gpu;
+	}
+}
+
 }
 
 bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShaderInfo& program,
@@ -2365,6 +2496,7 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 		PatchTableSlots(program, snapshot, state, prepared, stamp);
 	}
 	auto&      texture_cache = m_context.GetTextureCache();
+	auto&      buffer_cache  = m_context.GetBufferCache();
 	const auto can_reuse_clear = [&](const TableElementResolution& resolution) {
 		return resolution.volatile_dcc && (state.compute || !DepthTableElement(texture_cache, resolution.texture));
 	};
@@ -2399,6 +2531,41 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 			state.settled_dirty = true;
 		}
 	}
+	if (!state.always_watched.empty()) {
+		const auto pre_snap = WatchedClearSnapshot::Read(texture_cache, buffer_cache);
+		AdvanceTableWatchedEpochs(state, texture_cache, buffer_cache, pre_snap);
+		if (state.watched_dirty || pre_snap.has_hot || !WatchedEpochsMatch(state, pre_snap)) {
+			std::erase_if(state.always_watched, [&](TableBindingState::WatchedAlways& entry) {
+				auto& resolution = *state.elements[entry.element].resolution;
+				bool  watched_fast = false;
+				if (!is_settleable(entry.element) && can_reuse_clear(resolution) &&
+				    texture_cache.ColorClearApplied(resolution.texture.image_id, resolution.texture.desc, nullptr,
+				                                    nullptr, nullptr, nullptr, &watched_fast, nullptr,
+				                                    &entry.aliases) &&
+				    watched_fast) {
+					return false;
+				}
+				state.elements[entry.element].always_watched = false;
+				state.always.push_back(entry.element);
+				if (!is_settleable(entry.element)) {
+					prepared.MarkTableElement(state.marks, state.mark_stamp, entry.element);
+				}
+				return true;
+			});
+			state.watched_filter.Reset();
+			for (const auto& entry: state.always_watched) {
+				const auto& resolution = *state.elements[entry.element].resolution;
+				ExpandTableWatchedFilter(state.watched_filter, resolution.range, resolution.metadata_range,
+				                         entry.aliases);
+			}
+			const auto post_snap = WatchedClearSnapshot::Read(texture_cache, buffer_cache);
+			if (!post_snap.has_hot && post_snap == pre_snap) {
+				StoreWatchedEpochs(state, post_snap);
+			} else {
+				state.watched_dirty = true;
+			}
+		}
+	}
 	std::erase_if(state.always, [&](uint32_t element) {
 		if (is_settleable(element)) {
 			const auto cur_clear   = texture_cache.ColorClearEpoch();
@@ -2417,9 +2584,29 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 			return true;
 		}
 		const auto& resolution = *state.elements[element].resolution;
-		if (can_reuse_clear(resolution) &&
-		    texture_cache.ColorClearApplied(resolution.texture.image_id, resolution.texture.desc)) {
-			return false;
+		if (can_reuse_clear(resolution)) {
+			const auto                             pre_snap     = WatchedClearSnapshot::Read(texture_cache, buffer_cache);
+			bool                                   watched_fast = false;
+			TextureCache::ColorClearWatchAliases aliases {};
+			if (texture_cache.ColorClearApplied(resolution.texture.image_id, resolution.texture.desc, nullptr, nullptr,
+			                                    nullptr, nullptr, &watched_fast, nullptr, &aliases)) {
+				if (watched_fast && !pre_snap.has_hot) {
+					const auto post_snap = WatchedClearSnapshot::Read(texture_cache, buffer_cache);
+					if (!post_snap.has_hot && post_snap == pre_snap) {
+						if (state.always_watched.empty()) {
+							StoreWatchedEpochs(state, post_snap);
+						} else if (!WatchedEpochsMatch(state, post_snap)) {
+							state.watched_dirty = true;
+						}
+						state.elements[element].always_watched = true;
+						ExpandTableWatchedFilter(state.watched_filter, resolution.range, resolution.metadata_range,
+						                         aliases);
+						state.always_watched.push_back({element, aliases});
+						return true;
+					}
+				}
+				return false;
+			}
 		}
 		prepared.MarkTableElement(state.marks, state.mark_stamp, element);
 		return false;
@@ -2427,6 +2614,9 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 	MarkTableChanges(state, prepared);
 	for (const auto element: prepared.table_visits) {
 		auto& entry = state.elements[element];
+		if (entry.always_watched) {
+			state.watched_dirty = true;
+		}
 		(void)ResolveTableElement(*entry.table, entry.source, stamp, entry.resolution);
 	}
 	prepared.table_moved_slots = m_table_moved_slots;
@@ -2948,12 +3138,23 @@ void RenderExecutor::BuildRuntimeTableState(RuntimeTableState& state, uint32_t t
 	state.max_span = 0;
 	state.always.clear();
 	state.always_settled.clear();
+	state.always_watched.clear();
+	state.watched_filter.Reset();
 	state.unchecked.clear();
 	state.log.clear();
-	state.settled_clear_epoch   = 0;
-	state.settled_backing_epoch = 0;
-	state.settled_set_epoch     = 0;
-	state.settled_dirty         = false;
+	state.settled_clear_epoch       = 0;
+	state.settled_backing_epoch     = 0;
+	state.settled_set_epoch         = 0;
+	state.settled_dirty             = false;
+	state.watched_clear_epoch       = 0;
+	state.watched_backing_epoch     = 0;
+	state.watched_set_epoch         = 0;
+	state.watched_meta_epoch        = 0;
+	state.watched_gpu_epoch         = 0;
+	state.watched_hot_gen           = 0;
+	state.watched_clear_watch_epoch = 0;
+	state.watched_image_epoch       = 0;
+	state.watched_dirty             = false;
 	state.version++;
 	state.log_floor = state.version;
 	for (const auto& range: state.ranges) {
@@ -3002,6 +3203,7 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 	prepared.runtime_table_slots.clear();
 	prepared.runtime_state = nullptr;
 	auto&      texture_cache = m_context.GetTextureCache();
+	auto&      buffer_cache  = m_context.GetBufferCache();
 	const auto image_head    = Image::change_journal.Head();
 	const auto element_head  = m_table_element_journal->Head();
 	const auto set_epoch     = texture_cache.ImageSetEpoch();
@@ -3151,6 +3353,58 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 				state.settled_dirty = true;
 			}
 		}
+		if (!state.always_watched.empty()) {
+			const auto pre_snap = WatchedClearSnapshot::Read(texture_cache, buffer_cache);
+			AdvanceTableWatchedEpochs(state, texture_cache, buffer_cache, pre_snap);
+			if (state.watched_dirty || pre_snap.has_hot || !WatchedEpochsMatch(state, pre_snap)) {
+				std::erase_if(state.always_watched, [&](RuntimeTableState::WatchedAlways& entry) {
+					const auto slot  = entry.slot;
+					auto&      flags = state.flags[slot];
+					if ((flags & RuntimeTableState::AlwaysWatched) == 0) {
+						flags &= ~RuntimeTableState::AlwaysWatchedListed;
+						return true;
+					}
+					if ((flags & RuntimeTableState::Always) != 0) {
+						auto&       element      = *state.elements[slot];
+						const auto& ref          = state.pinned[slot];
+						const auto* image        = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
+						bool        watched_fast = false;
+						if (element.volatile_dcc && element.view.valid && image != nullptr && !image->is_depth_copy &&
+						    element.texture.image_id == ref.id &&
+						    !texture_cache.ColorClearSettled(element.texture.desc, element.clear_memo) &&
+						    texture_cache.ColorClearApplied(ref.id, element.texture.desc, nullptr, nullptr, nullptr,
+						                                    nullptr, &watched_fast, nullptr, &entry.aliases) &&
+						    watched_fast) {
+							return false;
+						}
+					}
+					flags &= ~(RuntimeTableState::AlwaysWatched | RuntimeTableState::AlwaysWatchedListed);
+					if ((flags & RuntimeTableState::Always) != 0) {
+						if (!is_settleable(slot)) {
+							m_runtime_stats.always++;
+							MarkRuntimeSlot(state, prepared, slot);
+						}
+						if ((flags & RuntimeTableState::AlwaysListed) == 0) {
+							flags |= RuntimeTableState::AlwaysListed;
+							state.always.push_back(slot);
+						}
+					}
+					return true;
+				});
+				state.watched_filter.Reset();
+				for (const auto& entry: state.always_watched) {
+					const auto& element = *state.elements[entry.slot];
+					ExpandTableWatchedFilter(state.watched_filter, element.range, element.metadata_range,
+					                         entry.aliases);
+				}
+				const auto post_snap = WatchedClearSnapshot::Read(texture_cache, buffer_cache);
+				if (!post_snap.has_hot && post_snap == pre_snap) {
+					StoreWatchedEpochs(state, post_snap);
+				} else {
+					state.watched_dirty = true;
+				}
+			}
+		}
 		std::erase_if(state.always, [&](uint32_t slot) {
 			auto& flags = state.flags[slot];
 			if ((flags & RuntimeTableState::Always) == 0) {
@@ -3185,9 +3439,35 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 			const auto& ref     = state.pinned[slot];
 			const auto* image   = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
 			if (element.volatile_dcc && element.view.valid && image != nullptr && !image->is_depth_copy &&
-			    element.texture.image_id == ref.id &&
-			    texture_cache.ColorClearApplied(ref.id, element.texture.desc)) {
-				return false;
+			    element.texture.image_id == ref.id) {
+				const auto                             pre_snap     = WatchedClearSnapshot::Read(texture_cache, buffer_cache);
+				bool                                   watched_fast = false;
+				TextureCache::ColorClearWatchAliases aliases {};
+				if (texture_cache.ColorClearApplied(ref.id, element.texture.desc, nullptr, nullptr, nullptr, nullptr,
+				                                    &watched_fast, nullptr, &aliases)) {
+					if (watched_fast && !pre_snap.has_hot) {
+						const auto post_snap = WatchedClearSnapshot::Read(texture_cache, buffer_cache);
+						if (!post_snap.has_hot && post_snap == pre_snap) {
+							flags &= ~RuntimeTableState::AlwaysListed;
+							flags |= RuntimeTableState::AlwaysWatched;
+							if ((flags & RuntimeTableState::AlwaysWatchedListed) == 0) {
+								flags |= RuntimeTableState::AlwaysWatchedListed;
+								if (state.always_watched.empty()) {
+									StoreWatchedEpochs(state, post_snap);
+								} else if (!WatchedEpochsMatch(state, post_snap)) {
+									state.watched_dirty = true;
+								}
+								ExpandTableWatchedFilter(state.watched_filter, element.range, element.metadata_range,
+								                         aliases);
+								state.always_watched.push_back({slot, aliases});
+							} else {
+								state.watched_dirty = true;
+							}
+							return true;
+						}
+					}
+					return false;
+				}
 			}
 			m_runtime_stats.always++;
 			MarkRuntimeSlot(state, prepared, slot);
@@ -3281,6 +3561,9 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 		const bool  always    = element.volatile_dcc || (image != nullptr && (image->is_depth_copy || !element.view.valid));
 		const bool  unchecked = !element.permanent && !element.backing_checkable;
 		auto&       flags     = state.flags[slot];
+		if ((flags & RuntimeTableState::AlwaysWatched) != 0) {
+			state.watched_dirty = true;
+		}
 		const bool  settled_still = !renewed && always && element.volatile_dcc && element.view.valid &&
 		                           (image == nullptr || !image->is_depth_copy) &&
 		                           (flags & RuntimeTableState::AlwaysSettled) != 0 && !state.settled_dirty &&
@@ -3289,9 +3572,11 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 		                           Libs::LibKernel::Memory::BackingEpoch() == state.settled_backing_epoch &&
 		                           texture_cache.ImageSetEpoch() == state.settled_set_epoch;
 		flags = static_cast<uint8_t>((flags & ~(RuntimeTableState::Always | RuntimeTableState::Unchecked |
+		                                        RuntimeTableState::AlwaysWatched |
 		                                        (settled_still ? 0u : RuntimeTableState::AlwaysSettled))) |
 		                             (always ? RuntimeTableState::Always : 0u) | (unchecked ? RuntimeTableState::Unchecked : 0u));
-		if (always && (flags & (RuntimeTableState::AlwaysListed | RuntimeTableState::AlwaysSettled)) == 0) {
+		if (always && (flags & (RuntimeTableState::AlwaysListed | RuntimeTableState::AlwaysSettled |
+		                        RuntimeTableState::AlwaysWatched)) == 0) {
 			flags |= RuntimeTableState::AlwaysListed;
 			state.always.push_back(slot);
 		}
@@ -3448,7 +3733,7 @@ size_t RenderExecutor::RuntimeStateBytes(const RuntimeTableState& state) {
 	for (const auto& [element, slots]: state.element_slots) links += bytes(slots) + 64u;
 	return sizeof(state) + bytes(state.ranges) + bytes(state.elements) + bytes(state.infos) + bytes(state.pinned) +
 	       bytes(state.span_ranges) + bytes(state.flags) + bytes(state.marks) + bytes(state.spans) + bytes(state.always) +
-	       bytes(state.always_settled) + bytes(state.unchecked) + bytes(state.ring) + bytes(state.log) + links;
+	       bytes(state.always_settled) + bytes(state.always_watched) + bytes(state.unchecked) + bytes(state.ring) + bytes(state.log) + links;
 }
 
 void RenderExecutor::ReleaseTableBindingState(TableBindingState& state) {

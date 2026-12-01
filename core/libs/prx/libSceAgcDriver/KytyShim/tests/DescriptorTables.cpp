@@ -48,11 +48,18 @@ struct ImageHeapTestAccess {
 	}
 
 	static bool CanReuseDcc(ImageHeap& heap) {
-		if (heap.m_dcc_active.size() + heap.m_dcc_settled.size() != 1u) return false;
-		auto& entry = !heap.m_dcc_active.empty() ? heap.m_dcc_active.front() : heap.m_dcc_settled.front();
+		if (heap.m_dcc_active.size() + heap.m_dcc_settled.size() + heap.m_dcc_watched.size() != 1u) return false;
+		auto& entry = !heap.m_dcc_active.empty()
+		                  ? heap.m_dcc_active.front()
+		                  : (!heap.m_dcc_settled.empty() ? heap.m_dcc_settled.front() : heap.m_dcc_watched.front());
 		bool settled = false;
-		return heap.ReuseDcc(entry, settled);
+		bool watched = false;
+		return heap.ReuseDcc(entry, settled, watched);
 	}
+	static size_t   DccWatchedCount(const ImageHeap& heap) { return heap.m_dcc_watched.size(); }
+	static size_t   DccActiveCount(const ImageHeap& heap) { return heap.m_dcc_active.size(); }
+	static uint64_t DccWatchedSkips(const ImageHeap& heap) { return heap.m_rebind_stats.dcc_watched_skips; }
+	static uint64_t DccWatchedScans(const ImageHeap& heap) { return heap.m_rebind_stats.dcc_watched_scans; }
 
 	static bool CanReuseHeld(ImageHeap& heap) {
 		return heap.m_held.size() == 1 && heap.RangeUnchanged(heap.m_held.front());
@@ -1031,6 +1038,8 @@ void CheckHeapProfileDedup(GraphicContext& graphics, uint64_t address, uint64_t 
 	renderer.UnmapMemory(address, bytes);
 }
 
+void CheckWatchedDccClearing(GraphicContext& graphics, uint64_t address, uint64_t bytes);
+
 int HeapReplay(bool discovery, bool verify = false) {
 	g_name = discovery ? "kyty_shim_image_heap_discovery" : "kyty_shim_image_heap_exhaustion";
 	Common::InitializeThreads();
@@ -1059,7 +1068,10 @@ int HeapReplay(bool discovery, bool verify = false) {
 	}
 	if (discovery) {
 		CheckHeapDiscovery(gpu.graphics, address, bytes, verify);
-		if (verify) CheckFixedTableMetadataBacking(gpu.graphics, address, bytes);
+		if (verify) {
+			CheckFixedTableMetadataBacking(gpu.graphics, address, bytes);
+			CheckWatchedDccClearing(gpu.graphics, address, bytes);
+		}
 	} else {
 		CheckHeapExhaustion(gpu.graphics, address, bytes);
 		CheckHeapReserve(gpu.graphics, address, bytes);
@@ -1617,6 +1629,147 @@ int FixedTablesBench(int argc, char** argv) {
 		renderer.UnmapMemory(device.address, device.bytes);
 	}
 	return Finish();
+}
+
+void CheckWatchedDccClearing(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	const auto data     = (address + 0x1ffffu) & ~uint64_t {0xffffu};
+	const auto metadata = data + 0x10000u;
+	auto       dcc      = HeapTexture(data);
+	dcc.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+	dcc.dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+	dcc.dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+	std::array<uint8_t, 4096> codes {};
+	codes.fill(0xff);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+
+	RuntimeTableRig rt_rig(graphics, renderer, scheduler, 1u);
+	IR::ImageResource fixed_root;
+	fixed_root.resource_class        = IR::ImageResourceClass::Sampled;
+	fixed_root.numeric_class         = Prospero::TextureNumericClass::Float;
+	fixed_root.dimension             = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	fixed_root.read                  = true;
+	fixed_root.table                 = 0u;
+	fixed_root.table_capacity        = 16u;
+	fixed_root.descriptor_index      = 0u;
+	fixed_root.table_descriptor_base = 0u;
+	ShaderModule fixed_module;
+	const auto   kind       = *IR::DescriptorBindingForImage(fixed_root);
+	fixed_module.info.stage = ShaderType::Compute;
+	fixed_module.info.info.images.push_back(fixed_root);
+	fixed_module.info.bindings.descriptor_counts[static_cast<size_t>(kind)] = fixed_root.table_capacity;
+	fixed_module.info.bindings.descriptor_mask = uint64_t {1} << static_cast<size_t>(kind);
+	const vk::DescriptorSetLayoutBinding fixed_binding {IR::NativeBinding(ShaderType::Compute, kind),
+	                                                    vk::DescriptorType::eSampledImage,
+	                                                    fixed_root.table_capacity,
+	                                                    vk::ShaderStageFlagBits::eCompute};
+	const auto fixed_set_layout =
+	    graphics.device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &fixed_binding}).value;
+	DescriptorHeap::RegisterLayout(fixed_set_layout, std::span(&fixed_binding, 1u));
+	const auto fixed_pipeline_layout =
+	    graphics.device.createPipelineLayout({.setLayoutCount = 1u, .pSetLayouts = &fixed_set_layout}).value;
+	PipelineCache::Pipeline fixed_pipeline {.pipeline_layout = fixed_pipeline_layout,
+	                                        .descriptor_set_layout = fixed_set_layout,
+	                                        .push_stages = vk::ShaderStageFlagBits::eCompute};
+
+	const IR::DescriptorValue  null_value {.dword_count = 8u};
+	const IR::ResourceSnapshot snapshot {
+	    .images       = {null_value},
+	    .image_tables = {std::make_shared<const IR::ImageTableSnapshot>(IR::ImageTableSnapshot {
+	        .base = address, .size = 0x1000u, .slots = {null_value, dcc}, .slots_id = 9901u})}};
+
+	PreparedBindings rt_prepared;
+	PreparedBindings fixed_prepared;
+	const auto       fixed_dispatch = [&] {
+		const ShaderStageRuntime stage {&fixed_module, &snapshot};
+		executor.PrepareBindings(stage, fixed_prepared);
+		executor.RebindImages(fixed_prepared);
+		std::array stages {&fixed_prepared};
+		executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, fixed_pipeline, stages);
+		RenderExecutorTestAccess::Reset(executor);
+	};
+	const auto rt_dispatch = [&] {
+		const auto before = RenderExecutorTestAccess::RuntimeStats(executor);
+		rt_rig.Dispatch(snapshot, rt_prepared);
+		auto delta = RenderExecutorTestAccess::RuntimeStats(executor);
+		delta.slots_checked -= before.slots_checked;
+		delta.untouched -= before.untouched;
+		return delta;
+	};
+
+	IR::ImageResource heap_root;
+	heap_root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	std::array heap_values {dcc};
+	IR::ImageHeapView heap_view;
+	heap.BeginDraw();
+	Check(heap.AcquireList({.owner = &heap_values, .root = &heap_root, .values = heap_values}, heap_view),
+	      "watched DCC: admit ImageHeap list");
+	heap.Rebind(executor);
+	const auto dcc_image = ImageHeapTestAccess::BoundImage(heap, dcc);
+	Check(static_cast<bool>(dcc_image), "watched DCC: resolve DCC image");
+
+	codes.fill(0x00);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+	renderer.GetBufferCache().InvalidateMemory(metadata, codes.size());
+	for (uint32_t pass = 0; pass < 3u; ++pass) {
+		heap.Rebind(executor);
+		fixed_dispatch();
+		(void)rt_dispatch();
+		scheduler.Flush();
+		scheduler.Wait(scheduler.CurrentTick());
+	}
+	Check(ImageHeapTestAccess::DccWatchedCount(heap) == 1u && ImageHeapTestAccess::DccActiveCount(heap) == 0u,
+	      "watched DCC: ImageHeap promotes clear-applied DCC image to m_dcc_watched");
+	Check(RenderExecutorTestAccess::FixedAlwaysWatchedCount(executor, fixed_prepared) == 1u &&
+	          RenderExecutorTestAccess::FixedAlwaysCount(executor, fixed_prepared) == 0u,
+	      "watched DCC: fixed table promotes clear-applied DCC element to always_watched");
+	Check(RenderExecutorTestAccess::RuntimeAlwaysWatchedCount(executor) == 1u &&
+	          RenderExecutorTestAccess::RuntimeAlwaysCount(executor) == 0u,
+	      "watched DCC: runtime table promotes clear-applied DCC slot to always_watched");
+
+	const auto skips_before = ImageHeapTestAccess::DccWatchedSkips(heap);
+	const auto scans_before = ImageHeapTestAccess::DccWatchedScans(heap);
+	heap.Rebind(executor);
+	fixed_dispatch();
+	const auto rt_steady = rt_dispatch();
+	Check(ImageHeapTestAccess::DccWatchedSkips(heap) == skips_before + 1u &&
+	          ImageHeapTestAccess::DccWatchedScans(heap) == scans_before,
+	      "watched DCC: ImageHeap skips m_dcc_watched scan when steady");
+	Check(rt_steady.slots_checked == 0u && rt_steady.untouched == 1u &&
+	          RenderExecutorTestAccess::RuntimeAlwaysWatchedCount(executor) == 1u,
+	      "watched DCC: runtime table hits untouched steady state in always_watched");
+	Check(RenderExecutorTestAccess::FixedAlwaysWatchedCount(executor, fixed_prepared) == 1u &&
+	          RenderExecutorTestAccess::FixedAlwaysCount(executor, fixed_prepared) == 0u,
+	      "watched DCC: fixed table remains in always_watched when steady");
+
+	textures.GetImage(dcc_image).ContentChanged();
+	heap.Rebind(executor);
+	Check(ImageHeapTestAccess::DccWatchedScans(heap) == scans_before + 1u &&
+	          ImageHeapTestAccess::DccWatchedCount(heap) == 0u,
+	      "watched DCC: ContentChanged wakes ImageHeap and demotes m_dcc_watched");
+	textures.GetImage(dcc_image).ContentChanged();
+	fixed_dispatch();
+	Check(RenderExecutorTestAccess::FixedAlwaysWatchedCount(executor, fixed_prepared) == 0u,
+	      "watched DCC: ContentChanged demotes fixed always_watched");
+	textures.GetImage(dcc_image).ContentChanged();
+	(void)rt_dispatch();
+	Check(RenderExecutorTestAccess::RuntimeAlwaysWatchedCount(executor) == 0u,
+	      "watched DCC: ContentChanged demotes runtime always_watched");
+
+	scheduler.Finish();
+	scheduler.Wait(scheduler.CurrentTick());
+	RenderExecutorTestAccess::Reset(executor);
+	graphics.device.destroyPipelineLayout(fixed_pipeline_layout);
+	graphics.device.destroyDescriptorSetLayout(fixed_set_layout);
+	renderer.UnmapMemory(address, bytes);
 }
 
 int RuntimeTablesIncremental() {

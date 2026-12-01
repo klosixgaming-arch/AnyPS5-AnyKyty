@@ -101,6 +101,26 @@ public:
 		return false;
 	}
 
+	template <typename Fn>
+	[[nodiscard]] bool ForEachWriteSince(uint64_t epoch, Fn&& fn) const noexcept {
+		if (epoch == m_generation) {
+			return true;
+		}
+		if (epoch > m_generation || epoch < m_global_epoch || m_generation - epoch > m_journal.size()) {
+			return false;
+		}
+		for (uint64_t g = epoch + 1; g <= m_generation; ++g) {
+			const auto& rec = m_journal[g & m_journal_mask];
+			if (rec.generation != g || rec.global) {
+				return false;
+			}
+			if (rec.begin < rec.end) {
+				fn(rec.begin, rec.end - rec.begin);
+			}
+		}
+		return true;
+	}
+
 private:
 	struct Record {
 		uint64_t generation = 0;

@@ -253,10 +253,20 @@ public:
 	};
 
 	[[nodiscard]] uint64_t ContentVersion() const noexcept {
-		return content_version.load(std::memory_order_acquire);
+		return content_version.load(std::memory_order_seq_cst);
+	}
+	[[nodiscard]] static uint64_t DccWatchedChangeEpoch() noexcept {
+		return dcc_watched_change_epoch.load(std::memory_order_acquire);
+	}
+	void NotifyDccClearWatched() const noexcept {
+		if (dcc_clear_watched.load(std::memory_order_seq_cst) &&
+		    dcc_clear_watched.exchange(false, std::memory_order_seq_cst)) {
+			dcc_watched_change_epoch.fetch_add(1u, std::memory_order_release);
+		}
 	}
 	void ContentChanged() const noexcept {
-		content_version.fetch_add(1u, std::memory_order_release);
+		content_version.fetch_add(1u, std::memory_order_seq_cst);
+		NotifyDccClearWatched();
 	}
 	void LayoutChanged(bool notify_heap) const {
 		state_epoch.fetch_add(1u, std::memory_order_relaxed);
@@ -278,6 +288,7 @@ public:
 		}
 	}
 	static inline std::atomic<uint64_t> state_epoch {0};
+	static inline std::atomic<uint64_t> dcc_watched_change_epoch {0};
 	static inline ImageChangeJournal    change_journal;
 	[[nodiscard]] static uint64_t       StateEpoch() noexcept { return state_epoch.load(std::memory_order_relaxed); }
 	void HeapChanged() const {
@@ -333,6 +344,7 @@ public:
 	std::atomic<uint32_t>*        version         = nullptr;
 	uint32_t                      version_index   = 0;
 	mutable std::atomic<uint64_t> content_version {0};
+	mutable std::atomic<bool>     dcc_clear_watched {false};
 
 private:
 	friend struct ImageTestAccess;

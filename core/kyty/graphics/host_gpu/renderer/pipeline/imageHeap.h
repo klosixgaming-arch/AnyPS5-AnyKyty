@@ -144,6 +144,7 @@ private:
 		bool     evicting    = false;
 		bool     parked      = false;
 		bool     dcc_settled = false;
+		bool     dcc_watched = false;
 	};
 
 	struct Discovery {
@@ -160,6 +161,7 @@ private:
 		Discovery               last;
 		TextureCache::ImageDesc desc;
 		uint64_t                clear_memo = 0;
+		TextureCache::ColorClearWatchAliases watch_aliases {};
 	};
 
 	struct Readback {
@@ -291,6 +293,8 @@ private:
 		uint64_t writes            = 0;
 		uint64_t dcc_settled_skips = 0;
 		uint64_t dcc_settled_scans = 0;
+		uint64_t dcc_watched_skips = 0;
+		uint64_t dcc_watched_scans = 0;
 		uint64_t dcc_active_checks = 0;
 		uint64_t held_skips        = 0;
 		uint64_t held_scans        = 0;
@@ -348,9 +352,12 @@ private:
 	Discovery RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc, ImageId image,
 	                   uint64_t mappings, uint64_t backing);
 	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
-	bool     ReuseDcc(DccEntry& entry, bool& settled, RangeEpochCache* epoch_cache = nullptr);
+	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr);
 	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
+	static void        ExpandWatchedBounds(GuestPageFilter& filter, const Discovery& last,
+	                                       const TextureCache::ColorClearWatchAliases& aliases) noexcept;
 	void               RebuildDccSettledBounds() noexcept;
+	void               RebuildDccWatchedBounds() noexcept;
 	void               RebuildHeldBounds() noexcept;
 	void               LogRebindStats();
 	void     Invalidate(uint32_t profile);
@@ -442,6 +449,7 @@ private:
 	std::vector<uint32_t>                                               m_declined;
 	std::vector<DccEntry>                                               m_dcc_active;
 	std::vector<DccEntry>                                               m_dcc_settled;
+	std::vector<DccEntry>                                               m_dcc_watched;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_image_set_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_cached_backing_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
@@ -453,6 +461,18 @@ private:
 	uint64_t                                                            m_dcc_settled_meta_epoch    = 0;
 	uint64_t                                                            m_dcc_settled_gc_tick       = 0;
 	GuestPageFilter                                                     m_dcc_settled_filter;
+	bool                                                                m_dcc_watched_dirty         = false;
+	uint64_t                                                            m_dcc_watched_image_epoch   = 0;
+	uint64_t                                                            m_dcc_watched_mapping_epoch = 0;
+	uint64_t                                                            m_dcc_watched_backing_epoch = 0;
+	uint64_t                                                            m_dcc_watched_clear_epoch   = 0;
+	uint64_t                                                            m_dcc_watched_meta_epoch    = 0;
+	uint64_t                                                            m_dcc_watched_gpu_epoch     = 0;
+	uint64_t                                                            m_dcc_watched_hot_gen       = 0;
+	uint64_t                                                            m_dcc_watched_clear_watch   = 0;
+	uint64_t                                                            m_dcc_watched_change        = 0;
+	uint64_t                                                            m_dcc_watched_gc_tick       = 0;
+	GuestPageFilter                                                     m_dcc_watched_filter;
 	std::vector<uint32_t>                                               m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
 	uint64_t                                                            m_held_serial         = 0;

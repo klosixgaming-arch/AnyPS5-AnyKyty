@@ -479,9 +479,14 @@ private:
 			ShaderRecompiler::IR::DescriptorValue source;
 			TableImageRef                         pinned;
 			bool always            = false;
+			bool always_watched    = false;
 			bool unchecked_backing = false;
 			GuestRange span_range;
 			GuestRange span_metadata;
+		};
+		struct WatchedAlways {
+			uint32_t                             element = 0;
+			TextureCache::ColorClearWatchAliases aliases {};
 		};
 		struct PageSpan {
 			uint64_t first   = 0;
@@ -504,10 +509,21 @@ private:
 		uint64_t                             max_span = 0;
 		std::vector<uint32_t>                always;
 		std::vector<uint32_t>                always_settled;
+		std::vector<WatchedAlways>           always_watched;
+		GuestPageFilter                      watched_filter;
 		uint64_t                             settled_clear_epoch   = 0;
 		uint64_t                             settled_backing_epoch = 0;
 		uint64_t                             settled_set_epoch     = 0;
 		bool                                 settled_dirty         = false;
+		uint64_t                             watched_clear_epoch       = 0;
+		uint64_t                             watched_backing_epoch     = 0;
+		uint64_t                             watched_set_epoch         = 0;
+		uint64_t                             watched_meta_epoch        = 0;
+		uint64_t                             watched_gpu_epoch         = 0;
+		uint64_t                             watched_hot_gen           = 0;
+		uint64_t                             watched_clear_watch_epoch = 0;
+		uint64_t                             watched_image_epoch       = 0;
+		bool                                 watched_dirty             = false;
 		std::vector<uint32_t>                unchecked_backing;
 		bool                                 compute = false;
 		std::vector<uint64_t>                marks;
@@ -805,6 +821,12 @@ private:
 		static constexpr uint8_t UncheckedListed   = 8u;
 		static constexpr uint8_t AlwaysSettled     = 16u;
 		static constexpr uint8_t AlwaysSettledListed = 32u;
+		static constexpr uint8_t AlwaysWatched       = 64u;
+		static constexpr uint8_t AlwaysWatchedListed = 128u;
+		struct WatchedAlways {
+			uint32_t                             slot = 0;
+			TextureCache::ColorClearWatchAliases aliases {};
+		};
 		std::vector<Range>                                  ranges;
 		std::vector<TableElementResolution*>                elements;
 		std::vector<vk::DescriptorImageInfo>                infos;
@@ -820,6 +842,8 @@ private:
 		uint64_t                                            max_span     = 0;
 		std::vector<uint32_t>                               always;
 		std::vector<uint32_t>                               always_settled;
+		std::vector<WatchedAlways>                          always_watched;
+		GuestPageFilter                                     watched_filter;
 		std::vector<uint32_t>                               unchecked;
 		std::vector<Set>                                    ring;
 		std::vector<std::pair<uint64_t, uint32_t>>          log;
@@ -831,6 +855,14 @@ private:
 		uint64_t                                            settled_clear_epoch   = 0;
 		uint64_t                                            settled_backing_epoch = 0;
 		uint64_t                                            settled_set_epoch     = 0;
+		uint64_t                                            watched_clear_epoch       = 0;
+		uint64_t                                            watched_backing_epoch     = 0;
+		uint64_t                                            watched_set_epoch         = 0;
+		uint64_t                                            watched_meta_epoch        = 0;
+		uint64_t                                            watched_gpu_epoch         = 0;
+		uint64_t                                            watched_hot_gen           = 0;
+		uint64_t                                            watched_clear_watch_epoch = 0;
+		uint64_t                                            watched_image_epoch       = 0;
 		uint64_t                                            version       = 1;
 		uint64_t                                            log_floor     = 1;
 		uint64_t                                            last_used     = 0;
@@ -840,6 +872,7 @@ private:
 		uint32_t                                            current       = UINT32_MAX;
 		bool                                                built         = false;
 		bool                                                settled_dirty = false;
+		bool                                                watched_dirty = false;
 	};
 	struct RuntimeTableStats {
 		uint64_t dispatches    = 0;
