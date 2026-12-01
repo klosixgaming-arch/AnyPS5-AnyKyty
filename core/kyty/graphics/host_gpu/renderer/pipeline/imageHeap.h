@@ -324,10 +324,20 @@ private:
 	void     Free(uint32_t index);
 	void     Forget(uint32_t index);
 	void     UnpinImage(uint32_t index);
+	struct RangeEpochCache {
+		uint64_t img_from  = 0;
+		uint64_t img_to    = 0;
+		bool     img_valid = false;
+		bool     img_known = false;
+		uint64_t bak_from  = 0;
+		uint64_t bak_to    = 0;
+		bool     bak_valid = false;
+		bool     bak_known = false;
+	};
 	Discovery RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc, ImageId image,
 	                   uint64_t mappings, uint64_t backing);
-	bool     RangeUnchanged(Discovery& last);
-	bool     ReuseDcc(DccEntry& entry);
+	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
+	bool     ReuseDcc(DccEntry& entry, RangeEpochCache* epoch_cache = nullptr);
 	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
 	void               RebuildDccSettledBounds() noexcept;
 	void               RebuildHeldBounds() noexcept;
@@ -421,6 +431,7 @@ private:
 	std::vector<uint32_t>                                               m_declined;
 	std::vector<DccEntry>                                               m_dcc_active;
 	std::vector<DccEntry>                                               m_dcc_settled;
+	std::vector<std::pair<uint64_t, uint64_t>>                          m_image_set_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
 	bool                                                                m_dcc_settled_dirty         = false;
 	uint64_t                                                            m_dcc_settled_image_epoch   = 0;
