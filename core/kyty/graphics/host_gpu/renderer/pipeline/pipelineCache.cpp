@@ -123,73 +123,6 @@ uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	return switches;
 }
 
-[[nodiscard]] bool TableEligibleExactGraphics(const ShaderRecompiler::IR::ResourcePlan& plan,
-                                              const ShaderModule& module) {
-	using namespace ShaderRecompiler::IR;
-	if (!HasShaderModule(module) || module.info.bindings.generic_graphics || !module.info.bindings.UsesPushData()) {
-		return false;
-	}
-	if (plan.stage != ShaderType::Vertex && plan.stage != ShaderType::Pixel) {
-		return false;
-	}
-	if (!plan.srt_plan_complete || !plan.resource_tracking_complete) {
-		return false;
-	}
-	if (plan.info.uses_gds || module.info.info.uses_gds || module.info.has_address_writes) {
-		return false;
-	}
-	if (module.specialization.buffers.size() != plan.info.buffers.size() ||
-	    module.specialization.images.size() != plan.info.images.size() ||
-	    module.specialization.samplers.size() != plan.info.samplers.size()) {
-		return false;
-	}
-	for (size_t i = 0; i < plan.info.buffers.size(); ++i) {
-		const auto& spec = module.specialization.buffers[i];
-		const auto& info = plan.info.buffers[i];
-		if (spec.indirect_root != BufferResource::NoIndirectBuffer || info.indirect_write_table ||
-		    (spec.packed_stride & ((1u << 14u) | (1u << 20u))) != 0u) {
-			return false;
-		}
-		if (info.source >= plan.descriptor_sources.size() ||
-		    plan.descriptor_sources[info.source].dword_count != 4u ||
-		    plan.descriptor_sources[info.source].indirect_descriptor) {
-			return false;
-		}
-	}
-	for (size_t i = 0; i < plan.info.images.size(); ++i) {
-		const auto& spec = module.specialization.images[i];
-		const auto& info = plan.info.images[i];
-		if (info.mip_mode != ImageMipMode::None || spec.indirect_root != ImageResource::NoIndirectImage ||
-		    spec.indirect_search_iterations != 0u || spec.table_capacity != 0u || spec.heap) {
-			return false;
-		}
-		if (info.atomic || ((info.written || info.resource_class == ImageResourceClass::Storage) &&
-		                    plan.stage != ShaderType::Pixel && plan.stage != ShaderType::Compute)) {
-			return false;
-		}
-		if (info.source >= plan.descriptor_sources.size()) {
-			return false;
-		}
-		const auto dwords = plan.descriptor_sources[info.source].dword_count;
-		if ((dwords != 4u && dwords != 8u) || plan.descriptor_sources[info.source].indirect_descriptor) {
-			return false;
-		}
-	}
-	for (size_t i = 0; i < plan.info.samplers.size(); ++i) {
-		const auto& spec = module.specialization.samplers[i];
-		const auto& info = plan.info.samplers[i];
-		if (spec.indirect_root != SamplerResource::NoIndirectSampler) {
-			return false;
-		}
-		if (info.source >= plan.descriptor_sources.size() ||
-		    plan.descriptor_sources[info.source].dword_count != 4u ||
-		    plan.descriptor_sources[info.source].indirect_descriptor) {
-			return false;
-		}
-	}
-	return true;
-}
-
 #if !defined(ANYPS5_KYTY)
 vk::PolygonMode ResolvePolygonMode(const HW::ModeControl& mode, bool cull_front, bool cull_back) {
 	if (mode.poly_mode == 0) {
@@ -2117,122 +2050,60 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	const bool runtime_samplers = switches.runtime_samplers;
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		if (prefer_generic && !runtime_buffers && !runtime_samplers) {
-			auto found = FindGenericGraphicsProgram(m_program_cache, m_lookup_key);
+			const auto found = FindGenericGraphicsProgram(m_program_cache, m_lookup_key);
 			if (found != m_program_cache.end()) {
-				const auto* module = found->second.GenericModule(push_data_cursor);
-				if (const auto ordinary = m_program_cache.find(m_lookup_key);
-				    ordinary != m_program_cache.end() && !ordinary->second.skip_dispatch &&
-				    ordinary->second.call_source == nullptr &&
-				    std::ranges::any_of(ordinary->second.modules, [&](const ShaderModule& candidate) {
-					    return TableEligibleExactGraphics(ordinary->second.resource_plan, candidate);
-				    })) {
-					auto&      exact        = ordinary->second;
-					const auto ordinary_key = ordinary->first;
-					ShaderRecompiler::IR::ResourceSnapshot       snapshot;
-					ShaderRecompiler::IR::ResourceSpecialization shape;
-					const auto                                   materialize = [&] {
-						return ShaderRecompiler::IR::MaterializeResources(exact.resource_plan, runtime, snapshot,
-						                                                  shape);
-					};
-					bool materialized;
+				auto& program = found->second;
+				const auto* module = program.GenericModule(push_data_cursor);
 #if defined(ANYPS5_KYTY)
-					if (t_execute_unlocked) {
-						UnlockPrograms();
-						materialized = materialize();
-						LockPrograms();
-						m_lookup_key = ordinary_key;
-					} else
-#endif
-					{
-						materialized = materialize();
-					}
-					if (materialized) {
-						const auto exact_entry = m_program_cache.find(ordinary_key);
-						if (exact_entry != m_program_cache.end()) {
-							auto& exact_prog = exact_entry->second;
-							for (const auto& candidate : exact_prog.modules) {
-								const auto& layout = candidate.info.bindings;
-								if (!HasShaderModule(candidate) ||
-								    layout.push_data_start_dword !=
-								        ShaderRecompiler::IR::PushData::StartFor(push_data_cursor,
-								                                                 layout.ShaderDataDwords()) ||
-								    !(candidate.specialization == shape) ||
-								    !TableEligibleExactGraphics(exact_prog.resource_plan, candidate)) {
-									continue;
-								}
-								exact_prog.resources      = std::move(snapshot);
-								exact_prog.specialization = candidate.specialization;
-								input_info.stage          = {.module = &candidate, .resources = &exact_prog.resources};
-								candidate.info.bindings.AdvancePushData(push_data_cursor);
-								return &candidate;
+				if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+					if (module && captured_image_table && !m_queue_only &&
+					    ShaderRecompiler::IR::GraphicsTableHeapRetryEnabled() &&
+					    SampledDescriptorDemandOf(std::array {module}).sampled_images >= LargeGraphicsTable) {
+						const auto ordinary = m_program_cache.find(m_lookup_key);
+						if (ordinary != m_program_cache.end() && !ordinary->second.skip_dispatch &&
+						    ordinary->second.call_source == nullptr) {
+							auto& exact = ordinary->second;
+							const auto& ordinary_key = ordinary->first;
+							ShaderRecompiler::IR::ResourceSnapshot snapshot;
+							ShaderRecompiler::IR::ResourceSpecialization shape;
+							const auto materialize = [&] {
+								return ShaderRecompiler::IR::MaterializeResources(exact.resource_plan, runtime, snapshot, shape);
+							};
+							bool materialized;
+							if (t_execute_unlocked) {
+								UnlockPrograms();
+								materialized = materialize();
+								LockPrograms();
+								m_lookup_key = ordinary_key;
+							} else {
+								materialized = materialize();
 							}
-						}
-					}
-#if defined(ANYPS5_KYTY)
-					if (t_execute_unlocked) {
-						found  = FindGenericGraphicsProgram(m_program_cache, m_lookup_key);
-						module = found != m_program_cache.end() ? found->second.GenericModule(push_data_cursor)
-						                                        : nullptr;
-					}
-#endif
-				}
-				if (found != m_program_cache.end()) {
-					auto& program = found->second;
-#if defined(ANYPS5_KYTY)
-					if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
-						if (module && captured_image_table && !m_queue_only &&
-						    ShaderRecompiler::IR::GraphicsTableHeapRetryEnabled() &&
-						    SampledDescriptorDemandOf(std::array {module}).sampled_images >= LargeGraphicsTable) {
-							const auto ordinary = m_program_cache.find(m_lookup_key);
-							if (ordinary != m_program_cache.end() && !ordinary->second.skip_dispatch &&
-							    ordinary->second.call_source == nullptr) {
-								auto& exact = ordinary->second;
-								const auto& ordinary_key = ordinary->first;
-								ShaderRecompiler::IR::ResourceSnapshot snapshot;
-								ShaderRecompiler::IR::ResourceSpecialization shape;
-								const auto materialize = [&] {
-									return ShaderRecompiler::IR::MaterializeResources(exact.resource_plan, runtime, snapshot, shape);
-								};
-								bool materialized;
-								if (t_execute_unlocked) {
-									UnlockPrograms();
-									materialized = materialize();
-									LockPrograms();
-									m_lookup_key = ordinary_key;
-								} else {
-									materialized = materialize();
-								}
-								if (materialized) {
-									if (const auto* candidate = exact.CompactGraphicsModule(runtime, snapshot, shape, push_data_cursor)) {
-										exact.resources = std::move(snapshot);
-										exact.specialization = candidate->specialization;
-										input_info.stage = {.module = candidate, .resources = &exact.resources};
-										candidate->info.bindings.AdvancePushData(push_data_cursor);
-										*captured_image_table = true;
-										if (!std::exchange(exact.captured_graphics_heap_logged, true)) {
-											PipelineCacheLog("[kyty-graphics-table-route] compact-exact shader={:016x} module={:016x} generic={:016x}",
-											                 params.hash, candidate->id, module->id);
-										}
-										return candidate;
+							if (materialized) {
+								if (const auto* candidate = exact.CompactGraphicsModule(runtime, snapshot, shape, push_data_cursor)) {
+									exact.resources = std::move(snapshot);
+									exact.specialization = candidate->specialization;
+									input_info.stage = {.module = candidate, .resources = &exact.resources};
+									candidate->info.bindings.AdvancePushData(push_data_cursor);
+									*captured_image_table = true;
+									if (!std::exchange(exact.captured_graphics_heap_logged, true)) {
+										PipelineCacheLog("[kyty-graphics-table-route] compact-exact shader={:016x} module={:016x} generic={:016x}",
+										                 params.hash, candidate->id, module->id);
 									}
+									return candidate;
 								}
 							}
 						}
 					}
+				}
 #endif
-					if (module && ShaderRecompiler::IR::MaterializeGenericGraphics(program.resource_plan, runtime,
-					        program.resources, program.specialization, module->specialization)) {
-						input_info.stage = {.module = module, .resources = &program.resources};
-						module->info.bindings.AdvancePushData(push_data_cursor);
-						return module;
-					}
-#if defined(ANYPS5_KYTY)
-					NoteGenericServe(module != nullptr ? GenericServe::Unbound : GenericServe::NoModule, params.hash);
-				} else {
-					NoteGenericServe(GenericServe::NoModule, params.hash);
-#endif
+				if (module && ShaderRecompiler::IR::MaterializeGenericGraphics(program.resource_plan, runtime,
+				        program.resources, program.specialization, module->specialization)) {
+					input_info.stage = {.module = module, .resources = &program.resources};
+					module->info.bindings.AdvancePushData(push_data_cursor);
+					return module;
 				}
 #if defined(ANYPS5_KYTY)
+				NoteGenericServe(module != nullptr ? GenericServe::Unbound : GenericServe::NoModule, params.hash);
 			} else {
 				NoteGenericServe(GenericServe::NoModule, params.hash);
 #endif
@@ -3473,9 +3344,6 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	const bool          unlocked = t_ahead_unlocked;
 	Program*            program  = nullptr;
 	const ShaderModule* generic  = nullptr;
-	Program*            generic_program   = nullptr;
-	const ShaderModule* generic_candidate = nullptr;
-	bool                prefer_exact_table = false;
 #if defined(ANYPS5_KYTY)
 	if (ahead.translate_only) {
 		Program* check_program = nullptr;
@@ -3637,31 +3505,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		const ProgramLockMaybe lock(m_program_lock, unlocked);
 		auto entry = m_program_cache.end();
 		if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-			const auto generic_entry = FindGenericGraphicsProgram(m_program_cache, key);
-			if (generic_entry != m_program_cache.end()) {
-				generic_candidate = generic_entry->second.GenericModule(push_data_cursor);
-				if (generic_candidate != nullptr) {
-					generic_program = &generic_entry->second;
-				}
-			}
-			const auto exact_entry = m_program_cache.find(key);
-			prefer_exact_table =
-			    exact_entry != m_program_cache.end() && !exact_entry->second.skip_dispatch &&
-			    exact_entry->second.call_source == nullptr &&
-			    !std::ranges::any_of(exact_entry->second.modules,
-			                         [](const ShaderModule& candidate) { return candidate.info.info.uses_image_heap; }) &&
-			    std::ranges::any_of(exact_entry->second.modules, [&](const ShaderModule& candidate) {
-				    return TableEligibleExactGraphics(exact_entry->second.resource_plan, candidate);
-			    });
-			if (!prefer_exact_table && generic_candidate != nullptr) {
-				entry   = generic_entry;
-				generic = generic_candidate;
-			} else {
-				entry = exact_entry;
-			}
-		} else {
-			entry = m_program_cache.find(key);
+			entry = FindGenericGraphicsProgram(m_program_cache, key);
+			if (entry != m_program_cache.end()) generic = entry->second.GenericModule(push_data_cursor);
 		}
+		if (!generic) entry = m_program_cache.find(key);
 #if defined(ANYPS5_KYTY)
 		if (entry != m_program_cache.end()) {
 			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
@@ -3734,60 +3581,11 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
 	ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
 #endif
-	const auto read_mark =
-	    (generic != nullptr || generic_candidate != nullptr) ? std::optional {ahead.reads.Mark()} : std::nullopt;
+	const auto read_mark = generic != nullptr ? std::optional {ahead.reads.Mark()} : std::nullopt;
 	bool materialized = generic
 	    ? ShaderRecompiler::IR::MaterializeGenericGraphics(program->resource_plan, runtime, resources,
 	                                                       specialization, generic->specialization)
 	    : ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources, specialization);
-	auto try_generic_fallback = [&]() -> const ShaderModule* {
-		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-			return nullptr;
-		} else {
-#if defined(ANYPS5_KYTY)
-			if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
-				if (ShaderRecompiler::IR::GraphicsTableHeapRetryEnabled() &&
-				    SampledDescriptorDemandOf(std::array {generic_candidate}).sampled_images >= LargeGraphicsTable) {
-					ahead.reads.Fail(AheadRefusal::Shape);
-					return nullptr;
-				}
-			}
-			{
-				const ProgramLockMaybe lock(m_program_lock, unlocked);
-				RecordRehydrateGraphics(generic_candidate, generic_program->modules);
-			}
-#endif
-			program                  = generic_program;
-			generic                  = generic_candidate;
-			resources                = {};
-			specialization           = {};
-			t_ahead_unread_load      = false;
-			t_ahead_unknown_write    = false;
-			ahead.reads.Rollback(*read_mark);
-			ahead.plans[stage_index] = &program->resource_plan;
-			ahead.reads.SetStage(stage_index, nullptr);
-#if defined(ANYPS5_KYTY)
-			ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
-			ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
-#endif
-			if (!ShaderRecompiler::IR::MaterializeGenericGraphics(
-			        program->resource_plan, runtime, resources, specialization, generic->specialization) ||
-			    t_ahead_unknown_write) {
-				ahead.reads.Fail(AheadRefusal::Materialize);
-				return nullptr;
-			}
-#if defined(ANYPS5_KYTY)
-			if (!ShaderRecompiler::IR::SrtDeferredLoadsOfThread().empty()) {
-				ahead.reads.NoteDeferredLoads(ShaderRecompiler::IR::SrtDeferredLoadsOfThread());
-			}
-			ahead.reads.NoteAroundLoads(ShaderRecompiler::IR::SrtAroundLoadsOfThread());
-#endif
-			NoteAheadWrites(program->resource_plan, resources);
-			input_info.stage = {.module = generic, .resources = &resources};
-			generic->info.bindings.AdvancePushData(push_data_cursor);
-			return generic;
-		}
-	};
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		if (generic != nullptr && !materialized && !t_ahead_unknown_write && !ahead.reads.Failed()) {
 			Program* exact_program = nullptr;
@@ -3808,7 +3606,6 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			if (exact_program != nullptr) {
 				program                  = exact_program;
 				generic                  = nullptr;
-				generic_candidate        = nullptr;
 				resources                = {};
 				specialization           = {};
 				t_ahead_unread_load      = false;
@@ -3823,23 +3620,20 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 				materialized = ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources,
 				                                                          specialization);
 			}
-		} else if (generic == nullptr && generic_candidate != nullptr && !materialized &&
-		           !t_ahead_unknown_write && !ahead.reads.Failed()) {
-			return try_generic_fallback();
 		}
 	}
 	if (!materialized || t_ahead_unknown_write) {
 		ahead.reads.Fail(AheadRefusal::Materialize);
 		return nullptr;
 	}
-	if (generic) {
 #if defined(ANYPS5_KYTY)
-		if (!ShaderRecompiler::IR::SrtDeferredLoadsOfThread().empty()) {
-			ahead.reads.NoteDeferredLoads(ShaderRecompiler::IR::SrtDeferredLoadsOfThread());
-		}
-		ahead.reads.NoteAroundLoads(ShaderRecompiler::IR::SrtAroundLoadsOfThread());
+	if (!ShaderRecompiler::IR::SrtDeferredLoadsOfThread().empty()) {
+		ahead.reads.NoteDeferredLoads(ShaderRecompiler::IR::SrtDeferredLoadsOfThread());
+	}
+	ahead.reads.NoteAroundLoads(ShaderRecompiler::IR::SrtAroundLoadsOfThread());
 #endif
-		NoteAheadWrites(program->resource_plan, resources);
+	NoteAheadWrites(program->resource_plan, resources);
+	if (generic) {
 		input_info.stage = {.module = generic, .resources = &resources};
 		generic->info.bindings.AdvancePushData(push_data_cursor);
 		return generic;
@@ -3851,105 +3645,65 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		                                                    layout.ShaderDataDwords()) &&
 		       candidate.specialization == specialization;
 	};
-	bool fallback_to_generic = false;
-	{
-		const ProgramLockMaybe lock(m_program_lock, unlocked);
-		auto&                  modules = program->modules;
-		auto&                  last    = program->last_module[1];
-		auto                   module  = last < modules.size() && matches(modules[last])
-		                    ? modules.begin() + static_cast<std::ptrdiff_t>(last)
-		                    : std::ranges::find_if(modules, matches);
+	const ProgramLockMaybe lock(m_program_lock, unlocked);
+	auto&                  modules = program->modules;
+	auto&                  last    = program->last_module[1];
+	auto                   module  = last < modules.size() && matches(modules[last])
+	                    ? modules.begin() + static_cast<std::ptrdiff_t>(last)
+	                    : std::ranges::find_if(modules, matches);
 #if defined(ANYPS5_KYTY)
-		if (module == modules.end() && program->ShareModule(specialization, resources, push_data_cursor, false)) {
-			module = modules.end() - 1;
+	if (module == modules.end() && program->ShareModule(specialization, resources, push_data_cursor, false)) {
+		module = modules.end() - 1;
+	}
+	if (module != modules.end() && module->info.info.uses_image_heap) {
+		ahead.reads.Fail(AheadRefusal::ImageHeap);
+		return nullptr;
+	}
+	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		const auto* exact = module != modules.end() ? &*module : nullptr;
+		if (exact != nullptr && program->call_source == nullptr && ShaderRecompiler::IR::GenericComputeVariants() &&
+		    PreferRuntimeComputeTables(m_graphics, *exact)) {
+			ahead.reads.Fail(AheadRefusal::Variant);
+			return nullptr;
 		}
-		if (module != modules.end() && module->info.info.uses_image_heap) {
-			if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				if (prefer_exact_table && generic_candidate != nullptr && !t_ahead_unknown_write &&
-				    !ahead.reads.Failed()) {
-					fallback_to_generic = true;
-				} else {
-					ahead.reads.Fail(AheadRefusal::ImageHeap);
-					return nullptr;
-				}
-			} else {
-				ahead.reads.Fail(AheadRefusal::ImageHeap);
-				return nullptr;
-			}
+		if (ShaderRecompiler::IR::GenericComputeVariants() && (exact == nullptr || !ComputePipelineReady(*exact, true)) &&
+		    (FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true) != SIZE_MAX ||
+		     FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true, true) != SIZE_MAX ||
+		     (exact == nullptr &&
+		      CoveredByRuntimeTableFallback(program->modules, program->resource_plan, program->call_source != nullptr,
+		                                    resources, specialization, push_data_cursor)))) {
+			ahead.reads.Fail(AheadRefusal::Variant);
+			return nullptr;
 		}
-		if (!fallback_to_generic) {
-			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				const auto* exact = module != modules.end() ? &*module : nullptr;
-				if (exact != nullptr && program->call_source == nullptr && ShaderRecompiler::IR::GenericComputeVariants() &&
-				    PreferRuntimeComputeTables(m_graphics, *exact)) {
-					ahead.reads.Fail(AheadRefusal::Variant);
-					return nullptr;
-				}
-				if (ShaderRecompiler::IR::GenericComputeVariants() &&
-				    (exact == nullptr || !ComputePipelineReady(*exact, true)) &&
-				    (FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true) !=
-				         SIZE_MAX ||
-				     FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true,
-				                             true) != SIZE_MAX ||
-				     (exact == nullptr &&
-				      CoveredByRuntimeTableFallback(program->modules, program->resource_plan,
-				                                    program->call_source != nullptr, resources, specialization,
-				                                    push_data_cursor)))) {
-					ahead.reads.Fail(AheadRefusal::Variant);
-					return nullptr;
-				}
-			}
+	}
+#endif
+	if (module == modules.end()) {
+#if defined(ANYPS5_KYTY)
+		if (!program->failed_variants.empty() && program->Failed(specialization, push_data_cursor)) {
+			ahead.reads.Fail(AheadRefusal::Variant);
+			return nullptr;
 		}
 #endif
-		if (!fallback_to_generic) {
-			if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				if (prefer_exact_table && generic_candidate != nullptr && !t_ahead_unknown_write &&
-				    !ahead.reads.Failed() &&
-				    (module == modules.end() || !TableEligibleExactGraphics(program->resource_plan, *module))) {
-					fallback_to_generic = true;
-				}
+		const bool queued = t_ahead_unread_load || !ahead.reads.MayHaveReadGpuWrites();
+		if (queued) {
+#if defined(ANYPS5_KYTY)
+			auto promoted = specialization;
+			program->PromoteEmptyBuffers(resources, promoted, push_data_cursor);
+			if (TakesSpeculativeCompile(*program, key, promoted, push_data_cursor, t_ahead_unread_load)) {
+				QueueCompile(key, params, input_info, push_data_cursor, &promoted, false, true);
+				t_ahead_missing = true;
 			}
-		}
-		if (!fallback_to_generic) {
-			if (module == modules.end()) {
-#if defined(ANYPS5_KYTY)
-				if (!program->failed_variants.empty() && program->Failed(specialization, push_data_cursor)) {
-					ahead.reads.Fail(AheadRefusal::Variant);
-					return nullptr;
-				}
-#endif
-				const bool queued = t_ahead_unread_load || !ahead.reads.MayHaveReadGpuWrites();
-				if (queued) {
-#if defined(ANYPS5_KYTY)
-					auto promoted = specialization;
-					program->PromoteEmptyBuffers(resources, promoted, push_data_cursor);
-					if (TakesSpeculativeCompile(*program, key, promoted, push_data_cursor, t_ahead_unread_load)) {
-						QueueCompile(key, params, input_info, push_data_cursor, &promoted, false, true);
-						t_ahead_missing = true;
-					}
 #else
-					QueueCompile(key, params, input_info, push_data_cursor, &specialization);
+			QueueCompile(key, params, input_info, push_data_cursor, &specialization);
 #endif
-				}
-				ahead.reads.Fail(queued ? AheadRefusal::Variant : AheadRefusal::GpuVariant);
-				return nullptr;
-			}
-			last             = static_cast<size_t>(module - modules.begin());
-			input_info.stage = {.module = &*module, .resources = &resources};
-			module->info.bindings.AdvancePushData(push_data_cursor);
 		}
+		ahead.reads.Fail(queued ? AheadRefusal::Variant : AheadRefusal::GpuVariant);
+		return nullptr;
 	}
-	if (fallback_to_generic) {
-		return try_generic_fallback();
-	}
-#if defined(ANYPS5_KYTY)
-	if (!ShaderRecompiler::IR::SrtDeferredLoadsOfThread().empty()) {
-		ahead.reads.NoteDeferredLoads(ShaderRecompiler::IR::SrtDeferredLoadsOfThread());
-	}
-	ahead.reads.NoteAroundLoads(ShaderRecompiler::IR::SrtAroundLoadsOfThread());
-#endif
-	NoteAheadWrites(program->resource_plan, resources);
-	return input_info.stage.module;
+	last = static_cast<size_t>(module - modules.begin());
+	input_info.stage = {.module = &*module, .resources = &resources};
+	module->info.bindings.AdvancePushData(push_data_cursor);
+	return &*module;
 }
 
 struct PipelineCache::CompileJob {
