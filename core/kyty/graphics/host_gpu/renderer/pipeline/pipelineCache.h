@@ -39,6 +39,7 @@
 #endif
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -808,6 +809,7 @@ private:
 	std::unordered_map<ProgramKey, std::optional<std::stop_source>, ProgramKeyHash> m_in_flight KYTY_GUARDED_BY(m_program_lock);
 #if defined(ANYPS5_KYTY)
 	std::unordered_set<ProgramKey, ProgramKeyHash> m_speculative_failed_programs KYTY_GUARDED_BY(m_program_lock);
+	std::unordered_set<ProgramKey, ProgramKeyHash> m_refused_generic_programs KYTY_GUARDED_BY(m_program_lock);
 	std::atomic<uint64_t> m_speculative_failed {0}, m_speculative_refused {0}, m_speculative_skipped {0};
 	std::array<uint64_t, 3> m_speculative_logged {};
 	std::unordered_set<ProgramKey, ProgramKeyHash> m_submit_ahead_pending KYTY_GUARDED_BY(m_program_lock);
@@ -895,6 +897,10 @@ private:
 	                  bool                                                lane_pairs      = false,
 	                  bool                                                own_source      = false)
 	    KYTY_REQUIRES(m_program_lock);
+	template <typename InputInfo>
+	void QueueGenericGraphicsCompile(const ProgramKey& exact_key, const ShaderParams& params,
+	                                 const InputInfo& input_info, bool guest_traversal, bool speculative,
+	                                 bool lane_pairs, bool own_source) KYTY_REQUIRES(m_program_lock);
 	bool WaitForCompile(const ProgramKey& key) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	void RunCompileJob(CompileJob& job, InputInfo& input_info);
@@ -1270,6 +1276,8 @@ private:
 	void ReloadSharedManifest();
 	void BuildManifestModule(uint32_t index, std::span<const uint32_t> code,
 	                         std::span<const uint32_t> back_code, const std::stop_token& stop, bool guest_traversal = false);
+	[[nodiscard]] std::vector<uint32_t> RecordedTablesFor(uint64_t program_hash) const;
+	void                                NoteGenericRefusal(uint64_t program_hash, std::string_view reason);
 	void FinishStartupIfIdle();
 	void CreateManifestPipeline(uint32_t index, const std::stop_token& stop);
 	void CreateManifestGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
