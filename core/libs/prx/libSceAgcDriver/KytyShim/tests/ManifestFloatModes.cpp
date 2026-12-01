@@ -174,6 +174,28 @@ void StageRegisters() {
 	Check(!tessellation[3].recorded, "a draw without a pixel stage reads no pixel float mode");
 }
 
+void MixedManifestRoundTripDeterminism() {
+	auto manifest = DrawManifest();
+	ManifestModule compute {.stage = ShaderType::Compute, .code_hash = 0x9988776655443322ull};
+	compute.input.emplace<ShaderComputeInputInfo>();
+	compute.specialization.images.resize(2);
+	compute.specialization.images[0].table_capacity = ShaderRecompiler::IR::RuntimeTableCapacity;
+	compute.specialization.images[1].heap           = true;
+	manifest.modules.push_back(compute);
+
+	const auto first_bytes = SaveManifest(manifest);
+	PipelineManifest loaded_a;
+	PipelineManifest loaded_b;
+	uint32_t skipped_a = 0;
+	uint32_t skipped_b = 0;
+	Check(LoadManifest(first_bytes, loaded_a, &skipped_a) && skipped_a == 0 && loaded_a.modules.size() == 3 &&
+	          loaded_a.pipelines.size() == 1,
+	      "mixed graphics and compute manifest loads cleanly across repeated passes");
+	const auto canonical = SaveManifest(loaded_a);
+	Check(LoadManifest(canonical, loaded_b, &skipped_b) && skipped_b == 0 && SaveManifest(loaded_b) == canonical,
+	      "mixed manifest serialization is byte-for-byte deterministic");
+}
+
 }
 
 int main() {
@@ -184,6 +206,7 @@ int main() {
 	BadFloatModes();
 	LargeImageSpecialization();
 	StageRegisters();
+	MixedManifestRoundTripDeterminism();
 	if (g_failures != 0) {
 		std::printf("kyty_shim_manifest_float_modes: %d check(s) FAILED\n", g_failures);
 		return 1;

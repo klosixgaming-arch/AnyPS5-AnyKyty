@@ -781,6 +781,31 @@ void RebindTableAndHeap(bool on) {
 		      "table with skip_degamma rematerializes cleanly onto a heap target");
 		Check(!IR::RebindComputeImages(plan, runtime, native_heap.snapshot, native_heap.specialization, degamma_table, rebound),
 		      "heap-to-table rebind still rejects after rematerialize when live sampler does not skip degamma");
+		auto&      paired_plan      = plan;
+		const auto saved_paired     = paired_plan.info.images[0].paired_view;
+		const auto saved_skip       = paired_plan.info.images[0].skip_degamma;
+		paired_plan.info.images[0].paired_view  = 0u;
+		paired_plan.info.images[0].skip_degamma = true;
+		heap.allow_direct                       = false;
+		Materialized paired_table;
+		paired_table.ok = IR::MaterializeResources(paired_plan, runtime, paired_table.snapshot, paired_table.specialization);
+		heap.allow_direct = true;
+		Materialized paired_heap;
+		paired_heap.ok = IR::MaterializeResources(paired_plan, runtime, paired_heap.snapshot, paired_heap.specialization);
+		Check(paired_table.ok && paired_heap.ok && paired_table.specialization.images[0].skip_degamma &&
+		          !paired_heap.specialization.images[0].skip_degamma,
+		      "paired degamma plan sets skip_degamma on the table only");
+		if (paired_table.ok && paired_heap.ok) {
+			IR::ResourceSnapshot paired_rebound;
+			Check(IR::RebindComputeImages(paired_plan, runtime, paired_heap.snapshot, paired_heap.specialization,
+			                              paired_table.specialization, paired_rebound) == on &&
+			          IR::RebindComputeImages(paired_plan, runtime, paired_table.snapshot, paired_table.specialization,
+			                                  paired_heap.specialization, paired_rebound) == on,
+			      "heap-table conversion succeeds in both directions when live sampler skips degamma");
+		}
+		paired_plan.info.images[0].paired_view  = saved_paired;
+		paired_plan.info.images[0].skip_degamma = saved_skip;
+		heap.allow_direct                       = true;
 	}
 	using Step = IR::ServeRefusal::Step;
 	const auto refused = [&](Step step, uint32_t index = UINT32_MAX, bool after_rebind = false) {
@@ -887,6 +912,26 @@ void RebindTableAndHeap(bool on) {
 		      "dense-to-heap bridge fails fast when heap acquisition fails");
 		Check(refused(Step::HeapUnavailable, 0), "failed bounded heap acquisition is named as HeapUnavailable");
 		bounded_heap.allow_direct = true;
+	}
+	{
+		constexpr uint32_t OverflowSlots = 8193u;
+		auto overflow_base = table.specialization;
+		overflow_base.images[0].heap                 = false;
+		overflow_base.images[0].table                = IR::ImageResource::NoImageTable;
+		overflow_base.images[0].table_capacity       = 0u;
+		overflow_base.images[0].table_mapping_offset = 0u;
+		overflow_base.images[0].table_entry_mask     = 0u;
+		overflow_base.images[0].indirect_root        = 0u;
+		auto overflow_more = overflow_base;
+		overflow_base.images.resize(1u + OverflowSlots - 1u, overflow_base.images[0]);
+		overflow_more.images.resize(1u + OverflowSlots, overflow_more.images[0]);
+		for (size_t i = 1u; i < overflow_base.images.size(); ++i) overflow_base.images[i].indirect_root = 0u;
+		for (size_t i = 1u; i < overflow_more.images.size(); ++i) overflow_more.images[i].indirect_root = 0u;
+		Check(IR::NeedsComputeFallback(plan, overflow_more) == IR::NeedsComputeFallback(plan, overflow_more),
+		      "oversized dense specialization query is deterministic");
+		Check(IR::FallbackRoomExceeded(plan, overflow_base, overflow_more) &&
+		          !IR::FallbackRoomExceeded(plan, overflow_more, overflow_base),
+		      "fallback room check handles >8192 dense slot counts deterministically");
 	}
 }
 

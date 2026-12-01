@@ -1622,6 +1622,34 @@ int main() {
 		BuildStageStaticKey(pixel_a, key_a);
 		BuildStageStaticKey(pixel_b, key_b);
 		Check(key_a != key_b, "pixel static key keeps parameter_mode when inputs exist");
+
+		ShaderComputeInputInfo compute_a {};
+		compute_a.wave_size           = 64;
+		compute_a.threads_num[0]      = 64;
+		compute_a.threads_num[1]      = 1;
+		compute_a.threads_num[2]      = 1;
+		compute_a.thread_ids_num      = 1;
+		compute_a.host_subgroup_size  = 64;
+		BuildStageStaticKey(compute_a, key_a);
+		BuildStageStaticKey(compute_a, key_b);
+		Check(key_a == key_b, "compute static key is deterministic across calls");
+
+		ManifestModule base_mod {.stage = ShaderType::Compute, .code_hash = 0xabcdef0123456789ull};
+		base_mod.input.emplace<ShaderComputeInputInfo>(compute_a);
+		base_mod.specialization.images.resize(1);
+		const auto id_a = ManifestModuleIdentity(base_mod, {});
+		const auto id_b = ManifestModuleIdentity(base_mod, {});
+		Check(id_a == id_b, "manifest module identity is deterministic");
+		auto heap_mod = base_mod;
+		heap_mod.specialization.images[0].heap = true;
+		Check(ManifestModuleIdentity(heap_mod, {}) != id_a, "manifest identity distinguishes heap flag");
+		auto degamma_mod = base_mod;
+		degamma_mod.specialization.images[0].skip_degamma = true;
+		Check(ManifestModuleIdentity(degamma_mod, {}) != id_a, "manifest identity distinguishes skip_degamma");
+		auto runtime_table_mod = base_mod;
+		runtime_table_mod.specialization.images[0].table_capacity = IR::RuntimeTableCapacity;
+		Check(ManifestModuleIdentity(runtime_table_mod, {}) != id_a,
+		      "manifest identity distinguishes runtime table capacity");
 	}
 
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
