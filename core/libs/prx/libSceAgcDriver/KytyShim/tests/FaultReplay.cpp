@@ -28,6 +28,9 @@ std::atomic<int>           g_replays {0};
 std::atomic<int>           g_fallbacks {0};
 std::atomic<int>           g_traps {0};
 std::atomic<bool>          g_eligible {true};
+std::atomic<std::uint64_t> g_last_size {0};
+std::atomic<std::uint64_t> g_blocked_begin {0};
+std::atomic<std::uint64_t> g_blocked_end {0};
 std::atomic<std::size_t>   g_snapshot_bytes {0};
 alignas(8) std::uint64_t    g_snapshot_value = 0;
 #ifndef _WIN32
@@ -49,6 +52,14 @@ int Register(std::initializer_list<std::uint8_t> bytes) {
     return Replay::ReplayRegister(code.data());
 }
 
+std::uint8_t Width(std::initializer_list<std::uint8_t> bytes) {
+    std::array<std::uint8_t, 32> code {};
+    std::size_t                  i = 0;
+    for (const auto b : bytes) code[i++] = b;
+    Replay::Operand operand;
+    return Replay::Decode(code.data(), operand) ? operand.width : 0;
+}
+
 const void* Backing(std::uint64_t ea, std::uint64_t size) {
     const auto guest = reinterpret_cast<std::uint64_t>(g_guest);
     if (ea < guest || ea + size > guest + PageSize) return nullptr;
@@ -65,7 +76,13 @@ bool ProtectGuest(bool readable) {
 }
 
 bool ReplayReadFault(Replay::Context& context, std::uint64_t address) {
-    const auto eligible = [](std::uint64_t, std::uint64_t) { return g_eligible.load(); };
+    const auto eligible = [](std::uint64_t ea, std::uint64_t size) {
+        g_last_size.store(size);
+        if (!g_eligible.load()) return false;
+        const auto blocked_begin = g_blocked_begin.load();
+        const auto blocked_end   = g_blocked_end.load();
+        return blocked_begin >= blocked_end || ea + size <= blocked_begin || ea >= blocked_end;
+    };
     if (g_snapshot_bytes.load() != 0) {
         const auto from_copy = [](std::uint64_t, std::uint64_t) { return &g_snapshot_value; };
         const auto exact = [address](std::uint64_t ea, std::uint64_t size) {
@@ -163,6 +180,22 @@ std::uint64_t LoadThrough(std::uint64_t address, std::uint64_t& base_after) {
     asm volatile("mov (%1), %0" : "=&r"(value), "+d"(base) : : "memory");
     base_after = base;
     return value;
+}
+
+std::uint32_t LoadDwordThrough(std::uint64_t address, std::uint64_t& base_after) {
+    std::uint32_t value = 0;
+    std::uint64_t base  = address;
+    asm volatile("movl (%1), %k0" : "=&r"(value), "+d"(base) : : "memory");
+    base_after = base;
+    return value;
+}
+
+std::uint8_t LoadByteThrough(std::uint64_t address, std::uint64_t& base_after) {
+    std::uint32_t value = 0;
+    std::uint64_t base  = address;
+    asm volatile("movzbl (%1), %k0" : "=&r"(value), "+d"(base) : : "memory");
+    base_after = base;
+    return static_cast<std::uint8_t>(value);
 }
 
 std::uint64_t LoadSelf(std::uint64_t address) {
@@ -266,6 +299,37 @@ void Decoding() {
     Require(Register({0x0F, 0xB1, 0x08}) == -1, "cmpxchg [rax], ecx would be replayed");
     Require(Register({0x0F, 0xC1, 0x08}) == -1, "xadd [rax], ecx would be replayed");
     Require(Register({0x0F, 0xA5, 0x08}) == -1, "shld [rax], ecx, cl would be replayed");
+    Require(Width({0x8A, 0x02}) == 1 && Width({0x0F, 0xB6, 0x02}) == 1 &&
+                Width({0x48, 0x0F, 0xBE, 0x02}) == 1 && Width({0x80, 0x3A, 0x01}) == 1 &&
+                Width({0xF6, 0x02, 0x01}) == 1 && Width({0xC4, 0xE2, 0x79, 0x78, 0x02}) == 1 &&
+                Width({0xF2, 0x0F, 0x38, 0xF0, 0x02}) == 1,
+            "wrong 1-byte operand width");
+    Require(Width({0x66, 0x8B, 0x02}) == 2 && Width({0x0F, 0xB7, 0x02}) == 2 &&
+                Width({0x48, 0x0F, 0xBF, 0x02}) == 2 && Width({0x66, 0x39, 0x0A}) == 2 &&
+                Width({0xC4, 0xE2, 0x79, 0x79, 0x02}) == 2,
+            "wrong 2-byte operand width");
+    Require(Width({0x8B, 0x02}) == 4 && Width({0x48, 0x63, 0x02}) == 4 &&
+                Width({0xF3, 0x0F, 0x10, 0x02}) == 4 && Width({0xC5, 0xFA, 0x10, 0x02}) == 4 &&
+                Width({0xC4, 0xE2, 0x7D, 0x18, 0x02}) == 4 && Width({0xC4, 0xE2, 0x71, 0xA9, 0x02}) == 4 &&
+                Width({0xC5, 0xF8, 0x2E, 0x02}) == 4 && Width({0x0F, 0xAE, 0x12}) == 4 &&
+                Width({0xC4, 0xE2, 0x68, 0xF5, 0x01}) == 4,
+            "wrong 4-byte operand width");
+    Require(Width({0x48, 0x8B, 0x02}) == 8 && Width({0xF2, 0x0F, 0x10, 0x02}) == 8 &&
+                Width({0xC5, 0xFB, 0x10, 0x02}) == 8 && Width({0xC4, 0xE2, 0x7D, 0x19, 0x02}) == 8 &&
+                Width({0xC4, 0xE2, 0xF1, 0xA9, 0x02}) == 8 && Width({0xC5, 0xFA, 0x7E, 0x02}) == 8 &&
+                Width({0x0F, 0x12, 0x02}) == 8 && Width({0xC4, 0xE2, 0xE8, 0xF5, 0x01}) == 8 &&
+                Width({0xFF, 0x12}) == 8,
+            "wrong 8-byte operand width");
+    Require(Width({0x0F, 0x10, 0x02}) == 16 && Width({0x0F, 0x28, 0x02}) == 16 &&
+                Width({0xF3, 0x0F, 0x6F, 0x02}) == 16 && Width({0xC5, 0xF8, 0x10, 0x02}) == 16 &&
+                Width({0xF3, 0x0F, 0x5B, 0x02}) == 16 && Width({0xC4, 0xE2, 0x7D, 0x1A, 0x02}) == 16,
+            "wrong 16-byte operand width");
+    Require(Width({0xC5, 0xFC, 0x10, 0x02}) == 32 && Width({0xC5, 0xFF, 0x12, 0x02}) == 32 &&
+                Width({0xC4, 0xE2, 0x75, 0xA8, 0x02}) == 32,
+            "wrong 32-byte operand width");
+    Require(Width({0xD9, 0x02}) == Replay::Span && Width({0x48, 0x0F, 0xA3, 0x02}) == Replay::Span &&
+                Width({0xF2, 0xF3, 0x0F, 0x10, 0x02}) == Replay::Span,
+            "unknown or conflicting encoding did not fall back to the cache line span");
 }
 
 void BulkStoreDecoding() {
@@ -373,6 +437,41 @@ void Replaying() {
         Require(value == (Word & 0xFFFFu), "bzhi rax, [rcx], rdx read a wrong value");
     }
 
+    g_last_size.store(0);
+    result = Run([&] { value = LoadThrough(Address(PageSize - 8), base); });
+    Require(result.replays == 1 && result.fallbacks == 0 && g_last_size.load() == 8 && value == Word &&
+                base == Address(PageSize - 8),
+            "8-byte read at the page boundary did not replay with its operand width");
+
+    g_last_size.store(0);
+    std::uint32_t dword_value = 0;
+    result = Run([&] { dword_value = LoadDwordThrough(Address(PageSize - 4), base); });
+    Require(result.replays == 1 && result.fallbacks == 0 && g_last_size.load() == 4 &&
+                dword_value == static_cast<std::uint32_t>(Word >> 32u) && base == Address(PageSize - 4),
+            "4-byte read at the page boundary did not replay with its operand width");
+
+    g_last_size.store(0);
+    std::uint8_t byte_value = 0;
+    result = Run([&] { byte_value = LoadByteThrough(Address(PageSize - 1), base); });
+    Require(result.replays == 1 && result.fallbacks == 0 && g_last_size.load() == 1 &&
+                byte_value == static_cast<std::uint8_t>(Word >> 56u) && base == Address(PageSize - 1),
+            "1-byte read at the page boundary did not replay with its operand width");
+
+    g_blocked_begin.store(Address(64));
+    g_blocked_end.store(Address(128));
+    g_last_size.store(0);
+    result = Run([&] { dword_value = LoadDwordThrough(Address(60), base); });
+    Require(result.replays == 1 && result.fallbacks == 0 && g_last_size.load() == 4 &&
+                dword_value == 0x99AABBCCu && base == Address(60),
+            "4-byte read next to a blocked cache line fell back");
+
+    g_last_size.store(0);
+    result = Run([&] { value = LoadThrough(Address(60), base); });
+    Require(result.replays == 0 && result.fallbacks == 1 && g_last_size.load() == 8 && base == Address(60),
+            "8-byte read crossing into a blocked cache line was replayed");
+    g_blocked_begin.store(0);
+    g_blocked_end.store(0);
+
 #ifndef _WIN32
     const int traps   = g_traps;
     g_raise_on_replay = true;
@@ -408,7 +507,10 @@ int main() {
     const std::uint64_t one = 1;
     std::memcpy(g_backing + 8, &one, sizeof(one));
     g_backing[16] = Byte;
+    constexpr std::uint32_t BoundaryDword = 0x99AABBCCu;
+    std::memcpy(g_backing + 60, &BoundaryDword, sizeof(BoundaryDword));
     std::memcpy(g_backing + 64, &Word, sizeof(Word));
+    std::memcpy(g_backing + PageSize - 8, &Word, sizeof(Word));
 #ifdef _WIN32
     void* handler = AddVectoredExceptionHandler(1, OnVectoredException);
     Require(handler != nullptr, "could not install the vectored exception handler");
