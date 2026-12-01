@@ -297,7 +297,9 @@ public:
 	std::vector<CachedImageView> views;
 	ImageUsage       usage;
 	ImageBinding     binding;
-	bool             registered     = false;
+	bool             registered                 = false;
+	bool             gpu_modified_pages_tracked = false;
+	GuestRange       gpu_modified_tracked_range {};
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> untracked_holes;

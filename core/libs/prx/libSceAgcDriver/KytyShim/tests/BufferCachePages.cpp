@@ -3,6 +3,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
@@ -135,6 +136,103 @@ const char* CheckMarkAheadStillMarks(BufferCache& buffers, uint64_t block) {
 	return nullptr;
 }
 
+const char* CheckSubPageGpuLinesClearAfterPartialClean(BufferCache& buffers, uint64_t page) {
+	(void)buffers.ObtainRange(page, 64, true);
+	(void)buffers.ObtainRange(page + 256, 64, true);
+	if (buffers.NoGpuBytesNow(page, 64) || buffers.NoGpuBytesNow(page + 256, 64)) {
+		return "written sub-page GPU ranges did not mark their GPU line bits";
+	}
+	std::array<uint8_t, 64> payload {};
+	payload.fill(0x5au);
+	if (!buffers.WriteAroundGpuWrites(page, payload.data(), payload.size())) {
+		return "WriteAroundGpuWrites refused the first sub-page range";
+	}
+	if (!buffers.IsRegionGpuModified(page, Page)) {
+		return "clearing one sub-page range dropped page-level GPU dirty state early";
+	}
+	if (!buffers.NoGpuBytesNow(page, 64)) {
+		return "cleaned sub-page GPU line bits remained dirty on a partially dirty page";
+	}
+	if (buffers.NoGpuBytesNow(page + 256, 64)) {
+		return "cleaning one sub-page range cleared an untouched dirty sub-range on the same page";
+	}
+	if (!buffers.WriteAroundGpuWrites(page + 256, payload.data(), payload.size())) {
+		return "WriteAroundGpuWrites refused the remaining sub-page range";
+	}
+	if (!buffers.NoGpuBytesNow(page + 256, 64) || buffers.IsRegionGpuModified(page, Page)) {
+		return "cleaning the final sub-page range left the page GPU-dirty";
+	}
+	return nullptr;
+}
+
+const char* CheckGpuModifiedImagePages(RenderContext& renderer, uint64_t block) {
+	struct GpuResourcesGuard {
+		explicit GpuResourcesGuard(RenderContext& context) noexcept {
+			Libs::LibKernel::Memory::InstallGpuResources(&context);
+		}
+		~GpuResourcesGuard() { Libs::LibKernel::Memory::InstallGpuResources(nullptr); }
+	} guard(renderer);
+
+	const uint64_t img_addr = block + 2 * Page;
+	const uint64_t neighbor =
+	    ((img_addr + Page) >> 20) == (img_addr >> 20) ? (img_addr + Page) : (img_addr - Page);
+
+	TextureCache::ImageDesc desc {};
+	desc.type                 = TextureCache::BindingType::RenderTarget;
+	desc.info.data            = {img_addr, 0};
+	desc.info.pixel_format    = vk::Format::eR16G16B16A16Uint;
+	desc.info.guest_format    = Prospero::BufferFormat::k16_16_16_16UInt;
+	desc.info.type            = Prospero::ImageType::kColor2D;
+	desc.info.extent          = vk::Extent3D {32, 16, 1};
+	desc.info.pitch           = 32;
+	desc.info.resources       = {1, 1};
+	desc.info.bytes_per_block = 8;
+	desc.info.samples         = 1;
+	desc.info.tile_mode       = Prospero::TileMode::kLinear;
+	desc.info.UpdateSize();
+	desc.view_info.format      = vk::Format::eR16G16B16A16Uint;
+	desc.view_info.type        = vk::ImageViewType::e2D;
+	desc.view_info.aspect      = vk::ImageAspectFlagBits::eColor;
+	desc.view_info.level_count = 1;
+	desc.view_info.layer_count = 1;
+	desc.view_info.usage       = vk::ImageUsageFlagBits::eColorAttachment;
+	if (desc.info.data.size != Page) {
+		return "unexpected size for single-page test image";
+	}
+
+	auto&      textures = renderer.GetTextureCache();
+	const auto id       = textures.FindImage(desc);
+	if (!id) {
+		return "could not register single-page test image";
+	}
+	if (!textures.MayHoldImages(img_addr, Page) || !textures.MayHoldImages(neighbor, Page)) {
+		return "MayHoldImages did not cover the registered image and its 1 MiB neighbor";
+	}
+	if (textures.MayHoldGpuModifiedImages(img_addr, Page) ||
+	    textures.MayHoldGpuModifiedImages(neighbor, Page)) {
+		return "a clean registered image blocked MayHoldGpuModifiedImages";
+	}
+	if (Libs::LibKernel::Memory::FindAheadAroundBackingPage(img_addr) == nullptr ||
+	    Libs::LibKernel::Memory::FindAheadAroundBackingPage(neighbor) == nullptr) {
+		return "a clean registered image blocked FindAheadAroundBackingPage";
+	}
+	textures.MarkGpuWritten(id);
+	if (!textures.MayHoldGpuModifiedImages(img_addr, Page) ||
+	    Libs::LibKernel::Memory::FindAheadAroundBackingPage(img_addr) != nullptr) {
+		return "a GPU-modified image page was not refused by ahead-around reads";
+	}
+	if (textures.MayHoldGpuModifiedImages(neighbor, Page) ||
+	    Libs::LibKernel::Memory::FindAheadAroundBackingPage(neighbor) == nullptr) {
+		return "a GPU-modified image blocked an adjacent clean 4 KiB page in the same 1 MiB bucket";
+	}
+	textures.InvalidateMemoryFromGPU(img_addr, Page);
+	if (textures.MayHoldGpuModifiedImages(img_addr, Page) ||
+	    Libs::LibKernel::Memory::FindAheadAroundBackingPage(img_addr) == nullptr) {
+		return "clearing GPU-modified image state did not restore ahead-around backing lookups";
+	}
+	return nullptr;
+}
+
 int Report(const char* failure) {
 	if (failure == nullptr) {
 		return 0;
@@ -163,6 +261,11 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	if (failures == 0) {
 		failures += Report(CheckMarkAheadWaitsForIndirectWrites(renderer, buffers, BlockAt(address, 1)));
 		failures += Report(CheckMarkAheadStillMarks(buffers, first));
+	}
+	if (failures == 0) {
+		const auto third = BlockAt(address, 2);
+		failures += Report(CheckSubPageGpuLinesClearAfterPartialClean(buffers, third));
+		failures += Report(CheckGpuModifiedImagePages(renderer, third));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

@@ -173,6 +173,7 @@ public:
 	[[nodiscard]] bool HasGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases = false);
 	[[nodiscard]] bool MayHoldImages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] bool MayHoldGpuModifiedImages(uint64_t address, uint64_t size) const noexcept;
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t first, uint32_t count = 1);
@@ -466,6 +467,32 @@ private:
 		std::array<std::atomic<Leaf*>, ImagePageTable::kPageCount / kLeafSize> m_leaves {};
 	};
 
+	class GpuModifiedPageCounts final {
+	public:
+		static constexpr size_t   kPageBits         = 12;
+		static constexpr size_t   kLeafBits         = 10;
+		static constexpr size_t   kMidBits          = 11;
+		static constexpr size_t   kRootBits         = 11;
+		static constexpr size_t   kLeafSize         = size_t {1} << kLeafBits;
+		static constexpr size_t   kMidSize          = size_t {1} << kMidBits;
+		static constexpr size_t   kRootSize         = size_t {1} << kRootBits;
+		static constexpr uint64_t kAddressSpaceSize = ImagePageTable::kAddressSpaceSize;
+		static_assert(kPageBits + kLeafBits + kMidBits + kRootBits == ImagePageTable::kAddressSpaceBits);
+
+		GpuModifiedPageCounts() = default;
+		~GpuModifiedPageCounts();
+		KYTY_CLASS_NO_COPY(GpuModifiedPageCounts);
+
+		void               AddRange(uint64_t address, uint64_t size, int32_t delta);
+		[[nodiscard]] bool Any(uint64_t address, uint64_t size) const noexcept;
+
+	private:
+		using Leaf = std::array<std::atomic<uint32_t>, kLeafSize>;
+		using Mid  = std::array<std::atomic<Leaf*>, kMidSize>;
+
+		std::array<std::atomic<Mid*>, kRootSize> m_roots {};
+	};
+
 	class ImageVersions final {
 	public:
 		ImageVersions() = default;
@@ -702,6 +729,7 @@ private:
 	                    ImagePageTable::kFirstLevelBits>
 	    m_image_page_epochs;
 	RegisteredPageCounts                              m_registered_pages;
+	GpuModifiedPageCounts                             m_gpu_modified_pages;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache KYTY_GUARDED_BY(m_lock);
 	std::unordered_set<ImageId>                       m_download_images KYTY_GUARDED_BY(m_lock);
 	Common::AnnotatedMutex                            m_write_back_mutex;
@@ -766,6 +794,7 @@ private:
 	void                                              DisarmDccMetadataWatch(uint64_t address, uint64_t size,
 	                                                                         bool forget_settled);
 	void                                              ClearDccMetadataWatch();
+	void                                              SyncGpuModifiedPages(Image& image) noexcept;
 	uint64_t                                          m_memory_budget      = 0;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_stop_gc_memory  = 0;

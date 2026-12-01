@@ -332,6 +332,7 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 				                         trace->decoded_load_bytes, copies, false, trace->bulk_store);
 				trace->path = "gpu_copy_queue";
 			}
+			ForgetCurrentGpuLines(vaddr, size);
 			return true;
 		}
 	}
@@ -398,6 +399,7 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
 		publish();
+		ForgetCurrentGpuLines(vaddr, size);
 	}
 	return true;
 }
@@ -707,6 +709,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			std::erase_if(m_inflight_readbacks, [inflight](const InFlightReadback& readback) {
 				return readback.tick <= inflight;
 			});
+			ForgetCurrentGpuLines(pages_begin, pages_end - pages_begin);
 		}
 		if (DownloadMemory<false>(vaddr, read_size, trace) ||
 		    !m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
@@ -1073,9 +1076,12 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 					       std::binary_search(pages.begin(), pages.end(), readback.begin);
 				});
 				for (const auto& follower: followers) {
-					if (InFlightReadbackTick(follower.page, follower.page + TRACKER_PAGE_SIZE) == 0 &&
-					    !m_gpu_modified_ranges.Intersects(follower.page, TRACKER_PAGE_SIZE)) {
-						UnmarkGpuModified(follower.page, TRACKER_PAGE_SIZE);
+					if (InFlightReadbackTick(follower.page, follower.page + TRACKER_PAGE_SIZE) == 0) {
+						if (!m_gpu_modified_ranges.Intersects(follower.page, TRACKER_PAGE_SIZE)) {
+							UnmarkGpuModified(follower.page, TRACKER_PAGE_SIZE);
+						} else {
+							ForgetCurrentGpuLines(follower.page, TRACKER_PAGE_SIZE);
+						}
 					}
 				}
 			}
@@ -1605,6 +1611,7 @@ void BufferCache::ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_
 	              [tick](const InFlightReadback& readback) { return readback.tick <= tick; });
 	if (InFlightReadbackTick(pages_begin, pages_end) != 0 ||
 	    m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
+		ForgetCurrentGpuLines(pages_begin, pages_end - pages_begin);
 		return;
 	}
 	UnmarkGpuModified(pages_begin, pages_end - pages_begin);
@@ -2892,6 +2899,7 @@ bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t 
 	if (m_gpu_modified_ranges.Subtract(vaddr, size)) {
 		NoteGpuModifiedChange(vaddr, size, false);
 		UnmarkPagesWithoutGpuBytes(vaddr, size);
+		ForgetCurrentGpuLines(vaddr, size);
 	}
 	return true;
 }
@@ -3210,6 +3218,7 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 		if (m_gpu_modified_ranges.Subtract(vaddr, size)) {
 			NoteGpuModifiedChange(vaddr, size, false);
 			UnmarkPagesWithoutGpuBytes(vaddr, size);
+			ForgetCurrentGpuLines(vaddr, size);
 		}
 	}
 	return true;
@@ -3350,7 +3359,8 @@ void BufferCache::ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept 
 	if (size == 0) {
 		return;
 	}
-	const auto end = vaddr + size;
+	const auto end          = vaddr + size;
+	const bool has_inflight = !m_inflight_readbacks.empty();
 	for (auto& range: m_gpu_line_memo) {
 		if (vaddr < range.end.load(std::memory_order_relaxed) && range.begin.load(std::memory_order_relaxed) < end) {
 			range.end.store(0, std::memory_order_release);
@@ -3359,8 +3369,9 @@ void BufferCache::ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept 
 	for (auto& range: m_gpu_line_current_ranges) {
 		const auto range_end   = range.end.load(std::memory_order_relaxed);
 		const auto range_begin = range.begin.load(std::memory_order_relaxed);
-		if (range_end != 0 && vaddr <= range_begin && range_end <= end &&
-		    !m_gpu_modified_ranges.Intersects(range_begin, range_end - range_begin)) {
+		if (range_end != 0 && vaddr < range_end && range_begin < end &&
+		    !m_gpu_modified_ranges.Intersects(range_begin, range_end - range_begin) &&
+		    (!has_inflight || InFlightReadbackTick(range_begin, range_end) == 0)) {
 			range.end.store(0, std::memory_order_release);
 		}
 	}
@@ -3375,9 +3386,14 @@ void BufferCache::ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept 
 		const auto chunk_last = std::min(last, chunk + GpuLineChunk - 1);
 		bool       any        = false;
 		for (auto page = chunk; page <= chunk_last; page++) {
-			auto&      found = slots[page - chunk];
-			const auto key   = page + 1;
-			found            = nullptr;
+			auto& found = slots[page - chunk];
+			found       = nullptr;
+			const auto page_addr = page << GpuLinePageBits;
+			if (has_inflight &&
+			    InFlightReadbackTick(page_addr, page_addr + (uint64_t {1} << GpuLinePageBits)) != 0) {
+				continue;
+			}
+			const auto key = page + 1;
 			for (size_t probe = 0; probe < GpuLineProbes; probe++) {
 				auto&      slot    = m_gpu_line_slots[(GpuLineHash(page) + probe) % GpuLineSlots];
 				const auto current = slot.page.load(std::memory_order_acquire);
