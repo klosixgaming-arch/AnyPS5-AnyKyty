@@ -1603,8 +1603,11 @@ void BufferCache::ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_
                                   uint64_t pages_end, uint64_t tick, bool is_write) {
 	std::erase_if(m_inflight_readbacks,
 	              [tick](const InFlightReadback& readback) { return readback.tick <= tick; });
-	if (InFlightReadbackTick(pages_begin, pages_end) != 0 ||
-	    m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
+	if (InFlightReadbackTick(pages_begin, pages_end) != 0) {
+		return;
+	}
+	if (m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
+		ForgetCurrentGpuLines(pages_begin, pages_end - pages_begin);
 		return;
 	}
 	UnmarkGpuModified(pages_begin, pages_end - pages_begin);
@@ -2892,6 +2895,11 @@ bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t 
 	if (m_gpu_modified_ranges.Subtract(vaddr, size)) {
 		NoteGpuModifiedChange(vaddr, size, false);
 		UnmarkPagesWithoutGpuBytes(vaddr, size);
+		const auto page_begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+		const auto page_end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+		if (InFlightReadbackTick(page_begin, page_end) == 0) {
+			ForgetCurrentGpuLines(vaddr, size);
+		}
 	}
 	return true;
 }
@@ -3210,6 +3218,11 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 		if (m_gpu_modified_ranges.Subtract(vaddr, size)) {
 			NoteGpuModifiedChange(vaddr, size, false);
 			UnmarkPagesWithoutGpuBytes(vaddr, size);
+			const auto page_begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+			const auto page_end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+			if (InFlightReadbackTick(page_begin, page_end) == 0) {
+				ForgetCurrentGpuLines(vaddr, size);
+			}
 		}
 	}
 	return true;

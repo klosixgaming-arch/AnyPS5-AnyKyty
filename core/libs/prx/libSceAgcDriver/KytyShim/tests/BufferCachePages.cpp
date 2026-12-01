@@ -30,6 +30,14 @@ struct BufferCacheTestAccess {
 		cache.AccumulateReadbackCopies(bytes, address, size, decoded_load_bytes, followers, true);
 		return {bytes.requested, bytes.read_ahead, bytes.followers};
 	}
+
+	static void ClearGpuRangeAndRelease(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t page_begin,
+	                                    uint64_t page_end) {
+		if (cache.m_gpu_modified_ranges.Subtract(vaddr, size)) {
+			cache.NoteGpuModifiedChange(vaddr, size, false);
+		}
+		cache.ReleaseReadback(vaddr, size, page_begin, page_end, 0, false);
+	}
 };
 
 }
@@ -135,6 +143,27 @@ const char* CheckMarkAheadStillMarks(BufferCache& buffers, uint64_t block) {
 	return nullptr;
 }
 
+const char* CheckPartialReadbackCleansGpuLines(BufferCache& buffers, uint64_t block) {
+	const auto page = block;
+	(void)buffers.ObtainRange(page, 64, true);
+	(void)buffers.ObtainRange(page + 128, 64, true);
+	if (buffers.NoGpuBytesNow(page, 64) || buffers.NoGpuBytesNow(page + 128, 64)) {
+		return "GPU-written lines on a page did not stay marked dirty";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page, 64, page, page + Page);
+	if (!buffers.NoGpuBytesNow(page, 64)) {
+		return "a read back line on a partially dirty page kept its GPU line bit";
+	}
+	if (buffers.NoGpuBytesNow(page + 128, 64) || !buffers.IsRegionGpuModified(page, Page)) {
+		return "clearing one GPU line cleared another dirty line on the same page";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page + 128, 64, page, page + Page);
+	if (!buffers.NoGpuBytesNow(page + 128, 64) || buffers.IsRegionGpuModified(page, Page)) {
+		return "clearing the final GPU line left the page dirty";
+	}
+	return nullptr;
+}
+
 int Report(const char* failure) {
 	if (failure == nullptr) {
 		return 0;
@@ -163,6 +192,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	if (failures == 0) {
 		failures += Report(CheckMarkAheadWaitsForIndirectWrites(renderer, buffers, BlockAt(address, 1)));
 		failures += Report(CheckMarkAheadStillMarks(buffers, first));
+	}
+	if (failures == 0) {
+		failures += Report(CheckPartialReadbackCleansGpuLines(buffers, BlockAt(address, 2)));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
