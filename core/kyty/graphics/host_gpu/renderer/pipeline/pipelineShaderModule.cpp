@@ -125,45 +125,6 @@ void SetShaderCompileOptions(ShaderRecompiler::CompileOptions& options, uint64_t
 	options.wave_lane_pairs             = switches.lane_pairs;
 }
 
-void AppendShaderKeySwitches(std::vector<uint32_t>& static_state, const ShaderKeySwitches& switches) {
-	if (switches.lane_pairs) static_state.push_back(LanePairsKey);
-	if (switches.generic_graphics) static_state.push_back(GenericGraphicsKey);
-	if (switches.runtime_buffers) static_state.push_back(RuntimeBuffersKey);
-	if (switches.runtime_samplers) static_state.push_back(RuntimeSamplersKey);
-}
-
-ShaderProgramKey WithoutRuntimeSamplers(ShaderProgramKey key) {
-	if (!key.static_state.empty() && key.static_state.back() == RuntimeSamplersKey) key.static_state.pop_back();
-	return key;
-}
-
-ShaderProgramKey WithGenericGraphics(ShaderProgramKey key) {
-	key.static_state.push_back(GenericGraphicsKey);
-	return key;
-}
-
-ShaderKeySwitches RuntimeDescriptorSwitches(std::span<const uint32_t> static_state) {
-	ShaderKeySwitches switches;
-	size_t            end = static_state.size();
-	if (end > 0 && static_state[end - 1] == RuntimeSamplersKey) {
-		switches.runtime_samplers = true;
-		--end;
-	}
-	if (end > 0 && static_state[end - 1] == RuntimeBuffersKey) {
-		switches.runtime_buffers = true;
-		--end;
-	}
-	if (end > 0 && static_state[end - 1] == GenericGraphicsKey) {
-		switches.generic_graphics = true;
-		--end;
-	}
-	if (end > 0 && static_state[end - 1] == LanePairsKey) {
-		switches.lane_pairs = true;
-		--end;
-	}
-	return switches;
-}
-
 ShaderProgramKey ManifestShaderProgramKey(const ManifestModule& record, bool guest_traversal,
                                           const ShaderComputeInputInfo* compute_input) {
 	ShaderProgramKey key {.stage = record.stage, .hash = record.ProgramHash(),

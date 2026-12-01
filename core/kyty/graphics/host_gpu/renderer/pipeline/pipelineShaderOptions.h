@@ -4,7 +4,10 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/shaderCompiler.h"
 
+#include <cstdint>
+#include <span>
 #include <type_traits>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -21,11 +24,44 @@ struct ShaderKeySwitches {
 	bool runtime_samplers = false;
 };
 
-void AppendShaderKeySwitches(std::vector<uint32_t>& static_state, const ShaderKeySwitches& switches);
-[[nodiscard]] ShaderKeySwitches RuntimeDescriptorSwitches(std::span<const uint32_t> static_state);
+inline void AppendShaderKeySwitches(std::vector<uint32_t>& static_state, const ShaderKeySwitches& switches) {
+	if (switches.lane_pairs) static_state.push_back(LanePairsKey);
+	if (switches.generic_graphics) static_state.push_back(GenericGraphicsKey);
+	if (switches.runtime_buffers) static_state.push_back(RuntimeBuffersKey);
+	if (switches.runtime_samplers) static_state.push_back(RuntimeSamplersKey);
+}
 
-[[nodiscard]] ShaderProgramKey WithoutRuntimeSamplers(ShaderProgramKey key);
-[[nodiscard]] ShaderProgramKey WithGenericGraphics(ShaderProgramKey key);
+[[nodiscard]] inline ShaderProgramKey WithoutRuntimeSamplers(ShaderProgramKey key) {
+	if (!key.static_state.empty() && key.static_state.back() == RuntimeSamplersKey) key.static_state.pop_back();
+	return key;
+}
+
+[[nodiscard]] inline ShaderProgramKey WithGenericGraphics(ShaderProgramKey key) {
+	key.static_state.push_back(GenericGraphicsKey);
+	return key;
+}
+
+[[nodiscard]] inline ShaderKeySwitches RuntimeDescriptorSwitches(std::span<const uint32_t> static_state) {
+	ShaderKeySwitches switches;
+	size_t            end = static_state.size();
+	if (end > 0 && static_state[end - 1] == RuntimeSamplersKey) {
+		switches.runtime_samplers = true;
+		--end;
+	}
+	if (end > 0 && static_state[end - 1] == RuntimeBuffersKey) {
+		switches.runtime_buffers = true;
+		--end;
+	}
+	if (end > 0 && static_state[end - 1] == GenericGraphicsKey) {
+		switches.generic_graphics = true;
+		--end;
+	}
+	if (end > 0 && static_state[end - 1] == LanePairsKey) {
+		switches.lane_pairs = true;
+		--end;
+	}
+	return switches;
+}
 
 template <typename Programs>
 auto FindGenericGraphicsProgram(Programs& programs, ShaderProgramKey& key) {
