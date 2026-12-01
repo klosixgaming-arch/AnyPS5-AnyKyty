@@ -475,20 +475,26 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		sleeper.wait_for(lock, stop, period, [] { return false; });
 	};
 #if defined(ANYPS5_KYTY)
-#if defined(__GLIBC__)
 	Clock::time_point next_heap_check {};
-#endif
 	Clock::time_point stats_logged = Clock::now();
 	Clock::time_point shader_wait_logged;
 #endif
 	while (!stop.stop_requested()) {
 		sleep(WatchPeriod);
 #if defined(ANYPS5_KYTY)
-#if defined(__GLIBC__)
+		bool vram_pressure = false;
+		if (m_graphics.CanReportMemoryUsage()) {
+			const auto local = m_graphics.GetLocalMemoryUsage();
+			vram_pressure    = local.target != 0 && local.usage > local.target;
+		}
 		if (Clock::now() >= next_heap_check) {
-			next_heap_check = Clock::now() + std::chrono::seconds(5);
+			next_heap_check    = Clock::now() + std::chrono::seconds(5);
+			bool host_pressure = false;
+#if defined(__GLIBC__)
 			const auto memory = Common::ReadSystemMemory();
-			if (memory && memory->available < ManifestAdmission::Reserve(memory->total)) {
+			host_pressure     = memory && memory->available < ManifestAdmission::Reserve(memory->total);
+#endif
+			if (host_pressure || vram_pressure) {
 				if (const auto released = ReleaseCachedReadyPipelines(); released != 0) {
 					PrecompileLog("[kyty-heap-trim] released {} prepared pipelines the title has not used yet; they "
 					              "are created again from the cache at first use",
@@ -501,22 +507,26 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 						              released);
 					}
 				}
-				const auto start = Clock::now();
-				if (const auto trim = Common::TrimUnusedHeap()) {
-					PrecompileLog("[kyty-heap-trim] available={} malloc_free={} rss_before={} rss_after={} elapsed_ms={}",
-					              memory->available, trim->free_bytes, trim->rss_before, trim->rss_after,
-					              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+#if defined(__GLIBC__)
+				if (host_pressure) {
+					const auto start = Clock::now();
+					if (const auto trim = Common::TrimUnusedHeap()) {
+						PrecompileLog(
+						    "[kyty-heap-trim] available={} malloc_free={} rss_before={} rss_after={} elapsed_ms={}",
+						    memory->available, trim->free_bytes, trim->rss_before, trim->rss_after,
+						    std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+					}
 				}
+#endif
 				next_heap_check = Clock::now() + std::chrono::seconds(30);
 			}
 		}
-#endif
 		if (m_libraries != nullptr) {
 			m_libraries->Tick();
 		}
 #if defined(__GLIBC__)
 		if (const auto memory = Common::ReadSystemMemory()) {
-			const bool has_headroom = memory->available > ManifestAdmission::Reserve(memory->total) * 2u;
+			const bool has_headroom = !vram_pressure && memory->available > ManifestAdmission::Reserve(memory->total) * 2u;
 			PreRehydrateWarmPipelines(has_headroom);
 		}
 #endif
