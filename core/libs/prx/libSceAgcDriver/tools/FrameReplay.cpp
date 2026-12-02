@@ -309,6 +309,11 @@ void commit(const FrameMemoryChunk& chunk) {
 #endif
 #if defined(_WIN32)
     if (DirectMemoryCommitGuestFile_nid_no_patch(pointer, bytes, 0x04)) return;
+    constexpr std::uint64_t granule = 0x10000;
+    const auto begin = chunk.address & ~(granule - 1);
+    const auto end = (chunk.address + chunk.bytes + granule - 1) & ~(granule - 1);
+    GuestArena::GuestArenaCommit_nid_postfix(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), static_cast<std::size_t>(end - begin), 0x04, static_cast<std::size_t>(end - begin));
+    return;
 #endif
     GuestArena::GuestArenaCommit_nid_postfix(pointer, bytes, 0x04, bytes);
 }
