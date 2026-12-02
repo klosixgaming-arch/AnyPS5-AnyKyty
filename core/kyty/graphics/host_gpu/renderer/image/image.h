@@ -298,6 +298,7 @@ public:
 	ImageUsage       usage;
 	ImageBinding     binding;
 	bool             registered     = false;
+	GuestRange       gpu_modified_pages_range {};
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> untracked_holes;

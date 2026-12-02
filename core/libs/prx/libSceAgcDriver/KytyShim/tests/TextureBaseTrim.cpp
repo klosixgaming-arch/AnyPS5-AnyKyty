@@ -204,6 +204,63 @@ void KeepsWholeUnderGpuWrites(Fixture& fixture) {
 	      "a texture over an image the GPU wrote keeps every level");
 }
 
+void TracksGpuModifiedImagePages(Fixture& fixture) {
+	const auto region = fixture.Region();
+	fixture.Write(region, 0x1357u);
+	const uint64_t at    = (region + 0xfffffu) & ~uint64_t {0xfffffu};
+	const auto     whole = Describe(fixture, fixture.Resolve(at, 0));
+	Check(static_cast<bool>(whole.id), "a texture for GPU-modified page tracking binds");
+	if (!whole.id) return;
+	auto&          textures      = fixture.renderer.GetTextureCache();
+	const auto     data          = textures.GetImage(whole.id).info.data;
+	const uint64_t neighbor_page = (data.End() + 4095u) & ~uint64_t {4095u};
+	const uint64_t last_page     = (data.End() - 1u) & ~uint64_t {4095u};
+	Check((neighbor_page >> 20u) == (data.address >> 20u) && neighbor_page + 4096u <= region + RegionSize,
+	      "the test image shares a 1 MiB page with a neighbouring 4 KiB page");
+
+	struct GpuResourcesScope {
+		explicit GpuResourcesScope(RenderContext& renderer) { Libs::LibKernel::Memory::InstallGpuResources(&renderer); }
+		~GpuResourcesScope() { Libs::LibKernel::Memory::InstallGpuResources(nullptr); }
+	} const scope(fixture.renderer);
+
+	Check(textures.MayHoldImages(data.address, 4096u) && textures.MayHoldImages(neighbor_page, 4096u),
+	      "the 1 MiB registered page table covers both the image and its neighbour");
+	Check(!textures.MayHoldGpuModifiedImages(data.address, 4096u) &&
+	          !textures.MayHoldGpuModifiedImages(neighbor_page, 4096u),
+	      "a read-only registered image leaves its 4 KiB GPU-modified page counts empty");
+	Check(Libs::LibKernel::Memory::FindAheadAroundBackingPage(data.address) != nullptr &&
+	          Libs::LibKernel::Memory::FindAheadAroundBackingPage(neighbor_page) != nullptr,
+	      "ahead reads allow both the read-only image page and neighbour page");
+
+	textures.MarkGpuWritten(whole.id);
+	Check(textures.MayHoldGpuModifiedImages(data.address, 4096u) &&
+	          textures.MayHoldGpuModifiedImages(last_page, 4096u) &&
+	          !textures.MayHoldGpuModifiedImages(neighbor_page, 4096u),
+	      "marking an image GPU-written lights only its own 4 KiB pages");
+	Check(Libs::LibKernel::Memory::FindAheadAroundBackingPage(data.address) == nullptr &&
+	          Libs::LibKernel::Memory::FindAheadAroundBackingPage(neighbor_page) != nullptr,
+	      "ahead reads skip only the GPU-modified image pages within the 1 MiB bucket");
+
+	(void)textures.InvalidateMemory(data.address, 4096u);
+	Check(!textures.MayHoldGpuModifiedImages(data.address, 4096u) &&
+	          Libs::LibKernel::Memory::FindAheadAroundBackingPage(data.address) != nullptr,
+	      "CPU invalidation clears the GPU-modified 4 KiB image page state");
+
+	textures.MarkGpuWritten(whole.id);
+	Check(textures.MayHoldGpuModifiedImages(data.address, 4096u),
+	      "a subsequent GPU write re-arms the 4 KiB GPU-modified image pages");
+	textures.InvalidateMemoryFromGPU(data.address, data.size);
+	Check(!textures.MayHoldGpuModifiedImages(data.address, 4096u),
+	      "GPU buffer invalidation clears the 4 KiB GPU-modified image pages");
+
+	textures.MarkGpuWritten(whole.id);
+	Check(textures.MayHoldGpuModifiedImages(data.address, 4096u),
+	      "re-marking GPU-written arms the 4 KiB pages before unmap");
+	textures.UnmapMemory(at, 0x100000u);
+	Check(!textures.MayHoldGpuModifiedImages(data.address, 4096u),
+	      "unmapping frees the image and clears its 4 KiB GPU-modified page counts");
+}
+
 int Replay() {
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -232,6 +289,7 @@ int Replay() {
 	{
 		Fixture fixture(gpu.graphics, base, bytes - (base - mapped));
 		Trims(fixture, enabled);
+		TracksGpuModifiedImagePages(fixture);
 		if (enabled) {
 			ReusesCoarserCut(fixture);
 			CutsAtTheNearestMatchingLevel(fixture);

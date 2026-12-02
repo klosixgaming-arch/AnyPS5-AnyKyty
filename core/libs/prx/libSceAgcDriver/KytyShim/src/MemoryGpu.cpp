@@ -233,7 +233,7 @@ const uint8_t* FindAheadAroundBackingPage(uint64_t vaddr) {
 	constexpr uint64_t PageSize = 4096;
 	const auto         page     = vaddr & ~(PageSize - 1);
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(page, PageSize)) return nullptr;
-	if (GetGpuResources().GetTextureCache().MayHoldImages(page, PageSize)) {
+	if (GetGpuResources().GetTextureCache().MayHoldGpuModifiedImages(page, PageSize)) {
 		g_ahead_around.image_page.fetch_add(1, std::memory_order_relaxed);
 		return nullptr;
 	}

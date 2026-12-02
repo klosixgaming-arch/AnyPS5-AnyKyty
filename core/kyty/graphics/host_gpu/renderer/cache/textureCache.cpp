@@ -536,6 +536,111 @@ bool TextureCache::MayHoldImages(uint64_t address, uint64_t size) const noexcept
 	       m_registered_pages.Any(pages.first, pages.last_exclusive);
 }
 
+TextureCache::GpuModifiedPageCounts::~GpuModifiedPageCounts() {
+	static_assert((uint64_t {1} << kPageBits) == TRACKER_PAGE_SIZE);
+	for (auto& mid_slot: m_root) {
+		auto* mid = mid_slot.load(std::memory_order_relaxed);
+		if (mid == nullptr) {
+			continue;
+		}
+		for (auto& leaf_slot: *mid) {
+			delete leaf_slot.load(std::memory_order_relaxed);
+		}
+		delete mid;
+	}
+}
+
+void TextureCache::GpuModifiedPageCounts::AddRange(uint64_t address, uint64_t size, int32_t delta) {
+	uint64_t first          = 0;
+	uint64_t last_exclusive = 0;
+	if (!TryGetPageRange(address, size, first, last_exclusive) || delta == 0) {
+		return;
+	}
+	const auto step = static_cast<uint32_t>(delta);
+	for (uint64_t page = first; page < last_exclusive;) {
+		const size_t root_index = static_cast<size_t>(page >> (kMidBits + kLeafBits));
+		auto&        mid_slot   = m_root[root_index];
+		auto*        mid        = mid_slot.load(std::memory_order_relaxed);
+		if (mid == nullptr) {
+			mid = new Mid {};
+			mid_slot.store(mid, std::memory_order_release);
+		}
+		const size_t mid_index = static_cast<size_t>((page >> kLeafBits) & (kMidSize - 1));
+		auto&        leaf_slot = (*mid)[mid_index];
+		auto*        leaf      = leaf_slot.load(std::memory_order_relaxed);
+		if (leaf == nullptr) {
+			leaf = new Leaf {};
+			leaf_slot.store(leaf, std::memory_order_release);
+		}
+		const size_t   leaf_start = static_cast<size_t>(page & (kLeafSize - 1));
+		const uint64_t leaf_base  = page & ~uint64_t {kLeafSize - 1};
+		const size_t   leaf_end =
+		    static_cast<size_t>(std::min<uint64_t>(last_exclusive - leaf_base, kLeafSize));
+		for (size_t i = leaf_start; i < leaf_end; ++i) {
+			auto& cell = (*leaf)[i];
+			cell.store(cell.load(std::memory_order_relaxed) + step, std::memory_order_release);
+		}
+		page = leaf_base + leaf_end;
+	}
+}
+
+bool TextureCache::GpuModifiedPageCounts::Any(uint64_t first,
+                                              uint64_t last_exclusive) const noexcept {
+	for (uint64_t page = first; page < last_exclusive;) {
+		const size_t root_index = static_cast<size_t>(page >> (kMidBits + kLeafBits));
+		const auto*  mid        = m_root[root_index].load(std::memory_order_acquire);
+		if (mid == nullptr) {
+			const uint64_t next = (page & ~(uint64_t {kMidPages} - 1)) + kMidPages;
+			if (next <= page || next >= last_exclusive) {
+				break;
+			}
+			page = next;
+			continue;
+		}
+		const size_t mid_index = static_cast<size_t>((page >> kLeafBits) & (kMidSize - 1));
+		const auto*  leaf      = (*mid)[mid_index].load(std::memory_order_acquire);
+		if (leaf == nullptr) {
+			const uint64_t next = (page & ~(uint64_t {kLeafSize} - 1)) + kLeafSize;
+			if (next <= page || next >= last_exclusive) {
+				break;
+			}
+			page = next;
+			continue;
+		}
+		if ((*leaf)[static_cast<size_t>(page & (kLeafSize - 1))].load(std::memory_order_acquire) !=
+		    0) {
+			return true;
+		}
+		++page;
+	}
+	return false;
+}
+
+bool TextureCache::MayHoldGpuModifiedImages(uint64_t address, uint64_t size) const noexcept {
+	uint64_t first          = 0;
+	uint64_t last_exclusive = 0;
+	return !GpuModifiedPageCounts::TryGetPageRange(address, size, first, last_exclusive) ||
+	       m_gpu_modified_pages.Any(first, last_exclusive);
+}
+
+void TextureCache::SyncGpuModifiedPages(Image& image) {
+	const GuestRange want = (image.registered && !image.depth_id && image.IsGpuModified() &&
+	                         !image.IsDefinitelyCpuDirty())
+	                            ? image.info.data
+	                            : GuestRange {};
+	if (image.gpu_modified_pages_range == want) {
+		return;
+	}
+	if (!image.gpu_modified_pages_range.Empty()) {
+		m_gpu_modified_pages.AddRange(image.gpu_modified_pages_range.address,
+		                              image.gpu_modified_pages_range.size, -1);
+	}
+	if (!want.Empty()) {
+		m_gpu_modified_pages.AddRange(want.address, want.size, 1);
+	}
+	image.gpu_modified_pages_range = want;
+}
+
 bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc) {
 	Common::ScopedLock lock {m_lock};
 	if (m_scheduler.Current().IsInvalid() || desc.type != BindingType::Texture ||
@@ -967,6 +1072,7 @@ void TextureCache::RegisterImage(ImageId id) {
 		m_registered_pages.Add(page, 1);
 	});
 	image.registered = true;
+	SyncGpuModifiedPages(image);
 	++image.registrations;
 	if (PartialDirtyCandidate(image)) {
 		image.partial_candidate = true;
@@ -1007,6 +1113,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 	m_lru_cache.Free(image.lru_id);
 	m_total_used_memory -= std::min(m_total_used_memory, image.AccountedSize());
 	image.registered = false;
+	SyncGpuModifiedPages(image);
 	const auto epoch = ++m_image_set_epoch;
 	m_image_set_changes[epoch % ImageSetChangeHistory] = {image.info.data.address,
 	                                                      image.info.data.size};
@@ -1152,6 +1259,7 @@ void TextureCache::FreeImage(ImageId id) {
 		}
 	}
 	image.ClearGpuModified();
+	SyncGpuModifiedPages(image);
 	DeleteImage(id);
 }
 
@@ -1687,6 +1795,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
 	destination.RefreshComplete();
+	SyncGpuModifiedPages(destination);
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
 			destination.MarkBufferModified();
@@ -1736,6 +1845,7 @@ void TextureCache::FinishReplacementCopy(Image& destination, ImageId source_id) 
 	}
 	const uint64_t own = destination.IsGpuModified() ? destination.gpu_write_sequence : 0;
 	destination.MarkGpuModified();
+	SyncGpuModifiedPages(destination);
 	destination.gpu_write_sequence = std::max(own, source.gpu_write_sequence);
 	if (source.readback_begin != 0 || m_download_images.contains(source_id)) {
 		(void)DownloadImageMemory(source_id);
@@ -1984,6 +2094,7 @@ bool Publish(TextureCache& cache, Image& image) {
 	    cache.m_buffer_cache.ObtainRange(image.info.data.address, image.info.data.size, true);
 	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
 	image.ClearGpuModified();
+	cache.SyncGpuModifiedPages(image);
 	image.MarkBufferModified();
 	return true;
 }
@@ -2268,6 +2379,7 @@ void TextureCache::InitializeImage(ImageId id) {
 	TrackImage(id);
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
 		image.RefreshComplete();
+		SyncGpuModifiedPages(image);
 		return;
 	}
 	if (image.info.samples > 1) {
@@ -2277,10 +2389,12 @@ void TextureCache::InitializeImage(ImageId id) {
 	if (upload && !image.IsBufferModified() && image.write_count == 0 && !image.depth_id &&
 	    IsTargetImage(image) && WasDiscardedTarget(image)) {
 		image.RefreshComplete();
+		SyncGpuModifiedPages(image);
 		return;
 	}
 	if (upload && image.IsPartiallyCpuDirty() && UploadImageLayers(image)) {
 		image.RefreshComplete();
+		SyncGpuModifiedPages(image);
 		return;
 	}
 	if (upload) {
@@ -2293,6 +2407,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		image.ClearBufferModified();
 	}
 	image.RefreshComplete();
+	SyncGpuModifiedPages(image);
 }
 
 bool TextureCache::UploadImageLayers(Image& image) {
@@ -3017,6 +3132,7 @@ void TextureCache::RefreshImage(ImageId id) {
 	TrackImage(id);
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
+		SyncGpuModifiedPages(image);
 	}
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
@@ -3095,6 +3211,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		record.depth_id             = depth_id;
 		record.stencil_subresources = depth.stencil_subresources;
 		record.StateChanged();
+		SyncGpuModifiedPages(record);
 		if (adopted && !carried) {
 			record.MarkCpuDirty();
 			RefreshImage(association);
@@ -3235,6 +3352,7 @@ void TextureCache::ParkImage(ImageId id) {
 		NoteDiscardedTarget(id, image);
 	}
 	image.ClearGpuModified();
+	SyncGpuModifiedPages(image);
 	DisarmLazyReadback(image);
 	ReleaseDepthCopies(id);
 	ReleaseDepthFeedbackCopy(id);
@@ -4074,6 +4192,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
+	SyncGpuModifiedPages(image);
 	image.gpu_write_sequence =
 	    Image::gpu_write_sequences.fetch_add(1u, std::memory_order_relaxed) + 1u;
 	DropPendingMetaClears(image.info.data.address, image.info.data.size);
@@ -4756,6 +4875,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 			return;
 		}
 		image.ClearGpuModified();
+		SyncGpuModifiedPages(image);
 		image.MarkBufferModified();
 	});
 }
@@ -4961,6 +5081,7 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
 				continue;
 			}
 			owner.MarkCpuDirty();
+			SyncGpuModifiedPages(owner);
 			UntrackImage(id);
 			continue;
 		}
@@ -5457,6 +5578,7 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 			continue;
 		}
 		owner.MarkCpuDirty();
+		SyncGpuModifiedPages(owner);
 		UntrackImage(id);
 	}
 }
