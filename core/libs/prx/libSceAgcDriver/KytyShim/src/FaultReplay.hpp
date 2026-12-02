@@ -58,6 +58,7 @@ struct Operand {
     std::int64_t  disp  = 0;
     int           reg   = -1;
     int           vvvv  = -1;
+    std::uint8_t  width = static_cast<std::uint8_t>(Span);
 };
 
 struct Slot {
@@ -208,6 +209,128 @@ inline bool ClassifyVex(std::uint32_t map, std::uint8_t op, std::uint32_t reg, R
     return false;
 }
 
+inline std::uint8_t GpWidth(bool rex_w, const Prefixes& prefixes) {
+    return rex_w ? 8 : (prefixes.operand16 ? 2 : 4);
+}
+
+inline std::uint8_t WidthOneByte(std::uint8_t op, std::uint32_t reg, const Prefixes& prefixes, bool rex_w) {
+    if (op < 0x40) return (op & 1u) == 0 ? 1 : GpWidth(rex_w, prefixes);
+    switch (op) {
+        case 0x63: return prefixes.operand16 && !rex_w ? 2 : 4;
+        case 0x69:
+        case 0x6B:
+        case 0x81:
+        case 0x83:
+        case 0x85:
+        case 0x8B:
+        case 0xF7: return GpWidth(rex_w, prefixes);
+        case 0x80:
+        case 0x82:
+        case 0x84:
+        case 0x8A:
+        case 0xF6: return 1;
+        case 0xFF: return (reg == 2 || reg == 4 || reg == 6) && !prefixes.operand16 ? 8 : static_cast<std::uint8_t>(Span);
+        default: return static_cast<std::uint8_t>(Span);
+    }
+}
+
+inline std::uint8_t WidthTwoByte(std::uint8_t op, std::uint32_t reg, const Prefixes& prefixes, bool rex_w) {
+    if (op >= 0x40 && op <= 0x4F) return GpWidth(rex_w, prefixes);
+    if (op == 0xB6 || op == 0xBE) return 1;
+    if (op == 0xB7 || op == 0xBF) return 2;
+    if (op == 0xAF || op == 0xB8 || op == 0xBC || op == 0xBD) return GpWidth(rex_w, prefixes);
+    if (op == 0xAE) return reg == 2 ? 4 : static_cast<std::uint8_t>(Span);
+    if (prefixes.rep && prefixes.repne) return static_cast<std::uint8_t>(Span);
+    switch (op) {
+        case 0x10:
+        case 0x51:
+        case 0x52:
+        case 0x53:
+        case 0x58:
+        case 0x59:
+        case 0x5C:
+        case 0x5D:
+        case 0x5E:
+        case 0x5F:
+        case 0xC2: return prefixes.rep ? 4 : (prefixes.repne ? 8 : 16);
+        case 0x12: return prefixes.rep ? 16 : 8;
+        case 0x16: return prefixes.rep ? 16 : (prefixes.repne ? static_cast<std::uint8_t>(Span) : 8);
+        case 0x28:
+        case 0x54:
+        case 0x55:
+        case 0x56:
+        case 0x57: return !prefixes.rep && !prefixes.repne ? 16 : static_cast<std::uint8_t>(Span);
+        case 0x2C:
+        case 0x2D: return prefixes.rep ? 4 : (prefixes.repne ? 8 : static_cast<std::uint8_t>(Span));
+        case 0x2E:
+        case 0x2F: return (prefixes.rep || prefixes.repne) ? static_cast<std::uint8_t>(Span) : (prefixes.operand16 ? 8 : 4);
+        case 0x5B: return !prefixes.repne ? 16 : static_cast<std::uint8_t>(Span);
+        case 0x6E: return !prefixes.rep && !prefixes.repne ? (rex_w ? 8 : 4) : static_cast<std::uint8_t>(Span);
+        case 0x6F:
+            if (prefixes.repne) return static_cast<std::uint8_t>(Span);
+            if (prefixes.rep) return prefixes.operand16 ? static_cast<std::uint8_t>(Span) : 16;
+            return prefixes.operand16 ? 16 : 8;
+        case 0x7E: return prefixes.rep && !prefixes.operand16 ? 8 : static_cast<std::uint8_t>(Span);
+        default: return static_cast<std::uint8_t>(Span);
+    }
+}
+
+inline std::uint8_t WidthThreeByte38(std::uint8_t op, const Prefixes& prefixes, bool rex_w) {
+    if (op == 0xF0) return prefixes.repne ? 1 : (!prefixes.rep ? GpWidth(rex_w, prefixes) : static_cast<std::uint8_t>(Span));
+    if (op == 0xF1) return prefixes.repne ? GpWidth(rex_w, prefixes) : static_cast<std::uint8_t>(Span);
+    return op < 0xF0 ? 16 : static_cast<std::uint8_t>(Span);
+}
+
+inline std::uint8_t WidthVex(std::uint32_t map, std::uint8_t op, std::uint32_t reg, bool vex_w, bool vex_l, std::uint32_t vex_pp) {
+    const std::uint8_t vector = vex_l ? 32 : 16;
+    if (map == 1) {
+        switch (op) {
+            case 0x10:
+            case 0x51:
+            case 0x52:
+            case 0x53:
+            case 0x58:
+            case 0x59:
+            case 0x5C:
+            case 0x5D:
+            case 0x5E:
+            case 0x5F:
+            case 0xC2: return vex_pp == 2 ? 4 : (vex_pp == 3 ? 8 : vector);
+            case 0x12: return vex_pp == 2 ? vector : (vex_pp == 3 ? (vex_l ? 32 : 8) : 8);
+            case 0x16: return vex_pp <= 1 ? 8 : vector;
+            case 0x2C:
+            case 0x2D: return vex_pp == 2 ? 4 : (vex_pp == 3 ? 8 : vector);
+            case 0x2E:
+            case 0x2F: return vex_pp == 0 ? 4 : (vex_pp == 1 ? 8 : vector);
+            case 0x6E: return vex_pp == 1 ? (vex_w ? 8 : 4) : vector;
+            case 0x7E: return vex_pp == 2 ? 8 : vector;
+            case 0xAE: return reg == 2 || reg == 3 ? 4 : static_cast<std::uint8_t>(Span);
+            default: return vector;
+        }
+    }
+    if (map == 2) {
+        if (op == 0xF2 || op == 0xF3 || op == 0xF5 || op == 0xF7) return vex_w ? 8 : 4;
+        if (vex_pp == 1) {
+            if (!vex_w) {
+                if (op == 0x18 || op == 0x58) return 4;
+                if (op == 0x19 || op == 0x59) return 8;
+                if (op == 0x1A || op == 0x5A) return 16;
+                if (op == 0x78) return 1;
+                if (op == 0x79) return 2;
+            }
+            if (op >= 0x99 && op <= 0xBF && (op & 0x09u) == 0x09u) return vex_w ? 8 : 4;
+        }
+        return op < 0xF0 ? vector : static_cast<std::uint8_t>(Span);
+    }
+    if (map == 3) {
+        if (op == 0xF0) return vex_w ? 8 : 4;
+        if (vex_pp == 1 && op == 0x0A) return 4;
+        if (vex_pp == 1 && op == 0x0B) return 8;
+        return op < 0xF0 ? vector : static_cast<std::uint8_t>(Span);
+    }
+    return static_cast<std::uint8_t>(Span);
+}
+
 inline bool Decode(const std::uint8_t* code, Operand& out) {
     std::size_t i = 0;
     Prefixes    prefixes;
@@ -231,27 +354,34 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
     }
     if (i >= 14) return false;
     bool rex   = false;
+    bool rex_w = false;
     bool rex_r = false;
     bool rex_x = false;
     bool rex_b = false;
     if ((code[i] & 0xF0u) == 0x40u) {
         rex   = true;
+        rex_w = (code[i] & 8u) != 0;
         rex_r = (code[i] & 4u) != 0;
         rex_x = (code[i] & 2u) != 0;
         rex_b = (code[i] & 1u) != 0;
         i++;
     }
-    const auto    b         = code[i];
-    bool          vex       = false;
-    std::uint32_t map       = 0;
-    std::uint8_t  opcode    = 0;
-    std::uint32_t vvvv      = 0;
+    const auto    b      = code[i];
+    bool          vex    = false;
+    bool          vex_w  = false;
+    bool          vex_l  = false;
+    std::uint32_t vex_pp = 0;
+    std::uint32_t map    = 0;
+    std::uint8_t  opcode = 0;
+    std::uint32_t vvvv   = 0;
     if (b == 0xC5) {
         if (rex) return false;
         vex    = true;
         map    = 1;
         rex_r  = (code[i + 1] & 0x80u) == 0;
         vvvv   = (~code[i + 1] >> 3u) & 0xFu;
+        vex_l  = (code[i + 1] & 4u) != 0;
+        vex_pp = code[i + 1] & 3u;
         opcode = code[i + 2];
         i += 3;
     } else if (b == 0xC4) {
@@ -261,7 +391,10 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
         rex_x  = (code[i + 1] & 0x40u) == 0;
         rex_b  = (code[i + 1] & 0x20u) == 0;
         map    = code[i + 1] & 0x1Fu;
+        vex_w  = (code[i + 2] & 0x80u) != 0;
         vvvv   = (~code[i + 2] >> 3u) & 0xFu;
+        vex_l  = (code[i + 2] & 4u) != 0;
+        vex_pp = code[i + 2] & 3u;
         opcode = code[i + 3];
         i += 4;
     } else if (b == 0x62 || b == 0x8D) {
@@ -289,23 +422,30 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
     const auto  rm        = byte & 7u;
     const auto  reg_field = (byte >> 3u) & 7u;
     if (mod == 3) return false;
-    RegisterUse use       = RegisterUse::None;
-    bool        byte_reg  = false;
-    bool        vvvv_read = false;
-    bool        known     = false;
+    RegisterUse  use       = RegisterUse::None;
+    bool         byte_reg  = false;
+    bool         vvvv_read = false;
+    bool         known     = false;
+    std::uint8_t width     = static_cast<std::uint8_t>(Span);
     if (vex) {
         known = ClassifyVex(map, opcode, reg_field, use, vvvv_read);
+        width = WidthVex(map, opcode, reg_field, vex_w, vex_l, vex_pp);
     } else if (map == 0) {
         known = ClassifyOneByte(opcode, reg_field, prefixes, use, byte_reg);
+        width = WidthOneByte(opcode, reg_field, prefixes, rex_w);
     } else if (map == 1) {
         known = ClassifyTwoByte(opcode, reg_field, prefixes, use);
+        width = WidthTwoByte(opcode, reg_field, prefixes, rex_w);
     } else if (map == 2) {
         known = ClassifyThreeByte38(opcode, prefixes, use);
+        width = WidthThreeByte38(opcode, prefixes, rex_w);
     } else {
         known = opcode != 0x60 && opcode != 0x61 && opcode < 0xF0;
+        width = 16;
     }
     if (!known) return false;
     out = {};
+    out.width = width;
     if (use == RegisterUse::Read) {
         out.reg = byte_reg && !rex && reg_field >= 4 ? static_cast<int>(reg_field - 4) : static_cast<int>(reg_field | (rex_r ? 8u : 0u));
     }
@@ -456,10 +596,11 @@ bool Start(Context& context, std::uint64_t address, Replayable&& replayable, Bac
         g_broken.store(true, std::memory_order_relaxed);
         return true;
     }
-    const auto* code = reinterpret_cast<const std::uint8_t*>(rip);
-    const auto span = plain_load ? PlainLoadSize(code) : Span;
-    Operand operand;
-    if (span == 0 || !Decode(code, operand)) return false;
+    const auto* code       = reinterpret_cast<const std::uint8_t*>(rip);
+    const auto  plain_span = plain_load ? PlainLoadSize(code) : 0;
+    Operand     operand;
+    if ((plain_load && plain_span == 0) || !Decode(code, operand)) return false;
+    const auto  span = plain_load ? plain_span : operand.width;
     const auto value = [&](int reg) { return *Register(context, reg); };
     const auto ea    = (operand.base >= 0 ? value(operand.base) : 0) + (operand.index >= 0 ? value(operand.index) << operand.scale : 0) +
                     static_cast<std::uint64_t>(operand.disp);
