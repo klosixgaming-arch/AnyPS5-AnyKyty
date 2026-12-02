@@ -36,10 +36,32 @@ class Shader;
 }
 
 struct GraphicContext;
-struct DrawCallInfo;
 struct DrawEmitInfo;
-struct DrawIndexBufferSource;
 struct DynamicState;
+
+struct DrawCallInfo {
+	bool     indexed        = true;
+	uint32_t index_count    = 0;
+	uint32_t instance_count = 0;
+
+	[[nodiscard]] const char* Name() const { return indexed ? "DrawIndex" : "DrawIndexAuto"; }
+};
+
+struct DrawIndexBufferSource {
+	uint64_t    address            = 0;
+	const void* host_data          = nullptr;
+	uint64_t    size               = 0;
+	uint32_t    guest_element_size = 0;
+};
+
+struct PreparedVertexBuffers {
+	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
+
+	std::array<vk::Buffer, MaxBuffers>     buffers;
+	std::array<vk::DeviceSize, MaxBuffers> offsets;
+	std::array<vk::DeviceSize, MaxBuffers> sizes;
+	uint32_t                               count = 0;
+};
 class RenderContext;
 class CommandScheduler;
 struct RenderExecutorTestAccess;
@@ -232,6 +254,15 @@ public:
 	void DispatchIndirectThreads(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                             bool async_compute);
 	void ReportThin();
+	static void UpdateGraphicsDynamicStateValues(const CommandBuffer& buffer, DynamicState& dynamic_state,
+	                                             bool indexed_viewports, const RenderDepthInfo& depth,
+	                                             const RenderState& rendering);
+	static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
+	                               const DrawCallInfo& draw, int32_t vertex_offset, uint32_t first_instance);
+	struct BoundBufferSpec;
+	struct BoundImageSpec;
+	struct BoundSetSpec;
+	struct BoundDrawEntry;
 	class ThinOperation {
 	public:
 		ThinOperation(RenderExecutor& executor, Thin::OperationKind kind);
@@ -242,14 +273,18 @@ public:
 		friend class RenderExecutor;
 		RenderExecutor&       m_executor;
 		ThinOperation*        m_outer = nullptr;
-		Thin::DispatchKey     m_key;
+		Thin::DispatchKey      m_key;
 		Thin::BoundDispatchKey m_bound_key;
-		Thin::RefusalMask     m_refusals = Thin::Bit(Thin::Refusal::Unresolved);
-		Thin::OperationKind   m_kind;
-		bool                  m_learning       = false;
-		bool                  m_learning_bound = false;
-		bool                  m_served         = false;
-		uint64_t              m_begin          = 0;
+		Thin::BoundDrawKey     m_draw_key;
+		Thin::ResolvedDrawKey  m_resolved_draw_key;
+		Thin::RefusalMask      m_refusals = Thin::Bit(Thin::Refusal::Unresolved);
+		Thin::OperationKind    m_kind;
+		bool                   m_learning               = false;
+		bool                   m_learning_bound         = false;
+		bool                   m_learning_bound_draw    = false;
+		bool                   m_learning_resolved_draw = false;
+		bool                   m_served                 = false;
+		uint64_t               m_begin                  = 0;
 	};
 	RayTracingCheck& RtCheck();
 	WaveSplitCheck&  SplitCheck();
@@ -991,6 +1026,71 @@ private:
 	void NoteThinRefused(Thin::Refusal refusal, bool remember);
 	void ClassifyThinDraw(std::span<PreparedBindings* const> stages, const PipelineCache::Pipeline& pipeline,
 	                      Thin::RefusalMask draw_refusals);
+	[[nodiscard]] bool TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
+	                               const DrawIndexBufferSource& index_source, DrawOffsetSource offset_source,
+	                               int32_t base_vertex, uint32_t first_instance, bool primitive_restart_enable);
+	[[nodiscard]] bool TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
+	                                       const DrawRenderState& state, const DrawIndexBufferSource& index_source,
+	                                       DrawOffsetSource offset_source, int32_t base_vertex,
+	                                       uint32_t first_instance, bool primitive_restart_enable);
+	void LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw, const DrawRenderState& state,
+	                   const DrawIndexBufferSource& index_source, std::span<PreparedBindings* const> stages,
+	                   PipelineCache::Pipeline& pipeline, const PreparedVertexBuffers& vertex_bindings,
+	                   const RenderState& rendering, vk::ImageAspectFlags feedback_aspects,
+	                   vk::PipelineStageFlags shader_write_stages, Thin::RefusalMask draw_refusals);
+	[[nodiscard]] bool VertexBuffersMayReadOcclusion(const ShaderVertexInputInfo& vs_input_info) const;
+	static void AcquireDrawVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
+	                                     PreparedVertexBuffers& prepared);
+	void ResolveDrawTargets(CommandBuffer& buffer, uint32_t mrt_mask, bool capture_key);
+	[[nodiscard]] bool MatchThinTargets(const HW::Context& hw, uint32_t mrt_mask, const RenderState& rendering,
+	                                    uint32_t target_count, std::span<const uint32_t> target_images,
+	                                    bool& memo_valid);
+	[[nodiscard]] bool PrepareThinTargets(CommandBuffer& buffer, uint32_t mrt_mask, bool ps_active,
+	                                      const RenderState& learned_rendering, uint32_t target_count,
+	                                      uint32_t color_count, std::span<const uint32_t> target_images,
+	                                      std::span<const uint64_t> target_serials,
+	                                      std::span<const uint32_t> bound_image_ids, RenderState& rendering_out,
+	                                      bool& targets_acquired, bool& memo_valid);
+	void CommitThinTargets(const HW::Context& hw, uint32_t mrt_mask, const RenderState& rendering,
+	                       uint32_t target_count, std::span<const vk::ImageLayout> target_layouts,
+	                       std::span<const vk::AccessFlags2> target_access);
+	[[nodiscard]] bool CaptureThinTargets(const RenderState& rendering, uint32_t& target_count, uint32_t& color_count,
+	                                      std::span<uint32_t> target_images, std::span<uint64_t> target_serials,
+	                                      std::span<uint32_t> target_versions,
+	                                      std::span<vk::ImageLayout> target_layouts,
+	                                      std::span<vk::AccessFlags2> target_access);
+	[[nodiscard]] bool ValidateBoundImages(std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch,
+	                                         bool check_view);
+	[[nodiscard]] bool ValidateBoundStageResources(GuestReadLog& reads, const std::vector<BoundBufferSpec>& buffers,
+	                                               std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch);
+	void EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vector<BoundImageSpec>& images,
+	                                uint64_t& touched_tick);
+	[[nodiscard]] bool CaptureStageResources(const PreparedBindings& bindings,
+	                                         std::vector<BoundBufferSpec>& buffers_out,
+	                                         std::vector<BoundImageSpec>& images_out,
+	                                         std::vector<uint32_t>& shader_data_out,
+	                                         std::vector<vk::DescriptorBufferInfo>& resolved_buffers_out,
+	                                         std::vector<vk::DescriptorBufferInfo>& resolved_uniforms_out,
+	                                         bool allow_stream_remap);
+	[[nodiscard]] bool AppendStageToSet(const PreparedBindings& bindings, uint32_t stage_slot,
+	                                    std::span<const vk::DescriptorBufferInfo> resolved_buffers,
+	                                    std::span<const vk::DescriptorBufferInfo> resolved_uniforms,
+	                                    std::span<const uint32_t> resolved_shader_data, BoundSetSpec& set);
+	void CommitBoundSet(
+	    CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout, const BoundSetSpec& set,
+	    const std::array<std::span<const uint32_t>, 2>&                 stage_shader_data,
+	    const std::array<std::span<const uint32_t>, 2>&                 stage_srt_overrides     = {},
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_buffer_overrides  = {},
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_uniform_overrides = {});
+	void CommitThinDraw(
+	    CommandBuffer& buffer, BoundDrawEntry& bound, const RenderState& rendering, bool targets_acquired,
+	    const DrawCallInfo& draw, const PreparedVertexBuffers& vertex_bindings, vk::Buffer index_vk_buffer,
+	    vk::DeviceSize index_offset, vk::IndexType index_type,
+	    const std::array<std::span<const uint32_t>, 2>&                 stage_data_spans,
+	    const std::array<std::span<const uint32_t>, 2>&                 stage_srt_overrides,
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_buffer_overrides,
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_uniform_overrides, int32_t vertex_offset,
+	    uint32_t emit_instance);
 	std::unique_ptr<NativeXprCache, void (*)(NativeXprCache*)> m_native_xpr {nullptr, nullptr};
 	struct TableXpr;
 	struct TablePair;

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/thinExecute.h"
+#include "graphics/host_gpu/renderer/render.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -582,6 +583,144 @@ void BoundDispatch() {
 	Check(!Thin::MakeBoundPushData(program, one_word, push_plan), "bound push checks shader data length");
 }
 
+void BoundDraw() {
+	HW::Shader sh;
+	sh.SetEsShaderBase(0x100000);
+	sh.SetGsShaderBase(0x200000);
+	sh.SetGsUserDataAddress(0, 0x300000);
+	sh.SetGsShaderResource2({.user_sgpr = 4});
+	sh.SetGsUserSgpr(0, 1u);
+	sh.SetGsUserSgpr(1, 2u);
+	sh.SetGsUserSgpr(2, 3u);
+	sh.SetGsUserSgpr(3, 4u);
+	sh.SetPsShaderBase(0x400000);
+	sh.SetPsShaderResource2({.user_sgpr = 2});
+	sh.SetPsUserSgpr(0, 5u);
+	sh.SetPsUserSgpr(1, 6u);
+
+	const uint32_t draw_state   = static_cast<uint32_t>(DrawOffsetSource::DrawState);
+	const uint32_t indirect_arg = static_cast<uint32_t>(DrawOffsetSource::IndirectArgs);
+	const auto base = Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, true, 4, false, draw_state);
+	Check(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, true, 4, false, draw_state),
+	      "bound draw key is deterministic");
+	Check(Thin::BoundDrawKeyHash {}(base) ==
+	          Thin::BoundDrawKeyHash {}(
+	              Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, true, 4, false, draw_state)),
+	      "bound draw key hash is deterministic");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 8, 0x1111, 0x2222, 4, true, 4, false, draw_state)),
+	      "bound draw key tracks map generation");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1112, 0x2222, 4, true, 4, false, draw_state)),
+	      "bound draw key tracks context key");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2223, 4, true, 4, false, draw_state)),
+	      "bound draw key tracks user config key");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 5, true, 4, false, draw_state)),
+	      "bound draw key tracks prim type");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, false, 0, false, draw_state)),
+	      "bound draw key tracks indexed flag");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, true, 2, false, draw_state)),
+	      "bound draw key tracks index element size");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, true, 4, true, draw_state)),
+	      "bound draw key tracks primitive restart");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, true, 4, false, indirect_arg)),
+	      "bound draw key tracks offset source");
+	{
+		auto changed = sh;
+		changed.SetPsUserSgpr(1, 99u);
+		Check(!(base ==
+		        Thin::MakeBoundDrawKey(changed, 7, 0x1111, 0x2222, 4, true, 4, false, draw_state)),
+		      "bound draw key tracks PS user SGPRs");
+	}
+	{
+		auto changed = sh;
+		changed.SetGsUserSgpr(3, 99u);
+		Check(!(base ==
+		        Thin::MakeBoundDrawKey(changed, 7, 0x1111, 0x2222, 4, true, 4, false, draw_state)),
+		      "bound draw key tracks GS user SGPRs");
+	}
+
+	auto eligible                      = Ready();
+	eligible.push_layout               = false;
+	eligible.buffers                   = true;
+	eligible.flattened_srt             = true;
+	eligible.images                    = true;
+	eligible.samplers                  = true;
+	eligible.specialization_reads      = true;
+	eligible.descriptor_specialization = true;
+	eligible.descriptor_mask           = (uint64_t {1} << static_cast<uint32_t>(BindingKind::Buffers)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::UniformBuffers)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::FlattenedSrt)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::Samplers)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::ShaderData)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::MipStats)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::FaultBuffer)) |
+	                                     (uint64_t {1} << IR::FirstImageBinding);
+	Check(Thin::CanServeBoundDraw(eligible), "CPU draw with ShaderData, MipStats, and read-only FaultBuffer is eligible");
+
+	const auto reject = [&](auto change, const char* what) {
+		auto copy = eligible;
+		change(copy);
+		Check(!Thin::CanServeBoundDraw(copy), std::string("bound draw rejects ") + what);
+	};
+	reject([](auto& f) { f.pipeline_ready = false; }, "missing pipeline");
+	reject([](auto& f) { f.memory_access = true; }, "memory access");
+	reject([](auto& f) { f.gpu_flat_loads = true; }, "GPU flat loads");
+	reject([](auto& f) { f.image_tables = true; }, "image tables");
+	reject([](auto& f) { f.image_heap = true; }, "image heap");
+	reject([](auto& f) { f.indirect_args_on_cpu = true; }, "indirect args");
+	reject([](auto& f) { f.lds_storage = true; }, "LDS storage");
+	reject([](auto& f) { f.gds = true; }, "GDS");
+	reject([](auto& f) { f.ray_tracing = true; }, "ray tracing");
+	reject([](auto& f) { f.write_targets = true; }, "write targets");
+	reject([](auto& f) { f.uniform_fill = true; }, "uniform fill");
+	reject([](auto& f) { f.consumed_on_cpu = true; }, "CPU consumed");
+	reject([](auto& f) { f.ordered_append = true; }, "ordered append");
+	reject([](auto& f) { f.checked = true; }, "checks");
+	reject([](auto& f) { f.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::SharedMemory); },
+	       "shared memory descriptor");
+
+	auto push_prog = Program({.base = 0, .registers = {0, 1}, .buffers = 1, .extra = 4, .start = IR::PushData::VertexWindow});
+	std::vector<uint32_t> push_words(push_prog.bindings.ShaderDataDwords(), 0x55u);
+	Thin::BoundDrawStagePush stage_push;
+	Check(Thin::MakeBoundDrawStagePush(push_prog, push_words, stage_push) && !stage_push.uses_shader_data_buffer &&
+	          stage_push.start == IR::PushData::MeshDrawDwordCount && stage_push.clip_plane_dwords == 4u &&
+	          stage_push.clip_plane_dword == push_prog.bindings.ClipPlaneDword(),
+	      "bound draw stage push accepts push data with clip planes");
+
+	auto buf_prog = Program({.base = 0, .registers = {0, 1}, .buffers = 1, .extra = 2});
+	buf_prog.bindings.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::ShaderData);
+	buf_prog.bindings.push_data_start_dword = IR::PushData::NoStart;
+	std::vector<uint32_t> buf_words(buf_prog.bindings.ShaderDataDwords(), 0x77u);
+	Check(Thin::MakeBoundDrawStagePush(buf_prog, buf_words, stage_push) && stage_push.uses_shader_data_buffer &&
+	          stage_push.clip_plane_dwords == 2u && stage_push.shader_data == buf_words,
+	      "bound draw stage push accepts ShaderData buffer with clip planes");
+
+	const auto bad_ray_draw = Program({.base = 0, .registers = {0}, .ray_query = true});
+	std::vector<uint32_t> ray_words_draw(bad_ray_draw.bindings.ShaderDataDwords(), 0u);
+	Check(!Thin::MakeBoundDrawStagePush(bad_ray_draw, ray_words_draw, stage_push),
+	      "bound draw stage push rejects ray query");
+
+	const auto rbase =
+	    Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3333, 4, true, 4, false, draw_state, true);
+	Check(rbase == Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3333, 4, true, 4, false, draw_state, true),
+	      "resolved draw key is deterministic");
+	Check(Thin::ResolvedDrawKeyHash {}(rbase) ==
+	          Thin::ResolvedDrawKeyHash {}(
+	              Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3333, 4, true, 4, false, draw_state, true)),
+	      "resolved draw key hash is deterministic");
+	Check(!(rbase == Thin::MakeResolvedDrawKey(0x9998, 0x1111, 0x2222, 0x3333, 4, true, 4, false, draw_state, true)),
+	      "resolved draw key tracks resource key");
+	Check(!(rbase == Thin::MakeResolvedDrawKey(0x9999, 0x1112, 0x2222, 0x3333, 4, true, 4, false, draw_state, true)),
+	      "resolved draw key tracks context key");
+	Check(!(rbase == Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2223, 0x3333, 4, true, 4, false, draw_state, true)),
+	      "resolved draw key tracks user config key");
+	Check(!(rbase == Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3334, 4, true, 4, false, draw_state, true)),
+	      "resolved draw key tracks vertex layout hash");
+	Check(!(rbase == Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3333, 4, true, 4, false, draw_state, false)),
+	      "resolved draw key tracks PS presence");
+	Check(!(rbase == Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3333, 4, true, 2, false, indirect_arg, true)),
+	      "resolved draw key tracks draw flags");
+}
+
 }
 
 int main() {
@@ -592,6 +731,7 @@ int main() {
 	Table();
 	Counting();
 	BoundDispatch();
+	BoundDraw();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u of %u checks FAILED\n", Name, g_failures, g_checks);
 		return 1;

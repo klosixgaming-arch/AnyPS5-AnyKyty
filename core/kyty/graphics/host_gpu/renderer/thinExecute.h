@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace Libs::Graphics::Thin {
 
@@ -122,6 +123,56 @@ struct BoundDispatchKeyHash {
 	size_t operator()(const BoundDispatchKey& key) const noexcept;
 };
 
+struct BoundDrawKey {
+	uint64_t                                          map_generation           = 0;
+	uint64_t                                          context_key              = 0;
+	uint64_t                                          user_config_key          = 0;
+	uint64_t                                          es_data_addr             = 0;
+	uint64_t                                          gs_data_addr             = 0;
+	uint64_t                                          gs_user_data_addr        = 0;
+	uint64_t                                          ps_data_addr             = 0;
+	uint32_t                                          gs_rsrc1                 = 0;
+	uint32_t                                          gs_rsrc2                 = 0;
+	uint32_t                                          ps_rsrc1                 = 0;
+	uint32_t                                          ps_rsrc2                 = 0;
+	uint32_t                                          flags                    = 0;
+	uint32_t                                          gs_user_sgpr_count       = 0;
+	uint32_t                                          ps_user_sgpr_count       = 0;
+	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> gs_user_sgpr {};
+	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> ps_user_sgpr {};
+
+	bool operator==(const BoundDrawKey& other) const = default;
+};
+
+[[nodiscard]] BoundDrawKey MakeBoundDrawKey(const HW::Shader& shaders, uint64_t map_generation, uint64_t context_key,
+                                            uint64_t user_config_key, uint32_t prim_type, bool indexed,
+                                            uint32_t index_element_size, bool primitive_restart_enable,
+                                            uint32_t offset_source);
+
+struct BoundDrawKeyHash {
+	size_t operator()(const BoundDrawKey& key) const noexcept;
+};
+
+struct ResolvedDrawKey {
+	uint64_t resource_key       = 0;
+	uint64_t context_key        = 0;
+	uint64_t user_config_key    = 0;
+	uint64_t vertex_layout_hash = 0;
+	uint32_t flags              = 0;
+
+	bool operator==(const ResolvedDrawKey& other) const = default;
+};
+
+[[nodiscard]] ResolvedDrawKey MakeResolvedDrawKey(uint64_t resource_key, uint64_t context_key,
+                                                  uint64_t user_config_key, uint64_t vertex_layout_hash,
+                                                  uint32_t prim_type, bool indexed, uint32_t index_element_size,
+                                                  bool primitive_restart_enable, uint32_t offset_source,
+                                                  bool has_ps);
+
+struct ResolvedDrawKeyHash {
+	size_t operator()(const ResolvedDrawKey& key) const noexcept;
+};
+
 struct ProgramFacts {
 	uint64_t descriptor_mask      = 0;
 	bool     buffers              = false;
@@ -160,6 +211,8 @@ void NotePipeline(ProgramFacts& facts, bool pipeline, bool uses_image_heap);
 
 [[nodiscard]] bool CanServeBoundDispatch(const ProgramFacts& facts);
 
+[[nodiscard]] bool CanServeBoundDraw(const ProgramFacts& facts);
+
 struct PushPlan {
 	uint32_t                                                    start           = ShaderRecompiler::IR::PushData::NoStart;
 	uint32_t                                                    dwords          = 0;
@@ -188,6 +241,17 @@ struct BoundPushData {
 
 void PatchBoundPushThreads(const BoundPushData& plan, const uint32_t (&dispatch_threads)[3],
                            ShaderRecompiler::IR::PushData& out);
+
+struct BoundDrawStagePush {
+	uint32_t              start                   = ShaderRecompiler::IR::PushData::NoStart;
+	bool                  uses_shader_data_buffer = false;
+	uint32_t              clip_plane_dwords       = 0;
+	uint32_t              clip_plane_dword        = 0;
+	std::vector<uint32_t> shader_data;
+};
+
+[[nodiscard]] bool MakeBoundDrawStagePush(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                          std::span<const uint32_t> shader_data, BoundDrawStagePush& out);
 
 struct DispatchPlan {
 	vk::Pipeline            pipeline    = nullptr;
