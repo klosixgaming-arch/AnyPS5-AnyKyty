@@ -37,9 +37,9 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 
 namespace {
 
-constexpr size_t ChunkSize       = 32768;
+constexpr size_t ChunkSize       = 16000;
 constexpr size_t HeaderSize      = 80;
-constexpr size_t MaxCachedChunks = 2;
+constexpr size_t MaxCachedChunks = 8;
 
 struct FreeNode {
 	FreeNode* next;
@@ -64,14 +64,16 @@ struct InstSlabChunk {
 static_assert(sizeof(InstSlabChunk) <= HeaderSize);
 
 std::atomic<uint64_t> g_next_tid {1};
+std::atomic<uint64_t> g_remote_empty_gen {0};
 
 struct ThreadSlabState {
-	uint64_t       tid          = 0;
-	InstSlabChunk* partial_head = nullptr;
-	InstSlabChunk* full_head    = nullptr;
-	InstSlabChunk* empty_head   = nullptr;
-	size_t         empty_count  = 0;
-	bool           alive        = true;
+	uint64_t       tid                   = 0;
+	uint64_t       seen_remote_empty_gen = 0;
+	InstSlabChunk* partial_head          = nullptr;
+	InstSlabChunk* full_head             = nullptr;
+	InstSlabChunk* empty_head            = nullptr;
+	size_t         empty_count           = 0;
+	bool           alive                 = true;
 };
 
 constinit thread_local ThreadSlabState g_slab {};
@@ -184,30 +186,47 @@ void* AllocateInstNode(size_t size, size_t align) {
 			break;
 		}
 	}
+	if (chunk == nullptr && g_slab.empty_head != nullptr) {
+		chunk             = g_slab.empty_head;
+		g_slab.empty_head = chunk->next;
+		--g_slab.empty_count;
+		chunk->prev = nullptr;
+		chunk->next = nullptr;
+		InitializeChunk(chunk, g_slab.tid, stride, payload);
+		chunk->list_state = ChunkList::Partial;
+		LinkHead(g_slab.partial_head, chunk);
+	}
 	if (chunk == nullptr) {
-		for (auto* c = g_slab.full_head; c != nullptr; c = c->next) {
-			if (c->remaining.load(std::memory_order_acquire) == 1u) {
-				Unlink(g_slab.full_head, c);
-				InitializeChunk(c, g_slab.tid, stride, payload);
-				c->list_state = ChunkList::Partial;
-				LinkHead(g_slab.partial_head, c);
-				chunk = c;
-				break;
+		const uint64_t gen = g_remote_empty_gen.load(std::memory_order_acquire);
+		if (gen != g_slab.seen_remote_empty_gen) {
+			g_slab.seen_remote_empty_gen = gen;
+			for (auto* c = g_slab.full_head; c != nullptr;) {
+				auto* next = c->next;
+				if (c->remaining.load(std::memory_order_acquire) == 1u) {
+					Unlink(g_slab.full_head, c);
+					if (chunk == nullptr) {
+						InitializeChunk(c, g_slab.tid, stride, payload);
+						c->list_state = ChunkList::Partial;
+						LinkHead(g_slab.partial_head, c);
+						chunk = c;
+					} else if (g_slab.empty_count < MaxCachedChunks) {
+						c->list_state     = ChunkList::Empty;
+						c->prev           = nullptr;
+						c->next           = g_slab.empty_head;
+						g_slab.empty_head = c;
+						++g_slab.empty_count;
+					} else {
+						FreeChunkRaw(c);
+					}
+				}
+				c = next;
 			}
 		}
 	}
 	if (chunk == nullptr) {
-		if (g_slab.empty_head != nullptr) {
-			chunk             = g_slab.empty_head;
-			g_slab.empty_head = chunk->next;
-			--g_slab.empty_count;
-			chunk->prev = nullptr;
-			chunk->next = nullptr;
-		} else {
-			void* raw          = ::operator new(ChunkSize);
-			chunk              = new (raw) InstSlabChunk {};
-			chunk->chunk_bytes = static_cast<uint32_t>(ChunkSize);
-		}
+		void* raw          = ::operator new(ChunkSize);
+		chunk              = new (raw) InstSlabChunk {};
+		chunk->chunk_bytes = static_cast<uint32_t>(ChunkSize);
 		InitializeChunk(chunk, g_slab.tid, stride, payload);
 		chunk->list_state = ChunkList::Partial;
 		LinkHead(g_slab.partial_head, chunk);
@@ -265,8 +284,11 @@ void DeallocateInstNode(void* ptr, size_t, size_t) noexcept {
 		return;
 	}
 	KYTY_IR_ASAN_POISON(ptr, chunk->payload_size);
-	if (chunk->remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+	const uint32_t prev = chunk->remaining.fetch_sub(1u, std::memory_order_acq_rel);
+	if (prev == 1u) {
 		FreeChunkRaw(chunk);
+	} else if (prev == 2u) {
+		g_remote_empty_gen.fetch_add(1u, std::memory_order_release);
 	}
 }
 
