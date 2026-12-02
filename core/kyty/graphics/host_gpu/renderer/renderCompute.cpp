@@ -370,17 +370,17 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	return true;
 }
 
-static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
+void RenderExecutor::CacheComputeDmaBases(const ShaderStageRuntime& stage) {
 	const auto& info = stage.module->info.info;
 	if (info.address_bases.empty() && info.user_address_bases.empty()) return;
-	const auto back = [&context](uint32_t low, uint32_t high) {
+	const auto back = [this](uint32_t low, uint32_t high) {
 		const auto base = low | uint64_t {high} << 32u;
 		if (base == 0) return;
 		for (uint64_t index = 0; index <= 2; ++index) {
 			const auto offset = index * BufferCache::CACHING_PAGESIZE;
 			if (base > UINT64_MAX - offset) break;
 			const auto page = base + offset;
-			if (context.IsMapped(page, 1)) context.GetBufferCache().RequestDeviceRange(page, 1);
+			if (m_context.IsMapped(page, 1)) m_context.GetBufferCache().RequestDeviceRange(page, 1);
 		}
 	};
 	const auto& flat = stage.resources->flattened_srt;
@@ -573,8 +573,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	const bool fell_back = compute_module != nullptr && RtCheck().FallsBack(compute_module->info.shader_hash);
 	if (fell_back) {
-		input_info     = pristine;
-		compute_module = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
+		m_resolved_reads        = nullptr;
+		m_dispatch_resource_key = 0;
+		input_info              = pristine;
+		compute_module          = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
 	}
 	if (compute_module == nullptr) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
@@ -639,7 +641,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
 		}
 		PreparedBindings* descriptor_stage = &bindings;
-		CacheDmaBases(m_context, input_info.stage);
+		CacheComputeDmaBases(input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
 		                             PrepareSelfSizedBuffers(m_context, input_info.stage);
@@ -844,6 +846,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}
 			return;
 		}
+	}
+	const uint32_t dispatch_groups[] {thread_group_x, thread_group_y, thread_group_z};
+	if (!Config::GraphicsDebugDumpEnabled() &&
+	    TryThinResolvedDispatch(buffer, cs_regs, input_info, dispatch_groups, mode, async_compute)) {
+		return;
 	}
 	record(input_info, 0);
 }
@@ -1122,6 +1129,51 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	ResetBindings();
 }
 
+void RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
+                                                const vk::DispatchIndirectCommand& args, uint32_t shared_groups,
+                                                uint64_t shader_hash, vk::Buffer& dispatch_buffer,
+                                                uint64_t& dispatch_offset) {
+	const auto [args_buffer, args_offset] =
+	    m_context.GetBufferCache().ObtainRange(args_addr, sizeof(vk::DispatchIndirectCommand), false);
+	EXIT_IF((args_offset & 3u) != 0);
+	auto& stream    = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	dispatch_buffer = args_buffer->Handle();
+	dispatch_offset = args_offset;
+	if (cpu_args) {
+		const auto limits = MaxWorkGroups(m_context.GetGraphics());
+		if (args.x > limits[0] || args.y > limits[1] || args.z > limits[2]) {
+			const vk::DispatchIndirectCommand clamped {std::min(args.x, limits[0]), std::min(args.y, limits[1]),
+			                                           std::min(args.z, limits[2])};
+			dispatch_offset = m_context.GetBufferCache().StreamUpload(&clamped, sizeof(clamped), 16);
+			dispatch_buffer = stream.Handle();
+			Common::HackNotice::Report("indirect dispatch group count clamped to maxComputeWorkGroupCount",
+			                           "RenderExecutor::DispatchIndirect", shader_hash, 0);
+		}
+		return;
+	}
+	const std::array<uint32_t, 8> scratch_init {};
+	const auto scratch_offset =
+	    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
+	const auto alignment = m_context.GetGraphics().StorageMinAlignment();
+	const auto args_base = Common::AlignDown(args_offset, alignment);
+	const vk::DescriptorBufferInfo infos[] {
+	    {args_buffer->Handle(), args_base, args_offset - args_base + sizeof(vk::DispatchIndirectCommand)},
+	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
+	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
+	};
+	IndirectThreadPass::Push push {};
+	push.local_size[0] = 1;
+	push.local_size[1] = 1;
+	push.local_size[2] = 1;
+	push.args_index    = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
+	push.groups_index  = 0;
+	push.limit_index   = 4;
+	push.shared_groups = shared_groups;
+	ThreadPass(m_indirect_thread_pass, m_context).Record(buffer.Handle(), infos, push, shader_hash);
+	dispatch_buffer = stream.Handle();
+	dispatch_offset = scratch_offset;
+}
+
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                       bool async_compute) {
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
@@ -1142,7 +1194,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const ThinOperation thin_operation(*this, Thin::OperationKind::Indirect);
 	const uint32_t      thin_groups[3] {};
-	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute)) {
+	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute, args_addr, cpu_args, args)) {
 		return;
 	}
 	ShaderComputeInputInfo input_info {};
@@ -1158,8 +1210,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const bool fell_back = compute_module != nullptr && RtCheck().FallsBack(compute_module->info.shader_hash);
 	if (fell_back) {
-		input_info     = pristine;
-		compute_module = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
+		m_resolved_reads        = nullptr;
+		m_dispatch_resource_key = 0;
+		input_info              = pristine;
+		compute_module          = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
 	}
 	if (compute_module == nullptr) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
@@ -1174,7 +1228,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
 		PreparedBindings* descriptor_stage = &bindings;
-		CacheDmaBases(m_context, input_info.stage);
+		CacheComputeDmaBases(input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		const auto& program = input_info.stage.module->info;
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
@@ -1202,9 +1256,6 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			m_context.GetImageHeap().Rebind(*this);
 		}
 		RebindImages(bindings);
-		const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainRange(
-		    args_addr, sizeof(vk::DispatchIndirectCommand), false);
-		EXIT_IF((args_offset & 3u) != 0);
 		RebindBuffers(bindings);
 		m_context.GetOcclusionQueries().WriteForReaders();
 		const bool counted = PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings, rt_pass == 1,
@@ -1218,42 +1269,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 				return;
 			}
 		}
-		auto&      stream          = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-		vk::Buffer dispatch_buffer = args_buffer->Handle();
-		uint64_t   dispatch_offset = args_offset;
-		if (cpu_args) {
-			const auto limits = MaxWorkGroups(m_context.GetGraphics());
-			if (args.x > limits[0] || args.y > limits[1] || args.z > limits[2]) {
-				const vk::DispatchIndirectCommand clamped {std::min(args.x, limits[0]), std::min(args.y, limits[1]),
-				                                           std::min(args.z, limits[2])};
-				dispatch_offset    = m_context.GetBufferCache().StreamUpload(&clamped, sizeof(clamped), 16);
-				dispatch_buffer    = stream.Handle();
-				Common::HackNotice::Report("indirect dispatch group count clamped to maxComputeWorkGroupCount",
-				                           "RenderExecutor::DispatchIndirect", program.shader_hash, 0);
-			}
-		} else {
-			const std::array<uint32_t, 8> scratch_init {};
-			const auto scratch_offset =
-			    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
-			const auto alignment = m_context.GetGraphics().StorageMinAlignment();
-			const auto args_base = Common::AlignDown(args_offset, alignment);
-			const vk::DescriptorBufferInfo infos[] {
-			    {args_buffer->Handle(), args_base, args_offset - args_base + sizeof(vk::DispatchIndirectCommand)},
-			    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
-			    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
-			};
-			IndirectThreadPass::Push push {};
-			push.local_size[0]  = 1;
-			push.local_size[1]  = 1;
-			push.local_size[2]  = 1;
-			push.args_index     = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
-			push.groups_index   = 0;
-			push.limit_index    = 4;
-			push.shared_groups  = shared_groups;
-			ThreadPass(m_indirect_thread_pass, m_context).Record(buffer.Handle(), infos, push, program.shader_hash);
-			dispatch_buffer = stream.Handle();
-			dispatch_offset = scratch_offset;
-		}
+		vk::Buffer dispatch_buffer = nullptr;
+		uint64_t   dispatch_offset = 0;
+		RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, args, shared_groups, program.shader_hash,
+		                           dispatch_buffer, dispatch_offset);
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});
 #if defined(ANYPS5_KYTY)
@@ -1324,6 +1343,11 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			}
 			return;
 		}
+	}
+	if (!Config::GraphicsDebugDumpEnabled() &&
+	    TryThinResolvedDispatch(buffer, cs_regs, input_info, thin_groups, mode, async_compute, args_addr, cpu_args,
+	                            args)) {
+		return;
 	}
 	record(input_info, 0);
 }

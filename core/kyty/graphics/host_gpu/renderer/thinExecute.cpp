@@ -34,6 +34,43 @@ constexpr uint64_t NamedKinds() {
 	return mask;
 }
 
+constexpr uint64_t BoundDispatchKinds() {
+	return ImageKinds() | KindBit(BindingKind::Buffers) | KindBit(BindingKind::UniformBuffers) |
+	       KindBit(BindingKind::FlattenedSrt) | KindBit(BindingKind::Samplers) |
+	       KindBit(BindingKind::ShaderData) | KindBit(BindingKind::MipStats) | KindBit(BindingKind::FaultBuffer);
+}
+
+constexpr uint64_t BoundDrawKinds() {
+	return BoundDispatchKinds();
+}
+
+uint32_t PackGsRsrc1(const HW::GsShaderResource1& rsrc1) {
+	return uint32_t {rsrc1.vgprs} | (uint32_t {rsrc1.priority} << 8u) | (uint32_t {rsrc1.float_mode} << 16u) |
+	       (uint32_t {rsrc1.gs_vgpr_component_count} << 24u) | (uint32_t {rsrc1.dx10_clamp} << 27u) |
+	       (uint32_t {rsrc1.debug_mode} << 28u) | (uint32_t {rsrc1.ieee_mode} << 29u) |
+	       (uint32_t {rsrc1.cu_group_enable} << 30u) | (uint32_t {rsrc1.require_forward_progress} << 31u);
+}
+
+uint32_t PackGsRsrc2(const HW::GsShaderResource1& rsrc1, const HW::GsShaderResource2& rsrc2) {
+	return uint32_t {rsrc2.user_sgpr} | (uint32_t {rsrc2.es_vgpr_component_count} << 8u) |
+	       (uint32_t {rsrc2.lds_size} << 16u) | (uint32_t {rsrc2.shared_vgprs} << 24u) |
+	       (uint32_t {rsrc2.scratch_en} << 28u) | (uint32_t {rsrc2.offchip_lds} << 29u) |
+	       (uint32_t {rsrc1.threadgroup_configuration} << 30u) | (uint32_t {rsrc1.fp16_overflow} << 31u);
+}
+
+uint32_t PackPsRsrc1(const HW::PsShaderResource1& rsrc1) {
+	return uint32_t {rsrc1.vgprs} | (uint32_t {rsrc1.priority} << 8u) | (uint32_t {rsrc1.float_mode} << 16u) |
+	       (uint32_t {rsrc1.dx10_clamp} << 24u) | (uint32_t {rsrc1.debug_mode} << 25u) |
+	       (uint32_t {rsrc1.ieee_mode} << 26u) | (uint32_t {rsrc1.cu_group_disable} << 27u) |
+	       (uint32_t {rsrc1.require_forward_progress} << 28u) | (uint32_t {rsrc1.fp16_overflow} << 29u);
+}
+
+uint32_t PackPsRsrc2(const HW::PsShaderResource2& rsrc2) {
+	return uint32_t {rsrc2.user_sgpr} | (uint32_t {rsrc2.extra_lds_size} << 8u) |
+	       (uint32_t {rsrc2.raster_ordered_shading} << 16u) | (uint32_t {rsrc2.shared_vgprs} << 24u) |
+	       (uint32_t {rsrc2.scratch_en} << 30u) | (uint32_t {rsrc2.wave_cnt_en} << 31u);
+}
+
 constexpr uint64_t Mix(uint64_t hash, uint64_t value) {
 	hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
 	hash ^= hash >> 31u;
@@ -94,6 +131,128 @@ size_t DispatchKeyHash::operator()(const DispatchKey& key) const noexcept {
 	return static_cast<size_t>(hash);
 }
 
+BoundDispatchKey MakeBoundDispatchKey(const DispatchKey& dispatch, std::span<const uint32_t> user_sgpr) {
+	BoundDispatchKey key;
+	key.dispatch        = dispatch;
+	key.user_sgpr_count = static_cast<uint32_t>(std::min(user_sgpr.size(), key.user_sgpr.size()));
+	std::copy_n(user_sgpr.begin(), key.user_sgpr_count, key.user_sgpr.begin());
+	return key;
+}
+
+size_t BoundDispatchKeyHash::operator()(const BoundDispatchKey& key) const noexcept {
+	uint64_t hash = Mix(DispatchKeyHash {}(key.dispatch), key.user_sgpr_count);
+	for (uint32_t i = 0; i + 1u < key.user_sgpr_count; i += 2u) {
+		hash = Mix(hash, uint64_t {key.user_sgpr[i]} | (uint64_t {key.user_sgpr[i + 1u]} << 32u));
+	}
+	if ((key.user_sgpr_count & 1u) != 0u) {
+		hash = Mix(hash, key.user_sgpr[key.user_sgpr_count - 1u]);
+	}
+	return static_cast<size_t>(hash);
+}
+
+ResolvedDispatchKey MakeResolvedDispatchKey(uint64_t resource_key, uint32_t mode, bool async_compute, bool indirect) {
+	ResolvedDispatchKey key;
+	key.resource_key = resource_key;
+	key.mode         = mode;
+	key.flags        = uint32_t {async_compute} | (uint32_t {indirect} << 1u);
+	return key;
+}
+
+size_t ResolvedDispatchKeyHash::operator()(const ResolvedDispatchKey& key) const noexcept {
+	uint64_t hash = Mix(0, key.resource_key);
+	hash          = Mix(hash, uint64_t {key.mode} | (uint64_t {key.flags} << 32u));
+	return static_cast<size_t>(hash);
+}
+
+BoundDrawKey MakeBoundDrawKey(const HW::Shader& shaders, uint64_t map_generation, uint64_t context_key,
+                              uint64_t user_config_key, uint32_t prim_type, bool indexed,
+                              uint32_t index_element_size, bool primitive_restart_enable,
+                              uint32_t offset_source, bool indirect, const ShaderIndirectOffsets& indirect_offsets) {
+	BoundDrawKey key;
+	const auto&  vs        = shaders.GetVs();
+	const auto&  ps        = shaders.GetPs();
+	const bool   has_ps    = ps.ps_regs.data_addr != 0;
+	key.map_generation     = map_generation;
+	key.context_key        = context_key;
+	key.user_config_key    = user_config_key;
+	key.es_data_addr       = vs.es_regs.data_addr;
+	key.gs_data_addr       = vs.gs_regs.data_addr;
+	key.gs_user_data_addr  = vs.gs_regs.user_data_addr;
+	key.ps_data_addr       = ps.ps_regs.data_addr;
+	key.gs_rsrc1           = PackGsRsrc1(vs.gs_regs.rsrc1);
+	key.gs_rsrc2           = PackGsRsrc2(vs.gs_regs.rsrc1, vs.gs_regs.rsrc2);
+	key.ps_rsrc1           = has_ps ? PackPsRsrc1(ps.ps_regs.rsrc1) : 0u;
+	key.ps_rsrc2           = has_ps ? PackPsRsrc2(ps.ps_regs.rsrc2) : 0u;
+	key.flags              = uint32_t {indexed} | ((index_element_size & 0x7u) << 1u) |
+	            (uint32_t {primitive_restart_enable} << 4u) |
+	            ((offset_source & 0x1u) << 5u) | (uint32_t {has_ps} << 6u) |
+	            ((prim_type & 0xffu) << 8u) | (uint32_t {indirect} << 16u);
+	key.indirect_offsets   = indirect_offsets;
+	key.gs_user_sgpr_count = std::min<uint32_t>(vs.gs_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX);
+	std::copy_n(vs.gs_user_sgpr.value, key.gs_user_sgpr_count, key.gs_user_sgpr.begin());
+	key.ps_user_sgpr_count =
+	    has_ps ? std::min<uint32_t>(ps.ps_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX) : 0u;
+	if (key.ps_user_sgpr_count != 0) {
+		std::copy_n(ps.ps_user_sgpr.value, key.ps_user_sgpr_count, key.ps_user_sgpr.begin());
+	}
+	return key;
+}
+
+size_t BoundDrawKeyHash::operator()(const BoundDrawKey& key) const noexcept {
+	uint64_t hash = Mix(0, key.map_generation);
+	hash          = Mix(hash, key.context_key);
+	hash          = Mix(hash, key.user_config_key);
+	hash          = Mix(hash, key.es_data_addr);
+	hash          = Mix(hash, key.gs_data_addr);
+	hash          = Mix(hash, key.gs_user_data_addr);
+	hash          = Mix(hash, key.ps_data_addr);
+	hash          = Mix(hash, uint64_t {key.gs_rsrc1} | (uint64_t {key.gs_rsrc2} << 32u));
+	hash          = Mix(hash, uint64_t {key.ps_rsrc1} | (uint64_t {key.ps_rsrc2} << 32u));
+	hash          = Mix(hash, uint64_t {key.flags} |
+	                          (uint64_t {key.indirect_offsets.vertex} << 32u) |
+	                          (uint64_t {key.indirect_offsets.instance} << 40u));
+	hash          = Mix(hash, uint64_t {key.gs_user_sgpr_count} | (uint64_t {key.ps_user_sgpr_count} << 32u));
+	const auto mix_sgprs = [&](const auto& values, uint32_t count) {
+		for (uint32_t i = 0; i + 1u < count; i += 2u) {
+			hash = Mix(hash, uint64_t {values[i]} | (uint64_t {values[i + 1u]} << 32u));
+		}
+		if ((count & 1u) != 0u) {
+			hash = Mix(hash, values[count - 1u]);
+		}
+	};
+	mix_sgprs(key.gs_user_sgpr, key.gs_user_sgpr_count);
+	mix_sgprs(key.ps_user_sgpr, key.ps_user_sgpr_count);
+	return static_cast<size_t>(hash);
+}
+
+ResolvedDrawKey MakeResolvedDrawKey(uint64_t resource_key, uint64_t context_key, uint64_t user_config_key,
+                                    uint64_t vertex_layout_hash, uint32_t prim_type, bool indexed,
+                                    uint32_t index_element_size, bool primitive_restart_enable,
+                                    uint32_t offset_source, bool has_ps, bool indirect,
+                                    const ShaderIndirectOffsets& indirect_offsets) {
+	ResolvedDrawKey key;
+	key.resource_key       = resource_key;
+	key.context_key        = context_key;
+	key.user_config_key    = user_config_key;
+	key.vertex_layout_hash = vertex_layout_hash;
+	key.flags              = uint32_t {indexed} | ((index_element_size & 0x7u) << 1u) |
+	            (uint32_t {primitive_restart_enable} << 4u) | ((offset_source & 0x1u) << 5u) |
+	            (uint32_t {has_ps} << 6u) | ((prim_type & 0xffu) << 8u) | (uint32_t {indirect} << 16u);
+	key.indirect_offsets   = indirect_offsets;
+	return key;
+}
+
+size_t ResolvedDrawKeyHash::operator()(const ResolvedDrawKey& key) const noexcept {
+	uint64_t hash = Mix(0, key.resource_key);
+	hash          = Mix(hash, key.context_key);
+	hash          = Mix(hash, key.user_config_key);
+	hash          = Mix(hash, key.vertex_layout_hash);
+	hash          = Mix(hash, uint64_t {key.flags} |
+	                          (uint64_t {key.indirect_offsets.vertex} << 32u) |
+	                          (uint64_t {key.indirect_offsets.instance} << 40u));
+	return static_cast<size_t>(hash);
+}
+
 bool SpecializedOnDescriptors(const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
 	return !specialization.buffers.empty() || !specialization.images.empty() || !specialization.samplers.empty();
 }
@@ -119,6 +278,7 @@ ProgramFacts DescribeProgram(const ShaderRecompiler::IR::CompiledShaderInfo&    
 	facts.memory_access = info.uses_dma || info.uses_device_address || program.has_address_writes ||
 	                      !info.dma_base_registers.empty() || !info.vsharp_base_registers.empty() ||
 	                      !info.indexed_buffer_reads.empty();
+	facts.indexed_buffer_reads = !info.indexed_buffer_reads.empty();
 	facts.gds           = info.uses_gds;
 	facts.ray_tracing   = info.bvh || info.ray_query;
 	facts.write_targets = !info.self_sized_buffers.empty() ||
@@ -169,6 +329,22 @@ RefusalMask Classify(const ProgramFacts& facts) {
 	refuse(specialized && !behind, Refusal::Specialized);
 	refuse(specialized && behind, Refusal::SpecializedBehind);
 	return refusals;
+}
+
+static bool CanServeBoundOperation(const ProgramFacts& facts, uint64_t allowed_kinds) {
+	return facts.pipeline_ready && !facts.indexed_buffer_reads &&
+	       (facts.descriptor_mask & ~allowed_kinds) == 0 && !facts.gpu_flat_loads && !facts.image_tables &&
+	       !facts.image_heap && !facts.lds_storage && !facts.gds && !facts.ray_tracing &&
+	       !facts.write_targets && !facts.uniform_fill && !facts.consumed_on_cpu && !facts.ordered_append &&
+	       !facts.checked;
+}
+
+bool CanServeBoundDispatch(const ProgramFacts& facts) {
+	return CanServeBoundOperation(facts, BoundDispatchKinds());
+}
+
+bool CanServeBoundDraw(const ProgramFacts& facts) {
+	return CanServeBoundOperation(facts, BoundDrawKinds());
 }
 
 bool MakePushPlan(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t user_sgpr_count, PushPlan& plan) {
@@ -224,6 +400,79 @@ bool SamePushData(const PushPlan& plan, std::span<const uint32_t> shader_data, c
 		return plan.dwords == 0;
 	}
 	return std::equal(shader_data.begin(), shader_data.end(), packed.dwords.begin() + plan.start);
+}
+
+bool MakeBoundPushData(const ShaderRecompiler::IR::CompiledShaderInfo& program, std::span<const uint32_t> shader_data,
+                       BoundPushData& out) {
+	out                   = {};
+	const auto& bindings  = program.bindings;
+	out.start             = bindings.push_data_start_dword;
+	out.dispatch_thread   = bindings.dispatch_thread_dword;
+	if (bindings.ray_query_dword != PushData::NoStart ||
+	    (bindings.descriptor_mask & KindBit(BindingKind::ShaderData)) != 0) {
+		return false;
+	}
+	const auto expected = bindings.ShaderDataDwords();
+	if (out.start == PushData::NoStart) {
+		return expected == 0 && shader_data.empty();
+	}
+	if (!PushData::CanFit(out.start, static_cast<uint32_t>(shader_data.size())) || shader_data.size() != expected) {
+		return false;
+	}
+	std::copy(shader_data.begin(), shader_data.end(), out.data.dwords.begin() + out.start);
+	return true;
+}
+
+void PatchBoundPushThreads(const BoundPushData& plan, const uint32_t (&dispatch_threads)[3], PushData& out) {
+	out = plan.data;
+	if (plan.start != PushData::NoStart && plan.dispatch_thread != PushData::NoStart) {
+		std::copy(std::begin(dispatch_threads), std::end(dispatch_threads),
+		          out.dwords.begin() + plan.start + plan.dispatch_thread);
+	}
+}
+
+bool MakeBoundDrawStagePush(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                            std::span<const uint32_t> shader_data, BoundDrawStagePush& out) {
+	out                 = {};
+	const auto& layout  = program.bindings;
+	if (layout.ray_query_dword != PushData::NoStart) {
+		return false;
+	}
+	const bool uses_buffer = (layout.descriptor_mask & KindBit(BindingKind::ShaderData)) != 0;
+	const auto expected    = layout.ShaderDataDwords();
+	if (shader_data.size() != expected) {
+		return false;
+	}
+	if (layout.dispatch_thread_dword != PushData::NoStart) {
+		if (layout.dispatch_thread_dword + 3u > shader_data.size()) {
+			return false;
+		}
+		out.dispatch_thread = layout.dispatch_thread_dword;
+	}
+	if (layout.clip_plane_dwords != 0) {
+		if (layout.ClipPlaneDword() + layout.clip_plane_dwords > shader_data.size()) {
+			return false;
+		}
+		out.clip_plane_dwords = layout.clip_plane_dwords;
+		out.clip_plane_dword  = layout.ClipPlaneDword();
+	}
+	if (uses_buffer) {
+		if (shader_data.empty()) {
+			return false;
+		}
+		out.uses_shader_data_buffer = true;
+		out.shader_data.assign(shader_data.begin(), shader_data.end());
+		return true;
+	}
+	out.start = layout.push_data_start_dword;
+	if (out.start == PushData::NoStart) {
+		return expected == 0 && shader_data.empty();
+	}
+	if (!PushData::CanFit(out.start, static_cast<uint32_t>(shader_data.size()))) {
+		return false;
+	}
+	out.shader_data.assign(shader_data.begin(), shader_data.end());
+	return true;
 }
 
 const DispatchEntry* DispatchTable::Find(const DispatchKey& key, uint64_t frame) const {
