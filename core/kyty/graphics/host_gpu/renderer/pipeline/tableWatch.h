@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -248,27 +247,132 @@ public:
 
 private:
 	struct KeyedElements final {
-		std::unordered_map<uint32_t, uint32_t> heads;
-		std::vector<uint32_t>                  next;
-		std::vector<uint32_t>                  watched;
+		struct HeadSlot final {
+			uint32_t key  = None;
+			uint32_t head = None;
+		};
 
-		[[nodiscard]] bool Empty() const noexcept { return heads.empty(); }
+		std::vector<HeadSlot> heads;
+		uint32_t              head_count = 0u;
+		std::vector<uint32_t> next;
+		std::vector<uint32_t> prev;
+		std::vector<uint32_t> watched;
+
+		[[nodiscard]] static uint32_t HashKey(uint32_t x) noexcept {
+			x ^= x >> 16u;
+			x *= 0x7feb352du;
+			x ^= x >> 15u;
+			x *= 0x846ca68bu;
+			x ^= x >> 16u;
+			return x;
+		}
+
+		[[nodiscard]] size_t FindSlot(uint32_t key) const noexcept {
+			if (heads.empty() || key == None) {
+				return heads.size();
+			}
+			const size_t mask = heads.size() - 1u;
+			size_t       idx  = HashKey(key) & mask;
+			while (heads[idx].key != None) {
+				if (heads[idx].key == key) {
+					return idx;
+				}
+				idx = (idx + 1u) & mask;
+			}
+			return heads.size();
+		}
+
+		void Rehash(size_t new_capacity) {
+			std::vector<HeadSlot> grown(new_capacity);
+			const size_t          mask = new_capacity - 1u;
+			for (const auto& entry: heads) {
+				if (entry.key == None) {
+					continue;
+				}
+				size_t idx = HashKey(entry.key) & mask;
+				while (grown[idx].key != None) {
+					idx = (idx + 1u) & mask;
+				}
+				grown[idx] = entry;
+			}
+			heads.swap(grown);
+		}
+
+		void InsertHead(uint32_t key, uint32_t element) {
+			if (heads.empty()) {
+				Rehash(16u);
+			}
+			for (;;) {
+				const size_t mask = heads.size() - 1u;
+				size_t       idx  = HashKey(key) & mask;
+				while (heads[idx].key != None) {
+					if (heads[idx].key == key) {
+						const uint32_t old_head = heads[idx].head;
+						next[element]           = old_head;
+						prev[element]           = None;
+						if (old_head != None) {
+							prev[old_head] = element;
+						}
+						heads[idx].head = element;
+						return;
+					}
+					idx = (idx + 1u) & mask;
+				}
+				if ((size_t {head_count} + 1u) * 10u >= heads.size() * 7u) {
+					Rehash(heads.size() * 2u);
+					continue;
+				}
+				heads[idx]    = {key, element};
+				next[element] = None;
+				prev[element] = None;
+				++head_count;
+				return;
+			}
+		}
+
+		void EraseSlot(size_t hole) noexcept {
+			const size_t mask  = heads.size() - 1u;
+			size_t       probe = hole;
+			for (;;) {
+				probe          = (probe + 1u) & mask;
+				const auto key = heads[probe].key;
+				if (key == None) {
+					heads[hole] = HeadSlot {};
+					--head_count;
+					return;
+				}
+				const size_t ideal = HashKey(key) & mask;
+				const bool   should_move =
+				    (hole <= probe) ? (ideal <= hole || ideal > probe) : (ideal <= hole && ideal > probe);
+				if (should_move) {
+					heads[hole] = heads[probe];
+					hole        = probe;
+				}
+			}
+		}
+
+		[[nodiscard]] bool Empty() const noexcept { return head_count == 0u; }
 
 		void Resize(uint32_t count) {
 			next.resize(count, None);
+			prev.resize(count, None);
 			watched.resize(count, None);
 		}
 
 		void Reset(uint32_t count) {
-			heads.clear();
+			if (head_count != 0u) {
+				std::ranges::fill(heads, HeadSlot {});
+				head_count = 0u;
+			}
 			next.assign(count, None);
+			prev.assign(count, None);
 			watched.assign(count, None);
 		}
 
 		template <typename Fn>
 		void ForEach(uint32_t key, Fn&& visit) const {
-			const auto head = heads.find(key);
-			for (auto element = head == heads.end() ? None : head->second; element != None; element = next[element]) {
+			const size_t idx = FindSlot(key);
+			for (auto element = idx == heads.size() ? None : heads[idx].head; element != None; element = next[element]) {
 				visit(element);
 			}
 		}
@@ -278,41 +382,41 @@ private:
 			if (key == None) {
 				return;
 			}
-			const auto head = heads.find(key);
-			EXIT_IF(head == heads.end());
-			if (head->second == element) {
-				if (next[element] == None) {
-					heads.erase(head);
-				} else {
-					head->second = next[element];
+			const auto before = prev[element];
+			const auto after  = next[element];
+			if (before != None) {
+				next[before] = after;
+				if (after != None) {
+					prev[after] = before;
 				}
 			} else {
-				auto at = head->second;
-				while (next[at] != element) {
-					at = next[at];
-					EXIT_IF(at == None);
+				const size_t idx = FindSlot(key);
+				EXIT_IF(idx == heads.size() || heads[idx].head != element);
+				if (after == None) {
+					EraseSlot(idx);
+				} else {
+					heads[idx].head = after;
+					prev[after]     = None;
 				}
-				next[at] = next[element];
 			}
+			prev[element]    = None;
 			next[element]    = None;
 			watched[element] = None;
 		}
 
 		void Watch(uint32_t element, uint32_t key) {
+			EXIT_IF(key == None);
 			if (watched[element] == key) {
 				return;
 			}
 			Unwatch(element);
-			const auto [head, inserted] = heads.try_emplace(key, element);
-			next[element]               = inserted ? None : head->second;
-			head->second                = element;
-			watched[element]            = key;
+			InsertHead(key, element);
+			watched[element] = key;
 		}
 
 		[[nodiscard]] size_t Bytes() const noexcept {
-			constexpr size_t MapNodeBytes = sizeof(std::pair<const uint32_t, uint32_t>) + 2 * sizeof(void*);
-			return heads.size() * MapNodeBytes + heads.bucket_count() * sizeof(void*) +
-			       (next.capacity() + watched.capacity()) * sizeof(uint32_t);
+			return heads.capacity() * sizeof(HeadSlot) +
+			       (next.capacity() + prev.capacity() + watched.capacity()) * sizeof(uint32_t);
 		}
 	};
 
