@@ -957,6 +957,14 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 	return observed;
 }
 
+inline bool IsDispatchBoundOnly(IR::Value value, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (value == IR::Value(true) || IR::IsDispatchBoundTest(value)) return true;
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || inst->GetOpcode() != IR::ValueOpcode::LogicalAnd || depth > 16u) return false;
+	return IsDispatchBoundOnly(inst->Arg(0), depth + 1u) && IsDispatchBoundOnly(inst->Arg(1), depth + 1u);
+}
+
 }
 
 #endif

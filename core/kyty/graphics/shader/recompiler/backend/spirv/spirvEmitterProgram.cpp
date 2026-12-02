@@ -729,12 +729,16 @@ std::unordered_set<const IR::Inst*> FindPairSharedValues(const IR::Program& prog
 		for (const auto* block: program.blocks) {
 			for (const auto& inst: *block) {
 				if (!shared.contains(&inst) || PairSharedRoot(program, inst)) continue;
+				const auto op = inst.GetOpcode();
+				const bool address_load = op == IR::ValueOpcode::LoadAddressU8 ||
+				                          op == IR::ValueOpcode::LoadAddressU16 ||
+				                          op == IR::ValueOpcode::LoadAddressU32;
 				for (size_t index = 0; index < inst.NumArgs(); index++) {
-					if (!invariant(inst.Arg(index))) {
-						shared.erase(&inst);
-						changed = true;
-						break;
-					}
+					if (invariant(inst.Arg(index))) continue;
+					if (address_load && index + 1u == inst.NumArgs() && IsDispatchBoundOnly(inst.Arg(index))) continue;
+					shared.erase(&inst);
+					changed = true;
+					break;
 				}
 			}
 		}

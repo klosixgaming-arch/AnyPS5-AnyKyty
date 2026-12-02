@@ -4512,9 +4512,18 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	else if (mem.kind == IR::ResourceKind::ScalarAddress)
 		value = LoadBdaDword(ctx, GuestAddress(ctx, inst, mem));
 	else if (address_info.access == IR::AddressAccess::Read &&
-	         mem.kind != IR::ResourceKind::Scratch)
-		value = LoadBda(ctx, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
-		                address_info.data_bits, mem.coherent);
+	         mem.kind != IR::ResourceKind::Scratch) {
+		const size_t exec_index = inst.NumArgs() - 1u;
+		uint32_t     exec       = ctx.Arg(inst, exec_index);
+		if (ctx.state.lane_count == 2u && ctx.state.pair_shared.contains(&inst)) {
+			const auto exec_val = inst.Arg(exec_index).Resolve();
+			if (!exec_val.IsImmediate() && !ctx.state.pair_shared.contains(exec_val.TryInstruction())) {
+				exec = Binary(ctx.state, spv::OpLogicalOr, TypeBool(ctx.state), exec,
+				              ctx.HalfArg(inst, exec_index, 1u));
+			}
+		}
+		value = LoadBda(ctx, GuestAddress(ctx, inst, mem), exec, address_info.data_bits, mem.coherent);
+	}
 	else if (inst.GetType() == IR::Type::U8)
 		value = LoadSubword(ctx, inst, mem, 8);
 	else if (inst.GetType() == IR::Type::U16)
