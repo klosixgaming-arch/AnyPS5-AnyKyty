@@ -5615,6 +5615,7 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 	auto used = m_total_used_memory;
 	if (local.budget == 0 && m_graphics.CanReportMemoryUsage()) {
 		m_collecting = false;
+		m_critical_pressure = false;
 		m_unread_images.clear();
 		return;
 	}
@@ -5624,10 +5625,17 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 		}
 		used = local.usage;
 		m_collecting = m_collecting ? used > m_stop_gc_memory : used >= m_pressure_gc_memory;
+		constexpr uint64_t PressureHeadroom = 1792ull << 20u;
+		const uint64_t     headroom         = local.budget - std::min(local.budget, local.usage);
+		const bool         low_headroom     = headroom < PressureHeadroom;
+		m_critical_pressure                 = m_critical_pressure ? (used > m_pressure_gc_memory || low_headroom)
+		                                                          : (used >= m_critical_gc_memory || low_headroom);
 		if (!m_collecting) {
 			m_unread_images.clear();
 			return;
 		}
+	} else {
+		m_critical_pressure = used >= m_critical_gc_memory;
 	}
 	EvictUnreadImages(used);
 	const auto collect = [&](bool allow_aggressive) KYTY_REQUIRES(m_lock) {

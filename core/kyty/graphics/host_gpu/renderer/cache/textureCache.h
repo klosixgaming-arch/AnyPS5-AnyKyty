@@ -195,6 +195,7 @@ public:
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t ImageSetEpoch() const { return m_image_set_epoch; }
 	[[nodiscard]] bool     Collecting() const noexcept { return m_collecting; }
+	[[nodiscard]] bool     CriticalPressure() const noexcept { return m_critical_pressure; }
 	[[nodiscard]] uint64_t ImagesEpoch() const {
 		return Image::StateEpoch() + m_image_set_epoch + m_meta_epoch.load(std::memory_order_relaxed) +
 		       Image::CpuDirtyEpoch();
@@ -817,6 +818,7 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
 	bool             m_collecting = false;
+	bool             m_critical_pressure = false;
 	std::vector<std::pair<ImageId, uint64_t>> m_unread_images KYTY_GUARDED_BY(m_lock);
 	void             UpdateMemoryThresholds(uint64_t budget_bytes);
 	static bool      CanRetireCleanTexture(const Image& image);

@@ -1261,6 +1261,14 @@ void CheckRuntimeTableBindings(GraphicContext& graphics, uint64_t address, uint6
 	Check(RenderExecutorTestAccess::RuntimeTableSet(executor) == set,
 	      "run-time tables: unchanged live descriptors bind the same set again");
 	const auto before_images = RenderExecutorTestAccess::RuntimeImages(executor);
+	RenderExecutorTestAccess::BindImage(executor, before_images[1], false);
+	const auto ro_bound = commit(ab_stage);
+	Check(ro_bound.runtime_table_slots.empty() && RenderExecutorTestAccess::RuntimeTableSet(executor) == set,
+	      "run-time tables: read-only bound images stay skipped");
+	RenderExecutorTestAccess::BindImage(executor, before_images[1], true);
+	const auto rw_bound = commit(ab_stage);
+	Check(!rw_bound.runtime_table_slots.empty(), "run-time tables: storage bound images are still checked");
+	RenderExecutorTestAccess::Reset(executor);
 	renderer.GetTextureCache().UnmapMemory(address + 0x8000u, 0x1000u);
 	(void)commit(ab_stage);
 	const auto after_serial = RenderExecutorTestAccess::RuntimeTableSet(executor);

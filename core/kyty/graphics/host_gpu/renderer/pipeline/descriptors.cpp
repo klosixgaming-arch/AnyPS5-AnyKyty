@@ -74,6 +74,7 @@ constexpr size_t   MaxRuntimeRingSets           = 8;
 constexpr uint32_t MinRuntimeStateCapacity      = 4096;
 constexpr uint32_t RuntimeResolutionElements    = 1u << 18u;
 constexpr uint64_t IdleTableFrames              = 120;
+constexpr uint64_t IdleTablePressureFrames      = 30;
 
 uint64_t RuntimeStateDescriptorBudget() {
 	static const bool legacy = [] {
@@ -3293,7 +3294,13 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 			return false;
 		});
 		for (const auto ref: m_bound_images) {
-			if (ref.id) mark_image(ref.id.index);
+			if (!ref.id) continue;
+			const auto* image = ref.Get(texture_cache.m_slot_images);
+			if (image != nullptr && !image->binding.is_target && !image->binding.shader_write &&
+			    !image->binding.force_general && !image->binding.needs_rebind) {
+				continue;
+			}
+			mark_image(ref.id.index);
 		}
 	}
 	state.image_seq     = image_head;
@@ -3583,11 +3590,13 @@ void RenderExecutor::ReleaseTableBindingState(TableBindingState& state) {
 }
 
 void RenderExecutor::RetireIdleTableStates() {
-	const auto frame    = CurrentFrame();
-	const bool pressure = m_context.GetTextureCache().Collecting();
-	const auto idle     = pressure ? uint64_t {1} : IdleTableFrames;
+	const auto  frame         = CurrentFrame();
+	const auto& texture_cache = m_context.GetTextureCache();
+	const bool  critical      = texture_cache.CriticalPressure();
+	const bool  collecting    = texture_cache.Collecting();
+	const auto  idle          = critical ? uint64_t {1} : collecting ? IdleTablePressureFrames : IdleTableFrames;
 	if (frame <= idle) return;
-	m_runtime_stats.pressure_trims += pressure ? 1u : 0u;
+	m_runtime_stats.pressure_trims += (critical || collecting) ? 1u : 0u;
 	for (auto entry = m_runtime_states.begin(); entry != m_runtime_states.end();) {
 		if (entry->second.last_frame + idle < frame && entry->second.last_used != m_runtime_state_clock) {
 			ReleaseRuntimeTableState(entry->second);

@@ -7,6 +7,9 @@ namespace Libs::Graphics {
 
 struct RenderExecutorTestAccess {
 	static void Reset(RenderExecutor& executor) { executor.ResetBindings(); }
+	static void BindImage(RenderExecutor& executor, ImageId id, bool storage) {
+		executor.BindImage(id, storage);
+	}
 	static void BindRenderTarget(RenderExecutor& executor, ImageId id) {
 		(void)executor.BindRenderTarget(id);
 	}
