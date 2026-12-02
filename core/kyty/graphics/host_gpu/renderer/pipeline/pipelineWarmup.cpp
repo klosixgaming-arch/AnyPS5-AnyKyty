@@ -209,9 +209,8 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 			module->pipeline_requested = true;
 			auto& pipeline = m_compute_pipelines[module->id];
 			if (!lookup || !FindComputePipeline(m_graphics, pipeline, *module, m_driver_cache)) {
-				jobs.emplace_back([this, module, &pipeline, lookup, &drop](vk::PipelineCache cache) {
-					const auto mode = lookup ? ComputePipelineCacheMode::KnownMiss : ComputePipelineCacheMode::Full;
-					CreatePipelineInternal(m_graphics, pipeline, *module, cache, mode);
+				jobs.emplace_back([this, module, &pipeline, &drop](vk::PipelineCache cache) {
+					CreatePipelineInternal(m_graphics, pipeline, *module, cache, ComputePipelineCacheMode::Full);
 					drop(pipeline, module);
 				});
 			} else {

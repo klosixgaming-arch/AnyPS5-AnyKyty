@@ -4637,7 +4637,8 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		                                Deferrable(&deferred));
 		admitted = static_cast<bool>(ticket);
 		if (admitted) {
-			const auto mode = m_graphics.precache_rebuild_vulkan ? ComputePipelineCacheMode::Full : ComputePipelineCacheMode::KnownMiss;
+			const auto mode = m_graphics.precache_rebuild_vulkan || resumed ? ComputePipelineCacheMode::Full
+			                                                               : ComputePipelineCacheMode::KnownMiss;
 			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, mode);
 		}
 	}) && admitted;

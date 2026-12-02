@@ -6738,7 +6738,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		auto compiled = m_foreground_compile.Run([this, &module] {
 			ForegroundPipeline created;
 #if defined(ANYPS5_KYTY)
-			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache, ComputePipelineCacheMode::KnownMiss);
+			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache, ComputePipelineCacheMode::Full);
 #else
 			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache);
 #endif

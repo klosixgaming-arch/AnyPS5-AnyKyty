@@ -674,6 +674,22 @@ int Run(GraphicContext& graphics) {
 			      "a full creation with a valid binary failed");
 			Destroy(graphics, pipeline);
 			Check(fs::last_write_time(path) == stored_time, "a full creation compiled although a valid binary exists");
+			{
+				PipelineCache::Pipeline cross_pipeline;
+				vk::Result              cross_result = vk::Result::eErrorUnknown;
+				std::thread             worker([&] {
+					cross_result = Create(graphics, cross_pipeline, big, ComputePipelineCacheMode::Full);
+				});
+				worker.join();
+				Check(cross_result == vk::Result::eSuccess, "cross-thread full creation with a valid binary failed");
+				if (cross_result == vk::Result::eSuccess) {
+					Check(dispatcher.Run(cross_pipeline, 19u) == Expected(19u, BigSteps),
+					      "the cross-thread restored pipeline computes a wrong value");
+				}
+				Destroy(graphics, cross_pipeline);
+				Check(fs::last_write_time(path) == stored_time,
+				      "cross-thread full creation compiled although a valid binary exists");
+			}
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::KnownMiss) == vk::Result::eSuccess,
 			      "a creation for a known miss failed");
 			Destroy(graphics, pipeline);
