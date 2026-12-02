@@ -2588,10 +2588,250 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 
 #if defined(ANYPS5_KYTY)
+	struct ScopedProgramUnlock {
+		PipelineCache& cache;
+		bool           active;
+
+		ScopedProgramUnlock(PipelineCache& cache_ref, bool unlock) KYTY_NO_THREAD_SAFETY_ANALYSIS
+		    : cache(cache_ref), active(unlock) {
+			if (active) cache.UnlockPrograms();
+		}
+		~ScopedProgramUnlock() KYTY_NO_THREAD_SAFETY_ANALYSIS {
+			if (active) cache.LockPrograms();
+		}
+		ScopedProgramUnlock(const ScopedProgramUnlock&)            = delete;
+		ScopedProgramUnlock& operator=(const ScopedProgramUnlock&) = delete;
+	};
+	const ProgramKey saved_lookup_key = m_lookup_key;
 	std::optional<std::pair<ShaderRecompiler::IR::ResourceSpecialization, ShaderRecompiler::IR::ResourceSnapshot>>
 	           natural;
 	const auto build = [&]() KYTY_REQUIRES(m_program_lock) -> const ShaderModule* {
-#endif
+		const ProgramKey lookup_key = saved_lookup_key;
+		entry                       = m_program_cache.find(lookup_key);
+		SetShaderCompileOptions(options, params.hash, user_data, params.back_code,
+		                        RayTracing::NativeTraversals() && !m_guest_traversal, switches);
+		const bool                    had_entry            = (entry != m_program_cache.end());
+		ShaderRecompiler::ShaderSource* existing_call_source = had_entry ? entry->second.call_source.get() : nullptr;
+
+		ShaderRecompiler::ShaderSource               source;
+		std::unique_ptr<Program::ExpandCache>        expand_cache;
+		ShaderRecompiler::TranslateResult            translated;
+		std::optional<ShaderRecompiler::IR::ResourcePlan> extracted_plan;
+		ShaderRecompiler::IR::ResourceSnapshot       mat_resources;
+		ShaderRecompiler::IR::ResourceSpecialization mat_specialization;
+		bool                                         mat_ok           = true;
+		bool                                         unsupported_call = false;
+		bool                                         refresh_failed   = false;
+		uint32_t                                     unsupported_pc   = UINT32_MAX;
+
+		{
+			const ScopedProgramUnlock unlock(*this, t_execute_unlocked);
+			if (!had_entry) {
+				DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
+				                                    ShaderRecompiler::StageName(options.stage), params.hash));
+				source = ShaderRecompiler::PrepareShaderSource(params.code, options);
+				if (source.unsupported_call_pc != UINT32_MAX && !source.expand_calls) {
+					unsupported_call = true;
+					unsupported_pc   = source.unsupported_call_pc;
+				}
+			}
+			if (!unsupported_call) {
+				auto* current = !had_entry ? &source : existing_call_source;
+				if (current != nullptr) {
+					if (current->HasCalls()) {
+						if (!had_entry) {
+							if (current->expand_calls) {
+								Program::RefreshExpandedShaderSource(*current, expand_cache, runtime);
+							} else {
+								ShaderRecompiler::RefreshShaderSource(*current, runtime);
+							}
+							if (current->refresh_failed) refresh_failed = true;
+							runtime.call_words = current->call_words;
+						}
+						if (!refresh_failed) {
+							translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+							translated.program.source_reads = current->reads;
+						}
+					} else {
+						translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
+					}
+				} else {
+					translated = ShaderRecompiler::TranslateProgram(params.code, options);
+				}
+				if (!refresh_failed) {
+					if (!had_entry || source_changed) {
+						extracted_plan.emplace(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+					}
+					if (!had_entry) {
+						mat_ok = ShaderRecompiler::IR::MaterializeResources(*extracted_plan, runtime, mat_resources,
+						                                                    mat_specialization);
+					}
+				}
+			}
+		}
+
+		m_lookup_key = lookup_key;
+		entry        = m_program_cache.find(lookup_key);
+		if (unsupported_call) {
+			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
+			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
+			                 params.hash, unsupported_pc);
+			Common::SkipLog::Fail(Common::SkipLog::Cause::UnsupportedCall, params.hash);
+			if (entry == m_program_cache.end()) {
+				m_program_cache.emplace(lookup_key,
+				                        Program {.skip_dispatch = true, .skip_cause = Common::SkipLog::Cause::UnsupportedCall});
+			}
+			return nullptr;
+		}
+		if (refresh_failed) {
+			SkipCallExpansionFailure(params.hash, source);
+			if (entry == m_program_cache.end()) {
+				m_program_cache.emplace(lookup_key,
+				                        Program {.skip_dispatch = true, .skip_cause = Common::SkipLog::Cause::CallTables});
+			}
+			return nullptr;
+		}
+		if (entry == m_program_cache.end()) {
+			auto retained = source.HasCalls()
+			                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
+			                    : nullptr;
+			entry = m_program_cache.emplace(lookup_key, Program {
+			    .call_source   = std::move(retained),
+			    .expand_cache  = std::move(expand_cache),
+			    .resource_plan = std::move(*extracted_plan),
+			}).first;
+			auto& program = entry->second;
+			program.resources      = std::move(mat_resources);
+			program.specialization = std::move(mat_specialization);
+			if (!mat_ok) return skip_failure(program.resource_plan);
+		} else if (!had_entry) {
+			if (entry->second.skip_dispatch) {
+				if (entry->second.serve_runtime_samplers) {
+					retry_runtime_samplers = true;
+					return nullptr;
+				}
+				Common::SkipLog::Fail(entry->second.skip_cause, params.hash);
+				return nullptr;
+			}
+			if (!mat_ok) return skip_failure(entry->second.resource_plan);
+			entry->second.resources      = std::move(mat_resources);
+			entry->second.specialization = std::move(mat_specialization);
+			if (const auto* existing = entry->second.call_source ? entry->second.MatchModule<true>(push_data_cursor)
+			                                                     : entry->second.MatchModule<false>(push_data_cursor)) {
+				return bind(*existing);
+			}
+		} else if (source_changed) {
+			entry->second.resource_plan = std::move(*extracted_plan);
+			if (const auto* module = entry->second.FindModule<true>(runtime, push_data_cursor, failed)) {
+				return bind(*module);
+			}
+			if (failed) return skip_failure(entry->second.resource_plan);
+		}
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			if (const auto* prepared = RestoreLinkedModule(entry->first, entry->second, options, params.code, push_data_cursor)) {
+				return bind(*prepared);
+			}
+		}
+		entry->second.PromoteEmptyBuffers(entry->second.resources, entry->second.specialization, push_data_cursor);
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			FallbackComputeVariant(entry->first, entry->second, params, input_info, runtime, push_data_cursor, &natural);
+			if (!natural) WidenComputeVariant(entry->first, entry->second, params, input_info, push_data_cursor, natural);
+		}
+		if (!t_execute_unlocked) {
+			const auto* module = CompileModule(entry->second, entry->first, options, std::move(translated),
+			                                   push_data_cursor, params.code);
+			if (module == nullptr) Common::SkipLog::Fail(Common::SkipLog::Cause::ModuleNotBuilt, params.hash);
+			return module != nullptr ? bind(*module) : nullptr;
+		}
+
+		const auto                 spec_copy = entry->second.specialization;
+		const auto                 fc_span   = entry->second.FunctionCode();
+		const std::vector<uint32_t> func_code_copy(fc_span.begin(), fc_span.end());
+		std::vector<uint32_t>      spirv;
+		std::vector<uint32_t>      plain_spirv;
+		std::optional<ShaderModule> built_mod;
+		{
+			const ScopedProgramUnlock unlock(*this, true);
+			built_mod = BuildModule(lookup_key, options, std::move(translated), spec_copy, func_code_copy,
+			                        push_data_cursor, spirv, plain_spirv);
+		}
+		m_lookup_key = lookup_key;
+		entry        = m_program_cache.find(lookup_key);
+		if (!built_mod) {
+			entry->second.NoteFailed(push_data_cursor);
+			Common::SkipLog::Fail(Common::SkipLog::Cause::ModuleNotBuilt, params.hash);
+			return nullptr;
+		}
+		const auto& layout  = built_mod->info.bindings;
+		const auto  prog_fc = entry->second.FunctionCode();
+		for (const auto& other: entry->second.modules) {
+			if (other.specialization == built_mod->specialization &&
+			    other.info.bindings.push_data_start_dword == layout.push_data_start_dword &&
+			    std::ranges::equal(other.function_code, prog_fc)) {
+				DestroyModule(*built_mod);
+				return bind(other);
+			}
+		}
+		auto& added = entry->second.modules.emplace_back(std::move(*built_mod));
+		added.plan  = &entry->second.resource_plan;
+		CountAddedModule(lookup_key, entry->second, added);
+		const Program*      added_program = &entry->second;
+		const ShaderModule* added_module  = &added;
+		{
+			const ScopedProgramUnlock unlock(*this, true);
+			PersistAddedModule(lookup_key, *added_program, *added_module, spirv, plain_spirv, options,
+			                   params.code, push_data_cursor);
+		}
+		m_lookup_key = lookup_key;
+		entry        = m_program_cache.find(lookup_key);
+		return bind(*added_module);
+	};
+	const ShaderModule* built = nullptr;
+	if (Common::Fallback::Run("draw or dispatch skipped: the shader recompiler stopped",
+	                          "PipelineCache::GetProgram", params.hash, 0,
+	                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
+		if (retry_runtime_buffers) return GetRuntimeBufferProgram(params, input_info, push_data_cursor);
+		if (retry_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
+		return built;
+	}
+	m_lookup_key = saved_lookup_key;
+	const bool serve_runtime_samplers = ShaderRecompiler::IR::TakeRuntimeSamplerStop() && !runtime_samplers;
+	if (serve_runtime_samplers && m_runtime_sampler_logged.insert(params.hash).second) {
+		PipelineCacheLog("[kyty] shader 0x{:016x}: its sampler descriptors loaded at run time are served from a fixed "
+		                 "set of samplers",
+		                 params.hash);
+	}
+	Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
+	if (const auto found = m_program_cache.find(m_lookup_key); found != m_program_cache.end()) {
+		auto& program = found->second;
+		program.NoteFailed(push_data_cursor);
+		if (natural) {
+			program.specialization = std::move(natural->first);
+			program.resources      = std::move(natural->second);
+			natural.reset();
+			if (Common::Fallback::Run("draw or dispatch skipped: the shader recompiler stopped",
+			                          "PipelineCache::GetProgram", params.hash, 0,
+			                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
+				return built;
+			}
+			m_lookup_key = saved_lookup_key;
+			Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
+			program.NoteFailed(push_data_cursor);
+		}
+		program.serve_runtime_samplers = serve_runtime_samplers;
+		if (program.modules.empty() && !m_in_flight.contains(saved_lookup_key)) {
+			program.skip_dispatch = true;
+			program.skip_cause    = Common::SkipLog::Cause::RecompilerStopped;
+		}
+		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
+	} else {
+		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch          = true,
+		                                               .serve_runtime_samplers = serve_runtime_samplers,
+		                                               .skip_cause             = Common::SkipLog::Cause::RecompilerStopped});
+		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
+	}
+	return nullptr;
+#else
 	SetShaderCompileOptions(options, params.hash, user_data, params.back_code,
 	                        RayTracing::NativeTraversals() && !m_guest_traversal, switches);
 	ShaderRecompiler::ShaderSource source;
@@ -2657,18 +2897,6 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		if (failed) return skip_failure(entry->second.resource_plan);
 	}
-#if defined(ANYPS5_KYTY)
-	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-		if (const auto* prepared = RestoreLinkedModule(entry->first, entry->second, options, params.code, push_data_cursor)) {
-			return bind(*prepared);
-		}
-	}
-	entry->second.PromoteEmptyBuffers(entry->second.resources, entry->second.specialization, push_data_cursor);
-	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-		FallbackComputeVariant(entry->first, entry->second, params, input_info, runtime, push_data_cursor, &natural);
-		if (!natural) WidenComputeVariant(entry->first, entry->second, params, input_info, push_data_cursor, natural);
-	}
-#endif
 	const auto* module = CompileModule(entry->second, entry->first, options, std::move(translated),
 	                                   push_data_cursor, params.code);
 	if (module == nullptr) Common::SkipLog::Fail(Common::SkipLog::Cause::ModuleNotBuilt, params.hash);
@@ -2679,51 +2907,6 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 	}
 	return module != nullptr ? bind(*module) : nullptr;
-#if defined(ANYPS5_KYTY)
-	};
-	const ShaderModule* built = nullptr;
-	if (Common::Fallback::Run("draw or dispatch skipped: the shader recompiler stopped",
-	                          "PipelineCache::GetProgram", params.hash, 0,
-	                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
-		if (retry_runtime_buffers) return GetRuntimeBufferProgram(params, input_info, push_data_cursor);
-		if (retry_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
-		return built;
-	}
-	const bool serve_runtime_samplers = ShaderRecompiler::IR::TakeRuntimeSamplerStop() && !runtime_samplers;
-	if (serve_runtime_samplers && m_runtime_sampler_logged.insert(params.hash).second) {
-		PipelineCacheLog("[kyty] shader 0x{:016x}: its sampler descriptors loaded at run time are served from a fixed "
-		                 "set of samplers",
-		                 params.hash);
-	}
-	Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
-	if (const auto found = m_program_cache.find(m_lookup_key); found != m_program_cache.end()) {
-		auto& program = found->second;
-		program.NoteFailed(push_data_cursor);
-		if (natural) {
-			program.specialization = std::move(natural->first);
-			program.resources      = std::move(natural->second);
-			natural.reset();
-			if (Common::Fallback::Run("draw or dispatch skipped: the shader recompiler stopped",
-			                          "PipelineCache::GetProgram", params.hash, 0,
-			                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
-				return built;
-			}
-			Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
-			program.NoteFailed(push_data_cursor);
-		}
-		program.serve_runtime_samplers = serve_runtime_samplers;
-		if (program.modules.empty() && !m_in_flight.contains(found->first)) {
-			program.skip_dispatch = true;
-			program.skip_cause    = Common::SkipLog::Cause::RecompilerStopped;
-		}
-		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
-	} else {
-		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch          = true,
-		                                               .serve_runtime_samplers = serve_runtime_samplers,
-		                                               .skip_cause             = Common::SkipLog::Cause::RecompilerStopped});
-		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
-	}
-	return nullptr;
 #endif
 }
 
