@@ -263,7 +263,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxPlainMutex.cpp
 )
 
-set_property(SOURCE src/RunReport.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}")
+set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/RunReport.cpp TARGET_DIRECTORY libc APPEND PROPERTY INCLUDE_DIRECTORIES "${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}")
 
 find_package(Git QUIET)
 set(runReportRevisionRoot ${CMAKE_CURRENT_BINARY_DIR}/run_report_generated)
