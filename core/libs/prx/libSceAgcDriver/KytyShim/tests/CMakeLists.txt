@@ -747,10 +747,20 @@ if(NOT ANYPS5_KYTY_DLL)
     if(MINGW)
         target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE stdc++ gcc_eh)
     endif()
-    target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE Kyty::gpu libkernel libc)
+    if(WIN32)
+        target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE
+                "$<TARGET_GENEX_EVAL:kyty_shim_sampled_descriptor_budget_tests,$<TARGET_PROPERTY:Kyty::gpu,INTERFACE_LINK_LIBRARIES>>"
+                Kyty::gpu libSceAgcDriver libkernel libc)
+    else()
+        target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE Kyty::gpu libkernel libc)
+    endif()
     add_test(NAME kyty_shim_sampled_descriptor_budget COMMAND kyty_shim_sampled_descriptor_budget_tests)
     set_tests_properties(kyty_shim_sampled_descriptor_budget PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "kyty_shim_sampled_descriptor_budget: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    if(WIN32)
+        set_property(TEST kyty_shim_sampled_descriptor_budget APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+    endif()
 endif()
 
 add_test_executable(kyty_shim_gpu_control_loads_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuControlLoads.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
