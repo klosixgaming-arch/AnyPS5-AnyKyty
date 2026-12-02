@@ -226,9 +226,12 @@ struct EmitterState {
 		uint32_t integer = 0;
 		std::array<uint32_t, 4> offset {};
 		std::array<uint32_t, 4> entry {};
+		std::array<uint32_t, 4> denom {};
+		std::array<uint32_t, 4> inv {};
 		std::array<uint32_t, 4> convert {};
 		std::array<uint32_t, 4> constant {};
 	};
+	std::vector<LiveFormat>                         live_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
 	std::array<uint32_t, 4>                          mirror_metadata {};
 	uint32_t                                         deferred_host_accesses = 0;
@@ -248,6 +251,8 @@ struct EmitterState {
 	uint32_t                                         indirect_format_table = 0;
 	uint32_t                                         buffer_component_function = 0;
 	uint32_t                                         formatted_element_function = 0;
+	uint32_t                                         live_format_table = 0;
+	uint32_t                                         live_buffer_component_function = 0;
 	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
 	uint32_t                                         formatted_store_fields = 0;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;
@@ -623,6 +628,7 @@ Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::
 uint32_t SharedIndirectBufferResource(const EmitterState& state, uint32_t resource);
 
 void EmitMemoryBindings(EmitterState& state);
+void PrepareLiveFormatBindings(EmitterState& state);
 
 uint32_t LdsDwordCount(const EmitterState& state);
 void EnsureLdsStorage(EmitterState& state);

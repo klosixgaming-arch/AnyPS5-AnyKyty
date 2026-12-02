@@ -773,6 +773,92 @@ void CheckGenericTable(const GenericTable& table, uint32_t entries) {
 	std::printf("%s: %s: %u heap slots, %zu words\n", g_name, label.c_str(), table.slot_count, table.spirv.size());
 }
 
+std::string ReadSpirvString(std::span<const uint32_t> words) {
+	std::string text;
+	for (const uint32_t word: words) {
+		for (uint32_t byte = 0; byte < 4u; ++byte) {
+			const char ch = static_cast<char>((word >> (byte * 8u)) & 0xffu);
+			if (ch == '\0') return text;
+			text.push_back(ch);
+		}
+	}
+	return text;
+}
+
+void CheckLiveFormattedComputeDecoder() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {0x34020082u, 0xe00c1000u, 0x80000201u, 0xbf8c0000u,
+	                                  0xe0701000u, 0x80010201u, 0xbf810000u};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51a0u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	user[4] = static_cast<uint32_t>(TextureB);
+	user[5] = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[6] = 512u;
+	user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "live formatted decoder: runtime compute buffer materializes");
+	const bool has_live = std::ranges::any_of(specialization.buffers, [](const auto& buffer) {
+		constexpr auto live_mask = IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat;
+		return (buffer.packed_stride & live_mask) == live_mask;
+	});
+	Check(has_live, "live formatted decoder: specialization marks live buffer format");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "live formatted decoder: the module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "live formatted decoder: the module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	uint32_t   decoder_id   = 0;
+	bool       has_legacy   = false;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpName || inst.words.size() < 3u) continue;
+		const auto name = ReadSpirvString(inst.words.subspan(2u));
+		if (name == "decode_live_buffer_component") decoder_id = inst.words[1];
+		if (name == "convert_buffer_component" || name == "decode_formatted_element") has_legacy = true;
+	}
+	Check(decoder_id != 0u, "live formatted decoder: emits decode_live_buffer_component");
+	Check(!has_legacy, "live formatted decoder: omits legacy switch-based decoders");
+	size_t labels = 0, switches = 0, cond_branches = 0;
+	bool   inside = false;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpFunction && inst.words.size() >= 3u && inst.words[2] == decoder_id) inside = true;
+		if (!inside) continue;
+		labels += inst.op == spv::OpLabel ? 1u : 0u;
+		switches += inst.op == spv::OpSwitch ? 1u : 0u;
+		cond_branches += inst.op == spv::OpBranchConditional ? 1u : 0u;
+		if (inst.op == spv::OpFunctionEnd) break;
+	}
+	Check(labels == 1u && switches == 0u && cond_branches == 0u,
+	      "live formatted decoder: helper is single-block and branchless");
+	std::printf("%s: live formatted decoder: %zu label(s), %zu switch(es), %zu branch(es), %zu words\n", g_name,
+	            labels, switches, cond_branches, compiled.spirv.size());
+}
+
 }
 
 int main() {
@@ -788,6 +874,7 @@ int main() {
 		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim3D, "3D");
 		CheckTableDegamma();
 		CheckTablePlaceholder();
+		CheckLiveFormattedComputeDecoder();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}
