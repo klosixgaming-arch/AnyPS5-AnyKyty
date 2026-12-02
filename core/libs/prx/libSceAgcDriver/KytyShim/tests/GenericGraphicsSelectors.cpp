@@ -43,6 +43,7 @@ constexpr std::uint32_t SamplerField = 0x80;
 constexpr std::uint32_t ImageField = 0x40;
 constexpr std::uint32_t RecordBytes = 160;
 constexpr std::uint32_t LongRecordBytes = 65536u * 16u + RecordBytes;
+constexpr std::uint64_t LongRecordMappedBytes = (LongRecordBytes + Block - 1u) & ~(Block - 1u);
 constexpr std::uint32_t Format8888 = 56;
 constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t SwizzleXyzw = 0xfac;
@@ -188,7 +189,7 @@ void writeShader(std::span<std::byte> memory, std::uint64_t address, std::uint64
 
 void makeCapture(const std::filesystem::path& path, const Keys& keys) {
     using AgcDriver::FrameCallKind;
-    auto memory = std::vector<std::byte>(GuestBytes + (keys.long_records ? LongRecordBytes : 0u));
+    auto memory = std::vector<std::byte>(GuestBytes + (keys.long_records ? LongRecordMappedBytes : 0u));
     const auto commands = drawWords(keys.long_records);
     writeShader(memory, VertexHeader, VertexCode, 2, VertexWords);
     auto pixel = SampledWords;
