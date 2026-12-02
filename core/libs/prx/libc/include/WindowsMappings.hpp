@@ -1165,7 +1165,7 @@ private:
                     cursor = next == views.end() ? end : std::min(end, next->first);
                     continue;
                 }
-                const auto allocationEnd = privateAllocationEnd(cursor);
+                const auto [allocationStart, allocationEnd] = privateAllocationRange(cursor);
                 if (allocationEnd == 0) {
                     const auto reserved = reservedEnd(cursor);
                     if (reserved == 0) return refuse(Refusal::OutsidePrivate, cursor);
@@ -1182,7 +1182,7 @@ private:
                 collectPieces += (stop + pageBytes - 1) / pageBytes - cursor / pageBytes;
 #endif
                 const bool committed = !verifyDirect() || committedPrivate(cursor, stop);
-                if (collectTracked(clear, privateAllocationStart(cursor), allocationEnd, true, reinterpret_cast<void*>(cursor), stop - cursor, pages + *count, &available, &granularity) != 0) {
+                if (collectTracked(clear, allocationStart, allocationEnd, true, reinterpret_cast<void*>(cursor), stop - cursor, pages + *count, &available, &granularity) != 0) {
                     const auto memory = query(cursor);
                     if (memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE) return refuse(Refusal::Uncommitted, cursor);
                     fail("collect private guest writes");
@@ -1725,7 +1725,8 @@ private:
             run = &std::prev(next)->second;
             whole = run->watched && run->end >= block + blockBytes;
         } else {
-            whole = privateAllocationStart(block) != 0 && privateAllocationEnd(block) >= block + blockBytes;
+            const auto [allocationStart, allocationEnd] = privateAllocationRange(block);
+            whole = allocationStart != 0 && allocationEnd >= block + blockBytes;
         }
         track.NoteEdge(block, !whole);
         if (!whole) return WindowsPageTrack::Reason(PageTrackReason::Edge);
@@ -2114,18 +2115,20 @@ private:
         throw std::runtime_error(text);
     }
 
-    std::uintptr_t privateAllocationStart(std::uintptr_t address) const {
+    std::pair<std::uintptr_t, std::uintptr_t> privateAllocationRange(std::uintptr_t address) const {
         const auto next = privateAllocations.upper_bound(address);
-        if (next == privateAllocations.begin()) return 0;
+        if (next == privateAllocations.begin()) return {0, 0};
         const auto allocation = std::prev(next);
-        return address < allocation->second ? allocation->first : 0;
+        return address < allocation->second ? std::pair<std::uintptr_t, std::uintptr_t>{allocation->first, allocation->second}
+                                            : std::pair<std::uintptr_t, std::uintptr_t>{0, 0};
+    }
+
+    std::uintptr_t privateAllocationStart(std::uintptr_t address) const {
+        return privateAllocationRange(address).first;
     }
 
     std::uintptr_t privateAllocationEnd(std::uintptr_t address) const {
-        const auto next = privateAllocations.upper_bound(address);
-        if (next == privateAllocations.begin()) return 0;
-        const auto allocation = std::prev(next);
-        return address < allocation->second ? allocation->second : 0;
+        return privateAllocationRange(address).second;
     }
 
     static constexpr std::size_t pageBytes = 0x4000;
