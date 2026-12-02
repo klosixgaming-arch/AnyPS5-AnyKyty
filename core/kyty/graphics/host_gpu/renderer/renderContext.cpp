@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/decode/RecordReach.h"
 #include "graphics/shader/shaderBindings.h"
 #include "kernel/memory.h"
@@ -17,6 +18,7 @@
 
 #include <atomic>
 #include <span>
+#include <string>
 #include <bit>
 #include <algorithm>
 #include <array>
@@ -883,13 +885,14 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		if (!program.info.uses_dma) {
 			continue;
 		}
-		const auto failed = [&](BdaFullSyncReason reason) {
-			if (cause != nullptr) *cause = {reason, program.shader_hash};
+		const auto failed = [&](BdaFullSyncReason reason, BdaFullSyncCause::RecordReachFailure recordFailure = {}) {
+			if (cause != nullptr) *cause = {reason, program.shader_hash, recordFailure};
 			return false;
 		};
 		if (!program.info.dma_bounded && program.info.ray_query_reach.empty()) {
-			if (!AddRecordReach(*stage)) {
-				return failed(BdaFullSyncReason::RecordReachUnproven);
+			if (auto failure = AddRecordReach(*stage); failure.reason != nullptr) {
+				failure.stage = program.stage;
+				return failed(BdaFullSyncReason::RecordReachUnproven, failure);
 			}
 			continue;
 		}
@@ -1043,45 +1046,54 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 	return true;
 }
 
-bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
+BdaFullSyncCause::RecordReachFailure RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 	using Reach = ShaderRecompiler::Decoder::RecordReach;
 	constexpr uint64_t MaxRecords = 4096;
 	constexpr uint32_t MaxIndex   = 1u << 20u;
 	constexpr uint32_t MaxOffset  = 1u << 28u;
 	const auto&        program    = runtime.module->info;
 	Reach              reach;
-	if (program.info.dma_record_reach.empty() || !Reach::Unpack(program.info.dma_record_reach, reach)) {
-		return false;
+	if (program.info.dma_record_reach.empty()) {
+		return {"metadata", "missing"};
 	}
-	const auto readable = [this](uint64_t address, uint64_t size) {
-		return GuestRange {address, size}.Valid() && m_mapped_ranges.Contains(address, size) &&
-		       !(m_buffer_cache.MayBeGpuModified(address, size) &&
-		         m_buffer_cache.IsRegionGpuModified(address, size));
+	if (!Reach::Unpack(program.info.dma_record_reach, reach)) {
+		return {"metadata", "invalid"};
+	}
+	const auto read_failure = [this](uint64_t address, uint64_t size) -> const char* {
+		if (!GuestRange {address, size}.Valid()) return "invalid-range";
+		if (!m_mapped_ranges.Contains(address, size)) return "unmapped";
+		if (m_buffer_cache.MayBeGpuModified(address, size) && m_buffer_cache.IsRegionGpuModified(address, size)) {
+			return "gpu-modified";
+		}
+		return nullptr;
 	};
 	const auto& user_data  = runtime.resources->user_data;
-	const auto  descriptor = [&](const Reach::Descriptor& source, ShaderBufferResource& result) {
+	const auto  descriptor = [&](const Reach::Descriptor& source, ShaderBufferResource& result) -> const char* {
 		const auto index = uint64_t {source.user_sgpr} - program.user_data_base;
 		if (source.user_sgpr < program.user_data_base || index + 1u >= user_data.size()) {
-			return false;
+			return "missing-user-data";
 		}
 		const auto pointer = user_data[index] | (uint64_t {user_data[index + 1u]} << 32u);
-		if (pointer > UINT64_MAX - source.offset || !readable(pointer + source.offset, sizeof(result.fields))) {
-			return false;
+		if (pointer > UINT64_MAX - source.offset) {
+			return "address-overflow";
+		}
+		if (const auto* reason = read_failure(pointer + source.offset, sizeof(result.fields))) {
+			return reason;
 		}
 		std::memcpy(result.fields, reinterpret_cast<const void*>(pointer + source.offset), sizeof(result.fields));
-		return true;
+		return nullptr;
 	};
-	const auto load = [&](const ShaderBufferResource& buffer, uint64_t offset, void* data, uint64_t size) {
+	const auto load = [&](const ShaderBufferResource& buffer, uint64_t offset, void* data, uint64_t size) -> const char* {
 		std::memset(data, 0, size);
 		const auto bytes = buffer.GetSize();
 		if (buffer.Base48() == 0 || offset > bytes || size > bytes - offset) {
-			return true;
+			return nullptr;
 		}
-		if (!readable(buffer.Base48() + offset, size)) {
-			return false;
+		if (const auto* reason = read_failure(buffer.Base48() + offset, size)) {
+			return reason;
 		}
 		std::memcpy(data, reinterpret_cast<const void*>(buffer.Base48() + offset), size);
-		return true;
+		return nullptr;
 	};
 	const auto first_span = m_dma_spans.size();
 	const auto add        = [&](uint64_t address, uint64_t size) {
@@ -1099,13 +1111,17 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 	ShaderBufferResource    records;
 	ShaderBufferResource    pointers;
 	std::array<uint32_t, 2> range {};
-	if (!descriptor(reach.header, header) || !descriptor(reach.records, records) ||
-	    !descriptor(reach.pointers, pointers) || records.Stride() != reach.record_size ||
-	    pointers.Stride() != sizeof(pointers.fields) || reach.record_size > 0x1000u ||
-	    !load(header, reach.header_offset, range.data(), sizeof(range)) || range[1] > MaxRecords ||
-	    range[0] > MaxIndex) {
-		return false;
+	if (const auto* reason = descriptor(reach.header, header)) return {"header-descriptor", reason};
+	if (const auto* reason = descriptor(reach.records, records)) return {"record-descriptor", reason};
+	if (const auto* reason = descriptor(reach.pointers, pointers)) return {"pointer-descriptor", reason};
+	if (records.Stride() != reach.record_size) return {"record-descriptor", "stride-mismatch"};
+	if (pointers.Stride() != sizeof(pointers.fields)) return {"pointer-descriptor", "stride-mismatch"};
+	if (reach.record_size > 0x1000u) return {"record-size", "limit"};
+	if (const auto* reason = load(header, reach.header_offset, range.data(), sizeof(range))) {
+		return {"header-table", reason};
 	}
+	if (range[1] > MaxRecords) return {"record-count", "limit"};
+	if (range[0] > MaxIndex) return {"record-start", "limit"};
 	std::array<uint8_t, 0x1000> record {};
 	const auto                  field = [&](uint32_t offset) {
         uint32_t value = 0;
@@ -1113,8 +1129,8 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
         return value;
 	};
 	for (uint64_t index = range[0]; index < uint64_t {range[0]} + range[1]; index++) {
-		if (!load(records, index * reach.record_size, record.data(), reach.record_size)) {
-			return false;
+		if (const auto* reason = load(records, index * reach.record_size, record.data(), reach.record_size)) {
+			return {"record-table", reason};
 		}
 		const auto threads = field(reach.threads_field);
 		const auto first   = field(reach.first_field);
@@ -1125,9 +1141,11 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 		const auto last   = uint64_t {threads - 1u} * stride;
 		const auto entry  = field(reach.pointer_field);
 		std::array<uint32_t, 2> pointer {};
-		if (last > MaxOffset || entry > MaxIndex ||
-		    !load(pointers, uint64_t {entry} * sizeof(pointers.fields), pointer.data(), sizeof(pointer))) {
-			return false;
+		if (last > MaxOffset) return {"read-span", "offset-limit"};
+		if (entry > MaxIndex) return {"read-pointer-table", "index-limit"};
+		if (const auto* reason = load(pointers, uint64_t {entry} * sizeof(pointers.fields),
+		                              pointer.data(), sizeof(pointer))) {
+			return {"read-pointer-table", reason};
 		}
 		const auto high = static_cast<int16_t>(pointer[1]);
 		uint64_t   low_offset  = UINT64_MAX;
@@ -1140,9 +1158,7 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 					value = (value >> (attribute.byte * 8u)) & 0xffu;
 				}
 			}
-			if (value > MaxOffset) {
-				return false;
-			}
+			if (value > MaxOffset) return {"attribute", "offset-limit"};
 			low_offset  = std::min(low_offset, uint64_t {value} & ~uint64_t {3});
 			high_offset = std::max(high_offset, ((value + last) & ~uint64_t {3}) + attribute.end);
 		}
@@ -1153,15 +1169,16 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 		for (const auto store: reach.store_fields) {
 			const auto           target_entry = field(store);
 			ShaderBufferResource target;
-			if (target_entry > MaxIndex ||
-			    !load(pointers, uint64_t {target_entry} * sizeof(target.fields), target.fields, sizeof(target.fields))) {
-				return false;
+			if (target_entry > MaxIndex) return {"write-pointer-table", "index-limit"};
+			if (const auto* reason = load(pointers, uint64_t {target_entry} * sizeof(target.fields),
+			                              target.fields, sizeof(target.fields))) {
+				return {"write-pointer-table", reason};
 			}
 			const auto written = IndirectWriteTables::TargetRange(target);
 			add(written.address, written.size);
 		}
 	}
-	return true;
+	return {};
 }
 
 void RenderContext::NoteHleTlas(uint64_t header, uint64_t size, std::vector<uint64_t> blases) {
@@ -1484,11 +1501,17 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 			const auto [caller, reason] = DescribeBdaFullSync(cause.reason);
 			const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 			    std::chrono::system_clock::now().time_since_epoch()).count();
+			const auto& record_failure = cause.record_reach_failure;
+			const auto detail = audit && record_failure.reason != nullptr
+			                        ? fmt::format(" record_check={} record_failure={} record_stage={}",
+			                                      record_failure.check, record_failure.reason,
+			                                      ShaderRecompiler::StageName(record_failure.stage))
+			                        : std::string {};
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "[kyty-bda-full-sync] unix_ms={} frame={} tick={} mapping_epoch={} caller={} reason={} shader_hash={:016x} "
-			    "newly_requested_bytes={} mirror_bound_bytes_before={}\n",
+			    "newly_requested_bytes={} mirror_bound_bytes_before={}{}\n",
 			    unix_ms, FrameNumber(), m_command_scheduler.CurrentTick(), m_mapped_ranges_version, caller, reason,
-			    cause.shader_hash, newly_requested, bound_before));
+			    cause.shader_hash, newly_requested, bound_before, detail));
 		}
 	}
 	const std::array<uint64_t, 3> epochs {RegionManager::CpuDirtyEpoch(),

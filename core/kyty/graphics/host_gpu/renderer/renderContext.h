@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/strictWatch.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
+#include "graphics/shader/shader.h"
 #include "kernel/eventQueue.h"
 
 #include <array>
@@ -60,8 +61,15 @@ enum class BdaFullSyncReason : uint8_t {
 };
 
 struct BdaFullSyncCause {
+	struct RecordReachFailure {
+		const char* check = nullptr;
+		const char* reason = nullptr;
+		ShaderType stage = ShaderType::Unknown;
+	};
+
 	BdaFullSyncReason reason = BdaFullSyncReason::DirectRequest;
-	uint64_t shader_hash    = 0;
+	uint64_t          shader_hash = 0;
+	RecordReachFailure record_reach_failure {};
 };
 
 class RenderContext {
@@ -164,7 +172,7 @@ private:
 	void CacheTlasMemory(const ShaderStageRuntime& runtime, const RayTracing::TlasSource& source, bool note_instances);
 	[[nodiscard]] bool SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans,
 	                                       BdaFullSyncCause* cause = nullptr);
-	[[nodiscard]] bool AddRecordReach(const ShaderStageRuntime& runtime);
+	[[nodiscard]] BdaFullSyncCause::RecordReachFailure AddRecordReach(const ShaderStageRuntime& runtime);
 	[[nodiscard]] bool AddRayTracingReach(const ShaderStageRuntime& runtime);
 	[[nodiscard]] bool RayQueryTableVsharp(const ShaderStageRuntime& runtime, uint32_t table,
 	                                       ShaderBufferResource& vsharp);
