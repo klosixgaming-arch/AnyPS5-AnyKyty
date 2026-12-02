@@ -185,23 +185,33 @@ int Run(GraphicContext& graphics) {
 			sets.push_back(heap.Commit(pipeline.descriptor_set_layout));
 			Require(static_cast<bool>(sets.back()), "Commit returned no set");
 		}
-		const auto large_pools     = pools.load() - pools_before;
+		const auto exact_pools     = pools.load() - pools_before;
 		const auto resident_after  = ResidentBytes();
 		const auto device_after    = DeviceUsage(graphics);
-		Require(large_pools == 1, "four sets of the layout took " + std::to_string(large_pools) +
-		                              " new pools instead of one large pool");
+		Require(exact_pools == SetsPerLargePool,
+		        "four sets of the layout took " + std::to_string(exact_pools) + " exact transient pools instead of " +
+		            std::to_string(SetsPerLargePool));
 		sets.push_back(heap.Commit(pipeline.descriptor_set_layout));
 		Require(static_cast<bool>(sets.back()), "Commit returned no fifth set");
-		Require(pools.load() - pools_before == 2, "the fifth set did not open exactly one more large pool");
+		Require(pools.load() - pools_before == SetsPerLargePool + 1,
+		        "the fifth set did not open one more exact transient pool");
+		const auto                 tick = master_semaphore.CurrentTick();
+		(void)master_semaphore.NextTick();
+		const vk::SemaphoreSignalInfo reclaim_signal {.semaphore = master_semaphore.Handle(), .value = tick};
+		Require(graphics.device.signalSemaphore(&reclaim_signal) == vk::Result::eSuccess,
+		        "could not signal the semaphore to reclaim transient pools");
+		heap.TrimCompletedPools();
+		Require(pools.load() == pools_before, "completed exact transient pools were not reclaimed on trim");
 
 		const auto persistent = heap.CommitPersistent(pipeline.descriptor_set_layout);
 		Require(static_cast<bool>(persistent), "CommitPersistent returned no set");
 		heap.ReleasePersistent(persistent);
 
 		const uint64_t pool_images = TableImages * SetsPerLargePool;
-		std::printf("kyty_shim_rt_table_layout: large pool of %" PRIu64 " sampled images: host %+" PRId64
-		            " B, device %+" PRId64 " B\n",
-		            pool_images, Delta(resident_after, resident_before), Delta(device_after, device_before));
+		std::printf("kyty_shim_rt_table_layout: %u exact transient pools of %" PRIu64
+		            " sampled images total: host %+" PRId64 " B, device %+" PRId64 " B\n",
+		            SetsPerLargePool, pool_images, Delta(resident_after, resident_before),
+		            Delta(device_after, device_before));
 	}
 
 	graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
