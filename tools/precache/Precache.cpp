@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -28,9 +29,17 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <direct.h>
+#include <windows.h>
+#else
 #include <sched.h>
-#include <signal.h>
 #include <unistd.h>
+#endif
+#include <signal.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -65,10 +74,20 @@ void OnStopSignal(int signal) {
 }
 
 unsigned UsableCpus() {
+#ifdef _WIN32
+	DWORD_PTR process_mask = 0;
+	DWORD_PTR system_mask  = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) && process_mask != 0) {
+		return static_cast<unsigned>(std::popcount(static_cast<uintptr_t>(process_mask)));
+	}
+	const auto hw = std::thread::hardware_concurrency();
+	return hw > 0 ? hw : 1u;
+#else
 	cpu_set_t usable;
 	CPU_ZERO(&usable);
 	if (sched_getaffinity(0, sizeof(usable), &usable) != 0) return 1;
 	return std::max(1, CPU_COUNT(&usable));
+#endif
 }
 
 std::string DeviceSignature(const vk::PhysicalDeviceProperties& properties) {
@@ -477,7 +496,7 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 
 int PrepareComputeRecipe(const char* signatures);
 
-int main(int argc, char** argv) {
+static int PrecacheMain(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "--inventory") == 0) {
 		int first = 2;
 		uint32_t threads = 0;
@@ -542,7 +561,11 @@ int main(int argc, char** argv) {
 	    (compute_key_probe && (modules_only || compute_binaries || binary_index))) return 64;
 	g_title   = argv[2];
 	g_version = argv[3];
+#ifdef _WIN32
+	if (_chdir(argv[1]) != 0) {
+#else
 	if (chdir(argv[1]) != 0) {
+#endif
 		std::perror(argv[1]);
 		return 2;
 	}
@@ -550,12 +573,17 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "kyty_precache: key probe requires code and a compute-only manifest in the probe cache\n");
 		return 65;
 	}
+#ifdef _WIN32
+	::signal(SIGTERM, OnStopSignal);
+	::signal(SIGINT, OnStopSignal);
+#else
 	struct sigaction stop {};
 	stop.sa_handler = OnStopSignal;
 	stop.sa_flags = SA_RESETHAND;
 	sigemptyset(&stop.sa_mask);
 	sigaction(SIGTERM, &stop, nullptr);
 	sigaction(SIGINT, &stop, nullptr);
+#endif
 	const char* driver_cache_path = std::getenv("__GL_SHADER_DISK_CACHE_PATH");
 	const char* driver_cache_app  = std::getenv("__GL_SHADER_DISK_CACHE_APP_NAME");
 	const char* driver_cache_on   = std::getenv("__GL_SHADER_DISK_CACHE");
@@ -563,12 +591,20 @@ int main(int argc, char** argv) {
 	                               driver_cache_app != nullptr && *driver_cache_app != '\0' &&
 	                               (driver_cache_on == nullptr || std::strcmp(driver_cache_on, "0") != 0);
 	if (keep_driver_cache) {
+#ifdef _WIN32
+		if (_putenv_s("DISPLAY", "") != 0 || _putenv_s("XAUTHORITY", "") != 0) {
+#else
 		if (unsetenv("DISPLAY") != 0 || unsetenv("XAUTHORITY") != 0) {
+#endif
 			std::perror("kyty_precache: could not clear DISPLAY for the shared NVIDIA shader disk cache");
 			return 3;
 		}
 		std::fprintf(stderr, "kyty_precache: driver disk cache %s, application %s\n", driver_cache_path, driver_cache_app);
+#ifdef _WIN32
+	} else if (_putenv_s("__GL_SHADER_DISK_CACHE", "0") != 0) {
+#else
 	} else if (setenv("__GL_SHADER_DISK_CACHE", "0", 1) != 0) {
+#endif
 		std::perror("kyty_precache: could not disable the NVIDIA shader disk cache");
 		return 3;
 	} else {
@@ -714,3 +750,20 @@ int main(int argc, char** argv) {
 	std::fflush(stderr);
 	std::_Exit(stopped ? 128 + stopped : drained && binaries_complete && completed ? 0 : 124);
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+	std::vector<std::string> values;
+	std::vector<char*>       arguments;
+	values.reserve(argc);
+	arguments.reserve(argc);
+	for (int i = 0; i < argc; ++i) {
+		const auto value = std::filesystem::path(argv[i]).u8string();
+		values.emplace_back(value.begin(), value.end());
+	}
+	for (auto& value: values) arguments.push_back(value.data());
+	return PrecacheMain(argc, arguments.data());
+}
+#else
+int main(int argc, char** argv) { return PrecacheMain(argc, argv); }
+#endif

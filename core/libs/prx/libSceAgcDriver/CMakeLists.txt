@@ -212,7 +212,7 @@ if(NOT ANYPS5_KYTY_DLL)
         set_target_properties(kyty_precache_xxhash PROPERTIES PREFIX "" OUTPUT_NAME "xxhash"
                 RUNTIME_OUTPUT_DIRECTORY "${precacheToolsDir}")
         add_executable(kyty_precache EXCLUDE_FROM_ALL
-                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp
+                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp ${precacheSources}/ComputePrepare.cpp
                 KytyShim/src/Config.cpp KytyShim/src/NativeRt.cpp KytyShim/src/Log.cpp)
         add_dependencies(kyty_precache agc_trace_revision libSceAgcDriver kyty_precache_xxhash)
         target_include_directories(kyty_precache PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated)
