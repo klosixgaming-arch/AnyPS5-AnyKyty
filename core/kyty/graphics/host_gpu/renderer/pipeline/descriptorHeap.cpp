@@ -341,9 +341,16 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	if (!m_master_semaphore.IsFree(m_pending_pools.front().second)) {
 		m_master_semaphore.Refresh();
 	}
-	if (m_master_semaphore.IsFree(m_pending_pools.front().second) && Holds(m_pending_pools.front().first.sizes, needs)) {
-		auto pool = std::move(m_pending_pools.front().first);
-		m_pending_pools.pop_front();
+	auto reusable = m_pending_pools.end();
+	for (auto it = m_pending_pools.begin(); it != m_pending_pools.end() && m_master_semaphore.IsFree(it->second); ++it) {
+		if (Holds(it->first.sizes, needs)) {
+			reusable = it;
+			break;
+		}
+	}
+	if (reusable != m_pending_pools.end()) {
+		auto pool = std::move(reusable->first);
+		m_pending_pools.erase(reusable);
 		EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
 		UsePool(std::move(pool));
 	} else if (Holds(DescriptorPoolSizes, needs)) {
