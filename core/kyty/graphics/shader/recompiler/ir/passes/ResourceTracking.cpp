@@ -1260,7 +1260,6 @@ private:
 				if (same) break;
 			}
 			const bool keep = slot == m_program.srt_reads.size();
-			if (keep) m_program.srt_reads.push_back({Value(read), slot});
 			auto* block = read->Parent();
 			auto& list = block->Instructions();
 			const auto where = std::ranges::find_if(list, [&](const Inst& inst) {
@@ -1293,12 +1292,12 @@ private:
 						resolved->planning_handle = Value(&retained);
 					}
 				}
-				read->SetArg(0, resolved->planning_handle);
-				read->SetParent(nullptr);
-				m_program.value_storage.splice(m_program.value_storage.end(), list, where);
-			} else {
-				list.erase(where);
+				auto& retained_read = m_program.value_storage.emplace_back(read->GetOpcode(), read->Flags<uint64_t>());
+				retained_read.SetArg(0, resolved->planning_handle);
+				for (size_t arg = 1; arg < read->NumArgs(); ++arg) retained_read.SetArg(arg, read->Arg(arg));
+				m_program.srt_reads.push_back({Value(&retained_read), slot});
 			}
+			list.erase(where);
 		}
 		m_program.srt_plan_complete = true;
 	}

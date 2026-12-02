@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -137,12 +138,42 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 	for (auto& site: source.calls)
 		for (auto& value: site.target) value = value.Instruction()->Arg(0).Resolve();
 	query.value_storage.clear();
-	for (auto& inst: block) {
-		inst.SetParent(nullptr);
-		if (inst.GetOpcode() == ValueOpcode::LoadAddressU32 || inst.GetOpcode() == ValueOpcode::ReadConstBuffer)
-			inst.SetFlags(MemoryFlags {.index = inst.Flags<MemoryFlags>().index});
+	std::unordered_map<const Inst*, Inst*> remap;
+	remap.reserve(block.Instructions().size());
+	for (const auto& inst: block) {
+		auto& copy = query.value_storage.emplace_back(inst.GetOpcode(), inst.Flags<uint64_t>());
+		if (inst.GetOpcode() == ValueOpcode::LoadAddressU32 || inst.GetOpcode() == ValueOpcode::ReadConstBuffer) {
+			copy.SetFlags(MemoryFlags {.index = inst.Flags<MemoryFlags>().index});
+		}
+		remap.emplace(&inst, &copy);
 	}
-	query.value_storage.splice(query.value_storage.end(), block.Instructions());
+	const auto remap_value = [&](Value value) {
+		value = value.Resolve();
+		if (const auto* inst = value.TryInstruction()) {
+			if (const auto found = remap.find(inst); found != remap.end()) {
+				return Value(found->second);
+			}
+		}
+		return value;
+	};
+	auto dst = query.value_storage.begin();
+	for (const auto& inst: block) {
+		if (inst.GetOpcode() == ValueOpcode::Phi) {
+			for (size_t i = 0; i < inst.NumArgs(); ++i) {
+				dst->AddPhiOperand(inst.PhiBlock(i), remap_value(inst.Arg(i)));
+			}
+		} else {
+			for (size_t i = 0; i < inst.NumArgs(); ++i) {
+				dst->SetArg(i, remap_value(inst.Arg(i)));
+			}
+		}
+		++dst;
+	}
+	for (auto& site: source.calls) {
+		for (auto& value: site.target) {
+			value = remap_value(value);
+		}
+	}
 	source.call_targets = std::move(static_cast<ResourcePlan&>(query));
 	std::vector<Value> targets;
 	for (const auto& site: source.calls) targets.insert(targets.end(), site.target.begin(), site.target.end());

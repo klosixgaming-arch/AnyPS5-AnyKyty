@@ -10,7 +10,7 @@ namespace {
 
 using ControlPhis = decltype(ResourcePlan::control_phi_predecessors);
 
-void IoValues(Writer& writer, const Block::InstructionList& values, const ControlPhis& phis) {
+void IoValues(Writer& writer, const std::list<Inst>& values, const ControlPhis& phis) {
 	IoAll(writer, static_cast<uint32_t>(values.size()));
 	for (const auto& inst: values) {
 		writer.index.emplace(&inst, static_cast<uint32_t>(writer.index.size()));
@@ -33,7 +33,7 @@ void IoValues(Writer& writer, const Block::InstructionList& values, const Contro
 	writer.owner = nullptr;
 }
 
-void IoValues(Reader& reader, Block::InstructionList& values, ControlPhis& phis) {
+void IoValues(Reader& reader, std::list<Inst>& values, ControlPhis& phis) {
 	uint32_t count = 0;
 	Io(reader, count);
 	count = reader.Count(count);

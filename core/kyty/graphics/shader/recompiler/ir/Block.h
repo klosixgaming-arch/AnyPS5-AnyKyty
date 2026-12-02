@@ -29,7 +29,7 @@ struct InstNodeAllocator {
 	constexpr InstNodeAllocator(const InstNodeAllocator<U>&) noexcept {}
 
 	[[nodiscard]] T* allocate(size_t n) {
-		if (n == 1 && sizeof(T) <= 16384 && alignof(T) <= 64) {
+		if (n == 1 && sizeof(T) <= 16384 && alignof(T) <= alignof(std::max_align_t)) {
 			return static_cast<T*>(Detail::AllocateInstNode(sizeof(T), alignof(T)));
 		}
 		return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t {alignof(T)}));
@@ -39,7 +39,7 @@ struct InstNodeAllocator {
 		if (p == nullptr) {
 			return;
 		}
-		if (n == 1 && sizeof(T) <= 16384 && alignof(T) <= 64) {
+		if (n == 1 && sizeof(T) <= 16384 && alignof(T) <= alignof(std::max_align_t)) {
 			Detail::DeallocateInstNode(p, sizeof(T), alignof(T));
 			return;
 		}
