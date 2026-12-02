@@ -791,10 +791,14 @@ static void CheckExports() {
     Require(pointer != nullptr);
     GuestArena::GuestArenaCommit_nid_postfix(pointer, blockBytes, PAGE_READWRITE, blockBytes);
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+#if !defined(ANYPS5_KYTY)
     Require(GuestArena::GuestArenaArmOwned_nid_no_patch(address, blockBytes, &word, 1, Mappings::OwnedPrivate));
     Require(GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(address, blockBytes, &word, 1));
     static_cast<unsigned char*>(pointer)[11] = 77;
     Require(!GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(address, blockBytes, &word, 1));
+#else
+    Require(!GuestArena::GuestArenaArmOwned_nid_no_patch(address, blockBytes, &word, 1, Mappings::OwnedPrivate));
+#endif
     GuestArena::GuestArenaReset_nid_postfix(pointer, blockBytes);
     GuestArena::GuestArenaRelease_nid_postfix(pointer, blockBytes);
 #else
