@@ -101,6 +101,28 @@ uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	}
 }
 
+[[nodiscard]] ShaderKeySwitches DecodeShaderKeySwitches(std::span<const uint32_t> static_state) {
+	ShaderKeySwitches switches;
+	size_t            end = static_state.size();
+	if (end > 0 && static_state[end - 1] == RuntimeSamplersKey) {
+		switches.runtime_samplers = true;
+		--end;
+	}
+	if (end > 0 && static_state[end - 1] == RuntimeBuffersKey) {
+		switches.runtime_buffers = true;
+		--end;
+	}
+	if (end > 0 && static_state[end - 1] == GenericGraphicsKey) {
+		switches.generic_graphics = true;
+		--end;
+	}
+	if (end > 0 && static_state[end - 1] == LanePairsKey) {
+		switches.lane_pairs = true;
+		--end;
+	}
+	return switches;
+}
+
 #if !defined(ANYPS5_KYTY)
 vk::PolygonMode ResolvePolygonMode(const HW::ModeControl& mode, bool cull_front, bool cull_back) {
 	if (mode.poly_mode == 0) {
@@ -2489,6 +2511,18 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 		}
 #endif
+		if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			if (module != nullptr && prefer_generic && !runtime_buffers && !runtime_samplers && !m_queue_only &&
+			    cached.call_source == nullptr && !cached.skip_dispatch) {
+				auto       generic_lookup = entry->first;
+				const auto found_generic  = FindGenericGraphicsProgram(m_program_cache, generic_lookup);
+				const auto cursor         = ShaderRecompiler::IR::PushData::GraphicsStageCursor(entry->first.stage);
+				if (found_generic == m_program_cache.end() || found_generic->second.GenericModule(cursor) == nullptr) {
+					QueueGenericGraphicsCompile(entry->first, params, input_info, m_guest_traversal, true,
+					                            m_lane_pairs, true);
+				}
+			}
+		}
 		if (module != nullptr) return bind(*module);
 #if defined(ANYPS5_KYTY)
 		if (specialized && !cached.failed_variants.empty() &&
@@ -2638,6 +2672,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	const auto* module = CompileModule(entry->second, entry->first, options, std::move(translated),
 	                                   push_data_cursor, params.code);
 	if (module == nullptr) Common::SkipLog::Fail(Common::SkipLog::Cause::ModuleNotBuilt, params.hash);
+	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		if (module != nullptr && !runtime_buffers && !runtime_samplers && !m_queue_only &&
+		    entry->second.call_source == nullptr && !entry->second.skip_dispatch) {
+			QueueGenericGraphicsCompile(entry->first, params, input_info, m_guest_traversal, true, m_lane_pairs, true);
+		}
+	}
 	return module != nullptr ? bind(*module) : nullptr;
 #if defined(ANYPS5_KYTY)
 	};
@@ -3909,9 +3949,10 @@ struct PipelineCache::CompileJob {
 	uint32_t                                                    push_data_cursor = 0;
 	std::optional<ShaderRecompiler::IR::ResourceSpecialization> specialization;
 	TableVariant*                                               table = nullptr;
-	bool                                                        guest_traversal = false;
-	bool                                                        speculative     = false;
-	bool                                                        lane_pairs      = false;
+	bool                                                        guest_traversal  = false;
+	bool                                                        speculative      = false;
+	bool                                                        lane_pairs       = false;
+	bool                                                        generic_graphics = false;
 };
 
 #if defined(ANYPS5_KYTY)
@@ -3952,6 +3993,7 @@ void PipelineCache::QueueCompile(const ProgramKey& key, const ShaderParams& para
 	job->guest_traversal  = guest_traversal;
 	job->speculative      = speculative;
 	job->lane_pairs       = lane_pairs;
+	job->generic_graphics = DecodeShaderKeySwitches(key.static_state).generic_graphics;
 	if (specialization != nullptr) {
 		job->specialization = *specialization;
 	}
@@ -3974,6 +4016,41 @@ void PipelineCache::QueueCompile(const ProgramKey& key, const ShaderParams& para
 		m_jobs.push_back(std::move(job));
 	}
 	m_job_available.notify_one();
+}
+
+template <typename InputInfo>
+void PipelineCache::QueueGenericGraphicsCompile(const ProgramKey& exact_key, const ShaderParams& params,
+                                                const InputInfo& input_info, bool guest_traversal,
+                                                bool speculative, bool lane_pairs, bool own_source) {
+	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		if (exact_key.stage != ShaderType::Vertex && exact_key.stage != ShaderType::Pixel &&
+		    exact_key.stage != ShaderType::Mesh) {
+			return;
+		}
+		const auto switches = DecodeShaderKeySwitches(exact_key.static_state);
+		if (switches.generic_graphics || switches.runtime_buffers || switches.runtime_samplers) {
+			return;
+		}
+		ProgramKey generic_key;
+		SetShaderLookupKey(generic_key, params, input_info, guest_traversal,
+		                   {.lane_pairs = switches.lane_pairs || lane_pairs, .generic_graphics = true});
+		const uint32_t cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(exact_key.stage);
+		if (m_in_flight.contains(generic_key)) {
+			return;
+		}
+#if defined(ANYPS5_KYTY)
+		if (m_refused_generic_programs.contains(generic_key) ||
+		    m_speculative_failed_programs.contains(generic_key)) {
+			return;
+		}
+#endif
+		if (const auto found = m_program_cache.find(generic_key);
+		    found != m_program_cache.end() && found->second.GenericModule(cursor) != nullptr) {
+			return;
+		}
+		QueueCompile(generic_key, params, input_info, cursor, nullptr, guest_traversal, speculative, lane_pairs,
+		             own_source);
+	}
 }
 
 bool PipelineCache::WaitForCompile(const ProgramKey& key) {
@@ -4015,15 +4092,18 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
 	std::vector<uint32_t>                             spirv;
 	std::vector<uint32_t>                             plain_spirv;
-	auto options = StageCompileOptions(input_info, m_graphics.subgroup_size);
+	auto options         = StageCompileOptions(input_info, m_graphics.subgroup_size);
+	bool generic_refused = false;
+	std::string generic_refusal;
 #if defined(ANYPS5_KYTY)
 	const auto compile = [&] {
 #else
 	[&] {
 #endif
-		const auto user_data = std::span(job.params.user_data).first(job.params.user_data_count);
-		auto switches        = RuntimeDescriptorSwitches(job.key.static_state);
-		switches.lane_pairs  = job.lane_pairs;
+		const auto user_data      = std::span(job.params.user_data).first(job.params.user_data_count);
+		auto       switches       = DecodeShaderKeySwitches(job.key.static_state);
+		switches.lane_pairs       = switches.lane_pairs || job.lane_pairs;
+		switches.generic_graphics = switches.generic_graphics || job.generic_graphics;
 		SetShaderCompileOptions(options, job.params.hash, user_data, job.params.back_code,
 		                        RayTracing::NativeTraversals() && !job.guest_traversal, switches);
 		auto source = ShaderRecompiler::PrepareShaderSource(job.params.code, options);
@@ -4034,25 +4114,37 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 		plan            = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		auto specialization = job.specialization;
 		if (!specialization) {
-			GuestReadLog                           reads;
-			ShaderRecompiler::IR::ResourceSnapshot resources;
-			specialization.emplace();
-			ShaderRecompiler::IR::SrtRuntime runtime {
-			    .user_data                  = user_data,
-			    .shader_base                = job.params.Base(),
-			    .userdata                   = &reads,
-			    .read_specialization_memory = ReadAheadStrict,
-			    .record_load                = RecordAheadLoad,
-			    .record_loads               = RecordAheadLoads,
-			};
-			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				runtime.workgroup_counts      = input_info.workgroup_counts;
-				runtime.indirect_args_address = input_info.indirect_args_address;
-			}
-			runtime.runtime_stride = RuntimeStride(options.stage, job.params.hash);
-			if (!ShaderRecompiler::IR::MaterializeResources(*plan, runtime, resources,
-			                                                *specialization)) {
-				specialization.reset();
+			if (switches.generic_graphics) {
+				const auto  recorded_tables = RecordedTablesFor(job.key.hash);
+				const char* shape_refusal   = "shape";
+				specialization.emplace();
+				if (!ShaderRecompiler::IR::GenericGraphicsShape(*plan, *specialization, &shape_refusal,
+				                                                recorded_tables)) {
+					generic_refused = true;
+					generic_refusal = shape_refusal != nullptr ? shape_refusal : "shape";
+					specialization.reset();
+				}
+			} else {
+				GuestReadLog                           reads;
+				ShaderRecompiler::IR::ResourceSnapshot resources;
+				specialization.emplace();
+				ShaderRecompiler::IR::SrtRuntime runtime {
+				    .user_data                  = user_data,
+				    .shader_base                = job.params.Base(),
+				    .userdata                   = &reads,
+				    .read_specialization_memory = ReadAheadStrict,
+				    .record_load                = RecordAheadLoad,
+				    .record_loads               = RecordAheadLoads,
+				};
+				if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+					runtime.workgroup_counts      = input_info.workgroup_counts;
+					runtime.indirect_args_address = input_info.indirect_args_address;
+				}
+				runtime.runtime_stride = RuntimeStride(options.stage, job.params.hash);
+				if (!ShaderRecompiler::IR::MaterializeResources(*plan, runtime, resources,
+				                                                *specialization)) {
+					specialization.reset();
+				}
 			}
 		}
 		if (specialization) {
@@ -4080,6 +4172,10 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 		                                              .skip_cause             = Common::SkipLog::Cause::RecompilerStopped});
 	}
 #if defined(ANYPS5_KYTY)
+	if (generic_refused) {
+		m_refused_generic_programs.insert(job.key);
+		NoteGenericRefusal(job.key.hash, generic_refusal);
+	}
 	if (!compiled && job.speculative) {
 		m_speculative_failed.fetch_add(1, std::memory_order_relaxed);
 		if (!job.specialization) {

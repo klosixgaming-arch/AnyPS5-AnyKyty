@@ -2246,9 +2246,38 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		};
 		if (!has_snapshot(state.vertex_info[0].stage) || (state.ps_active && !has_snapshot(state.ps_input_info.stage)))
 			return refuse("missing buffer descriptors", "no resource plan");
-		const auto portable = [](const ShaderStageRuntime& stage, uint32_t mask) {
+		const auto portable = [&](const ShaderStageRuntime& stage, const ShaderRecompiler::IR::ResourcePlan* plan,
+		                          uint32_t mask) {
 			using namespace ShaderRecompiler::IR;
-			auto result = stage.module->specialization;
+			ResourceSpecialization result;
+			bool                   specialized = false;
+			if (stage.module->info.bindings.generic_graphics && plan != nullptr) {
+				ResourceSnapshot direct_snapshot;
+				direct_snapshot.buffers  = stage.resources->buffers;
+				direct_snapshot.samplers = stage.resources->samplers;
+				if (stage.resources->images.size() >= plan->info.images.size()) {
+					direct_snapshot.images.assign(
+					    stage.resources->images.begin(),
+					    stage.resources->images.begin() + static_cast<std::ptrdiff_t>(plan->info.images.size()));
+					const size_t limit = std::min(stage.resources->images.size(), stage.module->specialization.images.size());
+					for (size_t i = plan->info.images.size(); i < limit; ++i) {
+						const auto root = stage.module->specialization.images[i].indirect_root;
+						if (root >= plan->info.images.size()) continue;
+						const auto&  desc   = stage.resources->images[i];
+						const size_t dwords = std::min<size_t>(desc.dword_count, desc.dwords.size());
+						if (std::ranges::any_of(std::span(desc.dwords).first(dwords),
+						                        [](uint32_t word) { return word != 0u; })) {
+							direct_snapshot.images[root] = desc;
+						}
+					}
+				} else {
+					direct_snapshot.images = stage.resources->images;
+				}
+				specialized = pipelines.SpecializeDirectResources(*plan, direct_snapshot, result);
+			}
+			if (!specialized) {
+				result = stage.module->specialization;
+			}
 			for (size_t i = 0; i < result.buffers.size(); ++i) {
 				auto& stride = result.buffers[i].packed_stride;
 				if (!HasRuntimeStride(stride) || (stride & (1u << 14u)) != 0u ||
@@ -2265,8 +2294,8 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			}
 			return result;
 		};
-		const auto vertex_portable = portable(state.vertex_info[0].stage, pair->portable[0]);
-		const auto pixel_portable  = state.ps_active ? portable(state.ps_input_info.stage, pair->portable[1])
+		const auto vertex_portable = portable(state.vertex_info[0].stage, vertex_plan, pair->portable[0]);
+		const auto pixel_portable  = state.ps_active ? portable(state.ps_input_info.stage, pixel_plan, pair->portable[1])
 		                                             : ShaderRecompiler::IR::ResourceSpecialization {};
 		using ShaderRecompiler::IR::PushData;
 		auto pixel_cursor = PushData::GraphicsStageCursor(ShaderType::Pixel);
