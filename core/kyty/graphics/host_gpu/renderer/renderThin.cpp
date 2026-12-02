@@ -634,6 +634,10 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	const auto& program  = input_info.stage.module->info;
 	const auto& snapshot = *input_info.stage.resources;
 	const auto& layout   = program.bindings;
+	if (!snapshot.gpu_flat_loads.empty() || input_info.lds_storage ||
+	    input_info.dispatch_thread_dimensions != bound.thread_dimensions) {
+		return false;
+	}
 	if ((layout.descriptor_mask & (uint64_t {1} << static_cast<uint32_t>(BindingKind::FlattenedSrt))) != 0 &&
 	    snapshot.flattened_srt.empty()) {
 		return false;
@@ -727,6 +731,10 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	const auto& program           = input_info.stage.module->info;
 	constexpr uint32_t OrderedAppend = 1u << 3u;
 	auto facts = Thin::DescribeProgram(program, *input_info.stage.resources, input_info.stage.module->specialization);
+	facts.gpu_flat_loads =
+	    facts.gpu_flat_loads ||
+	    (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0 &&
+	     !bindings.flattened_srt_known);
 	Thin::NotePipeline(facts, pipeline.pipeline != nullptr, pipeline.uses_image_heap);
 	facts.lds_storage          = input_info.lds_storage || bindings.shared_memory.buffer != nullptr;
 	facts.write_targets        = facts.write_targets || indirect_writes;
@@ -1747,6 +1755,9 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 		const auto& program  = runtime.module->info;
 		const auto& snapshot = *runtime.resources;
 		const auto& layout   = program.bindings;
+		if (!snapshot.gpu_flat_loads.empty()) {
+			return false;
+		}
 		if ((layout.descriptor_mask & (uint64_t {1} << static_cast<uint32_t>(BindingKind::FlattenedSrt))) != 0 &&
 		    snapshot.flattened_srt.empty()) {
 			return false;
@@ -1894,6 +1905,10 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 		const auto& runtime = *prepared->runtime;
 		const auto& program = runtime.module->info;
 		auto        facts   = Thin::DescribeProgram(program, *runtime.resources, runtime.module->specialization);
+		facts.gpu_flat_loads =
+		    facts.gpu_flat_loads ||
+		    (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0 &&
+		     !prepared->flattened_srt_known);
 		Thin::NotePipeline(facts, pipeline.pipeline != nullptr, pipeline.uses_image_heap);
 		facts.lds_storage = prepared->shared_memory.buffer != nullptr;
 		if (!Thin::CanServeBoundDraw(facts) || !program.info.indexed_buffer_reads.empty() ||

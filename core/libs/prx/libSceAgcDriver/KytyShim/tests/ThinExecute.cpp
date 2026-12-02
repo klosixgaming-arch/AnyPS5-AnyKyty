@@ -544,6 +544,13 @@ void BoundDispatch() {
 	reject([](auto& f) { f.pipeline_ready = false; }, "missing pipeline");
 	reject([](auto& f) { f.indexed_buffer_reads = true; }, "indexed buffer reads");
 	reject([](auto& f) { f.gpu_flat_loads = true; }, "GPU flat loads");
+	{
+		auto copy           = eligible;
+		copy.gpu_flat_loads = true;
+		Check((Thin::Classify(copy) & Thin::Bit(Thin::Refusal::GpuFlatLoads)) != 0 &&
+		          !Thin::CanServeBoundDispatch(copy),
+		      "bound dispatch classifies GPU flat loads and refuses");
+	}
 	reject([](auto& f) { f.image_tables = true; }, "image tables");
 	reject([](auto& f) { f.image_heap = true; }, "image heap");
 	reject([](auto& f) { f.lds_storage = true; }, "LDS storage");
@@ -688,6 +695,13 @@ void BoundDraw() {
 	reject([](auto& f) { f.pipeline_ready = false; }, "missing pipeline");
 	reject([](auto& f) { f.indexed_buffer_reads = true; }, "indexed buffer reads");
 	reject([](auto& f) { f.gpu_flat_loads = true; }, "GPU flat loads");
+	{
+		auto copy           = eligible;
+		copy.gpu_flat_loads = true;
+		Check((Thin::Classify(copy) & Thin::Bit(Thin::Refusal::GpuFlatLoads)) != 0 &&
+		          !Thin::CanServeBoundDraw(copy),
+		      "bound draw classifies GPU flat loads and refuses");
+	}
 	reject([](auto& f) { f.image_tables = true; }, "image tables");
 	reject([](auto& f) { f.image_heap = true; }, "image heap");
 	reject([](auto& f) { f.lds_storage = true; }, "LDS storage");
