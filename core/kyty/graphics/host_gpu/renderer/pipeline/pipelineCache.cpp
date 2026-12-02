@@ -571,26 +571,6 @@ std::string PipelineCacheTitleId() {
 	return title_id;
 }
 
-bool LdsLaneSyncEnabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY76_LDS_SYNC");
-		const bool  on    = value == nullptr || std::strcmp(value, "0") != 0;
-		Log::WriteToConsoleAndLog(on ? "76 LDS lane sync: on (wave64 halves)\n" : "76 LDS lane sync: off\n");
-		return on;
-	}();
-	return enabled;
-}
-
-bool F32ProductNoContractionEnabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_F32_PRODUCT_NO_CONTRACTION");
-		const bool  on    = value == nullptr || std::strcmp(value, "0") != 0;
-		Log::WriteToConsoleAndLog(on ? "f32 product NoContraction: on\n" : "f32 product NoContraction: off\n");
-		return on;
-	}();
-	return enabled;
-}
-
 std::filesystem::path PipelineCacheDirectory() {
 	std::filesystem::path directory = "_PipelineCache";
 	if (Config::RayTracingStatsEnabled() && RayTracing::NativeTraversals()) {
@@ -1206,10 +1186,6 @@ bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
 	return std::memcmp(this, &other, sizeof(*this)) == 0;
 }
 #endif
-
-std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPipelineKey& key) const {
-	return XXH3_64bits(&key, sizeof(key));
-}
 
 std::span<const uint32_t> PipelineCache::Program::FunctionCode() const {
 	return call_source

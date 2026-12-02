@@ -166,6 +166,7 @@ set(kytyStorePipelineSources
     pipelineLinkedStore.h
     pipelineProgramHash.cpp
     pipelineShaderModule.cpp
+    pipelineShaderOptions.cpp
     pipelineShaderOptions.h
     pipelineStoreFormat.h
     pipelineStoreRecord.cpp
@@ -270,6 +271,7 @@ set(KYTY_GPU_EXCEPTIONS
     graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
     graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.cpp
     graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp
+    graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.cpp
     graphics/presentation/window/swapchain.cpp
 )
 list(TRANSFORM KYTY_GPU_EXCEPTIONS PREPEND "${KYTY_DIR}/")

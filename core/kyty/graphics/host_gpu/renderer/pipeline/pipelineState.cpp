@@ -1,14 +1,42 @@
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
+
+bool LdsLaneSyncEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY76_LDS_SYNC");
+		const bool  on    = value == nullptr || std::strcmp(value, "0") != 0;
+		Log::WriteToConsoleAndLog(on ? "76 LDS lane sync: on (wave64 halves)\n" : "76 LDS lane sync: off\n");
+		return on;
+	}();
+	return enabled;
+}
+
+bool F32ProductNoContractionEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_F32_PRODUCT_NO_CONTRACTION");
+		const bool  on    = value == nullptr || std::strcmp(value, "0") != 0;
+		Log::WriteToConsoleAndLog(on ? "f32 product NoContraction: on\n" : "f32 product NoContraction: off\n");
+		return on;
+	}();
+	return enabled;
+}
+
+std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPipelineKey& key) const {
+	return XXH3_64bits(&key, sizeof(key));
+}
 
 vk::ShaderStageFlagBits NativeShaderStage(ShaderType stage) {
 	switch (stage) {
@@ -83,12 +111,27 @@ void AddGraphicsLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& desc
 #include "graphics/guest_gpu/hardwareContext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <ranges>
 #include <tuple>
 #include <type_traits>
 
 namespace Libs::Graphics {
+
+namespace {
+
+std::atomic_bool g_dynamic_depth_clip = false;
+
+}
+
+void SetDynamicDepthClip(bool dynamic) {
+	g_dynamic_depth_clip.store(dynamic, std::memory_order_relaxed);
+}
+
+bool DynamicDepthClip() {
+	return g_dynamic_depth_clip.load(std::memory_order_relaxed);
+}
 
 vk::PolygonMode ResolvePolygonMode(const HW::ModeControl& mode, bool cull_front, bool cull_back) {
 	if (mode.poly_mode == 0) {
