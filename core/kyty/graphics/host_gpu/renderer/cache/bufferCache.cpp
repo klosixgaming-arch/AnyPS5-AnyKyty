@@ -1084,8 +1084,8 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 				g_replay_trace_id = trace->id;
 			}
 			g_readback_replay.published = true;
-			g_readback_replay.begin     = vaddr;
-			g_readback_replay.end       = vaddr + (g_readback_replay.copied ? load_size : read_size);
+			g_readback_replay.begin     = g_readback_replay.copied ? vaddr : pages_begin;
+			g_readback_replay.end       = g_readback_replay.copied ? vaddr + load_size : pages_end;
 			split.released_async.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			gpu.SendReadbackCommandSync(std::move(operation));

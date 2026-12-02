@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/include/Api.hpp"
 
 #include <algorithm>
 #include <array>
@@ -380,6 +381,98 @@ void TestOverlappingBoundaryDmaAndRemap(RenderContext& renderer, uint64_t base_a
 	Require(remapped_val == 0x13572468u, "remapped range returned stale bytes");
 }
 
+void TestReplayAfterReadbackPageSpan(RenderContext& renderer) {
+	auto&              gpu     = renderer.GetGpu();
+	auto&              buffers = renderer.GetBufferCache();
+	constexpr uint64_t Block   = 0x10000u;
+	constexpr uint64_t Mapped  = 2u * Block;
+	void*              guest   = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, Mapped, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for readback replay test");
+	std::memset(guest, 0, Mapped);
+	const auto raw  = reinterpret_cast<uint64_t>(guest);
+	const auto page = (raw + Block - 1u) / Block * Block;
+	ScopeExit  unmap {[&] {
+		gpu.WaitForIdle();
+		renderer.UnmapMemory(raw, Mapped);
+		gpu.WaitForIdle();
+		(void)sceKernelMunmap(raw, Mapped);
+	}};
+
+	const auto write_gpu = [&](uint32_t pattern, bool flush) {
+		gpu.SendCommandSync([&] {
+			(void)buffers.ObtainRange(page, 64u, true, true);
+			buffers.FillBuffer(page, 64u, pattern, false);
+			if (flush) {
+				renderer.GetCommandScheduler().Flush();
+			}
+		});
+		Require(buffers.IsRegionGpuModified(page, TRACKER_PAGE_SIZE),
+		        "GPU fill did not mark the page GPU-modified");
+	};
+
+	{
+		write_gpu(0xCAFEBABEu, false);
+
+		BufferCache::AllowReplayAfterReadback(0);
+		buffers.ReadMemory(page + 128u, 1u, false, true);
+
+		uint64_t       begin  = 0;
+		uint64_t       end    = 0;
+		const uint8_t* copied = nullptr;
+		const bool     ok     = BufferCache::TakeReplayAfterReadback(&begin, &end, &copied);
+		buffers.WaitReadbackRelease();
+		Require(ok && copied == nullptr && begin == page && end == page + TRACKER_PAGE_SIZE,
+		        "uncopied readback replay did not publish the full downloaded page span");
+
+		uint32_t val = 0;
+		std::memcpy(&val, reinterpret_cast<const void*>(page), sizeof(val));
+		Require(val == 0xCAFEBABEu, "uncopied readback did not publish the downloaded page data");
+	}
+
+	{
+		write_gpu(0xA1B2C3D4u, true);
+
+		BufferCache::AllowReplayAfterReadback(4);
+		buffers.ReadMemory(page + 128u, 1u, false, true);
+
+		uint64_t       begin  = 0;
+		uint64_t       end    = 0;
+		const uint8_t* copied = nullptr;
+		const bool     ok     = BufferCache::TakeReplayAfterReadback(&begin, &end, &copied);
+		buffers.WaitReadbackRelease();
+		Require(ok && copied == nullptr && begin == page && end == page + TRACKER_PAGE_SIZE,
+		        "copy-queue false-sharing replay did not publish the full downloaded page span");
+
+		uint32_t val = 0;
+		std::memcpy(&val, reinterpret_cast<const void*>(page), sizeof(val));
+		Require(val == 0xA1B2C3D4u, "copy-queue false-sharing readback did not publish the downloaded page data");
+	}
+
+	{
+		write_gpu(0x12345678u, true);
+
+		BufferCache::AllowReplayAfterReadback(4);
+		buffers.ReadMemory(page, 1u, false, true);
+
+		uint64_t       begin  = 0;
+		uint64_t       end    = 0;
+		const uint8_t* copied = nullptr;
+		const bool     ok     = BufferCache::TakeReplayAfterReadback(&begin, &end, &copied);
+		buffers.WaitReadbackRelease();
+		Require(ok, "copy-queue scalar load replay did not publish after readback");
+		if (copied != nullptr) {
+			uint32_t val = 0;
+			std::memcpy(&val, copied, sizeof(val));
+			Require(begin == page && end == page + 4u && val == 0x12345678u,
+			        "copied scalar load snapshot had unexpected span or value");
+		} else {
+			Require(begin == page && end == page + TRACKER_PAGE_SIZE,
+			        "uncopied scalar load fallback did not publish the full page span");
+		}
+	}
+}
+
 void PrintStats(const char* name, std::vector<double> samples, int ok) {
 	double total = 0.0;
 	for (double v : samples) {
@@ -491,6 +584,7 @@ void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	TestImmediateRetirementWakeup(renderer);
 	TestCrossQueueTransitiveOrder(renderer, base_addr);
 	TestOverlappingBoundaryDmaAndRemap(renderer, base_addr);
+	TestReplayAfterReadbackPageSpan(renderer);
 
 	renderer.GetGpu().WaitForIdle();
 	renderer.ShutdownGpu();
