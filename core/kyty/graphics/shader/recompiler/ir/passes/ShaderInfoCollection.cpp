@@ -689,6 +689,15 @@ static std::optional<BufferWriteSpan> ProveBufferWrite(Value offset, uint64_t sc
 	return BufferWriteSpan {static_cast<uint32_t>(base), varies};
 }
 
+static bool IsUnconditionalOrDispatchBound(Value value, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (value == Value(true) || IsDispatchBoundTest(value)) return true;
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || inst->GetOpcode() != ValueOpcode::LogicalAnd || depth > 16u) return false;
+	return IsUnconditionalOrDispatchBound(inst->Arg(0), depth + 1u) &&
+	       IsUnconditionalOrDispatchBound(inst->Arg(1), depth + 1u);
+}
+
 static void CollectProvenBufferWrites(Program& program, const ShaderComputeInputInfo& input) {
 	if (program.table_mode || program.dispatcher_fallback || program.info.uses_dma ||
 	    program.has_address_writes || program.blocks.size() != 2) {
@@ -725,7 +734,7 @@ static void CollectProvenBufferWrites(Program& program, const ShaderComputeInput
 			const auto scalar = inst.Arg(3).Resolve();
 			const auto exec = inst.Arg(inst.NumArgs() - 1).Resolve();
 			if (!index.IsImmediate() || index.U32() != 0 || !scalar.IsImmediate() ||
-			    !exec.IsImmediate() || !exec.U1()) {
+			    !IsUnconditionalOrDispatchBound(exec)) {
 				return;
 			}
 			const auto span = ProveBufferWrite(offset, uint64_t {scalar.U32()} + mem.offset,
