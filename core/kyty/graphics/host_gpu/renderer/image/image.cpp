@@ -147,6 +147,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		if (!from_color_clear) {
 			ContentChanged();
 		}
+		NotifyDepthCopies();
 	}
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;

@@ -50,6 +50,20 @@ struct RenderExecutorTestAccess {
 	static vk::DescriptorSet RuntimeTableSet(const RenderExecutor& executor) { return executor.m_runtime_table_set; }
 	using RuntimeTableStats = RenderExecutor::RuntimeTableStats;
 	static RuntimeTableStats RuntimeStats(const RenderExecutor& executor) { return executor.m_runtime_stats; }
+	static size_t            RuntimeAlwaysCount(const RenderExecutor& executor) {
+		return executor.m_runtime_last_state != nullptr ? executor.m_runtime_last_state->always.size() : 0u;
+	}
+	static size_t FixedPendingCount(const RenderExecutor&, const PreparedBindings& prepared) {
+		return prepared.table_state != nullptr
+		           ? static_cast<const RenderExecutor::TableBindingState*>(prepared.table_state)->watch.Pending()
+		           : 0u;
+	}
+	static size_t FixedAlwaysCount(const RenderExecutor&, const PreparedBindings& prepared) {
+		return prepared.table_state != nullptr
+		           ? static_cast<const RenderExecutor::TableBindingState*>(prepared.table_state)->always.size()
+		           : 0u;
+	}
+	static uint64_t FixedCandidates(const RenderExecutor& executor) { return executor.m_table_stats.candidates; }
 	static size_t            RuntimeStates(const RenderExecutor& executor) { return executor.m_runtime_states.size(); }
 	static std::vector<vk::DescriptorImageInfo> RuntimeInfos(const RenderExecutor& executor) {
 		return executor.m_runtime_last_state != nullptr ? executor.m_runtime_last_state->infos

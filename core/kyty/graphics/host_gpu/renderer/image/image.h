@@ -268,6 +268,7 @@ public:
 			std::scoped_lock lock {heap_mutex};
 			heap_changes.push_back({info.data, serial});
 		}
+		NotifyDepthCopies();
 	}
 	void StateChanged() const noexcept {
 		ContentChanged();
@@ -275,6 +276,44 @@ public:
 		if (version != nullptr) {
 			change_journal.Push(version_index);
 			version->fetch_add(1u, std::memory_order_release);
+		}
+		NotifyDepthCopies();
+	}
+	struct DepthCopyWatcher {
+		std::atomic<uint32_t>* version = nullptr;
+		uint32_t               index   = 0;
+	};
+	void AddDepthCopyWatcher(std::atomic<uint32_t>* copy_version, uint32_t copy_index) {
+		if (copy_version == nullptr) {
+			return;
+		}
+		std::scoped_lock lock {depth_copy_mutex};
+		for (const auto& existing: depth_copy_watchers) {
+			if (existing.index == copy_index && existing.version == copy_version) {
+				return;
+			}
+		}
+		depth_copy_watchers.push_back({copy_version, copy_index});
+		depth_copy_count.fetch_add(1u, std::memory_order_release);
+	}
+	void ClearDepthCopyWatchers() {
+		if (depth_copy_count.load(std::memory_order_acquire) == 0u) {
+			return;
+		}
+		std::scoped_lock lock {depth_copy_mutex};
+		depth_copy_watchers.clear();
+		depth_copy_count.store(0u, std::memory_order_release);
+	}
+	void NotifyDepthCopies() const noexcept {
+		if (depth_copy_count.load(std::memory_order_acquire) == 0u) {
+			return;
+		}
+		std::scoped_lock lock {depth_copy_mutex};
+		for (const auto& watcher: depth_copy_watchers) {
+			if (watcher.version != nullptr) {
+				change_journal.Push(watcher.index);
+				watcher.version->fetch_add(1u, std::memory_order_release);
+			}
 		}
 	}
 	static inline std::atomic<uint64_t> state_epoch {0};
@@ -286,6 +325,7 @@ public:
 	}
 
 	static inline std::mutex              heap_mutex;
+	static inline std::mutex              depth_copy_mutex;
 	static inline std::vector<HeapChange> heap_changes;
 	static inline std::atomic<uint64_t>   serials {0};
 	static inline std::atomic<uint64_t>   gpu_write_sequences {0};
@@ -311,6 +351,8 @@ public:
 	bool             is_depth_copy      = false;
 	ImageId          depth_copy_source {};
 	uint64_t         depth_copy_writes  = UINT64_MAX;
+	std::atomic<uint32_t>         depth_copy_count {0};
+	std::vector<DepthCopyWatcher> depth_copy_watchers;
 	bool             is_stencil_copy     = false;
 	bool             retile_stencil_copy = false;
 	uint64_t         stencil_copy_writes = 0;

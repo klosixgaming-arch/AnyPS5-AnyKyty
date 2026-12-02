@@ -33,6 +33,17 @@
 
 namespace Libs::Graphics {
 
+struct TextureCacheTestAccess {
+	static void Untrack(TextureCache& cache, ImageId id) {
+		Common::ScopedLock lock {cache.m_lock};
+		cache.UntrackImage(id);
+	}
+	static void ReleaseDepthCopies(TextureCache& cache, ImageId color_id) {
+		Common::ScopedLock lock {cache.m_lock};
+		cache.ReleaseDepthCopies(color_id);
+	}
+};
+
 struct ImageHeapTestAccess {
 	static constexpr size_t TableLimit = ShaderRecompiler::IR::ImageHeapCapacity * 7u / 8u;
 
@@ -1627,6 +1638,244 @@ int FixedTablesBench(int argc, char** argv) {
 	return Finish();
 }
 
+void CheckDepthCopyTableWatch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	const auto source_addr = (address + 0xffffu) & ~uint64_t {0xffffu};
+	auto       float_tex   = HeapTexture(source_addr);
+	float_tex.dwords[1]    = static_cast<uint32_t>((source_addr >> 40u) & 0xffu) |
+	                         (static_cast<uint32_t>(Prospero::BufferFormat::k32Float) << 20u) | (3u << 30u);
+	float_tex.dwords[3]    = 0x204u | (9u << 28u);
+
+	IR::ImageResource color_root;
+	color_root.resource_class = IR::ImageResourceClass::Sampled;
+	color_root.numeric_class  = Prospero::TextureNumericClass::Float;
+	color_root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	color_root.read           = true;
+
+	const auto color_binding = executor.ResolveTexture(color_root, float_tex);
+	const auto source_id     = color_binding.image_id;
+	Check(static_cast<bool>(source_id), "depth-copy watch: resolve float color source image");
+	if (!source_id) {
+		scheduler.Finish();
+		scheduler.Wait(scheduler.CurrentTick());
+		renderer.UnmapMemory(address, bytes);
+		return;
+	}
+	(void)textures.FindTexture(source_id, color_binding.desc);
+	scheduler.Finish();
+	scheduler.Wait(scheduler.CurrentTick());
+
+	RuntimeTableRig rt_rig(graphics, renderer, scheduler, 1u);
+	rt_rig.module.info.info.images[0].depth_compare = true;
+
+	ShaderModule fixed_module;
+	auto         fixed_root     = color_root;
+	fixed_root.depth_compare    = true;
+	fixed_root.table            = 0u;
+	fixed_root.table_capacity   = 16u;
+	fixed_root.descriptor_index = 0u;
+	fixed_root.table_descriptor_base = 0u;
+	const auto kind = *IR::DescriptorBindingForImage(fixed_root);
+	fixed_module.info.stage = ShaderType::Compute;
+	fixed_module.info.info.images.push_back(fixed_root);
+	fixed_module.info.bindings.descriptor_counts[static_cast<size_t>(kind)] = fixed_root.table_capacity;
+	fixed_module.info.bindings.descriptor_mask = uint64_t {1} << static_cast<size_t>(kind);
+	const vk::DescriptorSetLayoutBinding fixed_binding {IR::NativeBinding(ShaderType::Compute, kind),
+	                                                    vk::DescriptorType::eSampledImage,
+	                                                    fixed_root.table_capacity,
+	                                                    vk::ShaderStageFlagBits::eCompute};
+	const auto fixed_set_layout =
+	    graphics.device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &fixed_binding}).value;
+	DescriptorHeap::RegisterLayout(fixed_set_layout, std::span(&fixed_binding, 1u));
+	const auto fixed_pipeline_layout =
+	    graphics.device.createPipelineLayout({.setLayoutCount = 1u, .pSetLayouts = &fixed_set_layout}).value;
+	PipelineCache::Pipeline fixed_pipeline {.pipeline_layout = fixed_pipeline_layout,
+	                                        .descriptor_set_layout = fixed_set_layout,
+	                                        .push_stages = vk::ShaderStageFlagBits::eCompute};
+
+	const IR::DescriptorValue  null_value {.dword_count = 8u};
+	const IR::ResourceSnapshot snapshot {
+	    .images       = {null_value},
+	    .image_tables = {std::make_shared<const IR::ImageTableSnapshot>(IR::ImageTableSnapshot {
+	        .base = address, .size = 0x1000u, .slots = {null_value, float_tex}, .slots_id = 8801u})}};
+
+	PreparedBindings rt_prepared;
+	PreparedBindings fixed_prepared;
+	const auto       settle = [&] {
+		scheduler.Flush();
+		scheduler.Wait(scheduler.CurrentTick());
+	};
+	const auto rt_dispatch = [&] {
+		const auto before = RenderExecutorTestAccess::RuntimeStats(executor);
+		rt_rig.Dispatch(snapshot, rt_prepared);
+		auto delta = RenderExecutorTestAccess::RuntimeStats(executor);
+		delta.slots_checked -= before.slots_checked;
+		delta.slots_written -= before.slots_written;
+		delta.untouched -= before.untouched;
+		delta.always -= before.always;
+		return delta;
+	};
+	const auto fixed_dispatch = [&](uint64_t& candidates_out, size_t& pending_out, size_t& always_out) {
+		const ShaderStageRuntime stage {&fixed_module, &snapshot};
+		const auto               before_candidates = RenderExecutorTestAccess::FixedCandidates(executor);
+		executor.PrepareBindings(stage, fixed_prepared);
+		executor.RebindImages(fixed_prepared);
+		std::array stages {&fixed_prepared};
+		executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, fixed_pipeline, stages);
+		candidates_out = RenderExecutorTestAccess::FixedCandidates(executor) - before_candidates;
+		pending_out    = RenderExecutorTestAccess::FixedPendingCount(executor, fixed_prepared);
+		always_out     = RenderExecutorTestAccess::FixedAlwaysCount(executor, fixed_prepared);
+		RenderExecutorTestAccess::Reset(executor);
+	};
+	const auto settle_both = [&] {
+		(void)rt_dispatch();
+		uint64_t cand = 0;
+		size_t   pend = 0;
+		size_t   alw  = 0;
+		fixed_dispatch(cand, pend, alw);
+		settle();
+		const auto rt_warm = rt_dispatch();
+		(void)rt_warm;
+		fixed_dispatch(cand, pend, alw);
+		settle();
+	};
+	const auto verify_steady = [&](const std::string& phase) {
+		const auto rt_steady = rt_dispatch();
+		Check(RenderExecutorTestAccess::RuntimeAlwaysCount(executor) == 0u,
+		      phase + ": runtime table does not keep current depth copy in always");
+		Check(rt_steady.slots_checked == 0u && rt_steady.slots_written == 0u && rt_steady.untouched == 1u,
+		      phase + ": runtime table with current depth copy hits untouched steady state");
+		uint64_t cand = 0;
+		size_t   pend = 0;
+		size_t   alw  = 0;
+		fixed_dispatch(cand, pend, alw);
+		Check(alw == 0u && pend == 0u && cand == 0u,
+		      phase + ": fixed table leaves current depth copy out of always/pending with 0 candidates");
+		settle();
+	};
+
+	settle_both();
+	const auto rt_imgs = RenderExecutorTestAccess::RuntimeImages(executor);
+	Check(rt_imgs.size() == 2u && rt_imgs[1] && rt_imgs[1] != source_id,
+	      "depth-copy watch: runtime table resolves distinct depth copy");
+	if (rt_imgs.size() < 2u || !rt_imgs[1] || rt_imgs[1] == source_id) {
+		scheduler.Finish();
+		scheduler.Wait(scheduler.CurrentTick());
+		RenderExecutorTestAccess::Reset(executor);
+		graphics.device.destroyPipelineLayout(fixed_pipeline_layout);
+		graphics.device.destroyDescriptorSetLayout(fixed_set_layout);
+		renderer.UnmapMemory(address, bytes);
+		return;
+	}
+	const ImageId copy_id = rt_imgs[1];
+	Check(textures.GetImage(copy_id).is_depth_copy && textures.GetImage(copy_id).depth_copy_source == source_id &&
+	          textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: depth copy is current after initial commit");
+	verify_steady("initial");
+
+	auto&      source             = textures.GetImage(source_id);
+	const auto copy_ver_before_w1 = textures.ImageVersion(copy_id);
+	const auto writes_before_w1   = source.write_count;
+	(void)source.GetBarriers(source.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+	                         vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+	Check(source.write_count == writes_before_w1 + 1u &&
+	          textures.ImageVersion(copy_id) != copy_ver_before_w1 &&
+	          !textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: write transition bumps depth copy version and marks it stale");
+
+	const auto src_ver_before_w2  = textures.ImageVersion(source_id);
+	const auto copy_ver_before_w2 = textures.ImageVersion(copy_id);
+	(void)source.GetBarriers(source.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+	                         vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+	Check(source.write_count == writes_before_w1 + 2u &&
+	          textures.ImageVersion(source_id) == src_ver_before_w2 &&
+	          textures.ImageVersion(copy_id) != copy_ver_before_w2,
+	      "depth-copy watch: repeated same-layout write notifies copy without bumping source version");
+
+	const auto rt_after_write = rt_dispatch();
+	Check(rt_after_write.slots_checked == 1u &&
+	          textures.DepthCopyCurrent(textures.GetImage(copy_id)) &&
+	          textures.GetImage(copy_id).depth_copy_writes == source.write_count,
+	      "depth-copy watch: runtime table wakes and refreshes stale depth copy");
+	(void)source.GetBarriers(source.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+	                         vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+	uint64_t cand_after_write = 0;
+	size_t   pend_after_write = 0;
+	size_t   alw_after_write  = 0;
+	fixed_dispatch(cand_after_write, pend_after_write, alw_after_write);
+	Check(cand_after_write == 1u && pend_after_write == 0u &&
+	          textures.DepthCopyCurrent(textures.GetImage(copy_id)) &&
+	          textures.GetImage(copy_id).depth_copy_writes == source.write_count,
+	      "depth-copy watch: fixed table wakes, refreshes depth copy, and exits pending");
+	settle_both();
+	verify_steady("after write");
+
+	const auto copy_ver_cpu = textures.ImageVersion(copy_id);
+	source.MarkCpuDirty();
+	Check(textures.ImageVersion(copy_id) != copy_ver_cpu &&
+	          !textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: MarkCpuDirty notifies copy");
+	settle_both();
+	Check(textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: depth copy refreshes cleanly after CPU dirty");
+	settle();
+	verify_steady("after cpu dirty");
+
+	const auto copy_ver_buf = textures.ImageVersion(copy_id);
+	source.MarkBufferModified();
+	Check(textures.ImageVersion(copy_id) != copy_ver_buf &&
+	          !textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: MarkBufferModified notifies copy");
+	source.ClearBufferModified();
+	settle_both();
+	Check(textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: depth copy recovers after ClearBufferModified");
+	settle();
+	verify_steady("after buffer modified");
+
+	const auto copy_ver_untrack = textures.ImageVersion(copy_id);
+	TextureCacheTestAccess::Untrack(textures, source_id);
+	Check(textures.ImageVersion(copy_id) != copy_ver_untrack &&
+	          !textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: UntrackImage notifies copy");
+	settle_both();
+	Check(textures.DepthCopyCurrent(textures.GetImage(copy_id)),
+	      "depth-copy watch: depth copy retracks source and returns current");
+	settle();
+	verify_steady("after untrack");
+
+	const auto copy_ver_release = textures.ImageVersion(copy_id);
+	TextureCacheTestAccess::ReleaseDepthCopies(textures, source_id);
+	Check(textures.ImageVersion(copy_id) != copy_ver_release,
+	      "depth-copy watch: ReleaseDepthCopies notifies copy");
+	const auto rt_reacquire = rt_dispatch();
+	const auto rt_imgs2     = RenderExecutorTestAccess::RuntimeImages(executor);
+	Check(rt_reacquire.slots_checked == 1u && rt_imgs2.size() == 2u && rt_imgs2[1] && rt_imgs2[1] != copy_id,
+	      "depth-copy watch: runtime table wakes and re-resolves new depth copy after release");
+	uint64_t cand_rel = 0;
+	size_t   pend_rel = 0;
+	size_t   alw_rel  = 0;
+	fixed_dispatch(cand_rel, pend_rel, alw_rel);
+	Check(cand_rel == 1u && pend_rel == 0u,
+	      "depth-copy watch: fixed table wakes and re-resolves new depth copy after release");
+	settle_both();
+	verify_steady("after release");
+
+	scheduler.Finish();
+	scheduler.Wait(scheduler.CurrentTick());
+	RenderExecutorTestAccess::Reset(executor);
+	graphics.device.destroyPipelineLayout(fixed_pipeline_layout);
+	graphics.device.destroyDescriptorSetLayout(fixed_set_layout);
+	renderer.UnmapMemory(address, bytes);
+}
+
 int RuntimeTablesIncremental() {
 	g_name = "kyty_shim_runtime_image_table_incremental";
 	constexpr uint32_t Images = 2048, Slots = 2048;
@@ -1885,6 +2134,9 @@ int RuntimeTablesIncremental() {
 		scheduler.Finish();
 		scheduler.Wait(scheduler.CurrentTick());
 		renderer.UnmapMemory(device.address, device.bytes);
+	}
+	if (g_failures == 0) {
+		CheckDepthCopyTableWatch(device.gpu.graphics, device.address, device.bytes);
 	}
 	return Finish();
 }

@@ -1786,7 +1786,7 @@ static bool TableTextureStale(const TextureBinding& texture, const Image* image)
 		return false;
 	}
 	if (image == nullptr || (!image->registered && !image->info.data.Empty()) ||
-	    image->binding.needs_rebind) {
+	    image->binding.needs_rebind || (image->is_depth_copy && !image->depth_copy_source)) {
 		return true;
 	}
 	return !image->info.IsDepth() && !image->is_stencil_copy &&
@@ -1814,7 +1814,7 @@ static bool ReadsStencilPlane(const Image& image, const TextureCache::ImageDesc&
 }
 
 static bool TableWatchDepthUnsafe(const Image& image, const TextureBinding& texture) {
-	return image.is_depth_copy || image.is_stencil_copy || static_cast<bool>(image.depth_id) ||
+	return image.is_stencil_copy || static_cast<bool>(image.depth_id) ||
 	       (image.info.IsDepth() && ReadsStencilPlane(image, texture.desc));
 }
 
@@ -3212,7 +3212,7 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 			if (!element.volatile_dcc || !element.view.valid) return false;
 			const auto& ref   = state.pinned[slot];
 			const auto* image = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
-			if (image != nullptr && image->is_depth_copy) return false;
+			if (image != nullptr && image->is_depth_copy && !texture_cache.DepthCopyCurrent(*image)) return false;
 			return texture_cache.ColorClearSettled(element.texture.desc, element.clear_memo);
 		};
 		if (!state.always_settled.empty() &&
@@ -3284,7 +3284,8 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 			auto&       element = *state.elements[slot];
 			const auto& ref     = state.pinned[slot];
 			const auto* image   = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
-			if (element.volatile_dcc && element.view.valid && image != nullptr && !image->is_depth_copy &&
+			if (element.volatile_dcc && element.view.valid && image != nullptr &&
+			    (!image->is_depth_copy || texture_cache.DepthCopyCurrent(*image)) &&
 			    element.texture.image_id == ref.id &&
 			    texture_cache.ColorClearApplied(ref.id, element.texture.desc)) {
 				return false;
@@ -3385,12 +3386,13 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 			}
 			state.pinned[slot] = ref;
 		}
-		const auto* image     = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
-		const bool  always    = element.volatile_dcc || (image != nullptr && (image->is_depth_copy || !element.view.valid));
+		const auto* image = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
+		const bool  depth_copy_stale = image != nullptr && image->is_depth_copy && !texture_cache.DepthCopyCurrent(*image);
+		const bool  always = element.volatile_dcc || (image != nullptr && (depth_copy_stale || !element.view.valid));
 		const bool  unchecked = !element.permanent && !element.backing_checkable;
 		auto&       flags     = state.flags[slot];
 		const bool  settled_still = !renewed && always && element.volatile_dcc && element.view.valid &&
-		                           (image == nullptr || !image->is_depth_copy) &&
+		                           !depth_copy_stale &&
 		                           (flags & RuntimeTableState::AlwaysSettled) != 0 && !state.settled_dirty &&
 		                           element.clear_memo != 0 && element.clear_memo == state.settled_clear_epoch &&
 		                           texture_cache.ColorClearEpoch() == state.settled_clear_epoch &&
@@ -5428,7 +5430,8 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					}
 					continue;
 				}
-				const auto* image = texture.TableImage().Get(texture_cache.m_slot_images);
+				const auto*    image         = texture.TableImage().Get(texture_cache.m_slot_images);
+				const uint32_t image_version = texture_cache.ImageVersion(texture.image_id);
 				if (image != nullptr && !image->binding.needs_rebind && !image->binding.is_target &&
 				    !image->binding.shader_write && !image->binding.force_general &&
 				    texture.desc.type != TextureCache::BindingType::Storage &&
@@ -5438,14 +5441,15 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				    (image->info.data.Empty() ||
 				     (image->registered && view.valid &&
 				      ImageLookupState::Of(texture.image_id, *image) == view.state)) &&
+				    (!image->is_depth_copy || texture_cache.DepthCopyCurrent(*image)) &&
 				    !TableWatchDepthUnsafe(*image, texture) && ImageReadReady(*image, texture)) {
-					table_state->checked[index] = {texture.image_id.index,
-					                               texture_cache.ImageVersion(texture.image_id), slot,
+					table_state->checked[index] = {texture.image_id.index, image_version, slot,
 					                               m_table_element_versions[slot]};
 					table_state->watch.TrackCommitted(index, true, texture.image_id.index, slot);
 				} else if (image == nullptr) {
 					m_table_stats.pending_other++;
-				} else if (TableWatchDepthUnsafe(*image, texture)) {
+				} else if (TableWatchDepthUnsafe(*image, texture) ||
+				           (image->is_depth_copy && !texture_cache.DepthCopyCurrent(*image))) {
 					m_table_stats.pending_depth++;
 				} else if (texture.desc.type == TextureCache::BindingType::Storage || image->binding.shader_write ||
 				           image->binding.force_general) {

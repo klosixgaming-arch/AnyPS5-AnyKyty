@@ -1339,6 +1339,7 @@ bool RenderExecutor::TakeTemplateTargets(const DrawTemplate& found) {
 		image.binding.attachment_access = found.target_access[i];
 		image.write_count++;
 		image.ContentChanged();
+		image.NotifyDepthCopies();
 	};
 	for (uint32_t i = 0; i < targets.color_count; i++) {
 		const auto& target = targets.colors[i];

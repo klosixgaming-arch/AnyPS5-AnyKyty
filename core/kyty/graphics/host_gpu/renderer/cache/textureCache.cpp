@@ -3271,6 +3271,7 @@ ImageId TextureCache::FindDepthCopyLocked(ImageId source_id, const ImageInfo& re
 	auto&      copy    = m_slot_images[copy_id];
 	copy.is_depth_copy     = true;
 	copy.depth_copy_source = source_id;
+	m_slot_images[source_id].AddDepthCopyWatcher(copy.version, copy.version_index);
 	copies.push_back(copy_id);
 	return copy_id;
 }
@@ -3290,7 +3291,8 @@ bool TextureCache::DepthCopyCurrent(const Image& image) const {
 	}
 	const auto& source = *m_slot_images.try_get(image.depth_copy_source);
 	return !source.registered || (source.track_addr == source.info.data.address &&
-	                              source.track_addr_end == source.info.data.End());
+	                              source.track_addr_end == source.info.data.End() &&
+	                              source.untracked_holes.empty());
 }
 
 void TextureCache::RefreshDepthCopy(ImageId copy_id) {
@@ -3315,6 +3317,9 @@ void TextureCache::ReleaseDepthCopies(ImageId color_id) {
 	const auto found = m_depth_copies.find(color_id);
 	if (found == m_depth_copies.end()) {
 		return;
+	}
+	if (auto* source = m_slot_images.try_get(color_id); source != nullptr) {
+		source->ClearDepthCopyWatchers();
 	}
 	for (const auto copy_id: found->second) {
 		auto& copy             = m_slot_images[copy_id];
