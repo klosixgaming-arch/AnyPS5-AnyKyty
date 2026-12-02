@@ -2588,7 +2588,9 @@ void ImageHeap::ParkLeastRead(uint64_t wanted) {
 	for (const auto& [serial, slots]: m_by_serial) {
 		const auto& element = m_elements[slots.front()];
 		const auto* image   = textures.m_slot_images.try_get(element.image);
-		if (image == nullptr || image->serial != serial || !image->backing.charge.local || image->backing.charge.bytes == 0u) {
+		if (image == nullptr || image->serial != serial ||
+		    !m_context.GetGraphics().ImageCountsAgainstLocalBudget(image->backing) ||
+		    image->backing.charge.bytes == 0u) {
 			continue;
 		}
 		++m_read_stats.live;

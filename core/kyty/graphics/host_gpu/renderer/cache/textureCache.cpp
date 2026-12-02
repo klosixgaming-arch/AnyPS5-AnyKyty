@@ -5730,7 +5730,8 @@ uint64_t TextureCache::RetireColdTexturesUnderPressure() {
 	size_t count = 0;
 	m_lru_cache.ForEachItemBelow(*cutoff, [&](ImageId id) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const auto* image = m_slot_images.try_get(id);
-		if (image == nullptr || !image->backing.charge.local || !CanRetireCleanTexture(*image) ||
+		if (image == nullptr || !m_graphics.ImageCountsAgainstLocalBudget(image->backing) ||
+		    !CanRetireCleanTexture(*image) ||
 		    image->readback_begin != 0 || m_download_images.contains(id)) return false;
 		const auto size = image->backing.charge.bytes;
 		if (size == 0 || size > BatchBytes - bytes) return false;

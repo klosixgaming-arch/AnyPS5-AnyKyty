@@ -127,6 +127,8 @@ struct GraphicContext {
 		return bool(memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal);
 	}
 
+	[[nodiscard]] bool ImageCountsAgainstLocalBudget(const VulkanImage& image) const;
+
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
 	}
@@ -271,6 +273,19 @@ struct VulkanImage {
 	bool recyclable = false;
 	bool spilled    = false;
 };
+
+inline bool GraphicContext::ImageCountsAgainstLocalBudget(const VulkanImage& image) const {
+	if (image.charge.local) {
+		return true;
+	}
+#if defined(_WIN32)
+	if (image.spilled && physical_device_properties.vendorID == 0x10de &&
+	    physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+		return true;
+	}
+#endif
+	return false;
+}
 
 
 
