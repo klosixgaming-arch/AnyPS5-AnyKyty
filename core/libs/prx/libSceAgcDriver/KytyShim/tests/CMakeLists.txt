@@ -747,10 +747,20 @@ if(NOT ANYPS5_KYTY_DLL)
     if(MINGW)
         target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE stdc++ gcc_eh)
     endif()
-    target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE Kyty::gpu libkernel libc)
+    if(WIN32)
+        target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE
+                "$<TARGET_GENEX_EVAL:kyty_shim_sampled_descriptor_budget_tests,$<TARGET_PROPERTY:Kyty::gpu,INTERFACE_LINK_LIBRARIES>>"
+                Kyty::gpu libSceAgcDriver libkernel libc)
+    else()
+        target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE Kyty::gpu libkernel libc)
+    endif()
     add_test(NAME kyty_shim_sampled_descriptor_budget COMMAND kyty_shim_sampled_descriptor_budget_tests)
     set_tests_properties(kyty_shim_sampled_descriptor_budget PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "kyty_shim_sampled_descriptor_budget: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    if(WIN32)
+        set_property(TEST kyty_shim_sampled_descriptor_budget APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+    endif()
 endif()
 
 add_test_executable(kyty_shim_gpu_control_loads_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuControlLoads.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
@@ -1663,7 +1673,8 @@ set_tests_properties(kyty_shim_cross_queue_recycled_label_serial PROPERTIES TIME
 if(WIN32)
     set_property(TEST kyty_shim_buffer_null_range kyty_shim_uniform_scalar_replay kyty_shim_empty_buffer_replay
             kyty_shim_empty_buffer_replay_off kyty_shim_bda_load_forms kyty_shim_packed_buffer_format kyty_shim_formatted_buffer_norm
-            kyty_shim_indirect_buffer_stores
+            kyty_shim_indirect_buffer_stores kyty_shim_indirect_format_loads kyty_shim_loop_guard_marks
+            kyty_shim_bda_pointer_chase kyty_shim_bda_guest_miss_last_word kyty_shim_bda_guest_miss_store_then_read
             kyty_shim_buffer_bounds_replay
             kyty_shim_generic_compute_replay kyty_shim_generic_compute_replay_wide
             kyty_shim_bda_submission_sync kyty_shim_indexed_buffer_reads
