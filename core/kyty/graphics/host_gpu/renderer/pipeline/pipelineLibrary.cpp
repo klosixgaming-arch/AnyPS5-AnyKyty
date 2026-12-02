@@ -517,12 +517,16 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 		return compile;
 	}
 	BuiltGraphicsPipelineLibrary released;
+	const bool                   vram_pressure = m_graphics.CanReportMemoryUsage() && [&] {
+		const auto local = m_graphics.GetLocalMemoryUsage();
+		return local.target != 0 && local.usage > local.target;
+	}();
 	{
 		std::lock_guard lock(m_mutex);
 		if (!library->recorded || library->kept || library->linked) {
 			return true;
 		}
-		if (m_recorded_kept < RecordedKept) {
+		if (!vram_pressure && m_recorded_kept < RecordedKept) {
 			library->kept = true;
 			m_recorded_kept++;
 			return true;
