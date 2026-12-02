@@ -518,6 +518,20 @@ void CompileQueueKeepsLoadsAndTitleFirst() {
 	Check(queue.BackgroundLimit() == 1, "two workers keep one for driver cache loads");
 	queue.SetWorkers(1);
 	Check(queue.BackgroundLimit() == 1, "a single worker still compiles");
+
+	ManifestCompileQueue<int> startup_queue(ManifestAdmission::PlayingDriverJobs - ManifestAdmission::PromotedDriverJobs,
+	                                        ManifestAdmission::PromotedDriverJobs);
+	startup_queue.SetWorkers(16);
+	for (int job = 100; job < 104; ++job) startup_queue.Push(job);
+	for (int job = 100; job < 103; ++job) {
+		const auto next = startup_queue.NextBackground(false);
+		Check(next && startup_queue.Take(*next) == job, "capped startup queue did not return jobs in order");
+	}
+	Check(!startup_queue.NextBackground(false).has_value(), "capped queue should stop at BackgroundLimit");
+	const auto uncapped = startup_queue.NextBackground(true);
+	Check(uncapped && startup_queue.Take(*uncapped) == 103, "uncapped startup queue should emit remaining compile job");
+	for (int i = 0; i < 4; ++i) startup_queue.Done();
+	Check(startup_queue.Running() == 0 && startup_queue.Empty(), "startup queue did not return to idle after Done");
 }
 
 void DriverCheckpointAdmission() {

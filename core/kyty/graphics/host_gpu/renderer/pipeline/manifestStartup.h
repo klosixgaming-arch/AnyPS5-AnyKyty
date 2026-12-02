@@ -219,8 +219,8 @@ public:
 		return std::nullopt;
 	}
 
-	[[nodiscard]] std::optional<size_t> NextBackground() const {
-		if (!m_jobs.empty() && m_running < BackgroundLimit()) return size_t {0};
+	[[nodiscard]] std::optional<size_t> NextBackground(bool uncapped = false) const {
+		if (!m_jobs.empty() && (uncapped || m_running < BackgroundLimit())) return size_t {0};
 		return std::nullopt;
 	}
 

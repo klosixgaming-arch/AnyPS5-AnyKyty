@@ -418,9 +418,42 @@ struct PipelineCache::ManifestState {
 	ManifestCompileQueue<DeferredCompile> compile_queue {
 	    ManifestAdmission::PlayingDriverJobsLimit() - ManifestAdmission::PromotedDriverJobs,
 	    ManifestAdmission::PromotedDriverJobs};
-	uint32_t                     deferred_compiles = 0;
-	uint32_t                     first_use_loads   = 0;
-	std::unordered_set<uint64_t> uncached_compute;
+	uint32_t                            deferred_compiles    = 0;
+	uint32_t                            first_use_loads      = 0;
+	std::unordered_set<uint64_t>        uncached_compute;
+	const std::deque<AsyncPipelineJob>* restore_jobs         = nullptr;
+	bool                                defer_before_lookups = false;
+	uint32_t                            active_lookups       = 0;
+
+	struct ScopedLookup {
+		ManifestState* state = nullptr;
+
+		explicit ScopedLookup(ManifestState& target, bool already_locked = false) : state(&target) {
+			if (already_locked) {
+				++state->active_lookups;
+			} else {
+				std::scoped_lock lock(state->mutex);
+				++state->active_lookups;
+			}
+		}
+
+		~ScopedLookup() {
+			if (state == nullptr) return;
+			std::scoped_lock lock(state->mutex);
+			if (state->active_lookups != 0 && --state->active_lookups == 0 && !state->compile_queue.Empty()) {
+				state->available.notify_all();
+			}
+		}
+
+		ScopedLookup(const ScopedLookup&)            = delete;
+		ScopedLookup& operator=(const ScopedLookup&) = delete;
+	};
+
+	[[nodiscard]] bool HasPendingLookups() const {
+		return defer_before_lookups &&
+		       ((restore_jobs != nullptr && !restore_jobs->empty()) || !large_compute.empty() ||
+		        !pipeline_jobs.empty() || active_lookups != 0);
+	}
 
 	void Defer(DeferredCompile job) {
 		std::scoped_lock lock(mutex);
@@ -436,7 +469,8 @@ struct PipelineCache::ManifestState {
 	}
 
 	[[nodiscard]] std::optional<size_t> NextBackgroundCompile() const {
-		return compile_queue.NextBackground();
+		if (!admission.Playing() && HasPendingLookups()) return std::nullopt;
+		return compile_queue.NextBackground(!admission.Playing());
 	}
 
 	std::optional<ManifestStartupWait> startup_wait;
@@ -555,7 +589,7 @@ struct PipelineCache::ManifestState {
 				admission.Withdraw(caller);
 				unpark();
 			}
-			if (deferred != nullptr && !urgent && admission.Playing()) {
+			if (deferred != nullptr && !urgent && (admission.Playing() || (driver && HasPendingLookups()))) {
 				*deferred = true;
 				leave();
 				return {};
@@ -1338,6 +1372,8 @@ void PipelineCache::OpenManifest() {
 	const bool record = Config::PipelineManifestRecord() || warm;
 	const auto title  = PipelineCacheTitleId();
 	m_manifest.reset(new ManifestState());
+	m_manifest->restore_jobs         = &m_restore_jobs;
+	m_manifest->defer_before_lookups = !m_graphics.precache_rebuild_vulkan;
 	auto& state = *m_manifest;
 	const auto workers = ManifestWorkerCount();
 	state.admission.SetLimit(static_cast<uint32_t>(workers));
@@ -3893,6 +3929,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 		std::optional<AsyncPipelineJob> restore;
 		std::optional<ManifestState::ComputeJob> compute;
 		std::optional<ManifestState::DeferredCompile> deferred;
+		std::optional<ManifestState::ScopedLookup>    lookup_guard;
 		bool                                     lower = false;
 #if defined(ANYPS5_KYTY)
 		SetPipelineWorkSource(PipelineWorkSource::Startup);
@@ -3972,6 +4009,9 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				if (!pipeline) state.TakeModuleCode(index, code, back_code);
 			}
 			state.running++;
+			if (!deferred && state.defer_before_lookups && (compute || restore || pipeline)) {
+				lookup_guard.emplace(state, true);
+			}
 			lower = !background && state.admission.Playing();
 		}
 #if defined(ANYPS5_KYTY)
@@ -4005,6 +4045,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			                    back_code ? std::span<const uint32_t>(*back_code)
 			                              : std::span<const uint32_t> {}, stop);
 		}
+		lookup_guard.reset();
 		{
 			std::scoped_lock lock(state.mutex);
 			state.running--;
@@ -4556,8 +4597,11 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
 		if (!resumed && !m_graphics.precache_rebuild_vulkan) {
 			vk::Result lookup_result = vk::Result::eSuccess;
-			cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
-			                                checkpoint_prediction ? &lookup_result : nullptr);
+			{
+				const ManifestState::ScopedLookup inner_lookup(state);
+				cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
+				                                checkpoint_prediction ? &lookup_result : nullptr);
+			}
 			if (cache_hit) return;
 			if (checkpoint_prediction && lookup_result == vk::Result::ePipelineCompileRequired) {
 				std::scoped_lock lock(state.mutex);
