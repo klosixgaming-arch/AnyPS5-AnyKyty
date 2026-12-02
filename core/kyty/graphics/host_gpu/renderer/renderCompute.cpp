@@ -151,19 +151,11 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
-	auto& cache = buffer.GetContext().GetTextureCache();
-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource   = program.info.buffers[i];
-		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-		if ((!resource.written || resource.read) && cache.IsMeta(descriptor.Base48())) {
-			return false;
-		}
-	}
-
 	if (program.info.has_bitwise_xor) {
 		return false;
 	}
-	bool clears = false;
+	auto& cache  = buffer.GetContext().GetTextureCache();
+	bool  clears = false;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		if (!program.info.buffers[i].written) {
 			continue;
@@ -174,14 +166,26 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		}
 		clears = true;
 	}
-	for (uint32_t i = 0; clears && i < program.info.buffers.size(); i++) {
+	if (!clears) {
+		return false;
+	}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto& resource = program.info.buffers[i];
+		if (!resource.written || resource.read) {
+			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+			if (cache.IsMeta(descriptor.Base48())) {
+				return false;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		if (program.info.buffers[i].written) {
 			const auto descriptor =
 			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
 			(void)cache.ClearMeta({descriptor.Base48(), descriptor.GetSize()});
 		}
 	}
-	return clears;
+	return true;
 }
 
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
