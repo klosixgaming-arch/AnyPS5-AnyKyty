@@ -28,37 +28,32 @@ struct StencilOps {
 };
 
 struct DynamicState {
-	struct {
-		bool viewports : 1;
-		bool scissors  : 1;
+	static constexpr uint32_t DirtyViewports               = 1u << 0;
+	static constexpr uint32_t DirtyScissors                = 1u << 1;
+	static constexpr uint32_t DirtyDepthTestEnabled        = 1u << 2;
+	static constexpr uint32_t DirtyDepthWriteEnabled       = 1u << 3;
+	static constexpr uint32_t DirtyDepthCompareOp          = 1u << 4;
+	static constexpr uint32_t DirtyDepthBoundsTestEnabled  = 1u << 5;
+	static constexpr uint32_t DirtyDepthBounds             = 1u << 6;
+	static constexpr uint32_t DirtyDepthBiasEnabled        = 1u << 7;
+	static constexpr uint32_t DirtyDepthBias               = 1u << 8;
+	static constexpr uint32_t DirtyStencilTestEnabled      = 1u << 9;
+	static constexpr uint32_t DirtyStencilFrontOps         = 1u << 10;
+	static constexpr uint32_t DirtyStencilFrontReference   = 1u << 11;
+	static constexpr uint32_t DirtyStencilFrontWriteMask   = 1u << 12;
+	static constexpr uint32_t DirtyStencilFrontCompareMask = 1u << 13;
+	static constexpr uint32_t DirtyStencilBackOps          = 1u << 14;
+	static constexpr uint32_t DirtyStencilBackReference    = 1u << 15;
+	static constexpr uint32_t DirtyStencilBackWriteMask    = 1u << 16;
+	static constexpr uint32_t DirtyStencilBackCompareMask  = 1u << 17;
+	static constexpr uint32_t DirtyCullMode                = 1u << 18;
+	static constexpr uint32_t DirtyFrontFace               = 1u << 19;
+	static constexpr uint32_t DirtyBlendConstants          = 1u << 20;
+	static constexpr uint32_t DirtyLineWidth               = 1u << 21;
+	static constexpr uint32_t DirtyFeedbackLoopAspects     = 1u << 22;
+	static constexpr uint32_t DirtyAll                     = (1u << 23) - 1u;
 
-		bool depth_test_enabled  : 1;
-		bool depth_write_enabled : 1;
-		bool depth_compare_op    : 1;
-
-		bool depth_bounds_test_enabled : 1;
-		bool depth_bounds              : 1;
-
-		bool depth_bias_enabled : 1;
-		bool depth_bias         : 1;
-
-		bool stencil_test_enabled       : 1;
-		bool stencil_front_ops          : 1;
-		bool stencil_front_reference    : 1;
-		bool stencil_front_write_mask   : 1;
-		bool stencil_front_compare_mask : 1;
-		bool stencil_back_ops           : 1;
-		bool stencil_back_reference     : 1;
-		bool stencil_back_write_mask    : 1;
-		bool stencil_back_compare_mask  : 1;
-
-		bool cull_mode  : 1;
-		bool front_face : 1;
-
-		bool blend_constants       : 1;
-		bool line_width            : 1;
-		bool feedback_loop_aspects : 1;
-	} dirty_state {};
+	uint32_t dirty_mask = 0;
 
 	std::array<vk::Viewport, 16> viewports {};
 	std::array<vk::Rect2D, 16>   scissors {};
@@ -96,7 +91,17 @@ struct DynamicState {
 	vk::ImageAspectFlags feedback_loop_aspects {};
 	uint64_t             generation {};
 
-	void Commit(const GraphicContext& graphics, CommandRecorder cmdbuf);
+	void Commit(const GraphicContext& graphics, CommandRecorder cmdbuf) {
+		const uint32_t active =
+		    dirty_mask & ~((depth_test_enabled ? 0u : DirtyDepthCompareOp) |
+		                   (depth_bounds_test_enabled ? 0u : DirtyDepthBounds));
+		if (active == 0) {
+			return;
+		}
+		CommitSlow(graphics, cmdbuf);
+	}
+
+	void CommitSlow(const GraphicContext& graphics, CommandRecorder cmdbuf);
 
 	void Assign(const DynamicState& values) {
 		SetViewports(std::span(values.viewports).first(values.num_viewports));
@@ -138,7 +143,7 @@ struct DynamicState {
 	}
 
 	void Invalidate() {
-		std::memset(&dirty_state, 0xFF, sizeof(dirty_state));
+		dirty_mask = DirtyAll;
 		++generation;
 	}
 
@@ -149,8 +154,8 @@ struct DynamicState {
 		EXIT_IF(viewports_.size() > viewports.size());
 		if (!std::ranges::equal(std::span(viewports).first(num_viewports), viewports_)) {
 			std::ranges::copy(viewports_, viewports.begin());
-			num_viewports         = static_cast<uint32_t>(viewports_.size());
-			dirty_state.viewports = true;
+			num_viewports = static_cast<uint32_t>(viewports_.size());
+			dirty_mask |= DirtyViewports;
 		}
 	}
 
@@ -158,148 +163,148 @@ struct DynamicState {
 		EXIT_IF(scissors_.size() > scissors.size());
 		if (!std::ranges::equal(std::span(scissors).first(num_scissors), scissors_)) {
 			std::ranges::copy(scissors_, scissors.begin());
-			num_scissors         = static_cast<uint32_t>(scissors_.size());
-			dirty_state.scissors = true;
+			num_scissors = static_cast<uint32_t>(scissors_.size());
+			dirty_mask |= DirtyScissors;
 		}
 	}
 
 	void SetDepthTestEnabled(const bool enabled) {
 		if (depth_test_enabled != enabled) {
-			depth_test_enabled             = enabled;
-			dirty_state.depth_test_enabled = true;
+			depth_test_enabled = enabled;
+			dirty_mask |= DirtyDepthTestEnabled;
 		}
 	}
 
 	void SetDepthWriteEnabled(const bool enabled) {
 		if (depth_write_enabled != enabled) {
-			depth_write_enabled             = enabled;
-			dirty_state.depth_write_enabled = true;
+			depth_write_enabled = enabled;
+			dirty_mask |= DirtyDepthWriteEnabled;
 		}
 	}
 
 	void SetDepthCompareOp(const vk::CompareOp compare_op) {
 		if (depth_compare_op != compare_op) {
-			depth_compare_op             = compare_op;
-			dirty_state.depth_compare_op = true;
+			depth_compare_op = compare_op;
+			dirty_mask |= DirtyDepthCompareOp;
 		}
 	}
 
 	void SetDepthBoundsTestEnabled(const bool enabled) {
 		if (depth_bounds_test_enabled != enabled) {
-			depth_bounds_test_enabled             = enabled;
-			dirty_state.depth_bounds_test_enabled = true;
+			depth_bounds_test_enabled = enabled;
+			dirty_mask |= DirtyDepthBoundsTestEnabled;
 		}
 	}
 
 	void SetDepthBounds(const float min, const float max) {
 		if (depth_bounds_min != min || depth_bounds_max != max) {
-			depth_bounds_min         = min;
-			depth_bounds_max         = max;
-			dirty_state.depth_bounds = true;
+			depth_bounds_min = min;
+			depth_bounds_max = max;
+			dirty_mask |= DirtyDepthBounds;
 		}
 	}
 
 	void SetDepthBiasEnabled(const bool enabled) {
 		if (depth_bias_enabled != enabled) {
-			depth_bias_enabled             = enabled;
-			dirty_state.depth_bias_enabled = true;
+			depth_bias_enabled = enabled;
+			dirty_mask |= DirtyDepthBiasEnabled;
 		}
 	}
 
 	void SetDepthBias(const float constant, const float clamp, const float slope) {
 		if (depth_bias_constant != constant || depth_bias_clamp != clamp ||
 		    depth_bias_slope != slope) {
-			depth_bias_constant    = constant;
-			depth_bias_clamp       = clamp;
-			depth_bias_slope       = slope;
-			dirty_state.depth_bias = true;
+			depth_bias_constant = constant;
+			depth_bias_clamp    = clamp;
+			depth_bias_slope    = slope;
+			dirty_mask |= DirtyDepthBias;
 		}
 	}
 
 	void SetStencilTestEnabled(const bool enabled) {
 		if (stencil_test_enabled != enabled) {
-			stencil_test_enabled             = enabled;
-			dirty_state.stencil_test_enabled = true;
+			stencil_test_enabled = enabled;
+			dirty_mask |= DirtyStencilTestEnabled;
 		}
 	}
 
 	void SetStencilOps(const StencilOps& front_ops, const StencilOps& back_ops) {
 		if (stencil_front_ops != front_ops) {
-			stencil_front_ops             = front_ops;
-			dirty_state.stencil_front_ops = true;
+			stencil_front_ops = front_ops;
+			dirty_mask |= DirtyStencilFrontOps;
 		}
 		if (stencil_back_ops != back_ops) {
-			stencil_back_ops             = back_ops;
-			dirty_state.stencil_back_ops = true;
+			stencil_back_ops = back_ops;
+			dirty_mask |= DirtyStencilBackOps;
 		}
 	}
 
 	void SetStencilReferences(const uint32_t front_reference, const uint32_t back_reference) {
 		if (stencil_front_reference != front_reference) {
-			stencil_front_reference             = front_reference;
-			dirty_state.stencil_front_reference = true;
+			stencil_front_reference = front_reference;
+			dirty_mask |= DirtyStencilFrontReference;
 		}
 		if (stencil_back_reference != back_reference) {
-			stencil_back_reference             = back_reference;
-			dirty_state.stencil_back_reference = true;
+			stencil_back_reference = back_reference;
+			dirty_mask |= DirtyStencilBackReference;
 		}
 	}
 
 	void SetStencilWriteMasks(const uint32_t front_write_mask, const uint32_t back_write_mask) {
 		if (stencil_front_write_mask != front_write_mask) {
-			stencil_front_write_mask             = front_write_mask;
-			dirty_state.stencil_front_write_mask = true;
+			stencil_front_write_mask = front_write_mask;
+			dirty_mask |= DirtyStencilFrontWriteMask;
 		}
 		if (stencil_back_write_mask != back_write_mask) {
-			stencil_back_write_mask             = back_write_mask;
-			dirty_state.stencil_back_write_mask = true;
+			stencil_back_write_mask = back_write_mask;
+			dirty_mask |= DirtyStencilBackWriteMask;
 		}
 	}
 
 	void SetStencilCompareMasks(const uint32_t front_compare_mask,
 	                            const uint32_t back_compare_mask) {
 		if (stencil_front_compare_mask != front_compare_mask) {
-			stencil_front_compare_mask             = front_compare_mask;
-			dirty_state.stencil_front_compare_mask = true;
+			stencil_front_compare_mask = front_compare_mask;
+			dirty_mask |= DirtyStencilFrontCompareMask;
 		}
 		if (stencil_back_compare_mask != back_compare_mask) {
-			stencil_back_compare_mask             = back_compare_mask;
-			dirty_state.stencil_back_compare_mask = true;
+			stencil_back_compare_mask = back_compare_mask;
+			dirty_mask |= DirtyStencilBackCompareMask;
 		}
 	}
 
 	void SetCullMode(const vk::CullModeFlags cull_mode_) {
 		if (cull_mode != cull_mode_) {
-			cull_mode             = cull_mode_;
-			dirty_state.cull_mode = true;
+			cull_mode = cull_mode_;
+			dirty_mask |= DirtyCullMode;
 		}
 	}
 
 	void SetFrontFace(const vk::FrontFace front_face_) {
 		if (front_face != front_face_) {
-			front_face             = front_face_;
-			dirty_state.front_face = true;
+			front_face = front_face_;
+			dirty_mask |= DirtyFrontFace;
 		}
 	}
 
 	void SetBlendConstants(const std::array<float, 4> blend_constants_) {
 		if (blend_constants != blend_constants_) {
-			blend_constants             = blend_constants_;
-			dirty_state.blend_constants = true;
+			blend_constants = blend_constants_;
+			dirty_mask |= DirtyBlendConstants;
 		}
 	}
 
 	void SetLineWidth(const float width) {
 		if (line_width != width) {
-			line_width             = width;
-			dirty_state.line_width = true;
+			line_width = width;
+			dirty_mask |= DirtyLineWidth;
 		}
 	}
 
 	void SetAttachmentFeedbackLoopAspects(const vk::ImageAspectFlags aspects) {
 		if (feedback_loop_aspects != aspects) {
-			feedback_loop_aspects             = aspects;
-			dirty_state.feedback_loop_aspects = true;
+			feedback_loop_aspects = aspects;
+			dirty_mask |= DirtyFeedbackLoopAspects;
 		}
 	}
 };
