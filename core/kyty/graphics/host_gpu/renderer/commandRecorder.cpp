@@ -95,10 +95,10 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::MemoryBarrier) * memory_count) +
 	                  CommandStream::RoundUp(sizeof(vk::BufferMemoryBarrier) * buffer_count) +
 	                  CommandStream::RoundUp(sizeof(vk::ImageMemoryBarrier) * image_count) + 128);
-	const auto* memory_copy  = m_stream->Copy(memory, memory_count);
-	const auto* buffer_copy  = m_stream->Copy(buffers, buffer_count);
-	const auto* image_copy   = m_stream->Copy(images, image_count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* memory_copy = m_stream->CopyUnchecked(memory, memory_count);
+	const auto* buffer_copy = m_stream->CopyUnchecked(buffers, buffer_count);
+	const auto* image_copy  = m_stream->CopyUnchecked(images, image_count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.pipelineBarrier(src_stages, dst_stages, dependency, memory_count, memory_copy,
 		                  buffer_count, buffer_copy, image_count, image_copy);
 	});
@@ -120,15 +120,15 @@ void CommandRecorder::pipelineBarrier2(const vk::DependencyInfo& dependency) con
 	                           dependency.bufferMemoryBarrierCount) +
 	    CommandStream::RoundUp(sizeof(vk::ImageMemoryBarrier2) * dependency.imageMemoryBarrierCount) +
 	    128);
-	auto* copy                     = m_stream->Copy(&dependency, 1);
-	copy->pMemoryBarriers          = m_stream->Copy(dependency.pMemoryBarriers,
-	                                                dependency.memoryBarrierCount);
-	copy->pBufferMemoryBarriers    = m_stream->Copy(dependency.pBufferMemoryBarriers,
-	                                                dependency.bufferMemoryBarrierCount);
-	copy->pImageMemoryBarriers     = m_stream->Copy(dependency.pImageMemoryBarriers,
-	                                                dependency.imageMemoryBarrierCount);
+	auto* copy                  = m_stream->CopyUnchecked(&dependency, 1);
+	copy->pMemoryBarriers       = m_stream->CopyUnchecked(dependency.pMemoryBarriers,
+	                                                      dependency.memoryBarrierCount);
+	copy->pBufferMemoryBarriers = m_stream->CopyUnchecked(dependency.pBufferMemoryBarriers,
+	                                                      dependency.bufferMemoryBarrierCount);
+	copy->pImageMemoryBarriers  = m_stream->CopyUnchecked(dependency.pImageMemoryBarriers,
+	                                                      dependency.imageMemoryBarrierCount);
 	const vk::DependencyInfo* info = copy;
-	m_stream->Record([=](vk::CommandBuffer c) { c.pipelineBarrier2(info); });
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.pipelineBarrier2(info); });
 }
 
 void CommandRecorder::bindDescriptorSets(vk::PipelineBindPoint bind_point,
@@ -143,9 +143,9 @@ void CommandRecorder::bindDescriptorSets(vk::PipelineBindPoint bind_point,
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::DescriptorSet) * set_count) +
 	                  CommandStream::RoundUp(sizeof(uint32_t) * dynamic_count) + 128);
-	const auto* sets_copy    = m_stream->Copy(sets, set_count);
-	const auto* offsets_copy = m_stream->Copy(dynamic_offsets, dynamic_count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* sets_copy    = m_stream->CopyUnchecked(sets, set_count);
+	const auto* offsets_copy = m_stream->CopyUnchecked(dynamic_offsets, dynamic_count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.bindDescriptorSets(bind_point, layout, first_set, set_count, sets_copy, dynamic_count,
 		                     offsets_copy);
 	});
@@ -168,17 +168,18 @@ static const vk::WriteDescriptorSet* CopyDescriptorWrites(CommandStream& stream,
 		}
 	}
 	stream.Reserve(bytes);
-	auto* copy = stream.Copy(writes, write_count);
+	auto* copy = stream.CopyUnchecked(writes, write_count);
 	for (uint32_t i = 0; i < write_count; i++) {
 		auto& write = copy[i];
 		if (write.pBufferInfo != nullptr) {
-			write.pBufferInfo = stream.Copy(write.pBufferInfo, write.descriptorCount);
+			write.pBufferInfo = stream.CopyUnchecked(write.pBufferInfo, write.descriptorCount);
 		}
 		if (write.pImageInfo != nullptr) {
-			write.pImageInfo = stream.Copy(write.pImageInfo, write.descriptorCount);
+			write.pImageInfo = stream.CopyUnchecked(write.pImageInfo, write.descriptorCount);
 		}
 		if (write.pTexelBufferView != nullptr) {
-			write.pTexelBufferView = stream.Copy(write.pTexelBufferView, write.descriptorCount);
+			write.pTexelBufferView =
+			    stream.CopyUnchecked(write.pTexelBufferView, write.descriptorCount);
 		}
 	}
 	return copy;
@@ -194,7 +195,7 @@ void CommandRecorder::updateAndBindDescriptorSet(vk::Device device, vk::Pipeline
 		return;
 	}
 	const auto* writes_copy = CopyDescriptorWrites(*m_stream, write_count, writes);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		device.updateDescriptorSets(write_count, writes_copy, 0, nullptr);
 		c.bindDescriptorSets(bind_point, layout, first_set, 1, &set, 0, nullptr);
 	});
@@ -211,8 +212,8 @@ void CommandRecorder::updateWithTemplateAndBindDescriptorSet(vk::Device device,
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(size) + 128);
-	const void* data_copy = m_stream->Copy(static_cast<const std::byte*>(data), size);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const void* data_copy = m_stream->CopyUnchecked(static_cast<const std::byte*>(data), size);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		device.updateDescriptorSetWithTemplate(set, update_template, data_copy);
 		c.bindDescriptorSets(bind_point, layout, first_set, 1, &set, 0, nullptr);
 	});
@@ -227,7 +228,7 @@ void CommandRecorder::pushDescriptorSetKHR(vk::PipelineBindPoint bind_point,
 		return;
 	}
 	const auto* writes_copy = CopyDescriptorWrites(*m_stream, write_count, writes);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.pushDescriptorSetKHR(bind_point, layout, set, write_count, writes_copy);
 	});
 }
@@ -240,8 +241,8 @@ void CommandRecorder::pushDescriptorSetWithTemplateKHR(vk::DescriptorUpdateTempl
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(size) + 128);
-	const void* data_copy = m_stream->Copy(static_cast<const std::byte*>(data), size);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const void* data_copy = m_stream->CopyUnchecked(static_cast<const std::byte*>(data), size);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.pushDescriptorSetWithTemplateKHR(update_template, layout, set, data_copy);
 	});
 }
@@ -253,8 +254,8 @@ void CommandRecorder::pushConstants(vk::PipelineLayout layout, vk::ShaderStageFl
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(size) + 128);
-	const auto* values_copy = m_stream->Copy(static_cast<const std::byte*>(values), size);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* values_copy = m_stream->CopyUnchecked(static_cast<const std::byte*>(values), size);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.pushConstants(layout, stages, offset, size, values_copy);
 	});
 }
@@ -270,13 +271,13 @@ void CommandRecorder::beginRendering(const vk::RenderingInfo& rendering) const {
 	                  CommandStream::RoundUp(sizeof(vk::RenderingAttachmentInfo) *
 	                                         rendering.colorAttachmentCount) +
 	                  2 * CommandStream::RoundUp(sizeof(vk::RenderingAttachmentInfo)) + 128);
-	auto* copy               = m_stream->Copy(&rendering, 1);
-	copy->pColorAttachments  = m_stream->Copy(rendering.pColorAttachments,
-	                                          rendering.colorAttachmentCount);
-	copy->pDepthAttachment   = m_stream->Copy(rendering.pDepthAttachment, 1);
-	copy->pStencilAttachment = m_stream->Copy(rendering.pStencilAttachment, 1);
+	auto* copy               = m_stream->CopyUnchecked(&rendering, 1);
+	copy->pColorAttachments  = m_stream->CopyUnchecked(rendering.pColorAttachments,
+	                                                   rendering.colorAttachmentCount);
+	copy->pDepthAttachment   = m_stream->CopyUnchecked(rendering.pDepthAttachment, 1);
+	copy->pStencilAttachment = m_stream->CopyUnchecked(rendering.pStencilAttachment, 1);
 	const vk::RenderingInfo* info = copy;
-	m_stream->Record([=](vk::CommandBuffer c) { c.beginRendering(info); });
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.beginRendering(info); });
 }
 
 void CommandRecorder::bindVertexBuffers2(uint32_t first, uint32_t count,
@@ -289,11 +290,11 @@ void CommandRecorder::bindVertexBuffers2(uint32_t first, uint32_t count,
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Buffer) * count) +
 	                  3 * CommandStream::RoundUp(sizeof(vk::DeviceSize) * count) + 128);
-	const auto* buffers_copy = m_stream->Copy(buffers, count);
-	const auto* offsets_copy = m_stream->Copy(offsets, count);
-	const auto* sizes_copy   = m_stream->Copy(sizes, count);
-	const auto* strides_copy = m_stream->Copy(strides, count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* buffers_copy = m_stream->CopyUnchecked(buffers, count);
+	const auto* offsets_copy = m_stream->CopyUnchecked(offsets, count);
+	const auto* sizes_copy   = m_stream->CopyUnchecked(sizes, count);
+	const auto* strides_copy = m_stream->CopyUnchecked(strides, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.bindVertexBuffers2(first, count, buffers_copy, offsets_copy, sizes_copy, strides_copy);
 	});
 }
@@ -306,8 +307,8 @@ void CommandRecorder::copyBuffer(vk::Buffer source, vk::Buffer destination, uint
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::BufferCopy) * count) + 128);
-	const auto* copy = m_stream->Copy(regions, count);
-	m_stream->Record(
+	const auto* copy = m_stream->CopyUnchecked(regions, count);
+	m_stream->RecordUnchecked(
 	    [=](vk::CommandBuffer c) { c.copyBuffer(source, destination, count, copy); });
 }
 
@@ -321,8 +322,8 @@ void CommandRecorder::copyImage(vk::Image source, vk::ImageLayout source_layout,
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::ImageCopy) * count) + 128);
-	const auto* copy = m_stream->Copy(regions, count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* copy = m_stream->CopyUnchecked(regions, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.copyImage(source, source_layout, destination, destination_layout, count, copy);
 	});
 }
@@ -337,8 +338,8 @@ void CommandRecorder::resolveImage(vk::Image source, vk::ImageLayout source_layo
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::ImageResolve) * count) + 128);
-	const auto* copy = m_stream->Copy(regions, count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* copy = m_stream->CopyUnchecked(regions, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.resolveImage(source, source_layout, destination, destination_layout, count, copy);
 	});
 }
@@ -354,8 +355,8 @@ void CommandRecorder::blitImage(vk::Image source, vk::ImageLayout source_layout,
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::ImageBlit) * count) + 128);
-	const auto* copy = m_stream->Copy(regions, count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* copy = m_stream->CopyUnchecked(regions, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.blitImage(source, source_layout, destination, destination_layout, count, copy, filter);
 	});
 }
@@ -369,8 +370,8 @@ void CommandRecorder::copyImageToBuffer(vk::Image source, vk::ImageLayout source
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::BufferImageCopy) * count) + 128);
-	const auto* copy = m_stream->Copy(regions, count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* copy = m_stream->CopyUnchecked(regions, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.copyImageToBuffer(source, source_layout, destination, count, copy);
 	});
 }
@@ -384,8 +385,8 @@ void CommandRecorder::copyBufferToImage(vk::Buffer source, vk::Image destination
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::BufferImageCopy) * count) + 128);
-	const auto* copy = m_stream->Copy(regions, count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* copy = m_stream->CopyUnchecked(regions, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.copyBufferToImage(source, destination, destination_layout, count, copy);
 	});
 }
@@ -400,9 +401,9 @@ void CommandRecorder::clearColorImage(vk::Image image, vk::ImageLayout layout,
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::ClearColorValue)) +
 	                  CommandStream::RoundUp(sizeof(vk::ImageSubresourceRange) * range_count) + 128);
-	const auto* color_copy  = m_stream->Copy(color, 1);
-	const auto* ranges_copy = m_stream->Copy(ranges, range_count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* color_copy  = m_stream->CopyUnchecked(color, 1);
+	const auto* ranges_copy = m_stream->CopyUnchecked(ranges, range_count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.clearColorImage(image, layout, color_copy, range_count, ranges_copy);
 	});
 }
@@ -418,9 +419,9 @@ void CommandRecorder::clearDepthStencilImage(vk::Image image, vk::ImageLayout la
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::ClearDepthStencilValue)) +
 	                  CommandStream::RoundUp(sizeof(vk::ImageSubresourceRange) * range_count) + 128);
-	const auto* value_copy  = m_stream->Copy(value, 1);
-	const auto* ranges_copy = m_stream->Copy(ranges, range_count);
-	m_stream->Record([=](vk::CommandBuffer c) {
+	const auto* value_copy  = m_stream->CopyUnchecked(value, 1);
+	const auto* ranges_copy = m_stream->CopyUnchecked(ranges, range_count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.clearDepthStencilImage(image, layout, value_copy, range_count, ranges_copy);
 	});
 }
@@ -432,8 +433,8 @@ void CommandRecorder::setViewport(uint32_t first, uint32_t count,
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Viewport) * count) + 128);
-	const auto* copy = m_stream->Copy(viewports, count);
-	m_stream->Record([=](vk::CommandBuffer c) { c.setViewport(first, count, copy); });
+	const auto* copy = m_stream->CopyUnchecked(viewports, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.setViewport(first, count, copy); });
 }
 
 void CommandRecorder::setScissor(uint32_t first, uint32_t count, const vk::Rect2D* scissors) const {
@@ -442,8 +443,8 @@ void CommandRecorder::setScissor(uint32_t first, uint32_t count, const vk::Rect2
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Rect2D) * count) + 128);
-	const auto* copy = m_stream->Copy(scissors, count);
-	m_stream->Record([=](vk::CommandBuffer c) { c.setScissor(first, count, copy); });
+	const auto* copy = m_stream->CopyUnchecked(scissors, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.setScissor(first, count, copy); });
 }
 
 void CommandRecorder::setViewportWithCount(uint32_t count, const vk::Viewport* viewports) const {
@@ -452,8 +453,8 @@ void CommandRecorder::setViewportWithCount(uint32_t count, const vk::Viewport* v
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Viewport) * count) + 128);
-	const auto* copy = m_stream->Copy(viewports, count);
-	m_stream->Record([=](vk::CommandBuffer c) { c.setViewportWithCount(count, copy); });
+	const auto* copy = m_stream->CopyUnchecked(viewports, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.setViewportWithCount(count, copy); });
 }
 
 void CommandRecorder::setScissorWithCount(uint32_t count, const vk::Rect2D* scissors) const {
@@ -462,8 +463,8 @@ void CommandRecorder::setScissorWithCount(uint32_t count, const vk::Rect2D* scis
 		return;
 	}
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Rect2D) * count) + 128);
-	const auto* copy = m_stream->Copy(scissors, count);
-	m_stream->Record([=](vk::CommandBuffer c) { c.setScissorWithCount(count, copy); });
+	const auto* copy = m_stream->CopyUnchecked(scissors, count);
+	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.setScissorWithCount(count, copy); });
 }
 
 }
