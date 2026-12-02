@@ -20,6 +20,7 @@ inline constexpr uint32_t FragmentDescriptorSet         = 2;
 
 [[nodiscard]] bool                  SplitDescriptorSets(const GraphicContext& graphics);
 [[nodiscard]] std::vector<uint32_t> FragmentStageSpirv(std::span<const uint32_t> code);
+[[nodiscard]] std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uint32_t> code);
 [[nodiscard]] vk::ShaderModule      CompileStageSPV(std::span<const uint32_t> code, vk::Device device, bool split);
 
 class StoreFile {
