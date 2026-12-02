@@ -485,12 +485,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		LOGF("Vulkan GPU markers: VK_AMD_buffer_marker %s\n", graphics.buffer_marker_enabled ? "true" : "false");
 	}
 	vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT report_feature {};
-	bool collect_driver_memory = true;
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (const char* value = std::getenv("KYTY_DISABLE_DEVICE_MEMORY_REPORT"); value != nullptr && std::string_view(value) == "1") {
-		collect_driver_memory = false;
-	}
-#endif
+	const char* disable_memory_report = std::getenv("KYTY_DISABLE_DEVICE_MEMORY_REPORT");
+	const bool collect_driver_memory = disable_memory_report == nullptr || std::string_view(disable_memory_report) != "1";
 	if (HasExtension(available_extensions, VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME)) {
 		vk::PhysicalDeviceFeatures2 query {.pNext = &report_feature};
 		physical_device.getFeatures2(&query);
