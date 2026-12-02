@@ -940,6 +940,9 @@ bool TextureCache::IsTargetCurrent(ImageId id, const ImageInfo& requested) {
 }
 
 bool TextureCache::HasImageStartingAt(uint64_t address) {
+	if (!GuestRange {address, 1}.Valid() || !MayHoldImages(address, 1)) {
+		return false;
+	}
 	Common::ScopedLock lock {m_lock};
 	bool found = false;
 	ForEachImageInRegion(address, 1, [&](ImageId, Image& image) {
@@ -4889,7 +4892,7 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 }
 
 bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases) {
-	if (!GuestRange {address, size}.Valid()) {
+	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size)) {
 		return false;
 	}
 	Common::ScopedLock lock {m_lock};
@@ -5384,6 +5387,9 @@ void TextureCache::ApplyPendingMetaClears(const ImageInfo& info, MetaDataInfo& m
 }
 
 bool TextureCache::HasGpuWrittenImages(uint64_t address, uint64_t size) {
+	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size)) {
+		return false;
+	}
 	Common::ScopedLock lock {m_lock};
 	bool             written = false;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) KYTY_REQUIRES(m_lock) {
@@ -5395,6 +5401,9 @@ bool TextureCache::HasGpuWrittenImages(uint64_t address, uint64_t size) {
 }
 
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
+	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size)) {
+		return false;
+	}
 	Common::ScopedLock lock {m_lock};
 	bool             registered = false;
 	ForEachImageInRegion(address, size, [&](ImageId, Image&) {

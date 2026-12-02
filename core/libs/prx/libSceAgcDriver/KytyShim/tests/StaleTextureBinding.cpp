@@ -450,6 +450,56 @@ void CheckColorTargetRebind(GraphicContext& graphics, uint64_t base) {
 	Require(!kept.binding.is_bound, "color target: the replacement binding was not reset");
 }
 
+void CheckRegionQueriesFastPath(GraphicContext& graphics, uint64_t base) {
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures  = renderer.GetTextureCache();
+	auto& executor  = renderer.GetRenderExecutor();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	Require(!textures.MayHoldImages(base, 4096u) && !textures.IsRegionRegistered(base, 4096u) &&
+	            !textures.HasImageStartingAt(base) && !textures.IsRegionGpuModified(base, 4096u) &&
+	            !textures.HasGpuWrittenImages(base, 4096u),
+	        "region queries fast-path: empty bucket reported registered or modified images");
+
+	ShaderModule plain;
+	plain.info.stage = ShaderType::Compute;
+	plain.info.info.images.push_back(SampledImage());
+	const ShaderRecompiler::IR::ResourceSnapshot texture {.images = {LinearTexture(base, 0)}};
+	const ShaderStageRuntime                     stage {&plain, &texture};
+	PreparedBindings                             prepared;
+	executor.PrepareBindings(stage, prepared);
+	const auto id = prepared.images.at(0).image_id;
+	Require(static_cast<bool>(id), "region queries fast-path: texture did not resolve");
+	Require(textures.MayHoldImages(base, 4096u) && textures.IsRegionRegistered(base, 4096u) &&
+	            textures.HasImageStartingAt(base) && !textures.IsRegionGpuModified(base, 4096u) &&
+	            !textures.HasGpuWrittenImages(base, 4096u),
+	        "region queries fast-path: clean registered image state mismatch");
+
+	textures.MarkGpuWritten(id);
+	Require(textures.IsRegionGpuModified(base, 4096u) && textures.HasGpuWrittenImages(base, 4096u),
+	        "region queries fast-path: GPU-written image was not reported modified");
+
+	const auto empty = (base + 0x100000u) & ~uint64_t {0xfffffu};
+	Require(!textures.MayHoldImages(empty, 4096u) && !textures.IsRegionRegistered(empty, 4096u) &&
+	            !textures.HasImageStartingAt(empty) && !textures.IsRegionGpuModified(empty, 4096u) &&
+	            !textures.HasGpuWrittenImages(empty, 4096u),
+	        "region queries fast-path: empty neighboring 1 MiB bucket reported images");
+
+	Require(!textures.IsRegionRegistered(base, 0) && !textures.IsRegionGpuModified(base, 0) &&
+	            !textures.HasGpuWrittenImages(base, 0),
+	        "region queries fast-path: zero-sized range reported images");
+
+	RenderExecutorTestAccess::Reset(executor);
+	textures.UnmapMemory(base, CaseBytes);
+	Require(!textures.MayHoldImages(base, 4096u) && !textures.IsRegionRegistered(base, 4096u) &&
+	            !textures.HasImageStartingAt(base) && !textures.IsRegionGpuModified(base, 4096u) &&
+	            !textures.HasGpuWrittenImages(base, 4096u),
+	        "region queries fast-path: unmapped bucket retained registered or modified images");
+}
+
 }
 
 extern "C" int RunKytyStaleTextureBindingTest() {
@@ -498,6 +548,11 @@ extern "C" int RunKytyStaleTextureBindingTest() {
 	}
 	try {
 		CheckColorTargetRebind(gpu.graphics, address);
+	} catch (const std::exception& error) {
+		failure += failure.empty() ? error.what() : std::string("; ") + error.what();
+	}
+	try {
+		CheckRegionQueriesFastPath(gpu.graphics, address);
 	} catch (const std::exception& error) {
 		failure += failure.empty() ? error.what() : std::string("; ") + error.what();
 	}
