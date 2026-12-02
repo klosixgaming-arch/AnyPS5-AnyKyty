@@ -1578,15 +1578,19 @@ bool UsesRuntimeComputeTables(const ShaderRecompiler::IR::ResourceSpecialization
 }
 
 template <typename Modules>
-bool CoveredByRuntimeTableFallback(const Modules& modules,
-                                   const ShaderRecompiler::IR::ResourcePlan& plan, bool has_calls,
-                                   const ShaderRecompiler::IR::ResourceSnapshot& resources,
-                                   const ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                   uint32_t push_data_cursor) {
-	if (!ShaderRecompiler::IR::GenericComputeVariants() || has_calls) return false;
-	for (const auto& module: modules) {
+auto* FindCoveringRuntimeTableFallback(Modules& modules,
+                                       const ShaderRecompiler::IR::ResourcePlan& plan, bool has_calls,
+                                       const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                                       const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                       uint32_t push_data_cursor, const ShaderModule* exclude = nullptr) {
+	using Result = std::conditional_t<std::is_const_v<Modules>, const ShaderModule*, ShaderModule*>;
+	if (!ShaderRecompiler::IR::GenericComputeVariants() || has_calls ||
+	    ShaderRecompiler::IR::RuntimeImageTableLimit() == 0u) {
+		return Result {nullptr};
+	}
+	for (auto& module: modules) {
 		const auto& layout = module.info.bindings;
-		if (module.shared_variant || module.linked_prepared || !HasShaderModule(module) ||
+		if (&module == exclude || module.shared_variant || module.linked_prepared || !HasShaderModule(module) ||
 		    !UsesRuntimeComputeTables(module.specialization) ||
 		    layout.push_data_start_dword !=
 		        ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords())) {
@@ -1594,10 +1598,20 @@ bool CoveredByRuntimeTableFallback(const Modules& modules,
 		}
 		if (ShaderRecompiler::IR::AlignResources(plan, resources, specialization, module.specialization, nullptr) ||
 		    ShaderRecompiler::IR::CanRebindComputeImages(plan, specialization, module.specialization, &resources)) {
-			return true;
+			return &module;
 		}
 	}
-	return false;
+	return Result {nullptr};
+}
+
+template <typename Modules>
+bool CoveredByRuntimeTableFallback(const Modules& modules,
+                                   const ShaderRecompiler::IR::ResourcePlan& plan, bool has_calls,
+                                   const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                                   const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                   uint32_t push_data_cursor) {
+	return FindCoveringRuntimeTableFallback(modules, plan, has_calls, resources, specialization, push_data_cursor) !=
+	       nullptr;
 }
 
 bool ShaderVariantLog() {
@@ -1662,6 +1676,185 @@ bool PipelineCache::ComputePipelineReady(const ShaderModule& module, bool ahead)
 		}
 	}
 	return !ahead && m_manifest_warm && LoadStartupComputeNow(module);
+}
+
+bool PipelineCache::UsesRuntimeComputeTables(const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	return std::ranges::any_of(specialization.images, [](const ShaderRecompiler::IR::ResourceSpecialization::Image& image) {
+		return image.table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity;
+	});
+}
+
+bool PipelineCache::RuntimeTableSpecializationCovers(const ShaderRecompiler::IR::ResourceSpecialization& candidate,
+                                                     const ShaderRecompiler::IR::ResourceSpecialization& fallback) {
+	if (!UsesRuntimeComputeTables(fallback) || UsesRuntimeComputeTables(candidate) ||
+	    candidate.samplers != fallback.samplers || candidate.buffers.size() != fallback.buffers.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < candidate.buffers.size(); ++i) {
+		const auto& live   = candidate.buffers[i];
+		const auto& served = fallback.buffers[i];
+		if (live == served) continue;
+		if (live.indirect_root != served.indirect_root ||
+		    live.indirect_mapping_offset != served.indirect_mapping_offset ||
+		    live.indirect_search_iterations != served.indirect_search_iterations) {
+			return false;
+		}
+		if ((served.packed_stride & ShaderRecompiler::IR::RuntimeBufferFormat) != 0u) {
+			if (live.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
+			    (live.packed_stride & (1u << 14u)) != 0u) {
+				return false;
+			}
+			auto normalized               = live;
+			normalized.packed_stride      = ShaderRecompiler::IR::RuntimeStrideKey(live.packed_stride) |
+			                                ShaderRecompiler::IR::RuntimeBufferFormat;
+			normalized.zero_stride_oob    = false;
+			normalized.scalar_empty       = false;
+			normalized.descriptor_format  = Prospero::BufferFormat::kInvalid;
+			normalized.descriptor_swizzle = DstSel(4, 5, 6, 7);
+			if (normalized != served) return false;
+		} else if (ShaderRecompiler::IR::HasRuntimeStride(served.packed_stride)) {
+			constexpr uint32_t runtime = ShaderRecompiler::IR::BufferStrideMask |
+			                             ShaderRecompiler::IR::StructuredBufferBounds |
+			                             ShaderRecompiler::IR::ExactBufferBounds;
+			auto normalized            = live;
+			normalized.packed_stride   = (live.packed_stride & ~runtime) | (served.packed_stride & runtime);
+			if (normalized != served) return false;
+		} else {
+			return false;
+		}
+	}
+	using Image = ShaderRecompiler::IR::ResourceSpecialization::Image;
+	const auto root_count = [](const std::vector<Image>& images) {
+		for (size_t i = 0; i < images.size(); ++i) {
+			if (images[i].indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+			    images[i].indirect_root < i) {
+				return i;
+			}
+		}
+		return images.size();
+	};
+	const size_t roots = root_count(candidate.images);
+	if (roots != root_count(fallback.images)) return false;
+	const auto is_banked = [](const Image& image) {
+		return image.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+		       image.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank;
+	};
+	size_t first_arm = fallback.images.size();
+	for (size_t i = roots; i < fallback.images.size(); ++i) {
+		if (is_banked(fallback.images[i])) {
+			first_arm = std::min(first_arm, i);
+		} else if (first_arm != fallback.images.size()) {
+			return false;
+		}
+	}
+	const auto slot_form = [](Image image) {
+		image.indirect_root              = ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+		image.indirect_mapping_offset    = 0u;
+		image.indirect_search_iterations = 0u;
+		return image;
+	};
+	const auto table_heap_view_form = [&](Image image) {
+		image                      = slot_form(image);
+		image.heap                 = false;
+		image.table                = ShaderRecompiler::IR::ImageResource::NoImageTable;
+		image.table_capacity       = 0u;
+		image.table_mapping_offset = 0u;
+		image.table_entry_mask     = 0u;
+		image.skip_degamma         = false;
+		return image;
+	};
+	const auto unbanked = [](Image image) {
+		image.indirect_root           = ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+		image.indirect_mapping_offset = 0u;
+		return image;
+	};
+	const auto strip_bank_bits = [](Image image) {
+		if (image.numeric_class == Prospero::TextureNumericClass::Float) {
+			if (image.srgb_decode == Prospero::BufferFormat::k8Srgb ||
+			    image.srgb_decode == Prospero::BufferFormat::k8_8Srgb) {
+				image.srgb_decode = Prospero::BufferFormat::kInvalid;
+			}
+			image.skip_degamma = false;
+		}
+		return image;
+	};
+	for (size_t r = 0; r < roots; ++r) {
+		const auto& live   = candidate.images[r];
+		const auto& served = fallback.images[r];
+		if (is_banked(served)) {
+			if (live.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage || live.heap ||
+			    live.table_capacity != 0u) {
+				return false;
+			}
+			const auto wanted = strip_bank_bits(live);
+			bool       found  = unbanked(served) == wanted;
+			for (size_t k = first_arm; !found && k < fallback.images.size(); ++k) {
+				found = fallback.images[k].indirect_root == r && unbanked(fallback.images[k]) == wanted;
+			}
+			if (!found) return false;
+			continue;
+		}
+		if (live == served) {
+			if (live.indirect_root != r) continue;
+			size_t fall_pos = roots;
+			for (size_t c = roots; c < candidate.images.size(); ++c) {
+				if (candidate.images[c].indirect_root != r) continue;
+				while (fall_pos < first_arm && fallback.images[fall_pos].indirect_root != r) ++fall_pos;
+				if (fall_pos >= first_arm || !(candidate.images[c] == fallback.images[fall_pos])) return false;
+				++fall_pos;
+			}
+			while (fall_pos < first_arm) {
+				if (fallback.images[fall_pos].indirect_root == r) return false;
+				++fall_pos;
+			}
+			continue;
+		}
+		if (served.table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity) {
+			if (live.table_capacity != 0u) {
+				auto aligned           = live;
+				aligned.table_capacity = served.table_capacity;
+				if (served.table_mapping_offset == ShaderRecompiler::IR::RuntimeTableMapping) {
+					aligned.table_mapping_offset = ShaderRecompiler::IR::RuntimeTableMapping;
+				}
+				if (aligned != served) return false;
+				continue;
+			}
+			if (live.heap && live.indirect_root == r) {
+				const auto expected = table_heap_view_form(served);
+				if (!(table_heap_view_form(live) == expected)) return false;
+				size_t children = 0u;
+				for (size_t c = roots; c < candidate.images.size(); ++c) {
+					if (candidate.images[c].indirect_root != r) continue;
+					if (!(table_heap_view_form(candidate.images[c]) == expected)) return false;
+					++children;
+				}
+				if (children != 1u) return false;
+				continue;
+			}
+			return false;
+		}
+		if (!is_banked(live) && live.table_capacity == 0u && served.table_capacity == 0u &&
+		    live.indirect_root == r && served.indirect_root == r && live.heap == served.heap &&
+		    (live.heap || live.indirect_search_iterations == served.indirect_search_iterations) &&
+		    slot_form(live) == slot_form(served)) {
+			size_t fall_pos = roots;
+			for (size_t c = roots; c < candidate.images.size(); ++c) {
+				if (candidate.images[c].indirect_root != r) continue;
+				while (fall_pos < first_arm && fallback.images[fall_pos].indirect_root != r) ++fall_pos;
+				if (fall_pos >= first_arm || !(slot_form(candidate.images[c]) == slot_form(fallback.images[fall_pos]))) {
+					return false;
+				}
+				++fall_pos;
+			}
+			while (fall_pos < first_arm) {
+				if (fallback.images[fall_pos].indirect_root == r) return false;
+				++fall_pos;
+			}
+			continue;
+		}
+		return false;
+	}
+	return true;
 }
 
 bool PipelineCache::CanCoverEmptyComputePipeline(const ShaderModule& empty, const ShaderModule& populated) {
@@ -2240,23 +2433,58 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				}
 			}
 			if (generic && module != nullptr && !ComputePipelineReady(*module)) {
+				auto* fallback_cover = FindCoveringRuntimeTableFallback(
+				    cached.modules, cached.resource_plan, cached.call_source != nullptr, cached.resources,
+				    cached.specialization, push_data_cursor, module);
 				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, module)) {
 					if (SpecializesComputeInBackground() && !CanCoverEmptyComputePipeline(*module, *served) &&
-					    (served->linked_prepared || !UsesRuntimeComputeTables(served->specialization))) {
+					    (served->linked_prepared ||
+					     (!UsesRuntimeComputeTables(served->specialization) && fallback_cover == nullptr))) {
 						CreateComputePipelineAhead(*module);
+					} else if (fallback_cover != nullptr && !UsesRuntimeComputeTables(served->specialization) &&
+					           !ComputePipelineReady(*fallback_cover)) {
+						CreateComputePipelineAhead(*fallback_cover);
 					}
 					return bind(*served);
 				}
+				if (fallback_cover != nullptr) {
+					ShaderRecompiler::IR::ResourceSnapshot rebound;
+					if (ShaderRecompiler::IR::AlignResources(cached.resource_plan, cached.resources, cached.specialization,
+					                                         fallback_cover->specialization, &rebound) ||
+					    ShaderRecompiler::IR::RebindComputeImages(cached.resource_plan, runtime, cached.resources,
+					                                              cached.specialization, fallback_cover->specialization,
+					                                              rebound)) {
+						cached.resources = std::move(rebound);
+						return bind(*fallback_cover);
+					}
+				}
 			} else if (generic && module == nullptr) {
+				auto* fallback_cover = FindCoveringRuntimeTableFallback(
+				    cached.modules, cached.resource_plan, cached.call_source != nullptr, cached.resources,
+				    cached.specialization, push_data_cursor);
 				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, nullptr)) {
 					if (served->linked_prepared ||
-					    (!UsesRuntimeComputeTables(served->specialization) &&
+					    (!UsesRuntimeComputeTables(served->specialization) && fallback_cover == nullptr &&
 					     !ShaderRecompiler::IR::PopulatedBuffersCoverEmptySpecialization(
 					         cached.resource_plan, cached.specialization, served->specialization))) {
 						SpecializeComputeVariant(entry->first, cached, params, input_info, cached.specialization,
 						                         push_data_cursor);
+					} else if (fallback_cover != nullptr && !UsesRuntimeComputeTables(served->specialization) &&
+					           !ComputePipelineReady(*fallback_cover)) {
+						CreateComputePipelineAhead(*fallback_cover);
 					}
 					return bind(*served);
+				}
+				if (fallback_cover != nullptr) {
+					ShaderRecompiler::IR::ResourceSnapshot rebound;
+					if (ShaderRecompiler::IR::AlignResources(cached.resource_plan, cached.resources, cached.specialization,
+					                                         fallback_cover->specialization, &rebound) ||
+					    ShaderRecompiler::IR::RebindComputeImages(cached.resource_plan, runtime, cached.resources,
+					                                              cached.specialization, fallback_cover->specialization,
+					                                              rebound)) {
+						cached.resources = std::move(rebound);
+						return bind(*fallback_cover);
+					}
 				}
 			}
 		}
@@ -3440,7 +3668,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 				    (FindReadyComputeVariant(exact_program, local_resources, local_spec, push_data_cursor, nullptr, true) !=
 				         SIZE_MAX ||
 				     FindReadyComputeVariant(exact_program, local_resources, local_spec, push_data_cursor, nullptr, true,
-				                             true) != SIZE_MAX)) {
+				                             true) != SIZE_MAX ||
+				     CoveredByRuntimeTableFallback(exact_program.modules, exact_program.resource_plan,
+				                                   exact_program.call_source != nullptr, local_resources, local_spec,
+				                                   push_data_cursor))) {
 					covered = true;
 				}
 			}

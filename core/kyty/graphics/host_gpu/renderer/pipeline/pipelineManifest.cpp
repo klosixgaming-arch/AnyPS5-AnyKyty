@@ -636,29 +636,6 @@ struct PipelineCache::ManifestState {
 		return job;
 	}
 
-#if defined(ANYPS5_KYTY)
-	static void PrioritizeRestoredCompute(std::deque<AsyncPipelineJob>& jobs) {
-		if (!ShaderRecompiler::IR::GenericComputeVariants() || !ShaderRecompiler::IR::SharesEmptyBuffers()) return;
-		std::unordered_map<const ShaderRecompiler::IR::ResourcePlan*, std::vector<AsyncPipelineJob*>> programs;
-		for (auto& job: jobs) {
-			if (job.compute && job.module->plan != nullptr) programs[job.module->plan].push_back(&job);
-		}
-		for (const auto& group: programs | std::views::values) {
-			if (group.size() < 2) continue;
-			std::vector<const ShaderModule*> order;
-			order.reserve(group.size());
-			std::ranges::transform(group, std::back_inserter(order),
-			                       [](const AsyncPipelineJob* job) { return job->module; });
-			std::ranges::stable_partition(order, [&](const ShaderModule* module) {
-				return std::ranges::none_of(group, [&](const AsyncPipelineJob* candidate) {
-					return CanCoverEmptyComputePipeline(*module, *candidate->module);
-				});
-			});
-			for (size_t i = 0; i < group.size(); i++) group[i]->module = order[i];
-		}
-	}
-#endif
-
 	void TakeModuleCode(uint32_t index, std::shared_ptr<const std::vector<uint32_t>>& front,
 	                    std::shared_ptr<const std::vector<uint32_t>>& back) {
 		const auto& module = warm_modules[index];
@@ -735,6 +712,72 @@ PipelineCache::CompilationTicket PipelineCache::AdmitOptimization(const std::sto
 void PipelineCache::ManifestStateDeleter::operator()(ManifestState* state) const {
 	delete state;
 }
+
+#if defined(ANYPS5_KYTY)
+void PipelineCache::PrioritizeRestoredComputeJobs(std::deque<AsyncPipelineJob>& jobs, bool runtime_tables_enabled) {
+	if (!ShaderRecompiler::IR::GenericComputeVariants() ||
+	    (!ShaderRecompiler::IR::SharesEmptyBuffers() && !runtime_tables_enabled)) {
+		return;
+	}
+	std::unordered_map<const ShaderRecompiler::IR::ResourcePlan*, std::vector<AsyncPipelineJob*>> programs;
+	for (auto& job: jobs) {
+		if (job.compute && job.module != nullptr && job.module->plan != nullptr) {
+			programs[job.module->plan].push_back(&job);
+		}
+	}
+	size_t skipped = 0u;
+	for (const auto& group: programs | std::views::values) {
+		if (group.size() < 2) continue;
+		std::vector<const ShaderModule*> order;
+		order.reserve(group.size());
+		std::ranges::transform(group, std::back_inserter(order),
+		                       [](const AsyncPipelineJob* job) { return job->module; });
+		if (runtime_tables_enabled) {
+			const auto matches_target = [](const ShaderModule& empty, const ShaderModule& fallback) {
+				if (empty.shared_variant || fallback.shared_variant || empty.linked_prepared ||
+				    fallback.linked_prepared || !HasShaderModule(fallback) || !empty.function_code.empty() ||
+				    !fallback.function_code.empty() || empty.guest_traversal != fallback.guest_traversal ||
+				    empty.bvh != fallback.bvh || empty.rt_mode != fallback.rt_mode) {
+					return false;
+				}
+				const auto& wanted    = empty.info.bindings;
+				const auto& candidate = fallback.info.bindings;
+				return wanted.push_data_start_dword == candidate.push_data_start_dword &&
+				       wanted.ShaderDataDwords() == candidate.ShaderDataDwords() &&
+				       RuntimeTableSpecializationCovers(empty.specialization, fallback.specialization);
+			};
+			for (auto*& module: order) {
+				if (module == nullptr || UsesRuntimeComputeTables(module->specialization)) continue;
+				const bool covered = std::ranges::any_of(group, [&](const AsyncPipelineJob* candidate) {
+					return candidate->module != nullptr && candidate->module != module &&
+					       UsesRuntimeComputeTables(candidate->module->specialization) &&
+					       matches_target(*module, *candidate->module);
+				});
+				if (covered) {
+					module = nullptr;
+					++skipped;
+				}
+			}
+			std::ranges::stable_partition(order, [](const ShaderModule* module) {
+				return module != nullptr && UsesRuntimeComputeTables(module->specialization);
+			});
+		}
+		if (ShaderRecompiler::IR::SharesEmptyBuffers()) {
+			std::ranges::stable_partition(order, [&](const ShaderModule* module) {
+				return module != nullptr && std::ranges::none_of(order, [&](const ShaderModule* candidate) {
+					return candidate != nullptr && CanCoverEmptyComputePipeline(*module, *candidate);
+				});
+			});
+		}
+		for (size_t i = 0; i < group.size(); i++) group[i]->module = order[i];
+	}
+	if (skipped != 0u) {
+		std::erase_if(jobs, [](const AsyncPipelineJob& job) { return job.compute && job.module == nullptr; });
+		ManifestLog("Pipeline manifest: skipped {} restored compute pipelines covered by run-time table fallbacks",
+		            skipped);
+	}
+}
+#endif
 
 struct PipelineCache::UseOrder {
 	static constexpr std::string_view Header  = "# kyty shader use order v1";
@@ -1472,7 +1515,7 @@ void PipelineCache::OpenManifest() {
 	};
 	std::ranges::stable_sort(m_restore_jobs, std::ranges::less {}, restored_rank);
 #if defined(ANYPS5_KYTY)
-	ManifestState::PrioritizeRestoredCompute(m_restore_jobs);
+	PipelineCache::PrioritizeRestoredComputeJobs(m_restore_jobs, m_graphics.runtime_table_limit != 0u);
 	state.restored_graphics = std::ranges::count_if(
 	    m_restore_jobs, [](const AsyncPipelineJob& job) { return !job.compute && !job.library; });
 	ChooseStageLibraryKeys();
@@ -1510,6 +1553,53 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	const auto supported = [&](const ManifestModule& module) {
 		return module.stage != ShaderType::Mesh || m_graphics.mesh_shader_enabled;
 	};
+	uint32_t skipped_runtime_table = 0;
+#if defined(ANYPS5_KYTY)
+	struct RuntimeTableBucketKey {
+		ProgramKey key;
+		uint32_t   push_data_cursor = 0;
+		uint64_t   code_hash        = 0;
+		uint64_t   back_hash        = 0;
+		bool operator==(const RuntimeTableBucketKey&) const = default;
+	};
+	struct RuntimeTableBucketKeyHash {
+		size_t operator()(const RuntimeTableBucketKey& entry) const {
+			return entry.key.hash ^ (static_cast<size_t>(entry.push_data_cursor) * 0x9e3779b97f4a7c15ull) ^
+			       static_cast<size_t>(entry.back_hash);
+		}
+	};
+	const bool deduplicate_runtime_tables =
+	    ShaderRecompiler::IR::GenericComputeVariants() && m_graphics.runtime_table_limit != 0u;
+	std::unordered_map<RuntimeTableBucketKey, std::vector<ShaderRecompiler::IR::ResourceSpecialization>,
+	                   RuntimeTableBucketKeyHash>
+	    runtime_table_fallbacks;
+	if (deduplicate_runtime_tables) {
+		const auto add_fallback = [&](const ManifestModule& candidate) {
+			if (!supported(candidate) || candidate.stage != ShaderType::Compute ||
+			    !candidate.function_code.empty() || !UsesRuntimeComputeTables(candidate.specialization)) {
+				return;
+			}
+			runtime_table_fallbacks[{
+			    .key              = ManifestProgramKey(candidate, false),
+			    .push_data_cursor = candidate.push_data_cursor,
+			    .code_hash        = candidate.code_hash,
+			    .back_hash        = candidate.back_hash,
+			}]
+			    .push_back(candidate.specialization);
+		};
+		{
+			std::scoped_lock lock(state.mutex);
+			for (size_t idx = 0; idx < state.warm_modules.size(); ++idx) {
+				if (idx < state.module_failed.size() && state.module_failed[idx] != 0) continue;
+				if (idx < state.module_refused.size() && state.module_refused[idx] != 0) continue;
+				add_fallback(state.warm_modules[idx]);
+			}
+		}
+		for (const auto& module: loaded.modules) {
+			add_fallback(module);
+		}
+	}
+#endif
 	auto next_module = static_cast<uint32_t>(state.warm_modules.size());
 	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
 		auto& module = loaded.modules[i];
@@ -1520,6 +1610,24 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			            ManifestModuleIdentity(module, StaticKey(module)));
 			continue;
 		}
+#if defined(ANYPS5_KYTY)
+		if (deduplicate_runtime_tables && module.stage == ShaderType::Compute && module.function_code.empty() &&
+		    !UsesRuntimeComputeTables(module.specialization)) {
+			const auto found_fallback = runtime_table_fallbacks.find({
+			    .key              = ManifestProgramKey(module, false),
+			    .push_data_cursor = module.push_data_cursor,
+			    .code_hash        = module.code_hash,
+			    .back_hash        = module.back_hash,
+			});
+			if (found_fallback != runtime_table_fallbacks.end() &&
+			    std::ranges::any_of(found_fallback->second, [&](const auto& fallback) {
+				    return RuntimeTableSpecializationCovers(module.specialization, fallback);
+			    })) {
+				++skipped_runtime_table;
+				continue;
+			}
+		}
+#endif
 		const auto [found, inserted] = state.warm_index.try_emplace(
 		    ManifestModuleIdentity(module, StaticKey(module)), next_module);
 		if (inserted) {
@@ -1528,6 +1636,12 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 		}
 		indices[i] = found->second;
 	}
+#if defined(ANYPS5_KYTY)
+	if (skipped_runtime_table != 0u) {
+		ManifestLog("Pipeline manifest: skipped {} compute variants covered by run-time table fallbacks",
+		            skipped_runtime_table);
+	}
+#endif
 	for (uint32_t i = 0; i < loaded.pipelines.size(); i++) {
 		auto& pipeline = loaded.pipelines[i];
 		const bool unsupported_stage = std::ranges::any_of(pipeline.stages, [&](auto stage) {
