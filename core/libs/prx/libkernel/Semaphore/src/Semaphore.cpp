@@ -83,12 +83,13 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
  const auto before = sem->tokenCount;
  sem->tokenCount += count;
  if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d\n", static_cast<void*>(sem), sem->name.c_str(), count, before, sem->tokenCount);
- for (auto it = sem->queue.begin(); it != sem->queue.end();) {
-  KernelSemaWaiter* waiter = *it;
+ for (KernelSemaWaiter* waiter = sem->queue.head; waiter != nullptr;) {
   if (waiter->need > sem->tokenCount) break;
+  KernelSemaWaiter* next = waiter->next;
   sem->tokenCount -= waiter->need;
   waiter->released = true;
-  it = sem->queue.erase(it);
+  sem->queue.remove(waiter);
+  waiter = next;
  }
  sem->condition.NotifyAll();
  return KERNEL_SEMA_OK;
@@ -125,10 +126,20 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
  const std::uint64_t generation = sem->cancelGeneration;
  KernelSemaWaiter waiter{need};
  if (sem->priorityQueue && scePthreadGetprio(scePthreadSelf(), &waiter.priority) == 0) {
-  const auto lower = std::find_if(sem->queue.begin(), sem->queue.end(), [&](const KernelSemaWaiter* queued) { return queued->priority > waiter.priority; });
-  sem->queue.insert(lower, &waiter);
+  KernelSemaWaiter* lower = nullptr;
+  for (KernelSemaWaiter* queued = sem->queue.head; queued != nullptr; queued = queued->next) {
+   if (queued->priority > waiter.priority) {
+    lower = queued;
+    break;
+   }
+  }
+  if (lower != nullptr) {
+   sem->queue.insertBefore(lower, &waiter);
+  } else {
+   sem->queue.pushBack(&waiter);
+  }
  } else {
-  sem->queue.push_back(&waiter);
+  sem->queue.pushBack(&waiter);
  }
  ++sem->waiterCount;
  struct WaiterGuard {

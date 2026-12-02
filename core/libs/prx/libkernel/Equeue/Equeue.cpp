@@ -781,7 +781,8 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
             return fail(SCE_KERNEL_ERROR_EFAULT);
         }
     }
-    const auto waitStart = std::chrono::steady_clock::now();
+    const bool traceWait = (timo == nullptr || localTimo != 0) && KernelTraceWaitEnabled();
+    const auto waitStart = traceWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int result = 0;
     constexpr int STACK_EVENTS = 64;
     constexpr int MAX_WAIT_EVENTS = 1024;
@@ -800,7 +801,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
     } else {
         result = owner->WaitForEvents(target, capacity, localTimo);
     }
-    if (timo == nullptr || localTimo != 0) {
+    if (traceWait) {
         KernelTraceWait_nid_postfix("equeue", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), result == 0);
     }
     if (result == SCE_KERNEL_ERROR_EBADF) {
