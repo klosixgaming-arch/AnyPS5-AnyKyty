@@ -157,6 +157,16 @@ private:
 	std::unordered_set<uint32_t>           m_barrier_before;
 	std::unordered_set<uint32_t>           m_barrier_after;
 	std::unordered_set<uint32_t>           m_last_lane_stores;
+	struct PredicatedStore {
+		uint32_t store = 0;
+		uint32_t cond = 0;
+		bool     invert = false;
+		uint32_t merge_label = 0;
+		uint32_t body_block = 0;
+	};
+	std::unordered_map<uint32_t, PredicatedStore> m_predicated_stores;
+	std::unordered_set<uint32_t>                  m_skipped_blocks;
+	uint64_t                                      m_shared_bytes = 0;
 
 	uint32_t m_bound          = 0;
 	uint32_t m_u32            = 0;
@@ -430,6 +440,7 @@ private:
 			}
 			shared_bytes += uint64_t {m_const[Word(arr, 1)]} * 4u;
 		}
+		m_shared_bytes            = shared_bytes;
 		const uint64_t sync_bytes = m_waves > 1 ? uint64_t {m_waves} * 4u : 0u;
 		m_batch                   = MaxBatch;
 		while (m_batch > 1 && shared_bytes + sync_bytes + uint64_t {m_waves} * ExchangeWords() * 4u > MaxSharedBytes) {
@@ -528,7 +539,13 @@ private:
 		return true;
 	}
 
-	uint32_t ExchangeWords() const { return 2u * m_batch * WaveLanes; }
+	uint32_t SlotStride() const { return WaveLanes * m_batch + (m_predicated_stores.empty() ? 0u : 2u); }
+
+	uint32_t ExchangeWords() const { return 2u * SlotStride(); }
+
+	bool DefinedInBlock(uint32_t b, uint32_t id) const {
+		return id < m_bound && m_def[id] != None && m_block_of[m_def[id]] == b;
+	}
 
 	bool LaneIndexLoad(uint32_t id) const {
 		if (id >= m_bound || m_def[id] == None) return false;
@@ -921,6 +938,55 @@ private:
 			}
 			const auto& header = m_blocks[owner[b]];
 			if (!checked.insert(owner[b]).second) continue;
+			const auto& store      = m_insts[i];
+			const auto& term       = m_insts[header.end];
+			const auto& body_block = m_blocks[b];
+			const auto  merge      = m_label_block.find(header.merge);
+			if (merge == m_label_block.end()) {
+				refusal = "divergent region without a merge block";
+				return false;
+			}
+			const auto body_label = m_insts[body_block.begin].result;
+			const auto is_predicated_last_lane = [&]() {
+				if (header.end < header.begin + 2u || m_insts[header.end - 1u].op != spv::OpSelectionMerge ||
+				    term.op != spv::OpBranchConditional || header.merge == 0 ||
+				    store.op != spv::OpStore || Div(Word(store, 0)) || !Div(Word(store, 1)) ||
+				    !m_bit32_types.contains(ValueType(Word(store, 1))) ||
+				    DefinedInBlock(b, Word(store, 0)) || DefinedInBlock(b, Word(store, 1))) {
+					return false;
+				}
+				const auto region = Reach(header, header.merge);
+				if (region.size() != 1u || region[0] != b) return false;
+				const bool match_true  = Word(term, 1) == body_label && Word(term, 2) == header.merge;
+				const bool match_false = Word(term, 2) == body_label && Word(term, 1) == header.merge;
+				if (!match_true && !match_false) return false;
+				const auto& body_term = m_insts[body_block.end];
+				if (body_term.op != spv::OpBranch || Word(body_term, 0) != header.merge) return false;
+				for (uint32_t j = body_block.begin + 1u; j < body_block.end; j++) {
+					if (j == i) continue;
+					const auto op = m_insts[j].op;
+					if (op != spv::OpLine && op != spv::OpNoLine) return false;
+				}
+				const auto& merge_block = m_blocks[merge->second];
+				for (uint32_t j = merge_block.begin + 1u; j <= merge_block.end; j++) {
+					const auto& inst = m_insts[j];
+					if (inst.op == spv::OpLine || inst.op == spv::OpNoLine) continue;
+					if (inst.op != spv::OpPhi) break;
+					for (uint32_t k = 1u; k < Operands(inst); k += 2u) {
+						if (Word(inst, k) == body_label) return false;
+					}
+				}
+				return true;
+			};
+			if (is_predicated_last_lane()) {
+				m_predicated_stores[owner[b]] = {i, Word(term, 0), Word(term, 1) == header.merge, header.merge, b};
+				m_skipped_blocks.insert(b);
+				m_last_lane_stores.insert(i);
+				auto at = m_blocks[merge->second].begin + 1u;
+				while (m_insts[at].op == spv::OpPhi || m_insts[at].op == spv::OpLine || m_insts[at].op == spv::OpNoLine) at++;
+				m_barrier_before.insert(at);
+				continue;
+			}
 			std::vector<std::pair<uint32_t, SplitHints::Update>> updates;
 			bool                                                 plain_write = false;
 			for (const auto inner: Reach(header, header.merge)) {
@@ -971,14 +1037,19 @@ private:
 				}
 			}
 			m_barrier_before.insert(header.end - 1u);
-			const auto merge = m_label_block.find(header.merge);
-			if (merge == m_label_block.end()) {
-				refusal = "divergent region without a merge block";
-				return false;
-			}
 			auto at = m_blocks[merge->second].begin + 1u;
 			while (m_insts[at].op == spv::OpPhi || m_insts[at].op == spv::OpLine || m_insts[at].op == spv::OpNoLine) at++;
 			m_barrier_before.insert(at);
+		}
+		if (!m_predicated_stores.empty()) {
+			const uint64_t sync_bytes = m_waves > 1 ? uint64_t {m_waves} * 4u : 0u;
+			while (m_batch > 1 && m_shared_bytes + sync_bytes + uint64_t {m_waves} * ExchangeWords() * 4u > MaxSharedBytes) {
+				m_batch /= 2;
+			}
+			if (m_shared_bytes + sync_bytes + uint64_t {m_waves} * ExchangeWords() * 4u > MaxSharedBytes) {
+				refusal = "no workgroup memory left for the exchange";
+				return false;
+			}
 		}
 		return true;
 	}
@@ -1251,7 +1322,7 @@ private:
 			}
 		}
 		const auto slot = U32(spv::OpLoad, {m_slot});
-		const auto base = U32(spv::OpIAdd, {m_wave_base, U32(spv::OpIMul, {slot, Const(WaveLanes * m_batch)})});
+		const auto base = U32(spv::OpIAdd, {m_wave_base, U32(spv::OpIMul, {slot, Const(SlotStride())})});
 		const auto at   = U32(spv::OpIAdd, {base, m_wave_lane});
 		const auto store = [&](uint32_t member, uint32_t value) {
 			const auto index = U32(spv::OpIAdd, {at, Const(member * WaveLanes)});
@@ -1295,7 +1366,7 @@ private:
 	void EmitLastLaneStore(const Inst& store) {
 		const auto type  = ValueType(Word(store, 1));
 		const auto slot  = U32(spv::OpLoad, {m_slot});
-		const auto base  = U32(spv::OpIAdd, {m_wave_base, U32(spv::OpIMul, {slot, Const(WaveLanes * m_batch)})});
+		const auto base  = U32(spv::OpIAdd, {m_wave_base, U32(spv::OpIMul, {slot, Const(SlotStride())})});
 		const auto entry = [&](uint32_t lane) { return Value(spv::OpAccessChain, m_ptr_wg_u32, {m_xchg, U32(spv::OpIAdd, {base, lane})}); };
 		Emit(spv::OpStore, {entry(m_wave_lane), ToWord(type, Word(store, 1))});
 		EmitSharedBarrier();
@@ -1305,6 +1376,40 @@ private:
 		m_out->push_back(Word(store, 0));
 		m_out->push_back(last);
 		for (uint32_t k = 2; k < Operands(store); k++) m_out->push_back(Word(store, k));
+	}
+
+	void EmitPredicatedLastLaneStore(const PredicatedStore& info) {
+		if (m_dirty) EmitSharedBarrier();
+		const auto& store       = m_insts[info.store];
+		const auto  type        = ValueType(Word(store, 1));
+		const auto  active      = info.invert ? Bool(spv::OpLogicalNot, {info.cond}) : info.cond;
+		const auto  slot        = U32(spv::OpLoad, {m_slot});
+		const auto  base        = U32(spv::OpIAdd, {m_wave_base, U32(spv::OpIMul, {slot, Const(SlotStride())})});
+		const auto  entry       = [&](uint32_t lane) { return Value(spv::OpAccessChain, m_ptr_wg_u32, {m_xchg, U32(spv::OpIAdd, {base, lane})}); };
+		Emit(spv::OpStore, {entry(m_wave_lane), ToWord(type, Word(store, 1))});
+		const auto  ballot      = Value(spv::OpGroupNonUniformBallot, m_uvec4, {m_scope, active});
+		const auto  my_mask     = U32(spv::OpCompositeExtract, {ballot, 0});
+		const auto  mask_offset = U32(spv::OpSelect, {m_in_lo, Const(WaveLanes * m_batch), Const(WaveLanes * m_batch + 1u)});
+		Emit(spv::OpStore, {entry(mask_offset), my_mask});
+		EmitSharedBarrier();
+		const auto  mask0       = U32(spv::OpLoad, {entry(Const(WaveLanes * m_batch))});
+		const auto  mask1       = U32(spv::OpLoad, {entry(Const(WaveLanes * m_batch + 1u))});
+		const auto  has1        = Bool(spv::OpINotEqual, {mask1, Const(0)});
+		const auto  has_any     = Bool(spv::OpINotEqual, {U32(spv::OpBitwiseOr, {mask0, mask1}), Const(0)});
+		const auto  hi1         = U32(spv::OpIAdd, {Glsl(GLSLstd450FindUMsb, {mask1}), Const(32)});
+		const auto  hi0         = Glsl(GLSLstd450FindUMsb, {mask0});
+		const auto  winner_lane = U32(spv::OpSelect, {has_any, U32(spv::OpSelect, {has1, hi1, hi0}), Const(0)});
+		const auto  winner      = FromWord(type, U32(spv::OpLoad, {entry(winner_lane)}));
+		Emit(spv::OpStore, {m_slot, U32(spv::OpBitwiseXor, {slot, Const(1)})});
+		const auto  do_store    = NewId();
+		Emit(spv::OpSelectionMerge, {info.merge_label, spv::SelectionControlMaskNone});
+		Emit(spv::OpBranchConditional, {has_any, do_store, info.merge_label});
+		Emit(spv::OpLabel, {do_store});
+		m_out->push_back(static_cast<uint32_t>(store.count << spv::WordCountShift) | spv::OpStore);
+		m_out->push_back(Word(store, 0));
+		m_out->push_back(winner);
+		for (uint32_t k = 2; k < Operands(store); k++) m_out->push_back(Word(store, k));
+		Emit(spv::OpBranch, {info.merge_label});
 	}
 
 	uint32_t ToWord(uint32_t type, uint32_t value) {
@@ -1601,7 +1706,19 @@ private:
 				Put(out, spv::OpVariable, {pointer, inst.result, spv::StorageClassPrivate});
 				continue;
 			}
-			const bool in_entry = i >= entry.begin && i <= entry.end;
+			const bool     in_entry = i >= entry.begin && i <= entry.end;
+			const uint32_t b        = in_entry ? m_block_of[i] : None;
+			if (b != None && m_skipped_blocks.contains(b)) continue;
+			if (b != None) {
+				if (const auto pred = m_predicated_stores.find(b); pred != m_predicated_stores.end()) {
+					if (i == m_blocks[b].end - 1u) {
+						EmitPredicatedLastLaneStore(pred->second);
+						m_dirty = true;
+						continue;
+					}
+					if (i == m_blocks[b].end) continue;
+				}
+			}
 			if (setup_due && inst.op != spv::OpVariable && inst.op != spv::OpLine && inst.op != spv::OpNoLine) {
 				EmitSetup();
 				setup_due = false;

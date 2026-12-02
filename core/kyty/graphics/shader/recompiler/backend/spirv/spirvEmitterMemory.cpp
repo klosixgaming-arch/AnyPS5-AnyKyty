@@ -1291,7 +1291,29 @@ void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 }
 
 void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) {
-	if (HasPrivateArrays(ctx.state) && (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Scratch)) {
+	if (mem.kind == IR::ResourceKind::Lds) {
+		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
+		if (resource.object_pointer == 0u) return;
+		const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
+		const auto in_bounds = EmitMemoryElementInBounds(ctx.state, resource, index);
+		const auto active = AndCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), in_bounds);
+		if (HasPrivateArrays(ctx.state) && IsPrivateArray(ctx.state, resource)) {
+			StorePrivateArray(ctx, resource, index, active, ctx.Arg(inst, inst.NumArgs() - 2));
+			return;
+		}
+		const auto safe_index = Select(ctx.state, TypeU32(ctx.state), in_bounds, index, ConstantU32(ctx.state, 0));
+		const auto pointer = EmitMemoryElementPointer(ctx.state, resource, safe_index);
+		const auto data = ctx.Arg(inst, inst.NumArgs() - 2);
+		EmitIfCondition(ctx.state, active, [&]() {
+			EmitAccessStore(ctx.state, pointer,
+			                ctx.state.lds_last_lane_stores
+			                    ? LastLaneValueOfSharedAddress(ctx.state, index, data)
+			                    : data,
+			                resource);
+		});
+		return;
+	}
+	if (HasPrivateArrays(ctx.state) && mem.kind == IR::ResourceKind::Scratch) {
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
 		if (IsPrivateArray(ctx.state, resource)) {
 			const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
