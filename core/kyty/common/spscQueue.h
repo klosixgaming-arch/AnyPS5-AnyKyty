@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -30,7 +31,7 @@ inline void SpinPause() noexcept {
 
 inline std::chrono::nanoseconds SpinBudget() noexcept {
 	static const auto budget = [] {
-		uint64_t micros = 2000;
+		uint64_t micros = 150;
 		if (const char* value = std::getenv("KYTY_GPU_SPIN_US"); value != nullptr) {
 			micros = std::strtoull(value, nullptr, 10);
 		}
@@ -39,9 +40,14 @@ inline std::chrono::nanoseconds SpinBudget() noexcept {
 	return budget;
 }
 
+inline std::chrono::nanoseconds HelperSpinBudget() noexcept {
+	return std::min(SpinBudget(), std::chrono::nanoseconds(50'000));
+}
+
 class SpinWait {
 public:
 	SpinWait() noexcept: m_budget(SpinBudget()) {}
+	explicit SpinWait(std::chrono::nanoseconds budget) noexcept: m_budget(budget) {}
 
 	bool Spin() noexcept {
 		for (uint32_t i = 0; i < m_pauses; i++) {

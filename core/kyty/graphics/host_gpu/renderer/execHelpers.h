@@ -12,6 +12,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+
 namespace Libs::Graphics {
 
 class ExecHelpers {
@@ -55,7 +59,8 @@ public:
 			m_generation.notify_all();
 		}
 		Work();
-		for (Common::SpinWait spin; m_finished.load(std::memory_order_acquire) != Helpers;) {
+		for (Common::SpinWait spin(Common::HelperSpinBudget());
+		     m_finished.load(std::memory_order_acquire) != Helpers;) {
 			if (!spin.Spin()) {
 				std::this_thread::yield();
 			}
@@ -76,11 +81,14 @@ private:
 	}
 
 	void Run() {
+#if defined(__linux__)
+		pthread_setname_np(pthread_self(), "kytyExecHelper");
+#endif
 		uint64_t seen = 0;
 		for (;;) {
 			uint64_t generation = m_generation.load(std::memory_order_acquire);
 			if (generation == seen) {
-				Common::SpinWait spin;
+				Common::SpinWait spin(Common::HelperSpinBudget());
 				while ((generation = m_generation.load(std::memory_order_acquire)) == seen) {
 					if (!spin.Spin()) {
 						m_sleepers.fetch_add(1, std::memory_order_seq_cst);
@@ -89,7 +97,7 @@ private:
 							m_generation.wait(seen, std::memory_order_seq_cst);
 						}
 						m_sleepers.fetch_sub(1, std::memory_order_relaxed);
-						spin = Common::SpinWait {};
+						spin = Common::SpinWait {Common::HelperSpinBudget()};
 					}
 				}
 			}
