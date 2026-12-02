@@ -4483,10 +4483,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 }
 
 SampledDescriptorLimits ReadSampledDescriptorLimits(const GraphicContext& graphics) {
-	vk::PhysicalDeviceVulkan12Properties heap_limits {};
-	vk::PhysicalDeviceProperties2        properties {};
-	properties.pNext = &heap_limits;
-	graphics.physical_device.getProperties2(&properties);
+	const auto& heap_limits = graphics.GetVulkan12Properties();
 	return {.plain                = graphics.GetPhysicalDeviceProperties().limits,
 	        .heap_images          = ShaderRecompiler::IR::ImageHeapCapacity,
 	        .heap_set_images      = heap_limits.maxDescriptorSetUpdateAfterBindSampledImages,

@@ -129,6 +129,15 @@ struct GraphicContext {
 		return physical_device_properties;
 	}
 
+	[[nodiscard]] const vk::PhysicalDeviceVulkan12Properties& GetVulkan12Properties() const {
+		std::call_once(m_vulkan12_properties_once, [this] {
+			vk::PhysicalDeviceProperties2 properties {};
+			properties.pNext = &m_vulkan12_properties;
+			physical_device.getProperties2(&properties);
+		});
+		return m_vulkan12_properties;
+	}
+
 	[[nodiscard]] vk::FormatProperties GetFormatProperties(vk::Format format) const {
 		std::scoped_lock lock(m_format_properties_mutex);
 		auto [it, inserted] = m_format_properties.try_emplace(format);
@@ -230,6 +239,8 @@ private:
 	                            vk::ImageCreateFlags>,
 	                 std::pair<vk::Result, vk::ImageFormatProperties>>
 	    m_image_format_properties;
+	mutable std::once_flag                       m_vulkan12_properties_once;
+	mutable vk::PhysicalDeviceVulkan12Properties m_vulkan12_properties {};
 };
 
 struct VulkanImageState {
