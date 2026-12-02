@@ -186,6 +186,7 @@ private:
 	void        EnterSubmit(SubmitStage stage, uint64_t tick) noexcept;
 	static void WriteSnapshot(void* self, std::FILE* file);
 	void PriorityOperationsThread(std::stop_token stop);
+	void UpdateOldestPriorityTick() noexcept KYTY_REQUIRES(m_operation_mutex);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 #if defined(ANYPS5_KYTY)
 	struct FlipCompletion {
@@ -218,6 +219,7 @@ private:
 	std::jthread                 m_priority_thread;
 	OperationState               m_operation_state KYTY_GUARDED_BY(m_operation_mutex) = OperationState::Open;
 	uint64_t                     m_priority_active_tick KYTY_GUARDED_BY(m_operation_mutex) = 0;
+	std::atomic<uint64_t>        m_oldest_priority_tick {UINT64_MAX};
 	struct GuestWrite {
 		uint64_t tick  = 0;
 		uint64_t id    = 0;
@@ -233,6 +235,8 @@ private:
 	std::condition_variable      m_guest_writes_changed;
 	std::vector<GuestWrite>      m_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);
 	uint64_t                     m_next_guest_write KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
+	uint32_t                     m_guest_writes_waiters KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
+	std::atomic<size_t>          m_guest_write_count {0};
 	std::unique_ptr<HostCopyQueue> m_host_copies;
 	SubmitHook                     m_submit_hook      = nullptr;
 	void*                          m_submit_hook_data = nullptr;

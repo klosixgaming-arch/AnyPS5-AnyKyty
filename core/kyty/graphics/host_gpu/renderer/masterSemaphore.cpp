@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/frameProfile.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #if defined(ANYPS5_KYTY)
@@ -294,18 +295,51 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
+	vk::Result result = vk::Result::eTimeout;
+	if (GuestGpu::CanRunUrgentWhileWaiting()) {
+		if (GuestGpu::HasUrgentCommandsPending()) {
+			GuestGpu::RunUrgentCommandsWhileWaiting();
+			Refresh();
+			if (IsFree(tick)) {
+				return;
+			}
+		}
+		constexpr uint64_t UrgentPollNs = 250'000ull;
 #if defined(ANYPS5_KYTY)
-	constexpr uint64_t StallNs = 10'000'000'000ull;
-	auto result = m_graphics.device.waitSemaphores(&wait_info, StallNs);
-	StallSnapshot::StallWatch watch;
-	while (result == vk::Result::eTimeout) {
-		ReportStall(tick, watch);
-		result = m_graphics.device.waitSemaphores(&wait_info, StallNs);
-	}
-	if (result != vk::Result::eSuccess) GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkWaitSemaphores", m_name, tick);
-#else
-	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+		constexpr uint64_t StallNs = 10'000'000'000ull;
+		StallSnapshot::StallWatch watch;
+		auto stall_start = SteadyNs();
 #endif
+		result = m_graphics.device.waitSemaphores(&wait_info, UrgentPollNs);
+		while (result == vk::Result::eTimeout) {
+			if (GuestGpu::HasUrgentCommandsPending()) {
+				GuestGpu::RunUrgentCommandsWhileWaiting();
+			}
+#if defined(ANYPS5_KYTY)
+			if (SteadyNs() - stall_start >= StallNs) {
+				ReportStall(tick, watch);
+				stall_start = SteadyNs();
+			}
+#endif
+			result = m_graphics.device.waitSemaphores(&wait_info, UrgentPollNs);
+		}
+#if defined(ANYPS5_KYTY)
+		if (result != vk::Result::eSuccess) GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkWaitSemaphores", m_name, tick);
+#endif
+	} else {
+#if defined(ANYPS5_KYTY)
+		constexpr uint64_t StallNs = 10'000'000'000ull;
+		result = m_graphics.device.waitSemaphores(&wait_info, StallNs);
+		StallSnapshot::StallWatch watch;
+		while (result == vk::Result::eTimeout) {
+			ReportStall(tick, watch);
+			result = m_graphics.device.waitSemaphores(&wait_info, StallNs);
+		}
+		if (result != vk::Result::eSuccess) GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkWaitSemaphores", m_name, tick);
+#else
+		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+#endif
+	}
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkWaitSemaphores failed: %s (%d)", vk::to_string(result).c_str(), static_cast<int>(result));
 	}
