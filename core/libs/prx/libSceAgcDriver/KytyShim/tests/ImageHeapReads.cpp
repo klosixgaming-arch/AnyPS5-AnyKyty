@@ -135,6 +135,22 @@ struct ImageHeapReadsTestAccess {
 	}
 };
 
+namespace ImageHeapReadsHelpers {
+
+ImageId ImageOf(const ImageHeap& heap, uint32_t slot) {
+	return ImageHeapReadsTestAccess::ImageOf(heap, slot);
+}
+
+const Buffer* SlotBuffer(const ImageHeap& heap, uint64_t address) {
+	return ImageHeapReadsTestAccess::SlotBuffer(heap, address);
+}
+
+void Fill(ImageHeap& heap, CommandBuffer& command) {
+	ImageHeapReadsTestAccess::Fill(heap, command);
+}
+
+}
+
 }
 
 namespace {
@@ -1738,7 +1754,12 @@ void MeasureCost(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 
 }
 
+extern "C" int RunKytyImageHeapDepthAndBcTest();
+
 extern "C" int RunKytyImageHeapReadsTest(int argc, char** argv) {
+	if (argc > 1 && std::strcmp(argv[1], "depth-bc") == 0) {
+		return RunKytyImageHeapDepthAndBcTest();
+	}
 	const bool cost    = argc > 1 && std::strcmp(argv[1], "cost") == 0;
 	const bool crowded = argc > 1 && std::strcmp(argv[1], "crowded") == 0;
 	const bool scale   = argc > 1 && std::strcmp(argv[1], "crowded-scale") == 0;
