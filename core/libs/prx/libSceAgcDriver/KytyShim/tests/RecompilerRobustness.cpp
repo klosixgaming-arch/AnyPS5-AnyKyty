@@ -629,6 +629,7 @@ MadScan ScanMad(const std::vector<uint32_t>& words) {
 				case spv::OpCompositeExtract:
 				case spv::OpCompositeInsert:
 				case spv::OpVectorShuffle:
+				case spv::OpVectorExtractDynamic:
 				case spv::OpFNegate:
 				case spv::OpFAdd:
 				case spv::OpFMul:
@@ -715,6 +716,16 @@ MadScan ScanMad(const std::vector<uint32_t>& words) {
 					const auto selected = words[offset + 5u + lane];
 					if (selected < size->second) push(3u, selected);
 					else if (selected != UINT32_MAX) push(4u, selected - size->second);
+				}
+				break;
+			case spv::OpVectorExtractDynamic:
+				if (lane == UINT32_MAX && count >= 5u) {
+					const auto vec = definitions.find(words[offset + 3u]);
+					if (vec != definitions.end()) {
+						const auto size = vector_sizes.find(words[vec->second + 1u]);
+						const uint32_t components = size != vector_sizes.end() ? size->second : 4u;
+						for (uint32_t c = 0; c < components; ++c) push(3u, c);
+					}
 				}
 				break;
 			case spv::OpFAdd:
