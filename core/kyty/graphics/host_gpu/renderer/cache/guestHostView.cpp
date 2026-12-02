@@ -20,6 +20,11 @@
 #include <string_view>
 #include <thread>
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace Libs::Graphics {
 
 namespace {
@@ -28,6 +33,17 @@ constexpr auto ImportHandle = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocat
 constexpr auto ImportUsage  = vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eStorageBuffer |
                              vk::BufferUsageFlagBits::eTransferSrc;
 constexpr auto TableUsage   = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+
+#ifdef __linux__
+constexpr auto DmaBufHandle = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+
+struct ExportedDmaBuf {
+	int fd;
+	~ExportedDmaBuf() {
+		if (fd >= 0) ::close(fd);
+	}
+};
+#endif
 
 uint32_t PickType(const vk::PhysicalDeviceMemoryProperties& memory, uint32_t bits) {
 	constexpr auto wanted = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
@@ -79,6 +95,20 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 		    missing));
 		return;
 	}
+#ifdef __linux__
+	if (graphics.external_memory_dma_buf_enabled) {
+		const vk::PhysicalDeviceExternalBufferInfo info {.usage = ImportUsage, .handleType = DmaBufHandle};
+		vk::ExternalBufferProperties               properties {};
+		graphics.physical_device.getExternalBufferProperties(&info, &properties);
+		const auto features = properties.externalMemoryProperties.externalMemoryFeatures;
+		if ((features & vk::ExternalMemoryFeatureFlagBits::eImportable) && !(features & vk::ExternalMemoryFeatureFlagBits::eDedicatedOnly)) {
+			m_dma_buf_exporter = ::open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+		}
+		if (m_dma_buf_exporter >= 0) {
+			::Log::WriteToConsoleAndLog("[kyty-host-view] DMA-BUF imports enabled for populated guest backing\n");
+		}
+	}
+#endif
 	m_enabled = true;
 }
 
@@ -87,6 +117,9 @@ GuestHostView::~GuestHostView() {
 	for (auto& import: m_arrivals) Destroy(import);
 	for (auto& [tick, import]: m_retired) Destroy(import);
 	if (HostImportAuditEnabled() && m_enabled) ReportImportAudit(true);
+#ifdef __linux__
+	if (m_dma_buf_exporter >= 0) ::close(m_dma_buf_exporter);
+#endif
 }
 
 GuestHostView::TeardownStats GuestHostView::Teardown() {
@@ -309,14 +342,33 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	}
 #endif
 	void* const memory_host = import.alias != nullptr ? import.alias : host;
-	const auto                         device = m_graphics.device;
-	vk::MemoryHostPointerPropertiesEXT properties {};
-	if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, memory_host, &properties) != vk::Result::eSuccess) {
-		Destroy(import);
-		Refuse(guest, bytes, "the driver gives no memory type for its host pages");
-		return false;
+	const auto device = m_graphics.device;
+	const vk::ImportMemoryHostPointerInfoEXT imported {.handleType = ImportHandle, .pHostPointer = memory_host};
+	const void* import_info = &imported;
+	uint32_t memory_type_bits = 0;
+	auto handle = ImportHandle;
+#ifdef __linux__
+	ExportedDmaBuf dma_buf {backing.populated ? LibKernel::Memory::ExportBackingDmaBuf(m_dma_buf_exporter, host, bytes) : -1};
+	const vk::ImportMemoryFdInfoKHR dma_import {.handleType = DmaBufHandle, .fd = dma_buf.fd};
+	if (dma_buf.fd >= 0) {
+		vk::MemoryFdPropertiesKHR properties {};
+		if (device.getMemoryFdPropertiesKHR(DmaBufHandle, dma_buf.fd, &properties) == vk::Result::eSuccess) {
+			handle = DmaBufHandle;
+			import_info = &dma_import;
+			memory_type_bits = properties.memoryTypeBits;
+		}
 	}
-	const vk::ExternalMemoryBufferCreateInfo external {.handleTypes = ImportHandle};
+#endif
+	if (handle == ImportHandle) {
+		vk::MemoryHostPointerPropertiesEXT properties {};
+		if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, memory_host, &properties) != vk::Result::eSuccess) {
+			Destroy(import);
+			Refuse(guest, bytes, "the driver gives no memory type for its host pages");
+			return false;
+		}
+		memory_type_bits = properties.memoryTypeBits;
+	}
+	const vk::ExternalMemoryBufferCreateInfo external {.handleTypes = handle};
 	const vk::BufferCreateInfo               info {.pNext = &external, .size = bytes, .usage = ImportUsage};
 	if (device.createBuffer(&info, nullptr, &import.buffer) != vk::Result::eSuccess) {
 		Destroy(import);
@@ -325,7 +377,7 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	}
 	vk::MemoryRequirements requirements {};
 	device.getBufferMemoryRequirements(import.buffer, &requirements);
-	const auto type = PickType(m_graphics.physical_device_memory_properties, requirements.memoryTypeBits & properties.memoryTypeBits);
+	const auto type = PickType(m_graphics.physical_device_memory_properties, requirements.memoryTypeBits & memory_type_bits);
 	if (type == UINT32_MAX || requirements.size > bytes) {
 		Destroy(import);
 		Refuse(guest, bytes,
@@ -333,11 +385,13 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 		                          : "the buffer does not fit the size of its host pages");
 		return false;
 	}
-	const vk::ImportMemoryHostPointerInfoEXT imported {.handleType = ImportHandle, .pHostPointer = memory_host};
-	const vk::MemoryAllocateFlagsInfo        flags {.pNext = &imported, .flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
+	const vk::MemoryAllocateFlagsInfo flags {.pNext = import_info, .flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
 	const vk::MemoryAllocateInfo allocate {.pNext = &flags, .allocationSize = bytes, .memoryTypeIndex = type};
 	const auto allocated = device.allocateMemory(&allocate, nullptr, &import.memory);
 	if (allocated == vk::Result::eSuccess) {
+#ifdef __linux__
+		if (handle == DmaBufHandle) dma_buf.fd = -1;
+#endif
 		import.bytes = bytes;
 		import.charge.Add(MemoryTelemetry::Kind::Other, m_graphics.IsLocalMemoryType(type), bytes);
 		MemoryTelemetry::imported.fetch_add(bytes, std::memory_order_relaxed);
@@ -409,12 +463,12 @@ bool GuestHostView::ImportWindowsDirect(uint8_t* host, uint64_t guest, uint64_t 
 				holes.push_back({.guest = address, .end = address + size, .deferred = true});
 				deferred += size;
 			} else {
-				ImportRun(host + offset, address, size, made, {shadow.owner, shadow.offset + offset});
+				ImportRun(host + offset, address, size, made, {shadow.owner, shadow.offset + offset, false});
 			}
 			offset += size;
 		}
 	} else if (!direct || shadow.owner != 0) {
-		ImportRun(host, guest, bytes, made, {shadow.owner, shadow.offset});
+		ImportRun(host, guest, bytes, made, {shadow.owner, shadow.offset, false});
 	}
 	uint64_t imported = 0;
 	for (auto index = first; index < made.size(); ++index) imported += made[index].bytes;
@@ -466,7 +520,7 @@ void GuestHostView::ImportPopulated(uint8_t* host, uint64_t guest, uint64_t byte
 	uint64_t done = 0;
 	for (const auto& [offset, run]: runs) {
 		if (done < offset) holes.push_back({.guest = guest + done, .end = guest + offset, .host = host + done});
-		ImportRun(host + offset, guest + offset, run, made, {}, audit);
+		ImportRun(host + offset, guest + offset, run, made, {0, 0, true}, audit);
 		done = offset + run;
 	}
 	if (done < bytes) holes.push_back({.guest = guest + done, .end = guest + bytes, .host = host + done});
@@ -676,7 +730,17 @@ void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
 		const auto begin = std::max(guest, hole.deferred ? Common::AlignDown(vaddr, PieceBytes) : first);
 		const auto end   = std::min(hole.end, hole.deferred ? Common::AlignUp(vaddr + size, PieceBytes) : last);
 		if (guest < begin) holes.push_back({.guest = guest, .end = begin, .host = hole.host, .deferred = hole.deferred});
-		if (hole.host != nullptr) ImportRun(hole.host + (begin - guest), begin, end - begin, made);
+		if (hole.host != nullptr) {
+			auto* host = hole.host + (begin - guest);
+#ifdef __linux__
+			if (m_dma_buf_exporter >= 0) {
+				ImportPopulated(host, begin, end - begin, made, holes);
+			} else
+#endif
+			{
+				ImportRun(host, begin, end - begin, made);
+			}
+		}
 		if (end < hole.end) {
 			holes.push_back({.guest = end,
 			                 .end = hole.end,

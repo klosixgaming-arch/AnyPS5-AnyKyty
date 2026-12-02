@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -1146,6 +1147,54 @@ void ViewFiles(int* guestFile, int* directFile) {
     Require(DirectMemoryViewFiles_nid_no_patch(guestFile, directFile) && *guestFile >= 0 && *directFile >= 0 && *guestFile != *directFile);
 }
 
+void TestBackingDmaBuf() {
+    int guestFile = -1;
+    int directFile = -1;
+    ViewFiles(&guestFile, &directFile);
+    constexpr int sizeSeals = F_SEAL_SHRINK | F_SEAL_GROW;
+    for (const int file : {guestFile, directFile}) {
+        const int seals = fcntl(file, F_GET_SEALS);
+        Require(seals >= 0 && (seals & sizeSeals) == sizeSeals);
+    }
+
+    const int exporter = ::open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (exporter < 0) return;
+    const std::uint8_t* base = nullptr;
+    std::uint64_t guest = 0;
+    std::uint64_t view = 0;
+    Require(Memory::GuestViewRange(&base, &guest, &view));
+    Require(Memory::ExportBackingDmaBuf(exporter, base + guest - Page, 2 * Page) < 0);
+    Require(Memory::ExportBackingDmaBuf(exporter, base + view - Page, 2 * Page) < 0);
+    Require(Memory::ExportBackingDmaBuf(exporter, base, 0) < 0);
+
+    if (SparseReadsOn()) {
+        void* flexible = nullptr;
+        Require(sceKernelMapFlexibleMemory(&flexible, 2 * Page, CpuReadWrite, 0) == 0 && flexible != nullptr);
+        int64_t phys = -1;
+        Require(sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), 2 * Page, 0, 0, &phys) == 0);
+        void* direct = nullptr;
+        Require(sceKernelMapDirectMemory(&direct, 2 * Page, CpuReadWrite | GpuReadWrite, 0, phys, 0) == 0 && direct != nullptr);
+        for (auto* mapping: {flexible, direct}) {
+            auto* original = static_cast<std::uint8_t*>(mapping);
+            original[0] = 0x37;
+            original[Page] = 0x72;
+            const auto* host = static_cast<const std::uint8_t*>(Memory::FindBackingPointer(Address(mapping) + Page, Page));
+            Require(host != nullptr);
+            const int fd = Memory::ExportBackingDmaBuf(exporter, host, Page);
+            Require(fd >= 0);
+            auto* alias = static_cast<std::uint8_t*>(::mmap(nullptr, Page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+            Require(alias != MAP_FAILED && alias[0] == 0x72);
+            alias[0] = 0x29;
+            Require(original[Page] == 0x29 && original[0] == 0x37);
+            Require(::munmap(alias, Page) == 0 && ::close(fd) == 0);
+        }
+        Require(sceKernelMunmap(Address(direct), 2 * Page) == 0 && sceKernelReleaseDirectMemory(phys, 2 * Page) == 0);
+        Require(sceKernelMunmap(Address(flexible), 2 * Page) == 0);
+        std::puts("backing DMA-BUF: guest and direct pages alias at their file offsets");
+    }
+    Require(::close(exporter) == 0);
+}
+
 long long FileBlocks(int file) {
     struct stat info {};
     Require(fstat(file, &info) == 0);
@@ -1566,6 +1615,7 @@ int main() {
     TestPopulatedRunsThousandsOfMaps();
     TestPopulatedRunsDirectAliases();
     TestBackingFileBlocksByFile();
+    TestBackingDmaBuf();
     TestHostWriteHoldRaised();
     TestThreadRegistryRaised();
     TestViewHookRaised();

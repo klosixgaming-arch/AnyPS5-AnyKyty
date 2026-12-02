@@ -248,6 +248,14 @@ private:
 			robustness.pNext = &layouts;
 		}
 		if (host_memory) enabled_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#ifdef __linux__
+		if (const char* value = std::getenv("KYTY_HOST_IMPORT_DMA_BUF"); sparse && value != nullptr && std::string_view(value) == "1" &&
+		    has_extension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) && has_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+			enabled_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+			enabled_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+			graphics.external_memory_dma_buf_enabled = true;
+		}
+#endif
 		bool disable_internal_cache = false;
 		if (features13.pipelineCreationCacheControl && has_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
 		    has_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {

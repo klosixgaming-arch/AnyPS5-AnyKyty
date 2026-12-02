@@ -2999,12 +2999,17 @@ bool DirectMemoryEnableView_nid_no_patch(DirectMemoryViewObserver observer, std:
             mappedBackings.push_back(block.backing.get());
         }
 #else
-        const int file = memfd_create("guest memory", MFD_CLOEXEC);
+        const int file = memfd_create("guest memory", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         if (file < 0) throw std::system_error(errno, std::generic_category(), "create the guest memory file");
         if (ftruncate(file, static_cast<off_t>(guestEnd)) != 0) {
             const int error = errno;
             ::close(file);
             throw std::system_error(error, std::generic_category(), "size the guest memory file");
+        }
+        if (fcntl(file, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) != 0) {
+            const int error = errno;
+            ::close(file);
+            throw std::system_error(error, std::generic_category(), "seal the size of the guest memory file");
         }
         const auto total = guestEnd + DIRECT_MEMORY_SIZE;
         void* reserved = ::mmap(nullptr, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

@@ -39,6 +39,10 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <linux/udmabuf.h>
+#include <sys/ioctl.h>
+#endif
 
 namespace Libs::LibKernel::Memory {
 
@@ -1151,6 +1155,24 @@ bool GuestViewRange(const uint8_t** base, uint64_t* guest_bytes, uint64_t* view_
 	*view_bytes = state.view_bytes;
 	return true;
 }
+
+#ifdef __linux__
+int ExportBackingDmaBuf(int exporter, const uint8_t* host, uint64_t size) {
+	if (exporter < 0 || !Shim::ViewEnabled() || host == nullptr || size == 0) return -1;
+	const auto& state = State();
+	const auto begin = reinterpret_cast<std::uintptr_t>(host);
+	const auto base  = reinterpret_cast<std::uintptr_t>(state.base);
+	if (begin < base || begin - base >= state.view_bytes) return -1;
+	const auto offset = begin - base;
+	const bool guest = offset < state.guest_bytes;
+	const auto file = guest ? state.guest_file : state.direct_file;
+	const auto stop = guest ? state.guest_bytes : state.view_bytes;
+	if (file < 0 || size > stop - offset) return -1;
+	struct udmabuf_create request {.memfd = static_cast<uint32_t>(file), .flags = UDMABUF_FLAGS_CLOEXEC,
+	                               .offset = guest ? offset : offset - state.guest_bytes, .size = size};
+	return ::ioctl(exporter, UDMABUF_CREATE, &request);
+}
+#endif
 
 bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces) {
 	pieces.clear();

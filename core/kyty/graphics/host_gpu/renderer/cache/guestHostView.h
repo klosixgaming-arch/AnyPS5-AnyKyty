@@ -150,6 +150,7 @@ private:
 	struct Backing {
 		uint64_t owner;
 		uint64_t offset;
+		bool     populated;
 	};
 
 	struct ImportAudit {
@@ -177,7 +178,7 @@ private:
 	};
 
 	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
-	                             Backing backing = {0, 0}, ImportAudit* audit = nullptr);
+	                             Backing backing = {}, ImportAudit* audit = nullptr);
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
 	[[nodiscard]] bool ImportWindowsDirect(uint8_t* host, uint64_t guest, uint64_t bytes,
 	                                       std::vector<Imported>& made, std::vector<HoleRun>& holes);
@@ -205,6 +206,9 @@ private:
 	uint64_t                             m_base       = 0;
 	uint64_t                             m_size       = 0;
 	uint64_t                             m_alignment  = 0;
+#ifdef __linux__
+	int                                  m_dma_buf_exporter = -1;
+#endif
 	std::unique_ptr<Buffer>              m_root;
 	bool                                 m_enabled    = false;
 	std::vector<std::unique_ptr<Buffer>> m_chunks;
