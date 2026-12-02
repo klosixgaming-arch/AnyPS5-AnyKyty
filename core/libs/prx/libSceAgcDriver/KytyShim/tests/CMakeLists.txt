@@ -1663,7 +1663,8 @@ set_tests_properties(kyty_shim_cross_queue_recycled_label_serial PROPERTIES TIME
 if(WIN32)
     set_property(TEST kyty_shim_buffer_null_range kyty_shim_uniform_scalar_replay kyty_shim_empty_buffer_replay
             kyty_shim_empty_buffer_replay_off kyty_shim_bda_load_forms kyty_shim_packed_buffer_format kyty_shim_formatted_buffer_norm
-            kyty_shim_indirect_buffer_stores
+            kyty_shim_indirect_buffer_stores kyty_shim_indirect_format_loads kyty_shim_loop_guard_marks
+            kyty_shim_bda_pointer_chase kyty_shim_bda_guest_miss_last_word kyty_shim_bda_guest_miss_store_then_read
             kyty_shim_buffer_bounds_replay
             kyty_shim_generic_compute_replay kyty_shim_generic_compute_replay_wide
             kyty_shim_bda_submission_sync kyty_shim_indexed_buffer_reads
