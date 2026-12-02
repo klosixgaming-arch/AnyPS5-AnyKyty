@@ -38,7 +38,6 @@
 #include <cstdio>
 #include <cstdint>
 #include <limits>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -173,14 +172,67 @@ static_assert(sizeof(RobustListsParams) == 24);
 
 struct AddressWaiter {
     TimedWait::SingleWaiterCondition condition;
+    AddressWaiter* prev = nullptr;
+    AddressWaiter* next = nullptr;
     bool woken = false;
+};
+
+struct AddressWaiterQueue {
+    AddressWaiter* head = nullptr;
+    AddressWaiter* tail = nullptr;
+    std::size_t count = 0;
+
+    bool empty() const noexcept { return count == 0; }
+    std::size_t size() const noexcept { return count; }
+    AddressWaiter* front() const noexcept { return head; }
+
+    void push_back(AddressWaiter* waiter) noexcept {
+        waiter->prev = tail;
+        waiter->next = nullptr;
+        if (tail != nullptr) {
+            tail->next = waiter;
+        } else {
+            head = waiter;
+        }
+        tail = waiter;
+        ++count;
+    }
+
+    void pop_front() noexcept {
+        AddressWaiter* first = head;
+        head = first->next;
+        if (head != nullptr) {
+            head->prev = nullptr;
+        } else {
+            tail = nullptr;
+        }
+        first->prev = nullptr;
+        first->next = nullptr;
+        --count;
+    }
+
+    void erase(AddressWaiter* waiter) noexcept {
+        if (waiter->prev != nullptr) {
+            waiter->prev->next = waiter->next;
+        } else {
+            head = waiter->next;
+        }
+        if (waiter->next != nullptr) {
+            waiter->next->prev = waiter->prev;
+        } else {
+            tail = waiter->prev;
+        }
+        waiter->prev = nullptr;
+        waiter->next = nullptr;
+        --count;
+    }
 };
 
 constexpr std::size_t kBucketCount = 64;
 
 struct alignas(64) WaiterBucket {
     std::mutex mutex;
-    std::unordered_map<std::uintptr_t, std::list<AddressWaiter*>> waiters;
+    std::unordered_map<std::uintptr_t, AddressWaiterQueue> waiters;
 };
 
 std::array<WaiterBucket, kBucketCount> g_buckets;
@@ -215,19 +267,22 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
 
     AddressWaiter waiter;
     auto& queue = bucket.waiters[key];
-    const auto position = queue.insert(queue.end(), &waiter);
+    queue.push_back(&waiter);
     const auto isWoken = [&] { return waiter.woken; };
-    const auto waitStart = std::chrono::steady_clock::now();
+    const bool traceEnabled = KernelTraceWaitEnabled();
+    const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!deadlineNanos) {
         waiter.condition.Wait(lock, isWoken);
     } else {
         waiter.condition.WaitUntil(lock, *deadlineNanos, isWoken);
     }
-    const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+    const auto waited = traceEnabled
+        ? std::optional<std::chrono::nanoseconds>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart))
+        : std::nullopt;
 
     woken = waiter.woken;
     if (!woken) {
-        queue.erase(position);
+        queue.erase(&waiter);
         if (queue.empty()) {
             bucket.waiters.erase(key);
         }
@@ -802,24 +857,27 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
         std::unique_lock<std::mutex> lock(bucket.mutex);
         std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(1);
         auto& queue = bucket.waiters[key];
-        const auto position = queue.insert(queue.end(), &waiter);
+        queue.push_back(&waiter);
         lock.unlock();
         error = MutexUnlock(mutex);
         lock.lock();
         if (error == 0) {
             const auto isWoken = [&] { return waiter.woken; };
-            const auto waitStart = std::chrono::steady_clock::now();
+            const bool traceEnabled = KernelTraceWaitEnabled();
+            const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (!deadline) {
                 waiter.condition.Wait(lock, isWoken);
             } else {
                 waiter.condition.WaitUntil(lock, *deadline, isWoken);
             }
-            waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+            if (traceEnabled) {
+                waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+            }
         }
         woken = waiter.woken;
         if (!woken) {
             auto& current = bucket.waiters[key];
-            current.erase(position);
+            current.erase(&waiter);
             if (current.empty()) {
                 bucket.waiters.erase(key);
                 std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(0);

@@ -83,8 +83,23 @@ struct PthreadCondattrPrivate {
     int _pshared = 0;
 };
 
+struct PthreadPrivate;
+using PthreadCondWaiterThread = Pthread;
+
+struct PthreadCondWaiter {
+    PthreadCondWaiterThread thread = nullptr;
+    PthreadCondWaiter* prev = nullptr;
+    PthreadCondWaiter* next = nullptr;
+};
+
+struct PthreadCondState {
+    TimedWait::Condition cv;
+    std::mutex waiterMutex;
+    PthreadCondWaiter* waiters = nullptr;
+};
+
 struct PthreadCondPrivate {
-    std::shared_ptr<TimedWait::Condition> _cv = std::make_shared<TimedWait::Condition>();
+    std::shared_ptr<PthreadCondState> _state = std::make_shared<PthreadCondState>();
     int _clockid = 0;
 };
 

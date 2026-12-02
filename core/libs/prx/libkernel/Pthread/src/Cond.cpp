@@ -12,7 +12,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -54,40 +53,48 @@ PthreadCond resolveLocked(PthreadCond* cond) {
     return current;
 }
 
-std::shared_ptr<TimedWait::Condition> resolveCond(PthreadCond* cond, int* clockId = nullptr) {
+std::shared_ptr<PthreadCondState> resolveCond(PthreadCond* cond, int* clockId = nullptr) {
     std::lock_guard lock(InitializationMutex());
     const auto current = resolveLocked(cond);
     if (!current)
         return nullptr;
     if (clockId) *clockId = current->_clockid;
-    return current->_cv;
+    return current->_state;
 }
 
-std::mutex& WaiterMutex() {
-    static std::mutex mutex;
-    return mutex;
-}
+class ScopedCondWaiter {
+public:
+    explicit ScopedCondWaiter(PthreadCondState& state) : m_state(state), m_node{scePthreadSelf(), nullptr, nullptr} {
+        std::lock_guard lock(m_state.waiterMutex);
+        m_node.next = m_state.waiters;
+        if (m_state.waiters != nullptr)
+            m_state.waiters->prev = &m_node;
+        m_state.waiters = &m_node;
+    }
 
-std::multimap<const TimedWait::Condition*, Pthread>& Waiters() {
-    static std::multimap<const TimedWait::Condition*, Pthread> waiters;
-    return waiters;
-}
+    ~ScopedCondWaiter() {
+        std::lock_guard lock(m_state.waiterMutex);
+        if (m_node.prev != nullptr)
+            m_node.prev->next = m_node.next;
+        else
+            m_state.waiters = m_node.next;
+        if (m_node.next != nullptr)
+            m_node.next->prev = m_node.prev;
+    }
 
-std::multimap<const TimedWait::Condition*, Pthread>::iterator AddWaiter(const TimedWait::Condition* condition) {
-    std::lock_guard lock(WaiterMutex());
-    return Waiters().emplace(condition, scePthreadSelf());
-}
+    ScopedCondWaiter(const ScopedCondWaiter&) = delete;
+    ScopedCondWaiter& operator=(const ScopedCondWaiter&) = delete;
 
-void RemoveWaiter(std::multimap<const TimedWait::Condition*, Pthread>::iterator waiter) {
-    std::lock_guard lock(WaiterMutex());
-    Waiters().erase(waiter);
-}
+private:
+    PthreadCondState& m_state;
+    PthreadCondWaiter m_node;
+};
 
-bool IsWaiting(const TimedWait::Condition* condition, Pthread thread) {
-    std::lock_guard lock(WaiterMutex());
-    const auto [first, last] = Waiters().equal_range(condition);
-    for (auto waiter = first; waiter != last; ++waiter)
-        if (waiter->second == thread) return true;
+bool IsWaiting(PthreadCondState& state, Pthread thread) {
+    std::lock_guard lock(state.waiterMutex);
+    for (const PthreadCondWaiter* waiter = state.waiters; waiter != nullptr; waiter = waiter->next) {
+        if (waiter->thread == thread) return true;
+    }
     return false;
 }
 
@@ -121,27 +128,28 @@ struct WakingLock {
     }
 };
 
-int finishWait(std::shared_ptr<TimedWait::Condition>& condition, bool timedOut) {
+int finishWait(std::shared_ptr<PthreadCondState>& condition, bool timedOut) {
     if (ThreadCancel::Requested()) {
-        condition->NotifyOne();
+        condition->cv.NotifyOne();
         condition.reset();
         scePthreadExit(GUEST_CANCELED);
     }
     return timedOut ? sceTimedOut : 0;
 }
 
-int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mutex, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
+int waitUntil(std::shared_ptr<PthreadCondState> condition, PthreadMutex* mutex, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
     if (!condition)
         return SCE_KERNEL_ERROR_EINVAL;
     PthreadMutex m = nullptr;
     if (const int error = mutexOwnership(mutex, &m))
         return error;
     bool timedOut = false;
-    const auto waitStart = std::chrono::steady_clock::now();
+    const bool traceEnabled = KernelTraceWaitEnabled();
+    const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     struct Trace {
-        const void* caller; const bool& timedOut; std::chrono::steady_clock::time_point start;
-        ~Trace() { KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
-    } trace{caller, timedOut, waitStart};
+        const void* caller; const bool& timedOut; bool enabled; std::chrono::steady_clock::time_point start;
+        ~Trace() { if (enabled) KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
+    } trace{caller, timedOut, traceEnabled, waitStart};
     if (m->_type == MutexType::Recursive) {
         WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
         std::unique_lock lock(waking, std::adopt_lock);
@@ -150,9 +158,10 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         m->_owner.store(std::thread::id{}, std::memory_order_release);
         for (int level = 1; level < previousCount; ++level)
             m->_rmtx.unlock();
-        const auto waiter = AddWaiter(condition.get());
-        timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
-        RemoveWaiter(waiter);
+        {
+            const ScopedCondWaiter waiter{*condition};
+            timedOut = !ThreadCancel::Wait(condition->cv, lock, deadlineNanos);
+        }
         for (int level = 1; level < previousCount; ++level)
             m->_rmtx.lock();
         m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
@@ -163,9 +172,10 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
     WakingLock<std::timed_mutex> waking{m, m->_mtx};
     std::unique_lock lock(waking, std::adopt_lock);
     m->_owner.store(std::thread::id{}, std::memory_order_release);
-    const auto waiter = AddWaiter(condition.get());
-    timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
-    RemoveWaiter(waiter);
+    {
+        const ScopedCondWaiter waiter{*condition};
+        timedOut = !ThreadCancel::Wait(condition->cv, lock, deadlineNanos);
+    }
     m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
     lock.release();
     return finishWait(condition, timedOut);
@@ -281,7 +291,7 @@ int APS5_VABI scePthreadCondSignal(PthreadCond* cond) {
     const auto resolved = resolveCond(cond);
     if (!resolved)
         return SCE_KERNEL_ERROR_EINVAL;
-    resolved->NotifyOne();
+    resolved->cv.NotifyOne();
     return 0;
 }
 
@@ -289,7 +299,7 @@ int APS5_VABI scePthreadCondBroadcast(PthreadCond* cond) {
     const auto resolved = resolveCond(cond);
     if (!resolved)
         return SCE_KERNEL_ERROR_EINVAL;
-    resolved->NotifyAll();
+    resolved->cv.NotifyAll();
     return 0;
 }
 
@@ -299,9 +309,9 @@ int APS5_VABI scePthreadCondSignalto(PthreadCond* cond, Pthread thread) {
         return SCE_KERNEL_ERROR_EINVAL;
     if (!GuestThreadIsLive(thread))
         return SCE_KERNEL_ERROR_ESRCH;
-    if (!IsWaiting(resolved.get(), thread))
+    if (!IsWaiting(*resolved, thread))
         return SCE_KERNEL_ERROR_EPERM;
-    resolved->NotifyAll();
+    resolved->cv.NotifyAll();
     return 0;
 }
 
