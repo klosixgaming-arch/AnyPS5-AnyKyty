@@ -36,12 +36,12 @@ constexpr uint64_t NamedKinds() {
 
 constexpr uint64_t BoundDispatchKinds() {
 	return ImageKinds() | KindBit(BindingKind::Buffers) | KindBit(BindingKind::UniformBuffers) |
-	       KindBit(BindingKind::FlattenedSrt) | KindBit(BindingKind::Samplers);
+	       KindBit(BindingKind::FlattenedSrt) | KindBit(BindingKind::Samplers) |
+	       KindBit(BindingKind::ShaderData) | KindBit(BindingKind::MipStats) | KindBit(BindingKind::FaultBuffer);
 }
 
 constexpr uint64_t BoundDrawKinds() {
-	return BoundDispatchKinds() | KindBit(BindingKind::ShaderData) | KindBit(BindingKind::MipStats) |
-	       KindBit(BindingKind::FaultBuffer);
+	return BoundDispatchKinds();
 }
 
 uint32_t PackGsRsrc1(const HW::GsShaderResource1& rsrc1) {
@@ -150,10 +150,24 @@ size_t BoundDispatchKeyHash::operator()(const BoundDispatchKey& key) const noexc
 	return static_cast<size_t>(hash);
 }
 
+ResolvedDispatchKey MakeResolvedDispatchKey(uint64_t resource_key, uint32_t mode, bool async_compute, bool indirect) {
+	ResolvedDispatchKey key;
+	key.resource_key = resource_key;
+	key.mode         = mode;
+	key.flags        = uint32_t {async_compute} | (uint32_t {indirect} << 1u);
+	return key;
+}
+
+size_t ResolvedDispatchKeyHash::operator()(const ResolvedDispatchKey& key) const noexcept {
+	uint64_t hash = Mix(0, key.resource_key);
+	hash          = Mix(hash, uint64_t {key.mode} | (uint64_t {key.flags} << 32u));
+	return static_cast<size_t>(hash);
+}
+
 BoundDrawKey MakeBoundDrawKey(const HW::Shader& shaders, uint64_t map_generation, uint64_t context_key,
                               uint64_t user_config_key, uint32_t prim_type, bool indexed,
                               uint32_t index_element_size, bool primitive_restart_enable,
-                              uint32_t offset_source) {
+                              uint32_t offset_source, bool indirect, const ShaderIndirectOffsets& indirect_offsets) {
 	BoundDrawKey key;
 	const auto&  vs        = shaders.GetVs();
 	const auto&  ps        = shaders.GetPs();
@@ -172,7 +186,8 @@ BoundDrawKey MakeBoundDrawKey(const HW::Shader& shaders, uint64_t map_generation
 	key.flags              = uint32_t {indexed} | ((index_element_size & 0x7u) << 1u) |
 	            (uint32_t {primitive_restart_enable} << 4u) |
 	            ((offset_source & 0x1u) << 5u) | (uint32_t {has_ps} << 6u) |
-	            ((prim_type & 0xffu) << 8u);
+	            ((prim_type & 0xffu) << 8u) | (uint32_t {indirect} << 16u);
+	key.indirect_offsets   = indirect_offsets;
 	key.gs_user_sgpr_count = std::min<uint32_t>(vs.gs_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX);
 	std::copy_n(vs.gs_user_sgpr.value, key.gs_user_sgpr_count, key.gs_user_sgpr.begin());
 	key.ps_user_sgpr_count =
@@ -193,7 +208,9 @@ size_t BoundDrawKeyHash::operator()(const BoundDrawKey& key) const noexcept {
 	hash          = Mix(hash, key.ps_data_addr);
 	hash          = Mix(hash, uint64_t {key.gs_rsrc1} | (uint64_t {key.gs_rsrc2} << 32u));
 	hash          = Mix(hash, uint64_t {key.ps_rsrc1} | (uint64_t {key.ps_rsrc2} << 32u));
-	hash          = Mix(hash, key.flags);
+	hash          = Mix(hash, uint64_t {key.flags} |
+	                          (uint64_t {key.indirect_offsets.vertex} << 32u) |
+	                          (uint64_t {key.indirect_offsets.instance} << 40u));
 	hash          = Mix(hash, uint64_t {key.gs_user_sgpr_count} | (uint64_t {key.ps_user_sgpr_count} << 32u));
 	const auto mix_sgprs = [&](const auto& values, uint32_t count) {
 		for (uint32_t i = 0; i + 1u < count; i += 2u) {
@@ -211,7 +228,8 @@ size_t BoundDrawKeyHash::operator()(const BoundDrawKey& key) const noexcept {
 ResolvedDrawKey MakeResolvedDrawKey(uint64_t resource_key, uint64_t context_key, uint64_t user_config_key,
                                     uint64_t vertex_layout_hash, uint32_t prim_type, bool indexed,
                                     uint32_t index_element_size, bool primitive_restart_enable,
-                                    uint32_t offset_source, bool has_ps) {
+                                    uint32_t offset_source, bool has_ps, bool indirect,
+                                    const ShaderIndirectOffsets& indirect_offsets) {
 	ResolvedDrawKey key;
 	key.resource_key       = resource_key;
 	key.context_key        = context_key;
@@ -219,7 +237,8 @@ ResolvedDrawKey MakeResolvedDrawKey(uint64_t resource_key, uint64_t context_key,
 	key.vertex_layout_hash = vertex_layout_hash;
 	key.flags              = uint32_t {indexed} | ((index_element_size & 0x7u) << 1u) |
 	            (uint32_t {primitive_restart_enable} << 4u) | ((offset_source & 0x1u) << 5u) |
-	            (uint32_t {has_ps} << 6u) | ((prim_type & 0xffu) << 8u);
+	            (uint32_t {has_ps} << 6u) | ((prim_type & 0xffu) << 8u) | (uint32_t {indirect} << 16u);
+	key.indirect_offsets   = indirect_offsets;
 	return key;
 }
 
@@ -228,7 +247,9 @@ size_t ResolvedDrawKeyHash::operator()(const ResolvedDrawKey& key) const noexcep
 	hash          = Mix(hash, key.context_key);
 	hash          = Mix(hash, key.user_config_key);
 	hash          = Mix(hash, key.vertex_layout_hash);
-	hash          = Mix(hash, key.flags);
+	hash          = Mix(hash, uint64_t {key.flags} |
+	                          (uint64_t {key.indirect_offsets.vertex} << 32u) |
+	                          (uint64_t {key.indirect_offsets.instance} << 40u));
 	return static_cast<size_t>(hash);
 }
 
@@ -257,6 +278,7 @@ ProgramFacts DescribeProgram(const ShaderRecompiler::IR::CompiledShaderInfo&    
 	facts.memory_access = info.uses_dma || info.uses_device_address || program.has_address_writes ||
 	                      !info.dma_base_registers.empty() || !info.vsharp_base_registers.empty() ||
 	                      !info.indexed_buffer_reads.empty();
+	facts.indexed_buffer_reads = !info.indexed_buffer_reads.empty();
 	facts.gds           = info.uses_gds;
 	facts.ray_tracing   = info.bvh || info.ray_query;
 	facts.write_targets = !info.self_sized_buffers.empty() ||
@@ -309,20 +331,20 @@ RefusalMask Classify(const ProgramFacts& facts) {
 	return refusals;
 }
 
+static bool CanServeBoundOperation(const ProgramFacts& facts, uint64_t allowed_kinds) {
+	return facts.pipeline_ready && !facts.indexed_buffer_reads &&
+	       (facts.descriptor_mask & ~allowed_kinds) == 0 && !facts.gpu_flat_loads && !facts.image_tables &&
+	       !facts.image_heap && !facts.lds_storage && !facts.gds && !facts.ray_tracing &&
+	       !facts.write_targets && !facts.uniform_fill && !facts.consumed_on_cpu && !facts.ordered_append &&
+	       !facts.checked;
+}
+
 bool CanServeBoundDispatch(const ProgramFacts& facts) {
-	return facts.pipeline_ready && !facts.memory_access &&
-	       (facts.descriptor_mask & ~BoundDispatchKinds()) == 0 && !facts.gpu_flat_loads && !facts.image_tables &&
-	       !facts.image_heap && !facts.indirect_args_on_cpu && !facts.lds_storage && !facts.gds &&
-	       !facts.ray_tracing && !facts.write_targets && !facts.uniform_fill && !facts.consumed_on_cpu &&
-	       !facts.ordered_append && !facts.checked;
+	return CanServeBoundOperation(facts, BoundDispatchKinds());
 }
 
 bool CanServeBoundDraw(const ProgramFacts& facts) {
-	return facts.pipeline_ready && !facts.memory_access &&
-	       (facts.descriptor_mask & ~BoundDrawKinds()) == 0 && !facts.gpu_flat_loads && !facts.image_tables &&
-	       !facts.image_heap && !facts.indirect_args_on_cpu && !facts.lds_storage && !facts.gds &&
-	       !facts.ray_tracing && !facts.write_targets && !facts.uniform_fill && !facts.consumed_on_cpu &&
-	       !facts.ordered_append && !facts.checked;
+	return CanServeBoundOperation(facts, BoundDrawKinds());
 }
 
 bool MakePushPlan(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t user_sgpr_count, PushPlan& plan) {
@@ -420,6 +442,12 @@ bool MakeBoundDrawStagePush(const ShaderRecompiler::IR::CompiledShaderInfo& prog
 	const auto expected    = layout.ShaderDataDwords();
 	if (shader_data.size() != expected) {
 		return false;
+	}
+	if (layout.dispatch_thread_dword != PushData::NoStart) {
+		if (layout.dispatch_thread_dword + 3u > shader_data.size()) {
+			return false;
+		}
+		out.dispatch_thread = layout.dispatch_thread_dword;
 	}
 	if (layout.clip_plane_dwords != 0) {
 		if (layout.ClipPlaneDword() + layout.clip_plane_dwords > shader_data.size()) {

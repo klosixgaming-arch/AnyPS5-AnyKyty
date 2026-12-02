@@ -1804,10 +1804,14 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveDispatchAhead(const HW::Con
 	    m_context.GetPipelineCache().GetComputeProgramAhead(cs_regs, slot.compute, slot.programs);
 	if (slot.programs.reads.Failed() || slot.compute_module == nullptr) {
 		slot.compute_module = nullptr;
+		slot.resource_key   = 0;
 		NoteAheadRefusal(true, slot.programs.reads.Refusal());
 		slot.ReleaseLargeReadLog();
 		return nullptr;
 	}
+	const ShaderStageRuntime* stage = &slot.compute.stage;
+	slot.resource_key =
+	    DrawTemplatesEnabled() && slot.compute.stage ? DrawResourceKey(std::span {&stage, 1}) : 0;
 	slot.busy.store(true, std::memory_order_relaxed);
 	return &slot;
 }
@@ -1828,18 +1832,23 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveIndirectDispatchAhead(
 	    m_context.GetPipelineCache().GetComputeProgramAhead(cs_regs, slot.compute, slot.programs);
 	if (slot.programs.reads.Failed() || slot.compute_module == nullptr) {
 		slot.compute_module = nullptr;
+		slot.resource_key   = 0;
 		NoteAheadRefusal(true, slot.programs.reads.Refusal());
 		slot.ReleaseLargeReadLog();
 		return nullptr;
 	}
+	const ShaderStageRuntime* stage = &slot.compute.stage;
+	slot.resource_key =
+	    DrawTemplatesEnabled() && slot.compute.stage ? DrawResourceKey(std::span {&stage, 1}) : 0;
 	slot.busy.store(true, std::memory_order_relaxed);
 	return &slot;
 }
 
 bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
                                           const ShaderModule*&    module) {
-	m_resolved_reads = nullptr;
-	auto* resolved   = std::exchange(m_resolved_draw, nullptr);
+	m_resolved_reads        = nullptr;
+	m_dispatch_resource_key = 0;
+	auto* resolved          = std::exchange(m_resolved_draw, nullptr);
 	if (resolved == nullptr) {
 		m_execute_cause = MissingAheadCause();
 		return false;
@@ -1859,9 +1868,10 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 		NoteFlatDefer(words, resolved->programs.reads.DeferredGpuWords());
 	}
 #endif
-	m_resolved_reads = &resolved->programs.reads;
-	input_info       = resolved->compute;
-	module           = resolved->compute_module;
+	m_dispatch_resource_key = !resolved->programs.refreshed_words ? resolved->resource_key : 0;
+	m_resolved_reads        = &resolved->programs.reads;
+	input_info              = resolved->compute;
+	module                  = resolved->compute_module;
 	return true;
 }
 
@@ -2107,6 +2117,25 @@ void RenderExecutor::EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecor
 static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
                                const DrawCallInfo& draw, const DrawEmitInfo& emit) {
 	RenderExecutor::EmitDrawPrimitives(ucfg, vk_buffer, draw, emit.vertex_offset, emit.first_instance);
+}
+
+void RenderExecutor::EmitIndirectDrawPrimitives(CommandRecorder vk_buffer, bool indexed,
+                                                std::pair<Buffer*, uint64_t> args_buffer,
+                                                std::pair<Buffer*, uint64_t> count_buffer, uint32_t count,
+                                                uint32_t stride) {
+	if (count_buffer.first != nullptr) {
+		if (indexed) {
+			vk_buffer.drawIndexedIndirectCount(args_buffer.first->Handle(), args_buffer.second,
+			                                   count_buffer.first->Handle(), count_buffer.second, count, stride);
+		} else {
+			vk_buffer.drawIndirectCount(args_buffer.first->Handle(), args_buffer.second,
+			                            count_buffer.first->Handle(), count_buffer.second, count, stride);
+		}
+	} else if (indexed) {
+		vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second, count, stride);
+	} else {
+		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second, count, stride);
+	}
 }
 
 bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo& draw,
@@ -2554,22 +2583,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		});
 	} else if (args_buffer.first == nullptr) {
 		RenderExecutor::EmitDrawPrimitives(ucfg, vk_buffer, draw, emit.vertex_offset, emit.first_instance);
-	} else if (count_buffer.first != nullptr) {
-		if (draw.indexed) {
-			vk_buffer.drawIndexedIndirectCount(args_buffer.first->Handle(), args_buffer.second,
-			                                   count_buffer.first->Handle(), count_buffer.second,
-			                                   emit.indirect.count, emit.indirect.stride);
-		} else {
-			vk_buffer.drawIndirectCount(args_buffer.first->Handle(), args_buffer.second,
-			                            count_buffer.first->Handle(), count_buffer.second,
-			                            emit.indirect.count, emit.indirect.stride);
-		}
-	} else if (draw.indexed) {
-		vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
-		                              emit.indirect.count, emit.indirect.stride);
 	} else {
-		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
-		                       emit.indirect.count, emit.indirect.stride);
+		RenderExecutor::EmitIndirectDrawPrimitives(vk_buffer, draw.indexed, args_buffer, count_buffer,
+		                                           emit.indirect.count, emit.indirect.stride);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
@@ -2583,9 +2599,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	    thin_refuse(mesh_active, Thin::Refusal::MeshDraw) |
 	    thin_refuse(!m_render_targets_reused, Thin::Refusal::Targets);
 	ClassifyThinDraw(stages, pipeline, draw_refusals);
-	if (args_buffer.first == nullptr && !mesh_active) {
+	if (!mesh_active) {
 		LearnThinDraw(buffer, draw, state, index_source, stages, pipeline, vertex_bindings, rendering_state,
-		              feedback_aspects, shader_write_stages, draw_refusals);
+		              feedback_aspects, shader_write_stages, draw_refusals, emit.indirect);
 	}
 
 	if (shader_write_stages) {
@@ -2711,11 +2727,14 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	index_source.size                    = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
 	const bool primitive_restart_enable  = ResolvePrimitiveRestart(buffer, index_source);
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
+	const bool thin_indirect_ok =
+	    args.indirect.address == 0 ||
+	    (args.indirect.count != 0 && ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy);
 	vk::PrimitiveTopology unused_topology {};
-	if (args.indirect.address == 0 && index_source.guest_element_size != 1 && !graphics_debug_dump_enabled() &&
+	if (thin_indirect_ok && index_source.guest_element_size != 1 && !graphics_debug_dump_enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
 	    TryThinDraw(buffer, draw, index_source, args.offset_source, args.base_vertex, args.first_instance,
-	                primitive_restart_enable)) {
+	                primitive_restart_enable, args.indirect)) {
 		ResetBindings();
 		return true;
 	}
@@ -2730,11 +2749,11 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		return true;
 	}
 
-	if (args.indirect.address == 0 && index_source.guest_element_size != 1 && shaders_resolved &&
+	if (thin_indirect_ok && index_source.guest_element_size != 1 && shaders_resolved &&
 	    m_draw_resource_key != 0 && !graphics_debug_dump_enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color &&
 	    TryThinResolvedDraw(buffer, draw, state, index_source, args.offset_source, args.base_vertex,
-	                        args.first_instance, primitive_restart_enable)) {
+	                        args.first_instance, primitive_restart_enable, args.indirect)) {
 		ResetBindings();
 		return true;
 	}
@@ -2819,11 +2838,14 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	}
 
 	const DrawCallInfo draw {false, args.vertex_count, args.instance_count};
+	const bool thin_indirect_ok =
+	    args.indirect.address == 0 ||
+	    (args.indirect.count != 0 && ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy);
 	vk::PrimitiveTopology unused_topology {};
-	if (args.indirect.address == 0 && !graphics_debug_dump_enabled() &&
+	if (thin_indirect_ok && !graphics_debug_dump_enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
 	    TryThinDraw(buffer, draw, {}, args.offset_source, static_cast<int32_t>(args.first_vertex),
-	                args.first_instance, false)) {
+	                args.first_instance, false, args.indirect)) {
 		ResetBindings();
 		return true;
 	}
@@ -2838,10 +2860,10 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		ResetBindings();
 		return true;
 	}
-	if (args.indirect.address == 0 && shaders_resolved && m_draw_resource_key != 0 &&
+	if (thin_indirect_ok && shaders_resolved && m_draw_resource_key != 0 &&
 	    !graphics_debug_dump_enabled() && !buffer.GetRegisters().GetRenderControl().copy_depth_to_color &&
 	    TryThinResolvedDraw(buffer, draw, state, {}, args.offset_source, static_cast<int32_t>(args.first_vertex),
-	                        args.first_instance, false)) {
+	                        args.first_instance, false, args.indirect)) {
 		ResetBindings();
 		return true;
 	}

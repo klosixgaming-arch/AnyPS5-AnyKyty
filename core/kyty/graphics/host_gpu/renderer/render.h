@@ -259,9 +259,14 @@ public:
 	                                             const RenderState& rendering);
 	static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
 	                               const DrawCallInfo& draw, int32_t vertex_offset, uint32_t first_instance);
+	static void EmitIndirectDrawPrimitives(CommandRecorder vk_buffer, bool indexed,
+	                                       std::pair<Buffer*, uint64_t> args_buffer,
+	                                       std::pair<Buffer*, uint64_t> count_buffer, uint32_t count,
+	                                       uint32_t stride);
 	struct BoundBufferSpec;
 	struct BoundImageSpec;
 	struct BoundSetSpec;
+	struct BoundDispatchEntry;
 	struct BoundDrawEntry;
 	class ThinOperation {
 	public:
@@ -275,16 +280,18 @@ public:
 		ThinOperation*        m_outer = nullptr;
 		Thin::DispatchKey      m_key;
 		Thin::BoundDispatchKey m_bound_key;
+		Thin::ResolvedDispatchKey m_resolved_dispatch_key;
 		Thin::BoundDrawKey     m_draw_key;
 		Thin::ResolvedDrawKey  m_resolved_draw_key;
 		Thin::RefusalMask      m_refusals = Thin::Bit(Thin::Refusal::Unresolved);
 		Thin::OperationKind    m_kind;
-		bool                   m_learning               = false;
-		bool                   m_learning_bound         = false;
-		bool                   m_learning_bound_draw    = false;
-		bool                   m_learning_resolved_draw = false;
-		bool                   m_served                 = false;
-		uint64_t               m_begin                  = 0;
+		bool                   m_learning                   = false;
+		bool                   m_learning_bound             = false;
+		bool                   m_learning_resolved_dispatch = false;
+		bool                   m_learning_bound_draw        = false;
+		bool                   m_learning_resolved_draw     = false;
+		bool                   m_served                     = false;
+		uint64_t               m_begin                      = 0;
 	};
 	RayTracingCheck& RtCheck();
 	WaveSplitCheck&  SplitCheck();
@@ -644,7 +651,8 @@ private:
 	uint64_t m_texture_descs_generation = 1;
 	uint64_t m_texture_lookup_revision  = 0;
 
-	uint64_t                           m_draw_resource_key = 0;
+	uint64_t                           m_draw_resource_key     = 0;
+	uint64_t                           m_dispatch_resource_key = 0;
 	std::unique_ptr<DrawTemplateTable> m_draw_templates;
 	struct DrawBufferView {
 		uint64_t                 address = 0;
@@ -1018,8 +1026,19 @@ private:
 	struct ThinDispatches;
 	std::unique_ptr<ThinDispatches, void (*)(ThinDispatches*)> m_thin {nullptr, nullptr};
 	ThinDispatches& OwnThin();
+	void CacheComputeDmaBases(const ShaderStageRuntime& stage);
+	void RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
+	                                const vk::DispatchIndirectCommand& args, uint32_t shared_groups,
+	                                uint64_t shader_hash, vk::Buffer& dispatch_buffer, uint64_t& dispatch_offset);
 	[[nodiscard]] bool TryThinDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
-	                                   const uint32_t (&groups)[3], uint32_t mode, bool async_compute);
+	                                   const uint32_t (&groups)[3], uint32_t mode, bool async_compute,
+	                                   uint64_t args_addr = 0, bool cpu_args = false,
+	                                   const vk::DispatchIndirectCommand& indirect_args = {});
+	[[nodiscard]] bool TryThinResolvedDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
+	                                           const ShaderComputeInputInfo& input_info,
+	                                           const uint32_t (&groups)[3], uint32_t mode, bool async_compute,
+	                                           uint64_t args_addr = 0, bool cpu_args = false,
+	                                           const vk::DispatchIndirectCommand& indirect_args = {});
 	void LearnThinDispatch(const ShaderComputeInputInfo& input_info, PipelineCache::Pipeline& pipeline,
 	                       const PreparedBindings& bindings, const HW::ComputeShaderInfo& cs_regs, uint32_t mode,
 	                       bool writes, bool indirect_writes);
@@ -1028,16 +1047,30 @@ private:
 	                      Thin::RefusalMask draw_refusals);
 	[[nodiscard]] bool TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                               const DrawIndexBufferSource& index_source, DrawOffsetSource offset_source,
-	                               int32_t base_vertex, uint32_t first_instance, bool primitive_restart_enable);
+	                               int32_t base_vertex, uint32_t first_instance, bool primitive_restart_enable,
+	                               const DrawIndirectArgs& indirect = {});
 	[[nodiscard]] bool TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                       const DrawRenderState& state, const DrawIndexBufferSource& index_source,
 	                                       DrawOffsetSource offset_source, int32_t base_vertex,
-	                                       uint32_t first_instance, bool primitive_restart_enable);
+	                                       uint32_t first_instance, bool primitive_restart_enable,
+	                                       const DrawIndirectArgs& indirect = {});
 	void LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw, const DrawRenderState& state,
 	                   const DrawIndexBufferSource& index_source, std::span<PreparedBindings* const> stages,
 	                   PipelineCache::Pipeline& pipeline, const PreparedVertexBuffers& vertex_bindings,
 	                   const RenderState& rendering, vk::ImageAspectFlags feedback_aspects,
-	                   vk::PipelineStageFlags shader_write_stages, Thin::RefusalMask draw_refusals);
+	                   vk::PipelineStageFlags shader_write_stages, Thin::RefusalMask draw_refusals,
+	                   const DrawIndirectArgs& indirect = {});
+	[[nodiscard]] bool PrepareThinStageResources(
+	    const ShaderStageRuntime& runtime, std::span<const uint32_t> clip_planes, uint32_t clip_plane_dwords,
+	    uint32_t clip_plane_dword, std::span<const uint32_t> dispatch_threads,
+	    std::vector<uint32_t>& shader_data_out, std::vector<vk::DescriptorBufferInfo>& buffers_out,
+	    std::vector<vk::DescriptorBufferInfo>& uniforms_out, std::vector<std::pair<uint64_t, uint64_t>>& written_ranges);
+	void CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntry& bound, const HW::ComputeShaderInfo& cs_regs,
+	                        const uint32_t (&groups)[3], uint64_t args_addr, bool cpu_args,
+	                        const vk::DispatchIndirectCommand& indirect_args,
+	                        std::span<const uint32_t> shader_data, std::span<const uint32_t> srt_override,
+	                        std::span<const vk::DescriptorBufferInfo> buffer_override,
+	                        std::span<const vk::DescriptorBufferInfo> uniform_override);
 	[[nodiscard]] bool VertexBuffersMayReadOcclusion(const ShaderVertexInputInfo& vs_input_info) const;
 	static void AcquireDrawVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
 	                                     PreparedVertexBuffers& prepared);
@@ -1085,7 +1118,8 @@ private:
 	void CommitThinDraw(
 	    CommandBuffer& buffer, BoundDrawEntry& bound, const RenderState& rendering, bool targets_acquired,
 	    const DrawCallInfo& draw, const PreparedVertexBuffers& vertex_bindings, vk::Buffer index_vk_buffer,
-	    vk::DeviceSize index_offset, vk::IndexType index_type,
+	    vk::DeviceSize index_offset, vk::IndexType index_type, std::pair<Buffer*, uint64_t> args_buffer,
+	    std::pair<Buffer*, uint64_t> count_buffer, const DrawIndirectArgs& indirect,
 	    const std::array<std::span<const uint32_t>, 2>&                 stage_data_spans,
 	    const std::array<std::span<const uint32_t>, 2>&                 stage_srt_overrides,
 	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_buffer_overrides,

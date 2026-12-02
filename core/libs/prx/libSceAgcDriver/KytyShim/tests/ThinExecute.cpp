@@ -523,12 +523,18 @@ void BoundDispatch() {
 	eligible.samplers        = true;
 	eligible.specialization_reads      = true;
 	eligible.descriptor_specialization = true;
-	eligible.descriptor_mask = (uint64_t {1} << static_cast<uint32_t>(BindingKind::Buffers)) |
-	                           (uint64_t {1} << static_cast<uint32_t>(BindingKind::UniformBuffers)) |
-	                           (uint64_t {1} << static_cast<uint32_t>(BindingKind::FlattenedSrt)) |
-	                           (uint64_t {1} << static_cast<uint32_t>(BindingKind::Samplers)) |
-	                           (uint64_t {1} << IR::FirstImageBinding);
-	Check(Thin::CanServeBoundDispatch(eligible), "CPU buffer/SRT/image/sampler dispatch is bound-eligible");
+	eligible.descriptor_mask           = (uint64_t {1} << static_cast<uint32_t>(BindingKind::Buffers)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::UniformBuffers)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::FlattenedSrt)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::Samplers)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::ShaderData)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::MipStats)) |
+	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::FaultBuffer)) |
+	                                     (uint64_t {1} << IR::FirstImageBinding);
+	eligible.memory_access             = true;
+	eligible.indirect_args_on_cpu      = true;
+	Check(Thin::CanServeBoundDispatch(eligible),
+	      "CPU buffer/SRT/image/sampler/BDA/indirect dispatch with ShaderData, MipStats, and FaultBuffer is bound-eligible");
 
 	const auto reject = [&](auto change, const char* what) {
 		auto copy = eligible;
@@ -536,11 +542,10 @@ void BoundDispatch() {
 		Check(!Thin::CanServeBoundDispatch(copy), std::string("bound dispatch rejects ") + what);
 	};
 	reject([](auto& f) { f.pipeline_ready = false; }, "missing pipeline");
-	reject([](auto& f) { f.memory_access = true; }, "memory access");
+	reject([](auto& f) { f.indexed_buffer_reads = true; }, "indexed buffer reads");
 	reject([](auto& f) { f.gpu_flat_loads = true; }, "GPU flat loads");
 	reject([](auto& f) { f.image_tables = true; }, "image tables");
 	reject([](auto& f) { f.image_heap = true; }, "image heap");
-	reject([](auto& f) { f.indirect_args_on_cpu = true; }, "indirect args");
 	reject([](auto& f) { f.lds_storage = true; }, "LDS storage");
 	reject([](auto& f) { f.gds = true; }, "GDS");
 	reject([](auto& f) { f.ray_tracing = true; }, "ray tracing");
@@ -549,12 +554,23 @@ void BoundDispatch() {
 	reject([](auto& f) { f.consumed_on_cpu = true; }, "CPU consumed");
 	reject([](auto& f) { f.ordered_append = true; }, "ordered append");
 	reject([](auto& f) { f.checked = true; }, "checks");
-	reject([](auto& f) { f.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::ShaderData); },
-	       "shader data");
-	reject([](auto& f) { f.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::MipStats); },
-	       "mip stats");
-	reject([](auto& f) { f.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::FaultBuffer); },
-	       "fault buffer");
+	reject([](auto& f) { f.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::SharedMemory); },
+	       "shared memory descriptor");
+
+	const auto rdisp = Thin::MakeResolvedDispatchKey(0x1234, 0x41u, false, false);
+	Check(rdisp == Thin::MakeResolvedDispatchKey(0x1234, 0x41u, false, false),
+	      "resolved dispatch key is deterministic");
+	Check(Thin::ResolvedDispatchKeyHash {}(rdisp) ==
+	          Thin::ResolvedDispatchKeyHash {}(Thin::MakeResolvedDispatchKey(0x1234, 0x41u, false, false)),
+	      "resolved dispatch key hash is deterministic");
+	Check(!(rdisp == Thin::MakeResolvedDispatchKey(0x1235, 0x41u, false, false)),
+	      "resolved dispatch key tracks resource key");
+	Check(!(rdisp == Thin::MakeResolvedDispatchKey(0x1234, 0x42u, false, false)),
+	      "resolved dispatch key tracks mode");
+	Check(!(rdisp == Thin::MakeResolvedDispatchKey(0x1234, 0x41u, true, false)),
+	      "resolved dispatch key tracks async compute");
+	Check(!(rdisp == Thin::MakeResolvedDispatchKey(0x1234, 0x41u, false, true)),
+	      "resolved dispatch key tracks indirect flag");
 
 	const auto program = Program({.base = 0, .registers = {0, 1}, .threads = true, .buffers = 1, .start = 2});
 	std::vector<uint32_t> shader_data(program.bindings.ShaderDataDwords(), 0u);
@@ -623,6 +639,11 @@ void BoundDraw() {
 	      "bound draw key tracks primitive restart");
 	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, true, 4, false, indirect_arg)),
 	      "bound draw key tracks offset source");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, true, 4, false, draw_state, true)),
+	      "bound draw key tracks indirect flag");
+	Check(!(base == Thin::MakeBoundDrawKey(sh, 7, 0x1111, 0x2222, 4, true, 4, false, draw_state, true,
+	                                       {.vertex = 3, .instance = 4})),
+	      "bound draw key tracks indirect offsets");
 	{
 		auto changed = sh;
 		changed.SetPsUserSgpr(1, 99u);
@@ -654,7 +675,10 @@ void BoundDraw() {
 	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::MipStats)) |
 	                                     (uint64_t {1} << static_cast<uint32_t>(BindingKind::FaultBuffer)) |
 	                                     (uint64_t {1} << IR::FirstImageBinding);
-	Check(Thin::CanServeBoundDraw(eligible), "CPU draw with ShaderData, MipStats, and read-only FaultBuffer is eligible");
+	eligible.memory_access             = true;
+	eligible.indirect_args_on_cpu      = true;
+	Check(Thin::CanServeBoundDraw(eligible),
+	      "CPU draw with ShaderData, MipStats, FaultBuffer, BDA, and indirect args is eligible");
 
 	const auto reject = [&](auto change, const char* what) {
 		auto copy = eligible;
@@ -662,11 +686,10 @@ void BoundDraw() {
 		Check(!Thin::CanServeBoundDraw(copy), std::string("bound draw rejects ") + what);
 	};
 	reject([](auto& f) { f.pipeline_ready = false; }, "missing pipeline");
-	reject([](auto& f) { f.memory_access = true; }, "memory access");
+	reject([](auto& f) { f.indexed_buffer_reads = true; }, "indexed buffer reads");
 	reject([](auto& f) { f.gpu_flat_loads = true; }, "GPU flat loads");
 	reject([](auto& f) { f.image_tables = true; }, "image tables");
 	reject([](auto& f) { f.image_heap = true; }, "image heap");
-	reject([](auto& f) { f.indirect_args_on_cpu = true; }, "indirect args");
 	reject([](auto& f) { f.lds_storage = true; }, "LDS storage");
 	reject([](auto& f) { f.gds = true; }, "GDS");
 	reject([](auto& f) { f.ray_tracing = true; }, "ray tracing");
@@ -699,6 +722,15 @@ void BoundDraw() {
 	Check(!Thin::MakeBoundDrawStagePush(bad_ray_draw, ray_words_draw, stage_push),
 	      "bound draw stage push rejects ray query");
 
+	auto thread_buf_prog = Program({.base = 0, .registers = {0, 1}, .threads = true, .buffers = 1});
+	thread_buf_prog.bindings.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::ShaderData);
+	thread_buf_prog.bindings.push_data_start_dword = IR::PushData::NoStart;
+	std::vector<uint32_t> thread_buf_words(thread_buf_prog.bindings.ShaderDataDwords(), 0x33u);
+	Check(Thin::MakeBoundDrawStagePush(thread_buf_prog, thread_buf_words, stage_push) &&
+	          stage_push.uses_shader_data_buffer &&
+	          stage_push.dispatch_thread == thread_buf_prog.bindings.dispatch_thread_dword,
+	      "bound stage push tracks dispatch thread dword for ShaderData buffer");
+
 	const auto rbase =
 	    Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3333, 4, true, 4, false, draw_state, true);
 	Check(rbase == Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3333, 4, true, 4, false, draw_state, true),
@@ -719,6 +751,9 @@ void BoundDraw() {
 	      "resolved draw key tracks PS presence");
 	Check(!(rbase == Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3333, 4, true, 2, false, indirect_arg, true)),
 	      "resolved draw key tracks draw flags");
+	Check(!(rbase == Thin::MakeResolvedDrawKey(0x9999, 0x1111, 0x2222, 0x3333, 4, true, 4, false, draw_state, true,
+	                                           true, {.vertex = 5, .instance = 6})),
+	      "resolved draw key tracks indirect draw and offsets");
 }
 
 }
