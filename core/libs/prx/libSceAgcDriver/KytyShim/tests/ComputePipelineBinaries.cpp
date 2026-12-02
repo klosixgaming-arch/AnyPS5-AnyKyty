@@ -5,6 +5,9 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/binaryCaptureGate.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#endif
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
 
@@ -363,6 +366,157 @@ void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderM
 	Destroy(graphics, pipeline);
 }
 
+#if defined(ANYPS5_KYTY)
+std::vector<uint32_t> ValidateShader(const char* text, const char* what) {
+	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+	std::string          messages;
+	tools.SetMessageConsumer([&messages](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+		messages += message;
+		messages += '\n';
+	});
+	std::vector<uint32_t> spirv;
+	Require(tools.Assemble(text, &spirv), std::string(what) + " does not assemble: " + messages);
+	Require(tools.Validate(spirv), std::string(what) + " is not valid SPIR-V: " + messages);
+	return spirv;
+}
+
+std::vector<uint32_t> VertexShader() {
+	const std::string text = R"(
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %position
+               OpDecorate %position BuiltIn Position
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+     %outptr = OpTypePointer Output %v4float
+   %position = OpVariable %outptr Output
+         %f0 = OpConstant %float 0.0
+         %f1 = OpConstant %float 1.0
+     %origin = OpConstantComposite %v4float %f0 %f0 %f0 %f1
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpStore %position %origin
+               OpReturn
+               OpFunctionEnd
+)";
+	return ValidateShader(text.c_str(), "the graphics vertex shader");
+}
+
+std::vector<uint32_t> FragmentChainShader(uint32_t steps) {
+	std::string text = R"(
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+     %outptr = OpTypePointer Output %v4float
+        %out = OpVariable %outptr Output
+         %v0 = OpConstant %uint 1
+      %scale = OpConstant %float 0.000001
+)";
+	for (uint32_t i = 0; i < Constants; i++) {
+		text += "%k" + std::to_string(i) + " = OpConstant %uint " + std::to_string(Constant(i)) + "\n";
+	}
+	text += R"(
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+)";
+	static constexpr const char* Ops[] = {"OpIMul", "OpIAdd", "OpBitwiseXor"};
+	for (uint32_t step = 0; step < steps; step++) {
+		text += "%v" + std::to_string(step + 1) + " = " + Ops[step % 3u] + " %uint %v" + std::to_string(step) + " %k" +
+		        std::to_string(step % Constants) + "\n";
+	}
+	text += "%fv = OpConvertUToF %float %v" + std::to_string(steps) +
+	        "\n%fs = OpFMul %float %fv %scale\n%vec = OpCompositeConstruct %v4float %fs %fs %fs %fs\nOpStore %out "
+	        "%vec\nOpReturn\nOpFunctionEnd\n";
+	return ValidateShader(text.c_str(), "the graphics fragment chain");
+}
+
+void CheckGraphicsPipelineBinaryRoundTrip(GraphicContext& graphics, const fs::path& directory) {
+	const auto vertex_code   = VertexShader();
+	const auto fragment_code = FragmentChainShader(BigSteps);
+	ShaderModule vs;
+	vs.info.stage       = ShaderType::Vertex;
+	vs.info.shader_hash = 0x6101;
+	vs.spirv_words      = static_cast<uint32_t>(vertex_code.size());
+	vs.id               = 0x6101;
+	const vk::ShaderModuleCreateInfo vs_info {.codeSize = vertex_code.size() * sizeof(uint32_t), .pCode = vertex_code.data()};
+	Require(graphics.device.createShaderModule(&vs_info, nullptr, &vs.module) == vk::Result::eSuccess,
+	        "could not create the graphics vertex shader module");
+
+	ShaderModule ps;
+	ps.info.stage       = ShaderType::Pixel;
+	ps.info.shader_hash = 0x6102;
+	ps.spirv_words      = static_cast<uint32_t>(fragment_code.size());
+	ps.id               = 0x6102;
+	const vk::ShaderModuleCreateInfo ps_info {.codeSize = fragment_code.size() * sizeof(uint32_t), .pCode = fragment_code.data()};
+	Require(graphics.device.createShaderModule(&ps_info, nullptr, &ps.module) == vk::Result::eSuccess,
+	        "could not create the graphics fragment shader module");
+
+	vk::DescriptorSetLayout dummy_heap = nullptr;
+	if (!graphics.image_heap_layout) {
+		const vk::DescriptorSetLayoutCreateInfo empty_layout {};
+		Require(graphics.device.createDescriptorSetLayout(&empty_layout, nullptr, &dummy_heap) == vk::Result::eSuccess,
+		        "could not create a temporary descriptor set layout for graphics binary test");
+		graphics.image_heap_layout = dummy_heap;
+	}
+
+	GraphicsPipelineKey key {};
+	key.stage_ids                   = {vs.id, 0, 0, ps.id};
+	key.rendering.color_count       = 1;
+	key.rendering.color_formats[0]  = vk::Format::eR8G8B8A8Unorm;
+	key.static_params.topology      = vk::PrimitiveTopology::eTriangleList;
+	key.static_params.samples       = 1;
+	key.static_params.color_mask[0] = 0xfu;
+
+	const std::array<const ShaderModule*, 4> stages {&vs, nullptr, nullptr, &ps};
+	PipelineCache::Pipeline pipeline;
+	CreateGraphicsPipelineLayout(graphics, pipeline, key, stages);
+
+	const auto before = ListFiles(directory);
+	const auto miss = CreateGraphicsPipelineWhole(
+	    graphics, pipeline, key, stages, nullptr, vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired, pipeline.pipeline);
+	Check(miss != vk::Result::eSuccess && !pipeline.pipeline,
+	      "graphics binary lookup succeeded before any binary was saved");
+
+	const auto capture = CreateGraphicsPipelineWhole(graphics, pipeline, key, stages, nullptr, {}, pipeline.pipeline);
+	Check(capture == vk::Result::eSuccess && pipeline.pipeline,
+	      "creating a whole graphics pipeline with binary capture failed");
+	graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+	pipeline.pipeline = nullptr;
+
+	const auto after_capture = ListFiles(directory);
+	Check(after_capture.binaries == before.binaries + 1 && after_capture.temporary == 0,
+	      "graphics binary capture wrote " + std::to_string(after_capture.binaries - before.binaries) +
+	          " binary files and left " + std::to_string(after_capture.temporary) + " temporary files");
+
+	const auto restore = CreateGraphicsPipelineWhole(
+	    graphics, pipeline, key, stages, nullptr, vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired, pipeline.pipeline);
+	Check(restore == vk::Result::eSuccess && pipeline.pipeline,
+	      "the captured graphics pipeline was not restored without compilation");
+
+	graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+	graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	if (pipeline.fragment_set_layout) {
+		graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+	}
+	if (dummy_heap) {
+		graphics.image_heap_layout = nullptr;
+		graphics.device.destroyDescriptorSetLayout(dummy_heap, nullptr);
+	}
+	graphics.device.destroyShaderModule(vs.module, nullptr);
+	graphics.device.destroyShaderModule(ps.module, nullptr);
+}
+#endif
+
 int RunFallbackOnly(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& big, const fs::path& directory) {
 	PipelineCache::Pipeline pipeline;
 	Check(!Restore(graphics, pipeline, big), "a lookup without binaries or a Vulkan pipeline cache succeeded");
@@ -626,6 +780,9 @@ int Run(GraphicContext& graphics) {
 			      "concurrent lookup during capture left " +
 			          std::to_string(after_concurrent_lookup.binaries) + " binary files and " +
 			          std::to_string(after_concurrent_lookup.temporary) + " temporary files");
+#if defined(ANYPS5_KYTY)
+			CheckGraphicsPipelineBinaryRoundTrip(graphics, directory);
+#endif
 
 #if defined(_WIN32)
 			constexpr size_t CacheDirectoryLength = 220;

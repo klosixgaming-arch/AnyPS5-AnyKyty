@@ -636,6 +636,14 @@ bool CanUseComputeBinaries(const GraphicContext& graphics, const ShaderModule& m
 	return module.spirv_words >= MinComputeBinaryWords && PipelineBinariesUsable(graphics);
 }
 
+static bool CanUseGraphicsBinaries(const GraphicContext& graphics, uint64_t words, bool mesh, bool has_pixel,
+                                   vk::PipelineCreateFlags flags) {
+	if (!PipelineBinariesUsable(graphics)) return false;
+	if (flags & vk::PipelineCreateFlagBits::eLibraryKHR) return false;
+	if (graphics.fn_get_shader_info && mesh && has_pixel) return false;
+	return mesh || words >= MinComputeBinaryWords;
+}
+
 #endif
 
 DriverCreations GetDriverCreations(double slow_seconds) {
@@ -1175,7 +1183,23 @@ public:
 		for (const auto* stage: m_stages) {
 			t_driver_creation.words += stage != nullptr ? stage->spirv_words : 0;
 		}
-		const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+		const bool lookup     = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+		const bool can_binary = CanUseGraphicsBinaries(m_graphics, t_driver_creation.words, mesh,
+		                                               m_stages[3] != nullptr, flags);
+		if (can_binary) {
+			pipeline_info.flags   = flags;
+			const char* mode      = lookup ? "lookup" : "create";
+			const auto  cache_mode =
+			    lookup ? ComputePipelineCacheMode::Lookup : ComputePipelineCacheMode::Full;
+			if (const auto binary =
+			        CreatePipelineWithBinary(m_graphics, pipeline_info, cache, cache_mode, out, mode)) {
+				AuditBinaryCreation("graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key), lookup, mode, *binary);
+				return *binary;
+			}
+		}
+		if (lookup && !cache) {
+			return vk::Result::ePipelineCompileRequired;
+		}
 		const auto create = [&](vk::PipelineCreateFlags create_flags) {
 			pipeline_info.flags = create_flags;
 			const auto result = MemoryTelemetry::Create(m_graphics.device, cache, pipeline_info, out);
@@ -1188,9 +1212,16 @@ public:
 		const auto result  = CreateAuditedPipeline(m_graphics, "graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
 		                                           flags, out, create);
 		if (!lookup) {
-			LogDriverCompile("graphics", "-", "off", cache ? "direct" : "none",
+			const char* binary_state = !PipelineBinariesUsable(m_graphics) ||
+			                                   (m_graphics.fn_get_shader_info && mesh && m_stages[3] != nullptr) ||
+			                                   (flags & vk::PipelineCreateFlagBits::eLibraryKHR)
+			                               ? "off"
+			                           : !can_binary ? "small"
+			                                         : "failed";
+			LogDriverCompile("graphics", "-", binary_state, cache ? "direct" : "none",
 			                 std::chrono::steady_clock::now() - started, result, false);
 		}
+		if (lookup && result == vk::Result::eSuccess) t_last_binary_lookup.pending_known_miss = false;
 		return result;
 	}
 
