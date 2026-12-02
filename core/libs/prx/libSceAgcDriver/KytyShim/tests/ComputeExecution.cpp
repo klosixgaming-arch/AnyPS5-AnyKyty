@@ -22,6 +22,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -3117,8 +3118,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	texture_count = std::max(texture_count, 1u);
 	const auto texel_bytes = size_t {entries} * 0x100u;
 	const auto table_bytes = std::max<size_t>(size_t {entries} * 32u, TableLanes * 16u);
-	auto* texels = static_cast<uint8_t*>(std::aligned_alloc(256, texel_bytes));
-	auto* table  = static_cast<uint32_t*>(std::aligned_alloc(256, (table_bytes + 255u) & ~size_t {255u}));
+	auto* texels = static_cast<uint8_t*>(::operator new(texel_bytes, std::align_val_t {256}));
+	auto* table  = static_cast<uint32_t*>(::operator new((table_bytes + 255u) & ~size_t {255u}, std::align_val_t {256}));
 	std::memset(texels, 0, texel_bytes);
 	const auto texture_descriptor = [&](uint32_t texture) {
 		const auto base = reinterpret_cast<uintptr_t>(texels + size_t {texture} * 0x100u) >> 8u;
@@ -3199,8 +3200,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	const auto subgroup32    = ComputeSubgroup32(gpu, TableLanes);
 	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
 		std::printf("%s: table cost: skipped, the program needs a 32-lane compute subgroup\n", Name);
-		std::free(texels);
-		std::free(table);
+		::operator delete(texels, std::align_val_t {256});
+		::operator delete(table, std::align_val_t {256});
 		return;
 	}
 	std::vector<SampledTexture> textures(texture_count);
@@ -3297,8 +3298,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 		gpu.device.destroyImage(texture.image);
 		gpu.device.freeMemory(texture.memory);
 	}
-	std::free(texels);
-	std::free(table);
+	::operator delete(texels, std::align_val_t {256});
+	::operator delete(table, std::align_val_t {256});
 }
 
 int main(int argc, char** argv) {
