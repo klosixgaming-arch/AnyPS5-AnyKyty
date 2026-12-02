@@ -135,6 +135,47 @@ const char* CheckMarkAheadStillMarks(BufferCache& buffers, uint64_t block) {
 	return nullptr;
 }
 
+const char* CheckMarkAheadStopsBeforeGpuDirtyPage(BufferCache& buffers, uint64_t block) {
+	(void)buffers.ObtainRange(block, Block, false, false);
+	if (buffers.IsRegionCpuDirty(block, Block)) {
+		return "the third block did not start CPU-clean";
+	}
+	(void)buffers.ObtainRange(block + 5 * Page, 64, true);
+	if (!buffers.IsRegionGpuModified(block + 5 * Page, Page)) {
+		return "the fifth page was not marked GPU-dirty before write-fault mark-ahead";
+	}
+	buffers.InvalidateFaultedPage(block + Page);
+	if (!buffers.IsRegionCpuDirty(block + Page, Page) || buffers.IsRegionCpuDirty(block + 2 * Page, Page)) {
+		return "the first isolated write fault marked past its page";
+	}
+	buffers.InvalidateFaultedPage(block + 2 * Page);
+	if (!buffers.IsRegionCpuDirty(block + 2 * Page, Page) || !buffers.IsRegionCpuDirty(block + 3 * Page, Page) ||
+	    !buffers.IsRegionCpuDirty(block + 4 * Page, Page)) {
+		return "a write fault in a GPU-dirty block did not mark the clean prefix ahead";
+	}
+	if (!buffers.IsRegionGpuModified(block + 5 * Page, Page)) {
+		return "marking the clean prefix ahead cleared the GPU-dirty page";
+	}
+	if (buffers.IsRegionCpuDirty(block + 6 * Page, Block - 6 * Page)) {
+		return "marking the clean prefix ahead crossed past the GPU-dirty page";
+	}
+	buffers.InvalidateFaultedPage(block + 6 * Page);
+	if (!buffers.IsRegionCpuDirty(block + 6 * Page, Page) || buffers.IsRegionCpuDirty(block + 7 * Page, Page)) {
+		return "a write fault directly after a GPU-dirty page marked ahead";
+	}
+	buffers.InvalidateFaultedPage(block + 7 * Page);
+	if (!buffers.IsRegionCpuDirty(block + 8 * Page, Page) || !buffers.IsRegionCpuDirty(block + Block - Page, Page) ||
+	    !buffers.IsRegionGpuModified(block + 5 * Page, Page)) {
+		return "a write fault after a clean page trailing a GPU-dirty page did not mark the clean tail";
+	}
+	const std::array<uint8_t, Page> zero {};
+	if (!buffers.WriteAroundGpuWrites(block + 5 * Page, zero.data(), zero.size()) ||
+	    buffers.IsRegionGpuModified(block + 5 * Page, Page)) {
+		return "the GPU-dirty blocker page could not be cleared";
+	}
+	return nullptr;
+}
+
 int Report(const char* failure) {
 	if (failure == nullptr) {
 		return 0;
@@ -163,6 +204,7 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	if (failures == 0) {
 		failures += Report(CheckMarkAheadWaitsForIndirectWrites(renderer, buffers, BlockAt(address, 1)));
 		failures += Report(CheckMarkAheadStillMarks(buffers, first));
+		failures += Report(CheckMarkAheadStopsBeforeGpuDirtyPage(buffers, BlockAt(address, 2)));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

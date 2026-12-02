@@ -619,9 +619,11 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vad
 	const auto end  = block + FaultBlockSize;
 	uint64_t   mark = TRACKER_PAGE_SIZE;
 	if (!open_block && page >= TRACKER_PAGE_SIZE && GuestRange {page - TRACKER_PAGE_SIZE, end - page}.Valid() &&
-	    m_memory_tracker.IsRegionCpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) &&
-	    !m_memory_tracker.IsRegionGpuModified(page, end - page) && MayMarkAhead()) {
-		mark = end - page;
+	    m_memory_tracker.IsRegionCpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) && MayMarkAhead()) {
+		const auto clean = m_memory_tracker.CleanGpuPrefix(page, end - page);
+		if (clean > TRACKER_PAGE_SIZE) {
+			mark = clean;
+		}
 	}
 	m_texture_cache.NoteMetadataWrite(page, mark);
 	auto& stats   = g_write_block_stats;
@@ -637,11 +639,7 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vad
 		stats.pages.fetch_add(probe.opened, std::memory_order_relaxed);
 	}
 	if (!probe.done) {
-		if (mark == TRACKER_PAGE_SIZE) {
-			InvalidateMemory(vaddr, 1, true);
-		} else {
-			InvalidateMemory(page, mark, true);
-		}
+		InvalidateMemory(vaddr, 1, true);
 	}
 	return owner;
 }
@@ -657,10 +655,12 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateFaultedPage(uint64_t vaddr) 
 	m_memory_tracker.NoteGuestWriteFault(page);
 	const auto end = Common::AlignDown(page, FaultBlockSize) + FaultBlockSize;
 	if (page >= TRACKER_PAGE_SIZE && GuestRange {page - TRACKER_PAGE_SIZE, end - page}.Valid() &&
-	    m_memory_tracker.IsRegionCpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) &&
-	    !m_memory_tracker.IsRegionGpuModified(page, end - page) && MayMarkAhead()) {
-		InvalidateMemory(page, end - page, true);
-		return WriteFaultOwner::Other;
+	    m_memory_tracker.IsRegionCpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) && MayMarkAhead()) {
+		const auto clean = m_memory_tracker.CleanGpuPrefix(page, end - page);
+		if (clean > TRACKER_PAGE_SIZE) {
+			InvalidateMemory(page, clean, true);
+			return WriteFaultOwner::Other;
+		}
 	}
 	InvalidateMemory(vaddr, 1, true);
 	return WriteFaultOwner::Other;

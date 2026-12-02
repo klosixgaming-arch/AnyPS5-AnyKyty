@@ -165,6 +165,29 @@ public:
 		return false;
 	}
 
+	[[nodiscard]] uint64_t CleanGpuPrefix(uint64_t vaddr, uint64_t size) const {
+		if (size == 0 || !GuestRange {vaddr, size}.Valid()) {
+			return 0;
+		}
+		uint64_t clean = 0;
+		for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size; ++index) {
+			const auto  begin   = std::max(vaddr, index * TRACKER_REGION_SIZE);
+			const auto  end     = std::min(vaddr + size, (index + 1) * TRACKER_REGION_SIZE);
+			const auto  bytes   = end - begin;
+			const auto* manager = m_regions[index].load(std::memory_order_acquire);
+			if (manager == nullptr) {
+				clean += bytes;
+				continue;
+			}
+			const auto prefix = manager->CleanGpuPrefixUnlocked(begin - index * TRACKER_REGION_SIZE, bytes);
+			clean += prefix;
+			if (prefix < bytes) {
+				break;
+			}
+		}
+		return clean;
+	}
+
 	[[nodiscard]] bool TouchesCommandMemory(uint64_t vaddr, uint64_t size) const noexcept {
 		if (size == 0) {
 			return false;

@@ -246,6 +246,23 @@ public:
 		return any && IsModified<source>(offset, size);
 	}
 
+	[[nodiscard]] uint64_t CleanGpuPrefix(uint64_t offset, uint64_t size) const KYTY_REQUIRES(lock) {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (start >= end) {
+			return 0;
+		}
+		const auto dirty_first = m_gpu_dirty.FirstRangeFrom(start).first;
+		const auto clean_end   = std::min(end, dirty_first);
+		return std::min(size, (clean_end - start) * TRACKER_PAGE_SIZE);
+	}
+
+	[[nodiscard]] uint64_t CleanGpuPrefixUnlocked(uint64_t offset, uint64_t size) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		if (!m_has_gpu_dirty.load(std::memory_order_acquire)) {
+			return size;
+		}
+		return CleanGpuPrefix(offset, size);
+	}
+
 	struct WriteBlockProbe {
 		uint32_t opened  = 0;
 		bool     gpu     = false;
@@ -286,9 +303,9 @@ public:
 			}
 			return probe;
 		}
-		const auto [start, end] = GetPageRange(offset, mark_size);
-		if (!m_gpu_dirty.Any(start, end)) {
-			ChangeState<DirtySource::Cpu, true>(offset, mark_size);
+		if (!m_gpu_dirty.Get(page)) {
+			const auto prefix = CleanGpuPrefix(offset, mark_size);
+			ChangeState<DirtySource::Cpu, true>(offset, prefix);
 			probe.done = true;
 		}
 		return probe;
