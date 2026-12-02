@@ -44,8 +44,9 @@ constexpr std::array<std::uint32_t, 7> CopyWords{
 using Sharp = std::array<std::uint32_t, 4>;
 
 enum class Variant { Zero, Bound, PageZero, Logged, Small, Straddle, CpuOnly, RawFour, RawSix, RawSoffset,
-                     StructuredZero, StructuredNext, StructuredBound, IndexCarry, OffsetCarry, IndexedZero,
-                     IndexedNext, IndexedWrap, NoStore, StoreZero, StoreNext, AtomicZero, AtomicNext };
+                     StructuredZero, StructuredNext, StructuredBound, OversizedUnmapped, OversizedShortVma,
+                     IndexCarry, OffsetCarry, IndexedZero, IndexedNext, IndexedWrap, NoStore, StoreZero,
+                     StoreNext, AtomicZero, AtomicNext };
 
 struct Case {
     const char* name;
@@ -67,6 +68,8 @@ constexpr std::array Cases{
     Case{"structured-zero", Variant::StructuredZero, false},
     Case{"structured-next", Variant::StructuredNext, false},
     Case{"structured-bound", Variant::StructuredBound, false},
+    Case{"oversized-unmapped", Variant::OversizedUnmapped, true},
+    Case{"oversized-short-vma", Variant::OversizedShortVma, false},
     Case{"index-carry", Variant::IndexCarry, false},
     Case{"offset-carry", Variant::OffsetCarry, false},
     Case{"indexed-zero", Variant::IndexedZero, false},
@@ -116,6 +119,8 @@ Sharp sourceSharp(Variant variant) {
         case Variant::OffsetCarry:
         case Variant::IndexedZero:
         case Variant::IndexedWrap: return sharp(Input, Lanes, 4u);
+        case Variant::OversizedUnmapped: return sharp(GuestBase + GuestBytes + Block, 0x10000000u, 4u);
+        case Variant::OversizedShortVma: return sharp(Input, 0x10000000u, 4u);
         case Variant::IndexCarry: {
             auto descriptor = sharp(Input, Lanes, 4u);
             descriptor[3] |= 1u << 23u;
@@ -166,7 +171,8 @@ void writeShader(std::span<std::byte> memory, Variant variant) {
     std::vector<std::uint32_t> code(CopyWords.begin(), CopyWords.end());
     if (variant == Variant::RawSoffset) code[2] = 0x84000201u;
     if (variant == Variant::StructuredZero || variant == Variant::StructuredNext) code[1] |= 4u;
-    if (variant == Variant::StructuredBound) {
+    if (variant == Variant::StructuredBound || variant == Variant::OversizedUnmapped ||
+        variant == Variant::OversizedShortVma) {
         code[1] = 0xe0302000u;
         code[2] = 0x80000200u;
     }
@@ -322,7 +328,8 @@ int main(int argc, char** argv) {
                                       : "unexpected null-buffer notice";
             } else if (test.variant == Variant::Bound && result.frame == zero_frame) {
                 failure = "the bound V# did not copy its source";
-            } else if (test.variant == Variant::StructuredBound && result.frame != bound_frame) {
+            } else if ((test.variant == Variant::StructuredBound || test.variant == Variant::OversizedShortVma) &&
+                       result.frame != bound_frame) {
                 failure = "an in-range structured buffer did not copy its source";
             } else if (test.notice && result.frame != zero_frame) {
                 failure = "a null buffer did not read as zero";
