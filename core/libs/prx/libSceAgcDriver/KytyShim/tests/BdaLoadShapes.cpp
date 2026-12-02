@@ -296,17 +296,23 @@ void Program(const char* program, std::span<const uint32_t> words, uint64_t hash
 			file.write(reinterpret_cast<const char*>(spirv.data()), spirv.size() * sizeof(uint32_t));
 			Check(static_cast<bool>(file), std::string(program) + ": wrote canonical SPIR-V");
 		}
-		bool converted = false;
+		bool converted           = false;
+		bool component_converted = false;
 		for (const auto& function: Functions(spirv)) {
 			if (loads.erase(function.name) != 0u) CheckBdaLoad(function, program);
+			if (function.name == "convert_buffer_component") {
+				component_converted = true;
+				CheckConversion(function, program);
+			}
 			if (function.name == "convert_indirect_buffer_format") {
 				converted = true;
-				CheckConversion(function, program);
 			}
 		}
 		for (const auto& missing: loads) Check(false, std::string(program) + ": emits " + missing);
 		Check(converted == conversion, std::string(program) + (conversion ? ": emits" : ": does not emit") +
 		                                   " convert_indirect_buffer_format");
+		Check(component_converted == conversion, std::string(program) + (conversion ? ": emits" : ": does not emit") +
+		                                             " convert_buffer_component");
 	} catch (const std::exception& error) {
 		Check(false, std::string(program) + ": " + error.what());
 	}
