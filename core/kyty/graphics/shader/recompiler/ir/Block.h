@@ -5,16 +5,58 @@
 #include "graphics/shader/recompiler/ir/Value.h"
 
 #include <array>
+#include <cstddef>
 #include <initializer_list>
 #include <list>
+#include <new>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
+namespace Detail {
+[[nodiscard]] void* AllocateInstNode(size_t size, size_t align);
+void                DeallocateInstNode(void* ptr, size_t size, size_t align) noexcept;
+}
+
+template <typename T>
+struct InstNodeAllocator {
+	using value_type = T;
+
+	constexpr InstNodeAllocator() noexcept = default;
+	template <typename U>
+	constexpr InstNodeAllocator(const InstNodeAllocator<U>&) noexcept {}
+
+	[[nodiscard]] T* allocate(size_t n) {
+		if (n == 1 && sizeof(T) <= 16384 && alignof(T) <= 64) {
+			return static_cast<T*>(Detail::AllocateInstNode(sizeof(T), alignof(T)));
+		}
+		return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t {alignof(T)}));
+	}
+
+	void deallocate(T* p, size_t n) noexcept {
+		if (p == nullptr) {
+			return;
+		}
+		if (n == 1 && sizeof(T) <= 16384 && alignof(T) <= 64) {
+			Detail::DeallocateInstNode(p, sizeof(T), alignof(T));
+			return;
+		}
+		::operator delete(p, std::align_val_t {alignof(T)});
+	}
+
+	template <typename U>
+	constexpr bool operator==(const InstNodeAllocator<U>&) const noexcept {
+		return true;
+	}
+};
+
+static_assert(std::is_empty_v<InstNodeAllocator<Inst>>);
+
 class Block {
 public:
-	using InstructionList = std::list<Inst>;
+	using InstructionList = std::list<Inst, InstNodeAllocator<Inst>>;
 	using iterator        = InstructionList::iterator;
 	using const_iterator  = InstructionList::const_iterator;
 
