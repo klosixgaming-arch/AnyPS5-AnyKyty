@@ -108,6 +108,20 @@ struct DispatchKeyHash {
 	size_t operator()(const DispatchKey& key) const noexcept;
 };
 
+struct BoundDispatchKey {
+	DispatchKey                                            dispatch;
+	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> user_sgpr {};
+	uint32_t                                               user_sgpr_count = 0;
+
+	bool operator==(const BoundDispatchKey& other) const = default;
+};
+
+[[nodiscard]] BoundDispatchKey MakeBoundDispatchKey(const DispatchKey& dispatch, std::span<const uint32_t> user_sgpr);
+
+struct BoundDispatchKeyHash {
+	size_t operator()(const BoundDispatchKey& key) const noexcept;
+};
+
 struct ProgramFacts {
 	uint64_t descriptor_mask      = 0;
 	bool     buffers              = false;
@@ -144,6 +158,8 @@ void NotePipeline(ProgramFacts& facts, bool pipeline, bool uses_image_heap);
 
 [[nodiscard]] RefusalMask Classify(const ProgramFacts& facts);
 
+[[nodiscard]] bool CanServeBoundDispatch(const ProgramFacts& facts);
+
 struct PushPlan {
 	uint32_t                                                    start           = ShaderRecompiler::IR::PushData::NoStart;
 	uint32_t                                                    dwords          = 0;
@@ -161,6 +177,18 @@ void PackPushData(const PushPlan& plan, std::span<const uint32_t> user_sgpr, con
 [[nodiscard]] bool SamePushData(const PushPlan& plan, std::span<const uint32_t> shader_data,
                                 const ShaderRecompiler::IR::PushData& packed);
 
+struct BoundPushData {
+	uint32_t                       start           = ShaderRecompiler::IR::PushData::NoStart;
+	uint32_t                       dispatch_thread = ShaderRecompiler::IR::PushData::NoStart;
+	ShaderRecompiler::IR::PushData data {};
+};
+
+[[nodiscard]] bool MakeBoundPushData(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                     std::span<const uint32_t> shader_data, BoundPushData& out);
+
+void PatchBoundPushThreads(const BoundPushData& plan, const uint32_t (&dispatch_threads)[3],
+                           ShaderRecompiler::IR::PushData& out);
+
 struct DispatchPlan {
 	vk::Pipeline            pipeline    = nullptr;
 	uint32_t*               last_use    = nullptr;
@@ -176,8 +204,9 @@ struct DispatchPlan {
 };
 
 struct DispatchEntry {
-	RefusalMask  refusals = 0;
-	uint64_t     learned  = 0;
+	RefusalMask  refusals       = 0;
+	bool         bound_eligible = false;
+	uint64_t     learned        = 0;
 	DispatchPlan plan;
 };
 

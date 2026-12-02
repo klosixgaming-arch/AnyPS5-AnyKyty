@@ -573,8 +573,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	const bool fell_back = compute_module != nullptr && RtCheck().FallsBack(compute_module->info.shader_hash);
 	if (fell_back) {
-		input_info     = pristine;
-		compute_module = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
+		m_resolved_reads = nullptr;
+		input_info       = pristine;
+		compute_module   = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
 	}
 	if (compute_module == nullptr) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
@@ -1158,8 +1159,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const bool fell_back = compute_module != nullptr && RtCheck().FallsBack(compute_module->info.shader_hash);
 	if (fell_back) {
-		input_info     = pristine;
-		compute_module = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
+		m_resolved_reads = nullptr;
+		input_info       = pristine;
+		compute_module   = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
 	}
 	if (compute_module == nullptr) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);

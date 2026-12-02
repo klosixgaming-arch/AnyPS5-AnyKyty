@@ -34,6 +34,11 @@ constexpr uint64_t NamedKinds() {
 	return mask;
 }
 
+constexpr uint64_t BoundDispatchKinds() {
+	return ImageKinds() | KindBit(BindingKind::Buffers) | KindBit(BindingKind::UniformBuffers) |
+	       KindBit(BindingKind::FlattenedSrt) | KindBit(BindingKind::Samplers);
+}
+
 constexpr uint64_t Mix(uint64_t hash, uint64_t value) {
 	hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
 	hash ^= hash >> 31u;
@@ -91,6 +96,25 @@ size_t DispatchKeyHash::operator()(const DispatchKey& key) const noexcept {
 	hash          = Mix(hash, (uint64_t {key.threads[2]} << 32u) | key.mode);
 	hash          = Mix(hash, (uint64_t {key.words0} << 32u) | key.words1);
 	hash          = Mix(hash, key.words2);
+	return static_cast<size_t>(hash);
+}
+
+BoundDispatchKey MakeBoundDispatchKey(const DispatchKey& dispatch, std::span<const uint32_t> user_sgpr) {
+	BoundDispatchKey key;
+	key.dispatch        = dispatch;
+	key.user_sgpr_count = static_cast<uint32_t>(std::min(user_sgpr.size(), key.user_sgpr.size()));
+	std::copy_n(user_sgpr.begin(), key.user_sgpr_count, key.user_sgpr.begin());
+	return key;
+}
+
+size_t BoundDispatchKeyHash::operator()(const BoundDispatchKey& key) const noexcept {
+	uint64_t hash = Mix(DispatchKeyHash {}(key.dispatch), key.user_sgpr_count);
+	for (uint32_t i = 0; i + 1u < key.user_sgpr_count; i += 2u) {
+		hash = Mix(hash, uint64_t {key.user_sgpr[i]} | (uint64_t {key.user_sgpr[i + 1u]} << 32u));
+	}
+	if ((key.user_sgpr_count & 1u) != 0u) {
+		hash = Mix(hash, key.user_sgpr[key.user_sgpr_count - 1u]);
+	}
 	return static_cast<size_t>(hash);
 }
 
@@ -171,6 +195,14 @@ RefusalMask Classify(const ProgramFacts& facts) {
 	return refusals;
 }
 
+bool CanServeBoundDispatch(const ProgramFacts& facts) {
+	return facts.pipeline_ready && !facts.memory_access &&
+	       (facts.descriptor_mask & ~BoundDispatchKinds()) == 0 && !facts.gpu_flat_loads && !facts.image_tables &&
+	       !facts.image_heap && !facts.indirect_args_on_cpu && !facts.lds_storage && !facts.gds &&
+	       !facts.ray_tracing && !facts.write_targets && !facts.uniform_fill && !facts.consumed_on_cpu &&
+	       !facts.ordered_append && !facts.checked;
+}
+
 bool MakePushPlan(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t user_sgpr_count, PushPlan& plan) {
 	plan                  = {};
 	const auto& bindings  = program.bindings;
@@ -224,6 +256,35 @@ bool SamePushData(const PushPlan& plan, std::span<const uint32_t> shader_data, c
 		return plan.dwords == 0;
 	}
 	return std::equal(shader_data.begin(), shader_data.end(), packed.dwords.begin() + plan.start);
+}
+
+bool MakeBoundPushData(const ShaderRecompiler::IR::CompiledShaderInfo& program, std::span<const uint32_t> shader_data,
+                       BoundPushData& out) {
+	out                   = {};
+	const auto& bindings  = program.bindings;
+	out.start             = bindings.push_data_start_dword;
+	out.dispatch_thread   = bindings.dispatch_thread_dword;
+	if (bindings.ray_query_dword != PushData::NoStart ||
+	    (bindings.descriptor_mask & KindBit(BindingKind::ShaderData)) != 0) {
+		return false;
+	}
+	const auto expected = bindings.ShaderDataDwords();
+	if (out.start == PushData::NoStart) {
+		return expected == 0 && shader_data.empty();
+	}
+	if (!PushData::CanFit(out.start, static_cast<uint32_t>(shader_data.size())) || shader_data.size() != expected) {
+		return false;
+	}
+	std::copy(shader_data.begin(), shader_data.end(), out.data.dwords.begin() + out.start);
+	return true;
+}
+
+void PatchBoundPushThreads(const BoundPushData& plan, const uint32_t (&dispatch_threads)[3], PushData& out) {
+	out = plan.data;
+	if (plan.start != PushData::NoStart && plan.dispatch_thread != PushData::NoStart) {
+		std::copy(std::begin(dispatch_threads), std::end(dispatch_threads),
+		          out.dwords.begin() + plan.start + plan.dispatch_thread);
+	}
 }
 
 const DispatchEntry* DispatchTable::Find(const DispatchKey& key, uint64_t frame) const {

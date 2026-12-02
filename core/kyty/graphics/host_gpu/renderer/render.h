@@ -240,14 +240,16 @@ public:
 
 	private:
 		friend class RenderExecutor;
-		RenderExecutor&     m_executor;
-		ThinOperation*      m_outer = nullptr;
-		Thin::DispatchKey   m_key;
-		Thin::RefusalMask   m_refusals = Thin::Bit(Thin::Refusal::Unresolved);
-		Thin::OperationKind m_kind;
-		bool                m_learning = false;
-		bool                m_served   = false;
-		uint64_t            m_begin    = 0;
+		RenderExecutor&       m_executor;
+		ThinOperation*        m_outer = nullptr;
+		Thin::DispatchKey     m_key;
+		Thin::BoundDispatchKey m_bound_key;
+		Thin::RefusalMask     m_refusals = Thin::Bit(Thin::Refusal::Unresolved);
+		Thin::OperationKind   m_kind;
+		bool                  m_learning       = false;
+		bool                  m_learning_bound = false;
+		bool                  m_served         = false;
+		uint64_t              m_begin          = 0;
 	};
 	RayTracingCheck& RtCheck();
 	WaveSplitCheck&  SplitCheck();
@@ -947,7 +949,8 @@ private:
 	std::unique_ptr<ResolvedDrawRing, void (*)(ResolvedDrawRing*)> m_resolved_ring {nullptr,
 	                                                                                nullptr};
 	std::unique_ptr<ResolvedDraw, void (*)(ResolvedDraw*)> m_translate_scratch {nullptr, nullptr};
-	ResolvedDraw*                                                  m_resolved_draw = nullptr;
+	ResolvedDraw*                                                  m_resolved_draw  = nullptr;
+	const GuestReadLog*                                            m_resolved_reads = nullptr;
 	[[nodiscard]] ExecuteCause MissingAheadCause() const noexcept;
 	[[nodiscard]] bool         RevalidateAhead(ResolvedDraw& resolved, bool dispatch);
 	const ShaderModule* ResolveComputeHere(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& input_info);

@@ -660,8 +660,9 @@ void RenderExecutor::EndAheadOperation() noexcept {
 	} else if (!m_ahead_present && m_ahead_table) {
 		Bump(g_execute_resolve.table_bare);
 	}
-	m_resolved_draw = nullptr;
-	m_ahead_present = false;
+	m_resolved_draw  = nullptr;
+	m_resolved_reads = nullptr;
+	m_ahead_present  = false;
 	m_ahead_taken   = false;
 	m_ahead_table   = false;
 }
@@ -1826,7 +1827,8 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveIndirectDispatchAhead(
 
 bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
                                           const ShaderModule*&    module) {
-	auto* resolved = std::exchange(m_resolved_draw, nullptr);
+	m_resolved_reads = nullptr;
+	auto* resolved   = std::exchange(m_resolved_draw, nullptr);
 	if (resolved == nullptr) {
 		m_execute_cause = MissingAheadCause();
 		return false;
@@ -1846,8 +1848,9 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 		NoteFlatDefer(words, resolved->programs.reads.DeferredGpuWords());
 	}
 #endif
-	input_info = resolved->compute;
-	module     = resolved->compute_module;
+	m_resolved_reads = &resolved->programs.reads;
+	input_info       = resolved->compute;
+	module           = resolved->compute_module;
 	return true;
 }
 

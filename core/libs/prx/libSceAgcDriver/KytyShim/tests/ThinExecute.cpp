@@ -499,6 +499,89 @@ void Counting() {
 	      "draw refusals in the summary");
 }
 
+void BoundDispatch() {
+	const auto regs = Registers();
+	const auto base = Thin::MakeDispatchKey(regs, 7, 0x41, false, Thin::OperationKind::Direct);
+	const uint32_t sgprs_a[] {0x11u, 0x22u, 0x33u, 0x44u};
+	const uint32_t sgprs_b[] {0x11u, 0x22u, 0x35u, 0x44u};
+	const auto key_a = Thin::MakeBoundDispatchKey(base, sgprs_a);
+	const auto key_b = Thin::MakeBoundDispatchKey(base, sgprs_b);
+	const auto key_c = Thin::MakeBoundDispatchKey(base, std::span<const uint32_t> {sgprs_a, 3});
+	Check(key_a == Thin::MakeBoundDispatchKey(base, sgprs_a), "bound key is deterministic");
+	Check(Thin::BoundDispatchKeyHash {}(key_a) ==
+	          Thin::BoundDispatchKeyHash {}(Thin::MakeBoundDispatchKey(base, sgprs_a)),
+	      "bound key hash is deterministic");
+	Check(!(key_a == key_b) && !(key_a == key_c) && !(key_b == key_c),
+	      "bound key distinguishes SGPR values and counts");
+
+	auto eligible            = Ready();
+	eligible.push_layout     = false;
+	eligible.buffers         = true;
+	eligible.flattened_srt   = true;
+	eligible.images          = true;
+	eligible.samplers        = true;
+	eligible.specialization_reads      = true;
+	eligible.descriptor_specialization = true;
+	eligible.descriptor_mask = (uint64_t {1} << static_cast<uint32_t>(BindingKind::Buffers)) |
+	                           (uint64_t {1} << static_cast<uint32_t>(BindingKind::UniformBuffers)) |
+	                           (uint64_t {1} << static_cast<uint32_t>(BindingKind::FlattenedSrt)) |
+	                           (uint64_t {1} << static_cast<uint32_t>(BindingKind::Samplers)) |
+	                           (uint64_t {1} << IR::FirstImageBinding);
+	Check(Thin::CanServeBoundDispatch(eligible), "CPU buffer/SRT/image/sampler dispatch is bound-eligible");
+
+	const auto reject = [&](auto change, const char* what) {
+		auto copy = eligible;
+		change(copy);
+		Check(!Thin::CanServeBoundDispatch(copy), std::string("bound dispatch rejects ") + what);
+	};
+	reject([](auto& f) { f.pipeline_ready = false; }, "missing pipeline");
+	reject([](auto& f) { f.memory_access = true; }, "memory access");
+	reject([](auto& f) { f.gpu_flat_loads = true; }, "GPU flat loads");
+	reject([](auto& f) { f.image_tables = true; }, "image tables");
+	reject([](auto& f) { f.image_heap = true; }, "image heap");
+	reject([](auto& f) { f.indirect_args_on_cpu = true; }, "indirect args");
+	reject([](auto& f) { f.lds_storage = true; }, "LDS storage");
+	reject([](auto& f) { f.gds = true; }, "GDS");
+	reject([](auto& f) { f.ray_tracing = true; }, "ray tracing");
+	reject([](auto& f) { f.write_targets = true; }, "write targets");
+	reject([](auto& f) { f.uniform_fill = true; }, "uniform fill");
+	reject([](auto& f) { f.consumed_on_cpu = true; }, "CPU consumed");
+	reject([](auto& f) { f.ordered_append = true; }, "ordered append");
+	reject([](auto& f) { f.checked = true; }, "checks");
+	reject([](auto& f) { f.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::ShaderData); },
+	       "shader data");
+	reject([](auto& f) { f.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::MipStats); },
+	       "mip stats");
+	reject([](auto& f) { f.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::FaultBuffer); },
+	       "fault buffer");
+
+	const auto program = Program({.base = 0, .registers = {0, 1}, .threads = true, .buffers = 1, .start = 2});
+	std::vector<uint32_t> shader_data(program.bindings.ShaderDataDwords(), 0u);
+	shader_data[0] = 0xaaaa0001u;
+	shader_data[1] = 0xbbbb0002u;
+	shader_data[program.bindings.MemorySizeDword()] = 0x1040u;
+	Thin::BoundPushData push_plan;
+	Check(Thin::MakeBoundPushData(program, shader_data, push_plan), "bound push plan captures full shader data");
+	const uint32_t threads[3] {8u, 4u, 2u};
+	IR::PushData   patched;
+	Thin::PatchBoundPushThreads(push_plan, threads, patched);
+	const auto ref = ReferencePush(program, [&] {
+		auto copy = shader_data;
+		std::copy(std::begin(threads), std::end(threads), copy.begin() + program.bindings.dispatch_thread_dword);
+		return copy;
+	}());
+	Check(patched.dwords == ref.dwords, "bound push thread patching preserves buffer words and threads");
+
+	auto bad_shader_data = Program({.base = 0, .registers = {0}});
+	bad_shader_data.bindings.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(BindingKind::ShaderData);
+	std::vector<uint32_t> one_word {1u};
+	Check(!Thin::MakeBoundPushData(bad_shader_data, one_word, push_plan), "bound push rejects ShaderData buffer");
+	const auto bad_ray = Program({.base = 0, .registers = {0}, .ray_query = true});
+	std::vector<uint32_t> ray_words(bad_ray.bindings.ShaderDataDwords(), 0u);
+	Check(!Thin::MakeBoundPushData(bad_ray, ray_words, push_plan), "bound push rejects ray query dwords");
+	Check(!Thin::MakeBoundPushData(program, one_word, push_plan), "bound push checks shader data length");
+}
+
 }
 
 int main() {
@@ -508,6 +591,7 @@ int main() {
 	PushPacking();
 	Table();
 	Counting();
+	BoundDispatch();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u of %u checks FAILED\n", Name, g_failures, g_checks);
 		return 1;
