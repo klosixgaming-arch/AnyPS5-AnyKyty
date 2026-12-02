@@ -69,6 +69,8 @@ static thread_local bool              g_gpu_thread        = false;
 static thread_local GuestGpu*         g_executing_gpu     = nullptr;
 static thread_local bool              g_cp_thread         = false;
 static thread_local GuestGpu*         g_gpu_state         = nullptr;
+static thread_local bool              g_in_urgent_commands = false;
+static thread_local uint32_t          g_urgent_wait_depth  = 0;
 static std::atomic<uint32_t>          g_deferred_labels {0};
 
 #if defined(ANYPS5_KYTY)
@@ -374,13 +376,16 @@ void GuestGpu::PostUrgentCommand(Common::UniqueFunction<void>&& command, bool dr
 }
 
 void GuestGpu::RunUrgentCommands() {
-	if (m_urgent_pending.load(std::memory_order_acquire) == 0) {
+	if (g_in_urgent_commands || m_urgent_pending.load(std::memory_order_acquire) == 0) {
 		return;
 	}
+	struct Scope {
+		bool previous;
+		explicit Scope() noexcept : previous(std::exchange(g_in_urgent_commands, true)) {}
+		~Scope() noexcept { g_in_urgent_commands = previous; }
+	} scope;
 	std::vector<Common::UniqueFunction<void>> commands;
-	for (uint32_t pass = 0; pass < 8 && m_urgent_pending.load(std::memory_order_acquire) != 0; pass++) {
-		m_renderer.GetRenderExecutor().InvalidateRenderTargetMemo();
-		m_renderer.GetRenderExecutor().FlushDeferredDispatchBarrier();
+	for (uint32_t pass = 0; pass < 64 && m_urgent_pending.load(std::memory_order_acquire) != 0; pass++) {
 		commands.clear();
 		bool drain = false;
 		{
@@ -390,6 +395,8 @@ void GuestGpu::RunUrgentCommands() {
 			m_urgent_pending.store(0, std::memory_order_relaxed);
 		}
 		if (drain) {
+			m_renderer.GetRenderExecutor().InvalidateRenderTargetMemo();
+			m_renderer.GetRenderExecutor().FlushDeferredDispatchBarrier();
 			if (auto* copies = m_renderer.GetCommandScheduler().HostCopies(); copies != nullptr) {
 				copies->Drain();
 			}
@@ -650,6 +657,10 @@ void GuestGpu::ExecutionThread() {
 		if (sequence >= armed && m_notify_execution.compare_exchange_strong(
 		                             armed, UINT64_MAX, std::memory_order_acq_rel)) {
 			NotifyLabelProgress();
+		}
+		if (m_urgent_pending.load(std::memory_order_acquire) != 0) {
+			KYTY_FRAME_STAGE(Urgent);
+			RunUrgentCommands();
 		}
 		if ((sequence & 1023u) == 0) {
 			BufferCache::LogReadbackSummary();
@@ -4229,6 +4240,28 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 		NoteAbFlip();
 #endif
 	});
+}
+
+GuestGpu::UrgentWaitScope::UrgentWaitScope() noexcept {
+	if (g_executing_gpu != nullptr && !g_in_urgent_commands) {
+		++g_urgent_wait_depth;
+		m_active = true;
+	}
+}
+
+GuestGpu::UrgentWaitScope::~UrgentWaitScope() noexcept {
+	if (m_active) {
+		--g_urgent_wait_depth;
+	}
+}
+
+bool GuestGpu::CanRunUrgentWhileWaiting() noexcept {
+	return g_executing_gpu != nullptr && !g_in_urgent_commands && g_urgent_wait_depth != 0;
+}
+
+bool GuestGpu::HasUrgentCommandsPending() noexcept {
+	return g_executing_gpu != nullptr &&
+	       g_executing_gpu->m_urgent_pending.load(std::memory_order_acquire) != 0;
 }
 
 void GuestGpu::RunUrgentCommandsWhileWaiting() {

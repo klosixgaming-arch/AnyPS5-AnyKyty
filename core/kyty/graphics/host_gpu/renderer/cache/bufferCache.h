@@ -382,8 +382,10 @@ private:
 	                              uint64_t decoded_load_bytes, std::span<const vk::BufferCopy> copies,
 	                              bool follower, ReadbackBulkStore bulk_store = {0, 0}) const;
 	void RecordReadbackTraceState(ReadbackTrace& trace, uint64_t address, uint64_t size);
+	struct InFlightReadback;
 	template <bool async>
-	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr);
+	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr,
+	                                  const InFlightReadback* reserve_inflight = nullptr);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t ReadAheadSize(uint64_t vaddr, uint64_t size) const;
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
@@ -402,7 +404,7 @@ private:
 	uint64_t m_protect_jobs = 0;
 	[[nodiscard]] bool DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies, uint64_t total_size);
 	void CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vector<vk::BufferCopy>& copies,
-	                           uint64_t& total_size);
+	                           uint64_t& total_size, const InFlightReadback* reserve_inflight = nullptr);
 	struct ReadbackQueueRead;
 	[[nodiscard]] bool StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t pages_begin,
 	                                          uint64_t pages_end, ReadbackQueueRead& read, bool followers);
@@ -428,6 +430,7 @@ private:
 			                    m_wait_labels.lower_bound(vaddr + size));
 		}
 		if (m_trace_writers && size != 0) {
+			std::lock_guard lock(m_readback_state_mutex);
 			auto& [shader, immediate] = *m_trace_writers;
 			const bool from_shader = writer == HeapWriteSource::Shader;
 			(from_shader ? immediate : shader).Subtract(vaddr, size);
@@ -468,6 +471,7 @@ private:
 	Buffer                                            m_gds_buffer;
 	std::vector<uint32_t>                             m_residency_words;
 	Buffer                                            m_null_buffer;
+	mutable std::mutex                                m_readback_state_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
 	std::map<uint64_t, uint64_t> m_wait_labels;
 	struct TraceWriters {
@@ -558,6 +562,12 @@ private:
 		};
 		std::vector<Follower> followers;
 	};
+	void CompleteReadbackQueueRelease(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
+	                                  bool is_write, ReadbackQueueSlot* slot,
+	                                  ReadbackPublication::Ticket publication, uint64_t recorded,
+	                                  std::span<const ReadbackQueueRead::Follower> followers);
+	void CompleteMainQueueRelease(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
+	                              uint64_t tick, bool is_write);
 	struct MirrorLine {
 		uint32_t slot       = 0;
 		uint64_t tick       = 0;
