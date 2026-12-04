@@ -795,6 +795,58 @@ static void ReadDeferredSlotsWithoutGpuWrites(std::vector<uint32_t>& flat) {
 	deferred.resize(kept);
 }
 
+static bool HasFlattenedSrtBinding(const ShaderRecompiler::IR::CompiledShaderInfo& program) {
+	return program.bindings.descriptor_counts[static_cast<size_t>(
+	           ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
+}
+
+static std::vector<std::pair<uint64_t, uint32_t>> PartitionDeferredCpuSlots(const ShaderModule& module,
+                                                                            size_t              flat_size) {
+	auto&                                      deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+	std::vector<std::pair<uint64_t, uint32_t>> cpu_reads;
+	if (deferred.empty()) return cpu_reads;
+	const bool has_flat = HasFlattenedSrtBinding(module.info);
+	size_t     kept     = 0;
+	for (size_t i = 0; i < deferred.size(); ++i) {
+		const auto [address, slot] = deferred[i];
+		if (slot >= flat_size) continue;
+		if (!has_flat || FlatWordsReadOnCpu(module.info, slot, 1u)) {
+			cpu_reads.emplace_back(address, slot);
+		} else {
+			deferred[kept++] = deferred[i];
+		}
+	}
+	deferred.resize(kept);
+	return cpu_reads;
+}
+
+static void FinalizeDeferredFlatSlots(const ShaderModule&                     module,
+                                      ShaderRecompiler::IR::ResourceSnapshot& resources) {
+	resources.gpu_flat_loads.clear();
+	auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+	if (deferred.empty()) return;
+	const bool has_flat = HasFlattenedSrtBinding(module.info);
+	for (const auto& [address, slot]: deferred) {
+		if (slot >= resources.flattened_srt.size()) continue;
+		if (has_flat && !FlatWordsReadOnCpu(module.info, slot, 1u) &&
+		    Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(uint32_t))) {
+			if (!resources.gpu_flat_loads.empty()) {
+				auto& back = resources.gpu_flat_loads.back();
+				if (back.address + back.count * sizeof(uint32_t) == address && back.slot + back.count == slot) {
+					++back.count;
+					continue;
+				}
+			}
+			resources.gpu_flat_loads.push_back({address, slot, 1u});
+		} else {
+			uint32_t value = 0;
+			ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+			resources.flattened_srt[slot] = value;
+		}
+	}
+	deferred.clear();
+}
+
 static bool InSelfSizedHeader(const ShaderRecompiler::IR::CompiledShaderInfo& program,
                               const ShaderRecompiler::IR::ResourceSnapshot& snapshot, uint64_t address, uint64_t bytes) {
 	const auto& user = snapshot.user_data;
@@ -840,8 +892,9 @@ void GuestReadLog::NoteAroundLoads(std::span<uint64_t> addresses) {
 	}
 }
 
-void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot> resources, bool gpu_copies_allowed,
-                                    const ShaderRecompiler::IR::CompiledShaderInfo* program) const {
+void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot>                resources,
+                                    bool                                                             gpu_copies_allowed,
+                                    std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const> programs) const {
 	m_deferred_gpu_words = 0;
 #else
 void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot> resources,
@@ -857,9 +910,13 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 			continue;
 		}
 #if defined(ANYPS5_KYTY)
+		const ShaderRecompiler::IR::CompiledShaderInfo* stage_program =
+		    load.stage < programs.size() ? programs[load.stage] : nullptr;
 		const bool gpu_copies =
-		    gpu_copies_allowed && ((!load.deferred && !load.unread) ||
-		                           (program != nullptr && !FlatWordsReadOnCpu(*program, load.slot, load.count)));
+		    gpu_copies_allowed &&
+		    ((!load.deferred && !load.unread) ||
+		     (stage_program != nullptr && HasFlattenedSrtBinding(*stage_program) &&
+		      !FlatWordsReadOnCpu(*stage_program, load.slot, load.count)));
 #endif
 		const auto page_index = load.address >> 12u;
 		auto&      page       = checked[page_index % checked.size()];
@@ -872,7 +929,8 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 		auto*      values = resources[load.stage].flattened_srt.data() + load.slot;
 		const auto bytes  = load.count * sizeof(uint32_t);
 #if defined(ANYPS5_KYTY)
-		const bool header = program != nullptr && InSelfSizedHeader(*program, resources[load.stage], load.address, bytes);
+		const bool header =
+		    stage_program != nullptr && InSelfSizedHeader(*stage_program, resources[load.stage], load.address, bytes);
 #else
 		const bool header = false;
 #endif
@@ -1931,11 +1989,17 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		runtime.workgroup_counts      = input_info.workgroup_counts;
 		runtime.indirect_args_address = input_info.indirect_args_address;
-#if defined(ANYPS5_KYTY)
-		runtime.defer_flat_loads = true;
-		ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
-#endif
 	}
+#if defined(ANYPS5_KYTY)
+	runtime.defer_flat_loads = true;
+	struct DeferredSlotsGuard {
+		~DeferredSlotsGuard() {
+			ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+		}
+	};
+	ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+	const DeferredSlotsGuard deferred_slots_guard;
+#endif
 	runtime.runtime_stride = RuntimeStride(options.stage, params.hash);
 	runtime.runtime_compute_buffer_addresses = options.stage == ShaderType::Compute;
 	const ShaderKeySwitches switches {.lane_pairs       = m_lane_pairs,
@@ -1950,12 +2014,21 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (found != m_program_cache.end()) {
 				auto& program = found->second;
 				const auto* module = program.GenericModule(push_data_cursor);
+#if defined(ANYPS5_KYTY)
+				ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+#endif
 				if (module && ShaderRecompiler::IR::MaterializeGenericGraphics(*program.resource_plan, runtime,
 				        program.resources, program.specialization, module->specialization)) {
+#if defined(ANYPS5_KYTY)
+					FinalizeDeferredFlatSlots(*module, program.resources);
+#endif
 					input_info.stage = {.module = module, .resources = &program.resources};
 					module->info.bindings.AdvancePushData(push_data_cursor);
 					return module;
 				}
+#if defined(ANYPS5_KYTY)
+				ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+#endif
 #if defined(ANYPS5_KYTY)
 				if (module != nullptr) {
 					const auto refusal = ShaderRecompiler::IR::TakeGenericGraphicsRefusal();
@@ -1990,36 +2063,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	auto entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
 #if defined(ANYPS5_KYTY)
-		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-			auto& resources = entry->second.resources;
-			resources.gpu_flat_loads.clear();
-			auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
-			if (!deferred.empty()) {
-				const bool has_flat =
-				    module.info.bindings.descriptor_counts[static_cast<size_t>(
-				        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
-				for (const auto& [address, slot]: deferred) {
-					if (slot >= resources.flattened_srt.size()) continue;
-					if (has_flat && !FlatWordsReadOnCpu(module.info, slot, 1u) &&
-					    Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(uint32_t))) {
-						if (!resources.gpu_flat_loads.empty()) {
-							auto& back = resources.gpu_flat_loads.back();
-							if (back.address + back.count * sizeof(uint32_t) == address &&
-							    back.slot + back.count == slot) {
-								++back.count;
-								continue;
-							}
-						}
-						resources.gpu_flat_loads.push_back({address, slot, 1u});
-					} else {
-						uint32_t value = 0;
-						ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
-						resources.flattened_srt[slot] = value;
-					}
-				}
-				deferred.clear();
-			}
-		}
+		FinalizeDeferredFlatSlots(module, entry->second.resources);
 #endif
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data_cursor);
@@ -2035,10 +2079,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (found == m_program_cache.end()) return nullptr;
 			auto&       program = found->second;
 			const auto* module  = program.GenericModule(push_data_cursor);
+			auto saved_deferred = std::move(ShaderRecompiler::IR::SrtDeferredSlotsOfThread());
+			ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
 			if (module == nullptr || !ShaderRecompiler::IR::MaterializeGenericGraphics(*program.resource_plan, runtime,
 			                                                                           program.resources, program.specialization,
-			                                                                           module->specialization))
+			                                                                           module->specialization)) {
+				ShaderRecompiler::IR::SrtDeferredSlotsOfThread() = std::move(saved_deferred);
 				return nullptr;
+			}
+			FinalizeDeferredFlatSlots(*module, program.resources);
 			input_info.stage = {.module = module, .resources = &program.resources};
 			module->info.bindings.AdvancePushData(push_data_cursor);
 			return module;
@@ -2091,6 +2140,20 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		ShaderModule* module = nullptr;
 #if defined(ANYPS5_KYTY)
+		const auto drain_unlocked_cpu = [&](const ShaderModule& current_module, Program& program,
+		                                    ProgramKey key) KYTY_REQUIRES(m_program_lock) {
+			const auto cpu_reads = PartitionDeferredCpuSlots(current_module, program.resources.flattened_srt.size());
+			if (cpu_reads.empty()) return false;
+			UnlockPrograms();
+			for (const auto& [address, slot]: cpu_reads) {
+				uint32_t value = 0;
+				ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+				program.resources.flattened_srt[slot] = value;
+			}
+			LockPrograms();
+			entry = m_program_cache.find(key);
+			return true;
+		};
 		bool specialized = false;
 		if (t_execute_unlocked) {
 			const auto& key          = entry->first;
@@ -2108,11 +2171,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				materialized       = !source_changed && !cached.call_source->refresh_failed;
 			}
 			if (materialized) {
+				ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
 				failed = !ShaderRecompiler::IR::MaterializeResources(*cached.resource_plan, runtime, cached.resources,
 				                                                     cached.specialization);
-				if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-					if (!failed) ReadDeferredSlotsWithoutGpuWrites(cached.resources.flattened_srt);
-				}
+				if (!failed) ReadDeferredSlotsWithoutGpuWrites(cached.resources.flattened_srt);
 			}
 			LockPrograms();
 			entry = m_program_cache.find(key);
@@ -2129,37 +2191,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (materialized && !failed) {
 				module = cached.call_source ? cached.MatchModule<true>(push_data_cursor)
 				                            : cached.MatchModule<false>(push_data_cursor);
-				if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-					auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
-					if (module != nullptr && !deferred.empty()) {
-						const bool has_flat =
-						    module->info.bindings.descriptor_counts[static_cast<size_t>(
-						        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
-						std::vector<std::pair<uint64_t, uint32_t>> cpu_reads;
-						size_t                                     kept = 0;
-						for (size_t i = 0; i < deferred.size(); ++i) {
-							const auto [address, slot] = deferred[i];
-							if (slot >= cached.resources.flattened_srt.size()) continue;
-							if (!has_flat || FlatWordsReadOnCpu(module->info, slot, 1u)) {
-								cpu_reads.emplace_back(address, slot);
-							} else {
-								deferred[kept++] = deferred[i];
-							}
-						}
-						deferred.resize(kept);
-						if (!cpu_reads.empty()) {
-							UnlockPrograms();
-							for (const auto& [address, slot]: cpu_reads) {
-								uint32_t value = 0;
-								ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
-								cached.resources.flattened_srt[slot] = value;
-							}
-							LockPrograms();
-							entry = m_program_cache.find(key);
-							module = cached.call_source ? cached.MatchModule<true>(push_data_cursor)
-							                            : cached.MatchModule<false>(push_data_cursor);
-						}
-					}
+				if (module != nullptr && drain_unlocked_cpu(*module, cached, key)) {
+					if (entry == m_program_cache.end()) return nullptr;
+					module = entry->second.call_source ? entry->second.MatchModule<true>(push_data_cursor)
+					                                   : entry->second.MatchModule<false>(push_data_cursor);
 				}
 				specialized = true;
 			}
@@ -2184,11 +2219,19 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			} else if (!source_changed) {
 				cached.PublishAheadCallSnapshot();
 			}
-			if (!source_changed) module = cached.FindModule<true>(runtime, push_data_cursor, failed);
+			if (!source_changed) {
+#if defined(ANYPS5_KYTY)
+				ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+#endif
+				module = cached.FindModule<true>(runtime, push_data_cursor, failed);
+			}
 #if defined(ANYPS5_KYTY)
 			specialized = !source_changed;
 #endif
 		} else {
+#if defined(ANYPS5_KYTY)
+			ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+#endif
 			module = cached.FindModule<false>(runtime, push_data_cursor, failed);
 #if defined(ANYPS5_KYTY)
 			specialized = true;
@@ -2207,33 +2250,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
 			if (generic && (module == nullptr || !ComputePipelineReady(*module))) {
 				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, module)) {
-					auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
-					if (t_execute_unlocked && !deferred.empty()) {
-						const bool has_flat =
-						    served->info.bindings.descriptor_counts[static_cast<size_t>(
-						        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
-						std::vector<std::pair<uint64_t, uint32_t>> cpu_reads;
-						size_t                                     kept = 0;
-						for (size_t i = 0; i < deferred.size(); ++i) {
-							const auto [address, slot] = deferred[i];
-							if (slot >= cached.resources.flattened_srt.size()) continue;
-							if (!has_flat || FlatWordsReadOnCpu(served->info, slot, 1u)) {
-								cpu_reads.emplace_back(address, slot);
-							} else {
-								deferred[kept++] = deferred[i];
-							}
-						}
-						deferred.resize(kept);
-						if (!cpu_reads.empty()) {
-							const auto key = entry->first;
-							UnlockPrograms();
-							for (const auto& [address, slot]: cpu_reads) {
-								uint32_t value = 0;
-								ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
-								cached.resources.flattened_srt[slot] = value;
-							}
-							LockPrograms();
-							entry        = m_program_cache.find(key);
+					if (t_execute_unlocked) {
+						const auto key = entry->first;
+						if (drain_unlocked_cpu(*served, cached, key)) {
+							if (entry == m_program_cache.end()) return nullptr;
 							m_lookup_key = key;
 						}
 					}
@@ -2418,11 +2438,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 						extracted_plan.emplace(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
 					}
 					if (!had_entry) {
+#if defined(ANYPS5_KYTY)
+						ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+#endif
 						mat_ok = ShaderRecompiler::IR::MaterializeResources(*extracted_plan, runtime, mat_resources,
 						                                                    mat_specialization);
-						if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-							if (mat_ok) ReadDeferredSlotsWithoutGpuWrites(mat_resources.flattened_srt);
-						}
+#if defined(ANYPS5_KYTY)
+						if (mat_ok) ReadDeferredSlotsWithoutGpuWrites(mat_resources.flattened_srt);
+#endif
 					}
 				}
 			}
@@ -2481,6 +2504,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 		} else if (source_changed) {
 			entry->second.UseLinkedPlan(std::move(*extracted_plan));
+#if defined(ANYPS5_KYTY)
+			ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+#endif
 			if (const auto* module = entry->second.FindModule<true>(runtime, push_data_cursor, failed)) {
 				return bind(*module);
 			}
@@ -3862,6 +3888,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	}
 	if (generic) {
 		input_info.stage = {.module = generic, .resources = &resources};
+#if defined(ANYPS5_KYTY)
+		ahead.stage_infos[stage_index] = &generic->info;
+#endif
 		generic->info.bindings.AdvancePushData(push_data_cursor);
 		return generic;
 	}
@@ -3939,6 +3968,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	}
 	last = static_cast<size_t>(module - modules.begin());
 	input_info.stage = {.module = &*module, .resources = &resources};
+#if defined(ANYPS5_KYTY)
+	ahead.stage_infos[stage_index] = &module->info;
+#endif
 	module->info.bindings.AdvancePushData(push_data_cursor);
 	return &*module;
 }

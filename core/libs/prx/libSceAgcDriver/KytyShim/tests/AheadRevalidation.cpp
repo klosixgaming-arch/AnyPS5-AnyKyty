@@ -544,6 +544,70 @@ void DeferredHeapAcquisition() {
 	      "null all-zero T# in deferred heap list remains all zeroes after refresh");
 }
 
+void MultiStageGraphicsFlatLoadRevalidation() {
+	struct alignas(64) Blob {
+		std::array<uint32_t, 0x100 / 4> header {};
+	};
+	static Blob blob_ps;
+	static Blob blob_vs;
+	blob_ps.header[0x60 / 4] = 10u;
+	blob_ps.header[0x80 / 4] = 20u;
+	blob_vs.header[0x60 / 4] = 30u;
+	const auto base_ps = reinterpret_cast<uint64_t>(&blob_ps);
+	const auto base_vs = reinterpret_cast<uint64_t>(&blob_vs);
+
+	IR::CompiledShaderInfo info_ps;
+	info_ps.user_data_base = 0u;
+	info_ps.bindings.descriptor_counts[static_cast<size_t>(IR::DescriptorBindingKind::FlattenedSrt)] = 1u;
+	info_ps.info.self_sized_buffers.push_back({.base_low_register = 0u, .base_high_register = 1u, .written = false});
+	info_ps.info.address_bases.push_back({1u, 2u});
+
+	IR::CompiledShaderInfo info_vs;
+	info_vs.user_data_base = 0u;
+	info_vs.info.self_sized_buffers.push_back({.base_low_register = 0u, .base_high_register = 1u, .written = false});
+
+	Libs::Graphics::ProgramResolution res;
+	res.Reset();
+	res.stages         = 2u;
+	res.stage_infos[0] = &info_ps;
+	res.stage_infos[1] = &info_vs;
+	res.resources[0].user_data     = {static_cast<uint32_t>(base_ps), static_cast<uint32_t>(base_ps >> 32u)};
+	res.resources[0].flattened_srt = {0u, 0u};
+	res.resources[1].user_data     = {static_cast<uint32_t>(base_vs), static_cast<uint32_t>(base_vs >> 32u)};
+	res.resources[1].flattened_srt = {0u};
+
+	res.reads.SetStage(0u);
+	res.reads.RecordLoad(base_ps + 0x60, 10u, 0u);
+	res.reads.RecordLoad(base_ps + 0x80, 20u, 1u);
+	std::array<uint64_t, 2> ps_deferred {base_ps + 0x60, base_ps + 0x80};
+	res.reads.NoteDeferredLoads(ps_deferred);
+
+	res.reads.SetStage(1u);
+	res.reads.RecordLoad(base_vs + 0x60, 30u, 0u);
+	std::array<uint64_t, 1> vs_deferred {base_vs + 0x60};
+	res.reads.NoteDeferredLoads(vs_deferred);
+
+	blob_ps.header[0x60 / 4] = 42u;
+	blob_ps.header[0x80 / 4] = 77u;
+	blob_vs.header[0x60 / 4] = 99u;
+
+	Check(res.Revalidate(true), "multi-stage graphics revalidation succeeds");
+	Check(res.resources[0].gpu_flat_loads.size() == 1u &&
+	          res.resources[0].gpu_flat_loads[0].address == base_ps + 0x60 &&
+	          res.resources[0].gpu_flat_loads[0].slot == 0u && res.resources[0].gpu_flat_loads[0].count == 1u,
+	      "stage with FlattenedSrt binding defers non-CPU flat word in self-sized header");
+	Check(res.resources[0].flattened_srt[1] == 77u && res.reads.DeferredGpuWords() == 1u,
+	      "CPU-read address_base flat word updates on CPU and DeferredGpuWords counts only GPU-copied slots");
+	Check(res.resources[1].gpu_flat_loads.empty() && res.resources[1].flattened_srt[0] == 99u,
+	      "stage without FlattenedSrt binding stays on CPU even inside self-sized header");
+
+	blob_ps.header[0x60 / 4] = 55u;
+	Check(res.Revalidate(false), "multi-stage graphics revalidation without gpu_flat_loads succeeds");
+	Check(res.resources[0].gpu_flat_loads.empty() && res.resources[0].flattened_srt[0] == 55u &&
+	          res.reads.DeferredGpuWords() == 0u,
+	      "disabling gpu_flat_loads refreshes all slots on CPU");
+}
+
 }
 
 extern "C" int RunKytyAheadRevalidationTest() {
@@ -556,6 +620,7 @@ extern "C" int RunKytyAheadRevalidationTest() {
 	AroundAddressOutsideReads();
 	SelfSizedHeaderWords();
 	DeferredHeapAcquisition();
+	MultiStageGraphicsFlatLoadRevalidation();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_ahead_revalidation: %d failures\n", g_failures);
 		return 1;

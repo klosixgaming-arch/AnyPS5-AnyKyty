@@ -678,7 +678,7 @@ bool RenderExecutor::RevalidateAhead(ResolvedDraw& resolved, bool dispatch) {
 	const auto begin   = sampled ? Common::SteadyNs() : 0;
 #if defined(ANYPS5_KYTY)
 	const bool valid = dispatch ? resolved.programs.Revalidate(true, &resolved.compute_module->info)
-	                            : resolved.programs.Revalidate();
+	                            : resolved.programs.Revalidate(true);
 #else
 	const bool valid = dispatch ? resolved.programs.Revalidate(true) : resolved.programs.Revalidate();
 #endif
@@ -1003,7 +1003,9 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 	m_ahead_taken = m_ahead_taken || m_ahead_present;
 #if defined(ANYPS5_KYTY)
 	if (shaders_resolved) {
-		if (const auto words = resolved->programs.reads.DeferredWords(); words != 0) NoteFlatDefer(words, 0);
+		if (const auto words = resolved->programs.reads.DeferredWords(); words != 0) {
+			NoteFlatDefer(words, resolved->programs.reads.DeferredGpuWords());
+		}
 	}
 #endif
 	m_draw_resource_key =

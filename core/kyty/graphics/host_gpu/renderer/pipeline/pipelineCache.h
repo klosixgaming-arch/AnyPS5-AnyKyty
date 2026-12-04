@@ -124,8 +124,17 @@ public:
 	                            std::span<const ShaderRecompiler::IR::ResourcePlan* const> plans,
 	                            std::span<std::vector<DeferredHeapRequest>>                heap_requests = {}) const;
 #if defined(ANYPS5_KYTY)
-	void RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot> resources, bool gpu_copies = false,
-	                      const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr) const;
+	void RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot>                resources,
+	                      bool                                                             gpu_copies = false,
+	                      std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const> programs   = {}) const;
+	void RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot> resources, bool gpu_copies,
+	                      const ShaderRecompiler::IR::CompiledShaderInfo* program) const {
+		const std::array<const ShaderRecompiler::IR::CompiledShaderInfo*, 1> single {program};
+		RefreshFlatLoads(
+		    resources, gpu_copies,
+		    program != nullptr ? std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const>(single)
+		                       : std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const> {});
+	}
 	void                   NoteDeferredLoads(std::span<uint64_t> addresses);
 	[[nodiscard]] uint32_t DeferredWords() const { return m_deferred_words; }
 	[[nodiscard]] uint32_t DeferredGpuWords() const { return m_deferred_gpu_words; }
@@ -222,6 +231,9 @@ struct ProgramResolution {
 	std::array<ShaderRecompiler::IR::ResourceSpecialization, MaxStages> specializations;
 	std::array<const ShaderRecompiler::IR::ResourcePlan*, MaxStages>    plans {};
 	std::array<std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan>, MaxStages> held_plans {};
+#if defined(ANYPS5_KYTY)
+	std::array<const ShaderRecompiler::IR::CompiledShaderInfo*, MaxStages> stage_infos {};
+#endif
 	GuestReadLog                                                        reads;
 	std::array<std::vector<DeferredHeapRequest>, MaxStages>             heap_requests;
 	uint32_t                                                            stages = 0;
@@ -233,6 +245,9 @@ struct ProgramResolution {
 		for (auto& requests: heap_requests) requests.clear();
 		for (auto& plan: held_plans) plan.reset();
 		plans.fill(nullptr);
+#if defined(ANYPS5_KYTY)
+		stage_infos.fill(nullptr);
+#endif
 		stages          = 0;
 		refreshed_words = false;
 	}
@@ -246,7 +261,12 @@ struct ProgramResolution {
 		refreshed_words = reads.HasDescriptorRefresh();
 		reads.RefreshDescriptorWords(std::span(resources).first(stages), std::span(plans).first(stages),
 		                             std::span(heap_requests).first(stages));
-		reads.RefreshFlatLoads(std::span(resources).first(stages), gpu_flat_loads, program);
+		if (program != nullptr) {
+			reads.RefreshFlatLoads(std::span(resources).first(stages), gpu_flat_loads, program);
+		} else {
+			reads.RefreshFlatLoads(std::span(resources).first(stages), gpu_flat_loads,
+			                       std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const>(stage_infos).first(stages));
+		}
 		return true;
 	}
 #else
