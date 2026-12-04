@@ -110,6 +110,9 @@ struct ImageHeapTestAccess {
 	static uint64_t TransitBarriers(const ImageHeap& heap) {
 		return heap.m_cost_total.transit_barriers + heap.m_cost.transit_barriers;
 	}
+	static uint64_t ListBarriers(const ImageHeap& heap) {
+		return heap.m_cost_total.list_barriers + heap.m_cost.list_barriers;
+	}
 	static size_t   ActiveDcc(const ImageHeap& heap) { return heap.m_dcc_active.size(); }
 	static uint64_t Declines(const ImageHeap& heap) {
 		uint64_t count = 0;
@@ -121,6 +124,11 @@ struct ImageHeapTestAccess {
 		return limit - std::min(limit, Occupied(heap));
 	}
 	static size_t ViewBytes() { return sizeof(ImageHeap::View); }
+
+	static void MarkStaleAndRepoint(ImageHeap& heap, uint32_t slot) {
+		heap.Mark(slot, ImageHeap::State::Stale);
+		heap.Repoint();
+	}
 
 	static uint32_t LiveSlot(const ImageHeap& heap, const ShaderRecompiler::IR::DescriptorValue& value) {
 		for (const auto& [key, slot]: heap.m_index) {
@@ -140,6 +148,17 @@ struct ImageHeapTestAccess {
 	static const Buffer* ListBuffer(const ImageHeap& heap, const void* owner) {
 		const auto list = heap.m_lists.find({owner, 0u});
 		return list == heap.m_lists.end() ? nullptr : list->second.buffer.get();
+	}
+
+	static uint32_t ListStreamWord(const ImageHeap& heap, const void* owner, size_t slot) {
+		const auto list = heap.m_lists.find({owner, 0u});
+		if (list == heap.m_lists.end() || !list->second.streamed || list->second.stream_mapped == nullptr ||
+		    slot >= list->second.slots.size()) {
+			return UINT32_MAX;
+		}
+		uint32_t word = 0;
+		std::memcpy(&word, list->second.stream_mapped + slot * sizeof(uint32_t), sizeof(word));
+		return word;
 	}
 
 	static const Buffer* ViewBuffer(const ImageHeap& heap, const ShaderRecompiler::IR::ImageHeapRequest& request) {
@@ -644,6 +663,70 @@ void CheckHeapListEviction(GraphicContext& graphics, uint64_t address) {
 	uint32_t last_slot = UINT32_MAX;
 	std::memcpy(&last_slot, readback.Mapped().data(), sizeof(last_slot));
 	Check(expected != 0u && last_slot == expected, "the evicted buffer remains valid for a recorded GPU read");
+	graphics.device.destroyPipelineLayout(layout.value);
+}
+
+void CheckHeapSmallListStreaming(GraphicContext& graphics, uint64_t address) {
+	RenderContext renderer(graphics);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	const auto empty    = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "small list stream: create empty descriptor set layout");
+		scheduler.Finish();
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "small list stream: create pipeline layout");
+		scheduler.Finish();
+		return;
+	}
+	IR::ImageResource root;
+	root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const std::array<IR::DescriptorValue, 2> set_a {HeapTexture(address + 0x4000u), HeapTexture(address + 0x8000u)};
+	const std::array<IR::DescriptorValue, 2> set_b {HeapTexture(address + 0xc000u), HeapTexture(address + 0x10000u)};
+	uint8_t                                  owner = 0;
+	vk::DeviceAddress                        prev_addr = 0;
+	for (uint32_t draw = 0; draw < 16u; ++draw) {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		const auto& values = (draw & 1u) == 0u ? set_a : set_b;
+		const bool admitted = heap.AcquireList({.owner = &owner, .root = &root, .values = values}, view);
+		Check(admitted && view.slots != 0 && view.slot_count == 3u,
+		      "small list stream: non-table small list returns a valid device address");
+		Check(ImageHeapTestAccess::ListBuffer(heap, &owner) == nullptr,
+		      "small list stream: non-table small list does not allocate a persistent DeviceLocal buffer");
+		Check(view.slots != prev_addr, "small list stream: each draw allocates a fresh streamed slice");
+		prev_addr = view.slots;
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+	}
+	Check(ImageHeapTestAccess::ListBarriers(heap) == 0u,
+	      "small list stream: changing small non-table lists across 16 draws emits zero list barriers");
+
+	IR::ImageHeapView repoint_view;
+	heap.BeginDraw();
+	Check(heap.AcquireList({.owner = &owner, .root = &root, .values = set_a}, repoint_view),
+	      "small list stream: reacquire small list before repoint");
+	const auto old_word = ImageHeapTestAccess::ListStreamWord(heap, &owner, 1u);
+	Check(old_word != 0u && old_word != UINT32_MAX,
+	      "small list stream: initial streamed slot word is populated");
+	ImageHeapTestAccess::MarkStaleAndRepoint(heap, old_word & ((1u << IR::ImageHeapKindShift) - 1u));
+	heap.Rebind(executor);
+	heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+	const auto new_word = ImageHeapTestAccess::ListStreamWord(heap, &owner, 1u);
+	Check(new_word != old_word && new_word != 0u && new_word != UINT32_MAX,
+	      "small list stream: Commit patches repointed slot into the streamed slice");
+	Check(ImageHeapTestAccess::ListBarriers(heap) == 0u,
+	      "small list stream: repoint patch commits with zero list barriers");
+	scheduler.Finish();
 	graphics.device.destroyPipelineLayout(layout.value);
 }
 
@@ -1875,6 +1958,7 @@ int HeapReplay(bool discovery, bool verify = false) {
 		CheckHeapExhaustion(gpu.graphics, address, bytes);
 		CheckHeapReserve(gpu.graphics, address, bytes);
 		CheckHeapListEviction(gpu.graphics, address);
+		CheckHeapSmallListStreaming(gpu.graphics, address);
 		CheckHeapProfileDedup(gpu.graphics, address, bytes);
 	}
 	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");

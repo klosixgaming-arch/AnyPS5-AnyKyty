@@ -28,6 +28,7 @@ class CommandBuffer;
 struct GraphicContext;
 class RenderContext;
 class RenderExecutor;
+class StreamBuffer;
 struct ImageHeapTestAccess;
 
 class ImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
@@ -341,10 +342,16 @@ private:
 		std::vector<uint32_t>   slots;
 		std::vector<uint32_t>   uses;
 		std::unique_ptr<Buffer> buffer;
-		size_t                  dirty_begin = 0;
-		size_t                  dirty_end   = 0;
-		size_t                  order       = 0;
-		uint64_t                draw        = 0;
+		uint8_t*                stream_mapped = nullptr;
+		uint64_t                stream_offset = 0;
+		uint64_t                stream_size   = 0;
+		uint64_t                stream_tick   = 0;
+		vk::DeviceAddress       stream_addr   = 0;
+		size_t                  dirty_begin   = 0;
+		size_t                  dirty_end     = 0;
+		size_t                  order         = 0;
+		uint64_t                draw          = 0;
+		bool                    streamed      = false;
 	};
 
 	struct ListCopy {
@@ -620,6 +627,7 @@ private:
 	std::vector<uint8_t>                                                m_bytes;
 	std::deque<Ring>                                                    m_rings;
 	std::vector<std::unique_ptr<Buffer>>                                m_free_rings;
+	std::unique_ptr<StreamBuffer>                                       m_list_stream;
 	std::unique_ptr<Buffer>                                             m_buckets;
 	std::unique_ptr<Buffer>                                             m_used;
 	std::unique_ptr<Buffer>                                             m_null_slots;

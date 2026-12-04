@@ -55,6 +55,8 @@ constexpr size_t   MaxGpuRuns               = 64;
 constexpr size_t   MaxFoundRanges           = 64;
 constexpr uint32_t ReportFrames             = 300;
 constexpr uint64_t CompareBytes             = 32;
+constexpr size_t   MaxStreamListBytes       = 4096u;
+constexpr uint64_t ListStreamBytes          = 4ull * 1024ull * 1024ull;
 constexpr size_t   MaxReadbacks             = 4;
 constexpr uint32_t UnreadMs                 = 60'000;
 constexpr uint32_t ParkCheckMs              = 1'000;
@@ -1095,17 +1097,51 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	held.dirty_end   = std::min(held.dirty_end, slots);
 	held.dirty_begin = std::min(held.dirty_begin, held.dirty_end);
 	for (size_t slot = 0; slot < m_scratch.size(); ++slot) Assign(held, slot, m_scratch[slot]);
-	if (held.buffer == nullptr || slots * sizeof(uint32_t) > held.buffer->Size()) {
-		if (held.buffer != nullptr && scheduler.Active()) {
-			scheduler.DeferOperation([buffer = std::move(held.buffer)] {});
+	const uint64_t list_bytes  = slots * sizeof(uint32_t);
+	const bool     stream_list = table == nullptr && list_bytes <= MaxStreamListBytes;
+	if (stream_list) {
+		if (held.buffer != nullptr) {
+			if (scheduler.Active()) {
+				scheduler.DeferOperation([buffer = std::move(held.buffer)] {});
+			} else {
+				held.buffer.reset();
+			}
 		}
-		held.buffer = SlotBuffer(m_context, (slots - 1u) * sizeof(uint32_t));
-		Widen(held.dirty_begin, held.dirty_end, 0u, slots);
+		if (!m_list_stream) {
+			m_list_stream = std::make_unique<StreamBuffer>(
+			    m_context.GetGraphics(), scheduler, MemoryUsage::Stream, ListStreamBytes, MemoryTelemetry::Kind::Upload);
+		}
+		const auto [mapped, offset] = m_list_stream->Map(list_bytes, 16);
+		EXIT_IF(mapped == nullptr);
+		const auto flush_size = m_list_stream->LastMappedSize();
+		std::memcpy(mapped, held.slots.data(), list_bytes);
+		m_list_stream->Commit();
+		held.streamed      = true;
+		held.stream_mapped = mapped;
+		held.stream_offset = offset;
+		held.stream_size   = flush_size;
+		held.stream_tick   = scheduler.CurrentTick();
+		held.stream_addr   = m_list_stream->BufferDeviceAddress() + offset;
+		held.dirty_begin   = held.dirty_end = 0;
+	} else {
+		held.streamed      = false;
+		held.stream_mapped = nullptr;
+		held.stream_offset = 0;
+		held.stream_size   = 0;
+		held.stream_tick   = 0;
+		held.stream_addr   = 0;
+		if (held.buffer == nullptr || list_bytes > held.buffer->Size()) {
+			if (held.buffer != nullptr && scheduler.Active()) {
+				scheduler.DeferOperation([buffer = std::move(held.buffer)] {});
+			}
+			held.buffer = SlotBuffer(m_context, (slots - 1u) * sizeof(uint32_t));
+			Widen(held.dirty_begin, held.dirty_end, 0u, slots);
+		}
 	}
 	if (std::ranges::find(m_active_lists, &held) == m_active_lists.end()) {
 		m_active_lists.push_back(&held);
 	}
-	result = {.slots      = held.buffer->BufferDeviceAddress(),
+	result = {.slots      = stream_list ? held.stream_addr : held.buffer->BufferDeviceAddress(),
 	          .slot_count = static_cast<uint32_t>(slots - 1u),
 	          .kinds      = shape.kinds};
 	if (unparked) Repoint();
@@ -1143,7 +1179,21 @@ void ImageHeap::Unlink(List& list, size_t slot, uint32_t entry) {
 
 void ImageHeap::UploadLists(CommandBuffer& buffer) {
 	m_list_copies.clear();
+	const auto current_tick       = m_context.GetCommandScheduler().CurrentTick();
+	bool       refresh_stream_watch = false;
 	for (auto* list: m_active_lists) {
+		if (list->streamed) {
+			if (list->stream_tick != current_tick) {
+				refresh_stream_watch = true;
+				list->stream_tick    = current_tick;
+			}
+			if (list->dirty_begin != list->dirty_end) {
+				std::memcpy(list->stream_mapped, list->slots.data(), list->slots.size() * sizeof(uint32_t));
+				m_list_stream->Flush(list->stream_offset, list->stream_size);
+				list->dirty_begin = list->dirty_end = 0;
+			}
+			continue;
+		}
 		if (list->dirty_begin == list->dirty_end) continue;
 		const auto words = std::span(list->slots).subspan(list->dirty_begin, list->dirty_end - list->dirty_begin);
 		const auto [source, offset] = m_context.GetBufferCache().UploadHeapData(
@@ -1155,14 +1205,20 @@ void ImageHeap::UploadLists(CommandBuffer& buffer) {
 		                         .copy        = {offset, list->dirty_begin * sizeof(uint32_t), words.size_bytes()}});
 		list->dirty_begin = list->dirty_end = 0;
 	}
+	if (refresh_stream_watch && m_list_stream) m_list_stream->RefreshWatch();
 	if (m_list_copies.empty()) return;
 	buffer.EndRendering();
 	const auto native = buffer.Handle();
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess, vk::PipelineStageFlagBits::eTransfer,
+	auto       shader_stages = vk::PipelineStageFlagBits::eAllGraphics | vk::PipelineStageFlagBits::eComputeShader;
+	if (m_context.GetGraphics().native_ray_tracing_enabled) {
+		shader_stages |= vk::PipelineStageFlagBits::eRayTracingShaderKHR;
+	}
+	GlobalBarrier(native, shader_stages | vk::PipelineStageFlagBits::eTransfer,
+	              vk::AccessFlagBits::eTransferWrite, vk::PipelineStageFlagBits::eTransfer,
 	              vk::AccessFlagBits::eTransferWrite);
 	for (const auto& upload: m_list_copies) native.copyBuffer(upload.source, upload.destination, 1, &upload.copy);
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
-	              vk::PipelineStageFlagBits::eAllCommands, AnyAccess);
+	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite, shader_stages,
+	              vk::AccessFlagBits::eShaderRead);
 }
 
 void ImageHeap::Release(uint32_t entry) {

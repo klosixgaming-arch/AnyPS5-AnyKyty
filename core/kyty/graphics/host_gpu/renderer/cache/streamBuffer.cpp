@@ -545,6 +545,21 @@ void StreamBuffer::Commit() {
 	watch.tick        = tick;
 }
 
+void StreamBuffer::RefreshWatch() {
+	const auto tick = Scheduler().CurrentTick();
+	if (m_current_watch_cursor != 0 && m_current_watches[m_current_watch_cursor - 1].tick == tick) {
+		m_current_watches[m_current_watch_cursor - 1].upper_bound =
+		    std::max(m_current_watches[m_current_watch_cursor - 1].upper_bound, m_offset);
+		return;
+	}
+	if (m_current_watch_cursor == m_current_watches.size()) {
+		m_current_watches.resize(2 * m_current_watches.size());
+	}
+	auto& watch       = m_current_watches[m_current_watch_cursor++];
+	watch.upper_bound = m_offset;
+	watch.tick        = tick;
+}
+
 StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment) {
 	if (const auto [mapped, offset] = Map(size, alignment); mapped != nullptr) {
 		Commit();
