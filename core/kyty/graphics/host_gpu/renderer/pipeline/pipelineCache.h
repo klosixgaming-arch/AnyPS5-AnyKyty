@@ -729,6 +729,8 @@ private:
 		std::deque<ShaderModule, MemoryTelemetry::PipelineAllocator<ShaderModule>>                     modules;
 		bool                                         skip_dispatch = false;
 		bool                                         serve_runtime_samplers = false;
+		bool                                         prefer_runtime_samplers = false;
+		bool                                         prefer_runtime_buffers = false;
 		Common::SkipLog::Cause                               skip_cause = Common::SkipLog::Cause::Unknown;
 		bool                                         submit_ahead = false;
 		std::array<size_t, 2>                        last_module {SIZE_MAX, SIZE_MAX};

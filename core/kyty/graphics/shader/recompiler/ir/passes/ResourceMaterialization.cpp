@@ -401,13 +401,15 @@ bool TableInGuestMemory(uint64_t base, uint64_t size, const SrtRuntime& runtime)
 }
 
 bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferResource& resource,
-                             bool selected_store, uint32_t read_components) {
+                             bool selected_store, uint32_t read_components, uint64_t shader_hash) {
+	constexpr uint64_t IndirectBufferDiagnosticSalt = 0x4e4f524d49425546ull;
 	ShaderBufferResource descriptor;
 	if (!DecodeBufferDescriptor(value, descriptor)) return false;
 	const bool formatted_read = resource.formatted && resource.read && !resource.written;
 	if (selected_store && (descriptor.Type() != 0u || descriptor.Format() == Prospero::BufferFormat::kInvalid) &&
 	    std::ranges::any_of(descriptor.fields, [](uint32_t word) { return word != 0; })) {
-		return SpecializationFail("selected store has a non-null invalid buffer descriptor");
+		return SpecializationFailOnce(shader_hash ^ IndirectBufferDiagnosticSalt,
+		                              "selected store has a non-null invalid buffer descriptor");
 	}
 	if (descriptor.Type() != 0u || descriptor.Format() == Prospero::BufferFormat::kInvalid ||
 	    (!formatted_read && (descriptor.Base48() == 0u || descriptor.GetSize() == 0u))) {
@@ -417,26 +419,31 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 	const bool byte_indexed = indexed && descriptor.Stride() == 1u && descriptor.OutOfBounds() == 3u;
 	if (descriptor.SwizzleEnabled() || descriptor.AddTid() ||
 	    (descriptor.OutOfBounds() != (indexed ? 0u : 3u) && !byte_indexed)) {
-		return SpecializationFail(fmt::format(
-		    "indirect buffers require exact linear index or byte bounds: "
-		    "descriptor={:08x},{:08x},{:08x},{:08x} swizzle={} add_tid={} oob={} "
-		    "indexed={} formatted={} read={} written={} max_extent={}",
-		    value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3],
-		    descriptor.SwizzleEnabled(), descriptor.AddTid(), descriptor.OutOfBounds(), indexed,
-		    resource.formatted, resource.read, resource.written, resource.max_byte_extent));
+		return SpecializationFailOnce(
+		    shader_hash ^ IndirectBufferDiagnosticSalt,
+		    fmt::format(
+		        "indirect buffers require exact linear index or byte bounds: "
+		        "descriptor={:08x},{:08x},{:08x},{:08x} swizzle={} add_tid={} oob={} "
+		        "indexed={} formatted={} read={} written={} max_extent={}",
+		        value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3],
+		        descriptor.SwizzleEnabled(), descriptor.AddTid(), descriptor.OutOfBounds(), indexed,
+		        resource.formatted, resource.read, resource.written, resource.max_byte_extent));
 	}
 	if (resource.formatted) {
 		const auto format = Format::GetFormatInfo(descriptor.Format());
 		if (!indexed || format.type == Format::ComponentType::Unknown)
-			return SpecializationFail("indirect formatted buffers require a supported indexed format");
+			return SpecializationFailOnce(shader_hash ^ IndirectBufferDiagnosticSalt,
+			                              "indirect formatted buffers require a supported indexed format");
 		for (uint32_t component = 0; formatted_read && component < 4u; component++) {
 			if ((read_components & (1u << component)) != 0u &&
 			    Format::ResolveFormattedSource(format, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
 			        Format::FormattedSourceKind::Invalid)
-				return SpecializationFail(fmt::format(
-				    "indirect formatted buffer descriptor has a reserved dst_sel: "
-				    "descriptor={:08x},{:08x},{:08x},{:08x} component={}",
-				    value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3], component));
+				return SpecializationFailOnce(
+				    shader_hash ^ IndirectBufferDiagnosticSalt,
+				    fmt::format(
+				        "indirect formatted buffer descriptor has a reserved dst_sel: "
+				        "descriptor={:08x},{:08x},{:08x},{:08x} component={}",
+				        value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3], component));
 		}
 		if (!formatted_read) {
 			const bool scalar = resource.max_byte_extent == 4u &&
@@ -449,7 +456,9 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 			    : swizzle == DstSel(4, 0, 0, 0) || (selected_store && swizzle == DstSel(4, 0, 0, 1));
 			if ((!scalar && !rgba16) || descriptor.Stride() != format.byte_size ||
 			    !identity)
-				return SpecializationFail("indirect formatted stores require tight identity SInt8, UInt32 or RGBA16Float records");
+				return SpecializationFailOnce(
+				    shader_hash ^ IndirectBufferDiagnosticSalt,
+				    "indirect formatted stores require tight identity SInt8, UInt32 or RGBA16Float records");
 		}
 		if (formatted_read &&
 		    (descriptor.Base48() == 0u || descriptor.Stride() == 0u || descriptor.NumRecords() == 0u)) {
@@ -461,10 +470,12 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		if ((!byte_indexed && (descriptor.Stride() < format.byte_size ||
 		                       (descriptor.Stride() & (alignment - 1u)) != 0u)) ||
 		    (descriptor.Base48() & (alignment - 1u)) != 0u)
-			return SpecializationFail("indirect formatted buffers require aligned full-format records");
+			return SpecializationFailOnce(shader_hash ^ IndirectBufferDiagnosticSalt,
+			                              "indirect formatted buffers require aligned full-format records");
 	} else if ((!indexed && descriptor.Stride() != 1u) ||
 	           (indexed && resource.max_byte_extent != 1u && descriptor.Stride() != 4u)) {
-		return SpecializationFail("indirect buffer stores require exact linear DWORD or byte bounds");
+		return SpecializationFailOnce(shader_hash ^ IndirectBufferDiagnosticSalt,
+		                              "indirect buffer stores require exact linear DWORD or byte bounds");
 	}
 	return true;
 }
@@ -781,21 +792,24 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	DescriptorValue table_value;
 	ShaderBufferResource table;
 	const auto failed = [&](std::string_view reason, std::string_view details = {}) {
-		const auto* pointer = indirect.pointer_table ? &*indirect.pointer_table : nullptr;
-		return SpecializationFail(fmt::format(
-		    "indirect {} resource={} source={} table_source={} words={:08x},{:08x},{:08x},{:08x} "
-		    "base={:#x} size={} type={} runtime_stride={} records={} swizzle={} addtid={} oob={} "
-		    "maximum={} offset={} immediate={} record_bytes={} child_count={} child_stride={} "
-		    "child_offset={} indexed_pointer={} candidates={} {}",
-		    reason, resource_index, source_index, indirect.table_source,
-		    table_value.dwords[0], table_value.dwords[1], table_value.dwords[2], table_value.dwords[3],
-		    table_base, table_size, table.Type(), table.Stride(), table.NumRecords(),
-		    table.SwizzleEnabled(), table.AddTid(), table.OutOfBounds(),
-		    indirect.table_maximum ? fmt::format("{}", *indirect.table_maximum) : "none",
-		    indirect.table_offset, indirect.table_immediate, indirect.table_record_bytes,
-		    pointer != nullptr ? pointer->count : 1u, pointer != nullptr ? pointer->stride : 0u,
-		    pointer != nullptr ? pointer->offset : 0u, pointer != nullptr && pointer->indexed,
-		    descriptors.size(), details));
+		constexpr uint64_t IndirectCandidateDiagnosticSalt = 0x4d4154494e444451ull;
+		const auto*        pointer                        = indirect.pointer_table ? &*indirect.pointer_table : nullptr;
+		return SpecializationFailOnce(
+		    program.shader_hash ^ IndirectCandidateDiagnosticSalt,
+		    fmt::format(
+		        "indirect {} resource={} source={} table_source={} words={:08x},{:08x},{:08x},{:08x} "
+		        "base={:#x} size={} type={} runtime_stride={} records={} swizzle={} addtid={} oob={} "
+		        "maximum={} offset={} immediate={} record_bytes={} child_count={} child_stride={} "
+		        "child_offset={} indexed_pointer={} candidates={} {}",
+		        reason, resource_index, source_index, indirect.table_source,
+		        table_value.dwords[0], table_value.dwords[1], table_value.dwords[2], table_value.dwords[3],
+		        table_base, table_size, table.Type(), table.Stride(), table.NumRecords(),
+		        table.SwizzleEnabled(), table.AddTid(), table.OutOfBounds(),
+		        indirect.table_maximum ? fmt::format("{}", *indirect.table_maximum) : "none",
+		        indirect.table_offset, indirect.table_immediate, indirect.table_record_bytes,
+		        pointer != nullptr ? pointer->count : 1u, pointer != nullptr ? pointer->stride : 0u,
+		        pointer != nullptr ? pointer->offset : 0u, pointer != nullptr && pointer->indexed,
+		        descriptors.size(), details));
 	};
 	const auto read_failed = [&](std::string_view reason, uint32_t row, uint32_t child,
 	                             uint64_t base, uint64_t offset, size_t bytes) {
@@ -4262,8 +4276,12 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 	const auto resource_failed = [&](std::string_view kind, uint32_t resource, uint32_t source,
 	                                 size_t candidates) {
 		t_indirect_buffer_failure |= kind == "buffer";
-		return program_failed(fmt::format("indirect {} resource={} source={} candidates={}",
-		    kind, resource, source, candidates));
+		const uint64_t salt = kind == "sampler" ? 0x53414d504c4552ull : 0ull;
+		return SpecializationFailOnce(
+		    program.shader_hash ^ salt,
+		    fmt::format("indirect {} resource={} source={} candidates={} hash=0x{:016x} stage={} shader_base=0x{:x}",
+		                kind, resource, source, candidates, program.shader_hash,
+		                static_cast<uint32_t>(program.stage), runtime.shader_base));
 	};
 	snapshot.buffers.resize(program.info.buffers.size());
 	specialization.buffers.assign(program.info.buffers.size(), {});
@@ -4293,8 +4311,9 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 					        program, base.source, i, 4u, 4u, observed, snapshot,
 					        snapshot.buffers, specialization.buffers,
 					        [&](DescriptorValue& value) {
-						        return NormalizeIndirectBuffer(
-						            value, indirect.indexed, base, selected_store, FormattedReadComponents(program, i));
+						        return NormalizeIndirectBuffer(value, indirect.indexed, base, selected_store,
+						                                       FormattedReadComponents(program, i),
+						                                       program.shader_hash);
 					        }))
 						return resource_failed("buffer", i, base.source, snapshot.buffers.size());
 				}

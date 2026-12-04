@@ -1944,11 +1944,42 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	SetShaderLookupKey(m_lookup_key, params, input_info, m_guest_traversal, switches);
 	const bool runtime_buffers  = switches.runtime_buffers;
 	const bool runtime_samplers = switches.runtime_samplers;
+	const auto route_runtime_buffers = [&]() KYTY_REQUIRES(m_program_lock) -> const ShaderModule* {
+		const auto  base_key = m_lookup_key;
+		const auto* served   = GetRuntimeBufferProgram(params, input_info, push_data_cursor, prefer_generic);
+		if (served != nullptr) {
+			if (const auto base = m_program_cache.find(base_key); base != m_program_cache.end()) {
+				base->second.prefer_runtime_buffers = true;
+			}
+		}
+		return served;
+	};
+	const auto route_runtime_samplers = [&]() KYTY_REQUIRES(m_program_lock) -> const ShaderModule* {
+		auto        base_key = m_lookup_key;
+		const auto* served   = GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic);
+		if (served != nullptr) {
+			if (const auto base = m_program_cache.find(base_key); base != m_program_cache.end()) {
+				base->second.prefer_runtime_samplers = true;
+			}
+			if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				if (prefer_generic) {
+					if (const auto generic_base = FindGenericGraphicsProgram(m_program_cache, base_key);
+					    generic_base != m_program_cache.end()) {
+						generic_base->second.prefer_runtime_samplers = true;
+					}
+				}
+			}
+		}
+		return served;
+	};
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		if (prefer_generic && !runtime_buffers && !runtime_samplers) {
 			const auto found = FindGenericGraphicsProgram(m_program_cache, m_lookup_key);
 			if (found != m_program_cache.end()) {
 				auto& program = found->second;
+				if (program.prefer_runtime_samplers) {
+					return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic);
+				}
 				const auto* module = program.GenericModule(push_data_cursor);
 				if (module && ShaderRecompiler::IR::MaterializeGenericGraphics(*program.resource_plan, runtime,
 				        program.resources, program.specialization, module->specialization)) {
@@ -1972,7 +2003,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 						const auto sister      = FindGenericGraphicsProgram(m_program_cache, sampler_key);
 						if ((sister != m_program_cache.end() && sister->second.GenericModule(push_data_cursor) != nullptr) ||
 						    (exact != m_program_cache.end() && !exact->second.modules.empty())) {
-							const auto* served = GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic);
+							const auto* served = route_runtime_samplers();
 							if (served == nullptr || !served->info.bindings.generic_graphics) unbound();
 							return served;
 						}
@@ -2089,6 +2120,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			Common::SkipLog::Fail(cached.skip_cause, params.hash);
 			return nullptr;
 		}
+		if (!runtime_samplers && cached.prefer_runtime_samplers) {
+			return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic);
+		}
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			if (!runtime_buffers && cached.prefer_runtime_buffers) {
+				return GetRuntimeBufferProgram(params, input_info, push_data_cursor, prefer_generic);
+			}
+		}
 		ShaderModule* module = nullptr;
 #if defined(ANYPS5_KYTY)
 		bool specialized = false;
@@ -2199,8 +2238,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (const auto* sister = serve_sampler_form()) return sister;
 #endif
 			skip_failure(*cached.resource_plan);
-			if (retry_runtime_buffers) return GetRuntimeBufferProgram(params, input_info, push_data_cursor, prefer_generic);
-			return retry_runtime_samplers ? GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic) : nullptr;
+			if (retry_runtime_buffers) return route_runtime_buffers();
+			return retry_runtime_samplers ? route_runtime_samplers() : nullptr;
 		}
 #if defined(ANYPS5_KYTY)
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
@@ -2551,8 +2590,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (Common::Fallback::Run("draw or dispatch skipped: the shader recompiler stopped",
 	                          "PipelineCache::GetProgram", params.hash, 0,
 	                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
-		if (retry_runtime_buffers) return GetRuntimeBufferProgram(params, input_info, push_data_cursor, prefer_generic);
-		if (retry_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic);
+		if (retry_runtime_buffers) return route_runtime_buffers();
+		if (retry_runtime_samplers) return route_runtime_samplers();
 		return built;
 	}
 	m_lookup_key                      = saved_lookup_key;
@@ -2584,12 +2623,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			program.skip_dispatch = true;
 			program.skip_cause    = Common::SkipLog::Cause::RecompilerStopped;
 		}
-		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic);
+		if (serve_runtime_samplers) return route_runtime_samplers();
 	} else {
 		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch          = true,
 		                                               .serve_runtime_samplers = serve_runtime_samplers,
 		                                               .skip_cause             = Common::SkipLog::Cause::RecompilerStopped});
-		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic);
+		if (serve_runtime_samplers) return route_runtime_samplers();
 	}
 	return nullptr;
 #else
@@ -3684,12 +3723,28 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	std::vector<std::pair<uint64_t, uint64_t>>                call_reads;
 	{
 		const ProgramLockMaybe lock(m_program_lock, unlocked);
-		auto entry = m_program_cache.end();
-		if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-			entry = FindGenericGraphicsProgram(m_program_cache, key);
-			if (entry != m_program_cache.end()) generic = entry->second.GenericModule(push_data_cursor);
+		auto                   entry = m_program_cache.end();
+		const auto             lookup_entry = [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS {
+			entry   = m_program_cache.end();
+			generic = nullptr;
+			if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				entry = FindGenericGraphicsProgram(m_program_cache, key);
+				if (entry != m_program_cache.end()) generic = entry->second.GenericModule(push_data_cursor);
+			}
+			if (!generic) entry = m_program_cache.find(key);
+		};
+		lookup_entry();
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			if (entry != m_program_cache.end() && entry->second.prefer_runtime_buffers) {
+				key = WithRuntimeBuffers(key);
+				lookup_entry();
+			}
 		}
-		if (!generic) entry = m_program_cache.find(key);
+		if (entry != m_program_cache.end() &&
+		    (entry->second.serve_runtime_samplers || entry->second.prefer_runtime_samplers)) {
+			key = WithRuntimeSamplers(key);
+			lookup_entry();
+		}
 #if defined(ANYPS5_KYTY)
 		if (entry != m_program_cache.end()) {
 			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
