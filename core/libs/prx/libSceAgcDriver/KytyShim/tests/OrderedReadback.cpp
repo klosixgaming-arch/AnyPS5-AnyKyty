@@ -570,6 +570,7 @@ void RunProductionBench(GraphicContext& graphics) {
 
 void TestDirectNonCpReleaseAndGpuReDirty(RenderContext& renderer);
 void TestUrgentCommandsDuringGpuWait(RenderContext& renderer);
+void TestRewindSpinAndDeferredFlush(RenderContext& renderer, uint64_t base_addr);
 
 void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	constexpr uint64_t GuestBytes = 0x40000;
@@ -590,6 +591,7 @@ void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	TestReplayAfterReadbackPageSpan(renderer);
 	TestDirectNonCpReleaseAndGpuReDirty(renderer);
 	TestUrgentCommandsDuringGpuWait(renderer);
+	TestRewindSpinAndDeferredFlush(renderer, base_addr);
 
 	renderer.GetGpu().WaitForIdle();
 	renderer.ShutdownGpu();
@@ -736,6 +738,63 @@ void TestUrgentCommandsDuringGpuWait(RenderContext& renderer) {
 	signal_sem();
 	gpu.WaitForIdle();
 	Require(ran_before_signal, "urgent command stalled behind Finish GPU wait");
+}
+
+void TestRewindSpinAndDeferredFlush(RenderContext& renderer, uint64_t base_addr) {
+	auto&      gpu    = renderer.GetGpu();
+	const auto out_a  = base_addr + 0x18800;
+	const auto out_b  = base_addr + 0x19800;
+	const auto out_q1 = base_addr + 0x1a000;
+
+	std::vector<uint32_t> cmd_a {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0u};
+	AppendWriteData32(cmd_a, out_a, 0xcafe1234u);
+	auto* words_a = reinterpret_cast<uint32_t*>(base_addr + 0x18000);
+	std::memcpy(words_a, cmd_a.data(), cmd_a.size() * sizeof(uint32_t));
+	std::thread releaser_a([&] {
+		std::this_thread::sleep_for(std::chrono::microseconds(10));
+		std::atomic_ref<uint32_t>(words_a[1]).store(0x80000000u, std::memory_order_release);
+	});
+	ScopeExit join_a {[&] {
+		std::atomic_ref<uint32_t>(words_a[1]).store(0x80000000u, std::memory_order_release);
+		if (releaser_a.joinable()) releaser_a.join();
+	}};
+	gpu.Submit(std::span<const uint32_t>(words_a, cmd_a.size()));
+	releaser_a.join();
+	SettleLabels(renderer);
+	uint32_t val_a = 0;
+	std::memcpy(&val_a, reinterpret_cast<const void*>(out_a), sizeof(val_a));
+	Require(val_a == 0xcafe1234u, "short-released IT_REWIND write did not land");
+
+	std::vector<uint32_t> cmd_b {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0u};
+	AppendWriteData32(cmd_b, out_b, 0xbeef5678u);
+	auto* words_b = reinterpret_cast<uint32_t*>(base_addr + 0x19000);
+	std::memcpy(words_b, cmd_b.data(), cmd_b.size() * sizeof(uint32_t));
+	ScopeExit release_b {[&] {
+		std::atomic_ref<uint32_t>(words_b[1]).store(0x80000000u, std::memory_order_release);
+		gpu.WaitForIdle();
+	}};
+
+	std::vector<uint32_t> cmd_q1;
+	AppendWriteData32(cmd_q1, out_q1, 0x13572468u);
+	gpu.Submit(std::span<const uint32_t>(words_b, cmd_b.size()));
+	gpu.SubmitCompute(0x20, cmd_q1);
+	const bool q1_done = WaitUntil([&] {
+		gpu.SendCommandSync([&] {
+			auto& scheduler = renderer.GetCommandScheduler();
+			scheduler.Wait(scheduler.CurrentTick());
+			scheduler.DrainPriorityOperations();
+		});
+		uint32_t val_q1 = 0;
+		std::memcpy(&val_q1, reinterpret_cast<const void*>(out_q1), sizeof(val_q1));
+		return val_q1 == 0x13572468u;
+	}, 5000);
+	Require(q1_done, "compute queue did not complete while queue 0 waited on IT_REWIND");
+
+	std::atomic_ref<uint32_t>(words_b[1]).store(0x80000000u, std::memory_order_release);
+	SettleLabels(renderer);
+	uint32_t val_b = 0;
+	std::memcpy(&val_b, reinterpret_cast<const void*>(out_b), sizeof(val_b));
+	Require(val_b == 0xbeef5678u, "queue 0 trailing write did not complete after releasing IT_REWIND");
 }
 
 }

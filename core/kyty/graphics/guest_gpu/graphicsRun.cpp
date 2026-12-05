@@ -1358,6 +1358,16 @@ void CommandProcessor::RunGarbageCollector() {
 
 #if defined(ANYPS5_KYTY)
 void CommandProcessor::WaitForRewind(bool valid, const uint32_t* control) {
+	if (!valid && control != nullptr) {
+		Common::SpinWait spin(std::chrono::microseconds(20));
+		do {
+			if ((*static_cast<const volatile uint32_t*>(control) & 0x80000000u) != 0u) {
+				std::atomic_thread_fence(std::memory_order_acquire);
+				valid = true;
+				break;
+			}
+		} while (spin.Spin());
+	}
 	if (!valid) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->NoteBlockedRewind(reinterpret_cast<uint64_t>(control));
@@ -2445,9 +2455,10 @@ bool GuestGpu::Process(Submission& submission) {
 			    ProgressEpoch() == execution.m_wait_probe->sampled_progress_epoch) {
 				m_batch_open = false;
 			}
+			const bool waiting_on_rewind = !complete && execution.m_current_opcode == Pm4::IT_REWIND;
 			if (m_batch_open && !submission.yielded &&
-			    ((!waiting_for_sample && (!complete || !HasReadyCommands())) ||
-			     (waiting_on_host && !HasReadyCommands()))) {
+			    ((!waiting_for_sample && !waiting_on_rewind && (!complete || !HasReadyCommands())) ||
+			     ((waiting_on_host || waiting_on_rewind) && !HasReadyCommands()))) {
 				cp.BufferFlush();
 				m_batch_open = false;
 			}
