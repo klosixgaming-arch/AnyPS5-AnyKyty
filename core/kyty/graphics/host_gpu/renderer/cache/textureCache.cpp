@@ -912,7 +912,7 @@ bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool
 		return false;
 	}
 	if (dcc) {
-		if (!SameColorMetadataSurface(image->info.metadata, desc.info.metadata)) {
+		if (!CoversColorMetadataSurface(image->info.metadata, desc.info.metadata)) {
 			return false;
 		}
 		if (!ColorClearSettled(desc)) {
@@ -2842,10 +2842,28 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			m_surface_metas.erase(meta);
 			erased = true;
 		}
-		const bool meta_changed = !SameColorMetadataSurface(image.info.metadata, desc.info.metadata);
+		const bool meta_changed = !CoversColorMetadataSurface(image.info.metadata, desc.info.metadata);
 		if (erased || meta_changed) {
 			if (meta_changed) {
-				image.info.metadata = desc.info.metadata;
+				const auto& existing = image.info.metadata;
+				const bool  merge_color_meta =
+				    (desc.info.metadata.kind == ImageMetadataKind::Dcc ||
+				     desc.info.metadata.kind == ImageMetadataKind::Cmask) &&
+				    existing.kind == desc.info.metadata.kind &&
+				    existing.compression == desc.info.metadata.compression &&
+				    existing.range.Valid() && desc.info.metadata.range.Valid() &&
+				    existing.range.address <= desc.info.metadata.range.End() &&
+				    desc.info.metadata.range.address <= existing.range.End();
+				if (merge_color_meta) {
+					const auto begin =
+					    std::min(existing.range.address, desc.info.metadata.range.address);
+					const auto end =
+					    std::max(existing.range.End(), desc.info.metadata.range.End());
+					image.info.metadata       = desc.info.metadata;
+					image.info.metadata.range = {begin, end - begin};
+				} else {
+					image.info.metadata = desc.info.metadata;
+				}
 				image.ContentChanged();
 			}
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -3270,7 +3288,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 			lock_fail = ColorClearFailReason::KeyMiss;
 		} else if (expected_serial != nullptr &&
 		           (image->serial != *expected_serial ||
-		            !SameColorMetadataSurface(image->info.metadata, desc.info.metadata) ||
+		            !CoversColorMetadataSurface(image->info.metadata, desc.info.metadata) ||
 		            m_surface_metas.contains(desc.info.metadata.range.address))) {
 			lock_fail = ColorClearFailReason::MetaMismatch;
 		} else {
@@ -4923,8 +4941,9 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 			for (const auto& run: runs) {
 				const bool exists = std::ranges::any_of(
 				    image.applied_clears, [&](const Image::AppliedColorClear& prev) {
-					    return prev.level == range.baseMipLevel && prev.first_layer == run.first &&
-					           prev.layer_count == run.count &&
+					    return prev.level == range.baseMipLevel && prev.first_layer <= run.first &&
+					           uint64_t {run.first} + run.count <=
+					               uint64_t {prev.first_layer} + prev.layer_count &&
 					           ColorClearCompatible(prev.format, prev.color, format, run.clear.color);
 				    });
 				if (!exists) {

@@ -50,6 +50,19 @@ struct ImageMetadataInfo {
 	return left == right;
 }
 
+[[nodiscard]] inline bool CoversColorMetadataSurface(const ImageMetadataInfo& host,
+                                                     const ImageMetadataInfo& view) noexcept {
+	if (SameColorMetadataSurface(host, view)) {
+		return true;
+	}
+	if (host.kind != view.kind ||
+	    (host.kind != ImageMetadataKind::Dcc && host.kind != ImageMetadataKind::Cmask)) {
+		return false;
+	}
+	return host.compression == view.compression && host.range.Valid() && view.range.Valid() &&
+	       host.range.address <= view.range.address && view.range.End() <= host.range.End();
+}
+
 struct ImageSubresources {
 	uint32_t levels                                      = 1;
 	uint32_t layers                                      = 1;

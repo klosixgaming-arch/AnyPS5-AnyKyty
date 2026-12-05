@@ -2453,7 +2453,7 @@ bool ImageHeap::ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpo
 		Common::ScopedLock lock {textures.m_lock};
 		auto& image = textures.m_slot_images[entry.last.sole_image];
 		if (image.serial != m_elements[entry.last.index].serial ||
-		    !SameColorMetadataSurface(image.info.metadata, desc.info.metadata) ||
+		    !CoversColorMetadataSurface(image.info.metadata, desc.info.metadata) ||
 		    textures.m_surface_metas.contains(desc.info.metadata.range.address))
 			return false;
 		uploads = image.uploads;
