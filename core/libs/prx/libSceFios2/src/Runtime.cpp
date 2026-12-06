@@ -5,16 +5,19 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <deque>
-#include <map>
 #include <optional>
+#include <unordered_map>
 
 namespace Fios {
 namespace {
 
 constexpr std::size_t MaxStoredParameters = 512;
 constexpr std::uint64_t IoChunk = 1ull << 30;
+constexpr std::size_t InitialBucketCount = 64;
 
 struct Op {
     SceFiosOp id = 0;
@@ -34,15 +37,36 @@ struct Op {
 struct State {
     std::mutex mutex;
     TimedWait::Condition finished;
-    std::map<SceFiosHandle, std::shared_ptr<Op>> ops;
-    std::map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
-    std::map<SceFiosHandle, std::shared_ptr<DirectoryHandle>> directories;
+    std::unordered_map<SceFiosHandle, std::shared_ptr<Op>> ops;
+    std::unordered_map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
+    std::unordered_map<SceFiosHandle, std::shared_ptr<DirectoryHandle>> directories;
     std::deque<SceFiosOp> pending;
     SceFiosHandle lastHandle = 0;
     bool initialized = false;
     std::vector<std::uint8_t> parameters;
     std::uint32_t suspendCount = 0;
+    std::uint32_t waiters = 0;
+    std::atomic<std::uint32_t> suspendCountAtomic{0};
+    std::atomic<bool> hasGlobalCallback{false};
     std::optional<SceFiosOpAttr> globalAttr;
+
+    State() {
+        ops.reserve(InitialBucketCount);
+        files.reserve(InitialBucketCount);
+        directories.reserve(InitialBucketCount);
+    }
+};
+
+struct WaiterScope {
+    State& state;
+    explicit WaiterScope(State& s) : state(s) {
+        ++state.waiters;
+    }
+    ~WaiterScope() {
+        --state.waiters;
+    }
+    WaiterScope(const WaiterScope&) = delete;
+    WaiterScope& operator=(const WaiterScope&) = delete;
 };
 
 State& Global() {
@@ -76,19 +100,12 @@ void Finish(const std::shared_ptr<Op>& op, const Completion& completion) {
         op->work = nullptr;
         callback = op->attr.pCallback;
         context = op->attr.pCallbackContext;
-        Global().finished.NotifyAll();
+        if (Global().waiters != 0) Global().finished.NotifyAll();
     }
     if (callback != nullptr) callback(context, op->id, SCE_FIOS_OPEVENT_COMPLETE, completion.error);
 }
 
-void Run(const std::shared_ptr<Op>& op) {
-    Work work;
-    bool cancelled = false;
-    {
-        const std::lock_guard lock(Global().mutex);
-        work = std::move(op->work);
-        cancelled = op->cancelled;
-    }
+void ExecuteWork(const std::shared_ptr<Op>& op, const Work& work, bool cancelled) {
     Completion completion;
     if (cancelled || !work) {
         completion.error = SCE_FIOS_ERROR_CANCELLED;
@@ -104,6 +121,17 @@ void Run(const std::shared_ptr<Op>& op) {
         throw;
     }
     Finish(op, completion);
+}
+
+void Run(const std::shared_ptr<Op>& op) {
+    Work work;
+    bool cancelled = false;
+    {
+        const std::lock_guard lock(Global().mutex);
+        work = std::move(op->work);
+        cancelled = op->cancelled;
+    }
+    ExecuteWork(op, work, cancelled);
 }
 
 std::shared_ptr<Op> FindOp(State& state, SceFiosOp id) {
@@ -129,17 +157,6 @@ bool CancelQueued(const std::shared_ptr<Op>& op) {
     return true;
 }
 
-void RunIfQueued(const std::shared_ptr<Op>& op) {
-    {
-        const std::lock_guard lock(Global().mutex);
-        if (op->done || !op->queued) return;
-        auto& pending = Global().pending;
-        pending.erase(std::remove(pending.begin(), pending.end(), op->id), pending.end());
-        op->queued = false;
-    }
-    Run(op);
-}
-
 }
 
 std::int32_t FromKernelError(std::int64_t kernelResult) {
@@ -163,6 +180,7 @@ std::int32_t FromKernelError(std::int64_t kernelResult) {
 
 std::int32_t CopyPath(const char* source, std::string& destination) {
     if (source == nullptr) return SCE_FIOS_ERROR_BAD_PTR;
+    destination.reserve(128);
     switch (CopyGuestString_nid_no_patch(source, SCE_FIOS_PATH_MAX, destination)) {
     case 0: break;
     case 14: return SCE_FIOS_ERROR_BAD_PTR;
@@ -203,16 +221,16 @@ SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work) {
         op->offset = info.offset;
         op->request = info.request;
         op->buffer = info.buffer;
-        op->work = std::move(work);
-        state.ops[id] = op;
+        state.ops.emplace(id, op);
         if (state.suspendCount > 0) {
+            op->work = std::move(work);
             op->queued = true;
             state.pending.push_back(id);
         } else {
             runNow = true;
         }
     }
-    if (runNow) Run(op);
+    if (runNow) ExecuteWork(op, work, false);
     return op->id;
 }
 
@@ -220,11 +238,33 @@ SceFiosOp SubmitFailed(const SceFiosOpAttr* attr, OpInfo info, std::int32_t erro
     return Submit(attr, std::move(info), [error](Completion& completion) { completion.error = error; });
 }
 
+bool CanRunSyncFast(const SceFiosOpAttr* attr, std::int32_t& attrError) {
+    attrError = SCE_FIOS_OK;
+    bool hasCallback = false;
+    if (attr != nullptr) {
+        SceFiosOpAttr given{};
+        if (!CopyIn(&given, attr, sizeof(given))) {
+            attrError = SCE_FIOS_ERROR_BAD_PTR;
+            return false;
+        }
+        hasCallback = given.pCallback != nullptr;
+    } else if (g_threadAttr) {
+        hasCallback = g_threadAttr->pCallback != nullptr;
+    } else {
+        hasCallback = Global().hasGlobalCallback.load(std::memory_order_acquire);
+    }
+    if (hasCallback) return false;
+    return Global().suspendCountAtomic.load(std::memory_order_acquire) == 0;
+}
+
 std::int32_t Wait(SceFiosOp op) {
     std::unique_lock lock(Global().mutex);
     const auto found = FindOp(Global(), op);
     if (!found) return SCE_FIOS_ERROR_BAD_OP;
-    Global().finished.Wait(lock, [&] { return found->done; });
+    if (!found->done) {
+        const WaiterScope waiter(Global());
+        Global().finished.Wait(lock, [&] { return found->done; });
+    }
     return found->error;
 }
 
@@ -232,9 +272,12 @@ std::int32_t WaitUntil(SceFiosOp op, SceFiosTime deadline) {
     std::unique_lock lock(Global().mutex);
     const auto found = FindOp(Global(), op);
     if (!found) return SCE_FIOS_ERROR_BAD_OP;
-    const SceFiosTime now = sceFiosTimeGetCurrent();
-    const std::uint64_t wake = deadline > now ? TimedWait::NowNanos() + static_cast<std::uint64_t>(deadline - now) : 0;
-    if (!Global().finished.WaitUntil(lock, wake, [&] { return found->done; })) return SCE_FIOS_ERROR_TIMEOUT;
+    if (!found->done) {
+        const SceFiosTime now = sceFiosTimeGetCurrent();
+        const std::uint64_t wake = deadline > now ? TimedWait::NowNanos() + static_cast<std::uint64_t>(deadline - now) : 0;
+        const WaiterScope waiter(Global());
+        if (!Global().finished.WaitUntil(lock, wake, [&] { return found->done; })) return SCE_FIOS_ERROR_TIMEOUT;
+    }
     return found->error;
 }
 
@@ -254,18 +297,28 @@ std::int64_t SyncCount(SceFiosOp op) {
 bool SyncWait(SceFiosOp op, Completion& completion) {
     std::shared_ptr<Op> found;
     {
-        const std::lock_guard lock(Global().mutex);
-        found = FindOp(Global(), op);
-    }
-    if (!found) return false;
-    RunIfQueued(found);
-    {
         std::unique_lock lock(Global().mutex);
-        Global().finished.Wait(lock, [&] { return found->done; });
+        State& state = Global();
+        found = FindOp(state, op);
+        if (!found) return false;
+        if (!found->done && found->queued) {
+            state.pending.erase(std::remove(state.pending.begin(), state.pending.end(), op), state.pending.end());
+            found->queued = false;
+            Work work = std::move(found->work);
+            const bool cancelled = found->cancelled;
+            lock.unlock();
+            ExecuteWork(found, work, cancelled);
+            lock.lock();
+        }
+        if (!found->done) {
+            const WaiterScope waiter(state);
+            state.finished.Wait(lock, [&] { return found->done; });
+        }
         completion.error = found->error;
         completion.result = found->result;
+        if (state.ops.erase(op) == 0) return false;
     }
-    DeleteOp(op);
+    FireDelete(found);
     return true;
 }
 
@@ -278,15 +331,26 @@ bool OpDone(SceFiosOp op) {
 bool DeleteOp(SceFiosOp op) {
     std::shared_ptr<Op> found;
     {
-        const std::lock_guard lock(Global().mutex);
-        found = FindOp(Global(), op);
-    }
-    if (!found) return false;
-    CancelQueued(found);
-    {
         std::unique_lock lock(Global().mutex);
-        Global().finished.Wait(lock, [&] { return found->done; });
-        if (Global().ops.erase(op) == 0) return false;
+        State& state = Global();
+        found = FindOp(state, op);
+        if (!found) return false;
+        if (!found->done && found->queued) {
+            state.pending.erase(std::remove(state.pending.begin(), state.pending.end(), op), state.pending.end());
+            found->queued = false;
+            found->cancelled = true;
+            found->work = nullptr;
+            lock.unlock();
+            Completion completion;
+            completion.error = SCE_FIOS_ERROR_CANCELLED;
+            Finish(found, completion);
+            lock.lock();
+        }
+        if (!found->done) {
+            const WaiterScope waiter(state);
+            state.finished.Wait(lock, [&] { return found->done; });
+        }
+        if (state.ops.erase(op) == 0) return false;
     }
     FireDelete(found);
     return true;
@@ -354,12 +418,22 @@ void* OpBuffer(SceFiosOp op) {
 
 template<typename TMap>
 std::uint32_t ListKeys(const TMap& map, SceFiosHandle* out, std::uint32_t capacity) {
-    std::uint32_t index = 0;
-    for (const auto& entry : map) {
-        if (out != nullptr && index < capacity) out[index] = entry.first;
-        ++index;
+    const std::size_t total = map.size();
+    if (out != nullptr && capacity != 0 && total != 0) {
+        std::array<SceFiosHandle, InitialBucketCount> stackKeys{};
+        std::vector<SceFiosHandle> heapKeys;
+        SceFiosHandle* keys = stackKeys.data();
+        if (total > stackKeys.size()) {
+            heapKeys.resize(total);
+            keys = heapKeys.data();
+        }
+        std::size_t idx = 0;
+        for (const auto& entry : map) keys[idx++] = entry.first;
+        std::sort(keys, keys + idx);
+        const std::size_t copyCount = std::min<std::size_t>(idx, capacity);
+        std::memcpy(out, keys, copyCount * sizeof(SceFiosHandle));
     }
-    return index;
+    return static_cast<std::uint32_t>(total);
 }
 
 std::uint32_t ListOps(SceFiosOp* out, std::uint32_t capacity) {
@@ -382,7 +456,7 @@ SceFiosFH AddFile(std::shared_ptr<FileHandle> file) {
     const std::lock_guard lock(Global().mutex);
     const SceFiosHandle id = NextHandle(Global());
     if (id == 0) return SCE_FIOS_ERROR_CANT_ALLOCATE_FH;
-    Global().files[id] = std::move(file);
+    Global().files.emplace(id, std::move(file));
     return id;
 }
 
@@ -407,7 +481,7 @@ std::uint32_t ListFiles(SceFiosFH* out, std::uint32_t capacity) {
 }
 
 void CloseAllFiles() {
-    std::map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
+    std::unordered_map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
     {
         const std::lock_guard lock(Global().mutex);
         files.swap(Global().files);
@@ -423,7 +497,7 @@ SceFiosDH AddDirectory(std::shared_ptr<DirectoryHandle> directory) {
     const std::lock_guard lock(Global().mutex);
     const SceFiosHandle id = NextHandle(Global());
     if (id == 0) return SCE_FIOS_ERROR_CANT_ALLOCATE_DH;
-    Global().directories[id] = std::move(directory);
+    Global().directories.emplace(id, std::move(directory));
     return id;
 }
 
@@ -489,6 +563,7 @@ void Terminate() {
     }
     state.parameters.clear();
     state.suspendCount = 0;
+    state.suspendCountAtomic.store(0, std::memory_order_release);
     state.initialized = false;
 }
 
@@ -506,6 +581,7 @@ bool IsInitialized(void* out) {
 void Suspend() {
     const std::lock_guard lock(Global().mutex);
     ++Global().suspendCount;
+    Global().suspendCountAtomic.store(Global().suspendCount, std::memory_order_release);
 }
 
 void Resume() {
@@ -514,7 +590,10 @@ void Resume() {
         const std::lock_guard lock(Global().mutex);
         State& state = Global();
         if (state.suspendCount == 0) return;
-        if (--state.suspendCount != 0) return;
+        const std::uint32_t nextSuspend = --state.suspendCount;
+        state.suspendCountAtomic.store(nextSuspend, std::memory_order_release);
+        if (nextSuspend != 0) return;
+        ready.reserve(state.pending.size());
         for (const SceFiosOp id : state.pending) {
             if (const auto found = FindOp(state, id)) {
                 found->queued = false;
@@ -540,8 +619,13 @@ bool SetGlobalAttr(const SceFiosOpAttr* attr) {
     SceFiosOpAttr copy{};
     if (attr != nullptr && !CopyIn(&copy, attr, sizeof(copy))) return false;
     const std::lock_guard lock(Global().mutex);
-    if (attr == nullptr) Global().globalAttr.reset();
-    else Global().globalAttr = copy;
+    if (attr == nullptr) {
+        Global().globalAttr.reset();
+        Global().hasGlobalCallback.store(false, std::memory_order_release);
+    } else {
+        Global().globalAttr = copy;
+        Global().hasGlobalCallback.store(copy.pCallback != nullptr, std::memory_order_release);
+    }
     return true;
 }
 

@@ -50,13 +50,74 @@ void RemoveDirectoryAt(const std::string& path, Fios::Completion& completion) {
     else completion.error = Fios::FromKernelError(sceKernelRmdir(path.c_str()));
 }
 
+void DoDelete(const std::string& target, Fios::Completion& completion) {
+    std::int32_t error = SCE_FIOS_OK;
+    if (IsDirectory(target, error)) RemoveDirectoryAt(target, completion);
+    else if (error != SCE_FIOS_OK) completion.error = error;
+    else RemoveFile(target, completion);
+}
+
+void DoFileRead(const std::string& target, void* buffer, SceFiosSize length, SceFiosOffset offset, std::int32_t invalid, Fios::Completion& completion) {
+    if (invalid != SCE_FIOS_OK) {
+        completion.error = invalid;
+        return;
+    }
+    const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_RDONLY, 0);
+    if (descriptor < 0) {
+        completion.error = Fios::FromKernelError(descriptor);
+        return;
+    }
+    const std::int64_t count = Fios::ReadFully(descriptor, buffer, static_cast<std::uint64_t>(length), offset, true);
+    sceKernelClose(descriptor);
+    if (count < 0) completion.error = static_cast<std::int32_t>(count);
+    else completion.result = count;
+}
+
+void DoFileWrite(const std::string& target, const void* buffer, SceFiosSize length, SceFiosOffset offset, std::int32_t invalid, Fios::Completion& completion) {
+    if (invalid != SCE_FIOS_OK) {
+        completion.error = invalid;
+        return;
+    }
+    const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, DefaultFileMode);
+    if (descriptor < 0) {
+        completion.error = Fios::FromKernelError(descriptor);
+        return;
+    }
+    const std::int64_t count = Fios::WriteFully(descriptor, buffer, static_cast<std::uint64_t>(length), offset, true);
+    sceKernelClose(descriptor);
+    if (count < 0) completion.error = static_cast<std::int32_t>(count);
+    else completion.result = count;
+}
+
+void DoFileTruncate(const std::string& target, SceFiosSize length, Fios::Completion& completion) {
+    if (length < 0) {
+        completion.error = SCE_FIOS_ERROR_BAD_SIZE;
+        return;
+    }
+    const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_WRONLY, 0);
+    if (descriptor < 0) {
+        completion.error = Fios::FromKernelError(descriptor);
+        return;
+    }
+    completion.error = Fios::FromKernelError(sceKernelFtruncate(descriptor, length));
+    sceKernelClose(descriptor);
+}
+
+template<typename TFunc>
+int RunPathStatusSync(const SceFiosOpAttr* attr, const char* path, TFunc&& fn, SceFiosOp (*asyncFn)(const SceFiosOpAttr*, const char*)) {
+    std::int32_t attrError = SCE_FIOS_OK;
+    if (!Fios::CanRunSyncFast(attr, attrError)) {
+        return attrError != SCE_FIOS_OK ? attrError : StatusSync(asyncFn(attr, path));
+    }
+    std::string target;
+    if (const std::int32_t error = Fios::CopyPath(path, target)) return error;
+    Fios::Completion completion;
+    fn(target, completion);
+    return completion.error;
+}
+
 SceFiosOp StartDelete(const SceFiosOpAttr* attr, const char* path) {
-    return SubmitPath(attr, path, 0, 0, nullptr, [](const std::string& target, Fios::Completion& completion) {
-        std::int32_t error = SCE_FIOS_OK;
-        if (IsDirectory(target, error)) RemoveDirectoryAt(target, completion);
-        else if (error != SCE_FIOS_OK) completion.error = error;
-        else RemoveFile(target, completion);
-    });
+    return SubmitPath(attr, path, 0, 0, nullptr, DoDelete);
 }
 
 SceFiosOp StartFileDelete(const SceFiosOpAttr* attr, const char* path) {
@@ -89,19 +150,7 @@ SceFiosOp StartFileRead(const SceFiosOpAttr* attr, const char* path, void* buffe
     else if (offset < 0) invalid = SCE_FIOS_ERROR_BAD_OFFSET;
     else if (buffer == nullptr && length != 0) invalid = SCE_FIOS_ERROR_BAD_PTR;
     return SubmitPath(attr, path, length, offset, buffer, [=](const std::string& target, Fios::Completion& completion) {
-        if (invalid != SCE_FIOS_OK) {
-            completion.error = invalid;
-            return;
-        }
-        const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_RDONLY, 0);
-        if (descriptor < 0) {
-            completion.error = Fios::FromKernelError(descriptor);
-            return;
-        }
-        const std::int64_t count = Fios::ReadFully(descriptor, buffer, static_cast<std::uint64_t>(length), offset, true);
-        sceKernelClose(descriptor);
-        if (count < 0) completion.error = static_cast<std::int32_t>(count);
-        else completion.result = count;
+        DoFileRead(target, buffer, length, offset, invalid, completion);
     });
 }
 
@@ -111,35 +160,13 @@ SceFiosOp StartFileWrite(const SceFiosOpAttr* attr, const char* path, const void
     else if (offset < 0) invalid = SCE_FIOS_ERROR_BAD_OFFSET;
     else if (buffer == nullptr && length != 0) invalid = SCE_FIOS_ERROR_BAD_PTR;
     return SubmitPath(attr, path, length, offset, const_cast<void*>(buffer), [=](const std::string& target, Fios::Completion& completion) {
-        if (invalid != SCE_FIOS_OK) {
-            completion.error = invalid;
-            return;
-        }
-        const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, DefaultFileMode);
-        if (descriptor < 0) {
-            completion.error = Fios::FromKernelError(descriptor);
-            return;
-        }
-        const std::int64_t count = Fios::WriteFully(descriptor, buffer, static_cast<std::uint64_t>(length), offset, true);
-        sceKernelClose(descriptor);
-        if (count < 0) completion.error = static_cast<std::int32_t>(count);
-        else completion.result = count;
+        DoFileWrite(target, buffer, length, offset, invalid, completion);
     });
 }
 
 SceFiosOp StartFileTruncate(const SceFiosOpAttr* attr, const char* path, SceFiosSize length) {
     return SubmitPath(attr, path, length, 0, nullptr, [length](const std::string& target, Fios::Completion& completion) {
-        if (length < 0) {
-            completion.error = SCE_FIOS_ERROR_BAD_SIZE;
-            return;
-        }
-        const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_WRONLY, 0);
-        if (descriptor < 0) {
-            completion.error = Fios::FromKernelError(descriptor);
-            return;
-        }
-        completion.error = Fios::FromKernelError(sceKernelFtruncate(descriptor, length));
-        sceKernelClose(descriptor);
+        DoFileTruncate(target, length, completion);
     });
 }
 
@@ -152,7 +179,7 @@ SceFiosOp APS5_VABI sceFiosDelete(const SceFiosOpAttr* attr, const char* path) {
 }
 
 int APS5_VABI sceFiosDeleteSync(const SceFiosOpAttr* attr, const char* path) {
-    return StatusSync(StartDelete(attr, path));
+    return RunPathStatusSync(attr, path, DoDelete, StartDelete);
 }
 
 SceFiosOp APS5_VABI sceFiosFileDelete(const SceFiosOpAttr* attr, const char* path) {
@@ -160,7 +187,7 @@ SceFiosOp APS5_VABI sceFiosFileDelete(const SceFiosOpAttr* attr, const char* pat
 }
 
 int APS5_VABI sceFiosFileDeleteSync(const SceFiosOpAttr* attr, const char* path) {
-    return StatusSync(StartFileDelete(attr, path));
+    return RunPathStatusSync(attr, path, RemoveFile, StartFileDelete);
 }
 
 SceFiosOp APS5_VABI sceFiosDirectoryCreate(const SceFiosOpAttr* attr, const char* path) {
@@ -168,7 +195,9 @@ SceFiosOp APS5_VABI sceFiosDirectoryCreate(const SceFiosOpAttr* attr, const char
 }
 
 int APS5_VABI sceFiosDirectoryCreateSync(const SceFiosOpAttr* attr, const char* path) {
-    return StatusSync(StartDirectoryCreate(attr, path));
+    return RunPathStatusSync(attr, path, [](const std::string& target, Fios::Completion& completion) {
+        completion.error = Fios::FromKernelError(sceKernelMkdir(target.c_str(), DefaultDirectoryMode));
+    }, [](const SceFiosOpAttr* a, const char* p) { return StartDirectoryCreate(a, p); });
 }
 
 SceFiosOp APS5_VABI sceFiosDirectoryCreateWithMode(const SceFiosOpAttr* attr, const char* path, std::uint32_t mode) {
@@ -176,7 +205,13 @@ SceFiosOp APS5_VABI sceFiosDirectoryCreateWithMode(const SceFiosOpAttr* attr, co
 }
 
 int APS5_VABI sceFiosDirectoryCreateWithModeSync(const SceFiosOpAttr* attr, const char* path, std::uint32_t mode) {
-    return StatusSync(StartDirectoryCreate(attr, path, static_cast<std::uint16_t>(mode)));
+    std::int32_t attrError = SCE_FIOS_OK;
+    if (!Fios::CanRunSyncFast(attr, attrError)) {
+        return attrError != SCE_FIOS_OK ? attrError : StatusSync(StartDirectoryCreate(attr, path, static_cast<std::uint16_t>(mode)));
+    }
+    std::string target;
+    if (const std::int32_t error = Fios::CopyPath(path, target)) return error;
+    return Fios::FromKernelError(sceKernelMkdir(target.c_str(), static_cast<std::uint16_t>(mode)));
 }
 
 SceFiosOp APS5_VABI sceFiosDirectoryDelete(const SceFiosOpAttr* attr, const char* path) {
@@ -184,7 +219,7 @@ SceFiosOp APS5_VABI sceFiosDirectoryDelete(const SceFiosOpAttr* attr, const char
 }
 
 int APS5_VABI sceFiosDirectoryDeleteSync(const SceFiosOpAttr* attr, const char* path) {
-    return StatusSync(StartDirectoryDelete(attr, path));
+    return RunPathStatusSync(attr, path, RemoveDirectoryAt, StartDirectoryDelete);
 }
 
 SceFiosOp APS5_VABI sceFiosRename(const SceFiosOpAttr* attr, const char* oldPath, const char* newPath) {
@@ -192,7 +227,15 @@ SceFiosOp APS5_VABI sceFiosRename(const SceFiosOpAttr* attr, const char* oldPath
 }
 
 int APS5_VABI sceFiosRenameSync(const SceFiosOpAttr* attr, const char* oldPath, const char* newPath) {
-    return StatusSync(StartRename(attr, oldPath, newPath));
+    std::int32_t attrError = SCE_FIOS_OK;
+    if (!Fios::CanRunSyncFast(attr, attrError)) {
+        return attrError != SCE_FIOS_OK ? attrError : StatusSync(StartRename(attr, oldPath, newPath));
+    }
+    std::string destination;
+    if (const std::int32_t error = Fios::CopyPath(newPath, destination)) return error;
+    std::string source;
+    if (const std::int32_t error = Fios::CopyPath(oldPath, source)) return error;
+    return Fios::FromKernelError(sceKernelRename(source.c_str(), destination.c_str()));
 }
 
 SceFiosOp APS5_VABI sceFiosFileRead(const SceFiosOpAttr* attr, const char* path, void* buffer, SceFiosSize length, SceFiosOffset offset) {
@@ -200,7 +243,19 @@ SceFiosOp APS5_VABI sceFiosFileRead(const SceFiosOpAttr* attr, const char* path,
 }
 
 SceFiosSize APS5_VABI sceFiosFileReadSync(const SceFiosOpAttr* attr, const char* path, void* buffer, SceFiosSize length, SceFiosOffset offset) {
-    return CountSync(StartFileRead(attr, path, buffer, length, offset));
+    std::int32_t attrError = SCE_FIOS_OK;
+    if (!Fios::CanRunSyncFast(attr, attrError)) {
+        return attrError != SCE_FIOS_OK ? attrError : CountSync(StartFileRead(attr, path, buffer, length, offset));
+    }
+    std::string target;
+    if (const std::int32_t error = Fios::CopyPath(path, target)) return error;
+    std::int32_t invalid = SCE_FIOS_OK;
+    if (length < 0) invalid = SCE_FIOS_ERROR_BAD_SIZE;
+    else if (offset < 0) invalid = SCE_FIOS_ERROR_BAD_OFFSET;
+    else if (buffer == nullptr && length != 0) invalid = SCE_FIOS_ERROR_BAD_PTR;
+    Fios::Completion completion;
+    DoFileRead(target, buffer, length, offset, invalid, completion);
+    return completion.error != SCE_FIOS_OK ? completion.error : completion.result;
 }
 
 SceFiosOp APS5_VABI sceFiosFileWrite(const SceFiosOpAttr* attr, const char* path, const void* buffer, SceFiosSize length, SceFiosOffset offset) {
@@ -208,7 +263,19 @@ SceFiosOp APS5_VABI sceFiosFileWrite(const SceFiosOpAttr* attr, const char* path
 }
 
 SceFiosSize APS5_VABI sceFiosFileWriteSync(const SceFiosOpAttr* attr, const char* path, const void* buffer, SceFiosSize length, SceFiosOffset offset) {
-    return CountSync(StartFileWrite(attr, path, buffer, length, offset));
+    std::int32_t attrError = SCE_FIOS_OK;
+    if (!Fios::CanRunSyncFast(attr, attrError)) {
+        return attrError != SCE_FIOS_OK ? attrError : CountSync(StartFileWrite(attr, path, buffer, length, offset));
+    }
+    std::string target;
+    if (const std::int32_t error = Fios::CopyPath(path, target)) return error;
+    std::int32_t invalid = SCE_FIOS_OK;
+    if (length < 0) invalid = SCE_FIOS_ERROR_BAD_SIZE;
+    else if (offset < 0) invalid = SCE_FIOS_ERROR_BAD_OFFSET;
+    else if (buffer == nullptr && length != 0) invalid = SCE_FIOS_ERROR_BAD_PTR;
+    Fios::Completion completion;
+    DoFileWrite(target, buffer, length, offset, invalid, completion);
+    return completion.error != SCE_FIOS_OK ? completion.error : completion.result;
 }
 
 SceFiosOp APS5_VABI sceFiosFileTruncate(const SceFiosOpAttr* attr, const char* path, SceFiosSize length) {
@@ -216,7 +283,15 @@ SceFiosOp APS5_VABI sceFiosFileTruncate(const SceFiosOpAttr* attr, const char* p
 }
 
 int APS5_VABI sceFiosFileTruncateSync(const SceFiosOpAttr* attr, const char* path, SceFiosSize length) {
-    return StatusSync(StartFileTruncate(attr, path, length));
+    std::int32_t attrError = SCE_FIOS_OK;
+    if (!Fios::CanRunSyncFast(attr, attrError)) {
+        return attrError != SCE_FIOS_OK ? attrError : StatusSync(StartFileTruncate(attr, path, length));
+    }
+    std::string target;
+    if (const std::int32_t error = Fios::CopyPath(path, target)) return error;
+    Fios::Completion completion;
+    DoFileTruncate(target, length, completion);
+    return completion.error;
 }
 
 }

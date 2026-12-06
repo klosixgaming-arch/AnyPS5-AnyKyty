@@ -48,6 +48,7 @@ std::uint64_t TimespecToDate(std::int64_t seconds, std::int64_t nanoseconds);
 
 SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work);
 SceFiosOp SubmitFailed(const SceFiosOpAttr* attr, OpInfo info, std::int32_t error);
+bool CanRunSyncFast(const SceFiosOpAttr* attr, std::int32_t& attrError);
 std::int32_t Wait(SceFiosOp op);
 std::int32_t WaitUntil(SceFiosOp op, SceFiosTime deadline);
 bool SyncWait(SceFiosOp op, Completion& completion);

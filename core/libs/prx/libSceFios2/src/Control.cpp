@@ -92,18 +92,21 @@ std::mutex g_cacheFiltersMutex;
 std::vector<OverlayRecord> g_overlays;
 std::shared_ptr<const std::vector<ResolvedOverlay>> g_overlaySnapshot;
 std::mutex g_overlaysMutex;
+std::atomic<std::size_t> g_overlayCount{0};
 std::int32_t g_lastOverlayId = 0;
 
-std::string NormalizeOverlayPath(const std::string& path) {
+std::string NormalizeOverlayPath(std::string_view path) {
     std::string normalized;
+    normalized.reserve(path.size() + 1);
     std::size_t start = 0;
     const bool absolute = !path.empty() && path.front() == '/';
     while (start <= path.size()) {
-        const std::size_t end = std::min(path.find('/', start), path.size());
-        const std::string part = path.substr(start, end - start);
+        const std::size_t slash = path.find('/', start);
+        const std::size_t end = slash == std::string_view::npos ? path.size() : slash;
+        const std::string_view part = path.substr(start, end - start);
         if (!part.empty() && part != ".") {
-            if (!normalized.empty() || absolute) normalized += '/';
-            normalized += part;
+            if (!normalized.empty() || absolute) normalized.push_back('/');
+            normalized.append(part);
         }
         start = end + 1;
     }
@@ -505,6 +508,7 @@ int APS5_VABI sceFiosOverlayRemove(std::int32_t id) {
     if (found == g_overlays.end()) return SCE_FIOS_ERROR_BAD_OVERLAY;
     g_overlays.erase(found);
     g_overlaySnapshot.reset();
+    g_overlayCount.store(g_overlays.size(), std::memory_order_release);
     return SCE_FIOS_OK;
 }
 
@@ -547,12 +551,36 @@ int APS5_VABI sceFiosOverlayAdd(const void* overlay, void* context) {
     if (context != nullptr && !Fios::CopyOut(context, &id, sizeof(id))) return SCE_FIOS_ERROR_BAD_PTR;
     g_overlays.push_back(record);
     g_overlaySnapshot.reset();
+    g_overlayCount.store(g_overlays.size(), std::memory_order_release);
     return SCE_FIOS_OK;
 }
 
 int APS5_VABI sceFiosOverlayResolveSync(std::int32_t flag, const char* path, char* result, std::size_t capacity) {
     if (path == nullptr || result == nullptr) return SCE_FIOS_ERROR_BAD_PTR;
     if (capacity > 0x400) return SCE_FIOS_ERROR_BAD_SIZE;
+    if (g_overlayCount.load(std::memory_order_acquire) == 0) {
+        char buf[0x400];
+        std::size_t copiedLen = 0;
+        const char* src = path;
+        std::size_t remaining = capacity;
+        bool terminated = false;
+        while (remaining > 0) {
+            const std::size_t pageSpace = 0x1000 - (reinterpret_cast<std::uintptr_t>(src) & 0xfffu);
+            const std::size_t chunk = std::min<std::size_t>({remaining, pageSpace, sizeof(buf) - copiedLen});
+            if (!Fios::CopyIn(buf + copiedLen, src, chunk)) return SCE_FIOS_ERROR_BAD_PTR;
+            if (const void* nul = std::memchr(buf + copiedLen, '\0', chunk)) {
+                copiedLen = static_cast<const char*>(nul) - buf;
+                terminated = true;
+                break;
+            }
+            copiedLen += chunk;
+            src += chunk;
+            remaining -= chunk;
+        }
+        if (!terminated) return SCE_FIOS_ERROR_PATH_TOO_LONG;
+        if (!Fios::CopyOut(result, buf, copiedLen + 1)) return SCE_FIOS_ERROR_BAD_PTR;
+        return (flag != 0 && flag != 1) ? SCE_FIOS_ERROR_BAD_RESOLVE_FLAG : SCE_FIOS_OK;
+    }
     std::string input;
     const int copyError = CopyGuestString_nid_no_patch(path, capacity, input);
     if (copyError == 14) return SCE_FIOS_ERROR_BAD_PTR;
@@ -560,6 +588,7 @@ int APS5_VABI sceFiosOverlayResolveSync(std::int32_t flag, const char* path, cha
     if (!Fios::CopyOut(result, input.c_str(), input.size() + 1)) return SCE_FIOS_ERROR_BAD_PTR;
     if (flag != 0 && flag != 1) return SCE_FIOS_ERROR_BAD_RESOLVE_FLAG;
     const auto overlays = OverlaySnapshot();
+    if (overlays->empty()) return SCE_FIOS_OK;
     const std::string normalized = NormalizeOverlayPath(input);
     for (const auto& overlay : *overlays) {
         const std::string& destination = overlay.destination;
