@@ -112,6 +112,9 @@ struct ImageHeapTestAccess {
 	static uint64_t TransitBarriers(const ImageHeap& heap) {
 		return heap.m_cost_total.transit_barriers + heap.m_cost.transit_barriers;
 	}
+	static uint64_t ListBarriers(const ImageHeap& heap) {
+		return heap.m_cost_total.list_barriers + heap.m_cost.list_barriers;
+	}
 	static size_t   ActiveDcc(const ImageHeap& heap) { return heap.m_dcc_active.size(); }
 	static uint64_t Declines(const ImageHeap& heap) {
 		uint64_t count = 0;
@@ -123,6 +126,11 @@ struct ImageHeapTestAccess {
 		return limit - std::min(limit, Occupied(heap));
 	}
 	static size_t ViewBytes() { return sizeof(ImageHeap::View); }
+
+	static void MarkStaleAndRepoint(ImageHeap& heap, uint32_t slot) {
+		heap.Mark(slot, ImageHeap::State::Stale);
+		heap.Repoint();
+	}
 
 	static uint32_t LiveSlot(const ImageHeap& heap, const ShaderRecompiler::IR::DescriptorValue& value) {
 		for (const auto& [key, slot]: heap.m_index) {
@@ -142,6 +150,30 @@ struct ImageHeapTestAccess {
 	static const Buffer* ListBuffer(const ImageHeap& heap, const void* owner) {
 		const auto list = heap.m_lists.find({owner, 0u});
 		return list == heap.m_lists.end() ? nullptr : list->second.buffer.get();
+	}
+
+	static uint32_t ListStreamWord(const ImageHeap& heap, const void* owner, size_t slot) {
+		const auto list = heap.m_lists.find({owner, 0u});
+		if (list == heap.m_lists.end() || !list->second.streamed || list->second.stream_mapped == nullptr ||
+		    slot >= list->second.slots.size()) {
+			return UINT32_MAX;
+		}
+		uint32_t word = 0;
+		std::memcpy(&word, list->second.stream_mapped + slot * sizeof(uint32_t), sizeof(word));
+		return word;
+	}
+
+	static uint32_t ListSlotWord(const ImageHeap& heap, const void* owner, size_t slot) {
+		const auto list = heap.m_lists.find({owner, 0u});
+		if (list == heap.m_lists.end() || slot >= list->second.slots.size()) {
+			return UINT32_MAX;
+		}
+		return list->second.slots[slot];
+	}
+
+	static void SetListStreamBytes(ImageHeap& heap, uint64_t bytes) {
+		heap.m_list_stream_bytes = bytes;
+		heap.m_list_stream.reset();
 	}
 
 	static const Buffer* ViewBuffer(const ImageHeap& heap, const ShaderRecompiler::IR::ImageHeapRequest& request) {
@@ -647,6 +679,353 @@ void CheckHeapListEviction(GraphicContext& graphics, uint64_t address) {
 	std::memcpy(&last_slot, readback.Mapped().data(), sizeof(last_slot));
 	Check(expected != 0u && last_slot == expected, "the evicted buffer remains valid for a recorded GPU read");
 	graphics.device.destroyPipelineLayout(layout.value);
+}
+
+struct ListReadPush {
+	vk::DeviceAddress list_a;
+	vk::DeviceAddress list_b;
+	vk::DeviceAddress out;
+};
+
+struct ListReadPipeline {
+	vk::PipelineLayout layout   = nullptr;
+	vk::ShaderModule   shader   = nullptr;
+	vk::Pipeline       pipeline = nullptr;
+
+	void Destroy(vk::Device device) {
+		if (pipeline) device.destroyPipeline(pipeline);
+		if (shader) device.destroyShaderModule(shader);
+		if (layout) device.destroyPipelineLayout(layout);
+		pipeline = nullptr;
+		shader   = nullptr;
+		layout   = nullptr;
+	}
+};
+
+bool MakeListReadPipeline(GraphicContext& graphics, ListReadPipeline& out) {
+	const std::string source = R"(
+               OpCapability Shader
+               OpCapability PhysicalStorageBufferAddresses
+               OpExtension "SPV_KHR_physical_storage_buffer"
+               OpMemoryModel PhysicalStorageBuffer64 GLSL450
+               OpEntryPoint GLCompute %main "main" %push
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Words Block
+               OpMemberDecorate %Words 0 Offset 0
+               OpDecorate %arr ArrayStride 4
+               OpDecorate %Push Block
+               OpMemberDecorate %Push 0 Offset 0
+               OpMemberDecorate %Push 1 Offset 8
+               OpMemberDecorate %Push 2 Offset 16
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+        %i32 = OpTypeInt 32 1
+         %c0 = OpConstant %i32 0
+         %c1 = OpConstant %i32 1
+         %c2 = OpConstant %i32 2
+         %c3 = OpConstant %i32 3
+         %c4 = OpConstant %u32 4
+        %arr = OpTypeArray %u32 %c4
+      %Words = OpTypeStruct %arr
+  %words_ptr = OpTypePointer PhysicalStorageBuffer %Words
+   %word_ptr = OpTypePointer PhysicalStorageBuffer %u32
+       %Push = OpTypeStruct %words_ptr %words_ptr %words_ptr
+   %push_ptr = OpTypePointer PushConstant %Push
+       %push = OpVariable %push_ptr PushConstant
+ %push_words = OpTypePointer PushConstant %words_ptr
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %pa = OpAccessChain %push_words %push %c0
+          %a = OpLoad %words_ptr %pa
+         %pb = OpAccessChain %push_words %push %c1
+          %b = OpLoad %words_ptr %pb
+         %po = OpAccessChain %push_words %push %c2
+          %o = OpLoad %words_ptr %po
+        %pa1 = OpAccessChain %word_ptr %a %c0 %c1
+         %a1 = OpLoad %u32 %pa1 Aligned 4
+        %pa2 = OpAccessChain %word_ptr %a %c0 %c2
+         %a2 = OpLoad %u32 %pa2 Aligned 4
+        %pb1 = OpAccessChain %word_ptr %b %c0 %c1
+         %b1 = OpLoad %u32 %pb1 Aligned 4
+        %pb2 = OpAccessChain %word_ptr %b %c0 %c2
+         %b2 = OpLoad %u32 %pb2 Aligned 4
+        %po0 = OpAccessChain %word_ptr %o %c0 %c0
+               OpStore %po0 %a1 Aligned 4
+        %po1 = OpAccessChain %word_ptr %o %c0 %c1
+               OpStore %po1 %a2 Aligned 4
+        %po2 = OpAccessChain %word_ptr %o %c0 %c2
+               OpStore %po2 %b1 Aligned 4
+        %po3 = OpAccessChain %word_ptr %o %c0 %c3
+               OpStore %po3 %b2 Aligned 4
+               OpReturn
+               OpFunctionEnd
+)";
+	spvtools::SpirvTools  tools(SPV_ENV_VULKAN_1_3);
+	std::vector<uint32_t> spirv;
+	if (!tools.Assemble(source, &spirv) || !tools.Validate(spirv)) {
+		return false;
+	}
+	const vk::PushConstantRange range {.stageFlags = vk::ShaderStageFlagBits::eCompute,
+	                                   .offset     = 0u,
+	                                   .size       = sizeof(ListReadPush)};
+	const auto layout = graphics.device.createPipelineLayout({.pushConstantRangeCount = 1u, .pPushConstantRanges = &range});
+	if (layout.result != vk::Result::eSuccess) {
+		return false;
+	}
+	out.layout = layout.value;
+	const auto shader =
+	    graphics.device.createShaderModule({.codeSize = spirv.size() * sizeof(uint32_t), .pCode = spirv.data()});
+	if (shader.result != vk::Result::eSuccess) {
+		out.Destroy(graphics.device);
+		return false;
+	}
+	out.shader = shader.value;
+	vk::ComputePipelineCreateInfo info;
+	info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
+	info.stage.module = out.shader;
+	info.stage.pName  = "main";
+	info.layout       = out.layout;
+	const auto pipeline = graphics.device.createComputePipeline(nullptr, info);
+	if (pipeline.result != vk::Result::eSuccess) {
+		out.Destroy(graphics.device);
+		return false;
+	}
+	out.pipeline = pipeline.value;
+	return true;
+}
+
+void RecordListRead(Libs::Graphics::CommandBuffer& command, const ListReadPipeline& reader, vk::DeviceAddress list_a,
+                    vk::DeviceAddress list_b, vk::DeviceAddress out) {
+	command.EndRendering();
+	const auto        native = command.Handle();
+	const ListReadPush push {.list_a = list_a, .list_b = list_b, .out = out};
+	const vk::MemoryBarrier before {
+	    .srcAccessMask = vk::AccessFlagBits::eHostWrite | vk::AccessFlagBits::eTransferWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+	};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eComputeShader, {}, 1u, &before, 0u, nullptr, 0u, nullptr);
+	native.bindPipeline(vk::PipelineBindPoint::eCompute, reader.pipeline);
+	native.pushConstants(reader.layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push), &push);
+	native.dispatch(1u, 1u, 1u);
+	const vk::MemoryBarrier after {
+	    .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eHostRead,
+	};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost, {}, 1u, &after,
+	                       0u, nullptr, 0u, nullptr);
+}
+
+void CheckHeapSmallListStreaming(GraphicContext& graphics, uint64_t address) {
+	ListReadPipeline reader;
+	if (!MakeListReadPipeline(graphics, reader)) {
+		Check(false, "small list stream: create PhysicalStorageBuffer compute reader pipeline");
+		return;
+	}
+	const auto create_heap_layout = [&]() -> vk::PipelineLayout {
+		const auto empty = graphics.device.createDescriptorSetLayout({});
+		if (empty.result != vk::Result::eSuccess) return nullptr;
+		const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+		const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+		graphics.device.destroyDescriptorSetLayout(empty.value);
+		return layout.result == vk::Result::eSuccess ? layout.value : nullptr;
+	};
+
+	{
+		RenderContext renderer(graphics);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto&      heap     = renderer.GetImageHeap();
+		auto&      executor = renderer.GetRenderExecutor();
+		const auto layout   = create_heap_layout();
+		if (!layout) {
+			Check(false, "small list stream: create pipeline layout");
+			scheduler.Finish();
+			reader.Destroy(graphics.device);
+			return;
+		}
+		IR::ImageResource root;
+		root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		const std::array<IR::DescriptorValue, 2> set_a {HeapTexture(address + 0x4000u), HeapTexture(address + 0x8000u)};
+		const std::array<IR::DescriptorValue, 2> set_b {HeapTexture(address + 0xc000u), HeapTexture(address + 0x10000u)};
+		uint8_t                                  owner     = 0;
+		vk::DeviceAddress                        prev_addr = 0;
+		for (uint32_t draw = 0; draw < 16u; ++draw) {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const auto& values   = (draw & 1u) == 0u ? set_a : set_b;
+			const bool  admitted = heap.AcquireList({.owner = &owner, .root = &root, .values = values}, view);
+			Check(admitted && view.slots != 0 && view.slot_count == 3u,
+			      "small list stream: non-table small list returns a valid device address");
+			Check(ImageHeapTestAccess::ListBuffer(heap, &owner) == nullptr,
+			      "small list stream: non-table small list does not allocate a persistent DeviceLocal buffer");
+			Check(view.slots != prev_addr, "small list stream: each draw allocates a fresh streamed slice");
+			prev_addr = view.slots;
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+		}
+		Check(ImageHeapTestAccess::ListBarriers(heap) == 0u,
+		      "small list stream: changing small non-table lists across 16 draws emits zero list barriers");
+
+		IR::ImageHeapView repoint_view;
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner, .root = &root, .values = set_a}, repoint_view),
+		      "small list stream: reacquire small list before repoint");
+		const auto old_word = ImageHeapTestAccess::ListStreamWord(heap, &owner, 1u);
+		Check(old_word != 0u && old_word != UINT32_MAX,
+		      "small list stream: initial streamed slot word is populated");
+		ImageHeapTestAccess::MarkStaleAndRepoint(heap, old_word & ((1u << IR::ImageHeapKindShift) - 1u));
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+		const auto new_word = ImageHeapTestAccess::ListStreamWord(heap, &owner, 1u);
+		Check(new_word != old_word && new_word != 0u && new_word != UINT32_MAX,
+		      "small list stream: Commit patches repointed slot into the streamed slice");
+		Check(ImageHeapTestAccess::ListBarriers(heap) == 0u,
+		      "small list stream: repoint patch commits with zero list barriers");
+		scheduler.Finish();
+		graphics.device.destroyPipelineLayout(layout);
+	}
+
+	const auto     atom        = std::max<uint64_t>(16u, graphics.physical_device_properties.limits.nonCoherentAtomSize);
+	const uint64_t slice_bytes = ((atom + 15u) / 16u) * 16u;
+	const size_t   list_count  = static_cast<size_t>(slice_bytes / sizeof(uint32_t) - 2u);
+	std::vector<IR::DescriptorValue> values_a(list_count);
+	std::vector<IR::DescriptorValue> values_b(list_count);
+	std::vector<IR::DescriptorValue> values_c(list_count);
+	values_a[0] = HeapTexture(address + 0x14000u);
+	values_a[1] = HeapTexture(address + 0x18000u);
+	values_b[0] = HeapTexture(address + 0x1c000u);
+	values_b[1] = HeapTexture(address + 0x20000u);
+	values_c[0] = HeapTexture(address + 0x24000u);
+	values_c[1] = HeapTexture(address + 0x28000u);
+	IR::ImageResource root;
+	root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+
+	{
+		RenderContext renderer(graphics);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto&      heap     = renderer.GetImageHeap();
+		auto&      executor = renderer.GetRenderExecutor();
+		const auto layout   = create_heap_layout();
+		if (!layout) {
+			Check(false, "small list wrap: create pipeline layout");
+			scheduler.Finish();
+			reader.Destroy(graphics.device);
+			return;
+		}
+		ImageHeapTestAccess::SetListStreamBytes(heap, slice_bytes);
+		Buffer out(graphics, scheduler, MemoryUsage::Download, 0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		           16u);
+		std::memset(out.Mapped().data(), 0xff, out.Size());
+
+		uint8_t           owner_a = 0, owner_b = 0, owner_c = 0;
+		IR::ImageHeapView view_a, view_b, view_c;
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner_a, .root = &root, .values = values_a}, view_a),
+		      "small list wrap: acquire first list in draw");
+		Check(heap.AcquireList({.owner = &owner_b, .root = &root, .values = values_b}, view_b),
+		      "small list wrap: acquire wrapping second list in same draw");
+		const auto expected_a1_before = ImageHeapTestAccess::ListSlotWord(heap, &owner_a, 1u);
+		const auto expected_a2        = ImageHeapTestAccess::ListSlotWord(heap, &owner_a, 2u);
+		const auto expected_b1        = ImageHeapTestAccess::ListSlotWord(heap, &owner_b, 1u);
+		const auto expected_b2        = ImageHeapTestAccess::ListSlotWord(heap, &owner_b, 2u);
+		Check(expected_a1_before != 0u && expected_a2 != 0u && expected_b1 != 0u && expected_b2 != 0u &&
+		          expected_a1_before != expected_b1 && expected_a2 != expected_b2,
+		      "small list wrap: both lists carry distinct slot words");
+		ImageHeapTestAccess::MarkStaleAndRepoint(heap, expected_a1_before & ((1u << IR::ImageHeapKindShift) - 1u));
+		const auto expected_a1_after = ImageHeapTestAccess::ListSlotWord(heap, &owner_a, 1u);
+		Check(expected_a1_after != expected_a1_before && expected_a1_after != 0u && expected_a1_after != UINT32_MAX,
+		      "small list wrap: repoint updates first list slot word before Commit");
+
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+		RecordListRead(scheduler.Current(), reader, view_a.slots, view_b.slots, out.BufferDeviceAddress());
+
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner_c, .root = &root, .values = values_c}, view_c),
+		      "small list wrap: subsequent draw acquires third list while previous draw is in flight");
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+
+		scheduler.Finish();
+		out.Invalidate(0, 16u);
+		std::array<uint32_t, 4> got {};
+		std::memcpy(got.data(), out.Mapped().data(), sizeof(got));
+		Check(got[0] == expected_a1_after && got[1] == expected_a2 && got[2] == expected_b1 && got[3] == expected_b2,
+		      "small list wrap: shader read observes both wrapped lists and Commit repoint patch intact");
+		graphics.device.destroyPipelineLayout(layout);
+	}
+
+	{
+		RenderContext renderer(graphics);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto&      heap     = renderer.GetImageHeap();
+		auto&      executor = renderer.GetRenderExecutor();
+		const auto layout   = create_heap_layout();
+		if (!layout) {
+			Check(false, "small list tick change: create pipeline layout");
+			scheduler.Finish();
+			reader.Destroy(graphics.device);
+			return;
+		}
+		ImageHeapTestAccess::SetListStreamBytes(heap, slice_bytes * 2u);
+		Buffer out(graphics, scheduler, MemoryUsage::Download, 0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		           16u);
+		std::memset(out.Mapped().data(), 0xff, out.Size());
+
+		uint8_t           owner_a = 0, owner_b = 0, owner_c = 0;
+		IR::ImageHeapView view_a, view_b, view_c;
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner_a, .root = &root, .values = values_a}, view_a),
+		      "small list tick change: acquire first list in draw");
+		const auto expected_a1 = ImageHeapTestAccess::ListSlotWord(heap, &owner_a, 1u);
+		const auto expected_a2 = ImageHeapTestAccess::ListSlotWord(heap, &owner_a, 2u);
+
+		const auto t1 = scheduler.CurrentTick();
+		scheduler.Flush();
+		scheduler.Wait(t1);
+		const auto t2 = scheduler.CurrentTick();
+		Check(scheduler.IsFree(t1) && t2 > t1,
+		      "small list tick change: flush advances tick and completes first acquisition tick");
+
+		Check(heap.AcquireList({.owner = &owner_b, .root = &root, .values = values_b}, view_b),
+		      "small list tick change: acquire second list in same draw after tick advance");
+		const auto expected_b1 = ImageHeapTestAccess::ListSlotWord(heap, &owner_b, 1u);
+		const auto expected_b2 = ImageHeapTestAccess::ListSlotWord(heap, &owner_b, 2u);
+		Check(expected_a1 != expected_b1 && expected_a2 != expected_b2,
+		      "small list tick change: lists carry distinct slot words");
+
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+		RecordListRead(scheduler.Current(), reader, view_a.slots, view_b.slots, out.BufferDeviceAddress());
+
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner_c, .root = &root, .values = values_c}, view_c),
+		      "small list tick change: wrapping follow-up draw acquires overwriting slice");
+		Check(scheduler.IsFree(t2),
+		      "small list tick change: wrapping overwrite waits for draw tick holding extended watch");
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+
+		scheduler.Finish();
+		out.Invalidate(0, 16u);
+		std::array<uint32_t, 4> got {};
+		std::memcpy(got.data(), out.Mapped().data(), sizeof(got));
+		Check(got[0] == expected_a1 && got[1] == expected_a2 && got[2] == expected_b1 && got[3] == expected_b2,
+		      "small list tick change: shader read observes both lists intact across tick advance and wrap");
+		graphics.device.destroyPipelineLayout(layout);
+	}
+
+	reader.Destroy(graphics.device);
 }
 
 void CheckHeapDiscovery(GraphicContext& graphics, uint64_t address, uint64_t bytes, bool verify) {
@@ -2418,6 +2797,7 @@ int HeapReplay(bool discovery, bool verify = false) {
 		CheckHeapExhaustion(gpu.graphics, address, bytes);
 		CheckHeapReserve(gpu.graphics, address, bytes);
 		CheckHeapListEviction(gpu.graphics, address);
+		CheckHeapSmallListStreaming(gpu.graphics, address);
 		CheckHeapProfileDedup(gpu.graphics, address, bytes);
 	}
 	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");

@@ -55,6 +55,7 @@ constexpr size_t   MaxGpuRuns               = 64;
 constexpr size_t   MaxFoundRanges           = 64;
 constexpr uint32_t ReportFrames             = 300;
 constexpr uint64_t CompareBytes             = 32;
+constexpr size_t   MaxStreamListBytes       = 4096u;
 constexpr size_t   MaxReadbacks             = 4;
 constexpr uint32_t UnreadMs                 = 60'000;
 constexpr uint32_t ParkCheckMs              = 1'000;
@@ -414,7 +415,14 @@ void ImageHeap::BeginDraw() {
 	if (!m_repends.empty()) FlushRepends();
 	m_have_fallback = false;
 	m_active.clear();
+	for (auto* list: m_active_lists) {
+		if (list->streamed && list->stream_buffer != m_list_stream.get()) {
+			list->stream_buffer = nullptr;
+			list->stream_mapped = nullptr;
+		}
+	}
 	m_active_lists.clear();
+	RetireListStreams(m_context.GetCommandScheduler());
 	m_context.GetBufferCache().BeginHeapDraw();
 	ServiceMisses();
 }
@@ -1124,17 +1132,71 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	held.dirty_end   = std::min(held.dirty_end, slots);
 	held.dirty_begin = std::min(held.dirty_begin, held.dirty_end);
 	for (size_t slot = 0; slot < m_scratch.size(); ++slot) Assign(held, slot, m_scratch[slot]);
-	if (held.buffer == nullptr || slots * sizeof(uint32_t) > held.buffer->Size()) {
-		if (held.buffer != nullptr && scheduler.Active()) {
-			scheduler.DeferOperation([buffer = std::move(held.buffer)] {});
+	const uint64_t list_bytes  = slots * sizeof(uint32_t);
+	const bool     want_stream = table == nullptr && list_bytes <= std::min<uint64_t>(MaxStreamListBytes, m_list_stream_bytes);
+	bool           stream_ok   = false;
+	if (want_stream) {
+		if (!m_list_stream) {
+			m_list_stream = std::make_unique<StreamBuffer>(
+			    m_context.GetGraphics(), scheduler, MemoryUsage::Stream, m_list_stream_bytes, MemoryTelemetry::Kind::Upload);
 		}
-		held.buffer = SlotBuffer(m_context, (slots - 1u) * sizeof(uint32_t));
-		Widen(held.dirty_begin, held.dirty_end, 0u, slots);
+		const bool has_active_stream = std::ranges::any_of(m_active_lists, [&](const List* active) {
+			return active->streamed && active->stream_buffer == m_list_stream.get();
+		});
+		std::pair<uint8_t*, uint64_t> allocation {nullptr, 0};
+		if (!has_active_stream || !m_list_stream->WouldWrap(list_bytes, 16)) {
+			allocation = m_list_stream->Map(list_bytes, 16, !has_active_stream);
+		}
+		if (allocation.first == nullptr && has_active_stream) {
+			m_retired_list_streams.push_back(std::move(m_list_stream));
+			m_list_stream = std::make_unique<StreamBuffer>(
+			    m_context.GetGraphics(), scheduler, MemoryUsage::Stream, m_list_stream_bytes, MemoryTelemetry::Kind::Upload);
+			allocation = m_list_stream->Map(list_bytes, 16, true);
+		}
+		if (allocation.first != nullptr) {
+			if (held.buffer != nullptr) {
+				if (scheduler.Active()) {
+					scheduler.DeferOperation([buffer = std::move(held.buffer)] {});
+				} else {
+					held.buffer.reset();
+				}
+			}
+			const auto flush_size = m_list_stream->LastMappedSize();
+			std::memcpy(allocation.first, held.slots.data(), list_bytes);
+			m_list_stream->Commit();
+			held.streamed      = true;
+			held.stream_buffer = m_list_stream.get();
+			held.stream_mapped = allocation.first;
+			held.stream_offset = allocation.second;
+			held.stream_size   = flush_size;
+			held.stream_lap    = m_list_stream->Lap();
+			held.stream_tick   = scheduler.CurrentTick();
+			held.stream_addr   = m_list_stream->BufferDeviceAddress() + allocation.second;
+			held.dirty_begin   = held.dirty_end = 0;
+			stream_ok          = true;
+		}
+	}
+	if (!stream_ok) {
+		held.streamed      = false;
+		held.stream_buffer = nullptr;
+		held.stream_mapped = nullptr;
+		held.stream_offset = 0;
+		held.stream_size   = 0;
+		held.stream_lap    = 0;
+		held.stream_tick   = 0;
+		held.stream_addr   = 0;
+		if (held.buffer == nullptr || list_bytes > held.buffer->Size()) {
+			if (held.buffer != nullptr && scheduler.Active()) {
+				scheduler.DeferOperation([buffer = std::move(held.buffer)] {});
+			}
+			held.buffer = SlotBuffer(m_context, (slots - 1u) * sizeof(uint32_t));
+			Widen(held.dirty_begin, held.dirty_end, 0u, slots);
+		}
 	}
 	if (std::ranges::find(m_active_lists, &held) == m_active_lists.end()) {
 		m_active_lists.push_back(&held);
 	}
-	result = {.slots      = held.buffer->BufferDeviceAddress(),
+	result = {.slots      = held.streamed ? held.stream_addr : held.buffer->BufferDeviceAddress(),
 	          .slot_count = static_cast<uint32_t>(slots - 1u),
 	          .kinds      = shape.kinds};
 	if (unparked) Repoint();
@@ -1170,9 +1232,36 @@ void ImageHeap::Unlink(List& list, size_t slot, uint32_t entry) {
 	element_uses.pop_back();
 }
 
+void ImageHeap::RetireListStreams(CommandScheduler& scheduler) {
+	if (m_retired_list_streams.empty()) return;
+	if (scheduler.Active()) {
+		scheduler.DeferOperation([streams = std::move(m_retired_list_streams)] {});
+	}
+	m_retired_list_streams.clear();
+}
+
 void ImageHeap::UploadLists(CommandBuffer& buffer) {
 	m_list_copies.clear();
+	auto&      scheduler    = m_context.GetCommandScheduler();
+	const auto current_tick = scheduler.CurrentTick();
 	for (auto* list: m_active_lists) {
+		if (list->streamed) {
+			if (list->dirty_begin != list->dirty_end) {
+				std::memcpy(list->stream_mapped, list->slots.data(), list->slots.size() * sizeof(uint32_t));
+				list->stream_buffer->Flush(list->stream_offset, list->stream_size);
+				list->dirty_begin = list->dirty_end = 0;
+			}
+			if (list->stream_buffer == m_list_stream.get()) {
+				if (list->stream_tick != current_tick) {
+					m_list_stream->ExtendWatch(list->stream_lap, list->stream_offset, list->stream_size, current_tick);
+					list->stream_tick = current_tick;
+				}
+			} else {
+				list->stream_buffer = nullptr;
+				list->stream_mapped = nullptr;
+			}
+			continue;
+		}
 		if (list->dirty_begin == list->dirty_end) continue;
 		const auto words = std::span(list->slots).subspan(list->dirty_begin, list->dirty_end - list->dirty_begin);
 		const auto [source, offset] = m_context.GetBufferCache().UploadHeapData(
@@ -1184,6 +1273,7 @@ void ImageHeap::UploadLists(CommandBuffer& buffer) {
 		                         .copy        = {offset, list->dirty_begin * sizeof(uint32_t), words.size_bytes()}});
 		list->dirty_begin = list->dirty_end = 0;
 	}
+	RetireListStreams(scheduler);
 	if (m_list_copies.empty()) return;
 	buffer.EndRendering();
 	const auto native = buffer.Handle();

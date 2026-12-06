@@ -545,6 +545,44 @@ void StreamBuffer::Commit() {
 	watch.tick        = tick;
 }
 
+bool StreamBuffer::WouldWrap(uint64_t size, uint64_t alignment) const {
+	if (Mapped().empty()) {
+		return false;
+	}
+	uint64_t   mapped_size = size;
+	const auto atom        = Graphics().physical_device_properties.limits.nonCoherentAtomSize;
+	if (!NormalizeReservation(IsCoherent(), atom, mapped_size, alignment) || mapped_size > Size()) {
+		return false;
+	}
+	uint64_t aligned_offset = 0;
+	if (!AlignUp(m_offset, alignment, aligned_offset)) {
+		return false;
+	}
+	return aligned_offset > Size() - mapped_size;
+}
+
+void StreamBuffer::ExtendWatch(uint64_t lap, uint64_t offset, uint64_t size, uint64_t tick) {
+	if (size == 0) {
+		return;
+	}
+	const uint64_t end    = offset > UINT64_MAX - size ? UINT64_MAX : offset + size;
+	const auto     extend = [&](std::vector<Watch>& watches, size_t count) {
+		uint64_t previous = 0;
+		for (size_t i = 0; i < count; ++i) {
+			const uint64_t upper = watches[i].upper_bound;
+			if (upper > offset && previous < end && watches[i].tick < tick) {
+				watches[i].tick = tick;
+			}
+			previous = upper;
+		}
+	};
+	if (lap == m_lap) {
+		extend(m_current_watches, m_current_watch_cursor);
+	} else if (lap + 1u == m_lap && m_invalidation_mark.has_value()) {
+		extend(m_previous_watches, *m_invalidation_mark);
+	}
+}
+
 StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment) {
 	if (const auto [mapped, offset] = Map(size, alignment); mapped != nullptr) {
 		Commit();
