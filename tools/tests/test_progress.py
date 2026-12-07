@@ -1423,5 +1423,18 @@ class InertStatementTests(unittest.TestCase):
         self.assertIn('b', progress.inert_parameters('int f(int a, const char* b)'))
 
 
+class SourceBranchTests(unittest.TestCase):
+    def test_summary_uses_github_ref_and_progress_branch(self):
+        libraries = {"done": 1, "todo": 1, "total": 2, "percent": 50, "groups": [{"name": "libShared", "shared_sources": "libExample"}]}
+        shaders = {"done": 1, "todo": 1, "total": 2, "percent": 50, "groups": [{"name": "SOP2", "done": 1, "todo": 1}], "extra": []}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "simnJS/AnyPS5", "GITHUB_REF_NAME": "AnyKyty"}, clear=False):
+            html_out = progress.summary(libraries, shaders)
+        self.assertIn("https://github.com/simnJS/AnyPS5/blob/AnyKyty/tools/progress.py", html_out)
+        self.assertIn("https://github.com/simnJS/AnyPS5/blob/AnyKyty/core/libs/prx/libExample", html_out)
+        self.assertIn("after relevant pushes to <code>AnyKyty</code>", html_out)
+        with patch.dict(os.environ, {"PROGRESS_BRANCH": "refs/heads/custom"}, clear=False):
+            self.assertEqual(progress.source_branch(), "custom")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -57,7 +57,18 @@ OPCODES = ROOT / "core" / "shader" / "recompiler" / "RdnaDecoder" / "include" / 
 ISA = Path(__file__).resolve().parent / "rdna_isa.txt"
 ISA_FORMS = Path(__file__).resolve().parent / "rdna2_isa_forms.txt"
 ISA_GFX1013 = Path(__file__).resolve().parent / "gfx1013_isa_forms.txt"
-SOURCE = f'https://github.com/{os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")}/blob/main'
+def source_branch():
+    branch = (os.environ.get("PROGRESS_BRANCH") or os.environ.get("GITHUB_REF_NAME") or "").strip().removeprefix("refs/heads/")
+    return branch or "main"
+
+
+def source_url():
+    repo = os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5").strip() or "boykopovar/AnyPS5"
+    return f"https://github.com/{repo}/blob/{source_branch()}"
+
+
+SOURCE_BRANCH = source_branch()
+SOURCE = source_url()
 DEFINITION = re.compile(r"\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?(?:try\s*)?\{")
 STATIC_DECLARATION = re.compile(r"\bstatic\b[^;{}]*\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?;")
 EXPORT = re.compile(r"\bAPS5_EXPORT\s*\(\s*LITERAL\s*,\s*(\w+)\s*\)")
@@ -1182,7 +1193,7 @@ def table(heading, column, data):
         if "shared_sources" in group:
             owner = escape(group["shared_sources"])
             rows.append(f'<tr><td>{escape(group["name"])}</td><td colspan="3">Shared sources: '
-                        f'<a href="{SOURCE}/core/libs/prx/{owner}">{owner}</a></td></tr>')
+                        f'<a href="{source_url()}/core/libs/prx/{owner}">{owner}</a></td></tr>')
             continue
         total = group["done"] + group["todo"]
         if not total:
@@ -1216,7 +1227,7 @@ def gfx1013_section(source):
         f'<tr><td>Instruction forms with a translator case</td><td>{instructions["translated"]}</td><td>{instructions["total"]}</td></tr>',
         f'<tr><td>DPP forms decoded</td><td>{dpp["decoded"]}</td><td>{dpp["total"]}</td></tr></table>',
         f'<p>This pinned reference profile uses AMD RDNA1 forms, the gfx1013 BVH encodings and explicitly sourced LLVM forms '
-        f'(<a href="{SOURCE}/tools/gfx1013_isa_forms.txt">inventory and provenance</a>). '
+        f'(<a href="{source_url()}/tools/gfx1013_isa_forms.txt">inventory and provenance</a>). '
         "The PS5 uses gfx1013, but this public-source profile is not a complete console ISA or hardware verification. "
         "Literal positions, SDWA selectors and NSA operand layouts are not separate forms. "
         "Decoded means opcode-table recognition; a translator case does not establish correct execution.</p>",
@@ -1236,7 +1247,7 @@ def still_needed_html(source):
     total, areas = data["throws"]
     left = [f"<h3>Unsupported-throw sites by area ({total})</h3>", "<table>", *bar_rows([(n, c, 0) for n, c in areas], THROW_COLOR, total), "</table>",
             f'<h3>Image formats (of {data["formats"][0][2]})</h3>', "<table>", *bar_rows(data["formats"], FORMAT_COLOR), "</table>",
-            f'<p>Formats are counted from <a href="{SOURCE}/core/libs/prx/libSceAgcDriver/Graphics/src/TextureFormat.cpp">TextureFormat.cpp</a> '
+            f'<p>Formats are counted from <a href="{source_url()}/core/libs/prx/libSceAgcDriver/Graphics/src/TextureFormat.cpp">TextureFormat.cpp</a> '
             "and the recompiler's format tables: sampled and typed-buffer formats the recompiler handles, and formats the driver maps to a Vulkan format.</p>"]
     right = ["<h3>RDNA2 reference forms still needed</h3>" if "profiles" in source else "<h3>Instruction forms still needed</h3>"]
     for heading, groups in data["lists"]:
@@ -1268,10 +1279,10 @@ def shader_source_section(source):
         "<p>These numbers are counted from the recompiler's code, not from playing games, so they say nothing about whether a game runs. A form counts as decoded when the decoder's opcode tables map it "
         "to an opcode (VOP3 and DPP rules included); it counts as translated when the translator has a case for that opcode, "
         "which does not show the translation is correct. Forms are the base, VOP3 and DPP encodings of the AMD RDNA 2 "
-        f'instruction set (<a href="{SOURCE}/tools/rdna2_isa_forms.txt">tools/rdna2_isa_forms.txt</a>); SDWA forms are not counted. '
-        f'Unsupported throws are <code>throw</code> statements in <a href="{SOURCE}/core/shader/recompiler">core/shader/recompiler</a> '
+        f'instruction set (<a href="{source_url()}/tools/rdna2_isa_forms.txt">tools/rdna2_isa_forms.txt</a>); SDWA forms are not counted. '
+        f'Unsupported throws are <code>throw</code> statements in <a href="{source_url()}/core/shader/recompiler">core/shader/recompiler</a> '
         "whose message or exception type says unsupported or not implemented. "
-        f'<a href="{SOURCE}/tools/shader_scan.py">How it is measured</a>.</p>',
+        f'<a href="{source_url()}/tools/shader_scan.py">How it is measured</a>.</p>',
         still_needed_html(source),
     ])
 
@@ -1281,8 +1292,8 @@ def shader_page(shader_source, shaders, extra):
         profile = shader_source.get("profiles", {}).get("gfx1013")
         return ([gfx1013_section(profile)] if profile else []) + [shader_source_section(shader_source)]
     return [table("GPU shader instructions", "Encoding", shaders),
-            f'<p>The total is the AMD RDNA 1 + RDNA 2 instruction list (<a href="{SOURCE}/tools/rdna_isa.txt">tools/rdna_isa.txt</a>). '
-            f'An instruction is implemented when the <a href="{SOURCE}/core/shader/recompiler/RdnaDecoder">decoder</a> recognizes it. '
+            f'<p>The total is the AMD RDNA 1 + RDNA 2 instruction list (<a href="{source_url()}/tools/rdna_isa.txt">tools/rdna_isa.txt</a>). '
+            f'An instruction is implemented when the <a href="{source_url()}/core/shader/recompiler/RdnaDecoder">decoder</a> recognizes it. '
             f"Decoded opcodes not present in AMD's public list are not counted: {extra}.</p>"]
 
 
@@ -1318,16 +1329,16 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
         '</head><body>',
         "<h1>Progress</h1>",
         '<img src="progress.svg" alt="progress">',
-        f'<p>Generated by <a href="{SOURCE}/tools/progress.py">tools/progress.py</a> after relevant pushes to <code>main</code>, '
+        f'<p>Generated by <a href="{source_url()}/tools/progress.py">tools/progress.py</a> after relevant pushes to <code>{escape(source_branch())}</code>, '
         "daily, and when the Pages workflow is run manually. "
         'Raw numbers: <a href="progress.json">progress.json</a>.</p>',
         table("System libraries", "Library", libraries),
         "<p>A function is implemented when it no longer calls <code>NotImplemented_nid_no_patch</code>; "
         "comparison reports separately mark implemented functions whose body only returns a constant or throws. "
-        f'The total only includes functions already declared in <a href="{SOURCE}/core/libs/prx">core/libs/prx</a>, '
+        f'The total only includes functions already declared in <a href="{source_url()}/core/libs/prx">core/libs/prx</a>, '
         "not every function exported by the PS5 firmware. Shared-source libraries are counted only at their source library. "
         "Libraries with no exports only provide an empty module for titles that load them. "
-        f'<a href="{SOURCE}/docs/dev/PROGRESS.md">Counting rules</a>.</p>',
+        f'<a href="{source_url()}/docs/dev/PROGRESS.md">Counting rules</a>.</p>',
         *open_pr_progress_section(open_pr_progress),
         *shader_page(shader_source, shaders, extra),
         '<p><a href="history.html">Progress history</a> (one point per day).</p>',
