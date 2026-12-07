@@ -120,9 +120,7 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
 
     std::vector<TlsAccess> accesses;
     std::vector<GsTrap> gsTraps;
-    std::set<Domain::VirtualAddress> entryRoots;
-    const auto instructions = Relinker::CodeInstructionCollector().Collect(source, headers, [&](auto completed, auto total) { report(7000 * completed / total); }, &entryRoots, message, functionSymbolRoots);
-    std::uint64_t scanned = 0;
+    std::vector<Domain::VirtualAddress> entryRoots;
 
     bool hasExecSpan = false;
     std::uint32_t minExecRva = std::numeric_limits<std::uint32_t>::max();
@@ -209,44 +207,34 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
         return true;
     };
 
-    const auto instrTotal = std::max<std::size_t>(instructions.size(), 1);
-    const bool hasProgress = static_cast<bool>(progress);
-    for (const auto& header : headers) {
-        if (header.Type == 7) {
-            if (tls != nullptr)
-                throw Domain::RelinkerException("Multiple ELF TLS segments");
-            tls = &header;
-        }
-        if (header.Type != 1 || (header.Flags & 1) == 0)
-            continue;
-        std::optional<std::uint32_t> fastBaseRva;
-        if (header.FileSize > 0) {
-            try {
-                fastBaseRva = image.GetRva(header.MappedAddress, header.FileSize);
-            } catch (const Domain::RelinkerException&) {
+    const Domain::ProgramHeader* activeHeader = nullptr;
+    std::optional<std::uint32_t> fastBaseRva;
+    Relinker::CodeInstructionCollector().CollectEach(
+        source, headers,
+        [&](const Domain::ProgramHeader& header, const Domain::VirtualAddress instruction, const std::size_t decodedLength, const bool insidePrevious) {
+            if (&header != activeHeader) {
+                activeHeader = &header;
+                fastBaseRva.reset();
+                if (header.FileSize > 0) {
+                    try {
+                        fastBaseRva = image.GetRva(header.MappedAddress, header.FileSize);
+                    } catch (const Domain::RelinkerException&) {
+                    }
+                }
             }
-        }
-        std::uint64_t decodedEnd = 0;
-        for (auto instruction = std::lower_bound(instructions.begin(), instructions.end(), header.MappedAddress); instruction != instructions.end() && *instruction - header.MappedAddress < header.FileSize; ++instruction) {
-            if (hasProgress && scanned % 4096 == 0) report(7000 + 2000 * scanned / instrTotal);
-            ++scanned;
-            const auto offset = *instruction - header.MappedAddress;
+            const auto offset = instruction - header.MappedAddress;
             const auto* bytes = source.data() + header.Offset + offset;
             const auto remaining = static_cast<std::size_t>(header.FileSize - offset);
             if (!needsFullDecode(bytes, remaining)) {
-                const auto length = decoder.Decode(bytes, remaining);
                 if (!fastBaseRva)
-                    static_cast<void>(image.GetRva(header.MappedAddress + offset, length));
-                decodedEnd = std::max(decodedEnd, *instruction + length);
-                continue;
+                    static_cast<void>(image.GetRva(header.MappedAddress + offset, decodedLength));
+                return;
             }
             const auto info = decoder.DecodeInstruction(bytes, remaining);
             const auto rva = fastBaseRva ? CheckedRva(*fastBaseRva + offset) : image.GetRva(header.MappedAddress + offset, info.Length);
-            const bool insidePrevious = *instruction < decodedEnd;
-            decodedEnd = std::max(decodedEnd, *instruction + info.Length);
             const auto checkProtectedEntry = [&](const std::size_t length) {
-                const auto entry = entryRoots.upper_bound(*instruction);
-                if (entry != entryRoots.end() && *entry - *instruction < length)
+                const auto entry = std::upper_bound(entryRoots.begin(), entryRoots.end(), instruction);
+                if (entry != entryRoots.end() && *entry - instruction < length)
                     throw Domain::RelinkerException("TLS rewrite would overwrite an executable entry point", header.Offset + *entry - header.MappedAddress);
             };
 
@@ -258,10 +246,10 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
 
             if (info.SegmentPrefix == 0x65 && !insidePrevious) {
                 if (info.HasMemoryOperand) {
-                    const auto entry = entryRoots.upper_bound(*instruction);
-                    gsTraps.push_back({rva, info.Length, entry != entryRoots.end() && *entry - *instruction < info.Length ? std::optional<Domain::FileByteOffset>(header.Offset + *entry - header.MappedAddress) : std::nullopt});
+                    const auto entry = std::upper_bound(entryRoots.begin(), entryRoots.end(), instruction);
+                    gsTraps.push_back({rva, info.Length, entry != entryRoots.end() && *entry - instruction < info.Length ? std::optional<Domain::FileByteOffset>(header.Offset + *entry - header.MappedAddress) : std::nullopt});
                 }
-                continue;
+                return;
             }
             if (info.SegmentPrefix != 0 && !(insidePrevious && info.SegmentPrefix != 0x64)) {
                 const auto position = info.OpcodeOffset;
@@ -313,10 +301,10 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
                     }
                     checkProtectedEntry(length);
                     accesses.push_back({rva, header.Offset + offset, length, false, 0, addressRegister, 0, isAlu ? bytes[position] : std::uint8_t{0}, *address, wide, std::move(moved)});
-                    continue;
+                    return;
                 }
                 if (!loadValue && !storeImmediate && !aluRead) {
-                    if (insidePrevious) continue;
+                    if (insidePrevious) return;
                     std::ostringstream message;
                     message << "Unsupported Windows guest TLS instruction (bytes:" << std::hex << std::setfill('0');
                     for (std::size_t index = 0; index < info.Length; ++index)
@@ -327,6 +315,14 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
                 checkProtectedEntry(info.Length);
                 accesses.push_back({rva, header.Offset + offset, info.Length, storeImmediate, storeImmediate ? Io::ReadU32(source, header.Offset + offset + position + 7) : 0, storeImmediate ? std::uint8_t{0} : loadRegister, storeImmediate ? 0 : Io::ReadU32(source, header.Offset + offset + position + 3), aluRead ? bytes[position] : std::uint8_t{0}});
             }
+        },
+        [&](auto completed, auto total) { report(7000 * completed / std::max<std::uint64_t>(total, 1)); },
+        &entryRoots, message, functionSymbolRoots);
+    for (const auto& header : headers) {
+        if (header.Type == 7) {
+            if (tls != nullptr)
+                throw Domain::RelinkerException("Multiple ELF TLS segments");
+            tls = &header;
         }
     }
 
