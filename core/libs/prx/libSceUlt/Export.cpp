@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -105,14 +106,17 @@ int QueueTransfer(void* queue, void* data, const void* source, bool push, bool b
         const bool tracked = CurrentWaitRecord(record, push ? 2 : 1);
         if (tracked) records.push_back(record);
         ++waiters;
+        if (push) ++pool._waitingPushers;
         try {
             (push ? pool._spaceAvailable : state->_dataAvailable).wait(lock, ready);
         } catch (...) {
             --waiters;
+            if (push) --pool._waitingPushers;
             if (tracked) RemoveWaitRecord(records, record);
             throw;
         }
         --waiters;
+        if (push) --pool._waitingPushers;
         if (tracked) RemoveWaitRecord(records, record);
         if (!state->_alive) return ULT_ERROR_STATE;
     }
@@ -149,7 +153,7 @@ int QueueTransfer(void* queue, void* data, const void* source, bool push, bool b
         pool._free = slot;
         --state->_queuedItems;
     }
-    const bool wake = push ? (state->_waitingPoppers != 0) : (state->_waitingPushers != 0);
+    const bool wake = push ? (state->_waitingPoppers != 0) : (pool._waitingPushers != 0);
     lock.unlock();
     if (wake) {
         if (push) state->_dataAvailable.notify_one();
@@ -304,6 +308,7 @@ int APS5_VABI sceUltFinalize() {
     std::vector<std::shared_ptr<UltSemaphoreState>> semaphores;
     std::vector<std::shared_ptr<UltMutexState>> mutexes;
     {
+        std::unique_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
         std::lock_guard<std::mutex> lock(gMutex);
         if (!gUlthreads.empty()) {
             return ULT_ERROR_BUSY;
@@ -445,6 +450,7 @@ int APS5_VABI sceUltMutexCreate(void* mutex, const char* name, void* waitingQueu
     state->_attribute = attribute;
     state->_waitingPool = waitingQueueResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     std::unique_lock<std::mutex> poolLock(gMutex, std::defer_lock);
     if (waitingQueueResourcePool != nullptr) {
         poolLock.lock();
@@ -582,6 +588,7 @@ int APS5_VABI sceUltConditionVariableCreate(void* condition, const char* name, v
     auto state = std::make_shared<UltConditionState>();
     state->_mutexObject = mutex;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     auto& mutexShard = gMutexShards[SyncShardIndex(mutex)];
     std::lock_guard<std::mutex> mutexLock(mutexShard.mutex);
     const auto mutexIt = mutexShard.entries.find(mutex);
@@ -710,6 +717,7 @@ int APS5_VABI sceUltWaitingQueueResourcePoolCreate(void* pool, const char* name,
     }
     UltResourcePoolState state{numThreads, numSyncObjects, workArea};
     if (!CopyUltName(state._name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     std::lock_guard<std::mutex> lock(gMutex);
     if (gResourcePools.contains(pool)) return ULT_ERROR_STATE;
     if (!ClearUltObject(pool, 256)) return ULT_ERROR_NULL;
@@ -783,6 +791,7 @@ int APS5_VABI sceUltQueueDataResourcePoolCreate(void* pool, const char* name, st
     if ((reinterpret_cast<std::uintptr_t>(pool) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
     if (numData == 0 || numQueueObject == 0 || dataSize == 0 ||
         dataSize > std::numeric_limits<std::size_t>::max() / numData) return ULT_ERROR_RANGE;
+    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     std::lock_guard<std::mutex> lock(gMutex);
     if (waitingQueueResourcePool != nullptr && gResourcePools.find(waitingQueueResourcePool) == gResourcePools.end()) {
         return ULT_ERROR_INVALID;
@@ -831,6 +840,7 @@ int APS5_VABI sceUltQueueCreate(void* queue, const char* name, std::uint64_t dat
     state->_waitingPool = waitingQueueResourcePool;
     state->_dataPool = queueDataResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     std::lock_guard<std::mutex> lock(gMutex);
     auto dataPoolIt = gQueueDataPools.find(queueDataResourcePool);
     if (dataPoolIt == gQueueDataPools.end()) {
@@ -901,6 +911,7 @@ int APS5_VABI sceUltSemaphoreCreate(void* semaphore, const char* name, std::uint
     state->_resources = std::bit_cast<std::int32_t>(numInitialResource);
     state->_waitingPool = waitingQueueResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     std::unique_lock<std::mutex> poolLock(gMutex, std::defer_lock);
     if (waitingQueueResourcePool != nullptr) {
         poolLock.lock();
@@ -1038,6 +1049,7 @@ int APS5_VABI sceUltUlthreadRuntimeCreate(void* runtime, const char* name, std::
     }
     UltRuntimeState state{maxNumUlthread, numWorkerThread, workArea};
     if (!CopyUltName(state._name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     std::lock_guard<std::mutex> lock(gMutex);
     if (gRuntimes.contains(runtime)) return ULT_ERROR_STATE;
     if (!ClearUltObject(runtime, 4096)) return ULT_ERROR_NULL;
@@ -1059,6 +1071,7 @@ int APS5_VABI sceUltUlthreadCreate(void* ulthread, const char* name, UltUlthread
     state->_object = ulthread;
     state->_runtime = runtime;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     std::lock_guard lock(gMutex);
     if (!gRuntimes.contains(runtime) || gUlthreads.contains(ulthread)) return ULT_ERROR_STATE;
     const std::string threadName = state->_name;

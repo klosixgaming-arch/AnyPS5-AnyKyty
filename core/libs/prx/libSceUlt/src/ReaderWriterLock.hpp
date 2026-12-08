@@ -1,8 +1,10 @@
 #ifndef CORE_LIBS_PRX_LIBSCEULT_SRC_READERWRITERLOCK_HPP
 #define CORE_LIBS_PRX_LIBSCEULT_SRC_READERWRITERLOCK_HPP
 
+#include <shared_mutex>
 #include "prx/libSceUlt/SceUltTypes.hpp"
 
+std::shared_mutex& UltFinalizeMutex();
 UltThreadIdentity UltCurrentThreadIdentity_nid_no_patch();
 UltThreadIdentity UltCurrentOwnerIdentity_nid_no_patch();
 bool CurrentWaitRecord(UltWaitRecord& record, std::int32_t waitValue);

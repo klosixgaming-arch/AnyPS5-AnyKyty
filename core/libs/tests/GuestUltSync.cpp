@@ -1016,6 +1016,61 @@ void UnreadableNamesAndObjects() {
     CHECK(sceUltWaitingQueueResourcePoolDestroy(&pool) == Ok);
 }
 
+void ConcurrentCreateFinalize() {
+    constexpr int iterations = 32;
+    constexpr int workers = 8;
+    for (int iter = 0; iter < iterations; ++iter) {
+        Object waitPool{};
+        alignas(8) std::uint8_t dataPool[512]{};
+        Object parentMutex{};
+        CHECK(sceUltWaitingQueueResourcePoolCreate(&waitPool, "pool", 8, 8, nullptr, nullptr, 0) == Ok);
+        CHECK(sceUltQueueDataResourcePoolCreate(dataPool, "dpool", 4, 8, workers, &waitPool, nullptr, nullptr, 0) == Ok);
+        CHECK(sceUltMutexCreate(&parentMutex, "parent", &waitPool, nullptr, 0) == Ok);
+
+        std::vector<Object> mutexes(workers);
+        std::vector<Object> conditions(workers);
+        std::vector<Object> semaphores(workers);
+        std::vector<Object> rwlocks(workers);
+        struct alignas(8) QueueObj { std::uint8_t bytes[512]{}; };
+        std::vector<QueueObj> queues(workers);
+        std::atomic<int> ready{0};
+        std::atomic<bool> start{false};
+        std::vector<std::thread> threads;
+        threads.reserve(workers + 1);
+        for (int index = 0; index < workers; ++index) {
+            threads.emplace_back([&, index] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                sceUltMutexCreate(&mutexes[index], "m", &waitPool, nullptr, 0);
+                sceUltConditionVariableCreate(&conditions[index], "c", &parentMutex, nullptr, 0);
+                sceUltSemaphoreCreate(&semaphores[index], "s", 1, &waitPool, nullptr, 0);
+                sceUltReaderWriterLockCreate(&rwlocks[index], "rw", &waitPool, nullptr, 0);
+                sceUltQueueCreate(queues[index].bytes, "q", 8, &waitPool, dataPool, nullptr, 0);
+            });
+        }
+        threads.emplace_back([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            if ((iter & 1) != 0) std::this_thread::yield();
+            CHECK(sceUltFinalize() == Ok);
+        });
+        while (ready.load(std::memory_order_acquire) < workers + 1) std::this_thread::yield();
+        start.store(true, std::memory_order_release);
+        for (auto& thread : threads) thread.join();
+
+        for (int index = 0; index < workers; ++index) {
+            CHECK(sceUltMutexTryLock(&mutexes[index]) == State);
+            CHECK(sceUltConditionVariableSignal(&conditions[index]) == State);
+            CHECK(sceUltSemaphoreTryAcquire(&semaphores[index], 1) == State);
+            CHECK(sceUltReaderWriterLockTryLockRead(&rwlocks[index]) == State);
+            std::uint64_t popped = 0;
+            CHECK(sceUltQueueTryPop(queues[index].bytes, &popped) == State);
+        }
+        CHECK(sceUltMutexTryLock(&parentMutex) == State);
+    }
+    CHECK(sceUltInitialize() == Ok);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1040,6 +1095,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[1], "info-waiters") == 0) InfoWaiters();
     else if (std::strcmp(argv[1], "semaphore-validation") == 0) SemaphoreValidation();
     else if (std::strcmp(argv[1], "guest-pointers") == 0) UnreadableNamesAndObjects();
+    else if (std::strcmp(argv[1], "concurrent-create-finalize") == 0) ConcurrentCreateFinalize();
     else return 2;
     CHECK(sceUltFinalize() == Ok);
     std::puts("ULT sync tests passed");
