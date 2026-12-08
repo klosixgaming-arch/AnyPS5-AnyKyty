@@ -350,23 +350,27 @@ private:
 		std::vector<std::unique_ptr<View>>         views;
 	};
 
+	struct StreamSlice {
+		StreamBuffer*     buffer = nullptr;
+		uint8_t*          mapped = nullptr;
+		uint64_t          offset = 0;
+		uint64_t          size   = 0;
+		uint64_t          lap    = 0;
+		uint64_t          tick   = 0;
+		vk::DeviceAddress addr   = 0;
+		size_t            slots  = 0;
+	};
+
 	struct List {
-		Shape*                  shape = nullptr;
-		std::vector<uint32_t>   slots;
-		std::vector<uint32_t>   uses;
-		std::unique_ptr<Buffer> buffer;
-		StreamBuffer*           stream_buffer = nullptr;
-		uint8_t*                stream_mapped = nullptr;
-		uint64_t                stream_offset = 0;
-		uint64_t                stream_size   = 0;
-		uint64_t                stream_lap    = 0;
-		uint64_t                stream_tick   = 0;
-		vk::DeviceAddress       stream_addr   = 0;
-		size_t                  dirty_begin   = 0;
-		size_t                  dirty_end     = 0;
-		size_t                  order         = 0;
-		uint64_t                draw          = 0;
-		bool                    streamed      = false;
+		Shape*                   shape = nullptr;
+		std::vector<uint32_t>    slots;
+		std::vector<uint32_t>    uses;
+		std::unique_ptr<Buffer>  buffer;
+		std::vector<StreamSlice> stream_slices;
+		size_t                   dirty_begin = 0;
+		size_t                   dirty_end   = 0;
+		size_t                   order       = 0;
+		uint64_t                 draw        = 0;
 	};
 
 	struct ListCopy {

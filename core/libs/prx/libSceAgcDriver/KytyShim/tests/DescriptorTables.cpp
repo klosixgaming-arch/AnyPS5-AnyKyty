@@ -154,12 +154,11 @@ struct ImageHeapTestAccess {
 
 	static uint32_t ListStreamWord(const ImageHeap& heap, const void* owner, size_t slot) {
 		const auto list = heap.m_lists.find({owner, 0u});
-		if (list == heap.m_lists.end() || !list->second.streamed || list->second.stream_mapped == nullptr ||
-		    slot >= list->second.slots.size()) {
-			return UINT32_MAX;
-		}
+		if (list == heap.m_lists.end() || list->second.stream_slices.empty()) return UINT32_MAX;
+		const auto& slice = list->second.stream_slices.back();
+		if (slice.mapped == nullptr || slot >= slice.slots || slot >= list->second.slots.size()) return UINT32_MAX;
 		uint32_t word = 0;
-		std::memcpy(&word, list->second.stream_mapped + slot * sizeof(uint32_t), sizeof(word));
+		std::memcpy(&word, slice.mapped + slot * sizeof(uint32_t), sizeof(word));
 		return word;
 	}
 
@@ -1022,6 +1021,71 @@ void CheckHeapSmallListStreaming(GraphicContext& graphics, uint64_t address) {
 		std::memcpy(got.data(), out.Mapped().data(), sizeof(got));
 		Check(got[0] == expected_a1 && got[1] == expected_a2 && got[2] == expected_b1 && got[3] == expected_b2,
 		      "small list tick change: shader read observes both lists intact across tick advance and wrap");
+		graphics.device.destroyPipelineLayout(layout);
+	}
+
+	{
+		RenderContext renderer(graphics);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto&      heap     = renderer.GetImageHeap();
+		auto&      executor = renderer.GetRenderExecutor();
+		const auto layout   = create_heap_layout();
+		if (!layout) {
+			Check(false, "small list same-key reacquire: create pipeline layout");
+			scheduler.Finish();
+			reader.Destroy(graphics.device);
+			return;
+		}
+		ImageHeapTestAccess::SetListStreamBytes(heap, slice_bytes * 2u);
+		Buffer out(graphics, scheduler, MemoryUsage::Download, 0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		           16u);
+		std::memset(out.Mapped().data(), 0xff, out.Size());
+
+		uint8_t           owner_k = 0, owner_c = 0;
+		IR::ImageHeapView view_k1, view_k2, view_c;
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner_k, .root = &root, .values = values_a}, view_k1),
+		      "small list same-key reacquire: acquire first slice");
+		const auto expected_k1_before = ImageHeapTestAccess::ListSlotWord(heap, &owner_k, 1u);
+		const auto expected_k2        = ImageHeapTestAccess::ListSlotWord(heap, &owner_k, 2u);
+
+		const auto t1 = scheduler.CurrentTick();
+		scheduler.Flush();
+		scheduler.Wait(t1);
+		const auto t2 = scheduler.CurrentTick();
+		Check(scheduler.IsFree(t1) && t2 > t1,
+		      "small list same-key reacquire: flush advances tick before reacquire");
+
+		Check(heap.AcquireList({.owner = &owner_k, .root = &root, .values = values_a}, view_k2),
+		      "small list same-key reacquire: reacquire same key after tick advance");
+		Check(view_k1.slots != view_k2.slots,
+		      "small list same-key reacquire: second acquisition allocates a new address");
+		ImageHeapTestAccess::MarkStaleAndRepoint(heap, expected_k1_before & ((1u << IR::ImageHeapKindShift) - 1u));
+		const auto expected_k1_after = ImageHeapTestAccess::ListSlotWord(heap, &owner_k, 1u);
+		Check(expected_k1_after != expected_k1_before && expected_k1_after != 0u && expected_k1_after != UINT32_MAX,
+		      "small list same-key reacquire: repoint updates key slot word before Commit");
+
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+		RecordListRead(scheduler.Current(), reader, view_k1.slots, view_k2.slots, out.BufferDeviceAddress());
+
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner_c, .root = &root, .values = values_c}, view_c),
+		      "small list same-key reacquire: wrapping follow-up draw acquires overwriting slice");
+		Check(scheduler.IsFree(t2),
+		      "small list same-key reacquire: wrapping overwrite waits for both extended slice watches");
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+
+		scheduler.Finish();
+		out.Invalidate(0, 16u);
+		std::array<uint32_t, 4> got {};
+		std::memcpy(got.data(), out.Mapped().data(), sizeof(got));
+		Check(got[0] == expected_k1_after && got[1] == expected_k2 && got[2] == expected_k1_after && got[3] == expected_k2,
+		      "small list same-key reacquire: shader read observes repointed words at both returned addresses");
 		graphics.device.destroyPipelineLayout(layout);
 	}
 
