@@ -119,7 +119,7 @@ struct Globals {
     void* context = nullptr;
     std::int32_t floatFormat = 2;
     bool floatFormatEnabled = false;
-    std::atomic<bool> paddedStringGrowth{false};
+    bool paddedStringGrowth = false;
     bool initialized = false;
     bool terminating = false;
     AllocParamRtti rtti{};
@@ -135,19 +135,12 @@ struct Globals {
     std::recursive_mutex callbackMutex;
     bool callbackActive = false;
     std::uint32_t allocationDepth = 0;
-    std::atomic<bool> allocationFailed{false};
-    std::atomic<std::uint32_t> packedFloatConfig{2u};
-    std::atomic<bool> hasRecoveryMutex{false};
-    std::atomic<std::uintptr_t> defaultHeaderOwners[8]{};
+    bool allocationFailed = false;
 };
 
 Globals& State() {
     static Globals globals;
     return globals;
-}
-
-constexpr std::uint32_t PackFloatConfig(std::int32_t format, bool enabled) {
-    return (static_cast<std::uint32_t>(format) & 0xffffu) | (enabled ? 0x10000u : 0u);
 }
 
 thread_local std::uint32_t allocatorCallbackDepth = 0;
@@ -192,13 +185,15 @@ public:
     AllocationOperation(const AllocationOperation&) = delete;
     AllocationOperation& operator=(const AllocationOperation&) = delete;
     static bool Failed() {
-        return State().allocationFailed.load(std::memory_order_acquire);
+        auto& state = State();
+        std::lock_guard lock(state.mutex);
+        return state.allocationFailed;
     }
     bool Finish() {
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        const bool failed = state.allocationFailed.load(std::memory_order_relaxed);
-        if (--state.allocationDepth == 0) state.allocationFailed.store(false, std::memory_order_release);
+        const bool failed = state.allocationFailed;
+        if (--state.allocationDepth == 0) state.allocationFailed = false;
         active = false;
         return failed;
     }
@@ -237,7 +232,7 @@ void* Allocate(const AllocationContext& context, std::size_t size) {
         }
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        if (state.allocationDepth) state.allocationFailed.store(true, std::memory_order_release);
+        if (state.allocationDepth) state.allocationFailed = true;
     }
     return memory;
 }
@@ -408,7 +403,12 @@ bool Grow(Text& text, std::size_t requested) {
         throw std::length_error("sce::Json::String: capacity exceeds 32 bits");
     if (requested <= text.capacity) return true;
     std::uint32_t capacity = static_cast<std::uint32_t>(requested);
-    const bool padded = State().paddedStringGrowth.load(std::memory_order_acquire);
+    bool padded;
+    {
+        auto& state = State();
+        std::lock_guard lock(state.mutex);
+        padded = state.paddedStringGrowth;
+    }
     if (padded) {
         capacity |= 0x10;
         if (capacity / 3 < text.capacity / 2) {
@@ -1217,7 +1217,11 @@ void ReleaseValueAuxiliary(Value& v) {
 
 void Destroy(Value& v) {
     Clear(v);
-    if (!State().hasRecoveryMutex.load(std::memory_order_acquire)) return;
+    {
+        auto& state = State();
+        std::lock_guard lock(state.mutex);
+        if (!state.recoveryMutex) return;
+    }
     ReleaseValueAuxiliary(v);
     if (!ModernValues()) EraseLegacyHandler(v);
 }
@@ -1479,7 +1483,6 @@ DefaultStorage& SharedDefaults() {
 
 void SetDefaultHeaderRetired(ValueType type, const void* owner, bool retired) {
     auto& state = State();
-    if (state.defaultHeaderOwners[type].load(std::memory_order_acquire) != reinterpret_cast<std::uintptr_t>(owner)) return;
     std::lock_guard lock(state.mutex);
     auto& defaults = SharedDefaults();
     if (!defaults.ready[type] || defaults.values[type].payload != reinterpret_cast<std::uintptr_t>(owner)) return;
@@ -1497,20 +1500,17 @@ const Value& Defaults(ValueType type) {
         Construct(defaults.values[type]);
         SetType(defaults.values[type], type);
         defaults.ready[type] = true;
-        state.defaultHeaderOwners[type].store(defaults.values[type].payload, std::memory_order_release);
     }
     return defaults.values[type];
 }
 
 void ResetDefaults(bool releaseMissing = false) {
     auto& defaults = SharedDefaults();
-    auto& state = State();
     for (unsigned type = 0; type < 8; ++type) {
         if (defaults.ready[type]) {
             if (releaseMissing && type == TypeString) defaults.values[type].string = _ZN3sce4Json5Value12s_nullstringE;
             if (releaseMissing && type == TypeArray) defaults.values[type].array = _ZN3sce4Json5Value11s_nullarrayE;
             if (releaseMissing && type == TypeObject) defaults.values[type].object = _ZN3sce4Json5Value12s_nullobjectE;
-            state.defaultHeaderOwners[type].store(defaults.values[type].payload, std::memory_order_release);
             const bool missing = type >= TypeString && !defaults.values[type].payload;
             Destroy(defaults.values[type]);
             if (releaseMissing && missing) Release(nullptr);
@@ -1520,7 +1520,6 @@ void ResetDefaults(bool releaseMissing = false) {
         if (releaseMissing && type == TypeObject) _ZN3sce4Json5Value12s_nullobjectE = nullptr;
         defaults.values[type] = {};
         defaults.ready[type] = false;
-        state.defaultHeaderOwners[type].store(0, std::memory_order_release);
     }
 }
 
@@ -1561,7 +1560,6 @@ void ReleaseKernelResources() {
     if (ModernValues()) {
         auto* recoveryMutex = state.recoveryMutex;
         state.recoveryMutex = nullptr;
-        state.hasRecoveryMutex.store(false, std::memory_order_release);
         if (recoveryMutex) {
             scePthreadMutexDestroy(recoveryMutex);
             state.recoveryMutexRetired = true;
@@ -1569,7 +1567,6 @@ void ReleaseKernelResources() {
         Release(recoveryMutex);
     }
     state.recoveryMutex = nullptr;
-    state.hasRecoveryMutex.store(false, std::memory_order_release);
     state.recoveryMutexRetired = false;
     if (state.internalMutex) {
         scePthreadMutexDestroy(state.internalMutex);
@@ -1587,8 +1584,7 @@ void ReleaseKernelResources() {
     }
     state.floatFormat = 2;
     state.floatFormatEnabled = false;
-    state.packedFloatConfig.store(PackFloatConfig(2, false), std::memory_order_release);
-    state.paddedStringGrowth.store(false, std::memory_order_release);
+    state.paddedStringGrowth = false;
     state.initialized = false;
 }
 
@@ -1606,7 +1602,6 @@ void CreateDefault(ValueType type) {
     value.payload = reinterpret_cast<std::uintptr_t>(handle);
     value.type = type;
     defaults.ready[type] = true;
-    State().defaultHeaderOwners[type].store(value.payload, std::memory_order_release);
     if (handle) {
         *handle = {};
         if constexpr (std::is_same_v<T, String>) Construct(*handle, std::string_view{});
@@ -1630,7 +1625,6 @@ int InitializeResources(void* self, const void* parameter, std::int32_t format, 
     state.allocation = allocation;
     state.floatFormat = format;
     state.floatFormatEnabled = modern;
-    state.packedFloatConfig.store(PackFloatConfig(format, modern), std::memory_order_release);
     CreateDefault<String>(TypeString);
     CreateDefault<Array>(TypeArray);
     CreateDefault<Object>(TypeObject);
@@ -1639,12 +1633,9 @@ int InitializeResources(void* self, const void* parameter, std::int32_t format, 
     state.internalMutex = CreateKernelMutex();
     const bool admitted = _ZN3sce4Json5Value12s_nullstringE && _ZN3sce4Json5Value11s_nullarrayE &&
         _ZN3sce4Json5Value12s_nullobjectE && state.fallback && state.internalMutex;
-    if (admitted) {
-        state.recoveryMutex = ModernValues() ? CreateKernelMutex() : state.internalMutex;
-        state.hasRecoveryMutex.store(state.recoveryMutex != nullptr, std::memory_order_release);
-    }
+    if (admitted) state.recoveryMutex = ModernValues() ? CreateKernelMutex() : state.internalMutex;
     if (!admitted || !state.recoveryMutex) { ReleaseInitialization(); return JsonErrorOutOfMemory; }
-    state.paddedStringGrowth.store(CompiledSdk() > 0x044fffff, std::memory_order_release);
+    state.paddedStringGrowth = CompiledSdk() > 0x044fffff;
     state.initialized = true;
     *static_cast<std::uint8_t*>(self) = 1;
     return 0;
@@ -1807,8 +1798,9 @@ struct FloatSettings {
 };
 
 FloatSettings FloatConfiguration() {
-    const std::uint32_t packed = State().packedFloatConfig.load(std::memory_order_acquire);
-    return {static_cast<std::int32_t>(static_cast<std::int16_t>(packed & 0xffffu)), (packed & 0x10000u) != 0};
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    return {state.floatFormat, state.floatFormatEnabled};
 }
 
 void AssignReal(Node& n, double value) {
@@ -2452,7 +2444,7 @@ private:
 
     const char* text = nullptr;
     std::size_t remaining = 0;
-    char buffer[4096]{};
+    char buffer[256]{};
     std::size_t buffered = 0;
     std::size_t cursor = 0;
     ParserReadCallback read = nullptr;
@@ -2628,6 +2620,7 @@ private:
             return true;
         }
         if (integral) {
+            errno = 0;
             const char* begin = text.data();
             const char* end = begin + text.size();
             if (text[0] == '-') {
@@ -2639,6 +2632,7 @@ private:
                     Admit(out, parent);
                     return true;
                 }
+                if (ec == std::errc::result_out_of_range) errno = ERANGE;
             } else {
                 std::uint64_t value = 0;
                 const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
@@ -2648,6 +2642,7 @@ private:
                     Admit(out, parent);
                     return true;
                 }
+                if (ec == std::errc::result_out_of_range) errno = ERANGE;
             }
         }
         const double real = ParseDecimal(text);
@@ -2829,7 +2824,7 @@ int APS5_VABI _ZN3sce4Json19InternalInitializer20initialize_staticlibEPKNS0_13In
     auto& state = State();
     std::lock_guard callbackLock(state.callbackMutex);
     std::lock_guard lock(state.mutex);
-    state.paddedStringGrowth.store(option == 1, std::memory_order_release);
+    state.paddedStringGrowth = option == 1;
     return _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE(self, parameter);
 }
 
