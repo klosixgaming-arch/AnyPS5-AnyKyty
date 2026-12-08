@@ -1297,6 +1297,120 @@ static void CheckBadPointers(const std::string& file) {
     sceFiosUpdateParameters(reinterpret_cast<const SceFiosParams*>(0x10));
 }
 
+static std::atomic<int> g_selfDeleteCompleted{0};
+static std::atomic<int> g_selfDeleteDeleted{0};
+static std::atomic<int> g_selfDeleteLastError{0};
+
+static int APS5_VABI SelfDeletingSyncCallback(void* context, SceFiosOp op, SceFiosOpEvent event, int error) {
+    REQUIRE(context == reinterpret_cast<void*>(0x5678));
+    if (event == SCE_FIOS_OPEVENT_COMPLETE) {
+        g_selfDeleteLastError.store(error, std::memory_order_release);
+        g_selfDeleteCompleted.fetch_add(1, std::memory_order_acq_rel);
+        sceFiosOpDelete(op);
+    } else if (event == SCE_FIOS_OPEVENT_DELETE) {
+        g_selfDeleteDeleted.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return 0;
+}
+
+static void CheckFastPathConcurrency(const std::string& file) {
+    g_completed = 0;
+    g_deleted = 0;
+    SceFiosOpAttr globalCb = CountingAttr();
+
+    std::atomic<bool> stopWorkers{false};
+    std::vector<std::thread> workers;
+    workers.reserve(2);
+    for (int i = 0; i < 2; ++i) {
+        workers.emplace_back([&] {
+            while (!stopWorkers.load(std::memory_order_acquire)) {
+                REQUIRE(sceFiosFileExistsSync(nullptr, file.c_str()));
+            }
+        });
+    }
+    for (int iter = 0; iter < 32; ++iter) {
+        sceFiosSuspend();
+        sceFiosSetGlobalDefaultOpAttr(&globalCb);
+        sceFiosResume();
+        std::this_thread::yield();
+        sceFiosSetGlobalDefaultOpAttr(nullptr);
+    }
+    stopWorkers.store(true, std::memory_order_release);
+    for (auto& worker : workers) worker.join();
+    sceFiosSetGlobalDefaultOpAttr(nullptr);
+    REQUIRE(g_completed.load() == g_deleted.load());
+    const int afterCount = g_completed.load();
+    REQUIRE(sceFiosFileExistsSync(nullptr, file.c_str()));
+    REQUIRE(g_completed.load() == afterCount);
+
+    g_selfDeleteCompleted = 0;
+    g_selfDeleteDeleted = 0;
+    g_selfDeleteLastError = -1;
+    SceFiosOpAttr selfDelAttr{};
+    selfDelAttr.pCallback = SelfDeletingSyncCallback;
+    selfDelAttr.pCallbackContext = reinterpret_cast<void*>(0x5678);
+    SceFiosOpenParams reader{};
+    reader.openFlags = SCE_FIOS_O_READ;
+    SceFiosFH fh = 0;
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, file.c_str(), &reader) == SCE_FIOS_OK);
+    char readBuf[16]{};
+    sceFiosSuspend();
+    const SceFiosSize bytesRead = sceFiosFHReadSync(&selfDelAttr, fh, readBuf, 10);
+    sceFiosResume();
+    REQUIRE(bytesRead == 10);
+    REQUIRE(std::memcmp(readBuf, "0123456789", 10) == 0);
+    REQUIRE(g_selfDeleteLastError.load(std::memory_order_acquire) == SCE_FIOS_OK);
+    REQUIRE(g_selfDeleteCompleted.load(std::memory_order_acquire) == 1);
+    REQUIRE(g_selfDeleteDeleted.load(std::memory_order_acquire) == 1);
+    REQUIRE(sceFiosFHCloseSync(nullptr, fh) == SCE_FIOS_OK);
+
+    for (int round = 0; round < 16; ++round) {
+        SceFiosFH closeFh = 0;
+        REQUIRE(sceFiosFHOpenSync(nullptr, &closeFh, file.c_str(), &reader) == SCE_FIOS_OK);
+        std::atomic<int> ready{0};
+        std::atomic<bool> start{false};
+        std::thread readerThread([&] {
+            char buf[16]{};
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            const SceFiosSize got = sceFiosFHReadSync(nullptr, closeFh, buf, 10);
+            REQUIRE((got >= 0 && got <= 10) || got == SCE_FIOS_ERROR_BAD_FH);
+        });
+        std::thread preadThread([&] {
+            char buf[16]{};
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            const SceFiosSize got = sceFiosFHPreadSync(nullptr, closeFh, buf, 10, 0);
+            REQUIRE(got == 10 || got == SCE_FIOS_ERROR_BAD_FH);
+        });
+        std::thread readvThread([&] {
+            char a[4]{};
+            char b[6]{};
+            const SceFiosBuffer iov[2] = {{a, sizeof(a)}, {b, sizeof(b)}};
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            const SceFiosSize got = sceFiosFHReadvSync(nullptr, closeFh, iov, 2);
+            REQUIRE((got >= 0 && got <= 10) || got == SCE_FIOS_ERROR_BAD_FH);
+        });
+        std::thread statThread([&] {
+            SceFiosStat st{};
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            const int err = sceFiosFHStatSync(nullptr, closeFh, &st);
+            REQUIRE((err == SCE_FIOS_OK && st.fileSize == 10) || err == SCE_FIOS_ERROR_BAD_FH);
+        });
+        while (ready.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+        start.store(true, std::memory_order_release);
+        if ((round & 1) != 0) std::this_thread::yield();
+        REQUIRE(sceFiosFHCloseSync(nullptr, closeFh) == SCE_FIOS_OK);
+        REQUIRE(sceFiosFHCloseSync(nullptr, closeFh) == SCE_FIOS_ERROR_BAD_FH);
+        readerThread.join();
+        preadThread.join();
+        readvThread.join();
+        statThread.join();
+    }
+}
+
 int main() {
     const std::filesystem::path directory = "fios2_probe";
     std::filesystem::remove_all(directory);
@@ -1327,6 +1441,7 @@ int main() {
     REQUIRE(sceFiosIOFilterGetInfo(0, nullptr, nullptr) == SCE_FIOS_ERROR_BAD_INDEX);
     CheckDates();
     CheckBadPointers(file);
+    CheckFastPathConcurrency(file);
     sceFiosTerminate();
     REQUIRE(!sceFiosIsInitialized(nullptr));
     REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 0);

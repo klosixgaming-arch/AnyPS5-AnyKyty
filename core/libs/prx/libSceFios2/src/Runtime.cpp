@@ -46,8 +46,7 @@ struct State {
     std::vector<std::uint8_t> parameters;
     std::uint32_t suspendCount = 0;
     std::uint32_t waiters = 0;
-    std::atomic<std::uint32_t> suspendCountAtomic{0};
-    std::atomic<bool> hasGlobalCallback{false};
+    std::atomic<std::uint64_t> fastPathState{0};
     std::optional<SceFiosOpAttr> globalAttr;
 
     State() {
@@ -56,6 +55,10 @@ struct State {
         directories.reserve(InitialBucketCount);
     }
 };
+
+std::uint64_t PackFastPathState(std::uint32_t suspendCount, bool hasGlobalCallback) {
+    return (static_cast<std::uint64_t>(suspendCount) << 1) | (hasGlobalCallback ? std::uint64_t{1} : std::uint64_t{0});
+}
 
 struct WaiterScope {
     State& state;
@@ -240,21 +243,21 @@ SceFiosOp SubmitFailed(const SceFiosOpAttr* attr, OpInfo info, std::int32_t erro
 
 bool CanRunSyncFast(const SceFiosOpAttr* attr, std::int32_t& attrError) {
     attrError = SCE_FIOS_OK;
-    bool hasCallback = false;
+    const std::uint64_t snapshot = Global().fastPathState.load(std::memory_order_acquire);
     if (attr != nullptr) {
         SceFiosOpAttr given{};
         if (!CopyIn(&given, attr, sizeof(given))) {
             attrError = SCE_FIOS_ERROR_BAD_PTR;
             return false;
         }
-        hasCallback = given.pCallback != nullptr;
-    } else if (g_threadAttr) {
-        hasCallback = g_threadAttr->pCallback != nullptr;
-    } else {
-        hasCallback = Global().hasGlobalCallback.load(std::memory_order_acquire);
+        if (given.pCallback != nullptr) return false;
+        return (snapshot >> 1) == 0;
     }
-    if (hasCallback) return false;
-    return Global().suspendCountAtomic.load(std::memory_order_acquire) == 0;
+    if (g_threadAttr) {
+        if (g_threadAttr->pCallback != nullptr) return false;
+        return (snapshot >> 1) == 0;
+    }
+    return snapshot == 0;
 }
 
 std::int32_t Wait(SceFiosOp op) {
@@ -296,6 +299,7 @@ std::int64_t SyncCount(SceFiosOp op) {
 
 bool SyncWait(SceFiosOp op, Completion& completion) {
     std::shared_ptr<Op> found;
+    bool erased = false;
     {
         std::unique_lock lock(Global().mutex);
         State& state = Global();
@@ -316,9 +320,9 @@ bool SyncWait(SceFiosOp op, Completion& completion) {
         }
         completion.error = found->error;
         completion.result = found->result;
-        if (state.ops.erase(op) == 0) return false;
+        erased = state.ops.erase(op) != 0;
     }
-    FireDelete(found);
+    if (erased) FireDelete(found);
     return true;
 }
 
@@ -563,7 +567,7 @@ void Terminate() {
     }
     state.parameters.clear();
     state.suspendCount = 0;
-    state.suspendCountAtomic.store(0, std::memory_order_release);
+    state.fastPathState.store(PackFastPathState(0, state.globalAttr && state.globalAttr->pCallback != nullptr), std::memory_order_release);
     state.initialized = false;
 }
 
@@ -580,8 +584,9 @@ bool IsInitialized(void* out) {
 
 void Suspend() {
     const std::lock_guard lock(Global().mutex);
-    ++Global().suspendCount;
-    Global().suspendCountAtomic.store(Global().suspendCount, std::memory_order_release);
+    State& state = Global();
+    ++state.suspendCount;
+    state.fastPathState.store(PackFastPathState(state.suspendCount, state.globalAttr && state.globalAttr->pCallback != nullptr), std::memory_order_release);
 }
 
 void Resume() {
@@ -591,7 +596,7 @@ void Resume() {
         State& state = Global();
         if (state.suspendCount == 0) return;
         const std::uint32_t nextSuspend = --state.suspendCount;
-        state.suspendCountAtomic.store(nextSuspend, std::memory_order_release);
+        state.fastPathState.store(PackFastPathState(nextSuspend, state.globalAttr && state.globalAttr->pCallback != nullptr), std::memory_order_release);
         if (nextSuspend != 0) return;
         ready.reserve(state.pending.size());
         for (const SceFiosOp id : state.pending) {
@@ -619,13 +624,10 @@ bool SetGlobalAttr(const SceFiosOpAttr* attr) {
     SceFiosOpAttr copy{};
     if (attr != nullptr && !CopyIn(&copy, attr, sizeof(copy))) return false;
     const std::lock_guard lock(Global().mutex);
-    if (attr == nullptr) {
-        Global().globalAttr.reset();
-        Global().hasGlobalCallback.store(false, std::memory_order_release);
-    } else {
-        Global().globalAttr = copy;
-        Global().hasGlobalCallback.store(copy.pCallback != nullptr, std::memory_order_release);
-    }
+    State& state = Global();
+    if (attr == nullptr) state.globalAttr.reset();
+    else state.globalAttr = copy;
+    state.fastPathState.store(PackFastPathState(state.suspendCount, state.globalAttr && state.globalAttr->pCallback != nullptr), std::memory_order_release);
     return true;
 }
 
