@@ -1516,11 +1516,34 @@ VulkanDeviceIdentity GetVulkanDeviceIdentity(const GraphicContext& graphics) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS || KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 static void VulkanFindHeadlessDevice(GraphicContext& graphics, const VulkanDeviceIdentity* identity,
                                      const std::vector<const char*>& required_extensions, std::string& error) {
-	const auto devices = EnumerateVulkan<vk::PhysicalDevice>(
+	auto devices = EnumerateVulkan<vk::PhysicalDevice>(
 	    "vkEnumeratePhysicalDevices", [&](uint32_t* count, vk::PhysicalDevice* values) {
 		    return graphics.instance.enumeratePhysicalDevices(count, values);
 	    });
+	if (identity == nullptr) {
+		const std::string requested = Common::ToLower(Config::GetGpuName());
+		if (!requested.empty()) {
+			std::string                     names;
+			std::vector<vk::PhysicalDevice> matching;
+			for (const auto& device: devices) {
+				vk::PhysicalDeviceProperties device_properties {};
+				device.getProperties(&device_properties);
+				names += names.empty() ? "" : ", ";
+				names += device_properties.deviceName.data();
+				if (Common::ToLower(device_properties.deviceName.data()).find(requested) != std::string::npos) {
+					matching.push_back(device);
+				}
+			}
+			if (matching.empty()) {
+				error = fmt::format("ANYPS5_GPU=\"{}\" matches the name of no Vulkan device; devices: {}",
+				                    Config::GetGpuName(), names);
+				return;
+			}
+			devices = std::move(matching);
+		}
+	}
 	std::string missing_extension;
+	bool        selected_discrete = false;
 	for (const auto& device: devices) {
 		vk::PhysicalDeviceProperties properties {};
 		device.getProperties(&properties);
@@ -1539,8 +1562,10 @@ static void VulkanFindHeadlessDevice(GraphicContext& graphics, const VulkanDevic
 			missing_extension = fmt::format("{} on {}", *missing, properties.deviceName.data());
 			continue;
 		}
-		if (graphics.physical_device == nullptr || properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+		const bool is_discrete = properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
+		if (graphics.physical_device == nullptr || (is_discrete && !selected_discrete)) {
 			graphics.physical_device = device;
+			selected_discrete        = is_discrete;
 		}
 		if (identity != nullptr) break;
 	}
