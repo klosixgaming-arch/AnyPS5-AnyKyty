@@ -152,6 +152,11 @@ struct ImageHeapTestAccess {
 		return list == heap.m_lists.end() ? nullptr : list->second.buffer.get();
 	}
 
+	static size_t ListStreamSliceCount(const ImageHeap& heap, const void* owner) {
+		const auto list = heap.m_lists.find({owner, 0u});
+		return list == heap.m_lists.end() ? 0u : list->second.stream_slices.size();
+	}
+
 	static uint32_t ListStreamWord(const ImageHeap& heap, const void* owner, size_t slot) {
 		const auto list = heap.m_lists.find({owner, 0u});
 		if (list == heap.m_lists.end() || list->second.stream_slices.empty()) return UINT32_MAX;
@@ -850,6 +855,9 @@ void CheckHeapSmallListStreaming(GraphicContext& graphics, uint64_t address) {
 		root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
 		const std::array<IR::DescriptorValue, 2> set_a {HeapTexture(address + 0x4000u), HeapTexture(address + 0x8000u)};
 		const std::array<IR::DescriptorValue, 2> set_b {HeapTexture(address + 0xc000u), HeapTexture(address + 0x10000u)};
+		Buffer out(graphics, scheduler, MemoryUsage::Download, 0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		           16u);
+		std::memset(out.Mapped().data(), 0xff, out.Size());
 		uint8_t                                  owner     = 0;
 		vk::DeviceAddress                        prev_addr = 0;
 		for (uint32_t draw = 0; draw < 16u; ++draw) {
@@ -861,10 +869,14 @@ void CheckHeapSmallListStreaming(GraphicContext& graphics, uint64_t address) {
 			      "small list stream: non-table small list returns a valid device address");
 			Check(ImageHeapTestAccess::ListBuffer(heap, &owner) == nullptr,
 			      "small list stream: non-table small list does not allocate a persistent DeviceLocal buffer");
+			Check(ImageHeapTestAccess::ListStreamSliceCount(heap, &owner) == 1u,
+			      "small list stream: active draw tracks exactly one streamed slice before Commit");
 			Check(view.slots != prev_addr, "small list stream: each draw allocates a fresh streamed slice");
 			prev_addr = view.slots;
 			heap.Rebind(executor);
 			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+			Check(ImageHeapTestAccess::ListStreamSliceCount(heap, &owner) == 0u,
+			      "small list stream: Commit clears streamed slices after upload");
 		}
 		Check(ImageHeapTestAccess::ListBarriers(heap) == 0u,
 		      "small list stream: changing small non-table lists across 16 draws emits zero list barriers");
@@ -879,12 +891,19 @@ void CheckHeapSmallListStreaming(GraphicContext& graphics, uint64_t address) {
 		ImageHeapTestAccess::MarkStaleAndRepoint(heap, old_word & ((1u << IR::ImageHeapKindShift) - 1u));
 		heap.Rebind(executor);
 		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
-		const auto new_word = ImageHeapTestAccess::ListStreamWord(heap, &owner, 1u);
+		Check(ImageHeapTestAccess::ListStreamSliceCount(heap, &owner) == 0u,
+		      "small list stream: Commit clears streamed slices after repoint");
+		const auto new_word = ImageHeapTestAccess::ListSlotWord(heap, &owner, 1u);
 		Check(new_word != old_word && new_word != 0u && new_word != UINT32_MAX,
-		      "small list stream: Commit patches repointed slot into the streamed slice");
+		      "small list stream: repoint updates list slot word");
+		RecordListRead(scheduler.Current(), reader, repoint_view.slots, repoint_view.slots, out.BufferDeviceAddress());
 		Check(ImageHeapTestAccess::ListBarriers(heap) == 0u,
 		      "small list stream: repoint patch commits with zero list barriers");
 		scheduler.Finish();
+		out.Invalidate(0, 16u);
+		std::array<uint32_t, 4> got {};
+		std::memcpy(got.data(), out.Mapped().data(), sizeof(got));
+		Check(got[0] == new_word, "small list stream: shader read observes Commit repoint patch in streamed slice");
 		graphics.device.destroyPipelineLayout(layout);
 	}
 
@@ -1086,6 +1105,68 @@ void CheckHeapSmallListStreaming(GraphicContext& graphics, uint64_t address) {
 		std::memcpy(got.data(), out.Mapped().data(), sizeof(got));
 		Check(got[0] == expected_k1_after && got[1] == expected_k2 && got[2] == expected_k1_after && got[3] == expected_k2,
 		      "small list same-key reacquire: shader read observes repointed words at both returned addresses");
+		graphics.device.destroyPipelineLayout(layout);
+	}
+
+	{
+		RenderContext renderer(graphics);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto&      heap     = renderer.GetImageHeap();
+		auto&      executor = renderer.GetRenderExecutor();
+		const auto layout   = create_heap_layout();
+		if (!layout) {
+			Check(false, "small list inactive retire reacquire: create pipeline layout");
+			scheduler.Finish();
+			reader.Destroy(graphics.device);
+			return;
+		}
+		ImageHeapTestAccess::SetListStreamBytes(heap, slice_bytes);
+		Buffer out(graphics, scheduler, MemoryUsage::Download, 0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		           16u);
+		std::memset(out.Mapped().data(), 0xff, out.Size());
+
+		uint8_t           owner_a = 0, owner_b = 0, owner_c = 0;
+		IR::ImageHeapView view_a1, view_b, view_c, view_a2;
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner_a, .root = &root, .values = values_a}, view_a1),
+		      "small list inactive retire reacquire: acquire inactive owner_a in draw 1");
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+		Check(ImageHeapTestAccess::ListStreamSliceCount(heap, &owner_a) == 0u,
+		      "small list inactive retire reacquire: draw 1 Commit clears owner_a slices");
+
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner_b, .root = &root, .values = values_b}, view_b),
+		      "small list inactive retire reacquire: acquire owner_b in draw 2");
+		Check(heap.AcquireList({.owner = &owner_c, .root = &root, .values = values_c}, view_c),
+		      "small list inactive retire reacquire: acquire owner_c to retire draw 1 stream in draw 2");
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+		scheduler.Finish();
+
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		heap.BeginDraw();
+		Check(heap.AcquireList({.owner = &owner_a, .root = &root, .values = values_c}, view_a2),
+		      "small list inactive retire reacquire: dirty reacquire owner_a after retired stream deletion");
+		Check(ImageHeapTestAccess::ListStreamSliceCount(heap, &owner_a) == 1u,
+		      "small list inactive retire reacquire: draw 3 tracks fresh slice on owner_a");
+		const auto expected_1 = ImageHeapTestAccess::ListSlotWord(heap, &owner_a, 1u);
+		const auto expected_2 = ImageHeapTestAccess::ListSlotWord(heap, &owner_a, 2u);
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+		Check(ImageHeapTestAccess::ListStreamSliceCount(heap, &owner_a) == 0u,
+		      "small list inactive retire reacquire: draw 3 Commit clears owner_a slices");
+		RecordListRead(scheduler.Current(), reader, view_a2.slots, view_a2.slots, out.BufferDeviceAddress());
+
+		scheduler.Finish();
+		out.Invalidate(0, 16u);
+		std::array<uint32_t, 4> got {};
+		std::memcpy(got.data(), out.Mapped().data(), sizeof(got));
+		Check(got[0] == expected_1 && got[1] == expected_2,
+		      "small list inactive retire reacquire: shader read observes updated slot words cleanly");
 		graphics.device.destroyPipelineLayout(layout);
 	}
 

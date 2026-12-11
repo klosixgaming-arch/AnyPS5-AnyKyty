@@ -1164,7 +1164,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 			const auto flush_size = m_list_stream->LastMappedSize();
 			if (held.dirty_begin != held.dirty_end) {
 				for (auto& prior: held.stream_slices) {
-					if (prior.mapped != nullptr) {
+					if (prior.buffer != nullptr && prior.mapped != nullptr) {
 						const auto copy_bytes = std::min(prior.slots, held.slots.size()) * sizeof(uint32_t);
 						std::memcpy(prior.mapped, held.slots.data(), copy_bytes);
 						prior.buffer->Flush(prior.offset, prior.size);
@@ -1251,21 +1251,16 @@ void ImageHeap::UploadLists(CommandBuffer& buffer) {
 	for (auto* list: m_active_lists) {
 		const bool dirty = list->dirty_begin != list->dirty_end;
 		for (auto& slice: list->stream_slices) {
-			if (dirty && slice.mapped != nullptr) {
+			if (dirty && slice.buffer != nullptr && slice.mapped != nullptr) {
 				const auto copy_bytes = std::min(slice.slots, list->slots.size()) * sizeof(uint32_t);
 				std::memcpy(slice.mapped, list->slots.data(), copy_bytes);
 				slice.buffer->Flush(slice.offset, slice.size);
 			}
-			if (slice.buffer == m_list_stream.get()) {
-				if (slice.tick != current_tick) {
-					m_list_stream->ExtendWatch(slice.lap, slice.offset, slice.size, current_tick);
-					slice.tick = current_tick;
-				}
-			} else {
-				slice.buffer = nullptr;
-				slice.mapped = nullptr;
+			if (slice.buffer == m_list_stream.get() && slice.tick != current_tick) {
+				m_list_stream->ExtendWatch(slice.lap, slice.offset, slice.size, current_tick);
 			}
 		}
+		list->stream_slices.clear();
 		if (dirty && list->buffer != nullptr) {
 			const auto words = std::span(list->slots).subspan(list->dirty_begin, list->dirty_end - list->dirty_begin);
 			const auto [source, offset] = m_context.GetBufferCache().UploadHeapData(
