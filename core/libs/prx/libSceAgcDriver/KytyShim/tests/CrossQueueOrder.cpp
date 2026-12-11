@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -65,6 +66,9 @@ constexpr std::uint32_t Published = 0x100;
 constexpr std::uint32_t Recycled = 0x200;
 constexpr std::uint64_t ClockTicksPerMillisecond = 100000;
 constexpr std::uint64_t ShortestJudgedWork = 30 * ClockTicksPerMillisecond;
+constexpr std::uint64_t TargetJudgedWork = 4 * ShortestJudgedWork;
+constexpr std::uint64_t MaxHeavyWorkgroups = 1024ull * 1024ull * 512ull;
+constexpr std::uint64_t InitialCalibrationWorkgroups = 256ull * 256ull * 64ull;
 constexpr std::array<std::uint32_t, 3> One{1, 1, 1};
 constexpr std::array<std::uint32_t, 3> Heavy{1024, 1024, 512};
 
@@ -151,11 +155,11 @@ std::vector<std::uint32_t> inputWords() {
     return input;
 }
 
-Stream measuredWork(std::uint32_t queue, std::uint64_t target) {
+Stream measuredWork(std::uint32_t queue, std::uint64_t target, const std::array<std::uint32_t, 3>& groups) {
     Stream stream{queue, {}};
     dispatch(stream.words, Input, Scratch, One);
     releaseClock(stream.words, ClockStart);
-    dispatch(stream.words, Input, target, Heavy);
+    dispatch(stream.words, Input, target, groups);
     return stream;
 }
 
@@ -171,13 +175,14 @@ std::vector<Stream> probe() {
     return {stream};
 }
 
-std::vector<Stream> waitsOnOtherQueue(std::uint32_t writer, std::uint32_t waiter) {
+std::vector<Stream> waitsOnOtherQueue(std::uint32_t writer, std::uint32_t waiter,
+                                      const std::array<std::uint32_t, 3>& groups) {
     Stream blocked{waiter, {}};
     wait(blocked.words, SharedLabel, WaitEqual, 1u);
     dispatch(blocked.words, SharedLabel, DmaLabel, One);
     releaseClock(blocked.words, ClockObserved);
     dispatch(blocked.words, Middle, Output, One);
-    auto work = measuredWork(writer, Middle);
+    auto work = measuredWork(writer, Middle, groups);
     releaseValue(work.words, SharedLabel, 1u);
     return {blocked, work, finishedClock()};
 }
@@ -199,11 +204,11 @@ std::vector<Stream> generatedCommandBuffer() {
     return {parent, producer};
 }
 
-std::vector<Stream> recycledLabel() {
+std::vector<Stream> recycledLabel(const std::array<std::uint32_t, 3>& groups) {
     Stream follower{ComputeQueue, {}};
     wait(follower.words, SharedLabel, WaitGreaterOrEqual, 1u);
     writeData(follower.words, SharedLabel, 0u);
-    auto leader = measuredWork(GraphicsQueue, Scratch);
+    auto leader = measuredWork(GraphicsQueue, Scratch, groups);
     copyClock(leader.words, ClockFinished);
     for (std::uint32_t round = 0; round < OwnRounds; ++round) {
         writeData(leader.words, OwnLabel, 0u);
@@ -221,8 +226,8 @@ std::vector<Stream> recycledLabel() {
     return {follower, leader};
 }
 
-std::vector<Stream> earlyLabel() {
-    auto work = measuredWork(GraphicsQueue, Scratch);
+std::vector<Stream> earlyLabel(const std::array<std::uint32_t, 3>& groups) {
+    auto work = measuredWork(GraphicsQueue, Scratch, groups);
     releaseClock(work.words, ClockObserved);
     releaseValue(work.words, OwnLabel, 1u);
     return {work, finishedClock()};
@@ -518,6 +523,56 @@ Verdict dmaVerdict(const Replay& result) {
     return {0, "the wait passed on the value the DMA copy wrote"};
 }
 
+std::array<std::uint32_t, 3> groupsForTotal(std::uint64_t total) {
+    total = std::clamp<std::uint64_t>(total, 1ull, MaxHeavyWorkgroups);
+    const auto z = static_cast<std::uint32_t>(
+        std::clamp<std::uint64_t>((total + (1024ull * 1024ull) - 1ull) / (1024ull * 1024ull), 1ull, 512ull));
+    const auto xy = std::max<std::uint64_t>(1ull, (total + z - 1ull) / z);
+    const auto y = static_cast<std::uint32_t>(std::clamp<std::uint64_t>((xy + 1023ull) / 1024ull, 1ull, 1024ull));
+    const auto x = static_cast<std::uint32_t>(std::clamp<std::uint64_t>((xy + y - 1ull) / y, 1ull, 1024ull));
+    return {x, y, z};
+}
+
+std::array<std::uint32_t, 3> calibrateWork(const std::filesystem::path& tool, const std::filesystem::path& root,
+                                           std::uint32_t queue) {
+    std::uint64_t total = InitialCalibrationWorkgroups;
+    std::array<std::uint32_t, 3> chosen = Heavy;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const auto groups = groupsForTotal(total);
+        chosen = groups;
+        Stream cal{queue, {}};
+        dispatch(cal.words, Input, Scratch, One);
+        releaseClock(cal.words, ClockStart);
+        dispatch(cal.words, Input, Scratch, groups);
+        releaseClock(cal.words, ClockFinished);
+        const std::string tag = "calibrate-" + std::to_string(attempt);
+        const auto result = replay(tool, root, tag.c_str(), {cal});
+        if (!result.completed) {
+            if (total <= 1ull) break;
+            total = std::max<std::uint64_t>(1ull, total / 8ull);
+            continue;
+        }
+        const auto start = result.clocks[0];
+        const auto finished = result.clocks[2];
+        if (start == 0 || finished <= start) {
+            if (total >= MaxHeavyWorkgroups) break;
+            total = std::min(MaxHeavyWorkgroups, total * 8ull);
+            continue;
+        }
+        const auto elapsed = finished - start;
+        if (elapsed >= 2u * ShortestJudgedWork && elapsed <= 20u * ShortestJudgedWork) break;
+        const auto scaled = static_cast<std::uint64_t>(
+            static_cast<double>(total) *
+            (static_cast<double>(TargetJudgedWork) /
+             static_cast<double>(std::max<std::uint64_t>(elapsed, ClockTicksPerMillisecond / 4u))));
+        const auto next = std::clamp<std::uint64_t>(scaled, std::max<std::uint64_t>(1ull, total / 8ull),
+                                                    std::min(MaxHeavyWorkgroups, total * 64ull));
+        if (next == total) break;
+        total = next;
+    }
+    return chosen;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -539,16 +594,16 @@ int main(int argc, char** argv) {
         std::vector<Stream> streams;
         Verdict (*judge)(const Replay&) = nullptr;
         if (scenario == "compute_waits_graphics_data") {
-            streams = waitsOnOtherQueue(GraphicsQueue, ComputeQueue);
+            streams = waitsOnOtherQueue(GraphicsQueue, ComputeQueue, calibrateWork(tool, root, GraphicsQueue));
             judge = dataVerdict;
         } else if (scenario == "compute_waits_graphics_clock") {
-            streams = waitsOnOtherQueue(GraphicsQueue, ComputeQueue);
+            streams = waitsOnOtherQueue(GraphicsQueue, ComputeQueue, calibrateWork(tool, root, GraphicsQueue));
             judge = [](const Replay& result) { return clockVerdict(result, "the compute queue passed its wait"); };
         } else if (scenario == "graphics_waits_compute_data") {
-            streams = waitsOnOtherQueue(ComputeQueue, GraphicsQueue);
+            streams = waitsOnOtherQueue(ComputeQueue, GraphicsQueue, calibrateWork(tool, root, ComputeQueue));
             judge = dataVerdict;
         } else if (scenario == "graphics_waits_compute_clock") {
-            streams = waitsOnOtherQueue(ComputeQueue, GraphicsQueue);
+            streams = waitsOnOtherQueue(ComputeQueue, GraphicsQueue, calibrateWork(tool, root, ComputeQueue));
             judge = [](const Replay& result) { return clockVerdict(result, "the graphics queue passed its wait"); };
         } else if (scenario == "generated_command_buffer") {
             streams = generatedCommandBuffer();
@@ -559,10 +614,10 @@ int main(int argc, char** argv) {
                 return {0, "the GPU-written command buffer and its caller finished"};
             };
         } else if (scenario == "recycled_label") {
-            streams = recycledLabel();
+            streams = recycledLabel(calibrateWork(tool, root, GraphicsQueue));
             judge = recycledVerdict;
         } else if (scenario == "early_label") {
-            streams = earlyLabel();
+            streams = earlyLabel(calibrateWork(tool, root, GraphicsQueue));
             judge = [](const Replay& result) { return clockVerdict(result, "the end-of-pipe label was published"); };
         } else if (scenario == "dma_wait") {
             streams = dmaWait();
