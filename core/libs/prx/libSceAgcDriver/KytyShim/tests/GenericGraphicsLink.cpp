@@ -538,6 +538,7 @@ int main(int argc, char** argv) {
         const auto lazy_seed = replay(tool, root, "lazy", "seed", recorded, false);
         require(lazy_seed.completed, "the seed of the lazy restore must draw", lazy_seed);
         dropRecordedPipelines(root / "lazy" / "_PipelineCache" / "GLNK00001_01.00.kpm");
+        std::filesystem::remove(root / "lazy" / "_PipelineCache" / "GLNK00001.bin");
         setVariable("KYTY_RECORD_PIPELINE_MANIFEST", "0");
         setVariable("ANYPS5_NO_SHADER_CACHE", "0");
         driver_cache("lazy-driver-cache");
