@@ -6375,7 +6375,8 @@ PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const Graphi
 	{
 		StallScope stall(*this, "graphics-cache", shader_hash, "generic", false);
 		stall.Stages(stages);
-		made = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::CachedLibraries);
+		made = CreateGraphicsPipelineNow(created, key, stages,
+		                                 released ? GraphicsProbe::CachedLibraries : GraphicsProbe::Whole);
 	}
 	if (released) NoteReleasedReuse(made, "graphics", GraphicsPipelineKeyHash {}(key));
 	{
