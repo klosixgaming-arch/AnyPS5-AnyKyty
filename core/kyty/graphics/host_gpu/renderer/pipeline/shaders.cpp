@@ -1565,7 +1565,9 @@ public:
 		for (const auto* stage: m_stages) {
 			t_driver_creation.words += stage != nullptr ? stage->spirv_words : 0;
 		}
-		if (PipelineBinariesUsable(m_graphics) && !(m_graphics.fn_get_shader_info && mesh && m_stages[3])) {
+		const bool use_binary =
+		    PipelineBinariesUsable(m_graphics) && !(m_graphics.fn_get_shader_info && mesh && m_stages[3]);
+		if (use_binary) {
 			const char* mode = "none";
 			pipeline_info.flags = flags;
 			const auto cache_mode = probe    ? ComputePipelineCacheMode::Probe
@@ -1580,7 +1582,9 @@ public:
 			}
 		}
 		if (probe) return vk::Result::ePipelineCompileRequired;
-		if (lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled)) return vk::Result::ePipelineCompileRequired;
+		if (lookup && (use_binary || !cache || !m_graphics.pipeline_cache_lookup_enabled)) {
+			return vk::Result::ePipelineCompileRequired;
+		}
 		const auto create = [&](vk::PipelineCreateFlags create_flags) {
 			pipeline_info.flags = create_flags;
 			const auto result = CreateLoggedGraphicsPipeline(m_graphics.device, cache, pipeline_info, out);
@@ -1669,7 +1673,8 @@ public:
 			}
 			std::optional<vk::Result> binary;
 			m_restored = false;
-			if (PipelineBinariesUsable(m_graphics)) {
+			const bool use_binary = PipelineBinariesUsable(m_graphics);
+			if (use_binary) {
 				const char* mode = "none";
 				create.flags = flags;
 				const auto cache_mode = probe    ? ComputePipelineCacheMode::Probe
@@ -1692,7 +1697,7 @@ public:
 			bool cache_restored = false;
 			if (binary) {
 				result = *binary;
-			} else if (lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled)) {
+			} else if (lookup && (use_binary || !cache || !m_graphics.pipeline_cache_lookup_enabled)) {
 				result = vk::Result::ePipelineCompileRequired;
 			} else {
 				const bool verify =
@@ -2186,9 +2191,10 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 #if defined(ANYPS5_KYTY)
 		t_driver_creation.words = module.spirv_words;
 		t_driver_creation.module = module.id;
-		const bool driver_lookup = lookup && graphics.pipeline_cache_lookup_enabled && driver_cache;
+		const bool use_binary    = PipelineBinariesUsable(graphics);
+		const bool driver_lookup = lookup && !use_binary && graphics.pipeline_cache_lookup_enabled && driver_cache;
 		std::optional<vk::Result> binary;
-		if (PipelineBinariesUsable(graphics)) {
+		if (use_binary) {
 			binary = CreatePipelineWithBinary(graphics, info, cache_mode, pipeline.pipeline, mode, "compute", false,
 			                                  module.info.shader_hash);
 		}
