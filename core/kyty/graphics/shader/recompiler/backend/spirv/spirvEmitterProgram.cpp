@@ -1708,8 +1708,10 @@ uint32_t EmitPackedUnormBlend(EmitterState& state, const ShaderPackedBlend& blen
 				const auto stored = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpBitFieldUExtract, u32, stored, destination,
 				                          ConstantU32(state, offset), ConstantU32(state, bits));
-				const auto dst = exact(spv::OpFMul, Unary(state, spv::OpConvertUToF, f32, stored),
-				                       ConstantF32Value(state, std::nextafter(1.0f / static_cast<float>(field_mask), 1.0f)));
+				const auto dst = EmitGlsl<GLSLstd450Fma, IR::Type::F32>(
+				    state, Unary(state, spv::OpConvertUToF, f32, stored),
+				    ConstantF32Value(state, std::nextafter(1.0f / static_cast<float>(field_mask), 1.0f)), zero);
+				state.builder.AddAnnotation(spv::OpDecorate, dst, spv::DecorationNoContraction);
 				const auto weighted = [&](uint8_t factor, uint32_t operand) {
 					switch (static_cast<Factor>(factor)) {
 						case Factor::kZero: return zero;
