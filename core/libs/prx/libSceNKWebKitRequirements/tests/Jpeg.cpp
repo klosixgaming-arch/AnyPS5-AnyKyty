@@ -328,12 +328,20 @@ void TestProgressiveBuffered(const std::vector<uint8_t>& jpegData) {
 
     AssertTrue(jpeg_has_multiple_scans_nid_postfix(&cinfo) == 1, "expected progressive multiple scans");
 
+    std::vector<uint8_t> buf(cinfo.output_width * cinfo.output_components);
+    uint8_t* rowPtr = buf.data();
+    AssertTrue(jpeg_start_output_nid_postfix(&cinfo, 2) == 1, "start second scan output");
+    AssertTrue(cinfo.input_scan_number == 1 && cinfo.comps_in_scan == 3, "expected interleaved first input scan");
+    while (cinfo.output_scanline < cinfo.output_height) {
+        AssertTrue(jpeg_read_scanlines_nid_postfix(&cinfo, &rowPtr, 1) == 1, "second scan output row");
+        AssertTrue(cinfo.input_scan_number == 2 && cinfo.comps_in_scan == 1 && cinfo.blocks_in_MCU == 1,
+                   "scanline read must publish the single-component input scan geometry");
+    }
+    AssertTrue(jpeg_finish_output_nid_postfix(&cinfo) == 1, "finish second scan output");
+
     while (jpeg_input_complete_nid_postfix(&cinfo) == 0) {
         jpeg_consume_input_nid_postfix(&cinfo);
     }
-
-    std::vector<uint8_t> buf(cinfo.output_width * cinfo.output_components);
-    uint8_t* rowPtr = buf.data();
 
     ret = jpeg_start_output_nid_postfix(&cinfo, cinfo.input_scan_number);
     AssertTrue(ret == 1, "start output failed");
