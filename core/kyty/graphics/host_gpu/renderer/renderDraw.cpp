@@ -1996,12 +1996,15 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	const auto generic_stage = [](const ShaderStageRuntime& stage) {
 		return stage.module && stage.module->info.bindings.generic_graphics;
 	};
-	const bool generic = (state.ps_active && generic_stage(state.ps_input_info.stage)) ||
+	const bool vertex_generic =
 	    std::ranges::any_of(state.VertexStages(), generic_stage, &ShaderVertexInputInfo::stage);
+	const bool pixel_generic = !state.ps_active || generic_stage(state.ps_input_info.stage);
+	const bool generic       = vertex_generic || (state.ps_active && pixel_generic);
+	const bool all_generic   = vertex_generic && pixel_generic;
 	if (generic) {
 		m_prepared_graphics_pipeline =
 		    m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, *m_draw_targets, false, false, true);
-		if (m_prepared_graphics_pipeline != nullptr) return true;
+		if (m_prepared_graphics_pipeline != nullptr || !all_generic) return true;
 		const auto topology = state.topology;
 		const auto restart = state.primitive_restart_enable;
 		const auto offsets = state.indirect_offsets;
