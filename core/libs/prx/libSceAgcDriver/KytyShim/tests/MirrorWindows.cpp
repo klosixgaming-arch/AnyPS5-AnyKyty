@@ -2810,17 +2810,27 @@ const char* CheckHeapLimit(GraphicContext& graphics) {
 	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_limits {};
 	heap_limits.fill(VK_WHOLE_SIZE);
 	const auto& memory_props = graphics.physical_device_memory_properties;
-	bool        has_local_heap = false;
+	uint32_t     primary_local_heap = UINT32_MAX;
+	VkDeviceSize primary_local_size = 0;
 	for (uint32_t heap = 0; heap < memory_props.memoryHeapCount; heap++) {
 		if ((memory_props.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) &&
-		    memory_props.memoryHeaps[heap].size >= GuestMirror::ChunkBytes) {
-			heap_limits[heap] = GuestMirror::ChunkBytes;
-			has_local_heap    = true;
+		    memory_props.memoryHeaps[heap].size >= GuestMirror::ChunkBytes &&
+		    memory_props.memoryHeaps[heap].size > primary_local_size) {
+			primary_local_heap = heap;
+			primary_local_size = memory_props.memoryHeaps[heap].size;
 		}
 	}
-	if (!has_local_heap) {
+	if (primary_local_heap == UINT32_MAX) {
 		g_skipped = "device has no device-local heap large enough for one mirror chunk";
 		return nullptr;
+	}
+	for (uint32_t heap = 0; heap < memory_props.memoryHeapCount; heap++) {
+		if (memory_props.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			heap_limits[heap] = heap == primary_local_heap
+			                        ? GuestMirror::ChunkBytes
+			                        : std::min<VkDeviceSize>(memory_props.memoryHeaps[heap].size,
+			                                                 GuestMirror::ChunkBytes / 2);
+		}
 	}
 	struct Allocators {
 		VmaAllocator bounded = nullptr;
