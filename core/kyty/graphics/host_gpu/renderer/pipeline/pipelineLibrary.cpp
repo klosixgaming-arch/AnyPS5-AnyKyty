@@ -339,7 +339,11 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 		const bool fragment = library->part == PipelineLibraryPart::FragmentShader;
 		const auto* stage   = library->stages[fragment ? 3 : 0];
 		std::array<uint64_t, 4> modules {};
-		for (size_t i = 0; i < modules.size(); ++i) modules[i] = library->stages[i] != nullptr ? library->stages[i]->id : 0u;
+		if (fragment) {
+			modules[3] = library->stages[3] != nullptr ? library->stages[3]->id : 0u;
+		} else {
+			for (size_t i = 0; i < 3; ++i) modules[i] = library->stages[i] != nullptr ? library->stages[i]->id : 0u;
+		}
 		GraphicsDefects::Note(fragment ? GraphicsDefects::Kind::FragmentShader : GraphicsDefects::Kind::PreRasterization,
 		                      mode == BuildMode::RecordedCompile ? "recorded"
 		                      : library->ahead                   ? "ahead"
