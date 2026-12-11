@@ -266,6 +266,7 @@ int main(int argc, char** argv) {
                           ("kyty-gpb-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(root);
 
+        setVariable("ANYPS5_NO_SHADER_CACHE", "0");
         const auto sub_dir = root / "sub";
         fs::create_directories(sub_dir);
         const int seed_rc = runCmd(quote(self) + " --child seed " + quote(sub_dir));
@@ -287,7 +288,6 @@ int main(int argc, char** argv) {
         setVariable("KYTY_ASYNC_PIPELINES", "0");
         setVariable("KYTY_GPU_PIPELINE", "0");
         setVariable("KYTY_PIPELINE_STALL_LOG_MS", "0");
-        setVariable("ANYPS5_NO_SHADER_CACHE", "0");
         setVariable("KYTY_PIPELINE_COMPILE_AUDIT", "1");
 
         const auto run_dir = root / "replay";
