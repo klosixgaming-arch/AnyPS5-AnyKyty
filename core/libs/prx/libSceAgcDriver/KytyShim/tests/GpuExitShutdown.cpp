@@ -143,6 +143,9 @@ BOOL CALLBACK FindOwnWindow(HWND window, LPARAM found) {
     DWORD process = 0;
     GetWindowThreadProcessId(window, &process);
     if (process != GetCurrentProcessId() || !IsWindowVisible(window)) return TRUE;
+    wchar_t className[64]{};
+    const int length = GetClassNameW(window, className, static_cast<int>(std::size(className)));
+    if (length <= 0 || std::wstring_view(className, static_cast<std::size_t>(length)) != L"SDL_app") return TRUE;
     *reinterpret_cast<HWND*>(found) = window;
     return FALSE;
 }
