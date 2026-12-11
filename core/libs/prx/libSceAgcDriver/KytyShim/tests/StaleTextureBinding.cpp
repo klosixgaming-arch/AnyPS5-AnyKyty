@@ -348,7 +348,8 @@ void CheckTableStateBudget(GraphicContext& graphics, uint64_t base) {
 	for (uint32_t round = 0; round < Rounds; ++round) {
 		for (uint32_t program = 0; program < Programs; ++program) {
 			RenderExecutorTestAccess::Reset(executor);
-			executor.PrepareBindings(ShaderStageRuntime {modules[program].get(), &snapshots[program]}, prepared[program]);
+			const ShaderStageRuntime stage {modules[program].get(), &snapshots[program]};
+			executor.PrepareBindings(stage, prepared[program]);
 			if (round >= 2) {
 				++measured;
 				reused += prepared[program].tables_reused ? 1u : 0u;

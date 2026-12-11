@@ -357,6 +357,7 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
+	void PrepareBindings(const ShaderStageRuntime&&, PreparedBindings&) = delete;
 	void CompleteShaderData(PreparedBindings& prepared, std::span<const uint32_t> clip_planes,
 	                        std::span<const uint32_t> draw_words);
 	PreparedBindings& ComputeBindings(const ShaderStageRuntime& runtime);
@@ -739,6 +740,8 @@ private:
 	[[nodiscard]] bool DrawTemplateRefused(uint64_t key) const;
 	void PrepareBindingsFromTemplate(const ShaderStageRuntime& runtime,
 	                                 const DrawTemplateStage& stage, PreparedBindings& prepared);
+	void PrepareBindingsFromTemplate(const ShaderStageRuntime&&, const DrawTemplateStage&,
+	                                 PreparedBindings&) = delete;
 	[[nodiscard]] bool CheckTemplateImages(PreparedBindings& prepared);
 	void StoreDrawTemplate(uint64_t key, std::span<PreparedBindings* const> stages);
 	[[nodiscard]] static bool DrawTemplateStagesMatch(const DrawTemplate&                        found,
