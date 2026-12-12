@@ -182,13 +182,14 @@ int main() {
     Require(sceHttp2GetCookieBox(tmpl, &outBox) == kOk);
     Require(outBox == box);
 
+    std::memset(span.page, 0x5A, span.pageSize);
     char* const urlSplit = span.end() - 4;
     std::memcpy(urlSplit, "http", 4);
     const char cookieVal[] = "sid=abc; Path=/; Domain=example.com";
+    RequireErrno(sceHttp2AddCookie(box, urlSplit, cookieVal, sizeof(cookieVal) - 1), kErrInvalidValue);
+
     char* const cookieSplit = span.end() - 4;
     std::memcpy(cookieSplit, "sid=", 4);
-
-    RequireErrno(sceHttp2AddCookie(box, urlSplit, cookieVal, sizeof(cookieVal) - 1), kErrInvalidValue);
     RequireErrno(sceHttp2AddCookie(box, "https://example.com/", cookieSplit, 8), kErrInvalidValue);
     RequireErrno(sceHttp2AddCookie(box, "https://example.com/", span.page, ~std::size_t{0}), kErrInvalidValue);
     Require(sceHttp2AddCookie(box, "https://example.com/", cookieVal, sizeof(cookieVal) - 1) == kOk);
