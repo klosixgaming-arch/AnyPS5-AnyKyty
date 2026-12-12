@@ -4451,7 +4451,6 @@ double APS5_VABI __powidf2_nid_postfix(double base, int exponent) {
     }
     return reciprocal ? 1.0 / result : result;
 }
-float APS5_VABI expf_nid_postfix(float x) { return std::exp(x); }
 float APS5_VABI logf_nid_postfix(float x) {
     const float ln2_hi = static_cast<float>(6.9313812256e-01);
     const float ln2_lo = static_cast<float>(9.0580006145e-06);
