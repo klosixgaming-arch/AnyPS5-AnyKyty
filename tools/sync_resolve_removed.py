@@ -147,20 +147,31 @@ def keep_ours(rules):
     return resolved
 
 
-def _prepare_prune_check_root(unmerged_debt):
+def _prepare_prune_check_root(unmerged_debt, unmerged_tools):
     temp_dir = tempfile.TemporaryDirectory(prefix="anyps5-sync-prune-")
     root = Path(temp_dir.name)
-    debt_tree = Path("docs/dev/debt")
-    if debt_tree.is_dir():
-        shutil.copytree(debt_tree, root / "docs" / "dev" / "debt")
-    debt_index = Path("docs/dev/debt.md")
-    if debt_index.is_file():
-        (root / "docs" / "dev").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(debt_index, root / "docs" / "dev" / "debt.md")
-    for path in unmerged_debt:
-        target = root / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(git("show", f":2:{path}", text=False).stdout)
+    if unmerged_debt:
+        debt_tree = Path("docs/dev/debt")
+        if debt_tree.is_dir():
+            shutil.copytree(debt_tree, root / "docs" / "dev" / "debt")
+        for doc_path in ("docs/dev/debt.md", "docs/dev/TechnicalDebt.md"):
+            doc = Path(doc_path)
+            if doc.is_file():
+                (root / doc_path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(doc, root / doc_path)
+        for path in unmerged_debt:
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(git("show", f":2:{path}", text=False).stdout)
+    if unmerged_tools:
+        tools_dir = root / "tools"
+        tools_dir.mkdir(parents=True, exist_ok=True)
+        for script in Path("tools").glob("*.py"):
+            shutil.copy2(script, tools_dir / script.name)
+        for path in unmerged_tools:
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(git("show", f":2:{path}", text=False).stdout)
     return temp_dir, root
 
 
@@ -173,16 +184,26 @@ def prune_fragments(present):
     if deleted_fragments:
         remove(deleted_fragments)
         removed.extend(deleted_fragments)
+    current_unmerged = unmerged()
     unmerged_debt = [
-        path for path, stages in sorted(unmerged().items())
-        if (path == "docs/dev/debt.md" or path.startswith("docs/dev/debt/")) and path in present and 2 in stages
+        path for path, stages in sorted(current_unmerged.items())
+        if (path in ("docs/dev/debt.md", "docs/dev/TechnicalDebt.md") or path.startswith("docs/dev/debt/"))
+        and path in present and 2 in stages
     ]
-    temp_dir, check_root = _prepare_prune_check_root(unmerged_debt) if unmerged_debt else (None, None)
+    unmerged_tools = [
+        path for path, stages in sorted(current_unmerged.items())
+        if path.startswith("tools/") and path.count("/") == 1 and path.endswith(".py")
+        and path in present and 2 in stages
+    ]
+    temp_dir, check_root = _prepare_prune_check_root(unmerged_debt, unmerged_tools) if (unmerged_debt or unmerged_tools) else (None, None)
     try:
         limit = max(1000, len(list(Path(FRAGMENTS).glob("*.md"))) + 1) if Path(FRAGMENTS).is_dir() else 1
-        cmd = [sys.executable, "-I", DEBT_FOLD, "--check"]
-        if check_root is not None:
+        debt_fold_script = str(check_root / DEBT_FOLD) if unmerged_tools else DEBT_FOLD
+        cmd = [sys.executable, "-I", debt_fold_script, "--check"]
+        if unmerged_debt:
             cmd.extend(["--root", str(check_root)])
+        elif unmerged_tools:
+            cmd.extend(["--root", str(Path.cwd())])
         for _ in range(limit):
             result = subprocess.run(cmd, capture_output=True, text=True)
             findings = result.stdout + result.stderr
@@ -192,9 +213,11 @@ def prune_fragments(present):
                 if match.group(0) not in present and Path(match.group(0)).is_file()
             })
             if not targets:
+                if result.returncode != 0 and "Traceback (most recent call last):" in findings:
+                    raise RuntimeError(f"{DEBT_FOLD} failed while pruning fragments:\n{findings.strip()}")
                 break
             remove(targets)
-            if check_root is not None:
+            if unmerged_debt:
                 for path in targets:
                     (check_root / path).unlink(missing_ok=True)
             removed.extend(targets)
