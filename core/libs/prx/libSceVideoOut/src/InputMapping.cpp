@@ -1,4 +1,5 @@
 #include "prx/libScePad/include/InputMapping.hpp"
+#include "DecimalFloat.hpp"
 
 #include <algorithm>
 #include <array>
@@ -288,11 +289,10 @@ int parseDeadzonePercent(std::string_view value) {
     return parsed;
 }
 
-double parseMouseSensitivity(std::string_view value) {
+double parseMouseSensitivity(const std::string& value) {
     double parsed = 0.0;
-    const auto end = value.data() + value.size();
-    const auto result = std::from_chars(value.data(), end, parsed);
-    if (result.ec != std::errc{} || result.ptr != end || !(parsed > 0.0) || parsed > Pad::MaxMouseSensitivity) {
+    const auto error = DecimalFloat::ParseTerminated(value, parsed);
+    if (error != std::errc{} || !(parsed > 0.0) || parsed > Pad::MaxMouseSensitivity) {
         throw std::runtime_error("mouse sensitivity must be a number greater than 0 and at most 10");
     }
     return parsed;
@@ -304,11 +304,10 @@ std::string formatNumber(double value) {
     return std::string(buffer.data(), result.ptr);
 }
 
-double parseNumber(std::string_view value, std::string_view name, double minimum, double maximum) {
+double parseNumber(const std::string& value, std::string_view name, double minimum, double maximum) {
     double parsed = 0.0;
-    const auto end = value.data() + value.size();
-    const auto result = std::from_chars(value.data(), end, parsed);
-    if (value.empty() || result.ec != std::errc{} || result.ptr != end || !std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
+    const auto error = DecimalFloat::ParseTerminated(value, parsed);
+    if (error != std::errc{} || !std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
         throw std::runtime_error(std::string(name) + " must be a number from " + formatNumber(minimum) + " to " + formatNumber(maximum));
     }
     return parsed;
@@ -321,7 +320,7 @@ int parseStickId(std::string_view value) {
     throw std::runtime_error("mouse target stick must be LEFT or RIGHT");
 }
 
-void applySetting(Pad::InputSettings& settings, InputSetting setting, std::string_view value) {
+void applySetting(Pad::InputSettings& settings, InputSetting setting, const std::string& value) {
     switch (setting) {
         case InputSetting::LeftStickDeadzone: settings.leftStickDeadzonePercent = parseDeadzonePercent(value); break;
         case InputSetting::RightStickDeadzone: settings.rightStickDeadzonePercent = parseDeadzonePercent(value); break;
@@ -421,7 +420,10 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
             if (configured) invalidLine(source, lineNumber, std::string(setting->name) + " is set more than once");
             configured = true;
             try {
-                applySetting(configuration.settings, setting->setting, value);
+                const auto offset = static_cast<std::size_t>(value.data() - line.data());
+                line.erase(offset + value.size());
+                line.erase(0, offset);
+                applySetting(configuration.settings, setting->setting, line);
             } catch (const std::runtime_error& error) {
                 invalidLine(source, lineNumber, error.what());
             }
