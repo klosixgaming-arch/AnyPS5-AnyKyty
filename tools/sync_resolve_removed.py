@@ -1,6 +1,7 @@
 import argparse
 import fnmatch
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,23 @@ def keep_ours(rules):
     return resolved
 
 
+def _prepare_prune_check_root(unmerged_debt):
+    temp_dir = tempfile.TemporaryDirectory(prefix="anyps5-sync-prune-")
+    root = Path(temp_dir.name)
+    debt_tree = Path("docs/dev/debt")
+    if debt_tree.is_dir():
+        shutil.copytree(debt_tree, root / "docs" / "dev" / "debt")
+    debt_index = Path("docs/dev/debt.md")
+    if debt_index.is_file():
+        (root / "docs" / "dev").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(debt_index, root / "docs" / "dev" / "debt.md")
+    for path in unmerged_debt:
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(git("show", f":2:{path}", text=False).stdout)
+    return temp_dir, root
+
+
 def prune_fragments(present):
     removed = []
     deleted_fragments = [
@@ -155,18 +173,34 @@ def prune_fragments(present):
     if deleted_fragments:
         remove(deleted_fragments)
         removed.extend(deleted_fragments)
-    for _ in range(1000):
-        result = subprocess.run([sys.executable, "-I", DEBT_FOLD, "--check"], capture_output=True, text=True)
-        findings = result.stdout + result.stderr
-        targets = sorted({
-            match.group(0)
-            for match in FRAGMENT_PATH.finditer(findings)
-            if match.group(0) not in present and Path(match.group(0)).is_file()
-        })
-        if not targets:
-            break
-        remove(targets)
-        removed.extend(targets)
+    unmerged_debt = [
+        path for path, stages in sorted(unmerged().items())
+        if (path == "docs/dev/debt.md" or path.startswith("docs/dev/debt/")) and path in present and 2 in stages
+    ]
+    temp_dir, check_root = _prepare_prune_check_root(unmerged_debt) if unmerged_debt else (None, None)
+    try:
+        limit = max(1000, len(list(Path(FRAGMENTS).glob("*.md"))) + 1) if Path(FRAGMENTS).is_dir() else 1
+        cmd = [sys.executable, "-I", DEBT_FOLD, "--check"]
+        if check_root is not None:
+            cmd.extend(["--root", str(check_root)])
+        for _ in range(limit):
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            findings = result.stdout + result.stderr
+            targets = sorted({
+                match.group(0)
+                for match in FRAGMENT_PATH.finditer(findings)
+                if match.group(0) not in present and Path(match.group(0)).is_file()
+            })
+            if not targets:
+                break
+            remove(targets)
+            if check_root is not None:
+                for path in targets:
+                    (check_root / path).unlink(missing_ok=True)
+            removed.extend(targets)
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
     return removed
 
 
