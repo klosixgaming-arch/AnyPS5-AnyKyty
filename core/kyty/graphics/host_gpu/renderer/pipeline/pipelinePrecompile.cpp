@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -54,9 +55,20 @@ struct DrawGeneric {
 	GenericServe state   = GenericServe::Served;
 	uint64_t     program = 0;
 };
-thread_local DrawGeneric t_draw_generic;
-thread_local std::string t_added_cause;
 
+struct PrecompileThreadState {
+	DrawGeneric draw_generic {};
+	std::string added_cause;
+};
+
+thread_local std::unique_ptr<PrecompileThreadState> t_precompile_tls;
+
+PrecompileThreadState& PrecompileTls() {
+	if (!t_precompile_tls) {
+		t_precompile_tls = std::make_unique<PrecompileThreadState>();
+	}
+	return *t_precompile_tls;
+}
 #endif
 
 struct Estimate {
@@ -134,20 +146,21 @@ void PipelineCache::StallScope::Stages(const std::array<const ShaderModule*, 4>&
 }
 
 void PipelineCache::NoteGenericServe(GenericServe state, uint64_t program) {
+	auto& tls = PrecompileTls();
 	if (state != GenericServe::Served && state != GenericServe::PipelineMissing &&
-	    t_draw_generic.state != GenericServe::Served) {
+	    tls.draw_generic.state != GenericServe::Served) {
 		return;
 	}
-	t_draw_generic = {state, program};
+	tls.draw_generic = {state, program};
 }
 
 std::string PipelineCache::TakeAddedCause() {
-	return std::exchange(t_added_cause, {});
+	return t_precompile_tls ? std::exchange(t_precompile_tls->added_cause, {}) : std::string {};
 }
 
 void PipelineCache::NoteWaitCause(const ProgramKey& key, const Program& program, const ShaderModule& module) {
 	auto cause = ProgramWaitCause(key, program, module);
-	t_added_cause = fmt::format(" cause={} variant={:016x}", cause, module.id);
+	PrecompileTls().added_cause = fmt::format(" cause={} variant={:016x}", cause, module.id);
 	std::scoped_lock lock(m_stall_mutex);
 	if (module.plain != nullptr) m_wait_causes.insert_or_assign(module.plain->id, cause);
 	m_wait_causes.insert_or_assign(module.id, std::move(cause));
@@ -155,7 +168,8 @@ void PipelineCache::NoteWaitCause(const ProgramKey& key, const Program& program,
 
 std::string PipelineCache::ProgramWaitCause(const ProgramKey& key, const Program& program,
                                             const ShaderModule& module) const {
-	ProgramWaitFacts facts {.compute = key.stage == ShaderType::Compute, .draw = t_draw_generic.state,
+	const auto& draw = PrecompileTls().draw_generic;
+	ProgramWaitFacts facts {.compute = key.stage == ShaderType::Compute, .draw = draw.state,
 	                        .calls = program.call_source != nullptr};
 	size_t closest = SIZE_MAX;
 	for (const auto& other: program.modules) {
@@ -213,7 +227,8 @@ std::string PipelineCache::ProgramWaitCause(const ProgramKey& key, const Program
 
 std::string PipelineCache::StallCause(std::span<const uint64_t> variants, std::span<const uint64_t> programs,
                                       bool compute, const char* route) const {
-	StallWaitFacts facts {.compute = compute, .draw = t_draw_generic.state, .route = route != nullptr ? route : ""};
+	const auto&      draw = PrecompileTls().draw_generic;
+	StallWaitFacts facts {.compute = compute, .draw = draw.state, .route = route != nullptr ? route : ""};
 	uint64_t       variant = compute || variants[3] == 0 ? variants[0] : variants[3];
 	{
 		std::scoped_lock lock(m_stall_mutex);
@@ -227,7 +242,7 @@ std::string PipelineCache::StallCause(std::span<const uint64_t> variants, std::s
 		}
 	}
 	if (facts.module_cause.empty() && facts.draw == GenericServe::NoModule) {
-		facts.generic_refusal = StartupRefusal(t_draw_generic.program != 0 ? t_draw_generic.program : programs[0], true);
+		facts.generic_refusal = StartupRefusal(draw.program != 0 ? draw.program : programs[0], true);
 	}
 	return fmt::format(" cause={} variant={:016x}", DescribeStallWait(facts), variant);
 }

@@ -192,11 +192,23 @@ struct WalkerPageAnswer {
 	SrtWalkerPage  kind    = SrtWalkerPage::Direct;
 	const uint8_t* backing = nullptr;
 };
-thread_local std::array<WalkerPageAnswer, 4> t_page_answers;
+struct WalkerThreadScratch {
+	std::array<WalkerPageAnswer, 4> page_answers;
 #if defined(ANYPS5_KYTY)
-thread_local bool                  t_walker_around = false;
-thread_local std::vector<uint64_t> t_around_loads;
+	std::vector<uint64_t>                      around_loads;
+	std::vector<uint64_t>                      deferred_loads;
+	std::vector<std::pair<uint64_t, uint32_t>> deferred_slots;
 #endif
+};
+
+thread_local std::unique_ptr<WalkerThreadScratch> t_walker_scratch;
+
+WalkerThreadScratch& WalkerScratch() {
+	if (!t_walker_scratch) {
+		t_walker_scratch = std::make_unique<WalkerThreadScratch>();
+	}
+	return *t_walker_scratch;
+}
 
 struct WalkerCachedPage {
 	uint64_t       page    = ~uint64_t {0};
@@ -205,6 +217,7 @@ struct WalkerCachedPage {
 constexpr uint32_t WalkerPageCacheSlots = 4;
 
 #if defined(ANYPS5_KYTY)
+thread_local bool t_walker_around     = false;
 thread_local bool t_allow_defer_probe = false;
 #endif
 
@@ -231,7 +244,8 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 		return 0;
 	}
 	const auto page   = address & ~(PageSize - 1);
-	auto&      answer = t_page_answers[(page / PageSize) % t_page_answers.size()];
+	auto&      scratch = WalkerScratch();
+	auto&      answer  = scratch.page_answers[(page / PageSize) % scratch.page_answers.size()];
 	if (answer.walk != t_walk || answer.page != page) {
 		answer = {.walk = t_walk, .page = page};
 		answer.kind = g_guest_memory.page(address, t_walker_ahead, answer.backing);
@@ -252,7 +266,7 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 	}
 #if defined(ANYPS5_KYTY)
 	if (g_guest_memory.read(address, value, t_walker_ahead, answer.backing)) {
-		if (t_walker_around) t_around_loads.push_back(address);
+		if (t_walker_around) WalkerScratch().around_loads.push_back(address);
 		return uint64_t {1} << 32u | value;
 	}
 	if (t_walker_ahead || t_allow_defer_probe) {
@@ -268,9 +282,7 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 }
 
 #if defined(ANYPS5_KYTY)
-thread_local bool                                       t_walker_defer = false;
-thread_local std::vector<uint64_t>                      t_deferred_loads;
-thread_local std::vector<std::pair<uint64_t, uint32_t>> t_deferred_slots;
+thread_local bool t_walker_defer  = false;
 
 bool DefersFlatLoad(uint32_t slot) {
 	return slot != NoFlatSlot && slot != ZeroTestSlot && !IsDescriptorSlot(slot);
@@ -287,10 +299,11 @@ uint64_t KYTY_SYSV_ABI ProbeFlatGuestLoad(uint64_t address, WalkerCachedPage* ca
 	const auto result     = ProbeGuestLoad(address, cache);
 	t_allow_defer_probe   = prev_allow;
 	if (t_walker_faulted && t_walker_defer) {
+		auto& scratch = WalkerScratch();
 		if (t_walker_ahead) {
-			t_deferred_loads.push_back(address);
+			scratch.deferred_loads.push_back(address);
 		} else {
-			t_deferred_slots.emplace_back(address, slot);
+			scratch.deferred_slots.emplace_back(address, slot);
 		}
 		t_walker_faulted = before;
 		return result;
@@ -2375,7 +2388,7 @@ PlanScratchRef PlanScratch(const ResourcePlan& plan) {
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads) {
 #if defined(ANYPS5_KYTY)
-	if (runtime.record_load == nullptr) t_deferred_slots.clear();
+	if (runtime.record_load == nullptr && t_walker_scratch) t_walker_scratch->deferred_slots.clear();
 #endif
 	ReadySrtWalker(plan);
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
@@ -2506,15 +2519,15 @@ uint32_t SrtWalkerAheadLoadLength(uint64_t rip, uint64_t address) {
 
 #if defined(ANYPS5_KYTY)
 std::vector<uint64_t>& SrtDeferredLoadsOfThread() {
-	return t_deferred_loads;
+	return WalkerScratch().deferred_loads;
 }
 
 std::vector<std::pair<uint64_t, uint32_t>>& SrtDeferredSlotsOfThread() {
-	return t_deferred_slots;
+	return WalkerScratch().deferred_slots;
 }
 
 std::vector<uint64_t>& SrtAroundLoadsOfThread() {
-	return t_around_loads;
+	return WalkerScratch().around_loads;
 }
 #endif
 

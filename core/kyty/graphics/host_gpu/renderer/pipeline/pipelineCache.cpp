@@ -71,6 +71,7 @@
 #include <deque>
 #include <fmt/format.h>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
@@ -322,14 +323,60 @@ struct AheadGuestWrites {
 		return applied;
 	}
 };
-thread_local AheadGuestWrites t_ahead_guest_writes;
+#if defined(ANYPS5_KYTY)
+struct TranslatedModule {
+	uint64_t id       = 0;
+	uint64_t plain    = 0;
+	uint64_t shader   = 0;
+	bool     fragment = false;
+};
+
+struct PrepareLibrariesLast {
+	std::array<const ShaderModule*, 4> stages {};
+	HW::ModeControl                    mode;
+	HW::ClipControl                    clip;
+	Prospero::PrimitiveType            primitive {};
+	uint32_t                           target_mask = 0;
+	uint32_t                           target0     = 0;
+};
+#endif
+
+struct PipelineThreadScratch {
+	AheadGuestWrites     ahead_guest_writes;
+	std::vector<uint8_t> read_log_refreshable;
+	std::vector<uint8_t> read_log_mismatch;
+	std::vector<uint8_t> read_log_changes;
+	std::vector<uint8_t> read_log_refresh;
+	ShaderProgramKey     get_ahead_base_key;
+#if defined(ANYPS5_KYTY)
+	TranslatedModule                            translated_module;
+	std::array<const ShaderModule*, 32>         rehydrate_compute {};
+	size_t                                      rehydrate_compute_count = 0;
+	std::array<uint64_t, 8>                     rehydrate_graphics {};
+	size_t                                      rehydrate_graphics_count = 0;
+	ComputeServeMiss                            compute_serve_miss;
+	std::vector<uint32_t>                       queue_chain_words;
+	std::unique_ptr<std::array<uint64_t, 4096>> queue_chain_seen;
+	PrepareLibrariesLast                        prepare_last;
+	std::unique_ptr<std::array<uint64_t, 4096>> prepared_libraries;
+#endif
+};
+
+thread_local std::unique_ptr<PipelineThreadScratch> t_pipeline_scratch;
+
+PipelineThreadScratch& PipelineScratch() {
+	if (!t_pipeline_scratch) {
+		t_pipeline_scratch = std::make_unique<PipelineThreadScratch>();
+	}
+	return *t_pipeline_scratch;
+}
 
 thread_local CommandScheduler* t_execute_scheduler = nullptr;
 thread_local bool t_ahead_unknown_write = false;
 thread_local bool t_ahead_unread_load = false;
 
 bool WaitUnknownGuestWrites(uint64_t address, uint64_t size, bool mark_unknown = true) {
-	if (!t_ahead_guest_writes.HasUnknown(address, size)) return true;
+	if (!t_pipeline_scratch || !t_pipeline_scratch->ahead_guest_writes.HasUnknown(address, size)) return true;
 	if (t_execute_scheduler == nullptr) {
 		if (mark_unknown) t_ahead_unknown_write = true;
 		return false;
@@ -339,7 +386,8 @@ bool WaitUnknownGuestWrites(uint64_t address, uint64_t size, bool mark_unknown =
 }
 
 bool AheadPendingWrite(uint64_t address, uint32_t& value, bool& unknown) {
-	auto& state = t_ahead_guest_writes;
+	if (!t_pipeline_scratch) return false;
+	auto& state = t_pipeline_scratch->ahead_guest_writes;
 	if (!state.MayTouch(address, sizeof(value))) return false;
 	if (!WaitUnknownGuestWrites(address, sizeof(value), false)) {
 		unknown = true;
@@ -352,7 +400,8 @@ bool AheadPendingWrite(uint64_t address, uint32_t& value, bool& unknown) {
 bool ReadOrderedShaderState(void*, uint64_t address, void* data, uint64_t size) {
 	WaitUnknownGuestWrites(address, size);
 #if defined(ANYPS5_KYTY)
-	if (t_execute_scheduler != nullptr && !t_ahead_guest_writes.MayTouch(address, size)) {
+	if (t_execute_scheduler != nullptr &&
+	    (!t_pipeline_scratch || !t_pipeline_scratch->ahead_guest_writes.MayTouch(address, size))) {
 		t_execute_scheduler->WaitGuestWrites(address, size);
 	}
 #endif
@@ -360,7 +409,9 @@ bool ReadOrderedShaderState(void*, uint64_t address, void* data, uint64_t size) 
 	    !Libs::LibKernel::Memory::TryReadAroundGpuWrites(address, data, size)) {
 		std::memcpy(data, reinterpret_cast<const void*>(address), size);
 	}
-	t_ahead_guest_writes.Apply(address, data, size);
+	if (t_pipeline_scratch) {
+		t_pipeline_scratch->ahead_guest_writes.Apply(address, data, size);
+	}
 	return true;
 }
 
@@ -500,33 +551,24 @@ thread_local bool t_ahead_unlocked = false;
 thread_local PipelineCache::ChainRefusal t_chain_refusal = PipelineCache::ChainRefusal::Attempts;
 thread_local bool t_execute_unlocked = false;
 thread_local bool t_ahead_missing    = false;
-struct TranslatedModule {
-	uint64_t id       = 0;
-	uint64_t plain    = 0;
-	uint64_t shader   = 0;
-	bool     fragment = false;
-};
-thread_local TranslatedModule t_translated_module;
-thread_local std::array<const ShaderModule*, 32> t_rehydrate_compute {};
-thread_local size_t                              t_rehydrate_compute_count = 0;
-thread_local std::array<uint64_t, 8>             t_rehydrate_graphics {};
-thread_local size_t                              t_rehydrate_graphics_count = 0;
 
 template <typename Modules>
 void RecordRehydrateCompute(const Modules& modules) {
+	auto& scratch = PipelineScratch();
 	for (const auto& module: modules) {
-		if (t_rehydrate_compute_count >= t_rehydrate_compute.size()) return;
-		t_rehydrate_compute[t_rehydrate_compute_count++] = &module;
+		if (scratch.rehydrate_compute_count >= scratch.rehydrate_compute.size()) return;
+		scratch.rehydrate_compute[scratch.rehydrate_compute_count++] = &module;
 	}
 }
 
 template <typename Modules>
 void RecordRehydrateGraphics(const ShaderModule* generic, const Modules& modules) {
-	const auto push = [](uint64_t id) {
-		if (id == 0u || t_rehydrate_graphics_count >= t_rehydrate_graphics.size()) return;
-		const auto used = std::span(t_rehydrate_graphics).first(t_rehydrate_graphics_count);
+	auto&      scratch = PipelineScratch();
+	const auto push    = [&scratch](uint64_t id) {
+		if (id == 0u || scratch.rehydrate_graphics_count >= scratch.rehydrate_graphics.size()) return;
+		const auto used = std::span(scratch.rehydrate_graphics).first(scratch.rehydrate_graphics_count);
 		if (std::ranges::find(used, id) == used.end()) {
-			t_rehydrate_graphics[t_rehydrate_graphics_count++] = id;
+			scratch.rehydrate_graphics[scratch.rehydrate_graphics_count++] = id;
 		}
 	};
 	if (generic != nullptr) {
@@ -535,17 +577,18 @@ void RecordRehydrateGraphics(const ShaderModule* generic, const Modules& modules
 	}
 	for (const auto& module: modules) {
 		push(module.id);
-		if (t_rehydrate_graphics_count >= t_rehydrate_graphics.size()) return;
+		if (scratch.rehydrate_graphics_count >= scratch.rehydrate_graphics.size()) return;
 	}
 }
 #endif
 
 bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t> values) {
 	const auto* heap = static_cast<const ShaderRecompiler::IR::ImageHeapSource*>(userdata);
-	if (t_execute_scheduler && t_ahead_guest_writes.MayTouch(address, values.size_bytes())) {
+	if (t_execute_scheduler && t_pipeline_scratch &&
+	    t_pipeline_scratch->ahead_guest_writes.MayTouch(address, values.size_bytes())) {
 		WaitUnknownGuestWrites(address, values.size_bytes());
 		if (Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes())) {
-			t_ahead_guest_writes.Apply(address, values.data(), values.size_bytes());
+			t_pipeline_scratch->ahead_guest_writes.Apply(address, values.data(), values.size_bytes());
 			return true;
 		}
 	}
@@ -637,7 +680,7 @@ bool GuestReadLog::Read(uint64_t address, void* data, uint64_t size, bool strict
 		Fail(AheadRefusal::Read);
 		return false;
 	}
-	const bool ahead = t_ahead_guest_writes.Apply(address, data, size);
+	const bool ahead = t_pipeline_scratch && t_pipeline_scratch->ahead_guest_writes.Apply(address, data, size);
 	Append(address, data, static_cast<uint32_t>(size), strict);
 	if (watched != 0 && !ahead) {
 		m_entries.back().watched = watched;
@@ -936,7 +979,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 #endif
 			continue;
 		}
-		if (t_ahead_guest_writes.Overlaps(load.address, bytes) ||
+		if ((t_pipeline_scratch && t_pipeline_scratch->ahead_guest_writes.Overlaps(load.address, bytes)) ||
 		    (t_execute_scheduler != nullptr && t_execute_scheduler->HasPendingGuestOperations(load.address, bytes))) {
 			ReadOrderedShaderState(nullptr, load.address, values, bytes);
 			continue;
@@ -980,7 +1023,7 @@ bool GuestReadLog::ZeroTestHolds(const Entry& entry) const {
 }
 
 bool GuestReadLog::OnlyRefreshableBitsChanged(const Entry& entry) const {
-	static thread_local std::vector<uint8_t> now;
+	auto& now = PipelineScratch().read_log_refreshable;
 	now.resize(entry.size);
 	ReadNow(entry, now.data());
 	const auto* recorded = m_bytes.data() + entry.offset;
@@ -1012,7 +1055,7 @@ bool GuestReadLog::DwordAligned() const {
 
 bool GuestReadLog::FirstMismatch(uint32_t& index, uint64_t& address, uint32_t& size, uint32_t& old_value,
                                  uint32_t& new_value) const {
-	static thread_local std::vector<uint8_t> now;
+	auto& now = PipelineScratch().read_log_mismatch;
 	for (uint32_t i = 0; i < m_entries.size(); ++i) {
 		const auto& entry = m_entries[i];
 		const auto* recorded = m_bytes.data() + entry.offset;
@@ -1066,7 +1109,7 @@ bool GuestReadLog::CollectChanges(std::vector<std::pair<uint32_t, uint32_t>>& ch
 	if (m_failed) {
 		return false;
 	}
-	static thread_local std::vector<uint8_t> current;
+	auto& current = PipelineScratch().read_log_changes;
 	for (const auto& entry: m_entries) {
 		if (entry.address % 4u != 0 || entry.size % 4u != 0 || entry.offset % 4u != 0) {
 			return false;
@@ -1101,7 +1144,7 @@ void GuestReadLog::RefreshDescriptorWords(
     std::span<const ShaderRecompiler::IR::ResourcePlan* const> plans,
     std::span<std::vector<DeferredHeapRequest>>                heap_requests) const {
 	using ShaderRecompiler::IR::DescriptorRefresh;
-	static thread_local std::vector<uint8_t> now;
+	auto& now = PipelineScratch().read_log_refresh;
 	for (const auto index: m_refresh) {
 		const auto& entry = m_entries[index];
 		now.resize(entry.size);
@@ -1204,7 +1247,7 @@ bool GuestReadLog::StillValid() const {
 			}
 			continue;
 		}
-		if (t_ahead_guest_writes.Overlaps(entry.address, entry.size)) {
+		if (t_pipeline_scratch && t_pipeline_scratch->ahead_guest_writes.Overlaps(entry.address, entry.size)) {
 			bool equal = true;
 			for (uint32_t done = 0; equal && done < entry.size; done += buffer.size()) {
 				const auto size = std::min<uint64_t>(entry.size - done, buffer.size());
@@ -1615,10 +1658,10 @@ void PipelineCache::CountAddedModule(const ProgramKey& key, const Program& progr
 #if defined(ANYPS5_KYTY)
 	NoteWaitCause(key, program, module);
 	if (key.stage != ShaderType::Compute) {
-		t_translated_module = {.id       = module.id,
-		                       .plain    = module.plain != nullptr ? module.plain->id : 0u,
-		                       .shader   = module.info.shader_hash,
-		                       .fragment = key.stage == ShaderType::Pixel};
+		PipelineScratch().translated_module = {.id       = module.id,
+		                                       .plain    = module.plain != nullptr ? module.plain->id : 0u,
+		                                       .shader   = module.info.shader_hash,
+		                                       .fragment = key.stage == ShaderType::Pixel};
 	}
 #endif
 }
@@ -1775,10 +1818,8 @@ void PipelineCache::NoteInstalledComputeReady(uint64_t module_id, const Pipeline
 	m_installed_compute_ready.insert(module_id);
 }
 
-thread_local ComputeServeMiss t_compute_serve_miss;
-
 ComputeServeMiss LastComputeServeMiss() {
-	return t_compute_serve_miss;
+	return t_pipeline_scratch ? t_pipeline_scratch->compute_serve_miss : ComputeServeMiss {};
 }
 
 std::string DescribeComputeServeMiss(const ComputeServeMiss& miss) {
@@ -1832,16 +1873,17 @@ size_t PipelineCache::FindReadyComputeVariant(const Program& program,
 ShaderModule* PipelineCache::ServeComputeVariant(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  uint32_t push_data_cursor, const ShaderModule* exact) {
 	ShaderRecompiler::IR::ClearServeRefusal();
-	t_compute_serve_miss = {};
+	if (t_pipeline_scratch) t_pipeline_scratch->compute_serve_miss = {};
 	const auto& plan = *program.resource_plan;
 	using Refusal = ShaderRecompiler::IR::ServeRefusal;
 	const auto unserved = [&](const Refusal& align, const Refusal& rebind) -> ShaderModule* {
-		t_compute_serve_miss = {.shader = plan.shader_hash, .align = align, .rebind = rebind};
+		auto& miss = PipelineScratch().compute_serve_miss;
+		miss = {.shader = plan.shader_hash, .align = align, .rebind = rebind};
 		const auto natural = ResourceShapeFingerprint(program.specialization);
 		if (program.unserved_logged.size() < 64 && std::ranges::find(program.unserved_logged, natural) == program.unserved_logged.end()) {
 			program.unserved_logged.push_back(natural);
 			PipelineCacheLog("[kyty-gpl] unserved compute 0x{:016x} variants {} {} @{}", plan.shader_hash, program.modules.size(),
-			                 DescribeComputeServeMiss(t_compute_serve_miss),
+			                 DescribeComputeServeMiss(miss),
 			                 std::chrono::steady_clock::now().time_since_epoch().count());
 		}
 		return nullptr;
@@ -2408,9 +2450,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				return value != nullptr ? std::strtoll(value, nullptr, 10) : 100;
 			}());
 			const auto now   = std::chrono::steady_clock::now();
-			if (const auto translated = std::exchange(t_translated_module, {}); translated.id != 0) {
-				GraphicsDefects::NoteTranslation(translated.fragment, now - started, translated.shader, translated.id,
-				                                 translated.plain);
+			if (t_pipeline_scratch) {
+				if (const auto translated = std::exchange(t_pipeline_scratch->translated_module, {});
+				    translated.id != 0) {
+					GraphicsDefects::NoteTranslation(translated.fragment, now - started, translated.shader,
+					                                 translated.id, translated.plain);
+				}
 			}
 			auto       cause = TakeAddedCause();
 			if (cause.empty() && (retry_samplers || retry_buffers)) {
@@ -2435,7 +2480,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	                                                        : "no-module",
 	                         translating};
 	(void)TakeAddedCause();
-	t_translated_module = {};
+	if (t_pipeline_scratch) t_pipeline_scratch->translated_module = {};
 #endif
 	if (m_queue_only) {
 		if (!m_in_flight.contains(m_lookup_key)) {
@@ -3605,8 +3650,8 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 	using ShaderRecompiler::IR::PushData;
 	if (ahead != nullptr) {
 #if defined(ANYPS5_KYTY)
-		t_ahead_missing            = false;
-		t_rehydrate_graphics_count = 0;
+		t_ahead_missing = false;
+		if (t_pipeline_scratch) t_pipeline_scratch->rehydrate_graphics_count = 0;
 #endif
 		bool       resolved     = false;
 		const auto run_ahead    = [&] {
@@ -3652,8 +3697,10 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		};
 		run_ahead();
 #if defined(ANYPS5_KYTY)
-		for (size_t i = 0; i < t_rehydrate_graphics_count; i++) {
-			RehydrateReleasedGraphicsAhead(t_rehydrate_graphics[i]);
+		if (t_pipeline_scratch) {
+			for (size_t i = 0; i < t_pipeline_scratch->rehydrate_graphics_count; i++) {
+				RehydrateReleasedGraphicsAhead(t_pipeline_scratch->rehydrate_graphics[i]);
+			}
 		}
 #endif
 		return resolved;
@@ -3776,7 +3823,7 @@ bool ProgramResolution::AcquireDeferredHeap(ShaderRecompiler::IR::ImageHeapSourc
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInfo& input_info,
                                             uint32_t& push_data_cursor, ProgramResolution& ahead) {
-	thread_local ProgramKey base_key;
+	ProgramKey& base_key = PipelineScratch().get_ahead_base_key;
 	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 		base_key.stage = input_info.logical_stage;
 	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
@@ -3908,7 +3955,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		ahead.held_plans[stage_index] = std::move(call_plan);
 		ahead.plans[stage_index]      = active_plan;
 		ahead.reads.SetStage(stage_index, generic ? nullptr : active_plan);
-		const auto pending_write = t_ahead_guest_writes.writes.empty() ? nullptr : AheadPendingWrite;
+		const auto pending_write = (t_pipeline_scratch && !t_pipeline_scratch->ahead_guest_writes.writes.empty())
+		                               ? AheadPendingWrite
+		                               : nullptr;
 		auto&             heap_requests = ahead.heap_requests[stage_index];
 		DeferredImageHeap deferred_heap(heap_requests, generic != nullptr);
 		heap_requests.clear();
@@ -4432,8 +4481,8 @@ void PipelineCache::StopWorkers() {
 
 #if defined(ANYPS5_KYTY)
 void PipelineCache::QueueChain(std::unique_ptr<ChainJob>&& job) {
-	thread_local std::vector<uint32_t>                  words;
-	thread_local std::unique_ptr<std::array<uint64_t, 4096>> seen;
+	auto& scratch = PipelineScratch();
+	auto& words   = scratch.queue_chain_words;
 	uint64_t hash = XXH3_64bits(&job->params, sizeof(job->params));
 	BuildStageStaticKey(job->pixel_info, words);
 	hash = XXH3_64bits_withSeed(words.data(), words.size() * sizeof(uint32_t), hash ^ job->pixel_params.hash);
@@ -4442,8 +4491,8 @@ void PipelineCache::QueueChain(std::unique_ptr<ChainJob>&& job) {
 		hash = XXH3_64bits_withSeed(words.data(), words.size() * sizeof(uint32_t), hash ^ job->vertex_params[i].hash);
 	}
 	hash |= 1u;
-	if (!seen) seen = std::make_unique<std::array<uint64_t, 4096>>();
-	auto& entry = (*seen)[hash & (seen->size() - 1u)];
+	if (!scratch.queue_chain_seen) scratch.queue_chain_seen = std::make_unique<std::array<uint64_t, 4096>>();
+	auto& entry = (*scratch.queue_chain_seen)[hash & (scratch.queue_chain_seen->size() - 1u)];
 	if (entry == hash) {
 		return;
 	}
@@ -5434,7 +5483,7 @@ const ShaderModule* PipelineCache::GetLanePairsComputeProgramQueued(const HW::Co
 
 void PipelineCache::NoteAheadGuestWrite(uint64_t sequence, const GpuGuestWrite& guest) {
 	if (guest.address == 0 || guest.bytes == 0) return;
-	auto& state = t_ahead_guest_writes;
+	auto& state = PipelineScratch().ahead_guest_writes;
 	auto& write = state.writes.emplace_back();
 	write.sequence = sequence;
 	write.address = guest.address;
@@ -5459,7 +5508,8 @@ void PipelineCache::BeginAheadThread(uint32_t slot) {
 
 #if defined(ANYPS5_KYTY)
 bool PipelineCache::HasExecuteGuestWrite(uint64_t address, uint64_t size) {
-	return t_execute_scheduler != nullptr && t_ahead_guest_writes.MayTouch(address, size);
+	return t_execute_scheduler != nullptr && t_pipeline_scratch &&
+	       t_pipeline_scratch->ahead_guest_writes.MayTouch(address, size);
 }
 
 bool PipelineCache::ReadExecuteGuestWord(uint64_t address, uint32_t& value) {
@@ -5513,7 +5563,8 @@ void PipelineCache::SyncAheadWrites(uint64_t sequence) {
 }
 
 void PipelineCache::RetireAheadGuestWrites(uint64_t executed) {
-	auto& state = t_ahead_guest_writes;
+	if (!t_pipeline_scratch) return;
+	auto& state = t_pipeline_scratch->ahead_guest_writes;
 	const auto retire = [&state](const AheadGuestWrites::Write& write) {
 		state.Count(write, -1);
 		if (!write.publication) state.sequenced--;
@@ -5552,7 +5603,8 @@ const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShade
 	}
 #endif
 #if defined(ANYPS5_KYTY)
-	t_rehydrate_compute_count = 0;
+	auto& scratch = PipelineScratch();
+	scratch.rehydrate_compute_count = 0;
 	const ShaderModule* module = nullptr;
 	{
 		const ProgramLockMaybe lock(m_program_lock, !t_ahead_unlocked);
@@ -5560,8 +5612,8 @@ const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShade
 	}
 	if (module != nullptr) {
 		RequestComputePipelineAhead(*module);
-	} else if (t_rehydrate_compute_count > 0) {
-		RehydrateReleasedComputeAhead(std::span(t_rehydrate_compute).first(t_rehydrate_compute_count));
+	} else if (scratch.rehydrate_compute_count > 0) {
+		RehydrateReleasedComputeAhead(std::span(scratch.rehydrate_compute).first(scratch.rehydrate_compute_count));
 	}
 	return module;
 #else
@@ -6472,15 +6524,8 @@ void PipelineCache::PrepareGraphicsLibraries(const HW::Context& context, const H
 	if (state.ps_active) {
 		stages[3] = state.ps_input_info.stage.module;
 	}
-	struct Last {
-		std::array<const ShaderModule*, 4> stages {};
-		HW::ModeControl                    mode;
-		HW::ClipControl                    clip;
-		Prospero::PrimitiveType            primitive {};
-		uint32_t                           target_mask = 0;
-		uint32_t                           target0     = 0;
-	};
-	thread_local Last last;
+	auto&             scratch     = PipelineScratch();
+	auto&             last        = scratch.prepare_last;
 	const auto&       mode        = context.GetModeControl();
 	const auto&       clip        = context.GetClipControl();
 	const auto        primitive   = user_config.GetPrimType();
@@ -6518,10 +6563,9 @@ void PipelineCache::PrepareGraphicsLibraries(const HW::Context& context, const H
 	Seen seen {};
 	seen.stage_ids = key.stage_ids;
 	seen.params    = params;
-	thread_local std::unique_ptr<std::array<uint64_t, 4096>> prepared;
-	if (!prepared) prepared = std::make_unique<std::array<uint64_t, 4096>>();
+	if (!scratch.prepared_libraries) scratch.prepared_libraries = std::make_unique<std::array<uint64_t, 4096>>();
 	const auto hash  = XXH3_64bits(&seen, sizeof(seen)) | 1u;
-	auto&      entry = (*prepared)[hash & (prepared->size() - 1u)];
+	auto&      entry = (*scratch.prepared_libraries)[hash & (scratch.prepared_libraries->size() - 1u)];
 	if (entry == hash) {
 		return;
 	}

@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -50,11 +51,32 @@ struct RecordBlocks {
 	size_t                entries        = 0;
 	std::vector<uint32_t> blocks;
 };
-thread_local std::vector<RecordBlocks> t_record_blocks;
-thread_local std::span<const ResourceSpecialization::Image> t_slot_views;
-thread_local bool t_fallback_forms = false;
-thread_local std::span<const uint32_t> t_fallback_slots;
-thread_local std::vector<uint8_t> t_fixed_images;
+
+struct MaterializationThreadState {
+	std::vector<RecordBlocks>                      record_blocks;
+	std::span<const ResourceSpecialization::Image> slot_views;
+	bool                                           fallback_forms = false;
+	std::span<const uint32_t>                      fallback_slots;
+	std::vector<uint8_t>                           fixed_images;
+	std::vector<uint32_t>                          exact_heap_images;
+	bool                                           fixed_form_overflow      = false;
+	bool                                           indirect_buffer_failure  = false;
+	bool                                           indirect_sampler_failure = false;
+	bool                                           generic_sampler_failure  = false;
+	std::string                                    generic_graphics_refusal;
+	std::vector<uint32_t>                          table_heap_words;
+	ServeRefusal                                   serve_refusal {};
+	bool                                           serve_rebound = false;
+};
+
+thread_local std::unique_ptr<MaterializationThreadState> t_materialization_tls;
+
+MaterializationThreadState& MaterializationTls() {
+	if (!t_materialization_tls) {
+		t_materialization_tls = std::make_unique<MaterializationThreadState>();
+	}
+	return *t_materialization_tls;
+}
 
 struct FixedHeap {
 	std::vector<uint32_t>                      kinds;
@@ -81,8 +103,9 @@ FixedHeap GenericHeapViews(std::span<const ResourceSpecialization::Image> views,
 }
 
 void MarkFixedImage(size_t index) {
-	if (t_fixed_images.size() <= index) t_fixed_images.resize(index + 1u, 0u);
-	t_fixed_images[index] = 1u;
+	auto& fixed = MaterializationTls().fixed_images;
+	if (fixed.size() <= index) fixed.resize(index + 1u, 0u);
+	fixed[index] = 1u;
 }
 
 void WriteHeapWords(std::vector<uint32_t>& flattened, size_t offset, const ImageHeapView& view) {
@@ -118,20 +141,24 @@ void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorVal
 
 struct FallbackForms {
 	explicit FallbackForms(std::span<const uint32_t> slots) {
-		t_fallback_forms = true;
-		t_fallback_slots = slots;
+		auto& tls          = MaterializationTls();
+		tls.fallback_forms = true;
+		tls.fallback_slots = slots;
 	}
 	~FallbackForms() {
-		t_fallback_forms = false;
-		t_fallback_slots = {};
+		auto& tls          = MaterializationTls();
+		tls.fallback_forms = false;
+		tls.fallback_slots = {};
 	}
 	FallbackForms(const FallbackForms&)            = delete;
 	FallbackForms& operator=(const FallbackForms&) = delete;
 };
 
 struct SlotViews {
-	explicit SlotViews(std::span<const ResourceSpecialization::Image> views) { t_slot_views = views; }
-	~SlotViews() { t_slot_views = {}; }
+	explicit SlotViews(std::span<const ResourceSpecialization::Image> views) {
+		MaterializationTls().slot_views = views;
+	}
+	~SlotViews() { MaterializationTls().slot_views = {}; }
 	SlotViews(const SlotViews&)            = delete;
 	SlotViews& operator=(const SlotViews&) = delete;
 };
@@ -142,9 +169,10 @@ bool DenseRoot(const ResourceSpecialization::Image& image, uint32_t root) {
 }
 
 uint32_t ForcedSlots(uint32_t root) {
-	const auto views = t_slot_views;
+	const auto& tls   = MaterializationTls();
+	const auto  views = tls.slot_views;
 	if (root >= views.size() || !DenseRoot(views[root], root)) {
-		return t_fallback_forms && root < t_fallback_slots.size() ? t_fallback_slots[root] : 0u;
+		return tls.fallback_forms && root < tls.fallback_slots.size() ? tls.fallback_slots[root] : 0u;
 	}
 	uint32_t slots = 0;
 	for (uint32_t index = 0; index < views.size(); ++index) slots += index != root && views[index].indirect_root == root;
@@ -152,14 +180,15 @@ uint32_t ForcedSlots(uint32_t root) {
 }
 
 void FlushRecordBlocks(std::vector<uint32_t>& flattened_srt) {
-	for (auto& record: t_record_blocks) {
+	auto& record_blocks = MaterializationTls().record_blocks;
+	for (auto& record: record_blocks) {
 		const auto base = static_cast<uint32_t>(flattened_srt.size());
 		for (size_t entry = 0; entry < record.entries; ++entry) {
 			flattened_srt[record.mapping_offset + 2u + entry * 2u] += base;
 		}
 		flattened_srt.insert(flattened_srt.end(), record.blocks.begin(), record.blocks.end());
 	}
-	t_record_blocks.clear();
+	record_blocks.clear();
 }
 
 constexpr size_t MinIndirectMappingCapacity = 8u;
@@ -172,8 +201,6 @@ std::atomic<bool> g_stable_indirect_layouts {false};
 std::atomic<uint32_t> g_runtime_image_table_limit {0};
 std::atomic<bool> g_host_r8_srgb_views {true};
 std::atomic<bool> g_host_r8g8_srgb_views {true};
-thread_local std::vector<uint32_t> t_exact_heap_images;
-thread_local bool t_fixed_form_overflow = false;
 
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
@@ -934,7 +961,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		ImageHeapView heap_view;
 		if (heap_list) {
-			const bool avoid_heap = t_fallback_forms && heap_values.size() <= MaxFallbackDenseImages;
+			const bool avoid_heap = MaterializationTls().fallback_forms && heap_values.size() <= MaxFallbackDenseImages;
 			heap_list = !avoid_heap && runtime.image_heap->AcquireList(
 			    {.owner = &program, .resource = resource_index,
 			     .root = &program.info.images[resource_index], .values = heap_values},
@@ -978,7 +1005,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			snapshot.flattened_srt[mapping_offset + 1u + entry * 2u] = entries[entry].first;
 			snapshot.flattened_srt[mapping_offset + 2u + entry * 2u] = entries[entry].second;
 		}
-		t_record_blocks.push_back({mapping_offset, entries.size(), std::move(blocks)});
+		MaterializationTls().record_blocks.push_back({mapping_offset, entries.size(), std::move(blocks)});
 #if defined(ANYPS5_KYTY)
 		if (((std::is_same_v<Specialization, ResourceSpecialization::Image> && !heap_list) ||
 		     std::is_same_v<Specialization, ResourceSpecialization::Sampler> ||
@@ -1101,10 +1128,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			const auto count = table_size >= first + 4u
 			    ? std::min((table_size - first - 4u) / step + 1u, domain)
 			    : 0u;
-			const bool large_fallback = t_fallback_forms &&
+			const bool fallback_forms = MaterializationTls().fallback_forms;
+			const bool large_fallback = fallback_forms &&
 			    (count * child_count > MaxFallbackDenseImages || forced_slots > MaxFallbackDenseImages);
 			const bool avoid_heap = (fixed_heap == nullptr || fixed_heap->offset == UINT32_MAX) && !large_fallback &&
-			                        (t_fallback_forms || forced_slots != 0u);
+			                        (fallback_forms || forced_slots != 0u);
 			descriptors[resource_index] = {.dword_count = dword_count};
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
@@ -1319,7 +1347,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	                                    : std::span<const uint32_t>(keys);
 	const auto key_count = sources.empty() ? selected_keys.size() : sources.size();
 	if (fixed_keys != 0u && key_count > fixed_keys) {
-		t_fixed_form_overflow = true;
+		MaterializationTls().fixed_form_overflow = true;
 		return false;
 	}
 	const bool stable_layout = g_stable_indirect_layouts.load(std::memory_order_relaxed);
@@ -1362,7 +1390,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	if (fixed_keys != 0u) {
 		const auto children = descriptors.size() - children_begin;
 		if (children > fixed_children) {
-			t_fixed_form_overflow = true;
+			MaterializationTls().fixed_form_overflow = true;
 			return false;
 		}
 		auto child          = root_resource;
@@ -1500,9 +1528,28 @@ bool MaterializeImageTable(const ResourcePlan& program,
 	const auto same_table = [&](const ImageTableSnapshotPtr& candidate) {
 		return candidate && candidate->Matches(base, size, indirect.table_offset, entry_mask, root.r128);
 	};
+	struct Exemplar {
+		uint64_t                                slots_id = 0;
+		std::weak_ptr<const ImageTableSnapshot> snapshot;
+		Decoder::ImageDimension                 dimension = Decoder::ImageDimension::Unknown;
+		bool                                    cube      = false;
+		uint32_t                                slot      = UINT32_MAX;
+	};
+	struct ImageTableScratch {
+		std::vector<uint32_t>                words;
+		std::array<ImageTableSnapshotPtr, 4> built;
+		uint32_t                             built_next = 0;
+		TableSlotIndex                       flat_slot_of;
+		std::array<Exemplar, 8>              exemplars;
+		unsigned                             next_exemplar = 0;
+	};
+	static thread_local std::unique_ptr<ImageTableScratch> scratch;
+	if (!scratch) {
+		scratch = std::make_unique<ImageTableScratch>();
+	}
 	auto found = std::ranges::find_if(snapshot.image_tables, same_table);
 	if (found == snapshot.image_tables.end()) {
-		static thread_local std::vector<uint32_t> words;
+		auto& words = scratch->words;
 		words.resize(static_cast<size_t>(entries) * 8u);
 		if (!words.empty() && !ReadScalarTable(base, size, indirect.table_offset, runtime, words)) {
 			return false;
@@ -1510,8 +1557,7 @@ bool MaterializeImageTable(const ResourcePlan& program,
 		const auto unchanged = [&](const ImageTableSnapshotPtr& old) {
 			return same_table(old) && !old->slots.empty() && old->raw == words;
 		};
-		static thread_local std::array<ImageTableSnapshotPtr, 4> built;
-		static thread_local uint32_t built_next = 0;
+		auto& built = scratch->built;
 		ImageTableSnapshotPtr selected;
 		if (const auto old = std::ranges::find_if(previous, unchanged); old != previous.end()) {
 			selected = *old;
@@ -1526,7 +1572,7 @@ bool MaterializeImageTable(const ResourcePlan& program,
 			next.slots.push_back(DescriptorValue {.dword_count = 8u});
 			next.mapping.assign(static_cast<size_t>(entries) + 1u, 0u);
 			next.mapping[0] = static_cast<uint32_t>(entries);
-			static thread_local TableSlotIndex flat_slot_of;
+			auto& flat_slot_of = scratch->flat_slot_of;
 			flat_slot_of.Reset(next.raw.data(), static_cast<size_t>(entries));
 			const uint32_t key_words = root.r128 ? 4u : 8u;
 			for (uint32_t entry = 0; entry < entries; entry++) {
@@ -1547,7 +1593,7 @@ bool MaterializeImageTable(const ResourcePlan& program,
 			next.raw.shrink_to_fit();
 			next.slots.shrink_to_fit();
 			selected = std::make_shared<const ImageTableSnapshot>(std::move(next));
-			built[built_next++ % built.size()] = selected;
+			built[scratch->built_next++ % built.size()] = selected;
 		}
 		snapshot.image_tables.push_back(std::move(selected));
 		auto& flattened = snapshot.flattened_srt;
@@ -1575,18 +1621,9 @@ bool MaterializeImageTable(const ResourcePlan& program,
 	image.table_mapping_offset = mapping_offsets[table_index];
 	image.table_entry_mask     = entry_mask;
 	const auto& table_snapshot = **found;
-	struct Exemplar {
-		uint64_t                                slots_id = 0;
-		std::weak_ptr<const ImageTableSnapshot>  snapshot;
-		Decoder::ImageDimension                 dimension = Decoder::ImageDimension::Unknown;
-		bool                                    cube = false;
-		uint32_t                                slot = UINT32_MAX;
-	};
-	static thread_local std::array<Exemplar, 8> exemplars;
-	static thread_local unsigned next_exemplar = 0;
 	const bool remember = table_snapshot.slots_id != 0 && slots.size() >= 32;
 	if (remember) {
-		for (const auto& example: exemplars) {
+		for (const auto& example: scratch->exemplars) {
 			if (example.slots_id != table_snapshot.slots_id || example.dimension != root.dimension ||
 			    example.cube != root.cube || example.snapshot.lock().get() != &table_snapshot) {
 				continue;
@@ -1608,7 +1645,7 @@ bool MaterializeImageTable(const ResourcePlan& program,
 	}
 	snapshot.images[image_index] = slot == UINT32_MAX ? DescriptorValue {.dword_count = 8u} : slots[slot];
 	if (remember) {
-		exemplars[next_exemplar++ % exemplars.size()] =
+		scratch->exemplars[scratch->next_exemplar++ % scratch->exemplars.size()] =
 		    {table_snapshot.slots_id, *found, root.dimension, root.cube, slot};
 	}
 
@@ -1677,7 +1714,7 @@ bool AcquireImageTableHeap(const ResourcePlan& program, const DescriptorSource::
 		snapshot.specialization_reads.emplace_back(base, size);
 		if (!view.kinds.empty()) exemplar = view.kinds[0];
 	} else {
-		static thread_local std::vector<uint32_t> words;
+		auto& words = MaterializationTls().table_heap_words;
 		words.resize(static_cast<size_t>(entries) * 8u);
 		if (!ReadScalarTable(base, size, indirect.table_offset, runtime, words)) {
 			return false;
@@ -1871,7 +1908,7 @@ void OrderDenseCandidates(ResourceSpecialization& specialization) {
 static bool PlacePreparedCandidates(ResourceSnapshot& snapshot, ResourceSpecialization& shape,
                                     uint32_t root, std::span<const uint32_t> slots,
                                     std::span<uint32_t> entries) {
-	const auto target = t_slot_views;
+	const auto target = MaterializationTls().slot_views;
 	if (target.size() != shape.images.size() || !DenseRoot(target[root], root)) return false;
 	if (std::ranges::all_of(slots, [&](uint32_t slot) { return shape.images[slot] == target[slot]; })) return false;
 	std::map<decltype(CandidateOrder(target[root])), std::vector<uint32_t>> available;
@@ -1956,7 +1993,9 @@ static void OrderDenseCandidates(ResourceSnapshot& snapshot, ResourceSpecializat
 			++cursor[kind];
 		}
 		if (kinds.size() < 2u) {
-			if (!t_slot_views.empty()) PlacePreparedCandidates(snapshot, specialization, root, slots, entries);
+			if (!MaterializationTls().slot_views.empty()) {
+				PlacePreparedCandidates(snapshot, specialization, root, slots, entries);
+			}
 			continue;
 		}
 		order.resize(kinds.size());
@@ -2000,7 +2039,9 @@ static void OrderDenseCandidates(ResourceSnapshot& snapshot, ResourceSpecializat
 			snapshot.images[slots[at]] = values[at];
 		}
 		for (auto& ordinal: entries) ordinal = remap[ordinal];
-		if (!t_slot_views.empty()) PlacePreparedCandidates(snapshot, specialization, root, slots, entries);
+		if (!MaterializationTls().slot_views.empty()) {
+			PlacePreparedCandidates(snapshot, specialization, root, slots, entries);
+		}
 	}
 }
 
@@ -3591,15 +3632,13 @@ static bool LiveFormattedBindable(const ResourcePlan& plan, uint32_t index, uint
 static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
                              const ResourceSpecialization::Buffer& buffer);
 
-thread_local std::string t_generic_graphics_refusal;
-
 static bool RefuseGenericGraphics(std::string reason) {
-	t_generic_graphics_refusal = std::move(reason);
+	MaterializationTls().generic_graphics_refusal = std::move(reason);
 	return false;
 }
 
 std::string TakeGenericGraphicsRefusal() {
-	return std::exchange(t_generic_graphics_refusal, {});
+	return t_materialization_tls ? std::exchange(t_materialization_tls->generic_graphics_refusal, {}) : std::string {};
 }
 
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
@@ -4022,10 +4061,8 @@ uint32_t RuntimeStrideData(const ShaderBufferResource& descriptor) {
 	return stride | (stride != 0u && descriptor.OutOfBounds() == 0u ? StructuredBufferBounds : 0u);
 }
 
-thread_local bool t_indirect_buffer_failure = false;
-
 bool IndirectBufferMaterializationFailed() {
-	return t_indirect_buffer_failure;
+	return t_materialization_tls && t_materialization_tls->indirect_buffer_failure;
 }
 
 bool HasIndirectBuffers(const ResourcePlan& program) {
@@ -4075,15 +4112,12 @@ DescriptorValue RuntimeSamplerCandidate(const SamplerResource& sampler) {
 	return value;
 }
 
-thread_local bool t_indirect_sampler_failure = false;
-thread_local bool t_generic_sampler_failure  = false;
-
 bool IndirectSamplerMaterializationFailed() {
-	return t_indirect_sampler_failure;
+	return t_materialization_tls && t_materialization_tls->indirect_sampler_failure;
 }
 
 bool GenericSamplerMaterializationFailed() {
-	return t_generic_sampler_failure;
+	return t_materialization_tls && t_materialization_tls->generic_sampler_failure;
 }
 
 struct FixedCandidates {
@@ -4152,14 +4186,15 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
                                          const ResourceSpecialization* natural = nullptr,
                                          const ResourceSpecialization* fixed_layout = nullptr,
                                          uint32_t* unavailable_heap = nullptr, bool prefer_heap_tables = false) {
-	t_exact_heap_images.clear();
+	auto& exact_heap_images = MaterializationTls().exact_heap_images;
+	exact_heap_images.clear();
 	for (;;) {
-		const auto refused = t_exact_heap_images.size();
+		const auto refused = exact_heap_images.size();
 		if (MaterializeResourcesOnce(program, runtime, snapshot, specialization, views, original, natural, fixed_layout,
 		                             unavailable_heap, prefer_heap_tables))
 			return true;
-		if (t_exact_heap_images.size() == refused) return false;
-		ReportExactHeapImage(program.shader_hash, t_exact_heap_images.back());
+		if (exact_heap_images.size() == refused) return false;
+		ReportExactHeapImage(program.shader_hash, exact_heap_images.back());
 	}
 }
 
@@ -4171,12 +4206,13 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
                                      const ResourceSpecialization* fixed_layout,
                                      [[maybe_unused]] uint32_t* unavailable_heap,
                                      [[maybe_unused]] bool prefer_heap_tables) {
-	t_indirect_buffer_failure = false;
-	t_indirect_sampler_failure = false;
-	t_generic_sampler_failure  = false;
-	t_fixed_form_overflow      = false;
-	t_record_blocks.clear();
-	t_fixed_images.clear();
+	auto& tls = MaterializationTls();
+	tls.indirect_buffer_failure  = false;
+	tls.indirect_sampler_failure = false;
+	tls.generic_sampler_failure  = false;
+	tls.fixed_form_overflow      = false;
+	tls.record_blocks.clear();
+	tls.fixed_images.clear();
 	const SlotViews slot_views(program.stage == ShaderType::Compute ? views : std::span<const ResourceSpecialization::Image> {});
 	for (auto& keys: PlanScratch(program).selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) {
@@ -4218,7 +4254,8 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 		banked.assign(program.info.images.size(), 0u);
 		if (program.stage == ShaderType::Compute) {
 			for (uint32_t i = 0; i < program.info.images.size(); ++i) {
-				const bool heap = ComputeHeapImage(program, i) && std::ranges::find(t_exact_heap_images, i) == t_exact_heap_images.end();
+				const bool heap = ComputeHeapImage(program, i) &&
+				                  std::ranges::find(tls.exact_heap_images, i) == tls.exact_heap_images.end();
 				const bool bank = !heap && ComputeBankImage(program, i);
 				if ((!heap && !bank) || !ComputeImageViewable(program, i)) continue;
 				banked[i] = bank ? 1u : 0u;
@@ -4293,7 +4330,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 	};
 	const auto resource_failed = [&](std::string_view kind, uint32_t resource, uint32_t source,
 	                                 size_t candidates) {
-		t_indirect_buffer_failure |= kind == "buffer";
+		tls.indirect_buffer_failure |= kind == "buffer";
 		return program_failed(fmt::format("indirect {} resource={} source={} candidates={}",
 		    kind, resource, source, candidates));
 	};
@@ -4549,9 +4586,9 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				        program, source, i, 4u, 4u, observed, snapshot, snapshot.samplers,
 				        specialization.samplers,
 				        [](DescriptorValue&) { return true; }, fixed.keys, fixed.children)) {
-					t_generic_sampler_failure = fixed_layout != nullptr && !t_fixed_form_overflow;
+					tls.generic_sampler_failure = fixed_layout != nullptr && !tls.fixed_form_overflow;
 					if (fixed.keys != 0u) return false;
-					t_indirect_sampler_failure = true;
+					tls.indirect_sampler_failure = true;
 					return resource_failed("sampler", i, source, snapshot.samplers.size());
 				}
 			} else {
@@ -4577,7 +4614,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			return GraphicsImageExact(program, i);
 		if (heap_words[i] != UINT32_MAX && !graphics &&
 		    !FillComputeHeapImage(program, i, heap_words[i], observed, snapshot, specialization)) {
-			t_exact_heap_images.push_back(i);
+			tls.exact_heap_images.push_back(i);
 			return false;
 		}
 		if (banked[i] == 2u) {
@@ -4604,7 +4641,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 		if (!WalkedDescriptor(program, indirect.table_source, table)) {
 			return false;
 		}
-		const bool use_table = (t_fallback_forms && !prefer_heap_tables) ||
+		const bool use_table = (tls.fallback_forms && !prefer_heap_tables) ||
 		                       (i < views.size() && views[i].table_capacity != 0);
 		const ImageTableSnapshot* captured = nullptr;
 		if (natural != nullptr && original != nullptr && i < views.size() && views[i].heap &&
@@ -4639,7 +4676,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 		}
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
-	return BuildResourceSpecialization(program, snapshot, specialization, t_fixed_images);
+	return BuildResourceSpecialization(program, snapshot, specialization, tls.fixed_images);
 }
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
@@ -5265,8 +5302,9 @@ void FillComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnap
 bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime& runtime,
                                   ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                                   std::span<const ResourceSpecialization* const> known) {
-	const bool buffer_failure  = t_indirect_buffer_failure;
-	const bool sampler_failure = t_indirect_sampler_failure;
+	auto&      tls             = MaterializationTls();
+	const bool buffer_failure  = tls.indirect_buffer_failure;
+	const bool sampler_failure = tls.indirect_sampler_failure;
 	const auto          slots = RecordedCandidateSlots(program, known);
 	const FallbackForms fallback(slots);
 	auto fallback_runtime = runtime;
@@ -5296,8 +5334,8 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 		ReadTableMappingsAtRunTime(specialization, &snapshot);
 		BankDirectImages(program, snapshot, specialization);
 	}
-	t_indirect_buffer_failure  = buffer_failure;
-	t_indirect_sampler_failure = sampler_failure;
+	tls.indirect_buffer_failure  = buffer_failure;
+	tls.indirect_sampler_failure = sampler_failure;
 	return ok;
 }
 
@@ -5314,9 +5352,11 @@ bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runt
 		snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
 		return true;
 	}
-	t_generic_graphics_refusal.clear();
-	if (!MaterializeResourcesForViews(plan, runtime, snapshot, live, generic.images, nullptr, nullptr, &generic))
-		return RefuseGenericGraphics(t_generic_graphics_refusal.empty() ? "materialization" : t_generic_graphics_refusal);
+	auto& tls = MaterializationTls();
+	tls.generic_graphics_refusal.clear();
+	if (!MaterializeResourcesForViews(plan, runtime, snapshot, live, generic.images, nullptr, nullptr, &generic)) {
+		return tls.generic_graphics_refusal.empty() ? RefuseGenericGraphics("materialization") : false;
+	}
 	return BindGenericGraphics(plan, snapshot, live, generic);
 }
 
@@ -6171,19 +6211,17 @@ bool CompatibleComputeBuffer(const ResourcePlan& plan, uint32_t index, ResourceS
 
 }
 
-static thread_local ServeRefusal t_serve_refusal;
-static thread_local bool         t_serve_rebound = false;
-
 static bool RefuseServe(ServeRefusal::Step step, uint32_t index = UINT32_MAX) {
-	if (t_serve_refusal.step == ServeRefusal::Step::None || t_serve_rebound > t_serve_refusal.rebound ||
-	    (t_serve_rebound == t_serve_refusal.rebound && step >= t_serve_refusal.step)) {
-		t_serve_refusal = {.step = step, .index = index, .rebound = t_serve_rebound};
+	auto& tls = MaterializationTls();
+	if (tls.serve_refusal.step == ServeRefusal::Step::None || tls.serve_rebound > tls.serve_refusal.rebound ||
+	    (tls.serve_rebound == tls.serve_refusal.rebound && step >= tls.serve_refusal.step)) {
+		tls.serve_refusal = {.step = step, .index = index, .rebound = tls.serve_rebound};
 	}
 	return false;
 }
 
 void ClearServeRefusal() {
-	t_serve_refusal = {};
+	if (t_materialization_tls) t_materialization_tls->serve_refusal = {};
 }
 
 void NoteServeRefusal(ServeRefusal::Step step) {
@@ -6191,7 +6229,7 @@ void NoteServeRefusal(ServeRefusal::Step step) {
 }
 
 ServeRefusal ClosestServeRefusal() {
-	return t_serve_refusal;
+	return t_materialization_tls ? t_materialization_tls->serve_refusal : ServeRefusal {};
 }
 
 const char* ServeRefusalName(ServeRefusal::Step step) {
@@ -6624,9 +6662,9 @@ bool RebindComputeImages(const ResourcePlan& program, const SrtRuntime& runtime,
 		if (unavailable_heap != UINT32_MAX) return RefuseServe(ServeRefusal::Step::HeapUnavailable, unavailable_heap);
 		return RefuseServe(ServeRefusal::Step::Rematerialize);
 	}
-	t_serve_rebound = true;
+	MaterializationTls().serve_rebound = true;
 	const bool fits = AlignResources(program, rebound, shape, target, &rebound);
-	t_serve_rebound = false;
+	MaterializationTls().serve_rebound = false;
 	if (!fits) return false;
 	aligned = std::move(rebound);
 	return true;

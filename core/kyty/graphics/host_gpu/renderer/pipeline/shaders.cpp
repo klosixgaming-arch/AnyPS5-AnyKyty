@@ -55,6 +55,7 @@
 #endif
 #endif
 #include <fmt/format.h>
+#include <memory>
 #include <span>
 #include <string>
 #include <utility>
@@ -72,8 +73,39 @@ struct DriverCreation {
 	uint64_t    module = 0;
 };
 
-thread_local DriverCreation t_driver_creation;
-thread_local bool           t_driver_cache_written = false;
+#if defined(ANYPS5_KYTY)
+struct BinaryLookup {
+	const char* reason = "absent";
+	vk::Result  result = vk::Result::eSuccess;
+};
+
+struct LastBinaryLookup {
+	std::filesystem::path path;
+	uint64_t              generation = 0;
+	BinaryLookup          lookup;
+	bool                  pending_known_miss = false;
+};
+
+using DriverClock = std::chrono::steady_clock;
+#endif
+
+struct ShaderThreadState {
+	DriverCreation driver_creation {};
+	bool           driver_cache_written = false;
+#if defined(ANYPS5_KYTY)
+	LastBinaryLookup                     last_binary_lookup;
+	std::optional<DriverClock::duration> driver_call_duration;
+#endif
+};
+
+thread_local std::unique_ptr<ShaderThreadState> t_shader_tls;
+
+ShaderThreadState& ShaderTls() {
+	if (!t_shader_tls) {
+		t_shader_tls = std::make_unique<ShaderThreadState>();
+	}
+	return *t_shader_tls;
+}
 
 constexpr size_t                                   MaxDriverCreations = 64;
 std::array<std::atomic<int64_t>, MaxDriverCreations> g_driver_creations {};
@@ -88,11 +120,12 @@ class ScopedDriverCreation {
 public:
 	ScopedDriverCreation(const std::array<const char*, 4>& names,
 	                     const std::array<uint64_t, 4>&    hashes) {
-		t_driver_creation.active = true;
-		t_driver_creation.words  = 0;
+		auto& creation  = ShaderTls().driver_creation;
+		creation.active = true;
+		creation.words  = 0;
 		for (size_t i = 0; i < 4; i++) {
-			t_driver_creation.names[i]  = names[i];
-			t_driver_creation.hashes[i] = hashes[i];
+			creation.names[i]  = names[i];
+			creation.hashes[i] = hashes[i];
 		}
 		const int64_t now = SteadyNs();
 		for (size_t i = 0; i < MaxDriverCreations; i++) {
@@ -104,7 +137,7 @@ public:
 		}
 	}
 	~ScopedDriverCreation() {
-		t_driver_creation = {};
+		ShaderTls().driver_creation = {};
 		if (m_slot >= 0) {
 			g_driver_creations[static_cast<size_t>(m_slot)].store(0, std::memory_order_release);
 		}
@@ -205,32 +238,19 @@ constexpr std::array<char, 8>     ComputeBinaryInlineMagic {'K', 'Y', 'T', 'Y', 
 constexpr std::array<char, 8>     ComputeBinaryIndexMagic {'K', 'Y', 'T', 'Y', 'C', 'B', '2', '\0'};
 std::atomic<uint64_t>             g_compute_binary_files {0};
 
-struct BinaryLookup {
-	const char* reason = "absent";
-	vk::Result  result = vk::Result::eSuccess;
-};
-
-struct LastBinaryLookup {
-	std::filesystem::path path;
-	uint64_t              generation = 0;
-	BinaryLookup          lookup;
-	bool                  pending_known_miss = false;
-};
-
-thread_local LastBinaryLookup t_last_binary_lookup;
-
 BinaryCaptureGate<256> g_binary_capture;
 
 std::string DriverCreationName() {
+	const auto& creation = ShaderTls().driver_creation;
 	std::string text;
 	for (size_t i = 0; i < 4; i++) {
-		if (t_driver_creation.names[i] == nullptr) {
+		if (creation.names[i] == nullptr) {
 			continue;
 		}
 		if (!text.empty()) {
 			text += ' ';
 		}
-		text += fmt::format("{}={:016x}", t_driver_creation.names[i], t_driver_creation.hashes[i]);
+		text += fmt::format("{}={:016x}", creation.names[i], creation.hashes[i]);
 	}
 	return text;
 }
@@ -242,8 +262,6 @@ std::string BinaryLookupText(const BinaryLookup& lookup) {
 	return fmt::format("{}:{}", lookup.reason, vk::to_string(lookup.result));
 }
 
-using DriverClock = std::chrono::steady_clock;
-
 struct DriverCompileTotals {
 	uint64_t calls = 0;
 	DriverClock::duration elapsed {};
@@ -252,13 +270,13 @@ struct DriverCompileTotals {
 constexpr std::array<std::string_view, 4> DriverCompileKinds {"compute", "graphics", "graphics_library", "graphics_link"};
 std::array<DriverCompileTotals, DriverCompileKinds.size()> g_driver_compile_totals;
 std::mutex g_driver_compile_mutex;
-thread_local std::optional<DriverClock::duration> t_driver_call_duration;
 
 auto TimeDriverCall(auto&& create, DriverClock::duration& elapsed) {
-	t_driver_call_duration.reset();
+	auto& call_duration = ShaderTls().driver_call_duration;
+	call_duration.reset();
 	const auto started = DriverClock::now();
 	const auto result = create();
-	elapsed = t_driver_call_duration.value_or(DriverClock::now() - started);
+	elapsed = call_duration.value_or(DriverClock::now() - started);
 	return result;
 }
 
@@ -271,25 +289,27 @@ void LogDriverCompile(const char* kind, std::string_view file, std::string_view 
 		++totals.calls;
 		totals.elapsed += elapsed;
 	}
+	const auto& creation = ShaderTls().driver_creation;
 	if (Common::FrameProfile::On()) [[unlikely]] {
 		Common::FrameProfile::Count(Common::FrameProfile::Counter::Compiles);
 		Common::FrameProfile::Count(Common::FrameProfile::Counter::CompileUs,
 		                            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
-		Common::FrameProfile::Count(Common::FrameProfile::Counter::CompileWords, t_driver_creation.words);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::CompileWords, creation.words);
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-pipeline-compile] kind={} {} words={} file={} binary={} cache={} ms={:.1f} result={} saved={} module={:016x}\n", kind,
-	    DriverCreationName(), t_driver_creation.words, file, binary, cache,
-	    std::chrono::duration<double, std::milli>(elapsed).count(), vk::to_string(result), saved ? 1 : 0, t_driver_creation.module));
+	    DriverCreationName(), creation.words, file, binary, cache,
+	    std::chrono::duration<double, std::milli>(elapsed).count(), vk::to_string(result), saved ? 1 : 0, creation.module));
 }
 
 void LogBinaryRefused(const char* kind, std::string_view file, const std::filesystem::path& path, const BinaryLookup& lookup) {
-	const auto& last = t_last_binary_lookup;
+	const auto& tls = ShaderTls();
+	const auto& last = tls.last_binary_lookup;
 	if (last.path == path && std::string_view(last.lookup.reason) == lookup.reason && last.lookup.result == lookup.result) {
 		return;
 	}
 	Log::WriteToConsoleAndLog(fmt::format("[kyty-pipeline-binary] refused kind={} {} words={} file={} reason={}\n", kind,
-	                                      DriverCreationName(), t_driver_creation.words, file,
+	                                      DriverCreationName(), tls.driver_creation.words, file,
 	                                      BinaryLookupText(lookup)));
 }
 
@@ -780,7 +800,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	}
 	const auto            name = path.filename().string();
 	BinaryLookup          lookup {.reason = "skipped"};
-	auto&                 last            = t_last_binary_lookup;
+	auto&                 last            = ShaderTls().last_binary_lookup;
 	const bool            same_lookup     = last.path == path;
 	const bool            retry_published = waited_published ||
 	                                        (same_lookup && last.pending_known_miss && last.generation != generation);
@@ -857,16 +877,16 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 
 #if defined(ANYPS5_KYTY)
 void RecordPipelineDriverDuration(std::chrono::steady_clock::duration elapsed) {
-	t_driver_call_duration = elapsed;
+	ShaderTls().driver_call_duration = elapsed;
 }
 #endif
 
 bool ConsumeDriverCacheWritten() noexcept {
-	return std::exchange(t_driver_cache_written, false);
+	return std::exchange(ShaderTls().driver_cache_written, false);
 }
 
 void NoteDriverCacheWritten(bool written) noexcept {
-	t_driver_cache_written = written;
+	ShaderTls().driver_cache_written = written;
 }
 
 #if defined(ANYPS5_KYTY)
@@ -943,7 +963,10 @@ DriverCreations GetDriverCreations(double slow_seconds) {
 }
 
 void DescribeDriverPipelineCreation(std::string& report) {
-	const auto& creation = t_driver_creation;
+	if (!t_shader_tls) {
+		return;
+	}
+	const auto& creation = t_shader_tls->driver_creation;
 	if (!creation.active) {
 		return;
 	}
@@ -1555,7 +1578,7 @@ public:
 	vk::Result Create(vk::PipelineCache cache, vk::PipelineLayout layout, vk::PipelineCreateFlags flags,
 	                  vk::Pipeline& out, bool probe = false) {
 		const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
-		if (!lookup && !probe) t_driver_cache_written = false;
+		if (!lookup && !probe) ShaderTls().driver_cache_written = false;
 		m_restored = false;
 		if (m_missing) return vk::Result::eErrorInitializationFailed;
 		pipeline_info.layout = layout;
@@ -1563,7 +1586,7 @@ public:
 		    {Name(0, mesh ? "ms" : "vs"), Name(1, "hs"), Name(2, "ds"), Name(3, "ps")},
 		    {Hash(0), Hash(1), Hash(2), Hash(3)});
 		for (const auto* stage: m_stages) {
-			t_driver_creation.words += stage != nullptr ? stage->spirv_words : 0;
+			ShaderTls().driver_creation.words += stage != nullptr ? stage->spirv_words : 0;
 		}
 		if (PipelineBinariesUsable(m_graphics) && !(m_graphics.fn_get_shader_info && mesh && m_stages[3])) {
 			const char* mode = "none";
@@ -1597,7 +1620,7 @@ public:
 		                                                  flags, out, create, verify, &cache_restored);
 		m_restored = cache_restored;
 		if (!lookup && !cache_restored && cache && result == vk::Result::eSuccess) {
-			t_driver_cache_written = true;
+			ShaderTls().driver_cache_written = true;
 		}
 		return result;
 	}
@@ -1665,7 +1688,7 @@ public:
 			const auto key = PipelineCache::GraphicsPipelineKeyHash {}(m_key);
 			const bool lookup = static_cast<bool>(extra & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 			if (!lookup) {
-				t_driver_cache_written = false;
+				ShaderTls().driver_cache_written = false;
 			}
 			std::optional<vk::Result> binary;
 			m_restored = false;
@@ -1701,7 +1724,7 @@ public:
 				if (cache_restored) m_restored = true;
 			}
 			if (!lookup && !binary && !m_restored && cache && result == vk::Result::eSuccess) {
-				t_driver_cache_written = true;
+				ShaderTls().driver_cache_written = true;
 			}
 		}
 		if (result != vk::Result::eSuccess && result != vk::Result::ePipelineCompileRequired) {
@@ -2094,7 +2117,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		return stages[stage] != nullptr ? stage_name : nullptr;
 	};
 	vk::Result result = vk::Result::eSuccess;
-	t_driver_cache_written = false;
+	ShaderTls().driver_cache_written = false;
 	{
 		const ScopedDriverCreation creation(
 		    {name(0, mesh ? "ms" : "vs"), name(1, "hs"), name(2, "ds"), name(3, "ps")},
@@ -2106,7 +2129,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		                         static_params.mesh_layer_base, static_params.mesh_layer_count);
 	}
 	if (driver_cache && result == vk::Result::eSuccess) {
-		t_driver_cache_written = true;
+		ShaderTls().driver_cache_written = true;
 	}
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, %s 0x%016" PRIx64 ", hs 0x%016" PRIx64
@@ -2180,12 +2203,13 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		const ScopedDriverCreation creation({"cs", nullptr, nullptr, nullptr},
 		                                    {module.info.shader_hash, 0, 0, 0});
 		if (!lookup) {
-			t_driver_cache_written = false;
+			ShaderTls().driver_cache_written = false;
 		}
 		const auto started = timing ? Clock::now() : Clock::time_point {};
 #if defined(ANYPS5_KYTY)
-		t_driver_creation.words = module.spirv_words;
-		t_driver_creation.module = module.id;
+		auto& tls_creation  = ShaderTls().driver_creation;
+		tls_creation.words  = module.spirv_words;
+		tls_creation.module = module.id;
 		const bool driver_lookup = lookup && graphics.pipeline_cache_lookup_enabled && driver_cache;
 		std::optional<vk::Result> binary;
 		if (PipelineBinariesUsable(graphics)) {
@@ -2219,13 +2243,13 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 			result = CreateAuditedPipeline(graphics, "compute", module.id, info.flags, pipeline.pipeline, create, verify,
 			                               &cache_restored);
 			if (!lookup && !cache_restored && driver_cache && result == vk::Result::eSuccess) {
-				t_driver_cache_written = true;
+				ShaderTls().driver_cache_written = true;
 			}
 		}
 #else
 		result = MemoryTelemetry::Create(graphics.device, driver_cache, info, pipeline.pipeline);
 		if (!lookup && driver_cache && result == vk::Result::eSuccess) {
-			t_driver_cache_written = true;
+			ShaderTls().driver_cache_written = true;
 		}
 #endif
 		if (timing) {
@@ -2237,7 +2261,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		*driver_time = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed);
 	}
 #if defined(ANYPS5_KYTY)
-	if (lookup && result == vk::Result::eSuccess) t_last_binary_lookup.pending_known_miss = false;
+	if (lookup && result == vk::Result::eSuccess) ShaderTls().last_binary_lookup.pending_known_miss = false;
 	if (log_ms && std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() >= *log_ms) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-gpl] compute-driver {:.6f} s 0x{:016x} module={} spirv_words={} mode={} result={} @{}\n",
@@ -2288,14 +2312,15 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 	}
 #endif
 #if defined(ANYPS5_KYTY)
-	if (lookup_result != nullptr) t_last_binary_lookup.pending_known_miss = false;
+	if (lookup_result != nullptr) ShaderTls().last_binary_lookup.pending_known_miss = false;
 #endif
 	const auto result = CreateComputePipeline(graphics, pipeline, module, cache, ComputePipelineCacheMode::Lookup);
 	if (lookup_result != nullptr) {
 		*lookup_result = result;
 #if defined(ANYPS5_KYTY)
-		const auto binary_result = t_last_binary_lookup.pending_known_miss ? t_last_binary_lookup.lookup.result
-		                                                                  : vk::Result::eSuccess;
+		const auto& last = ShaderTls().last_binary_lookup;
+		const auto binary_result = last.pending_known_miss ? last.lookup.result
+		                                                   : vk::Result::eSuccess;
 		if (result == vk::Result::ePipelineCompileRequired) {
 			if (static_cast<VkResult>(binary_result) < VK_SUCCESS) {
 				*lookup_result = binary_result;

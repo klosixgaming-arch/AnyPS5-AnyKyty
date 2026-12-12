@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <ranges>
@@ -90,11 +91,22 @@ Stats& GetStats() {
 	return *stats;
 }
 
-thread_local uint32_t          t_row       = UINT32_MAX;
-thread_local uint32_t          t_held_site = 0;
-thread_local Clock::time_point t_held_since {};
-thread_local bool              t_holding   = false;
-thread_local std::string       t_shader_line;
+struct ProgramLockThreadState {
+	uint32_t          row        = UINT32_MAX;
+	uint32_t          held_site  = 0;
+	Clock::time_point held_since {};
+	bool              holding    = false;
+	std::string       shader_line;
+};
+
+thread_local std::unique_ptr<ProgramLockThreadState> t_lock_tls;
+
+ProgramLockThreadState& LockTls() {
+	if (!t_lock_tls) {
+		t_lock_tls = std::make_unique<ProgramLockThreadState>();
+	}
+	return *t_lock_tls;
+}
 
 uint64_t Ns(Clock::duration duration) {
 	return static_cast<uint64_t>(std::max<int64_t>(
@@ -108,12 +120,13 @@ void NoteMax(std::atomic<uint64_t>& max, uint64_t value) {
 }
 
 uint32_t Row() {
-	if (t_row != UINT32_MAX) {
-		return t_row;
+	auto& tls = LockTls();
+	if (tls.row != UINT32_MAX) {
+		return tls.row;
 	}
 	auto&      stats = GetStats();
 	const auto index = stats.thread_count.fetch_add(1, std::memory_order_relaxed);
-	t_row            = std::min(index, MaxThreads - 1);
+	tls.row          = std::min(index, MaxThreads - 1);
 	std::array<char, 16> name {};
 	if (index >= MaxThreads - 1) {
 		std::snprintf(name.data(), name.size(), "others");
@@ -122,9 +135,9 @@ uint32_t Row() {
 	}
 	std::array<uint64_t, 2> words {};
 	std::memcpy(words.data(), name.data(), sizeof(words));
-	stats.names[t_row][0].store(words[0], std::memory_order_relaxed);
-	stats.names[t_row][1].store(words[1], std::memory_order_relaxed);
-	return t_row;
+	stats.names[tls.row][0].store(words[0], std::memory_order_relaxed);
+	stats.names[tls.row][1].store(words[1], std::memory_order_relaxed);
+	return tls.row;
 }
 
 uint32_t SiteIndex(const std::source_location& where) {
@@ -383,7 +396,7 @@ bool Narrow() {
 }
 
 void DeferLine(std::string&& line) {
-	t_shader_line += line;
+	LockTls().shader_line += line;
 }
 
 void Acquire(std::atomic_flag& flag, const std::source_location& where) {
@@ -394,6 +407,7 @@ void Acquire(std::atomic_flag& flag, const std::source_location& where) {
 	StartReporter();
 	auto&      stats    = GetStats();
 	const auto row      = Row();
+	auto&      tls      = LockTls();
 	const auto site     = SiteIndex(where);
 	auto&      counters = stats.counters[row][site];
 	auto       start    = Clock::now();
@@ -422,25 +436,26 @@ void Acquire(std::atomic_flag& flag, const std::source_location& where) {
 	}
 	counters.taken.fetch_add(1, std::memory_order_relaxed);
 	stats.holder.store(((row + 1u) << 8u) | site, std::memory_order_relaxed);
-	t_held_site  = site;
-	t_held_since = start;
-	t_holding    = true;
+	tls.held_site  = site;
+	tls.held_since = start;
+	tls.holding    = true;
 }
 
 void Release(std::atomic_flag& flag) {
-	if (t_holding) {
+	if (t_lock_tls && t_lock_tls->holding) {
+		auto&      tls      = *t_lock_tls;
 		auto&      stats    = GetStats();
-		const auto held     = Ns(Clock::now() - t_held_since);
-		auto&      counters = stats.counters[t_row][t_held_site];
+		const auto held     = Ns(Clock::now() - tls.held_since);
+		auto&      counters = stats.counters[tls.row][tls.held_site];
 		counters.hold_ns.fetch_add(held, std::memory_order_relaxed);
 		NoteMax(counters.max_hold_ns, held);
 		stats.holder.store(0, std::memory_order_relaxed);
-		t_holding = false;
+		tls.holding = false;
 	}
 	flag.clear(std::memory_order_release);
-	if (!t_shader_line.empty()) {
-		std::fputs(t_shader_line.c_str(), stdout);
-		t_shader_line.clear();
+	if (t_lock_tls && !t_lock_tls->shader_line.empty()) {
+		std::fputs(t_lock_tls->shader_line.c_str(), stdout);
+		t_lock_tls->shader_line.clear();
 	}
 }
 
@@ -448,7 +463,8 @@ bool TimedGuestRead(uint64_t address, std::span<uint32_t> values) {
 	const auto start  = Clock::now();
 	const bool result = Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 	const auto ns     = Ns(Clock::now() - start);
-	auto&      reads  = GetStats().reads[Row()][t_holding ? 1u : 0u];
+	const auto row    = Row();
+	auto&      reads  = GetStats().reads[row][LockTls().holding ? 1u : 0u];
 	reads.count.fetch_add(1, std::memory_order_relaxed);
 	reads.ns.fetch_add(ns, std::memory_order_relaxed);
 	if (ns >= SlowReadNs) {
