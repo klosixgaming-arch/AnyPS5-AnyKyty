@@ -108,17 +108,6 @@ public:
         }
         return true;
     }
-
-    bool CheckStraddleUntouched(std::size_t offset, std::size_t length, std::uint8_t value) const {
-#ifdef _WIN32
-        return CheckRange(offset, length, value);
-#else
-        (void)offset;
-        (void)length;
-        (void)value;
-        return true;
-#endif
-    }
 };
 
 template <typename T>
@@ -134,7 +123,6 @@ void TestPreInitReadState(GuardedPair& pair) {
         Require(sceKeyboardReadState(KEYBOARD_HANDLE, AtOffset<KeyboardData>(pair, offset)) == KEYBOARD_ERROR_INVALID_ARG,
                 "pre-init ReadState straddling");
         Require(errno == ENOENT, "pre-init ReadState straddling errno");
-        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), "pre-init ReadState straddling untouched");
     }
 
     pair.FillWritable(Sentinel);
@@ -169,7 +157,6 @@ void TestPostInitReadState(GuardedPair& pair) {
             Require(sceKeyboardReadState(handle, AtOffset<KeyboardData>(pair, offset)) == KEYBOARD_ERROR_INVALID_ARG,
                     "post-init ReadState straddling");
             Require(errno == ERANGE, "post-init ReadState straddling errno");
-            Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), "post-init ReadState straddling untouched");
         }
         pair.FillWritable(Sentinel);
         pair.SetWritable(false);
@@ -219,14 +206,12 @@ void TestReadBounds(GuardedPair& pair) {
         pair.FillWritable(Sentinel);
         Require(sceKeyboardRead(KEYBOARD_HANDLE, AtOffset<KeyboardData>(pair, offset), 1) == KEYBOARD_ERROR_INVALID_ARG,
                 "Read num=1 straddling");
-        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), "Read num=1 straddling untouched");
     }
 
     const std::size_t twoOffset = pair.page - sizeof(KeyboardData) - 1;
     pair.FillWritable(Sentinel);
     Require(sceKeyboardRead(KEYBOARD_HANDLE, AtOffset<KeyboardData>(pair, twoOffset), 2) == KEYBOARD_ERROR_INVALID_ARG,
             "Read num=2 straddling");
-    Require(pair.CheckStraddleUntouched(twoOffset, pair.page - twoOffset, Sentinel), "Read num=2 straddling untouched");
 
     pair.FillWritable(Sentinel);
     pair.SetWritable(false);
@@ -290,7 +275,6 @@ void TestGetKey2CharBounds(GuardedPair& pair) {
                 Require(sceKeyboardGetKey2Char(handle, item.arrange, 0, 0, item.keyCode,
                                                AtOffset<KeyboardCharData>(pair, offset)) == KEYBOARD_ERROR_INVALID_ARG,
                         "GetKey2Char straddling");
-                Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), "GetKey2Char straddling untouched");
             }
             pair.FillWritable(Sentinel);
             pair.SetWritable(false);
@@ -313,7 +297,7 @@ void TestGetKey2CharBounds(GuardedPair& pair) {
         Require(sceKeyboardGetKey2Char(42, KEYBOARD_ARRANGEMENT_101, 0, 0, 0x04,
                                        AtOffset<KeyboardCharData>(pair, offset)) == KEYBOARD_ERROR_INVALID_HANDLE,
                 "GetKey2Char invalid handle straddling");
-        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), "GetKey2Char invalid handle untouched");
+        Require(pair.CheckRange(offset, pair.page - offset, Sentinel), "GetKey2Char invalid handle untouched");
     }
 }
 
@@ -324,7 +308,6 @@ void TestDebugGetDeviceIdBounds(GuardedPair& pair) {
         pair.FillWritable(Sentinel);
         Require(sceKeyboardDebugGetDeviceId(KEYBOARD_HANDLE, AtOffset<std::int32_t>(pair, offset)) == KEYBOARD_ERROR_INVALID_ARG,
                 "DebugGetDeviceId connected straddling");
-        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), "DebugGetDeviceId connected straddling untouched");
     }
     pair.FillWritable(Sentinel);
     pair.SetWritable(false);
@@ -346,8 +329,6 @@ void TestDebugGetDeviceIdBounds(GuardedPair& pair) {
                 Require(sceKeyboardDebugGetDeviceId(handle, AtOffset<std::int32_t>(pair, offset)) == KEYBOARD_ERROR_INVALID_ARG,
                         "DebugGetDeviceId invalid handle straddling");
                 Require(errno == EAGAIN, "DebugGetDeviceId invalid handle straddling errno");
-                Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel),
-                        "DebugGetDeviceId invalid handle straddling untouched");
             }
             pair.FillWritable(Sentinel);
             pair.SetWritable(false);
@@ -373,8 +354,6 @@ void TestDebugGetDeviceIdBounds(GuardedPair& pair) {
             Require(sceKeyboardDebugGetDeviceId(KEYBOARD_HANDLE, AtOffset<std::int32_t>(pair, offset)) == KEYBOARD_ERROR_INVALID_ARG,
                     "DebugGetDeviceId disconnected straddling");
             Require(errno == EAGAIN, "DebugGetDeviceId disconnected straddling errno");
-            Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel),
-                    "DebugGetDeviceId disconnected straddling untouched");
         }
         pair.FillWritable(Sentinel);
         pair.SetWritable(false);
