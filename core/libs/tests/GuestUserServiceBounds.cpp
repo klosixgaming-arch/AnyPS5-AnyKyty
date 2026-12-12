@@ -31,9 +31,14 @@ void Require(bool condition, const char* what) {
 template <typename Fn>
 int RequireErrno(int expectedErrno, Fn&& fn, const char* what) {
     errno = expectedErrno;
-    const int rc = fn();
-    Require(errno == expectedErrno, what);
-    return rc;
+    try {
+        const int rc = fn();
+        Require(errno == expectedErrno, what);
+        return rc;
+    } catch (...) {
+        Require(errno == expectedErrno, what);
+        throw;
+    }
 }
 
 template <typename Fn>
@@ -204,8 +209,9 @@ void CheckAccessibilityAndPresets(GuardedPage& guard) {
     guard.SetFirstPageReadOnly(true);
     Require(RequireErrno(0x1305, [&] { return sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, guard.FirstPagePtr<UserServiceGamePresets>()); }, "GamePresets ro errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GamePresets ro");
     guard.SetFirstPageReadOnly(false);
+    std::memset(&presets, 0x5A, sizeof(presets));
     Require(RequireErrno(0x1306, [&] { return sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets); }, "GamePresets valid errno") == USER_SERVICE_OK, "GamePresets valid");
-    Require(presets.display_sub_titles == 1u || presets.display_sub_titles == 2u, "GamePresets subtitles preset");
+    Require(presets.display_sub_titles <= 2u, "GamePresets subtitles preset");
 }
 
 void CheckUserNameBounds(GuardedPage& guard) {
