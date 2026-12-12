@@ -24,6 +24,15 @@ void Spin(std::chrono::microseconds span) {
 	}
 }
 
+void SleepAtLeast(std::chrono::milliseconds span) {
+	const auto until = std::chrono::steady_clock::now() + span;
+	for (;;) {
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= until) return;
+		std::this_thread::sleep_for(until - now);
+	}
+}
+
 void Dispatch(std::chrono::microseconds tables) {
 	const Profile::Operation dispatch(Stage::Dispatch, Profile::OpKind::Dispatch);
 	Profile::Count(Counter::Dispatches);
@@ -170,13 +179,13 @@ int main(int argc, char** argv) {
 				const Scope readback(Stage::Readback);
 				Profile::NoteSubmit();
 				const Scope wait(Stage::WaitGpu);
-				std::this_thread::sleep_for(std::chrono::milliseconds(3));
+				SleepAtLeast(std::chrono::milliseconds(3));
 			}
 		}
 		for (int dispatch = 0; dispatch < 4; ++dispatch) Dispatch(std::chrono::microseconds(1000));
 		{
 			const Scope idle(Stage::Idle);
-			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			SleepAtLeast(std::chrono::milliseconds(2));
 		}
 		Profile::EndFrame(frame == 1 ? 1 : frame == 2 ? 2 : -1);
 	}
@@ -185,7 +194,7 @@ int main(int argc, char** argv) {
 	{
 		const Scope readback(Stage::Readback);
 		const Scope wait(Stage::WaitGpu);
-		std::this_thread::sleep_for(std::chrono::milliseconds(700));
+		SleepAtLeast(std::chrono::milliseconds(700));
 	}
 	Profile::EndFrame(-1);
 	Churn(10, 30);
