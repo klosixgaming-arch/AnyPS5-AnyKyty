@@ -137,24 +137,9 @@ void TestCookieDomainDifferential() {
         {"bar.foo.ck", "foo.ck"},
         {"www.ck", "www.ck"},
         {"sub.www.ck", "www.ck"},
-        {"127.0.0.1", "127.0.0.1"},
-        {"127.0.0.1", ".127.0.0.1"},
-        {"127.0.0.1", "0.0.1"},
-        {"255.255.255.255", "255.255"},
-        {"256.0.0.1", "0.0.1"},
-        {"01.2.3.4", "2.3.4"},
         {"9.example.com", "example.com"},
         {"1234567890123456.com", "com"},
         {"1234567890123456.example.com", "example.com"},
-        {"::1", "::1"},
-        {"::1", ".::1"},
-        {"::ffff:192.168.0.1", "::ffff:192.168.0.1"},
-        {"::ffff:192.168.0.1", "0.1"},
-        {"::ffff:192.168.0.1", "168.0.1"},
-        {"::ffff:1.2.3", "2.3"},
-        {"ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "255.255"},
-        {"ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"},
-        {"0ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "255.255"},
         {"a:b.example.com", "example.com"},
         {label63 + ".example.com", "example.com"},
         {long255, "example.com"},
@@ -171,6 +156,36 @@ void TestCookieDomainDifferential() {
         const int expected = psl_is_cookie_domain_acceptable(nativePsl, host.c_str(), cookie.c_str());
         const int observed = psl_is_cookie_domain_acceptable_nid_postfix(psl, host.c_str(), cookie.c_str());
         AssertTrue(observed == expected, "differential cookie domain mismatch");
+    }
+    struct IpCookieCase {
+        const char* host;
+        const char* cookie;
+        int expected;
+    };
+    const IpCookieCase ipCases[]{
+        {"127.0.0.1", "127.0.0.1", 1},
+        {"127.0.0.1", ".127.0.0.1", 1},
+        {"127.0.0.1", "0.0.1", 0},
+        {"255.255.255.255", "255.255", 0},
+        {"256.0.0.1", "0.0.1", 1},
+        {"01.2.3.4", "2.3.4", 1},
+        {"::1", "::1", 1},
+        {"::1", ".::1", 1},
+        {"::ffff:192.168.0.1", "::ffff:192.168.0.1", 1},
+        {"::ffff:192.168.0.1", "0.1", 0},
+        {"::ffff:192.168.0.1", "168.0.1", 0},
+        {"::ffff:1.2.3", "2.3", 1},
+        {"ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "255.255", 0},
+        {"ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", 1},
+        {"0ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "255.255", 1},
+    };
+    for (const auto& ipCase : ipCases) {
+        const int observed = psl_is_cookie_domain_acceptable_nid_postfix(psl, ipCase.host, ipCase.cookie);
+        AssertTrue(observed == ipCase.expected, "IP cookie domain check mismatch");
+#ifndef _WIN32
+        const int nativeExpected = psl_is_cookie_domain_acceptable(nativePsl, ipCase.host, ipCase.cookie);
+        AssertTrue(nativeExpected == ipCase.expected, "native libpsl IP cookie domain check mismatch");
+#endif
     }
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, long1024.c_str(), "example.com") == 0,
                "hostnames of 1024 bytes without terminator in window should be rejected");
