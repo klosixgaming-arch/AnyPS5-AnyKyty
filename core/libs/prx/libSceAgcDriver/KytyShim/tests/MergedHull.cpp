@@ -489,12 +489,12 @@ void RequireMergedForm() {
 	Require(Find(control, spv::StorageClassOutput, 0u, false).Is(0u, 4u),
 	        "the control stage does not store its control point at location 0" +
 	            control.Describe());
-	Require(Find(control, spv::StorageClassOutput, 1u, true).Is(0u, 2u),
-	        "the control stage does not store its patch constants at location 1" +
+	Require(Find(control, spv::StorageClassOutput, 3u, true).Is(0u, 2u),
+	        "the control stage does not store its patch constants at location 3" +
 	            control.Describe());
-	const auto shared = Find(control, spv::StorageClassOutput, 2u, false);
+	const auto shared = Find(control, spv::StorageClassOutput, 1u, false);
 	Require(shared.Is(7u, 4u),
-	        "the LDS of a merged hull program is not a per-control-point record at location 2 "
+	        "the LDS of a merged hull program is not a per-control-point record at location 1 "
 	        "that the local part writes (4 dwords) and the hull part reads back (7 dwords)" +
 	            control.Describe());
 
@@ -550,7 +550,7 @@ void RequireWaveLocalLdsOrder() {
 	RequireValid(implicit.spirv, "the control stage with an implicit wave-local LDS handoff");
 	const auto control = Parse(implicit.spirv);
 	Require(control.output_vertices == 4u, "the wave-local hull lost its fourth control point");
-	const auto shared = Find(control, spv::StorageClassOutput, 2u, false);
+	const auto shared = Find(control, spv::StorageClassOutput, 1u, false);
 	uint32_t barriers = 0;
 	Require(shared.Is(7u, 4u), "the wave-local hull lost LDS traffic");
 	uint32_t peer_loads = 0;
@@ -634,8 +634,8 @@ void RequirePatchConstantRoutes() {
 		RequireValid(hull.spirv, what);
 		const auto control = Parse(hull.spirv);
 		Require(Find(control, spv::StorageClassOutput, 0u, false).Is(0u, 4u) &&
-		            Find(control, spv::StorageClassOutput, 1u, true).Is(0u, 2u) &&
-		            Find(control, spv::StorageClassOutput, 2u, false).Is(7u, 4u),
+		            Find(control, spv::StorageClassOutput, 3u, true).Is(0u, 2u) &&
+		            Find(control, spv::StorageClassOutput, 1u, false).Is(7u, 4u),
 		        std::string("a merged hull program with ") + what +
 		            " did not store 4 control point dwords and 2 patch constant dwords" +
 		            control.Describe());
@@ -777,6 +777,10 @@ void RequireLimits() {
 	RequireRefusal([&] { Recompiler::RequireMergedHullLimits(tess, narrow); },
 	               "exceed the device's tessellation limits",
 	               "patch constants over the per-patch output limit");
+	narrow.per_patch_output_components = 12u;
+	RequireRefusal([&] { Recompiler::RequireMergedHullLimits(tess, narrow); },
+	               "exceed the device's tessellation limits",
+	               "patch constants placed after shared records over the per-patch output limit");
 	narrow                             = device;
 	narrow.per_vertex_input_components = 3u;
 	RequireRefusal([&] { Recompiler::RequireMergedHullLimits(tess, narrow); },
@@ -801,7 +805,8 @@ void RequireSplitForm() {
 	RequireValid(hull.spirv, "the control stage of a split hull program");
 	const auto control = Parse(hull.spirv);
 	Require(Find(control, spv::StorageClassInput, 0u, false).Is(7u, 0u) &&
-	            Find(control, spv::StorageClassOutput, 2u, false).id == 0u,
+	            Find(control, spv::StorageClassOutput, 1u, false).id == 0u &&
+	            Find(control, spv::StorageClassOutput, 1u, true).Is(0u, 2u),
 	        "the control stage of a split hull program does not read LDS as vertex inputs" +
 	            control.Describe());
 	uint32_t lds = 0;

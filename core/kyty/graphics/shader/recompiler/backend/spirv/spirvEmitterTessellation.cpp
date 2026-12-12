@@ -146,10 +146,11 @@ void DefineTessellationInterfaces(EmitterState& state) {
 		} else {
 #if defined(ANYPS5_KYTY)
 			const auto control = (tess.hs_stride + 15u) / 16u;
+			const auto shared  = tess.merged_hull != 0 ? (tess.ls_stride + 15u) / 16u : 0u;
 			state.builder.AddAnnotation(
 			    spv::OpDecorate, variable, spv::DecorationLocation,
-			    patch                             ? control
-			    : kind == Attribute::ControlShared ? control + (tess.patch_size + 15u) / 16u
+			    patch                              ? control + shared
+			    : kind == Attribute::ControlShared ? control
 			                                       : 0u);
 #else
 			state.builder.AddAnnotation(

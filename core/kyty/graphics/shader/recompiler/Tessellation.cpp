@@ -1161,7 +1161,7 @@ void RequireMergedHullLimits(const ShaderTessellationInputInfo& info,
 	const auto locations  = per_vertex + patch;
 	const auto total      = 4u * (uint64_t {info.output_control_points} * per_vertex + patch);
 	if (4u * uint64_t {locations} > limits.per_vertex_output_components ||
-	    4u * uint64_t {patch} > limits.per_patch_output_components ||
+	    (patch != 0u && 4u * uint64_t {locations} > limits.per_patch_output_components) ||
 	    total > limits.total_output_components ||
 	    vectors(IR::MergedHullRecordBytes) * 4u > limits.per_vertex_input_components) {
 		EXIT("the merged hull program's outputs exceed the device's tessellation limits (LDS "
