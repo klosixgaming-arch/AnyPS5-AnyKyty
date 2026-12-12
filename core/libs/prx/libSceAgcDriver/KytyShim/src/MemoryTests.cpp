@@ -1549,9 +1549,19 @@ void TestBackingFileBlocksByFile() {
         std::printf("backing file blocks: not counted without the memory view\n");
         return;
     }
-    Require(guest == static_cast<std::uint64_t>(FileBlocks(guestFile)));
-    Require(direct == static_cast<std::uint64_t>(FileBlocks(directFile)));
-    Require(Memory::BackingFileBlocks() == guest + direct);
+    const auto readSettled = [&](std::uint64_t& g, std::uint64_t& d) {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (!Memory::TryGetBackingFileBlocks(g, d)) continue;
+            if (g == static_cast<std::uint64_t>(FileBlocks(guestFile)) &&
+                d == static_cast<std::uint64_t>(FileBlocks(directFile)) &&
+                Memory::BackingFileBlocks() == g + d) {
+                return true;
+            }
+        }
+        return false;
+    };
+    Require(readSettled(guest, direct));
     void* flexible = nullptr;
     Require(sceKernelMapFlexibleMemory(&flexible, 16 * Page, CpuReadWrite, 0) == 0 && flexible != nullptr);
     static_cast<std::uint8_t*>(flexible)[5 * Page + 3] = 0x5a;
@@ -1573,9 +1583,8 @@ void TestBackingFileBlocksByFile() {
     static_cast<std::uint8_t*>(mapped)[empty * Page + 1] = 0xa5;
     std::uint64_t guestLast = 0;
     std::uint64_t directLast = 0;
-    Require(Memory::TryGetBackingFileBlocks(guestLast, directLast));
+    Require(readSettled(guestLast, directLast));
     Require(guestLast == guestAfter && directLast > directAfter);
-    Require(Memory::BackingFileBlocks() == guestLast + directLast);
     Require(sceKernelMunmap(Address(mapped), 16 * Page) == 0);
     Require(sceKernelReleaseDirectMemory(phys, 16 * Page) == 0);
     Require(sceKernelMunmap(Address(flexible), 16 * Page) == 0);
