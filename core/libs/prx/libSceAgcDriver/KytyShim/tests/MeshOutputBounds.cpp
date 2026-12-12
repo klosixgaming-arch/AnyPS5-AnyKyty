@@ -86,7 +86,10 @@ int NoDevice(const char* why) {
 	return 77;
 }
 
-std::vector<uint32_t> CompileMesh(bool with_layer, uint32_t host_subgroup_size, bool pad_lds) {
+std::vector<uint32_t> CompileMesh(bool with_layer, uint32_t host_subgroup_size, bool pad_lds,
+                                  Prospero::PrimitiveType input_primitive = Prospero::PrimitiveType::kPointList,
+                                  uint32_t vertices_per_group = 3u, uint32_t primitives_per_group = MaxPrimitives,
+                                  uint32_t max_vertices = MaxVertices, uint32_t max_primitives = MaxPrimitives) {
 	std::vector<uint32_t> code;
 	if (with_layer) {
 		code.assign(MeshOobIndexLayerCode.begin(), MeshOobIndexLayerCode.end());
@@ -102,11 +105,11 @@ std::vector<uint32_t> CompileMesh(bool with_layer, uint32_t host_subgroup_size, 
 	vertex.mesh.threads_num[1]        = 1u;
 	vertex.mesh.threads_num[2]        = 1u;
 	vertex.mesh.host_subgroup_size    = host_subgroup_size;
-	vertex.mesh.vertices_per_group    = 3u;
-	vertex.mesh.primitives_per_group  = MaxPrimitives;
-	vertex.mesh.max_vertices          = MaxVertices;
-	vertex.mesh.max_primitives        = MaxPrimitives;
-	vertex.mesh.input_primitive       = static_cast<uint32_t>(Prospero::PrimitiveType::kPointList);
+	vertex.mesh.vertices_per_group    = vertices_per_group;
+	vertex.mesh.primitives_per_group  = primitives_per_group;
+	vertex.mesh.max_vertices          = max_vertices;
+	vertex.mesh.max_primitives        = max_primitives;
+	vertex.mesh.input_primitive       = static_cast<uint32_t>(input_primitive);
 	vertex.mesh.output_primitive_size = 3u;
 	vertex.mesh.provoking_vertex      = 0u;
 	vertex.mesh.fast_launch           = false;
@@ -153,7 +156,9 @@ struct InstRecord {
 	std::vector<uint32_t> words;
 };
 
-void VerifyMainSpirv(const std::vector<uint32_t>& words, uint32_t lane_count) {
+void VerifyMainSpirv(const std::vector<uint32_t>& words, uint32_t lane_count,
+                     uint32_t expected_max_vertices = MaxVertices,
+                     uint32_t expected_max_primitives = MaxPrimitives) {
 	uint32_t                              main_id = 0;
 	std::unordered_map<uint32_t, uint32_t> constants;
 	std::unordered_map<uint32_t, spv::StorageClass> var_storage;
@@ -253,7 +258,7 @@ void VerifyMainSpirv(const std::vector<uint32_t>& words, uint32_t lane_count) {
 		            v_def->second.words[4] == static_cast<uint32_t>(GLSLstd450UMin),
 		        "OpSetMeshOutputsEXT vertex count is not UMin-clamped");
 		Require(constants.contains(v_def->second.words[6]) &&
-		            constants.at(v_def->second.words[6]) == MaxVertices,
+		            constants.at(v_def->second.words[6]) == expected_max_vertices,
 		        "OpSetMeshOutputsEXT vertex clamp bound does not match max_vertices");
 		Require(p_def != defs.end() && p_def->second.op == spv::OpSelect &&
 		            p_def->second.words.size() >= 6u,
@@ -266,7 +271,7 @@ void VerifyMainSpirv(const std::vector<uint32_t>& words, uint32_t lane_count) {
 		            clamp_p->second.words.size() >= 7u &&
 		            clamp_p->second.words[4] == static_cast<uint32_t>(GLSLstd450UMin) &&
 		            constants.contains(clamp_p->second.words[6]) &&
-		            constants.at(clamp_p->second.words[6]) == MaxPrimitives,
+		            constants.at(clamp_p->second.words[6]) == expected_max_primitives,
 		        "OpSetMeshOutputsEXT primitive clamp bound does not match max_primitives");
 		verified_set_mesh_outputs = true;
 	}
@@ -307,6 +312,31 @@ void VerifyMainSpirv(const std::vector<uint32_t>& words, uint32_t lane_count) {
 }
 
 void VerifyCodegen() {
+	ShaderMeshInputInfo points {};
+	points.input_primitive = static_cast<uint32_t>(Prospero::PrimitiveType::kPointList);
+	Require(points.InputPrimitiveSize() == 1u && points.InputPrimitiveStep() == 1u && points.InputVertexCount(5u) == 5u,
+	        "point mesh input sizing changed");
+	ShaderMeshInputInfo lines {};
+	lines.input_primitive = static_cast<uint32_t>(Prospero::PrimitiveType::kLineList);
+	Require(lines.InputPrimitiveSize() == 2u && lines.InputPrimitiveStep() == 2u && lines.InputVertexCount(4u) == 8u,
+	        "line list mesh input sizing changed");
+	ShaderMeshInputInfo line_strip {};
+	line_strip.input_primitive = static_cast<uint32_t>(Prospero::PrimitiveType::kLineStrip);
+	Require(line_strip.InputPrimitiveSize() == 2u && line_strip.InputPrimitiveStep() == 1u &&
+	            line_strip.InputVertexCount(63u) == 64u && line_strip.InputPrimitiveCount(64u) == 63u &&
+	            line_strip.InputPrimitiveCount(1u) == 0u,
+	        "line strip mesh input sizing changed");
+	ShaderMeshInputInfo fan {};
+	fan.input_primitive = static_cast<uint32_t>(Prospero::PrimitiveType::kTriFan);
+	Require(fan.InputPrimitiveSize() == 3u && fan.InputPrimitiveStep() == 1u && fan.InputVertexCount(30u) == 32u &&
+	            fan.InputPrimitiveCount(32u) == 30u && fan.InputPrimitiveCount(2u) == 0u,
+	        "tri fan mesh input sizing changed");
+	ShaderMeshInputInfo tri_strip {};
+	tri_strip.input_primitive = static_cast<uint32_t>(Prospero::PrimitiveType::kTriStrip);
+	Require(tri_strip.InputPrimitiveSize() == 3u && tri_strip.InputPrimitiveStep() == 1u &&
+	            tri_strip.InputVertexCount(30u) == 32u,
+	        "tri strip mesh input sizing changed");
+
 	for (const uint32_t subgroup: {32u, 64u}) {
 		for (const bool pad: {false, true}) {
 			const uint32_t lanes = 64u / subgroup;
@@ -314,6 +344,7 @@ void VerifyCodegen() {
 			VerifyMainSpirv(CompileMesh(true, subgroup, pad), lanes);
 		}
 	}
+	VerifyMainSpirv(CompileMesh(false, 32u, false, Prospero::PrimitiveType::kLineStrip, 64u, 63u, 64u, 63u), 2u, 64u, 63u);
 }
 
 int DrawMeshOutputBounds() {
