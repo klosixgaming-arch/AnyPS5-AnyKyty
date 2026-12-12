@@ -556,7 +556,7 @@ std::array<std::uint32_t, 3> calibrateWork(const std::filesystem::path& tool, co
         const auto finished = result.clocks[2];
         if (start == 0 || finished <= start) {
             if (total >= MaxHeavyWorkgroups) break;
-            total = std::min(MaxHeavyWorkgroups, total * 8ull);
+            total = std::min<std::uint64_t>(MaxHeavyWorkgroups, total * 8ull);
             continue;
         }
         const auto elapsed = finished - start;
@@ -566,7 +566,7 @@ std::array<std::uint32_t, 3> calibrateWork(const std::filesystem::path& tool, co
             (static_cast<double>(TargetJudgedWork) /
              static_cast<double>(std::max<std::uint64_t>(elapsed, ClockTicksPerMillisecond / 4u))));
         const auto next = std::clamp<std::uint64_t>(scaled, std::max<std::uint64_t>(1ull, total / 8ull),
-                                                    std::min(MaxHeavyWorkgroups, total * 64ull));
+                                                    std::min<std::uint64_t>(MaxHeavyWorkgroups, total * 64ull));
         if (next == total) break;
         total = next;
     }
