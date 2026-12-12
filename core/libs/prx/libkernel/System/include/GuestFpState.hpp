@@ -11,7 +11,7 @@ inline constexpr std::uint16_t X87Control = 0x037f;
 class Scope {
 public:
     Scope() noexcept {
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
         std::uint32_t guestMxcsr = Mxcsr;
         std::uint16_t guestControl = X87Control;
         asm volatile("stmxcsr %0" : "=m"(savedMxcsr) : : "memory");
@@ -21,7 +21,7 @@ public:
 #endif
     }
     ~Scope() {
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
         asm volatile("ldmxcsr %0" : : "m"(savedMxcsr) : "memory");
         asm volatile("fldcw %0" : : "m"(savedControl) : "memory");
 #endif
