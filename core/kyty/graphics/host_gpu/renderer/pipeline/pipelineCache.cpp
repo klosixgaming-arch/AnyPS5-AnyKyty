@@ -6396,7 +6396,9 @@ PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const Graphi
 	if (!released) StorePipeline(key);
 	NoteUse(ready, stages);
 	NoteFloatModes(ready, key, shaders);
-	LogRuntimePipelineMiss("graphics", "driver-cache", GraphicsPipelineKeyHash {}(key), shader_hash);
+	const auto* route = PipelineRouteNote();
+	LogRuntimePipelineMiss("graphics", route == nullptr ? "driver-cache" : route, GraphicsPipelineKeyHash {}(key),
+	                       shader_hash);
 	return &ready;
 }
 
