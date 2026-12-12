@@ -2,6 +2,7 @@
 #include "prx/libSceNgs2.native/include/Api.hpp"
 #include "prx/libSceNgs2/include/Api.hpp"
 #include "tests/ExportLookup.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -23,7 +24,7 @@ static void CheckExportLinked() {
     Require(linked != nullptr);
 }
 
-static void CheckPendingExports(const char* path) {
+static void CheckPendingExports(const std::filesystem::path& path) {
     struct Export {
         int (APS5_VABI* function)(void);
         const char* name;
@@ -43,12 +44,13 @@ static void CheckPendingExports(const char* path) {
         {reinterpret_cast<int (APS5_VABI*)(void)>(&sceNgs2SystemQueryInfo), "sceNgs2SystemQueryInfo"},
         {reinterpret_cast<int (APS5_VABI*)(void)>(&sceNgs2SystemRunCommands), "sceNgs2SystemRunCommands"},
     };
-    if (!ExportsResolveByName(path, exports, "sceNgs2NotExported")) {
+    const std::string pathUtf8 = path.string();
+    if (!ExportsResolveByName(pathUtf8.empty() ? nullptr : pathUtf8.c_str(), exports, "sceNgs2NotExported")) {
         throw std::runtime_error("the pending libSceNgs2.native exports do not all resolve by name");
     }
 }
 
-static void CheckCorePendingExports(const char* path) {
+static void CheckCorePendingExports(const std::filesystem::path& path) {
     struct Export {
         void (*function)(void);
         const char* name;
@@ -57,7 +59,8 @@ static void CheckCorePendingExports(const char* path) {
         {reinterpret_cast<void (*)(void)>(&sceNgs2FftInit), "sceNgs2FftInit"},
         {reinterpret_cast<void (*)(void)>(&sceNgs2FftProcess), "sceNgs2FftProcess"},
     };
-    if (!ExportsResolveByName(path, exports, "sceNgs2NotExported")) {
+    const std::string pathUtf8 = path.string();
+    if (!ExportsResolveByName(pathUtf8.empty() ? nullptr : pathUtf8.c_str(), exports, "sceNgs2NotExported")) {
         throw std::runtime_error("the pending libSceNgs2 exports do not all resolve by name");
     }
 }
@@ -653,8 +656,8 @@ int main(int argc, char** argv) {
         CheckFftQuerySize();
         CheckEnumeration();
         CheckExportLinked();
-        CheckPendingExports(argc > 1 ? argv[1] : nullptr);
-        CheckCorePendingExports(argc > 2 ? argv[2] : nullptr);
+        CheckPendingExports(argc > 1 ? ArgumentPath(argv, 1) : std::filesystem::path());
+        CheckCorePendingExports(argc > 2 ? ArgumentPath(argv, 2) : std::filesystem::path());
         std::cout << "NGS2 PS5 handle errors and validation precedence checked\n";
         return 0;
     } catch (const std::exception& error) {
