@@ -388,7 +388,7 @@ static void UnsupportedFilters() {
     Require(failed[0].flags == EvError && failed[0].data == GuestEinval && failed[0].fflags == 0);
     const int random = open_nid_postfix("/dev/urandom", 0, 0);
     Require(random >= 0);
-    Require(Throws([kq, random] { Apply(kq, Change(static_cast<std::uintptr_t>(random), EvfiltProcdesc, EvAdd)); }));
+    RequireFailure(Apply(kq, Change(static_cast<std::uintptr_t>(random), EvfiltProcdesc, EvAdd)), GuestEnodev);
     Require(Throws([kq] { Apply(kq, Change(2, EvfiltProcdesc, EvAdd)); }));
     RequireFailure(Apply(kq, Change(static_cast<std::uintptr_t>(random), EvfiltProcdesc, EvDelete)), GuestEnoent);
     Require(close_nid_postfix(random) == 0);
@@ -1445,6 +1445,15 @@ static void RandomDeviceReadWrite() {
             Require(failed[0].data == GuestEnodev && failed[0].fflags == 0);
             RequireFailure(Apply(kq, Change(ident, filter, EvDelete)), GuestEnoent);
         }
+        RequireFailure(Apply(kq, Change(ident, EvfiltProcdesc, EvAdd)), GuestEnodev);
+        {
+            const KernelEvent procdesc = Change(ident, EvfiltProcdesc, EvAdd, 7, 9);
+            KernelEvent failed[1]{};
+            Require(kevent_nid_postfix(kq, &procdesc, 1, failed, 1, nullptr) == 1);
+            Require(failed[0].ident == ident && failed[0].filter == EvfiltProcdesc && failed[0].flags == EvError);
+            Require(failed[0].data == GuestEnodev && failed[0].fflags == 0);
+        }
+        RequireFailure(Apply(kq, Change(ident, EvfiltProcdesc, EvDelete)), GuestEnoent);
         KernelEqueue eq = 0;
         Require(sceKernelCreateEqueue(&eq, "random device") == SceOk);
         Require(sceKernelAddReadEvent(eq, random, 1, nullptr) == SceEnodev);
@@ -1456,6 +1465,7 @@ static void RandomDeviceReadWrite() {
     const int random = open_nid_postfix("/dev/urandom", 0, 0);
     Require(random > 0 && dup2_nid_postfix(random, 0) == 0);
     RequireFailure(Apply(kq, Change(0, EvfiltRead, EvAdd)), GuestEnodev);
+    RequireFailure(Apply(kq, Change(0, EvfiltProcdesc, EvAdd)), GuestEnodev);
     const KernelEvent attach = Change(0, EvfiltRead, EvAdd, 7, 9);
     KernelEvent failed[1]{};
     Require(kevent_nid_postfix(kq, &attach, 1, failed, 1, nullptr) == 1);
