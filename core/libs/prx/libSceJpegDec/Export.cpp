@@ -345,7 +345,7 @@ std::int32_t writeImage(const Decoder::Jpeg::Header& header, std::span<const std
             }
             const std::uint8_t* in = rgb.get();
             for (std::size_t i = 0; i < pixelCount; ++i, in += 3) {
-                y8[i] = static_cast<std::uint8_t>((77u * in[0] + 150u * in[1] + 29u * in[2]) >> 8);
+                y8[i] = static_cast<std::uint8_t>((77u * in[0] + 150u * in[1] + 29u * in[2] + 128u) >> 8);
             }
         }
         if (!copyOutRows(output, y8.get(), rowSize, pitch, outputHeight)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;

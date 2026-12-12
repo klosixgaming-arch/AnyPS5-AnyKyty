@@ -117,7 +117,7 @@ bool decodeStbiInto(std::span<const std::uint8_t> jpeg, PixelFormat format, std:
             } else {
                 for (int x = 0; x < width; ++x) {
                     const std::uint8_t* px = srcRow + static_cast<std::size_t>(x) * channels;
-                    dstRow[x] = static_cast<std::uint8_t>((77 * px[0] + 150 * px[1] + 29 * px[2]) >> 8);
+                    dstRow[x] = static_cast<std::uint8_t>((77u * px[0] + 150u * px[1] + 29u * px[2] + 128u) >> 8);
                 }
             }
         } else if (format == PixelFormat::Rgb) {

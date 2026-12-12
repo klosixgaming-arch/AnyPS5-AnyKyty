@@ -55,7 +55,7 @@ static FrameInfo ReadFrame(const std::vector<std::uint8_t>& jpeg) {
 }
 
 static void RequireFullScaleMatchesStbi(const std::vector<std::uint8_t>& jpeg, std::uint32_t width,
-                                       std::uint32_t height, std::uint32_t channels) {
+                                        std::uint32_t height, std::uint32_t channels) {
     int stbiWidth = 0;
     int stbiHeight = 0;
     int stbiChannels = 0;
