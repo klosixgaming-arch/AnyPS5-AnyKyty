@@ -8,6 +8,7 @@
 #include "gpu_tiler_shaders/image_heap_fill_spv.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -2615,10 +2616,36 @@ uint64_t ImageHeap::CpuEpochOf(const Discovery& last) {
 	return CpuEpochOfRanges(m_context.GetBufferCache(), last.data, last.metadata);
 }
 
-ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
-	DccStamp stamp;
-	const auto&  element      = m_elements[entry.last.index];
-	const auto   target_image = entry.last.sole_image ? entry.last.sole_image : element.image;
+bool ImageHeap::HasSoleBackingCached(GuestRange range) {
+	if (range.Empty()) return true;
+	const auto epoch = LibKernel::Memory::BackingEpoch();
+	if (m_sole_backing_cache.size() != SoleBackingCacheSize) {
+		m_sole_backing_cache.assign(SoleBackingCacheSize, {});
+		m_sole_backing_epoch = epoch;
+	} else if (epoch != m_sole_backing_epoch) {
+		m_sole_backing_epoch = epoch;
+		std::ranges::fill(m_sole_backing_cache, SoleBackingCacheEntry {});
+	}
+	const size_t slot   = ((range.address >> 14u) ^ (range.size * 0x9e3779b97f4a7c15ull >> 48u)) &
+	                      (SoleBackingCacheSize - 1u);
+	auto&        cached = m_sole_backing_cache[slot];
+	if (cached.size == range.size && cached.address == range.address && cached.epoch == epoch) {
+		return true;
+	}
+	if (LibKernel::Memory::SoleBackingStamp(range.address, range.size, nullptr) !=
+	    LibKernel::Memory::BackingShare::Sole) {
+		return false;
+	}
+	if (LibKernel::Memory::BackingEpoch() == epoch) {
+		cached = {range.address, range.size, epoch};
+	}
+	return true;
+}
+
+ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
+	DccStamp    stamp;
+	const auto& element      = m_elements[entry.last.index];
+	const auto  target_image = entry.last.sole_image ? entry.last.sole_image : element.image;
 	if (m_verify_discovery || !target_image || target_image != element.image || element.evicting ||
 	    entry.last.image_epoch == 0) {
 		return stamp;
@@ -2627,68 +2654,148 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 	auto&       buffers  = m_context.GetBufferCache();
 	const auto* image    = textures.m_slot_images.try_get(target_image);
 	if (image == nullptr || image->serial != element.serial) return stamp;
-	uint64_t cpu = CpuEpochOf(entry.last);
+	const uint64_t global_cpu = RegionManager::CpuDirtyEpoch();
 	if (!entry.last.sole_image) {
 		if (textures.HasHotPages() || !image->registered || image->depth_id || image->info.IsDepth() ||
-		    image->info.HasStencil() || image->info.data != entry.last.data ||
-		    image->info.metadata.range != entry.last.metadata ||
-		    entry.last.image_epoch != textures.ImageSetEpoch() ||
-		    entry.last.mapping_epoch != m_context.MappingEpoch() ||
-		    entry.last.backing_epoch != LibKernel::Memory::BackingEpoch()) {
+		    image->info.HasStencil()) {
 			return {};
 		}
-		const auto sole_backing = [](GuestRange range) {
-			return range.Empty() || LibKernel::Memory::SoleBackingStamp(range.address, range.size, nullptr) ==
-			                            LibKernel::Memory::BackingShare::Sole;
-		};
-		if (!sole_backing(entry.last.data) || !sole_backing(entry.last.metadata)) return {};
-		stamp.aliased = true;
-		bool unsupported = false;
+		const auto cur_img_epoch = textures.ImageSetEpoch();
+		const auto cur_map_epoch = m_context.MappingEpoch();
+		const auto cur_bak_epoch = LibKernel::Memory::BackingEpoch();
+		bool       saw_target    = false;
+		bool       unsupported   = false;
+		GuestRange               image_data {};
+		ImageMetadataInfo        image_meta {};
+		std::optional<uint64_t>  color_meta_base;
+		uint64_t                 img_content    = 0;
+		uint64_t                 img_uploads    = 0;
+		bool                     img_has_gpu    = false;
+		bool                     img_gpu_mod    = false;
+		bool                     img_cpu_or_buf = false;
 		std::array<GuestRange, MaxStampAliases> alias_data {};
 		std::array<GuestRange, MaxStampAliases> alias_meta {};
+		std::array<GuestRange, MaxStampAliases> alias_stencil {};
 		{
 			Common::ScopedLock lock {textures.m_lock};
+			const auto*        locked = textures.m_slot_images.try_get(target_image);
+			if (locked == nullptr || locked->serial != element.serial || !locked->registered || locked->depth_id ||
+			    locked->info.IsDepth() || locked->info.HasStencil() ||
+			    locked->info.data.address > entry.last.data.address ||
+			    entry.last.data.End() > locked->info.data.End() ||
+			    !CoversColorMetadataSurface(locked->info, locked->color_metadata_base, entry.desc.info) ||
+			    textures.m_surface_metas.contains(entry.desc.info.metadata.range.address)) {
+				return {};
+			}
+			image_data      = locked->info.data;
+			image_meta      = locked->info.metadata;
+			color_meta_base = locked->color_metadata_base;
+			img_content     = locked->ContentVersion();
+			img_uploads     = locked->uploads;
+			img_has_gpu     = locked->HasGpuContent();
+			img_gpu_mod     = locked->IsGpuModified();
+			img_cpu_or_buf  = locked->IsCpuDirty() || locked->IsBufferModified();
 			const auto add_region = [&](const GuestRange& region) KYTY_REQUIRES(textures.m_lock) {
 				if (unsupported || region.size == 0) return;
 				textures.ForEachImageInRegion(region.address, region.size, [&](ImageId id, Image& owner) {
-					if (unsupported || id == target_image) return;
+					if (unsupported) return;
+					if (id == target_image) {
+						saw_target = true;
+						return;
+					}
 					for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 						if (stamp.aliases[i].id == id) return;
 					}
-					if (stamp.alias_count >= MaxStampAliases || owner.depth_id || owner.info.IsDepth() ||
-					    owner.info.HasStencil()) {
+					if (stamp.alias_count >= MaxStampAliases || owner.depth_id || !owner.registered ||
+					    owner.HasPendingHtileClear()) {
 						unsupported = true;
 						return;
 					}
-					const auto idx = stamp.alias_count++;
-					stamp.aliases[idx] = {id, owner.serial, owner.ContentVersion(), owner.uploads};
+					const auto idx     = stamp.alias_count++;
+					stamp.aliases[idx] = {id, owner.serial, owner.ContentVersion(), owner.uploads,
+					                      owner.binding.is_target};
 					alias_data[idx]    = owner.info.data;
 					alias_meta[idx]    = owner.info.metadata.range;
+					alias_stencil[idx] = owner.info.stencil;
 				});
 			};
 			add_region(entry.last.data);
 			if (entry.last.metadata.size != 0) add_region(entry.last.metadata);
+			if (image_data != entry.last.data) add_region(image_data);
+			if (image_meta.range.size != 0 && image_meta.range != entry.last.metadata) add_region(image_meta.range);
 		}
-		if (unsupported || stamp.alias_count == 0) return {};
+		if (unsupported || !saw_target) return {};
+		if (!HasSoleBackingCached(entry.last.metadata) || !HasSoleBackingCached(entry.last.data) ||
+		    (image_meta.range != entry.last.metadata && !HasSoleBackingCached(image_meta.range)) ||
+		    (image_data != entry.last.data && !HasSoleBackingCached(image_data))) {
+			return {};
+		}
 		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
-			if (!sole_backing(alias_data[i]) || !sole_backing(alias_meta[i])) return {};
+			if (!HasSoleBackingCached(alias_meta[i]) || !HasSoleBackingCached(alias_stencil[i]) ||
+			    !HasSoleBackingCached(alias_data[i])) {
+				return {};
+			}
+		}
+		if (textures.ImageSetEpoch() != cur_img_epoch || m_context.MappingEpoch() != cur_map_epoch ||
+		    LibKernel::Memory::BackingEpoch() != cur_bak_epoch) {
+			return {};
+		}
+		uint64_t cpu = CpuEpochOf(entry.last);
+		if (image_data != entry.last.data) {
+			cpu += buffers.CpuDirtyEpoch(image_data.address, image_data.size);
+		}
+		if (image_meta.range.size != 0 && image_meta.range != entry.last.metadata) {
+			cpu += buffers.CpuDirtyEpoch(image_meta.range.address, image_meta.range.size);
+		}
+		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 			cpu += CpuEpochOfRanges(buffers, alias_data[i], alias_meta[i]);
+			if (alias_stencil[i].size != 0) {
+				cpu += buffers.CpuDirtyEpoch(alias_stencil[i].address, alias_stencil[i].size);
+			}
 		}
 		std::sort(stamp.aliases.begin(), stamp.aliases.begin() + stamp.alias_count,
 		          [](const DccStampAlias& a, const DccStampAlias& b) { return a.id < b.id; });
+		const bool settled              = !img_cpu_or_buf && textures.ColorClearSettled(entry.desc, entry.clear_memo);
+		stamp.aliased                   = true;
+		stamp.settled                   = settled;
+		stamp.has_gpu                   = img_has_gpu;
+		stamp.is_gpu_modified           = img_gpu_mod;
+		stamp.image                     = target_image;
+		stamp.content                   = img_content;
+		stamp.uploads                   = img_uploads;
+		stamp.image_data                = image_data;
+		stamp.image_meta                = image_meta;
+		stamp.has_color_metadata_base   = color_meta_base.has_value();
+		stamp.color_metadata_base       = color_meta_base.value_or(0);
+		stamp.image_epoch               = cur_img_epoch;
+		stamp.mapping_epoch             = cur_map_epoch;
+		stamp.backing_epoch             = cur_bak_epoch;
+		stamp.gpu                       = buffers.GpuWriteGeneration();
+		stamp.clears                    = textures.ColorClearEpoch();
+		stamp.metas                     = textures.SurfaceMetaInsertEpoch();
+		stamp.hot                       = textures.HotPromotionCount();
+		stamp.hot_pages                 = textures.HasHotPages();
+		stamp.cpu                       = cpu;
+		stamp.global_cpu                = global_cpu;
+		stamp.gc                        = textures.m_gc_tick;
+		stamp.frame                     = m_frame;
+		stamp.valid                     = true;
+		return stamp;
 	}
-	stamp.image     = target_image;
-	stamp.content   = image->ContentVersion();
-	stamp.uploads   = image->uploads;
-	stamp.gpu       = buffers.GpuWriteGeneration();
-	stamp.clears    = textures.ColorClearEpoch();
-	stamp.metas     = textures.SurfaceMetaInsertEpoch();
-	stamp.hot       = textures.HotPromotionCount();
-	stamp.hot_pages = textures.HasHotPages();
-	stamp.cpu       = cpu;
-	stamp.gc        = textures.m_gc_tick;
-	stamp.frame     = m_frame;
-	stamp.valid     = true;
+	const uint64_t cpu = CpuEpochOf(entry.last);
+	stamp.image        = target_image;
+	stamp.content      = image->ContentVersion();
+	stamp.uploads      = image->uploads;
+	stamp.gpu          = buffers.GpuWriteGeneration();
+	stamp.clears       = textures.ColorClearEpoch();
+	stamp.metas        = textures.SurfaceMetaInsertEpoch();
+	stamp.hot          = textures.HotPromotionCount();
+	stamp.hot_pages    = textures.HasHotPages();
+	stamp.cpu          = cpu;
+	stamp.global_cpu   = global_cpu;
+	stamp.gc           = textures.m_gc_tick;
+	stamp.frame        = m_frame;
+	stamp.valid        = true;
 	return stamp;
 }
 
@@ -2704,30 +2811,40 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	auto& textures = m_context.GetTextureCache();
 	if (stamp.hot_pages != textures.HasHotPages() || stamp.hot != textures.HotPromotionCount()) return false;
 	const auto* image = textures.m_slot_images.try_get(stamp.image);
-	if (image == nullptr || image->serial != element.serial ||
-	    image->ContentVersion() != stamp.content || image->uploads != stamp.uploads) {
+	if (image == nullptr || image->serial != element.serial || image->uploads != stamp.uploads) {
+		return false;
+	}
+	if (stamp.settled) {
+		if (!image->registered || image->depth_id || image->info.IsDepth() || image->info.HasStencil() ||
+		    image->IsCpuDirty() || image->IsBufferModified() || image->IsGpuModified() != stamp.is_gpu_modified ||
+		    image->HasGpuContent() != stamp.has_gpu) {
+			return false;
+		}
+	} else if (image->ContentVersion() != stamp.content) {
 		return false;
 	}
 	std::array<GuestRange, MaxStampAliases> alias_data {};
 	std::array<GuestRange, MaxStampAliases> alias_meta {};
+	std::array<GuestRange, MaxStampAliases> alias_stencil {};
 	if (stamp.aliased) {
-		if (entry.last.image_epoch != textures.ImageSetEpoch() ||
-		    entry.last.mapping_epoch != m_context.MappingEpoch() ||
-		    entry.last.backing_epoch != LibKernel::Memory::BackingEpoch()) {
+		if (!image->registered || image->info.data != stamp.image_data || image->info.metadata != stamp.image_meta ||
+		    image->color_metadata_base.has_value() != stamp.has_color_metadata_base ||
+		    (stamp.has_color_metadata_base && *image->color_metadata_base != stamp.color_metadata_base)) {
 			return false;
 		}
 		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 			const auto& alias     = stamp.aliases[i];
 			const auto* alias_img = textures.m_slot_images.try_get(alias.id);
-			if (alias_img == nullptr || alias_img->serial != alias.serial ||
-			    alias_img->ContentVersion() != alias.content || alias_img->uploads != alias.uploads) {
+			if (alias_img == nullptr || alias_img->serial != alias.serial || !alias_img->registered ||
+			    alias_img->depth_id || alias_img->HasPendingHtileClear() ||
+			    alias_img->binding.is_target != alias.is_target || alias_img->ContentVersion() != alias.content ||
+			    alias_img->uploads != alias.uploads) {
 				return false;
 			}
-			alias_data[i] = alias_img->info.data;
-			alias_meta[i] = alias_img->info.metadata.range;
+			alias_data[i]    = alias_img->info.data;
+			alias_meta[i]    = alias_img->info.metadata.range;
+			alias_stencil[i] = alias_img->info.stencil;
 		}
-	} else if (!RangeUnchanged(entry.last, epoch_cache)) {
-		return false;
 	}
 	const auto& last     = entry.last;
 	const auto  overlaps = [&](const std::pair<uint64_t, uint64_t>& change) {
@@ -2738,15 +2855,93 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 			return true;
 		}
 		if (stamp.aliased) {
+			if ((stamp.image_data != last.data && ImageRangeOverlaps(stamp.image_data, range)) ||
+			    (stamp.image_meta.range.size != 0 && stamp.image_meta.range != last.metadata &&
+			     ImageRangeOverlaps(stamp.image_meta.range, range))) {
+				return true;
+			}
 			for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 				if (ImageRangeOverlaps(alias_data[i], range) ||
-				    (alias_meta[i].size != 0 && ImageRangeOverlaps(alias_meta[i], range))) {
+				    (alias_meta[i].size != 0 && ImageRangeOverlaps(alias_meta[i], range)) ||
+				    (alias_stencil[i].size != 0 && ImageRangeOverlaps(alias_stencil[i], range))) {
 					return true;
 				}
 			}
 		}
 		return false;
 	};
+	if (stamp.aliased) {
+		const auto images = textures.ImageSetEpoch();
+		if (images != stamp.image_epoch) {
+			bool known    = false;
+			bool conflict = false;
+			if (epoch_cache != nullptr) {
+				if (!epoch_cache->img_valid || epoch_cache->img_from != stamp.image_epoch ||
+				    epoch_cache->img_to != images) {
+					m_image_set_changes.clear();
+					epoch_cache->img_known = textures.ForEachImageSetChangeSince(
+					    stamp.image_epoch, [&](uint64_t start, uint64_t size) {
+						    m_image_set_changes.emplace_back(start, size);
+					    });
+					epoch_cache->img_from  = stamp.image_epoch;
+					epoch_cache->img_to    = images;
+					epoch_cache->img_valid = true;
+				}
+				known    = epoch_cache->img_known;
+				conflict = std::ranges::any_of(m_image_set_changes, overlaps);
+			} else {
+				known = textures.ForEachImageSetChangeSince(stamp.image_epoch, [&](uint64_t start, uint64_t size) {
+					conflict |= overlaps({start, size});
+				});
+			}
+			if (!known || conflict) return false;
+			stamp.image_epoch = images;
+		}
+		const auto mappings = m_context.MappingEpoch();
+		if (mappings != stamp.mapping_epoch) {
+			const auto range_unmapped = [&](const GuestRange& r) {
+				return r.size != 0 && m_context.UnmappedSince(stamp.mapping_epoch, r.address, r.size);
+			};
+			if (range_unmapped(last.data) || range_unmapped(last.metadata) ||
+			    (stamp.image_data != last.data && range_unmapped(stamp.image_data)) ||
+			    (stamp.image_meta.range != last.metadata && range_unmapped(stamp.image_meta.range))) {
+				return false;
+			}
+			for (uint8_t i = 0; i < stamp.alias_count; ++i) {
+				if (range_unmapped(alias_data[i]) || range_unmapped(alias_meta[i]) ||
+				    range_unmapped(alias_stencil[i])) {
+					return false;
+				}
+			}
+			stamp.mapping_epoch = mappings;
+		}
+		const auto backing = LibKernel::Memory::BackingEpoch();
+		if (backing != stamp.backing_epoch) {
+			bool known    = false;
+			bool conflict = false;
+			if (epoch_cache != nullptr) {
+				if (!epoch_cache->bak_valid || epoch_cache->bak_from != stamp.backing_epoch ||
+				    epoch_cache->bak_to != backing) {
+					m_cached_backing_changes.clear();
+					epoch_cache->bak_known =
+					    LibKernel::Memory::BackingChangesSince(stamp.backing_epoch, m_cached_backing_changes);
+					epoch_cache->bak_from  = stamp.backing_epoch;
+					epoch_cache->bak_to    = backing;
+					epoch_cache->bak_valid = true;
+				}
+				known    = epoch_cache->bak_known;
+				conflict = std::ranges::any_of(m_cached_backing_changes, overlaps);
+			} else {
+				m_backing_changes.clear();
+				known = LibKernel::Memory::BackingChangesSince(stamp.backing_epoch, m_backing_changes);
+				if (known) conflict = std::ranges::any_of(m_backing_changes, overlaps);
+			}
+			if (!known || conflict) return false;
+			stamp.backing_epoch = backing;
+		}
+	} else if (!RangeUnchanged(entry.last, epoch_cache)) {
+		return false;
+	}
 	const auto unchanged = [&](EpochChanges& changes, uint64_t& since, uint64_t now, const auto& collect) {
 		if (since == now) return true;
 		if (!changes.valid || changes.from != since || changes.to != now) {
@@ -2779,23 +2974,44 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 			return false;
 		}
 		if (stamp.aliased) {
+			if ((stamp.image_data != last.data &&
+			     !buffers.GpuUnwrittenSince(stamp.gpu, stamp.image_data.address, stamp.image_data.size)) ||
+			    (stamp.image_meta.range.size != 0 && stamp.image_meta.range != last.metadata &&
+			     !buffers.GpuUnwrittenSince(stamp.gpu, stamp.image_meta.range.address,
+			                                stamp.image_meta.range.size))) {
+				return false;
+			}
 			for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 				if (!buffers.GpuUnwrittenSince(stamp.gpu, alias_data[i].address, alias_data[i].size) ||
 				    (alias_meta[i].size != 0 &&
-				     !buffers.GpuUnwrittenSince(stamp.gpu, alias_meta[i].address, alias_meta[i].size))) {
+				     !buffers.GpuUnwrittenSince(stamp.gpu, alias_meta[i].address, alias_meta[i].size)) ||
+				    (alias_stencil[i].size != 0 &&
+				     !buffers.GpuUnwrittenSince(stamp.gpu, alias_stencil[i].address, alias_stencil[i].size))) {
 					return false;
 				}
 			}
 		}
 		stamp.gpu = gpu;
 	}
-	uint64_t cpu = CpuEpochOf(last);
-	if (stamp.aliased) {
-		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
-			cpu += CpuEpochOfRanges(buffers, alias_data[i], alias_meta[i]);
+	if (const auto global_cpu = RegionManager::CpuDirtyEpoch(); global_cpu != stamp.global_cpu) {
+		uint64_t cpu = CpuEpochOf(last);
+		if (stamp.aliased) {
+			if (stamp.image_data != last.data) {
+				cpu += buffers.CpuDirtyEpoch(stamp.image_data.address, stamp.image_data.size);
+			}
+			if (stamp.image_meta.range.size != 0 && stamp.image_meta.range != last.metadata) {
+				cpu += buffers.CpuDirtyEpoch(stamp.image_meta.range.address, stamp.image_meta.range.size);
+			}
+			for (uint8_t i = 0; i < stamp.alias_count; ++i) {
+				cpu += CpuEpochOfRanges(buffers, alias_data[i], alias_meta[i]);
+				if (alias_stencil[i].size != 0) {
+					cpu += buffers.CpuDirtyEpoch(alias_stencil[i].address, alias_stencil[i].size);
+				}
+			}
 		}
+		if (cpu != stamp.cpu) return false;
+		stamp.global_cpu = global_cpu;
 	}
-	if (cpu != stamp.cpu) return false;
 	if (stamp.gc != textures.m_gc_tick) {
 		textures.GetImage(stamp.image).tick_accessed_last = textures.m_gc_tick;
 		stamp.gc                                          = textures.m_gc_tick;
@@ -3197,10 +3413,28 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 		++m_rebind_stats.dcc_active_checks;
 		++cost.dcc;
-		const auto stamp        = StampDcc(entry);
-		const auto pre_data     = entry.last.data;
-		const auto pre_metadata = entry.last.metadata;
-		const auto pre_cpu      = stamp.cpu;
+		const auto pre_data          = entry.last.data;
+		const auto pre_metadata      = entry.last.metadata;
+		const auto pre_global_cpu    = RegionManager::CpuDirtyEpoch();
+		const auto pre_last_cpu      = CpuEpochOf(entry.last);
+		GuestRange pre_img_data {};
+		GuestRange pre_img_meta {};
+		uint64_t   pre_img_cpu       = 0;
+		bool       have_pre_img      = false;
+		if (element.image) {
+			if (const auto* pre_img = textures.m_slot_images.try_get(element.image);
+			    pre_img != nullptr && pre_img->serial == element.serial) {
+				have_pre_img = true;
+				pre_img_data = pre_img->info.data;
+				pre_img_meta = pre_img->info.metadata.range;
+				if (pre_img_data != pre_data) {
+					pre_img_cpu += buffers.CpuDirtyEpoch(pre_img_data.address, pre_img_data.size);
+				}
+				if (pre_img_meta.size != 0 && pre_img_meta != pre_metadata) {
+					pre_img_cpu += buffers.CpuDirtyEpoch(pre_img_meta.address, pre_img_meta.size);
+				}
+			}
+		}
 		auto       pre_image_epoch   = textures.ImageSetEpoch();
 		auto       pre_mapping_epoch = m_context.MappingEpoch();
 		auto       pre_backing_epoch = LibKernel::Memory::BackingEpoch();
@@ -3217,24 +3451,39 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		bool       resolved          = false;
 		if (retry(entry.last, &entry, &settled, &epoch_cache, &watched, &resolved)) return true;
 		if (resolved) {
-			auto post   = StampDcc(entry);
 			entry.stamp = {};
-			if (stamp.valid && post.valid && post.frame == m_frame && post.image == stamp.image &&
-			    post.hot_pages == stamp.hot_pages && post.hot == stamp.hot && post.cpu == pre_cpu &&
-			    entry.last.data == pre_data && entry.last.metadata == pre_metadata &&
-			    textures.ImageSetEpoch() == pre_image_epoch &&
-			    post.aliased == stamp.aliased && post.alias_count == stamp.alias_count &&
-			    std::ranges::equal(std::span(post.aliases.data(), post.alias_count),
-			                       std::span(stamp.aliases.data(), stamp.alias_count),
-			                       [](const DccStampAlias& a, const DccStampAlias& b) {
-				                       return a.id == b.id && a.serial == b.serial;
-			                       })) {
-				post.clears = pre_clear_epoch;
-				post.metas  = pre_meta_epoch;
-				post.gpu    = pre_gpu_epoch;
-				entry.stamp = post;
+			if (entry.last.data == pre_data && entry.last.metadata == pre_metadata &&
+			    textures.ImageSetEpoch() == pre_image_epoch && m_context.MappingEpoch() == pre_mapping_epoch &&
+			    LibKernel::Memory::BackingEpoch() == pre_backing_epoch) {
+				auto       post        = StampDcc(entry);
+				const bool last_cpu_ok = CpuEpochOf(entry.last) == pre_last_cpu;
+				bool       img_cpu_ok  = true;
+				if (post.aliased) {
+					img_cpu_ok = have_pre_img && post.image_data == pre_img_data &&
+					             post.image_meta.range == pre_img_meta;
+					if (img_cpu_ok) {
+						uint64_t post_img_cpu = 0;
+						if (post.image_data != entry.last.data) {
+							post_img_cpu += buffers.CpuDirtyEpoch(post.image_data.address, post.image_data.size);
+						}
+						if (post.image_meta.range.size != 0 && post.image_meta.range != entry.last.metadata) {
+							post_img_cpu +=
+							    buffers.CpuDirtyEpoch(post.image_meta.range.address, post.image_meta.range.size);
+						}
+						img_cpu_ok = post_img_cpu == pre_img_cpu;
+					}
+				}
+				const bool cpu_ok = last_cpu_ok && img_cpu_ok &&
+				                    (post.alias_count == 0 || RegionManager::CpuDirtyEpoch() == pre_global_cpu);
+				if (post.valid && post.frame == m_frame && post.hot_pages == pre_has_hot &&
+				    post.hot == pre_hot_gen && cpu_ok) {
+					post.clears = pre_clear_epoch;
+					post.metas  = pre_meta_epoch;
+					post.gpu    = pre_gpu_epoch;
+					entry.stamp = post;
+				}
 			}
-			if (!m_verify_discovery) {
+			if (!m_verify_discovery && entry.last.sole_image) {
 				pre_image_epoch   = textures.ImageSetEpoch();
 				pre_mapping_epoch = m_context.MappingEpoch();
 				pre_backing_epoch = LibKernel::Memory::BackingEpoch();
@@ -3254,7 +3503,17 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				}
 			}
 		} else {
-			entry.stamp = stamp;
+			entry.stamp = {};
+			auto post   = StampDcc(entry);
+			if (post.valid && post.frame == m_frame && post.hot_pages == pre_has_hot &&
+			    post.hot == pre_hot_gen && entry.last.data == pre_data &&
+			    entry.last.metadata == pre_metadata && post.cpu == pre_last_cpu &&
+			    textures.ImageSetEpoch() == pre_image_epoch) {
+				post.clears = pre_clear_epoch;
+				post.metas  = pre_meta_epoch;
+				post.gpu    = pre_gpu_epoch;
+				entry.stamp = post;
+			}
 		}
 		if (settled && !m_verify_discovery) {
 			const auto image_epoch   = textures.ImageSetEpoch();

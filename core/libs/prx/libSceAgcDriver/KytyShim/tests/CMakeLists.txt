@@ -1449,6 +1449,10 @@ if(NOT ANYPS5_KYTY_DLL)
     set_tests_properties(kyty_shim_image_heap_dcc_epoch PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_dcc_epoch: ok"
             FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_dcc_active_stamping COMMAND kyty_shim_descriptor_tables_tests heap-dcc-active-stamping)
+    set_tests_properties(kyty_shim_image_heap_dcc_active_stamping PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_dcc_active_stamping: ok"
+            FAIL_REGULAR_EXPRESSION "FAILED")
     add_test(NAME kyty_shim_image_heap_slot_barriers COMMAND kyty_shim_descriptor_tables_tests heap-slot-barriers)
     set_tests_properties(kyty_shim_image_heap_slot_barriers PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_slot_barriers: ok"
