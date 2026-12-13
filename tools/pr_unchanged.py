@@ -31,6 +31,10 @@ query($owner: String!, $name: String!, $base: String!, $baseRef: String!, $after
 """
 
 
+class MainChanged(ValueError):
+    pass
+
+
 def comment(base, target="main"):
     return (f"{MARKER}\nMerging this pull request would not change `{target}`: GitHub's test merge of it into `{target}` at {base[:10]} "
             f"has the same files as that commit, and no file it touches has changed in `{target}` since, including its mode and type. Its changes look merged already, "
@@ -81,6 +85,7 @@ def fetch(repo, base="main"):
     owner, name = repo.split("/", 1)
     prs, after, main = [], None, None
     seen = set()
+    numbers = set()
     while True:
         variables = {"owner": owner, "name": name, "base": base, "baseRef": f"refs/heads/{base}", "size": PAGE_SIZE}
         if after:
@@ -89,12 +94,22 @@ def fetch(repo, base="main"):
         ref = data.get("ref")
         if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict) or not ref["target"].get("oid"):
             raise ValueError(f"base branch {base} not found")
-        main = main or ref["target"]["oid"]
+        page_main = ref["target"]["oid"]
+        if main is not None and page_main != main:
+            raise MainChanged(f"{base} changed while reading open pull requests")
+        main = page_main
         connection = data["pullRequests"]
-        prs += [candidate(node) for node in listed(connection)]
-        if not connection["pageInfo"]["hasNextPage"]:
+        more = connection["pageInfo"]["hasNextPage"]
+        if more:
+            after = pagination_cursor(connection, seen, "open pull request")
+        for node in listed(connection):
+            pr = candidate(node)
+            if pr["number"] in numbers:
+                raise ValueError(f"open pull request #{pr['number']} appeared more than once")
+            numbers.add(pr["number"])
+            prs.append(pr)
+        if not more:
             return main, prs
-        after = pagination_cursor(connection, seen, "open pull request")
 
 
 def touched(repo, number):
@@ -154,7 +169,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         repo = pr_labels.repository()
-        head, prs = fetch(repo) if args.base == "main" else fetch(repo, args.base)
+        for attempt in range(2):
+            try:
+                head, prs = fetch(repo) if args.base == "main" else fetch(repo, args.base)
+                break
+            except MainChanged as error:
+                if attempt:
+                    raise
+                print(f"{error}; retrying once", file=sys.stderr)
     except subprocess.CalledProcessError as error:
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, KeyError, TypeError, RecursionError) as error:
@@ -168,11 +190,14 @@ def main(argv=None):
                 if not args.dry_run:
                     pr_labels.gh("pr", "edit", str(pr["number"]), "-R", repo, "--add-label" if hit else "--remove-label", LABEL)
                     time.sleep(WRITE_PAUSE)
-            if hit and not args.dry_run and not commented(repo, pr["number"]):
-                text = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
-                pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={text}")
-                print(f"commented on #{pr['number']}")
-                time.sleep(WRITE_PAUSE)
+            if hit and not commented(repo, pr["number"]):
+                if args.dry_run:
+                    print(f"would comment on #{pr['number']}")
+                else:
+                    text = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
+                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={text}")
+                    print(f"commented on #{pr['number']}")
+                    time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:
             failed.append(pr["number"])
             print(f"cannot check #{pr['number']}: {(error.stderr or '').strip()}", file=sys.stderr)

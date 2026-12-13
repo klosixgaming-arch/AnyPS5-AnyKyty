@@ -110,6 +110,10 @@ def check_of(node):
             "conclusion": str(node.get("conclusion") or "").lower() or None}
 
 
+class HeadChanged(ValueError):
+    pass
+
+
 def pull(node):
     if not isinstance(node, dict) or type(node.get("number")) is not int or node["number"] < 1:
         raise ValueError("expected a positive pull request number")
@@ -118,7 +122,7 @@ def pull(node):
     commits = listed(node.get("commits"))
     commit = commits[0]["commit"] if commits else {}
     if commits and "headRefOid" in node and commit.get("oid") != node["headRefOid"]:
-        raise ValueError(f"#{node['number']}: head commit changed while reading checks")
+        raise HeadChanged(f"#{node['number']}: head commit changed while reading checks")
     rollup = commit.get("statusCheckRollup")
     contexts = (rollup or {}).get("contexts") or {}
     author = (node.get("author") or {}).get("login") or "ghost"
@@ -237,11 +241,19 @@ def fetch(repo, base="main"):
                 "-f", f"base={base}", "-F", f"size={PAGE_SIZE}"]
         if after:
             args += ["-f", f"after={after}"]
-        page = json.loads(pr_labels.gh(*args))
-        if page.get("errors"):
-            raise ValueError(str(page["errors"])[:300])
-        connection = page["data"]["repository"]["pullRequests"]
-        prs += [pull(node) for node in listed(connection)]
+        for attempt in range(3):
+            page = json.loads(pr_labels.gh(*args))
+            if page.get("errors"):
+                raise ValueError(str(page["errors"])[:300])
+            connection = page["data"]["repository"]["pullRequests"]
+            try:
+                entries = [pull(node) for node in listed(connection)]
+            except HeadChanged:
+                if attempt == 2:
+                    raise
+            else:
+                prs.extend(entries)
+                break
         if not connection["pageInfo"]["hasNextPage"]:
             return unique_pulls(prs)
         after = pagination_cursor(connection, seen, "open pull request")
@@ -340,6 +352,8 @@ def main(argv=None):
     parser.add_argument("--issue", type=int, help="issue whose body lists the queue")
     parser.add_argument("--base", default="main", help="target base branch to query (default: main)")
     args = parser.parse_args(argv)
+    if args.issue is not None and args.issue < 1:
+        parser.error("--issue must be positive")
     if args.explain is not None and args.author is not None:
         parser.error("--explain and --author cannot be combined")
     try:
