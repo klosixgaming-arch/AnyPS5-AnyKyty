@@ -24,30 +24,6 @@ target_sources(libSceIcu PRIVATE LocaleAliases.cpp)
 target_sources(libSceIcu PRIVATE ResourceCount.cpp)
 
 if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(guest_icu_locale_byte_sink guest_icu_locale_byte_sink_data PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-
-    if(WIN32)
-        set_tests_properties(guest_icu_locale_tag_sink PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-
-    if(WIN32)
-        set_tests_properties(guest_icu_locale_instance PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-endif()
-
-if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(guest_icu_known_canonicalized PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-endif()
-
-if(BUILD_TESTING)
     add_test_executable(guest_icu_resource_count_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ResourceCount.cpp)
     target_include_directories(guest_icu_resource_count_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_resource_count_tests PRIVATE libSceIcu libc)
@@ -69,10 +45,6 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_rtti_class_ids PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_rtti_class_ids PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-    if(WIN32)
-        set_tests_properties(guest_icu_string_piece PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -334,13 +306,6 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(guest_icu_converter_callback_write_uchars PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-endif()
-
-if(BUILD_TESTING)
     add_test_executable(guest_icu_utf16_search_tests ${LIBS_INCLUDE_DIR}/tests/GuestIcuSearch.cpp)
     target_include_directories(guest_icu_utf16_search_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_utf16_search_tests PRIVATE libSceIcu libc libkernel icu_common)
@@ -500,13 +465,6 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(guest_icu_app_data PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-endif()
-
-if(BUILD_TESTING)
     add_test_executable(guest_icu_utf_conversions_tests ${LIBS_INCLUDE_DIR}/tests/GuestIcuUtfConversions.cpp)
     target_include_directories(guest_icu_utf_conversions_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_utf_conversions_tests PRIVATE libSceIcu libc)
@@ -561,13 +519,6 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_comparisons PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_comparisons PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-endif()
-
-if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(guest_icu_invariant PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -685,17 +636,6 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_code_point_trie PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_code_point_trie PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-    if(WIN32)
-        set_tests_properties(guest_icu_uchars_trie_builder_object PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-endif()
-
-if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(guest_icu_utrie2 PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -901,10 +841,6 @@ if(BUILD_TESTING)
         set_tests_properties(guest_icu_converter_file_separator PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
-    if(WIN32)
-        set_tests_properties(guest_icu_converter_standards PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
     add_test_executable(guest_icu_copy_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Copy.cpp)
     target_include_directories(guest_icu_copy_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_copy_tests PRIVATE libSceIcu)
@@ -1049,26 +985,6 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_recovered_signatures PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_recovered_signatures PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-    if(WIN32)
-        set_tests_properties(guest_icu_formatted_value_behavior PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-    if(WIN32)
-        set_tests_properties(guest_icu_number_format_behavior PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-    if(WIN32)
-        set_tests_properties(guest_icu_plural_rules_behavior PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-    if(WIN32)
-        set_tests_properties(guest_icu_relative_date_time_formatter_behavior PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-    if(WIN32)
-        set_tests_properties(guest_icu_locale_display_names_behavior guest_icu_locale_display_names_behavior_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -1432,13 +1348,6 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_class_ids PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_class_ids PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
-    endif()
-endif()
-
-if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(guest_icu_unicode_set_span PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()

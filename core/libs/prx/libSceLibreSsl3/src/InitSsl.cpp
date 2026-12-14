@@ -65,6 +65,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -76,7 +77,8 @@ constexpr std::uint64_t LoadConfig = 0x2;
 constexpr std::uint64_t IgnoreMissingFile = 0x10;
 constexpr std::uint64_t DefaultSection = 0x20;
 constexpr int NoClose = 0;
-std::once_flag configured;
+std::mutex configurationMutex;
+std::atomic<bool> configured{false};
 
 int APS5_VABI PrintError(const char* text, std::size_t length, void* bio) {
     return BIO_write_nid_postfix(static_cast<LibreSsl::Bio*>(bio), text, static_cast<int>(length));
@@ -98,7 +100,10 @@ void LoadConfiguration() {
 }
 
 extern "C" int APS5_VABI OPENSSL_init_ssl_nid_postfix(std::uint64_t options, const void*) {
-    if (options & NoLoadConfig) std::call_once(configured, [] {});
-    if (options & LoadConfig) std::call_once(configured, LoadConfiguration);
+    if ((options & (NoLoadConfig | LoadConfig)) == 0 || configured.load(std::memory_order_acquire)) return 1;
+    std::lock_guard<std::mutex> lock(configurationMutex);
+    if (configured.load(std::memory_order_relaxed)) return 1;
+    if ((options & NoLoadConfig) == 0 && (options & LoadConfig) != 0) LoadConfiguration();
+    configured.store(true, std::memory_order_release);
     return 1;
 }

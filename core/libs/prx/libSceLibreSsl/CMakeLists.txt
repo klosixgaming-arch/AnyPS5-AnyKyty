@@ -127,10 +127,6 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
     endif()
 
-    if(WIN32)
-        set_tests_properties(guest_libressl_rsa_pss_evp PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
-    endif()
 
     add_test_executable(guest_libressl_digest_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibreSslDigest.cpp)
     target_include_directories(guest_libressl_digest_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -959,16 +955,4 @@ if(BUILD_TESTING)
 endif()
 
 
-if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(guest_libressl_ssl_ctx_groups PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
-    endif()
-endif()
 
-if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(guest_libressl_hostwrite_guards PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
-    endif()
-endif()

@@ -374,13 +374,6 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-if(BUILD_TESTING)
-    if(WIN32)
-        set_tests_properties(jsc_wtf_log_always jsc_wtf_log_always_stderr PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJsc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-    endif()
-endif()
-
 target_sources(libSceJsc PRIVATE src/WtfLogger.cpp)
 if(BUILD_TESTING)
     add_test_executable(jsc_wtf_logger_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/WtfLogger.cpp)

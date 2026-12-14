@@ -509,9 +509,24 @@ int APS5_VABI SSL_CTX_use_certificate_file_nid_postfix(LibreSslCtx* ctx, const c
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI SSL_CTX_set1_groups_list_nid_postfix(LibreSslCtx*, const char*) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI SSL_CTX_set_alpn_protos_nid_postfix(LibreSslCtx*, const unsigned char*, unsigned int) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 void APS5_VABI SSL_SESSION_free_nid_postfix(void* session) {
     if (session == nullptr) return;
     NotImplemented_nid_no_patch(__func__);
+}
+
+void* APS5_VABI SSL_get0_param_nid_postfix(const LibreSslSsl*) {
+    NotImplemented_nid_no_patch(__func__);
+    return nullptr;
 }
 
 void* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
@@ -531,11 +546,25 @@ LibreSslX509* APS5_VABI SSL_get_peer_certificate_nid_postfix(const LibreSslSsl* 
     NotImplemented_nid_no_patch(__func__);
 }
 
+const char* APS5_VABI SSL_get_servername_nid_postfix(const LibreSslSsl*, int) {
+    NotImplemented_nid_no_patch(__func__);
+    return nullptr;
+}
+
 int APS5_VABI SSL_library_init_nid_postfix(void) {
     return 1;
 }
 
 void APS5_VABI SSL_load_error_strings_nid_postfix(void) {}
+
+LibreSslCtx* APS5_VABI SSL_set_SSL_CTX_nid_postfix(LibreSslSsl*, LibreSslCtx*) {
+    NotImplemented_nid_no_patch(__func__);
+    return nullptr;
+}
+
+void APS5_VABI SSL_set_bio_nid_postfix(LibreSslSsl*, void*, void*) {
+    NotImplemented_nid_no_patch(__func__);
+}
 
 int APS5_VABI SSL_set_session_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
