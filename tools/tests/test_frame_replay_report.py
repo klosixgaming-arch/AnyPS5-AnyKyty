@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import frame_replay_compare as compare
 import frame_replay_report as report
 import frame_replay_sweep as sweep
 
@@ -586,7 +587,7 @@ class FrameReplaySweepTests(unittest.TestCase):
     def bundle(self, name, *, capture=b"same capture", baseline_environment=None,
                baseline_executable=b"replay executable", candidate_exit=0, missing_candidate=False,
                repeat=None, trials=1, baseline_native=None, candidate_native=None,
-               baseline_exit=0, candidate_host=None):
+               baseline_exit=0, candidate_host=None, kyty_title_id=None):
         root = self.root / name
         metadata = {"magic": "aps5-frame-capture 1", "frames": 3, "unreadable_bytes": 0,
                     "host_only_sample_bytes": 0, "warnings": []}
@@ -608,6 +609,8 @@ class FrameReplaySweepTests(unittest.TestCase):
                            "candidate": {**arm, "environment": {"APS5_TEST_SETTING": "private setting value"}}}}
         if repeat is not None:
             recipe["repeat"] = repeat
+        if kyty_title_id is not None:
+            recipe["kyty_title_id"] = kyty_title_id
         runs = []
         for iteration in range(1, trials + 1):
             for arm_name in ("baseline", "candidate"):
@@ -617,6 +620,10 @@ class FrameReplaySweepTests(unittest.TestCase):
                 runs.append({"arm": arm_name, "phase": "trial", "iteration": iteration, "path": relative})
                 run = root / relative
                 run.mkdir(parents=True)
+                if kyty_title_id is not None:
+                    metadata = run / "app0" / "sce_sys" / "param.json"
+                    metadata.parent.mkdir(parents=True)
+                    metadata.write_bytes(compare._kyty_title_metadata(kyty_title_id))
                 native = baseline_native if arm_name == "baseline" else candidate_native
                 stderr = candidate_host if arm_name == "candidate" and candidate_host is not None else HOST
                 code = baseline_exit if arm_name == "baseline" else candidate_exit
@@ -744,6 +751,30 @@ class FrameReplaySweepTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(result.stdout, "")
+
+    def test_rejects_mismatched_kyty_title_id(self):
+        plain = self.bundle("plain")
+        alpha = self.bundle("alpha", kyty_title_id="TEST_ALPHA")
+        beta = self.bundle("beta", kyty_title_id="TEST_BETA")
+        for label, first, second in (
+            ("absent-vs-present", plain, alpha),
+            ("present-vs-absent", alpha, plain),
+            ("different-ids", alpha, beta),
+        ):
+            with self.subTest(pair=label):
+                result = self.sweep(("First", first), ("Second", second))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("Second: staged baseline or baseline settings differ", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_accepts_matching_kyty_title_recipes(self):
+        first = self.bundle("first", kyty_title_id="TEST_ALPHA")
+        second = self.bundle("second", kyty_title_id="TEST_ALPHA")
+        result = self.sweep(("First", first), ("Second", second))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("The cases share the same staged capture and baseline recipe", result.stdout)
+        self.assertEqual(result.stdout.count("| healthy (1) | complete |"), 2)
+        self.assertNotIn("evidence issues", result.stdout)
 
     def test_refuses_tampered_evidence(self):
         first = self.bundle("first")
