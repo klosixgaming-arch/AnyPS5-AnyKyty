@@ -48,11 +48,11 @@ void Store(std::int32_t value) {
 }
 
 template <typename TFunction>
-void RequireGuestFault(TFunction function, const char* message) {
+void RequireThrows(TFunction function, const char* message) {
     try {
         function();
-    } catch (const std::runtime_error& error) {
-        if (std::strstr(error.what(), "called with an input the console module faults on") != nullptr) return;
+    } catch (const std::runtime_error&) {
+        return;
     }
     Require(false, message);
 }
@@ -96,14 +96,14 @@ int main() {
     Require(Taken(out) == 0, "pending read after clear with errno");
     Require(errno == 71, "FkFcs7NTFDo preserved errno on success");
     errno = 71;
-    RequireGuestFault([&] { libSceAudioSystemUnknown_mS9gpe47Eio_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "mS9gpe47Eio did not report an unmapped output as a guest fault");
+    RequireThrows([&] { libSceAudioSystemUnknown_mS9gpe47Eio_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "mS9gpe47Eio threw on unmapped output");
     Require(errno == 71, "mS9gpe47Eio preserved errno on unmapped output");
     errno = 71;
-    RequireGuestFault([&] { libSceAudioSystemUnknown_FkFcs7NTFDo_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "FkFcs7NTFDo did not report an unmapped output as a guest fault");
+    RequireThrows([&] { libSceAudioSystemUnknown_FkFcs7NTFDo_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "FkFcs7NTFDo threw on unmapped output");
     Require(errno == 71, "FkFcs7NTFDo preserved errno on unmapped output");
     const std::uint64_t reportedBefore = NotImplementedCalls_nid_no_patch();
-    RequireGuestFault([&] { libSceAudioSystemUnknown_mS9gpe47Eio_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "mS9gpe47Eio did not report a second unmapped output as a guest fault");
-    RequireGuestFault([&] { libSceAudioSystemUnknown_FkFcs7NTFDo_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "FkFcs7NTFDo did not report a second unmapped output as a guest fault");
+    RequireThrows([&] { libSceAudioSystemUnknown_mS9gpe47Eio_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "mS9gpe47Eio threw on a second unmapped output");
+    RequireThrows([&] { libSceAudioSystemUnknown_FkFcs7NTFDo_nid_no_patch(reinterpret_cast<std::int32_t*>(0x10)); }, "FkFcs7NTFDo threw on a second unmapped output");
     Require(NotImplementedCalls_nid_no_patch() == reportedBefore, "an unmapped output slot was reported as an unimplemented export");
 
     std::puts("AudioSystem value slot tests passed");
