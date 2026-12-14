@@ -1,30 +1,36 @@
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
 extern "C" {
 
-int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI SSL_CTX_set0_chain_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI SSL_set_accept_state_nid_postfix() {
+std::int64_t APS5_VABI tls_read_nid_postfix(TlsContext* context, void* buffer, std::size_t length) {
+    (void)context;
+    (void)buffer;
+    (void)length;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI tls_read_nid_postfix() {
+std::int64_t APS5_VABI tls_write_nid_postfix(TlsContext* context, const void* buffer, std::size_t length) {
+    (void)context;
+    (void)buffer;
+    (void)length;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI tls_write_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI EC_POINT_get_affine_coordinates_GFp_nid_postfix() {
+int APS5_VABI EC_POINT_get_affine_coordinates_GFp_nid_postfix(
+    const EcGroup* group, const EcPoint* point, LibreSsl3Bignum* x, LibreSsl3Bignum* y, void* context) {
+    (void)group;
+    (void)point;
+    (void)x;
+    (void)y;
+    (void)context;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -32,11 +38,8 @@ int APS5_VABI X509_NAME_add_entry_by_txt_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI tls_handshake_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI X509_set_pubkey_nid_postfix() {
+int APS5_VABI tls_handshake_nid_postfix(TlsContext* context) {
+    (void)context;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -44,7 +47,13 @@ int APS5_VABI tls_accept_socket_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI EC_POINT_set_affine_coordinates_GFp_nid_postfix() {
+int APS5_VABI EC_POINT_set_affine_coordinates_GFp_nid_postfix(
+    const EcGroup* group, EcPoint* point, const LibreSsl3Bignum* x, const LibreSsl3Bignum* y, void* context) {
+    (void)group;
+    (void)point;
+    (void)x;
+    (void)y;
+    (void)context;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -54,7 +63,9 @@ int APS5_VABI SSL_CTX_set_max_early_data_nid_postfix(void* ctx, std::uint32_t ma
     return 1;
 }
 
-int APS5_VABI i2d_PUBKEY_nid_postfix() {
+int APS5_VABI i2d_PUBKEY_nid_postfix(LibreSsl3EvpPkey* pkey, unsigned char** out) {
+    (void)pkey;
+    (void)out;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -63,22 +74,10 @@ void APS5_VABI SSL_set_quic_use_legacy_codepoint_nid_postfix(void* ssl, int useL
     (void)useLegacy;
 }
 
-int APS5_VABI RSAPublicKey_dup_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI X509_print_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI Unknown_PBYz0kpXwg8_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("PBYz0kpXwg8", Unknown_PBYz0kpXwg8_nid_no_patch);
-
-int APS5_VABI X509_new_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI SSL_get_peer_quic_transport_params_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -88,7 +87,10 @@ int APS5_VABI X509_set_issuer_name_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI tls_connect_socket_nid_postfix() {
+int APS5_VABI tls_connect_socket_nid_postfix(TlsContext* context, int socket, const char* servername) {
+    (void)context;
+    (void)socket;
+    (void)servername;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -101,28 +103,11 @@ void APS5_VABI EC_POINT_clear_free_nid_postfix(EcPoint* point) {
     EC_POINT_free_nid_postfix(point);
 }
 
-int APS5_VABI ECDSA_do_sign_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-
 int APS5_VABI SSL_provide_quic_data_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ECDSA_do_verify_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI X509_add1_ext_i2d_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI EC_POINT_dup_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI d2i_ASN1_SEQUENCE_ANY_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -131,22 +116,17 @@ void APS5_VABI SSL_CTX_set_post_handshake_auth_nid_postfix(void* ctx, int value)
     (void)value;
 }
 
-int APS5_VABI OBJ_obj2txt_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI SSL_set_quic_transport_params_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI SSL_is_quic_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI EVP_MD_block_size_nid_postfix(const void* md) {
     if (!md) return -1;
-    if (md == EVP_sha1_nid_postfix() || md == EVP_sha224_nid_postfix()) return static_cast<const LibreSsl3::DigestMethod*>(md)->blockSize;
-    return static_cast<const EvpMd*>(md)->blockSize;
+    const std::size_t offset = md == EVP_sha1_nid_postfix() || md == EVP_sha224_nid_postfix()
+        ? offsetof(LibreSsl3::DigestMethod, blockSize)
+        : offsetof(EvpMd, blockSize);
+    std::int32_t blockSize = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&blockSize, static_cast<const std::byte*>(md) + offset, sizeof(blockSize));
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return blockSize;
 }
 
 }

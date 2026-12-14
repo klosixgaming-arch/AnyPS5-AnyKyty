@@ -127,6 +127,11 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
     endif()
 
+    if(WIN32)
+        set_tests_properties(guest_libressl_rsa_pss_evp PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
+    endif()
+
     add_test_executable(guest_libressl_digest_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibreSslDigest.cpp)
     target_include_directories(guest_libressl_digest_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libressl_digest_tests PRIVATE libSceLibreSsl libc)
@@ -813,6 +818,10 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_libressl_ssl_lifecycle_tests)
     add_test(NAME guest_libressl_ssl_lifecycle COMMAND guest_libressl_ssl_lifecycle_tests)
     set_tests_properties(guest_libressl_ssl_lifecycle PROPERTIES TIMEOUT 30)
+    if(UNIX AND NOT APPLE)
+        add_test(NAME guest_libressl_ssl_lifecycle_maps_scan COMMAND guest_libressl_ssl_lifecycle_tests)
+        set_tests_properties(guest_libressl_ssl_lifecycle_maps_scan PROPERTIES TIMEOUT 30 ENVIRONMENT "APS5_NO_PROCMAP_QUERY=1")
+    endif()
     if(WIN32)
         set_tests_properties(guest_libressl_ssl_lifecycle PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
@@ -921,6 +930,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/X509PrintEx.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl_x509_print_ex_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibreSslX509PrintEx.cpp)
+    target_include_directories(guest_libressl_x509_print_ex_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl_x509_print_ex_tests PRIVATE libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl_x509_print_ex_tests)
+    add_test(NAME guest_libressl_x509_print_ex COMMAND guest_libressl_x509_print_ex_tests)
+    set_tests_properties(guest_libressl_x509_print_ex PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_libressl_x509_print_ex PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_test_executable(guest_libressl_x509_name_print_ex_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/X509NamePrintEx.cpp)
     target_include_directories(guest_libressl_x509_name_print_ex_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -930,6 +954,21 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl_x509_name_print_ex PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_libressl_x509_name_print_ex PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
+    endif()
+endif()
+
+
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl_ssl_ctx_groups PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl_hostwrite_guards PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
     endif()
 endif()

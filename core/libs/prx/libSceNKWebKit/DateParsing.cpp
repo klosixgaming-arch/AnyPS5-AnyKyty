@@ -77,7 +77,6 @@
 #include "prx/libc/include/Api.hpp"
 
 #include <cmath>
-#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>

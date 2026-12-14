@@ -69,6 +69,8 @@ if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(libSceLibreSsl3 PRIVATE LINKER:--exclude-libs,ALL)
 endif()
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/X509VerifyParam.cpp)
+
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/EvpCipherCtxFlags.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/BignumDivide.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Aes.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/X509Algor.cpp)
@@ -111,9 +113,10 @@ endif()
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/PkeyGetters.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/PkeyLifecycle.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibTls.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Time.cpp)
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/EcPoint.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/DigestNames.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Objects.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/X509Accessors.cpp)
-target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Hkdf.cpp)
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Hkdf.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/HkdfPkey.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/EcdsaSig.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/RsaCrypto.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/PkeyContext.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/EcKey.cpp)
@@ -134,7 +137,15 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_x509_extension_accessors PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Asn1Values.cpp)
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Asn1SequenceAny.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ErrorStringLoaders.cpp)
 
 if(BUILD_TESTING)
@@ -152,6 +163,7 @@ endif()
 
 
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Sha512_256.cpp)
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ExtraDigests.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Ecdsa.cpp)
 
 if(BUILD_TESTING)
@@ -190,7 +202,7 @@ if(BUILD_TESTING)
 
     add_test_executable(guest_libressl3_object_header_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ObjectHeader.cpp)
     target_include_directories(guest_libressl3_object_header_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_libressl3_object_header_tests PRIVATE libSceLibreSsl3 libSceLibreSsl)
+    target_link_libraries(guest_libressl3_object_header_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
     configure_windows_unwind(guest_libressl3_object_header_tests)
     add_test(NAME guest_libressl3_object_header COMMAND guest_libressl3_object_header_tests)
     set_tests_properties(guest_libressl3_object_header PROPERTIES TIMEOUT 20)
@@ -385,6 +397,10 @@ if(BUILD_TESTING)
         set_tests_properties(guest_libressl3_aes_wrap PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
+    if(WIN32)
+        set_tests_properties(guest_libressl3_asn1_sequence_any PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
     add_test_executable(guest_libressl3_ecdsa_sig_lifetime_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/EcdsaSigLifetime.cpp)
     target_include_directories(guest_libressl3_ecdsa_sig_lifetime_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libressl3_ecdsa_sig_lifetime_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
@@ -475,6 +491,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_libressl3_chacha PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
+    add_test_executable(guest_libressl3_wycheproof_chacha_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/WycheproofChaCha.cpp)
+    target_include_directories(guest_libressl3_wycheproof_chacha_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_wycheproof_chacha_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_wycheproof_chacha_tests)
+    add_test(NAME guest_libressl3_wycheproof_chacha COMMAND guest_libressl3_wycheproof_chacha_tests)
+    set_tests_properties(guest_libressl3_wycheproof_chacha PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_wycheproof_chacha PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
     add_test_executable(guest_libressl3_aes_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Aes.cpp)
     target_include_directories(guest_libressl3_aes_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libressl3_aes_tests PRIVATE libSceLibreSsl3 libSceLibreSsl)
@@ -509,7 +535,7 @@ if(BUILD_TESTING)
     endif()
     add_test_executable(guest_libressl3_evp_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibreSsl3Evp.cpp)
     target_include_directories(guest_libressl3_evp_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_libressl3_evp_tests PRIVATE libSceLibreSsl3 libc)
+    target_link_libraries(guest_libressl3_evp_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
     configure_windows_unwind(guest_libressl3_evp_tests)
     add_test(NAME guest_libressl3_evp COMMAND guest_libressl3_evp_tests)
     set_tests_properties(guest_libressl3_evp PROPERTIES TIMEOUT 20)
@@ -639,10 +665,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_bio_method PROPERTIES TIMEOUT 20)
     add_test_executable(guest_libressl3_init_ssl_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/InitSsl.cpp)
     target_include_directories(guest_libressl3_init_ssl_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_libressl3_init_ssl_tests PRIVATE libSceLibreSsl3)
+    target_link_libraries(guest_libressl3_init_ssl_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
     configure_windows_unwind(guest_libressl3_init_ssl_tests)
     add_test(NAME guest_libressl3_init_ssl COMMAND guest_libressl3_init_ssl_tests)
-    set_tests_properties(guest_libressl3_init_ssl PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_libressl3_init_ssl_load COMMAND guest_libressl3_init_ssl_tests load)
+    add_test(NAME guest_libressl3_init_ssl_missing COMMAND guest_libressl3_init_ssl_tests missing)
+    add_test(NAME guest_libressl3_init_ssl_failure COMMAND guest_libressl3_init_ssl_tests failure)
+    set_tests_properties(guest_libressl3_init_ssl guest_libressl3_init_ssl_load guest_libressl3_init_ssl_missing PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_libressl3_init_ssl_failure PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "Auto configuration failed[\r\n]+[0-9]+:error:"
+        FAIL_REGULAR_EXPRESSION "returned after a failed configuration")
     add_test_executable(guest_libressl3_x509_algor_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/X509Algor.cpp)
     target_include_directories(guest_libressl3_x509_algor_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libressl3_x509_algor_tests PRIVATE libSceLibreSsl3)
@@ -656,7 +688,7 @@ if(BUILD_TESTING)
     add_test(NAME guest_libressl3_time_new COMMAND guest_libressl3_time_new_tests)
     set_tests_properties(guest_libressl3_time_new PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_crypto_memcmp guest_libressl3_digest guest_libressl3_asn1 guest_libressl3_key_reference guest_libressl3_evp guest_libressl3_version guest_libressl3_x509_pubkey_param guest_libressl3_bignum_divide guest_libressl3_bio_fields guest_libressl3_bio_method guest_libressl3_init_ssl guest_libressl3_x509_algor guest_libressl3_time_new PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_crypto_memcmp guest_libressl3_digest guest_libressl3_asn1 guest_libressl3_key_reference guest_libressl3_evp guest_libressl3_version guest_libressl3_x509_pubkey_param guest_libressl3_bignum_divide guest_libressl3_bio_fields guest_libressl3_bio_method guest_libressl3_init_ssl guest_libressl3_init_ssl_load guest_libressl3_init_ssl_missing guest_libressl3_init_ssl_failure guest_libressl3_x509_algor guest_libressl3_time_new PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 
@@ -668,6 +700,11 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_asn1_string PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_libressl3_asn1_string PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+
+    if(WIN32)
+        set_tests_properties(guest_libressl3_asn1_type_free PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 
@@ -693,7 +730,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT WIN32)
         add_test_executable(libressl3_import_binding_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ImportBinding.cpp)
         add_dependencies(libressl3_import_binding_tests libs)
         target_link_libraries(libressl3_import_binding_tests PRIVATE ${CMAKE_DL_LIBS})
@@ -749,6 +786,13 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_signature_algorithms PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_libressl3_signature_algorithms PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ecdsa_do_sign PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 endif()
@@ -826,7 +870,7 @@ target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/PkeyAcces
 if(BUILD_TESTING)
     add_test_executable(guest_libressl3_pkey_accessors_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/PkeyAccessors.cpp)
     target_include_directories(guest_libressl3_pkey_accessors_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_libressl3_pkey_accessors_tests PRIVATE libSceLibreSsl3 libSceLibreSsl)
+    target_link_libraries(guest_libressl3_pkey_accessors_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
     configure_windows_unwind(guest_libressl3_pkey_accessors_tests)
     add_test(NAME guest_libressl3_pkey_accessors COMMAND guest_libressl3_pkey_accessors_tests)
     set_tests_properties(guest_libressl3_pkey_accessors PROPERTIES TIMEOUT 20)
@@ -846,6 +890,19 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_pkey_queries PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_libressl3_pkey_queries PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_ec_point_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/EcPoint.cpp)
+    target_include_directories(guest_libressl3_ec_point_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_ec_point_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_ec_point_tests)
+    add_test(NAME guest_libressl3_ec_point COMMAND guest_libressl3_ec_point_tests)
+    set_tests_properties(guest_libressl3_ec_point PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ec_point PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 endif()
@@ -924,6 +981,35 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/X509SetPubkey.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_x509_set_pubkey_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/X509SetPubkey.cpp)
+    target_include_directories(guest_libressl3_x509_set_pubkey_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_x509_set_pubkey_tests PRIVATE libSceLibreSsl3 libc)
+    configure_windows_unwind(guest_libressl3_x509_set_pubkey_tests)
+    add_test(NAME guest_libressl3_x509_set_pubkey COMMAND guest_libressl3_x509_set_pubkey_tests)
+    set_tests_properties(guest_libressl3_x509_set_pubkey PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_x509_set_pubkey PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/X509New.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_x509_new_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/X509New.cpp)
+    target_include_directories(guest_libressl3_x509_new_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_x509_new_tests PRIVATE libSceLibreSsl3 libc)
+    configure_windows_unwind(guest_libressl3_x509_new_tests)
+    add_test(NAME guest_libressl3_x509_new COMMAND guest_libressl3_x509_new_tests)
+    set_tests_properties(guest_libressl3_x509_new PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_x509_new PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_test_executable(guest_libressl3_pkcs7_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Pkcs7.cpp)
     target_include_directories(guest_libressl3_pkcs7_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -959,6 +1045,11 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 
+    if(WIN32)
+        set_tests_properties(guest_libressl3_hmac_pkey PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+
     add_test_executable(guest_libressl3_wycheproof_rsa_pss_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/WycheproofRsaPss.cpp)
     target_include_directories(guest_libressl3_wycheproof_rsa_pss_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libressl3_wycheproof_rsa_pss_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
@@ -967,6 +1058,32 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_wycheproof_rsa_pss PROPERTIES TIMEOUT 60)
     if(WIN32)
         set_tests_properties(guest_libressl3_wycheproof_rsa_pss PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_wycheproof_rsa_oaep_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/WycheproofRsaOaep.cpp)
+    target_include_directories(guest_libressl3_wycheproof_rsa_oaep_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_wycheproof_rsa_oaep_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_wycheproof_rsa_oaep_tests)
+    set(wycheproof_rsa_oaep_tests)
+    foreach(group
+            2048_sha256
+            2048_sha1
+            misc_1024_1536
+            misc_2048_2688
+            misc_3072_3104
+            misc_4032_4096
+            misc_8192_sha256
+            misc_8192_sha384
+            misc_8192_sha512)
+        add_test(NAME guest_libressl3_wycheproof_rsa_oaep_${group} COMMAND guest_libressl3_wycheproof_rsa_oaep_tests ${group})
+        list(APPEND wycheproof_rsa_oaep_tests guest_libressl3_wycheproof_rsa_oaep_${group})
+    endforeach()
+    set_tests_properties(${wycheproof_rsa_oaep_tests} PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(${wycheproof_rsa_oaep_tests} PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 endif()
@@ -1003,6 +1120,35 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/EcdsaDoVerify.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_ecdsa_do_verify_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/EcdsaDoVerify.cpp)
+    target_include_directories(guest_libressl3_ecdsa_do_verify_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_ecdsa_do_verify_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_ecdsa_do_verify_tests)
+    add_test(NAME guest_libressl3_ecdsa_do_verify COMMAND guest_libressl3_ecdsa_do_verify_tests)
+    set_tests_properties(guest_libressl3_ecdsa_do_verify PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ecdsa_do_verify PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/SslCtxAdd1ChainCert.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_ssl_ctx_add1_chain_cert_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/SslCtxAdd1ChainCert.cpp)
+    target_include_directories(guest_libressl3_ssl_ctx_add1_chain_cert_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_ssl_ctx_add1_chain_cert_tests PRIVATE libSceLibreSsl3 libc)
+    configure_windows_unwind(guest_libressl3_ssl_ctx_add1_chain_cert_tests)
+    add_test(NAME guest_libressl3_ssl_ctx_add1_chain_cert COMMAND guest_libressl3_ssl_ctx_add1_chain_cert_tests)
+    set_tests_properties(guest_libressl3_ssl_ctx_add1_chain_cert PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ssl_ctx_add1_chain_cert PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/KeyDer.cpp)
 
 if(BUILD_TESTING)
@@ -1011,6 +1157,10 @@ if(BUILD_TESTING)
     target_link_libraries(guest_libressl3_key_der_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc mbedcrypto)
     configure_windows_unwind(guest_libressl3_key_der_tests)
     add_test(NAME guest_libressl3_key_der COMMAND guest_libressl3_key_der_tests)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ec_named_curves PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
     set_tests_properties(guest_libressl3_key_der PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_libressl3_key_der PROPERTIES ENVIRONMENT_MODIFICATION
@@ -1047,6 +1197,13 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_rsa_x931 PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_libressl3_ec_group_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/EcGroup.cpp)
     target_include_directories(guest_libressl3_ec_group_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libressl3_ec_group_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
@@ -1057,6 +1214,11 @@ if(BUILD_TESTING)
         set_tests_properties(guest_libressl3_ec_group PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
+endif()
+
+target_link_libraries(libSceLibreSsl3 PRIVATE mbedtls mbedx509 libkernel)
+if(WIN32)
+    target_link_libraries(libSceLibreSsl3 PRIVATE bcrypt ws2_32)
 endif()
 
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/PemKeys.cpp)
@@ -1152,6 +1314,14 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_ssl_ctx_ciphersuites PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_libressl3_ssl_ctx_ciphersuites PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ssl_ctx_chain_certs PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 endif()
@@ -1259,6 +1429,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/X509Print.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_x509_print_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/X509Print.cpp)
+    target_include_directories(guest_libressl3_x509_print_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_x509_print_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_x509_print_tests)
+    add_test(NAME guest_libressl3_x509_print COMMAND guest_libressl3_x509_print_tests)
+    set_tests_properties(guest_libressl3_x509_print PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_x509_print PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/SslCtxDefaultVerifyPaths.cpp)
 
 if(BUILD_TESTING)
@@ -1298,6 +1483,109 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_regress_bn PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_libressl3_regress_bn PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/RsaPublicKeyDup.cpp)
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_rsa_public_key_dup_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/RsaPublicKeyDup.cpp)
+    target_include_directories(guest_libressl3_rsa_public_key_dup_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_rsa_public_key_dup_tests PRIVATE libSceLibreSsl3 libc)
+    configure_windows_unwind(guest_libressl3_rsa_public_key_dup_tests)
+    add_test(NAME guest_libressl3_rsa_public_key_dup COMMAND guest_libressl3_rsa_public_key_dup_tests)
+    set_tests_properties(guest_libressl3_rsa_public_key_dup PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_rsa_public_key_dup PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ObjObj2Txt.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_obj_obj2txt_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ObjObj2Txt.cpp)
+    target_include_directories(guest_libressl3_obj_obj2txt_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_obj_obj2txt_tests PRIVATE libSceLibreSsl3)
+    configure_windows_unwind(guest_libressl3_obj_obj2txt_tests)
+    add_test(NAME guest_libressl3_obj_obj2txt COMMAND guest_libressl3_obj_obj2txt_tests)
+    set_tests_properties(guest_libressl3_obj_obj2txt PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_obj_obj2txt PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_i2d_pubkey PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ec_point_affine PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ec_point_affine_output_probe PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ssl_get_wbio PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ssl_get_rbio PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+
+    add_test_executable(guest_libressl3_ssl_version_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/SslVersion.cpp)
+    target_include_directories(guest_libressl3_ssl_version_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_ssl_version_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_ssl_version_tests)
+    add_test(NAME guest_libressl3_ssl_version COMMAND guest_libressl3_ssl_version_tests)
+    set_tests_properties(guest_libressl3_ssl_version PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ssl_version PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_asn1_string_length_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Asn1StringLength.cpp)
+    target_include_directories(guest_libressl3_asn1_string_length_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_asn1_string_length_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_asn1_string_length_tests)
+    add_test(NAME guest_libressl3_asn1_string_length COMMAND guest_libressl3_asn1_string_length_tests)
+    set_tests_properties(guest_libressl3_asn1_string_length PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_asn1_string_length PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_evp_cipher_ctx_flags_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/EvpCipherCtxFlags.cpp)
+    target_include_directories(guest_libressl3_evp_cipher_ctx_flags_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_evp_cipher_ctx_flags_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_evp_cipher_ctx_flags_tests)
+    add_test(NAME guest_libressl3_evp_cipher_ctx_flags COMMAND guest_libressl3_evp_cipher_ctx_flags_tests)
+    set_tests_properties(guest_libressl3_evp_cipher_ctx_flags PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_evp_cipher_ctx_flags PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 endif()
