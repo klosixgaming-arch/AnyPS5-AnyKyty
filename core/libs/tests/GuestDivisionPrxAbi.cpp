@@ -2,6 +2,7 @@
 #include "tests/CommandLineArgument.hpp"
 #include <nid/NidCompute.hpp>
 #include <array>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
