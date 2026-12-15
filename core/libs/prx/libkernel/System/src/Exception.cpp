@@ -9,7 +9,10 @@
 #include "prx/libc/include/HostFault.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
+#include "prx/libkernel/System/include/RaiseHold.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include "prx/libkernel/System/include/FaultSignals.hpp"
+#include "prx/libkernel/System/include/GuestFpState.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
 #include "prx/libkernel/System/include/GuestFpState.hpp"
 #include <vector>
@@ -25,6 +28,7 @@
 #include <mutex>
 #include <stdexcept>
 #ifdef _WIN32
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <string_view>
 #include <windows.h>
 #else
@@ -186,16 +190,30 @@ bool FaultSignal(int signum) {
     return signum == SignalIllegal || signum == SignalFloatingPoint || signum == SignalBus || signum == SignalSegmentation;
 }
 
-void CallHandler(GuestExceptionHandler handler, int signum, GuestUcontext& ucontext, const Trap& trap = {}) {
+bool SiginfoFault(const Fault& fault) {
+    const bool delivered = fault.signum == SignalSegmentation || fault.signum == SignalBus || (fault.signum == SignalFloatingPoint && fault.trap.number == TrapDivide);
+    return delivered && SiginfoFaultHandlerInstalled(fault.signum);
+}
+
+std::int32_t SiginfoCode(int signum, const Trap& trap, std::int32_t hostCode) {
+    if (signum == SignalSegmentation) return hostCode != 0 ? hostCode : (trap.error & PageProtection) != 0 ? 2 : 1;
+    if (signum == SignalFloatingPoint && trap.number == TrapDivide) return 2;
+    return trap.number == TrapAlignment ? 1 : 3;
+}
+
+void CallHandler(GuestExceptionHandler handler, int signum, GuestUcontext& ucontext, const Trap& trap = {}, bool siginfo = false, std::int32_t hostCode = 0) {
     auto& m = ucontext.mcontext;
     m.trapno = trap.number;
     m.addr = trap.address;
     m.err = trap.error;
+    m.fpformat = FpFormatXmm;
+    m.ownedfp = FpOwnedFpu;
     const std::uint32_t mxcsrMask = FpWord(m, MxcsrMaskOffset);
     LogGuestExceptionContext(signum, m);
     {
         const GuestFpState::Scope guestFp;
-        handler(signum, &ucontext);
+        if (siginfo) RunSiginfoFaultHandler(signum, SiginfoCode(signum, trap, hostCode), trap.number == TrapPage ? trap.address : m.rip, trap.number, &ucontext);
+        else handler(signum, &ucontext);
     }
     SetFpWord(m, MxcsrOffset, FpWord(m, MxcsrOffset) & (mxcsrMask != 0 ? mxcsrMask : DefaultMxcsrMask));
     SetFpWord(m, MxcsrMaskOffset, mxcsrMask);
@@ -220,7 +238,7 @@ const bool SaveVectors = [] {
     return __builtin_cpu_supports("avx") != 0;
 }();
 
-void Deliver(GuestExceptionHandler handler, int signum, CONTEXT& context, const Trap& trap = {}) {
+void Deliver(GuestExceptionHandler handler, int signum, CONTEXT& context, const Trap& trap = {}, bool siginfo = false, std::int32_t hostCode = 0) {
     GuestUcontext ucontext{};
     auto& m = ucontext.mcontext;
     m.rdi = context.Rdi;
@@ -246,7 +264,7 @@ void Deliver(GuestExceptionHandler handler, int signum, CONTEXT& context, const 
     m.len = sizeof(GuestMcontext);
     static_assert(sizeof(context.FltSave) <= sizeof(m.fpstate));
     std::memcpy(m.fpstate, &context.FltSave, sizeof(context.FltSave));
-    CallHandler(handler, signum, ucontext, trap);
+    CallHandler(handler, signum, ucontext, trap, siginfo, hostCode);
     context.Rdi = m.rdi;
     context.Rsi = m.rsi;
     context.Rdx = m.rdx;
@@ -269,9 +287,14 @@ void Deliver(GuestExceptionHandler handler, int signum, CONTEXT& context, const 
     context.MxCsr = context.FltSave.MxCsr;
 }
 
+void DeliverRaise(GuestExceptionHandler handler, int signum, CONTEXT& context) {
+    if (HoldBlockedDelivery(signum)) return;
+    Deliver(handler, signum, context);
+}
+
 [[noreturn]] void RedirectedEntry(Delivery* delivery) {
     CONTEXT context = delivery->context;
-    Deliver(delivery->handler, delivery->signum, context);
+    DeliverRaise(delivery->handler, delivery->signum, context);
     Aps5RedirectedExit(&context, delivery->saveVectors != 0 ? delivery->vectors : nullptr, RtlRestoreContext);
 }
 
@@ -324,7 +347,7 @@ void DeferredWaitingEntry(void* parameter) {
     if (!claimed) return;
     CONTEXT context{};
     RtlCaptureContext(&context);
-    Deliver(handler, signum, context);
+    DeliverRaise(handler, signum, context);
 }
 
 void CALLBACK WaitingEntry(ULONG_PTR parameter) {
@@ -332,12 +355,12 @@ void CALLBACK WaitingEntry(ULONG_PTR parameter) {
     const auto handler = queued->handler;
     const int signum = queued->signum;
     queued->thread->queuedDeliveries.fetch_sub(1, std::memory_order_relaxed);
-    const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
+    const bool claimed = !queued->thread->_finished.load(std::memory_order_acquire) && !queued->taken.exchange(true, std::memory_order_acq_rel);
     ReleaseQueued(queued);
     if (!claimed) return;
     CONTEXT context{};
     RtlCaptureContext(&context);
-    Deliver(handler, signum, context);
+    DeliverRaise(handler, signum, context);
 }
 
 static_assert(HomeArea + 8 == 40, "Aps5RedirectedEntryStub finds the delivery 40 bytes above its stack pointer");
@@ -633,7 +656,7 @@ QueuedDelivery* ClaimReturnBreak(ReturnBreak& entry, QueuedDelivery* queued) {
     const auto handler = stored->handler;
     const int signum = stored->signum;
     delete stored;
-    Deliver(handler, signum, context);
+    DeliverRaise(handler, signum, context);
     Aps5RedirectedExit(&context, nullptr, RtlRestoreContext);
 }
 
@@ -781,7 +804,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         const bool restoring = RestoringContext(delivery.context.Rip);
         DWORD64 image = 0;
         const auto running = restoring ? CodeKind::Host : RunningCode(delivery.context.Rip, image);
-        if (running == CodeKind::Guest && arm != nullptr && arm->entry != nullptr && delivery.context.Rip == arm->at) {
+        if (running == CodeKind::Guest && ((arm != nullptr && arm->entry != nullptr && delivery.context.Rip == arm->at) || ArmedOnThread(GetThreadId(native), delivery.context.Rip))) {
             ResumeThread(native);
             return Attempt::Host;
         }
@@ -893,7 +916,7 @@ bool RaiseOn(Pthread thread, GuestExceptionHandler handler, int signum) {
     if (thread == scePthreadSelf()) {
         CONTEXT context{};
         RtlCaptureContext(&context);
-        Deliver(handler, signum, context);
+        DeliverRaise(handler, signum, context);
         return true;
     }
     const auto native = static_cast<HANDLE>(thread->nativeHandle);
@@ -944,12 +967,19 @@ constexpr int MxcsrMaskShift = 7;
 
 struct PendingFault {
     GuestExceptionHandler handler;
+    bool siginfo;
     int signum;
+    std::int32_t code;
     Trap trap;
     CONTEXT context;
 };
 
 thread_local PendingFault pendingFault;
+
+std::int32_t SegvCode(ULONG_PTR address) {
+    MEMORY_BASIC_INFORMATION info{};
+    return (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == sizeof(info) && info.State == MEM_COMMIT) || FileMappingPastEnd(address) ? 2 : 1;
+}
 
 bool Committed(ULONG_PTR address) {
     MEMORY_BASIC_INFORMATION info{};
@@ -1031,11 +1061,14 @@ bool DeliverHostFault(void* exceptionPointers) noexcept {
     Fault fault{};
     if (!Classify(*info.ExceptionRecord, context, fault)) return false;
     const auto handler = Handler(fault.signum);
-    if (handler == nullptr || !GuestCode(context.Rip)) return false;
+    const bool siginfo = handler == nullptr && SiginfoFault(fault);
+    if ((handler == nullptr && !siginfo) || !GuestCode(context.Rip)) return false;
     auto& pending = pendingFault;
-    if (pending.handler != nullptr) return false;
+    if (pending.handler != nullptr || pending.siginfo) return false;
     pending.handler = handler;
+    pending.siginfo = siginfo;
     pending.signum = fault.signum;
+    pending.code = siginfo && fault.signum == SignalSegmentation && fault.trap.number == TrapPage ? SegvCode(fault.trap.address) : 0;
     pending.trap = fault.trap;
     std::memcpy(&pending.context, &context, sizeof(CONTEXT));
     pending.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
@@ -1047,8 +1080,9 @@ bool DeliverHostFault(void* exceptionPointers) noexcept {
 [[noreturn]] void FaultEntry(const void* vectors) {
     const PendingFault pending = pendingFault;
     pendingFault.handler = nullptr;
+    pendingFault.siginfo = false;
     CONTEXT context = pending.context;
-    Deliver(pending.handler, pending.signum, context, pending.trap);
+    Deliver(pending.handler, pending.signum, context, pending.trap, pending.siginfo, pending.code);
     Aps5RedirectedExit(&context, SaveVectors ? vectors : nullptr, RtlRestoreContext);
 }
 
@@ -1182,6 +1216,7 @@ void ToHost(const GuestMcontext& m, mcontext_t& host) {
     if (host.fpregs != nullptr) std::memcpy(host.fpregs, m.fpstate, FxsaveRegisterBytes);
 }
 #endif
+
 
 #ifdef __linux__
 bool GuestCode(std::uintptr_t rip);
@@ -1465,6 +1500,7 @@ void Deliver(int signum, siginfo_t*, void* context) {
 #else
     if (TimedWait::DeferDelivery(signum)) return;
 #endif
+    if (HoldBlockedDelivery(RaisedSignal)) return;
     const auto handler = Handler(RaisedSignal);
     if (handler == nullptr) {
         static constexpr char message[] = "sceKernelRaiseException: the handler was removed before the signal was delivered\n";
@@ -1572,28 +1608,49 @@ void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
     const bool deliverable = info->si_code > 0 && Classify(hostSignal, host, fault);
     if (deliverable && fault.trap.number == TrapPage && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(fault.trap.address)) return;
     const auto handler = deliverable ? Handler(fault.signum) : nullptr;
-    if (handler == nullptr || !GuestCode(static_cast<std::uintptr_t>(host.gregs[REG_RIP]))) {
+    const bool siginfo = deliverable && handler == nullptr && SiginfoFault(fault);
+    if ((handler == nullptr && !siginfo) || !GuestCode(static_cast<std::uintptr_t>(host.gregs[REG_RIP]))) {
         ChainFault(hostSignal, info, context);
         return;
     }
     GuestUcontext ucontext{};
     FromHost(host, ucontext.mcontext);
-    CallHandler(handler, fault.signum, ucontext, fault.trap);
+    const bool hostClassified = hostSignal == SIGSEGV && fault.signum == SignalSegmentation && (info->si_code == SEGV_MAPERR || info->si_code == SEGV_ACCERR);
+    CallHandler(handler, fault.signum, ucontext, fault.trap, siginfo, hostClassified ? info->si_code : 0);
     ToHost(ucontext.mcontext, host);
+}
+
+struct sigaction FaultAction() {
+    struct sigaction action{};
+    action.sa_sigaction = DeliverFault;
+    action.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&action.sa_mask);
+    return action;
 }
 
 void InstallFaultDelivery() {
     static const bool installed = [] {
-        struct sigaction action{};
-        action.sa_sigaction = DeliverFault;
-        action.sa_flags = SA_SIGINFO | SA_NODEFER;
-        sigemptyset(&action.sa_mask);
+        const auto action = FaultAction();
         for (std::size_t i = 0; i < FaultSignals.size(); ++i)
             if (sigaction(FaultSignals[i], &action, &previousFaultActions[i]) != 0)
                 throw std::system_error(errno, std::generic_category(), "sceKernelInstallExceptionHandler: cannot install the host fault handler");
         return true;
     }();
     (void)installed;
+}
+
+void RebindFaultDelivery(int hostSignal, void (*superseded)(int)) {
+    for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
+        auto& previous = previousFaultActions[i];
+        if (FaultSignals[i] == hostSignal && (previous.sa_flags & SA_SIGINFO) == 0 && previous.sa_handler == superseded) previous.sa_handler = SIG_DFL;
+    }
+    struct sigaction current{};
+    if (sigaction(hostSignal, nullptr, &current) != 0)
+        throw std::system_error(errno, std::generic_category(), "sigaction: cannot read the host fault handler");
+    if ((current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == DeliverFault) return;
+    const auto action = FaultAction();
+    if (sigaction(hostSignal, &action, nullptr) != 0)
+        throw std::system_error(errno, std::generic_category(), "sigaction: cannot install the host fault handler");
 }
 #endif
 
@@ -1965,6 +2022,28 @@ asm(".text\n"
     "    jmp *%r8\n");
 #endif
 
+void InstallSiginfoFaultDelivery(int guest, void (*dispatcher)(int)) {
+#if defined(_WIN32) || defined(__linux__)
+    InstallFaultDelivery();
+#endif
+#ifdef __linux__
+    if (guest == SignalFloatingPoint) RebindFaultDelivery(SIGFPE, dispatcher);
+#else
+    static_cast<void>(guest);
+    static_cast<void>(dispatcher);
+#endif
+}
+
+void DeliverHeldException(int signum) {
+ const auto handler = Handler(signum);
+ if (handler == nullptr) throw std::runtime_error("sceKernelRaiseException: the handler was removed before the signal was delivered");
+#ifdef _WIN32
+ RaiseOn(scePthreadSelf(), handler, signum);
+#else
+ RaiseOn(scePthreadSelf());
+#endif
+}
+
 extern "C" {
 
 int APS5_VABI sceKernelInstallExceptionHandler(int signum, void* handler) {
@@ -1998,6 +2077,13 @@ int APS5_VABI sceKernelRaiseException(Pthread thread, int signum) {
  if (thread == nullptr || !GuestThreadIsLive(thread)) return SCE_KERNEL_ERROR_ESRCH;
  const auto handler = Handler(signum);
  if (handler == nullptr) throw std::runtime_error("sceKernelRaiseException: no handler installed for the signal");
+ std::int64_t target = 0;
+ {
+  const auto live = LockLiveGuestThread(thread);
+  if (!live.owns_lock()) return SCE_KERNEL_ERROR_ESRCH;
+  target = thread->tid;
+ }
+ if (HoldRaisedException(target, signum)) return 0;
 #ifdef _WIN32
  if (thread->suspended.load(std::memory_order_acquire)) {
   int pending = 0;
