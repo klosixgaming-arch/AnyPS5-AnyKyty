@@ -20,6 +20,13 @@ inline constexpr std::uintptr_t GuestAddressOffset = 0x0000100000000000ull;
 inline constexpr std::uintptr_t GuestAddressOffset = 0;
 #endif
 
+#ifdef ANYPS5_ENABLE_TSAN
+inline constexpr std::uintptr_t MapperWindowStart = 0x00007E8000000000ull;
+#else
+inline constexpr std::uintptr_t MapperWindowStart = 0x0000080000000000ull + GuestAddressOffset;
+#endif
+inline constexpr std::size_t MapperWindowBytes = std::size_t{512} << 30;
+
 inline constexpr std::size_t MappingLockSites = 3;
 inline constexpr std::size_t MappingForgetOutcomes = 4;
 struct MappingLockSiteCounts {
@@ -62,6 +69,7 @@ void* GuestArenaAllocateAtOrAbove_nid_postfix(std::uintptr_t hint, std::size_t b
 void* GuestArenaAllocateFromHint_nid_postfix(std::uintptr_t hint, std::size_t bytes, std::size_t alignment);
 std::uintptr_t GuestArenaHighestFree_nid_no_patch(std::size_t bytes, std::size_t alignment);
 bool GuestArenaNextUsed_nid_no_patch(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end);
+bool GuestArenaOverlapsSystemReserved_nid_no_patch(std::uintptr_t start, std::size_t bytes);
 void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes);
 // The reserved range, and whether it was reserved with page write watching (Windows MEM_WRITE_WATCH).
@@ -137,6 +145,13 @@ std::uint64_t GuestArenaOpenHostWrite_nid_no_patch(void* pointer, std::size_t by
 void GuestArenaCloseHostWrite_nid_no_patch(void* pointer, std::size_t bytes, std::uint64_t token);
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
+void GuestArenaMapperWindow_nid_no_patch(std::uintptr_t* base, std::size_t* bytes, int* error);
+bool GuestArenaMapperOnly_nid_no_patch(const void* pointer, std::size_t bytes);
+void GuestArenaBeginMapperAccess_nid_no_patch();
+void GuestArenaEndMapperAccess_nid_no_patch();
+void GuestArenaRequireMapperAccess_nid_no_patch(const void* pointer, std::size_t bytes);
+bool GuestArenaFixedTarget_nid_no_patch(const void* pointer, std::size_t bytes);
+std::uint64_t GuestArenaTryOpenHostWrite_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);
 #if defined(ANYPS5_KYTY)
 void GuestArenaSetHostWritePreparer_nid_no_patch(bool (*prepare)(std::uintptr_t address, std::size_t bytes));
@@ -156,9 +171,20 @@ bool GuestArenaPreparingHostWrite_nid_no_patch();
 
 }
 
+class MapperAccess {
+public:
+    MapperAccess() { GuestArenaBeginMapperAccess_nid_no_patch(); }
+    ~MapperAccess() { GuestArenaEndMapperAccess_nid_no_patch(); }
+    MapperAccess(const MapperAccess&) = delete;
+    MapperAccess& operator=(const MapperAccess&) = delete;
+};
+
 class HostWrite {
 public:
+    struct TryTag {};
+    static constexpr TryTag Try{};
     HostWrite(void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes), token(GuestArenaOpenHostWrite_nid_no_patch(pointer, bytes)) {}
+    HostWrite(void* pointer, std::size_t bytes, TryTag) : pointer(pointer), bytes(bytes), token(GuestArenaTryOpenHostWrite_nid_no_patch(pointer, bytes)) {}
     ~HostWrite() {
         if (token != 0) GuestArenaCloseHostWrite_nid_no_patch(pointer, bytes, token);
     }

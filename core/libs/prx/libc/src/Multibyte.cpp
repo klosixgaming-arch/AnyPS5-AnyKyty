@@ -139,8 +139,9 @@ void WriteShiftPending(void* state, std::int8_t pending, const char* message) {
 
 template<typename TValue>
 void Publish(void* state, std::int8_t pending, TValue* destination, TValue value, const char* stateMessage, const char* destinationMessage) {
-    if (destination) GuestCopyOutOrThrow(destination, &value, sizeof(value), destinationMessage);
+    if (destination && !GuestWritable_nid_no_patch(destination, sizeof(value))) throw std::invalid_argument(destinationMessage);
     WriteShiftPending(state, pending, stateMessage);
+    if (destination) GuestCopyOutOrThrow(destination, &value, sizeof(value), destinationMessage);
 }
 
 }
