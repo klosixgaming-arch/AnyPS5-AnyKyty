@@ -354,7 +354,7 @@ void TestLegacyAudioOutVolumeAndMute() {
     Require(sceAudioOutSetVolume(legHandle, 0x3, vol) == static_cast<int>(0x80260001));
 }
 
-}
+} // namespace
 
 int main() {
     const int initResult = sceAudioOutInit();

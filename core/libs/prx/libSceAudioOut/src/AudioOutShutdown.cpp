@@ -28,24 +28,42 @@ DWORD DepthSlot() {
     return slot.key;
 }
 
-std::uint32_t GetThreadDepth() {
+std::uint64_t ReadTlsPair() {
     const DWORD slot = DepthSlot();
     if (slot == TLS_OUT_OF_INDEXES) return 0;
     const DWORD lastError = GetLastError();
-    const auto depth = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(TlsGetValue(slot)));
+    const auto raw = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(TlsGetValue(slot)));
     SetLastError(lastError);
-    return depth;
+    return raw;
 }
 
-void SetThreadDepth(std::uint32_t depth) {
+void WriteTlsPair(std::uint32_t depth, std::uint32_t suspended) {
     const DWORD slot = DepthSlot();
     if (slot == TLS_OUT_OF_INDEXES) return;
     const DWORD lastError = GetLastError();
-    TlsSetValue(slot, reinterpret_cast<void*>(static_cast<std::uintptr_t>(depth)));
+    const auto packed = static_cast<std::uintptr_t>((static_cast<std::uint64_t>(suspended) << 32u) | depth);
+    TlsSetValue(slot, reinterpret_cast<void*>(packed));
     SetLastError(lastError);
+}
+
+std::uint32_t GetThreadDepth() {
+    return static_cast<std::uint32_t>(ReadTlsPair());
+}
+
+void SetThreadDepth(std::uint32_t depth) {
+    WriteTlsPair(depth, static_cast<std::uint32_t>(ReadTlsPair() >> 32u));
+}
+
+std::uint32_t GetSuspendedDepth() {
+    return static_cast<std::uint32_t>(ReadTlsPair() >> 32u);
+}
+
+void SetSuspendedDepth(std::uint32_t suspended) {
+    WriteTlsPair(static_cast<std::uint32_t>(ReadTlsPair()), suspended);
 }
 #else
 thread_local std::uint32_t threadDepth{0};
+thread_local std::uint32_t suspendedDepth{0};
 
 std::uint32_t GetThreadDepth() {
     return threadDepth;
@@ -54,10 +72,33 @@ std::uint32_t GetThreadDepth() {
 void SetThreadDepth(std::uint32_t depth) {
     threadDepth = depth;
 }
+
+std::uint32_t GetSuspendedDepth() {
+    return suspendedDepth;
+}
+
+void SetSuspendedDepth(std::uint32_t suspended) {
+    suspendedDepth = suspended;
+}
 #endif
 
 void Leave() {
     if (inside.fetch_sub(1) == 1 || stopping.load()) inside.notify_all();
+}
+
+void SuspendForShutdown() {
+    const auto depth = GetThreadDepth();
+    if (depth == 0) return;
+    SetSuspendedDepth(depth);
+    inside.fetch_sub(depth);
+    inside.notify_all();
+}
+
+void ResumeAfterShutdown() {
+    const auto depth = GetSuspendedDepth();
+    if (depth == 0) return;
+    SetSuspendedDepth(0);
+    inside.fetch_add(depth);
 }
 
 void Stop() {
@@ -69,8 +110,8 @@ void Stop() {
 }
 
 AudioOutCall::AudioOutCall() {
-    static const bool registered = (LibcRegisterShutdown_nid_postfix(Stop), true);
-    static_cast<void>(registered);
+    static const bool registered = LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(Stop, SuspendForShutdown, ResumeAfterShutdown);
+    if (!registered) throw ProcessShutdown{};
     SetThreadDepth(GetThreadDepth() + 1);
     inside.fetch_add(1);
     if (stopping.load() || LibcShutdownToken_nid_postfix().stop_requested()) {
@@ -83,4 +124,12 @@ AudioOutCall::AudioOutCall() {
 AudioOutCall::~AudioOutCall() {
     SetThreadDepth(GetThreadDepth() - 1);
     Leave();
+}
+
+std::uint32_t AudioOutCall::ActiveCount() {
+    return inside.load();
+}
+
+std::uint32_t AudioOutCall::ThreadDepth() {
+    return GetThreadDepth();
 }

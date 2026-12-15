@@ -34,6 +34,8 @@ bool CopyGuestIn(void* destination, const void* source, std::size_t bytes) {
 bool ReadHostLibrary(GuestLibrary* library, FT_Library& host) {
     host = nullptr;
     if (!library) return true;
+    // `host` is the first member of GuestLibrary. Copy from the raw guest address so no
+    // typed member access is formed on a possibly misaligned or short guest pointer.
     return CopyGuestIn(&host, static_cast<const void*>(library), sizeof(host));
 }
 

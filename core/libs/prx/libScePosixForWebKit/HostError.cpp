@@ -43,6 +43,7 @@
  * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
  * OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
+
 /* Adapted from FreeBSD release/11.4.0 lib/libc/resolv/herror.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libc/resolv/herror.c */
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include <cstddef>

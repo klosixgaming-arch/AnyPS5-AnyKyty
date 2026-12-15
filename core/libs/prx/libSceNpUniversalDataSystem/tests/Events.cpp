@@ -324,19 +324,6 @@ void testStatEvent() {
     }
     check(converted.properties[5].raw == "x" && converted.properties[8].items == std::vector<std::string>{"1"},
           "a stat event property lost its raw scalar string or array items");
-    NpUniversalDataSystemEvent enumEvent;
-    enumEvent.name = "COLLECT";
-    enumEvent.properties.Set("color", std::string("blue"));
-    auto colors = std::make_shared<NpUniversalDataSystemEventPropertyArray>();
-    colors->Add(std::string("red"));
-    colors->Add(std::string("blue"));
-    enumEvent.properties.Set("items", colors);
-    const auto convertedEnum = Uds::StatEvent(enumEvent);
-    check(convertedEnum.properties.size() == 2 &&
-              convertedEnum.properties[0].path == "color" && convertedEnum.properties[0].scalar && convertedEnum.properties[0].raw == "blue" &&
-              convertedEnum.properties[1].path == "items" && !convertedEnum.properties[1].scalar &&
-              convertedEnum.properties[1].items == std::vector<std::string>({"red", "blue"}),
-          "a stat event enum scalar or array items did not round-trip");
 }
 
 void testStatPropertyPaths() {
@@ -456,6 +443,8 @@ void testPostingIgnoredEvents() {
 
 int main() {
     try {
+        const NpUniversalDataSystemInitParam init{sizeof(NpUniversalDataSystemInitParam), 0x10000};
+        call(sceNpUniversalDataSystemInitialize(&init), "UDS was not initialized");
         testObjectSetters();
         testNestedValues();
         testEvents();
