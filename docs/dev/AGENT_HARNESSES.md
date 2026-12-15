@@ -51,6 +51,8 @@ An agent follows the same rules as a contributor. Items 2, 3 and 4 restate [CONT
 8. *Recommendation:* run `git status` before every commit, and do not commit local tool files: settings, memory, local agent definitions or local instruction files.
 9. *Recommendation:* give each agent session that runs at the same time as another its own Git worktree and build directory, so one session does not switch the branch, submodules or build tree under another.
 
+The pull request keeps its `AI-assisted` line. A harness may also add a commit trailer that names the agent and the model; that trailer does not replace the field.
+
 ## Checking several branches
 
 Run `python3 tools/pr_overlap.py --branch topic/a --branch topic/b --jobs 4` to share the open PR list, fetch, probes and candidate merges. Each distinct branch or commit gets its own report in argument order. The checker infers each push destination separately. Use `--head-repo owner/repo` only if every branch pushes under its local name to that fork.

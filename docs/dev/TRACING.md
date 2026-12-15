@@ -81,6 +81,22 @@ input. Keep the output path separate from both sample snapshots and the runtime 
 new stacks produces no output file and can report `--out needs a collapsed-stack file` even with valid input.
 Omit `--out` to inspect the sample count for that interval.
 
+## Windows sampling windows
+
+To isolate a period of a run, save two snapshots of the cumulative sample file from the same running process.
+Use the later snapshot as input and supply the earlier one with `--since`.
+
+```sh
+python tools/symbolize_samples.py later.collapsed.txt --libs path/to/runtime --since earlier.collapsed.txt --require-matching-window
+```
+
+`--require-matching-window` requires matching module records in both snapshots and rejects decreasing sample counters.
+Take both snapshots from the same process because these checks cannot establish that the snapshots came from one run.
+Add `--out window.stacks.txt` to write the symbolized stack counts for that interval. This needs collapsed-stack
+input. Keep the output path separate from both sample snapshots and the runtime modules. An interval with no
+new stacks produces no output file and can report `--out needs a collapsed-stack file` even with valid input.
+Omit `--out` to inspect the sample count for that interval.
+
 ## Performance captures
 
 See [Build](BUILD.md#performance-trace) for the trace format, summary fields and capture limits.
@@ -115,6 +131,18 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
    non-waiting CPU tracks with open slices and presence of GPU slices. Nested GPU ranges count once.
 4. **Inspect waits.** Each exclusive wait is split into time overlapping GPU activity, time with only other
    CPU work and time with neither recorded. Coincidence alone cannot identify what woke a thread.
+5. **Follow recorder batches.** Across the capture, match each unique GPU batch ID to the end of the last
+   CPU slice carrying that ID. The signed gap is GPU start minus CPU end. The digest ranks nonnegative gaps
+   (`gaps`, largest first) separately from negative ones (`negative_gaps`, most negative first).
+   Each list gets its own `--top` limit. The CPU tag is thread-local and can persist across scopes.
+   `gpu_finished_before_cpu` counts negative matches where the GPU ended at or before the last tagged
+   CPU slice began. Check these tags before attributing a delay to the GPU.
+   A negative gap means the GPU batch started before the CPU slice ended. It may even have finished
+   before that slice began. CPU slice ends are only a proxy for submission. Frame shift is the GPU frame
+   index minus the CPU frame index when both timestamps fall inside known frames.
+   Each ID with multiple GPU batches counts once as ambiguous, even without a CPU match. GPU-only IDs
+   have exactly one GPU batch and no CPU slice. CPU-only IDs have no GPU batch. The gap table quotes
+   string IDs to distinguish them from integers.
 
 `--top` limits each ranked list. The concurrency table and counts always cover all retained data.
 `--thread` filters the source tracks before analysis, so include `gpu` when studying CPU and GPU overlap.
