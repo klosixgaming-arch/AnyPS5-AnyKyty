@@ -4,7 +4,6 @@
 #include "prx/libSceSysmodule/include/Api.hpp"
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -15,13 +14,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
-#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
 #ifdef _WIN32
-#include <vector>
 #include <windows.h>
 #include <winternl.h>
 #elif defined(__APPLE__)
@@ -42,38 +38,11 @@ constexpr int SCE_SYSMODULE_ERROR_INVALID_VALUE = static_cast<int>(0x805A1000);
 constexpr int SCE_SYSMODULE_ERROR_UNLOADED = static_cast<int>(0x805A1001);
 constexpr int kRtldNow = 2;
 constexpr std::uint32_t kMeasuredInternalUnloadedModuleId = 0x800000c4u;
+constexpr std::uint16_t kInactiveModuleIndex = 0xffffu;
 
-constexpr std::uint32_t kLowTableSize = 0x140u;
-constexpr std::uint32_t kHighTableBase = 0x80000000u;
-constexpr std::uint32_t kHighTableSize = 0x100u;
-
-struct FlatModuleTables {
-    std::array<const char*, kLowTableSize> lowNames{};
-    std::array<const char*, kHighTableSize> highNames{};
-    std::array<bool, kLowTableSize> publicIds{};
-};
-
-const FlatModuleTables& flatModuleTables() {
-    static const FlatModuleTables tables = [] {
-        FlatModuleTables built;
-        for (const auto& [id, name] : kModuleTable) {
-            if (id < kLowTableSize) built.lowNames[id] = name;
-            else if (id >= kHighTableBase && id - kHighTableBase < kHighTableSize) built.highNames[id - kHighTableBase] = name;
-        }
-        for (const std::uint16_t id : kPublicModuleIds) {
-            if (id < kLowTableSize) built.publicIds[id] = true;
-        }
-        return built;
-    }();
-    return tables;
-}
-
-const char* findModuleName(const std::uint32_t id) {
-    const auto& tables = flatModuleTables();
-    if (id < kLowTableSize) return tables.lowNames[id];
-    if (id >= kHighTableBase && id - kHighTableBase < kHighTableSize) return tables.highNames[id - kHighTableBase];
-    const auto it = kModuleTable.find(id);
-    return it != kModuleTable.end() ? it->second : nullptr;
+std::size_t findModuleSlot(const std::uint32_t id) {
+    const std::size_t slot = moduleSlot(id);
+    return kModuleTable.nameAtSlot(slot) != nullptr ? slot : kInvalidModuleSlot;
 }
 
 bool isMeasuredRejectedInternalId(const std::uint32_t id) {
@@ -81,8 +50,7 @@ bool isMeasuredRejectedInternalId(const std::uint32_t id) {
 }
 
 bool isPublicModuleId(const std::uint16_t id) {
-    if (id < kLowTableSize) return flatModuleTables().publicIds[id];
-    return std::binary_search(std::begin(kPublicModuleIds), std::end(kPublicModuleIds), id);
+    return id < kPublicModuleLookup.size() && kPublicModuleLookup[id];
 }
 
 bool isPs4ModuleId(const std::uint16_t id) {
@@ -94,16 +62,44 @@ bool isAcceptedModuleId(const std::uint16_t id) {
     return isPublicModuleId(id) || isPs4ModuleId(id);
 }
 
+struct LoadedModuleState {
+    std::int32_t count = 0;
+    KernelModule handle = 0;
+    bool hasHandle = false;
+    std::uint16_t activeIndex = kInactiveModuleIndex;
+};
+
 std::mutex gMutex;
-std::array<std::atomic<std::int32_t>, kLowTableSize> gLowLoadCount{};
-std::array<std::atomic<std::int32_t>, kHighTableSize> gHighLoadCount{};
-std::unordered_map<std::uint32_t, std::int32_t> gExtraLoadCount;
-std::vector<std::uint32_t> gLoadedIds;
-std::unordered_map<std::uint32_t, KernelModule> gHandles;
+std::array<LoadedModuleState, kModuleTableSlotCount> gModules{};
+std::array<std::uint16_t, kModuleTableSlotCount> gLoadedSlots{};
+std::size_t gLoadedSlotCount = 0;
 bool gLibcForLibkernelPreloaded = false;
 KernelModule (*gLibcForLibkernelLoader)(const char*) = nullptr;
 const char* (*gLibcForLibkernelSandbox)() = nullptr;
 int (*gLibcForLibkernelPs4)() = nullptr;
+
+void incrementModuleLoadCount(const std::size_t slot) {
+    auto& state = gModules[slot];
+    if (state.count++ == 0) {
+        state.activeIndex = static_cast<std::uint16_t>(gLoadedSlotCount);
+        gLoadedSlots[gLoadedSlotCount++] = static_cast<std::uint16_t>(slot);
+    }
+}
+
+bool decrementModuleLoadCount(const std::size_t slot) {
+    auto& state = gModules[slot];
+    if (state.count < 1) {
+        return false;
+    }
+    if (--state.count == 0) {
+        const std::uint16_t index = state.activeIndex;
+        const std::uint16_t backSlot = gLoadedSlots[--gLoadedSlotCount];
+        gLoadedSlots[index] = backSlot;
+        gModules[backSlot].activeIndex = index;
+        state.activeIndex = kInactiveModuleIndex;
+    }
+    return true;
+}
 
 void writeLibcHandle(int* handle, int value) {
     const int savedErrno = errno;
@@ -123,65 +119,6 @@ int loadLibcForLibkernel(const char* path, int* handle, KernelModule (*loader)(c
         throw;
     }
     return 0;
-}
-
-std::atomic<std::int32_t>* findLoadSlot(const std::uint32_t id) {
-    if (id < kLowTableSize) return &gLowLoadCount[id];
-    if (id >= kHighTableBase && id - kHighTableBase < kHighTableSize) return &gHighLoadCount[id - kHighTableBase];
-    return nullptr;
-}
-
-bool isModuleCurrentlyLoaded(const std::uint32_t id) {
-    if (const auto* slot = findLoadSlot(id)) {
-        return slot->load(std::memory_order_acquire) >= 1;
-    }
-    std::lock_guard<std::mutex> lock(gMutex);
-    const auto it = gExtraLoadCount.find(id);
-    return it != gExtraLoadCount.end() && it->second >= 1;
-}
-
-bool isModuleLoadedLocked(const std::uint32_t id) {
-    if (const auto* slot = findLoadSlot(id)) {
-        return slot->load(std::memory_order_relaxed) >= 1;
-    }
-    const auto it = gExtraLoadCount.find(id);
-    return it != gExtraLoadCount.end() && it->second >= 1;
-}
-
-void incrementLoadCountLocked(const std::uint32_t id) {
-    if (auto* slot = findLoadSlot(id)) {
-        const std::int32_t prev = slot->load(std::memory_order_relaxed);
-        if (prev == 0) gLoadedIds.push_back(id);
-        slot->store(prev + 1, std::memory_order_release);
-        return;
-    }
-    std::int32_t& count = gExtraLoadCount[id];
-    if (count == 0) gLoadedIds.push_back(id);
-    ++count;
-}
-
-bool decrementLoadCountLocked(const std::uint32_t id) {
-    std::int32_t next = 0;
-    if (auto* slot = findLoadSlot(id)) {
-        const std::int32_t prev = slot->load(std::memory_order_relaxed);
-        if (prev < 1) return false;
-        next = prev - 1;
-        slot->store(next, std::memory_order_release);
-    } else {
-        const auto it = gExtraLoadCount.find(id);
-        if (it == gExtraLoadCount.end() || it->second < 1) return false;
-        next = --it->second;
-    }
-    if (next == 0) {
-        for (std::size_t i = 0; i < gLoadedIds.size(); ++i) {
-            if (gLoadedIds[i] == id) {
-                gLoadedIds[i] = gLoadedIds.back();
-                gLoadedIds.pop_back();
-                break;
-            }
-        }
-    }
-    return true;
 }
 
 void* openHostModule(const char* name) {
@@ -364,18 +301,19 @@ int APS5_VABI sceSysmoduleGetModuleHandleInternal(std::uint32_t id, std::int32_t
     if (!handle) {
         throw std::runtime_error("sceSysmoduleGetModuleHandleInternal: null handle");
     }
-    const char* name = findModuleName(id);
-    if (!name) {
+    const std::size_t slot = findModuleSlot(id);
+    if (slot == kInvalidModuleSlot) {
         throw std::runtime_error(std::string("sceSysmoduleGetModuleHandleInternal: unknown id ") + std::to_string(id));
     }
+    const char* name = kModuleTable.nameAtSlot(slot);
     std::lock_guard<std::mutex> lock(gMutex);
-    if (!isModuleLoadedLocked(id)) {
+    auto& state = gModules[slot];
+    if (state.count < 1) {
         return SCE_SYSMODULE_ERROR_UNLOADED;
     }
-    const auto existing = gHandles.find(id);
-    if (existing != gHandles.end()) {
+    if (state.hasHandle) {
         const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(handle, &existing->second, sizeof(existing->second));
+        const bool copied = GuestCopyOut_nid_no_patch(handle, &state.handle, sizeof(state.handle));
         errno = savedErrno;
         if (!copied) {
             throw std::runtime_error("sceSysmoduleGetModuleHandleInternal: invalid handle pointer");
@@ -394,7 +332,8 @@ int APS5_VABI sceSysmoduleGetModuleHandleInternal(std::uint32_t id, std::int32_t
         dlclose_nid_postfix(module);
         throw std::runtime_error("sceSysmoduleGetModuleHandleInternal: invalid handle pointer");
     }
-    gHandles.emplace(id, value);
+    state.handle = value;
+    state.hasHandle = true;
     return 0;
 }
 
@@ -402,23 +341,29 @@ int APS5_VABI sceSysmoduleIsLoaded(std::uint16_t id) {
     if (!isAcceptedModuleId(id)) {
         return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
-    if (!findModuleName(id)) {
+    const std::size_t slot = findModuleSlot(id);
+    if (slot == kInvalidModuleSlot) {
         APS5_LOG_OUT("unknown id: %u", static_cast<unsigned>(id));
         return 0;
     }
-    return isModuleCurrentlyLoaded(id) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
+    std::lock_guard<std::mutex> lock(gMutex);
+    if (gModules[slot].count < 1) {
+        return SCE_SYSMODULE_ERROR_UNLOADED;
+    }
+    return 0;
 }
 
 int APS5_VABI sceSysmoduleLoadModule(std::uint16_t id) {
     if (!isAcceptedModuleId(id)) {
         return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
-    if (!findModuleName(id)) {
+    const std::size_t slot = findModuleSlot(id);
+    if (slot == kInvalidModuleSlot) {
         APS5_LOG_OUT("unknown id: %u", static_cast<unsigned>(id));
         return 0;
     }
     std::lock_guard<std::mutex> lock(gMutex);
-    incrementLoadCountLocked(id);
+    incrementModuleLoadCount(slot);
     return 0;
 }
 
@@ -429,7 +374,8 @@ int APS5_VABI sceSysmoduleLoadModuleInternalWithArg(std::uint32_t id, int argc, 
     if ((id & 0x7fffffffu) == 0) {
         return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
-    if (!findModuleName(id)) {
+    const std::size_t slot = findModuleSlot(id);
+    if (slot == kInvalidModuleSlot) {
         throw std::runtime_error(std::string("sceSysmoduleLoadModuleInternalWithArg: unknown id ") + std::to_string(id));
     }
     if (ret) {
@@ -442,7 +388,7 @@ int APS5_VABI sceSysmoduleLoadModuleInternalWithArg(std::uint32_t id, int argc, 
         }
     }
     std::lock_guard<std::mutex> lock(gMutex);
-    incrementLoadCountLocked(id);
+    incrementModuleLoadCount(slot);
     return 0;
 }
 
@@ -450,26 +396,28 @@ int APS5_VABI sceSysmoduleUnloadModule(std::uint16_t id) {
     if (!isAcceptedModuleId(id)) {
         return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
-    if (!findModuleName(id)) {
+    const std::size_t slot = findModuleSlot(id);
+    if (slot == kInvalidModuleSlot) {
         APS5_LOG_OUT("unknown id: %u", static_cast<unsigned>(id));
         return 0;
     }
     std::lock_guard<std::mutex> lock(gMutex);
-    return decrementLoadCountLocked(id) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
+    return decrementModuleLoadCount(slot) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
 }
 
 int APS5_VABI sceSysmoduleLoadModuleInternal(std::uint32_t id) {
     if ((id & 0x7fffffffu) == 0) {
         return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
-    if (!findModuleName(id)) {
+    const std::size_t slot = findModuleSlot(id);
+    if (slot == kInvalidModuleSlot) {
         if (isMeasuredRejectedInternalId(id)) {
             return SCE_SYSMODULE_ERROR_INVALID_VALUE;
         }
         throw std::runtime_error(std::string("sceSysmoduleLoadModuleInternal: unknown id ") + std::to_string(id));
     }
     std::lock_guard<std::mutex> lock(gMutex);
-    incrementLoadCountLocked(id);
+    incrementModuleLoadCount(slot);
     return 0;
 }
 
@@ -477,14 +425,15 @@ int APS5_VABI sceSysmoduleUnloadModuleInternal(std::uint32_t id) {
     if ((id & 0x7fffffffu) == 0) {
         return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
-    if (!findModuleName(id)) {
+    const std::size_t slot = findModuleSlot(id);
+    if (slot == kInvalidModuleSlot) {
         if (isMeasuredRejectedInternalId(id)) {
             return SCE_SYSMODULE_ERROR_INVALID_VALUE;
         }
         throw std::runtime_error(std::string("sceSysmoduleUnloadModuleInternal: unknown id ") + std::to_string(id));
     }
     std::lock_guard<std::mutex> lock(gMutex);
-    return decrementLoadCountLocked(id) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
+    return decrementModuleLoadCount(slot) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
 }
 
 int APS5_VABI sceSysmoduleUnloadModuleInternalWithArg(std::uint32_t id, int argc, void* argv, std::uint64_t unk, int* ret) {
@@ -494,11 +443,12 @@ int APS5_VABI sceSysmoduleUnloadModuleInternalWithArg(std::uint32_t id, int argc
     if ((id & 0x7fffffffu) == 0) {
         return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
-    if (!findModuleName(id)) {
+    const std::size_t slot = findModuleSlot(id);
+    if (slot == kInvalidModuleSlot) {
         throw std::runtime_error(std::string("sceSysmoduleUnloadModuleInternalWithArg: unknown id ") + std::to_string(id));
     }
     std::lock_guard<std::mutex> lock(gMutex);
-    if (!isModuleLoadedLocked(id)) {
+    if (gModules[slot].count < 1) {
         return SCE_SYSMODULE_ERROR_UNLOADED;
     }
     if (ret) {
@@ -510,7 +460,7 @@ int APS5_VABI sceSysmoduleUnloadModuleInternalWithArg(std::uint32_t id, int argc
             throw std::runtime_error("sceSysmoduleUnloadModuleInternalWithArg: invalid ret pointer");
         }
     }
-    decrementLoadCountLocked(id);
+    decrementModuleLoadCount(slot);
     return 0;
 }
 
@@ -518,7 +468,8 @@ int APS5_VABI sceSysmoduleIsLoadedInternal(std::uint32_t id) {
     if ((id & 0x7fffffffu) == 0) {
         return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
-    if (!findModuleName(id)) {
+    const std::size_t slot = findModuleSlot(id);
+    if (slot == kInvalidModuleSlot) {
         if (id == kMeasuredInternalUnloadedModuleId) {
             return SCE_SYSMODULE_ERROR_UNLOADED;
         }
@@ -527,7 +478,11 @@ int APS5_VABI sceSysmoduleIsLoadedInternal(std::uint32_t id) {
         }
         throw std::runtime_error(std::string("sceSysmoduleIsLoadedInternal: unknown id ") + std::to_string(id));
     }
-    return isModuleCurrentlyLoaded(id) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
+    std::lock_guard<std::mutex> lock(gMutex);
+    if (gModules[slot].count < 1) {
+        return SCE_SYSMODULE_ERROR_UNLOADED;
+    }
+    return 0;
 }
 
 int APS5_VABI sceSysmoduleIsCalledFromSysModule(const void* address) {
@@ -545,8 +500,9 @@ int APS5_VABI sceSysmoduleIsCalledFromSysModule(const void* address) {
     if (!executable) return 0;
     const std::string_view module(info.name);
     std::lock_guard lock(gMutex);
-    for (const std::uint32_t id : gLoadedIds) {
-        const char* name = findModuleName(id);
+    for (std::size_t i = 0; i < gLoadedSlotCount; ++i) {
+        const std::uint16_t slot = gLoadedSlots[i];
+        const char* name = kModuleTable.nameAtSlot(slot);
         if (name == nullptr) continue;
         const std::string_view expected(name);
         if (module == expected ||

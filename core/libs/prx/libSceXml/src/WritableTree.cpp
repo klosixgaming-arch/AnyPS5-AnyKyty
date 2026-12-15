@@ -4,7 +4,6 @@
 #include "prx/libSceXml/src/DomReader.hpp"
 
 #include <algorithm>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -22,17 +21,17 @@ bool IsSkippedTextType(std::uint32_t type) {
     return (~type & 7u) == 0;
 }
 
-void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, std::uint64_t offset, std::set<std::uint64_t>& seenNodes) {
+void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, std::uint64_t offset, SeenOffsets& seenNodes) {
     for (std::uint64_t current = offset; current != 0; current = reader.Sibling(current)) {
-        if (!seenNodes.insert(current).second) throw std::logic_error("libSceXml: a node cycle was not measured");
+        if (!seenNodes.Insert(current)) throw std::logic_error("libSceXml: a node cycle was not measured");
         const std::uint32_t type = reader.NodeType(current);
         DomNode* node = tree.CreateNode(type);
         if (IsElementType(type)) {
             const char* name = reader.NodeName(current);
             if (name != nullptr) node->name = name;
-            std::set<std::uint64_t> seenAttributes;
+            SeenOffsets seenAttributes;
             for (std::uint64_t attr = reader.FirstAttribute(current); attr != 0; attr = reader.NextAttribute(attr)) {
-                if (!seenAttributes.insert(attr).second) throw std::logic_error("libSceXml: an attribute cycle was not measured");
+                if (!seenAttributes.Insert(attr)) throw std::logic_error("libSceXml: an attribute cycle was not measured");
                 DomNode* attrNode = tree.CreateNode(NodeTypeAttribute);
                 const char* attrName = reader.AttributeName(attr);
                 const char* attrValue = reader.AttributeValue(attr);
@@ -135,7 +134,8 @@ std::unique_ptr<WritableTree> WritableTree::FromBuffers(const Buffers& buffers) 
     const Reader reader(buffers);
     const std::uint64_t root = reader.Root();
     if (root == 0) return tree;
-    std::set<std::uint64_t> seenNodes;
+    const std::uint64_t maxOffset = buffers.nodes.size() + 2;
+    SeenOffsets seenNodes(maxOffset);
     ConvertSubtree(*tree, reader, tree->docRoot, root, seenNodes);
     return tree;
 }

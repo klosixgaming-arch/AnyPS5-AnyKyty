@@ -32,6 +32,6 @@ if(BUILD_TESTING)
     set_tests_properties(guest_content_search_bounds PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_content_search_bounds PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUserService>")
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceContentSearch>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUserService>")
     endif()
 endif()
