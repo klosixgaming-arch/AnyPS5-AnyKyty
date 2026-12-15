@@ -19,6 +19,12 @@ constexpr int AsmClientExtNotInitialized = static_cast<int>(0x8055CE07u);
 
 } // namespace
 
+namespace {
+
+constexpr int NpPushErrorNotInitialized = static_cast<int>(0x8055A002);
+
+} // namespace
+
 extern "C" {
 
 int APS5_VABI libSceNpManagerUnknown_095ladq7hQ8_nid_no_patch() {
@@ -242,6 +248,7 @@ int APS5_VABI libSceNpManagerUnknown_Q49ghYqIP88_nid_no_patch() {
 APS5_EXPORT("Q49ghYqIP88", libSceNpManagerUnknown_Q49ghYqIP88_nid_no_patch);
 
 int APS5_VABI libSceNpManagerUnknown_QZJ5fC0tP8M_nid_no_patch() {
+    if (!NpPushInitialized_nid_no_patch()) return NpPushErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -326,6 +333,7 @@ int APS5_VABI libSceNpManagerUnknown__minus_1Q057TFjDE_nid_no_patch() {
 APS5_EXPORT("-1Q057TFjDE", libSceNpManagerUnknown__minus_1Q057TFjDE_nid_no_patch);
 
 int APS5_VABI libSceNpManagerUnknown__minus_5ZuQ1HlZNY_nid_no_patch() {
+    if (!NpPushInitialized_nid_no_patch()) return NpPushErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -778,10 +786,12 @@ int APS5_VABI sceNpPush2UnsetPushContextId() {
 }
 
 int APS5_VABI sceNpPushSetNpCommunicationId() {
+    if (!NpPushInitialized_nid_no_patch()) return NpPushErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceNpPushUnsetNpCommunicationId() {
+    if (!NpPushInitialized_nid_no_patch()) return NpPushErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 

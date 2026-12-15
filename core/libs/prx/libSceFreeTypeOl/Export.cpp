@@ -1,9 +1,13 @@
+#include "prx/libSceFreeTypeOl/libSceFreeTypeOl.hpp"
 #include <cstddef>
 #include <cstdint>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
 extern "C" {
+
+int APS5_VABI FreeTypeClassicKernValidate_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable);
+void APS5_VABI FreeTypeClassicKernFree_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table);
 
 int APS5_VABI sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -50,46 +54,6 @@ int APS5_VABI sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_no_patch() {
 }
 APS5_EXPORT("6z2P2V2XCiI", sceFreeTypeOlFtaRemoveModuleSmoothLcdv_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOlFtaSupportFormatCid_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("JuzrPZClLew", sceFreeTypeOlFtaSupportFormatCid_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenType_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("sylevnx-fqk", sceFreeTypeOlFtaSupportFormatOpenType_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("0RSuGozMl9o", sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("J3HnvW8FJV8", sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOlFtaSupportFormatTrueType_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("YpxR8CqGMIM", sceFreeTypeOlFtaSupportFormatTrueType_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("83qtpn8+XnA", sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOlFtaSupportFormatType1_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("g2p7fkJpuC0", sceFreeTypeOlFtaSupportFormatType1_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOlFtaSupportFormatType42_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("xqjAbn8VNGo", sceFreeTypeOlFtaSupportFormatType42_nid_no_patch);
-
 int APS5_VABI sceFreeTypeOlFtaSupportRendererRaster5_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -105,10 +69,19 @@ int APS5_VABI sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_no_patch() {
 }
 APS5_EXPORT("Ns9a-LjOcDw", sceFreeTypeOlFtaSupportRendererSmoothLcdv_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOlAttachStream_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI FT_Attach_Stream_nid_postfix(FreeType::GuestFaceRec* face, const FreeType::GuestOpenArgs* parameters) {
+    return FreeTypeAttachStream_nid_no_patch(face, parameters);
 }
-APS5_EXPORT("ZqvTX8u1bEc", sceFreeTypeOlAttachStream_nid_no_patch);
+
+int APS5_VABI sceFreeTypeOlClassicKernValidate_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+    return FreeTypeClassicKernValidate_nid_no_patch(face, validationFlags, ckernTable);
+}
+APS5_EXPORT("pO0sA7m+UKY", sceFreeTypeOlClassicKernValidate_nid_no_patch);
+
+void APS5_VABI sceFreeTypeOlClassicKernFree_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table) {
+    FreeTypeClassicKernFree_nid_no_patch(face, table);
+}
+APS5_EXPORT("exDiYq9Q1GM", sceFreeTypeOlClassicKernFree_nid_no_patch);
 
 int APS5_VABI sceFreeTypeOlDoneMemory_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
