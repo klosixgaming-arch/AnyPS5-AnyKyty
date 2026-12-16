@@ -132,7 +132,11 @@ bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bo
     iovec local{destination, bytes};
     iovec remote{const_cast<void*>(source), bytes};
     const int saved = errno;
-    const auto copied = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    auto copied = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    if (copied < 0 && errno == EFAULT && GuestWriteWatch::GuestWriteWatchReadTrapsHeld_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchSettleReads_nid_postfix(source, bytes);
+        copied = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    }
     if (copied < 0 && errno != EFAULT) throw std::runtime_error("guest path: process_vm_readv failed with errno " + std::to_string(errno));
     errno = saved;
     return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
@@ -1068,7 +1072,7 @@ extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes
     for (auto address = start; address < start + bytes;) {
 #ifdef _WIN32
         MEMORY_BASIC_INFORMATION memory{};
-        if (GuestArena::GuestPageTrackQuery_nid_no_patch(reinterpret_cast<LPCVOID>(address), &memory) != sizeof(memory) || memory.State != MEM_COMMIT ||
+        if (!GuestArena::GuestPageTrackQuery_nid_no_patch(reinterpret_cast<LPCVOID>(address), &memory) || memory.State != MEM_COMMIT ||
             (memory.Protect & PAGE_GUARD) != 0 ||
             (memory.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
         address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
@@ -1118,7 +1122,7 @@ static bool WatchedWritable(std::uintptr_t address, std::uintptr_t* end) {
 static bool WritableRun(std::uintptr_t address, std::uintptr_t* end) {
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION memory{};
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
+    if (!GuestArena::GuestPageTrackQuery_nid_no_patch(reinterpret_cast<LPCVOID>(address), &memory) || memory.State != MEM_COMMIT ||
         (memory.Protect & PAGE_GUARD) != 0) return false;
     *end = std::min(*end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
     return (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 || WatchedWritable(address, end);

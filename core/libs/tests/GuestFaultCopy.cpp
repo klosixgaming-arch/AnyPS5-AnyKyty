@@ -47,7 +47,9 @@ static void OnResetHandSegv(int) {
 }
 
 static void DisableCoreDumps() {
-    const rlimit limit{1, 1};
+    struct rlimit limit{};
+    limit.rlim_cur = 0;
+    limit.rlim_max = 0;
     setrlimit(RLIMIT_CORE, &limit);
 }
 

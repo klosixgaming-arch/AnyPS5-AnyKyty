@@ -133,11 +133,13 @@ extern "C" int KeepHostStandardError_nid_no_patch();
 extern "C" int KeepHostStandardOutput_nid_no_patch();
 
 class FileStream;
+struct FileStreamRegistryAccess_nid_no_patch;
 extern "C" std::recursive_mutex& FileStreamRegistryMutex_nid_no_patch();
 extern "C" FileStream*& FileStreamRegistryHead_nid_no_patch();
 void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate = {});
 void UnlinkFileStream_nid_no_patch(FileStream* stream);
 std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false);
+std::recursive_mutex* PinFileStreamGate_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false);
 void UnpinFileStream_nid_no_patch(FileStream* stream);
 void RetireFileStream_nid_no_patch(FileStream* stream);
 std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream* stream);
@@ -173,16 +175,22 @@ class FileStream {
     std::atomic<int> _orientation{0};
     char16_t lowSurrogate = 0;
     unsigned pushedBack = 0;
+    static constexpr std::uint64_t PinRegisteredBit_nid_no_patch = 1ULL << 0;
+    static constexpr std::uint64_t PinRetiredBit_nid_no_patch = 1ULL << 1;
+    static constexpr std::uint64_t PinDynamicBit_nid_no_patch = 1ULL << 2;
+    static constexpr std::uint64_t PinOne_nid_no_patch = 1ULL << 3;
+    static constexpr std::uint64_t PinCountMask_nid_no_patch = ~std::uint64_t{7};
+
     FileStream* _nextStream_nid_no_patch = nullptr;
     std::shared_ptr<std::recursive_mutex> _gate_nid_no_patch;
     std::uint64_t _registryId_nid_no_patch = 0;
-    std::uint32_t _pinCount_nid_no_patch = 0;
-    bool _registered_nid_no_patch = false;
-    bool _retired_nid_no_patch = false;
+    std::atomic<std::uint64_t> _pinState_nid_no_patch{0};
 
+    friend struct FileStreamRegistryAccess_nid_no_patch;
     friend void RegisterFileStream_nid_no_patch(FileStream*, std::shared_ptr<std::recursive_mutex>);
     friend void UnlinkFileStream_nid_no_patch(FileStream*);
     friend std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream*, bool);
+    friend std::recursive_mutex* PinFileStreamGate_nid_no_patch(FileStream*, bool);
     friend void UnpinFileStream_nid_no_patch(FileStream*);
     friend void RetireFileStream_nid_no_patch(FileStream*);
     friend std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream*);
@@ -301,7 +309,8 @@ public:
 #ifdef _WIN32
         ReleasePushbackBuffer(LoadHandleAtomic_nid_no_patch());
 #endif
-        if (_registered_nid_no_patch) UnlinkFileStream_nid_no_patch(this);
+        if ((_pinState_nid_no_patch.load(std::memory_order_acquire) & PinRegisteredBit_nid_no_patch) != 0)
+            UnlinkFileStream_nid_no_patch(this);
     }
 
     void Register_nid_no_patch(std::shared_ptr<std::recursive_mutex> preallocatedGate = {}) {
@@ -313,7 +322,9 @@ public:
     FileStream* NextStream_nid_no_patch() const { return _nextStream_nid_no_patch; }
     std::FILE* RawHandle_nid_no_patch() const { return LoadHandleAtomic_nid_no_patch(); }
     std::shared_ptr<std::recursive_mutex> GatePtr_nid_no_patch() const { return _gate_nid_no_patch; }
-    bool IsRetired_nid_no_patch() const { return _retired_nid_no_patch; }
+    bool IsRetired_nid_no_patch() const {
+        return (_pinState_nid_no_patch.load(std::memory_order_acquire) & PinRetiredBit_nid_no_patch) != 0;
+    }
 
     FileStream(const FileStream&) = delete;
     FileStream& operator=(const FileStream&) = delete;
@@ -896,17 +907,28 @@ inline FileStreamLease_nid_no_patch AcquireFileStreamLease_nid_no_patch(FileStre
 }
 
 class FileStreamOperation_nid_no_patch {
-    FileStreamLease_nid_no_patch _lease;
+    struct PinHolder {
+        FileStream* stream = nullptr;
+        ~PinHolder() {
+            if (stream) UnpinFileStream_nid_no_patch(stream);
+        }
+    };
+
+    PinHolder _pin{};
+    std::recursive_mutex* _gate = nullptr;
     std::unique_lock<std::recursive_mutex> _lock;
 public:
     explicit FileStreamOperation_nid_no_patch(FileStream* stream)
-        : _lease(AcquireFileStreamLease_nid_no_patch(stream, true)) {
-        if (_lease.Valid()) _lock = std::unique_lock<std::recursive_mutex>(*_lease.Gate());
+        : _gate(PinFileStreamGate_nid_no_patch(stream, true)) {
+        if (_gate) {
+            _pin.stream = stream;
+            _lock = std::unique_lock<std::recursive_mutex>(*_gate);
+        }
     }
     FileStreamOperation_nid_no_patch(const FileStreamOperation_nid_no_patch&) = delete;
     FileStreamOperation_nid_no_patch& operator=(const FileStreamOperation_nid_no_patch&) = delete;
-    bool Valid() const { return _lease.Valid(); }
-    bool Open() const { return Valid() && _lease.Stream()->IsOpen(); }
+    bool Valid() const { return _pin.stream != nullptr && _gate != nullptr; }
+    bool Open() const { return Valid() && _pin.stream->IsOpen(); }
     void Require(const char* function) const {
         if (!Valid()) throw std::runtime_error(std::string(function) + ": null or closed stream");
     }

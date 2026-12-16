@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -871,11 +872,96 @@ std::uint64_t& ReservedRegistryIdsRef_nid_no_patch() {
     return reserved;
 }
 
+constexpr std::size_t FileStreamShardCount_nid_no_patch = 256;
+
+struct alignas(128) FileStreamShard_nid_no_patch {
+    std::mutex mutex;
+    std::vector<FileStream*> streams;
+};
+
+FileStreamShard_nid_no_patch& FileStreamShardFor_nid_no_patch(const FileStream* stream) {
+    static auto& shards = *new std::array<FileStreamShard_nid_no_patch, FileStreamShardCount_nid_no_patch>();
+    auto hash = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(stream));
+    hash ^= hash >> 30;
+    hash *= 0xbf58476d1ce4e5b9ULL;
+    hash ^= hash >> 27;
+    hash *= 0x94d049bb133111ebULL;
+    hash ^= hash >> 31;
+    return shards[static_cast<std::size_t>(hash & (FileStreamShardCount_nid_no_patch - 1))];
 }
+
+}
+
+struct FileStreamRegistryAccess_nid_no_patch {
+    static bool ShouldDestroyAfterUpdate(std::uint64_t state) {
+        return (state & (FileStream::PinCountMask_nid_no_patch | FileStream::PinRetiredBit_nid_no_patch
+            | FileStream::PinRegisteredBit_nid_no_patch | FileStream::PinDynamicBit_nid_no_patch))
+            == (FileStream::PinRetiredBit_nid_no_patch | FileStream::PinDynamicBit_nid_no_patch);
+    }
+
+    static bool UnlinkLocked(FileStream* stream, FileStreamShard_nid_no_patch& shard) {
+        for (FileStream** link = &FileStreamRegistryHead_nid_no_patch(); *link != nullptr; link = &(*link)->_nextStream_nid_no_patch) {
+            if (*link == stream) {
+                *link = stream->_nextStream_nid_no_patch;
+                stream->_nextStream_nid_no_patch = nullptr;
+                break;
+            }
+        }
+        const auto it = std::find(shard.streams.begin(), shard.streams.end(), stream);
+        if (it != shard.streams.end()) shard.streams.erase(it);
+        const std::uint64_t after = stream->_pinState_nid_no_patch.fetch_and(
+            ~FileStream::PinRegisteredBit_nid_no_patch, std::memory_order_acq_rel)
+            & ~FileStream::PinRegisteredBit_nid_no_patch;
+        return ShouldDestroyAfterUpdate(after);
+    }
+
+    template <typename Fn>
+    static auto Pin(FileStream* stream, bool allowRetiredStatic, Fn&& onPinned)
+        -> decltype(onPinned(std::declval<FileStream*>())) {
+        using ReturnType = decltype(onPinned(std::declval<FileStream*>()));
+        if (!stream) return ReturnType{};
+        auto& shard = FileStreamShardFor_nid_no_patch(stream);
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        if (std::find(shard.streams.begin(), shard.streams.end(), stream) == shard.streams.end()) return ReturnType{};
+        const std::uint64_t state = stream->_pinState_nid_no_patch.load(std::memory_order_relaxed);
+        if ((state & FileStream::PinRetiredBit_nid_no_patch) != 0
+            && (!allowRetiredStatic || (state & FileStream::PinDynamicBit_nid_no_patch) != 0)) {
+            return ReturnType{};
+        }
+        if ((state & FileStream::PinCountMask_nid_no_patch) == FileStream::PinCountMask_nid_no_patch)
+            throw std::runtime_error("FileStream: pin count overflow");
+        stream->_pinState_nid_no_patch.fetch_add(FileStream::PinOne_nid_no_patch, std::memory_order_acquire);
+        return onPinned(stream);
+    }
+
+    static std::shared_ptr<std::recursive_mutex> GatePtr(const FileStream* stream) {
+        return stream->_gate_nid_no_patch;
+    }
+
+    static std::recursive_mutex* RawGate(const FileStream* stream) {
+        return stream->_gate_nid_no_patch.get();
+    }
+
+    static std::uint64_t FetchSubPin(FileStream* stream) {
+        return stream->_pinState_nid_no_patch.fetch_sub(FileStream::PinOne_nid_no_patch, std::memory_order_acq_rel);
+    }
+
+    static void UndoEmptyUnpin(FileStream* stream) {
+        stream->_pinState_nid_no_patch.fetch_add(FileStream::PinOne_nid_no_patch, std::memory_order_relaxed);
+    }
+
+    static constexpr std::uint64_t PinOne() { return FileStream::PinOne_nid_no_patch; }
+    static constexpr std::uint64_t PinCountMask() { return FileStream::PinCountMask_nid_no_patch; }
+    static constexpr std::uint64_t PinRetiredBit() { return FileStream::PinRetiredBit_nid_no_patch; }
+    static constexpr std::uint64_t PinRegisteredBit() { return FileStream::PinRegisteredBit_nid_no_patch; }
+    static constexpr std::uint64_t PinDynamicBit() { return FileStream::PinDynamicBit_nid_no_patch; }
+};
 
 void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-    if (stream->_registered_nid_no_patch) return;
+    auto& shard = FileStreamShardFor_nid_no_patch(stream);
+    std::lock_guard<std::mutex> shardLock(shard.mutex);
+    if ((stream->_pinState_nid_no_patch.load(std::memory_order_relaxed) & FileStreamRegistryAccess_nid_no_patch::PinRegisteredBit()) != 0) return;
     std::shared_ptr<std::recursive_mutex> gate;
     std::FILE* const native = stream->RawHandle_nid_no_patch();
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr && !gate; cur = cur->_nextStream_nid_no_patch) {
@@ -890,60 +976,71 @@ void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::re
     stream->_registryId_nid_no_patch = nextId++;
     stream->_nextStream_nid_no_patch = FileStreamRegistryHead_nid_no_patch();
     FileStreamRegistryHead_nid_no_patch() = stream;
-    stream->_registered_nid_no_patch = true;
-    stream->_retired_nid_no_patch = false;
+    shard.streams.push_back(stream);
+    std::uint64_t initialState = FileStreamRegistryAccess_nid_no_patch::PinRegisteredBit();
+    if (stream->IsDynamic()) initialState |= FileStreamRegistryAccess_nid_no_patch::PinDynamicBit();
+    stream->_pinState_nid_no_patch.store(initialState, std::memory_order_release);
 }
 
 void UnlinkFileStream_nid_no_patch(FileStream* stream) {
-    std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-    for (FileStream** link = &FileStreamRegistryHead_nid_no_patch(); *link != nullptr; link = &(*link)->_nextStream_nid_no_patch) {
-        if (*link == stream) {
-            *link = stream->_nextStream_nid_no_patch;
-            stream->_nextStream_nid_no_patch = nullptr;
-            stream->_registered_nid_no_patch = false;
-            return;
-        }
-    }
-}
-
-std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic) {
-    if (!stream) return nullptr;
-    std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-    for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr; cur = cur->_nextStream_nid_no_patch) {
-        if (cur == stream) {
-            if (stream->_retired_nid_no_patch && (!allowRetiredStatic || stream->IsDynamic())) return nullptr;
-            if (stream->_pinCount_nid_no_patch == std::numeric_limits<std::uint32_t>::max())
-                throw std::runtime_error("FileStream: pin count overflow");
-            ++stream->_pinCount_nid_no_patch;
-            return stream->_gate_nid_no_patch;
-        }
-    }
-    return nullptr;
-}
-
-void UnpinFileStream_nid_no_patch(FileStream* stream) {
     if (!stream) return;
     bool destroy = false;
     {
         std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-        if (stream->_pinCount_nid_no_patch > 0) --stream->_pinCount_nid_no_patch;
-        if (stream->_pinCount_nid_no_patch == 0 && stream->_retired_nid_no_patch
-            && !stream->_registered_nid_no_patch && stream->IsDynamic()) destroy = true;
+        auto& shard = FileStreamShardFor_nid_no_patch(stream);
+        std::lock_guard<std::mutex> shardLock(shard.mutex);
+        destroy = FileStreamRegistryAccess_nid_no_patch::UnlinkLocked(stream, shard);
     }
     if (destroy) delete stream;
 }
 
+std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic) {
+    return FileStreamRegistryAccess_nid_no_patch::Pin(stream, allowRetiredStatic,
+        [](FileStream* pinned) { return FileStreamRegistryAccess_nid_no_patch::GatePtr(pinned); });
+}
+
+std::recursive_mutex* PinFileStreamGate_nid_no_patch(FileStream* stream, bool allowRetiredStatic) {
+    return FileStreamRegistryAccess_nid_no_patch::Pin(stream, allowRetiredStatic,
+        [](FileStream* pinned) { return FileStreamRegistryAccess_nid_no_patch::RawGate(pinned); });
+}
+
+void UnpinFileStream_nid_no_patch(FileStream* stream) {
+    if (!stream) return;
+    const std::uint64_t previous = FileStreamRegistryAccess_nid_no_patch::FetchSubPin(stream);
+    if ((previous & FileStreamRegistryAccess_nid_no_patch::PinCountMask()) == 0) {
+        FileStreamRegistryAccess_nid_no_patch::UndoEmptyUnpin(stream);
+        return;
+    }
+    const std::uint64_t after = previous - FileStreamRegistryAccess_nid_no_patch::PinOne();
+    if (FileStreamRegistryAccess_nid_no_patch::ShouldDestroyAfterUpdate(after)) delete stream;
+}
+
 void RetireFileStream_nid_no_patch(FileStream* stream) {
     if (!stream) return;
-    std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-    stream->_retired_nid_no_patch = true;
-    if (stream->IsDynamic() && stream->_registered_nid_no_patch) UnlinkFileStream_nid_no_patch(stream);
+    bool destroy = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
+        auto& shard = FileStreamShardFor_nid_no_patch(stream);
+        std::lock_guard<std::mutex> shardLock(shard.mutex);
+        const std::uint64_t state = stream->_pinState_nid_no_patch.fetch_or(
+            FileStreamRegistryAccess_nid_no_patch::PinRetiredBit(), std::memory_order_acq_rel)
+            | FileStreamRegistryAccess_nid_no_patch::PinRetiredBit();
+        if ((state & FileStreamRegistryAccess_nid_no_patch::PinDynamicBit()) != 0
+            && (state & FileStreamRegistryAccess_nid_no_patch::PinRegisteredBit()) != 0) {
+            destroy = FileStreamRegistryAccess_nid_no_patch::UnlinkLocked(stream, shard);
+        }
+    }
+    if (destroy) delete stream;
 }
 
 std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream* stream) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-    if (!stream->_registered_nid_no_patch || (stream->_retired_nid_no_patch && stream->IsDynamic())) return std::nullopt;
-    if (!stream->_retired_nid_no_patch) return 0;
+    const std::uint64_t state = stream->_pinState_nid_no_patch.load(std::memory_order_relaxed);
+    if ((state & FileStreamRegistryAccess_nid_no_patch::PinRegisteredBit()) == 0
+        || ((state & FileStreamRegistryAccess_nid_no_patch::PinRetiredBit()) != 0 && stream->IsDynamic())) {
+        return std::nullopt;
+    }
+    if ((state & FileStreamRegistryAccess_nid_no_patch::PinRetiredBit()) == 0) return 0;
     const auto nextId = NextRegistryIdRef_nid_no_patch();
     auto& reserved = ReservedRegistryIdsRef_nid_no_patch();
     if (nextId == 0 || reserved >= std::numeric_limits<std::uint64_t>::max() - nextId + 1)
@@ -955,9 +1052,12 @@ std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream* st
 void PublishFileStreamReopen_nid_no_patch(FileStream* stream, std::uint64_t reservation) {
     if (reservation == 0) return;
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
+    auto& shard = FileStreamShardFor_nid_no_patch(stream);
+    std::lock_guard<std::mutex> shardLock(shard.mutex);
     --ReservedRegistryIdsRef_nid_no_patch();
     stream->_registryId_nid_no_patch = NextRegistryIdRef_nid_no_patch()++;
-    stream->_retired_nid_no_patch = false;
+    stream->_pinState_nid_no_patch.fetch_and(
+        ~FileStreamRegistryAccess_nid_no_patch::PinRetiredBit(), std::memory_order_acq_rel);
 }
 
 void CancelFileStreamReopenReservation_nid_no_patch(std::uint64_t reservation) {
@@ -968,7 +1068,9 @@ void CancelFileStreamReopenReservation_nid_no_patch(std::uint64_t reservation) {
 
 bool IsFileStreamInSnapshot_nid_no_patch(FileStream* stream, std::uint64_t snapshot) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-    return stream->_registered_nid_no_patch && !stream->_retired_nid_no_patch
+    const std::uint64_t state = stream->_pinState_nid_no_patch.load(std::memory_order_relaxed);
+    return (state & FileStreamRegistryAccess_nid_no_patch::PinRegisteredBit()) != 0
+        && (state & FileStreamRegistryAccess_nid_no_patch::PinRetiredBit()) == 0
         && stream->_registryId_nid_no_patch <= snapshot;
 }
 
@@ -977,14 +1079,18 @@ PinNextFileStream_nid_no_patch(std::uint64_t& cursor) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
     FileStream* best = nullptr;
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr; cur = cur->_nextStream_nid_no_patch) {
-        if (cur->_retired_nid_no_patch) continue;
+        if ((cur->_pinState_nid_no_patch.load(std::memory_order_relaxed)
+                & FileStreamRegistryAccess_nid_no_patch::PinRetiredBit()) != 0) continue;
         if (cur->_registryId_nid_no_patch > cursor) continue;
         if (!best || cur->_registryId_nid_no_patch > best->_registryId_nid_no_patch) best = cur;
     }
     if (!best) return {nullptr, nullptr};
-    if (best->_pinCount_nid_no_patch == std::numeric_limits<std::uint32_t>::max())
+    auto& shard = FileStreamShardFor_nid_no_patch(best);
+    std::lock_guard<std::mutex> shardLock(shard.mutex);
+    const std::uint64_t state = best->_pinState_nid_no_patch.load(std::memory_order_relaxed);
+    if ((state & FileStreamRegistryAccess_nid_no_patch::PinCountMask()) == FileStreamRegistryAccess_nid_no_patch::PinCountMask())
         throw std::runtime_error("FileStream: pin count overflow");
-    ++best->_pinCount_nid_no_patch;
+    best->_pinState_nid_no_patch.fetch_add(FileStreamRegistryAccess_nid_no_patch::PinOne(), std::memory_order_acquire);
     cursor = best->_registryId_nid_no_patch > 0 ? best->_registryId_nid_no_patch - 1 : 0;
     return {best, best->_gate_nid_no_patch};
 }
@@ -1020,7 +1126,7 @@ void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* me
     source->ClearPushback();
     if (!members) return;
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr; cur = cur->_nextStream_nid_no_patch) {
-        if (cur == source || cur->_retired_nid_no_patch || cur->_registryId_nid_no_patch > snapshot
+        if (cur == source || cur->IsRetired_nid_no_patch() || cur->_registryId_nid_no_patch > snapshot
             || cur->_gate_nid_no_patch != source->_gate_nid_no_patch || cur->RawHandle_nid_no_patch() != members) continue;
         cur->StoreHandleAtomic_nid_no_patch(source->RawHandle_nid_no_patch());
         cur->_guest = source->_guest;
