@@ -628,11 +628,8 @@ int APS5_VABI scePadVrControllerRead(std::int32_t handle, PadVrControllerData* d
 }
 
 int APS5_VABI scePadVrControllerGetTriggerEffectState(std::int32_t leftHandle, std::int32_t rightHandle, PadTriggerEffectStateInformation* states) {
- (void)leftHandle;
- (void)rightHandle;
- (void)states;
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ if (states == nullptr) return PAD_ERROR_INVALID_ARG;
+ return VrControllerHandleStatus();
 }
 
 int APS5_VABI scePadVrControllerReadState(int handle, PadVrControllerData* state) {
@@ -685,11 +682,8 @@ int APS5_VABI scePadUnknown_n3kSX62fgNo() {
 }
 
 int APS5_VABI scePadVrControllerGetTriggerEffectStates(std::int32_t leftHandle, std::int32_t rightHandle, PadTriggerEffectStateInformation* states) {
-    (void)leftHandle;
-    (void)rightHandle;
-    (void)states;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (states == nullptr) return PAD_ERROR_INVALID_ARG;
+    return VrControllerHandleStatus();
 }
 
 int APS5_VABI scePadGetAccessibilityControllerState(int handle, std::uint32_t* state) {
