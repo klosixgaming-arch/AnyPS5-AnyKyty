@@ -89,6 +89,8 @@ public:
 
 private:
     std::recursive_mutex mutex;
+    std::atomic<std::thread::id> owner{};
+    std::size_t depth = 0;
 };
 
 EventPropertyMutex& PublicEventPropertyMutex();
