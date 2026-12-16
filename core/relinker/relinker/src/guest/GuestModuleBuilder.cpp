@@ -834,10 +834,8 @@ std::vector<BackupCopy> RemoveBackupCopies(std::vector<GuestModuleInput>& module
     std::map<std::size_t, GuestModuleIdentity> identities;
     const auto identity = [&](std::size_t index) -> const GuestModuleIdentity& {
         const auto [found, inserted] = identities.try_emplace(index);
-        if (inserted) {
-            auto image = GuestImageReader().Read(modules[index].Path, modules[index].Bytes, true, functionSymbolRoots);
-            found->second = {std::move(image.Soname), std::move(image.ModuleNames)};
-        }
+        if (inserted)
+            found->second = GuestImageReader().ReadIdentity(modules[index].Path, modules[index].Bytes);
         return found->second;
     };
     const auto match = [&](std::size_t copy, std::size_t original) -> const char* {

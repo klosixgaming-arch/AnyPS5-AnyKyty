@@ -1757,7 +1757,13 @@ void frameSegment(
                     if (reason == nullptr) reason = "rsp operand in another stub that cannot move";
                     continue;
                 }
-                if (auto moved = movedDisplacement(use, bodyShift)) moves.emplace(k, std::pair{body[k].Offset + use.DispOffset, std::move(*moved)});
+                if (auto moved = movedDisplacement(use, bodyShift)) {
+                    if (segmentAccess(body[k].Info)) {
+                        if (reason == nullptr) reason = "overlaps an FS/GS memory access";
+                        continue;
+                    }
+                    moves.emplace(k, std::pair{body[k].Offset + use.DispOffset, std::move(*moved)});
+                }
                 else stubbed.push_back(k);
             }
             const auto prologueEnd = p > 0 ? body[p - 1].Offset + body[p - 1].Length : start;

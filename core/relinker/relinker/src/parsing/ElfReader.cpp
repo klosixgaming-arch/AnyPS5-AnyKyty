@@ -136,7 +136,7 @@ std::vector<ProgramHeader> ElfReader::ReadProgramHeaders() const {
     if (!_rangeFits(header.ProgramHeaderOffset, tableSize, _fileBuffer.size())) {
         throw RelinkerException("FileByteOffset out of bounds", header.ProgramHeaderOffset);
     }
-    if (header.ProgramHeaderCount == std::uint16_t{0xffff}) {
+    if (header.ProgramHeaderCount == PN_XNUM) {
         throw RelinkerException("Extended program header counts are not supported", 0x38);
     }
 
@@ -243,7 +243,7 @@ std::vector<SectionHeader> ElfReader::_readSectionHeaders(const bool resolveName
     std::uint64_t sectionCount = header.SectionHeaderCount;
     std::uint64_t stringIndex = header.SectionHeaderStringIndex;
     const bool extendedCount = sectionCount == 0 && header.SectionHeaderOffset != 0;
-    const bool extendedStringIndex = stringIndex == std::uint16_t{0xffff} && header.SectionHeaderOffset != 0;
+    const bool extendedStringIndex = stringIndex == SHN_XINDEX && header.SectionHeaderOffset != 0;
     if (extendedCount || extendedStringIndex) {
         if (header.SectionHeaderEntrySize != kShdrEntrySize) {
             throw RelinkerException("Invalid ELF section header entry size: expected 64 bytes", 0x3a);

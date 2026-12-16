@@ -3,6 +3,7 @@
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
 #include <relinker/analysis/RelativeJumpTables.hpp>
+#include <relinker/parsing/ElfReader.hpp>
 #include <relinker/parsing/RelrRelocations.hpp>
 #include <codegen/IInstructionScanner.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
@@ -456,10 +457,14 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         return false;
     };
     std::map<std::uint64_t, std::uint64_t> tags;
-    std::optional<std::uint64_t> sceBase;
+    const Domain::ProgramHeader* sceSegment = nullptr;
     bool hasDynamic = false;
     for (const auto& header : headers) {
-        if (header.Type == 0x61000000) sceBase = header.Offset;
+        if (header.Type == 0x61000000) {
+            if (sceSegment != nullptr) throw Domain::RelinkerException("Code analysis: multiple PT_SCE_DYNLIBDATA segments", header.Offset);
+            range(header.Offset, header.FileSize);
+            sceSegment = &header;
+        }
         if (header.Type != 2) continue;
         if (hasDynamic) throw Domain::RelinkerException("Code analysis: invalid dynamic segment");
         hasDynamic = true;
@@ -485,8 +490,10 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         const auto address = value(standard, sce);
         if (!address) throw Domain::RelinkerException("Code analysis: missing table");
         if (tags.contains(standard)) return fileOffset(*address, size);
-        if (!sceBase || *address > std::numeric_limits<std::uint64_t>::max() - *sceBase) throw Domain::RelinkerException("Code analysis: invalid SCE table");
-        const auto offset = *sceBase + *address;
+        if (sceSegment == nullptr) throw Domain::RelinkerException("Code analysis: invalid SCE table", *address);
+        if (*address > sceSegment->FileSize || size > sceSegment->FileSize - *address)
+            throw Domain::RelinkerException("Code analysis: SCE table exceeds PT_SCE_DYNLIBDATA", *address);
+        const auto offset = sceSegment->Offset + *address;
         range(offset, size);
         return offset;
     };
@@ -504,7 +511,7 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         header.MappedAddress = begin;
         header.FileSize = end - begin;
     };
-    if (sceBase) {
+    if (sceSegment != nullptr) {
         const auto unwindFunctions = UnusedNidFilter::ReadExceptionFunctions(bytes, headers, {}, {});
         for (const auto& function : unwindFunctions) sceFunctions.push_back({function.Begin, function.End});
         sceFunctions = Codegen::MergeCodeRanges(std::move(sceFunctions));
@@ -525,8 +532,10 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0)
             executableHeaders.push_back(header);
     SegmentAddressSet rootBits(executableHeaders);
+    SegmentAddressSet rangeOnlyRoots(executableHeaders);
     std::set<std::uint64_t> functionEntries;
     std::map<std::uint64_t, std::uint64_t> functions;
+    std::set<std::uint64_t> unwindBegins;
     std::map<std::uint64_t, std::uint64_t> unwindRanges;
     std::map<std::uint64_t, std::uint64_t> tables;
     const auto inTable = [&](std::uint64_t address) {
@@ -535,7 +544,8 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         return after != tables.begin() && address < std::prev(after)->second;
     };
     const auto addRoot = [&](std::uint64_t address) {
-        if (!inTable(address)) rootBits.AddIfInSegment(address);
+        if (!inTable(address) && !rootBits.AddIfInSegment(address))
+            rangeOnlyRoots.ClearRange(address, address + 1);
     };
     const auto sceFunctionAfter = [&](std::uint64_t address) {
         return std::upper_bound(sceFunctions.begin(), sceFunctions.end(), address, [](std::uint64_t value, const Domain::CodeRange& function) { return value < function.Begin; });
@@ -658,10 +668,15 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         }
         if (!mapped) throw Domain::RelinkerException("Code analysis: function is not file-backed", begin);
         const auto [position, inserted] = functions.emplace(begin, begin + size);
-        if (!inserted && !symbolAlias && position->second != begin + size)
-            throw Domain::RelinkerException("Code analysis: conflicting function ranges", begin);
+        if (!inserted && !symbolAlias && position->second != begin + size) {
+            if (position->second < begin + size || unwindBegins.contains(begin))
+                throw Domain::RelinkerException("Code analysis: conflicting function ranges", begin);
+            position->second = begin + size;
+        }
+        if (!symbolAlias) unwindBegins.insert(begin);
         position->second = std::max(position->second, begin + size);
-        rootBits.AddIfInSegment(begin);
+        if (rootBits.AddIfInSegment(begin))
+            rangeOnlyRoots.AddIfInSegment(begin);
     };
     range(0, 64);
     if (const auto entry = Io::ReadU64(bytes, 24); entry != 0) addRoot(entry);
@@ -730,6 +745,9 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
                     throw Domain::RelinkerException("Code analysis: invalid GNU hash chain", address);
                 if (chain & 1) break;
             }
+        } else {
+            const auto symbolOffset = table(6, 0x61000039, symbolCount * 24);
+            symbolCount = ElfReader(bytes).ReadDynamicSymbolCount(symbolOffset, firstSymbol);
         }
     }
     std::uint64_t symbols = 0;
@@ -748,15 +766,23 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
                 if (!functionSymbolRoots) addFunction(address, Io::ReadU64(bytes, offset + 16), true);
             }
         }
+    } else if (sceSegment != nullptr && tags.contains(0x61000039)) {
+        (void)table(6, 0x61000039, 0);
     }
     CodePointers pointers;
     std::set<std::uint64_t> importSlots;
     std::set<std::uint64_t> relativeSlots;
     const auto relocationRange = [&](std::uint64_t addressTag, std::uint64_t sceAddressTag, std::uint64_t sizeTag, std::uint64_t sceSizeTag) -> std::pair<std::uint64_t, std::uint64_t> {
         const auto size = value(sizeTag, sceSizeTag);
-        if (!size) return {0, 0};
+        if (!size) {
+            if (sceSegment != nullptr && tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
+            return {0, 0};
+        }
         if (*size % 24 != 0) throw Domain::RelinkerException("Code analysis: invalid relocation table size");
-        if (*size == 0) return {0, 0};
+        if (*size == 0) {
+            if (sceSegment != nullptr && tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
+            return {0, 0};
+        }
         return {table(addressTag, sceAddressTag, *size), *size};
     };
     const auto [relaOffset, relaSize] = relocationRange(7, 0x6100002f, 8, 0x61000031);
@@ -828,7 +854,7 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         addFunction(function.Begin, function.End - function.Begin, false);
         for (const auto target : function.ExtraTargets) addRoot(target);
     }
-    if (sceBase || !functions.empty()) {
+    if (sceSegment != nullptr || !functions.empty()) {
         const std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(functions.begin(), functions.end());
         for (const auto& header : executableHeaders) {
             const std::span<const std::uint8_t> segment(bytes.data() + header.Offset, header.FileSize);
@@ -876,9 +902,36 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         }
         return nullptr;
     };
+    std::set<std::uint64_t> discardedFunctions;
+    const auto insideEnclosingInstruction = [&](std::uint64_t begin, std::uint64_t end) {
+        for (auto outer = functions.lower_bound(begin); outer != functions.begin();) {
+            --outer;
+            const auto [outerBegin, outerEnd] = *outer;
+            if (outerEnd <= begin || end > outerEnd || discardedFunctions.contains(outerBegin)) continue;
+            const auto outerOffset = fileOffset(outerBegin, outerEnd - outerBegin);
+            for (auto addr = outerBegin; addr < begin;) {
+                try {
+                    const auto length = decoder.DecodeInstruction(bytes.data() + outerOffset + addr - outerBegin, outerEnd - addr).Length;
+                    if (length == 0 || length > outerEnd - addr) break;
+                    addr += length;
+                } catch (const Codegen::CodegenException&) {
+                    break;
+                }
+                if (addr > begin) return true;
+            }
+        }
+        return false;
+    };
+    std::uint64_t decodedEnd = 0;
     auto nextUnwind = unwindRanges.begin();
     const bool hasProgress = static_cast<bool>(progress);
     for (const auto& [begin, end] : functions) {
+        if (begin < decodedEnd && rangeOnlyRoots.Contains(begin) && insideEnclosingInstruction(begin, end)) {
+            discardedFunctions.insert(begin);
+            rootBits.ClearRange(begin, begin + 1);
+            continue;
+        }
+        decodedEnd = std::max(decodedEnd, end);
         const auto offset = fileOffset(begin, end - begin);
         while (nextUnwind != unwindRanges.end() && nextUnwind->first <= begin)
             ++nextUnwind;
@@ -937,9 +990,9 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
             Codegen::DecodedInstructionInfo info;
             bool crossing = false;
             try {
-                info = decoder.DecodeInstruction(instrBytes, instrAvailable);
+                info = decoder.DecodeInstruction(instrBytes, end - address);
             } catch (const Codegen::CodegenException& error) {
-                const auto tailBytes = end - address;
+                bool decodedFull = false;
                 bool tailHasFsPrefix = false;
                 for (auto probe = address; probe < end; ++probe) {
                     const auto b = bytes[offset + probe - begin];
@@ -952,15 +1005,45 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
                         break;
                     }
                 }
-                if (tailBytes > 15 || tailHasFsPrefix)
-                    throw Domain::RelinkerException(std::string("Code analysis: ") + error.what(), address);
-                if (message) {
-                    std::ostringstream text;
-                    text << "Code analysis: skipped an undecodable tail at 0x" << std::hex << address;
-                    message(text.str());
+                if (instrAvailable > end - address) {
+                    try {
+                        const auto candidate = decoder.DecodeInstruction(instrBytes, instrAvailable);
+                        const bool terminator = candidate.FlowKind == Codegen::ControlFlowKind::UnconditionalJump ||
+                                                candidate.FlowKind == Codegen::ControlFlowKind::IndirectJump ||
+                                                candidate.FlowKind == Codegen::ControlFlowKind::Return ||
+                                                candidate.FlowKind == Codegen::ControlFlowKind::Trap;
+                        const bool tls = candidate.HasMemoryOperand && (candidate.SegmentPrefix == 0x64 || candidate.SegmentPrefix == 0x65);
+                        if (terminator || tls || !tailHasFsPrefix) {
+                            info = candidate;
+                            decodedFull = true;
+                        }
+                    } catch (const Codegen::CodegenException&) {
+                    }
                 }
-                skipped.emplace_back(address, end);
-                break;
+                if (!decodedFull) {
+                    const auto tailBytes = end - address;
+                    bool tailHasFsPrefix = false;
+                    for (auto probe = address; probe < end; ++probe) {
+                        const auto b = bytes[offset + probe - begin];
+                        if (b == 0x64) {
+                            tailHasFsPrefix = true;
+                            break;
+                        }
+                        if (b != 0x66 && b != 0x67 && b != 0xf0 && b != 0xf2 && b != 0xf3 &&
+                            b != 0x2e && b != 0x36 && b != 0x3e && b != 0x26 && (b < 0x40 || b > 0x4f)) {
+                            break;
+                        }
+                    }
+                    if (tailBytes > 15 || tailHasFsPrefix)
+                        throw Domain::RelinkerException(std::string("Code analysis: ") + error.what(), address);
+                    if (message) {
+                        std::ostringstream text;
+                        text << "Code analysis: skipped an undecodable tail at 0x" << std::hex << address;
+                        message(text.str());
+                    }
+                    skipped.emplace_back(address, end);
+                    break;
+                }
             }
             if (info.Length == 0 || address + info.Length > availableEnd)
                 throw Domain::RelinkerException("Code analysis: instruction crosses the executable segment", address);
