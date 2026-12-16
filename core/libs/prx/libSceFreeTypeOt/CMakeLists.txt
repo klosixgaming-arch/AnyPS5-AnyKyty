@@ -1,5 +1,5 @@
 add_library(libSceFreeTypeOt SHARED EXCLUDE_FROM_ALL Export.cpp ../libSceFreeType/src/OutlineBorders.cpp
-        ../libSceFreeType/src/OutlineDecompose.cpp ../libSceFreeType/src/OutlineOrientation.cpp ../libSceFreeType/src/Trigonometry.cpp
+        ../libSceFreeType/src/OutlineDecompose.cpp ../libSceFreeType/src/OutlineOrientation.cpp
         ../libSceFreeType/src/MemoryRecord.cpp)
 target_include_directories(libSceFreeTypeOt PRIVATE ${LIBS_INCLUDE_DIR})
 include("${CMAKE_CURRENT_LIST_DIR}/Stream.cmake")
@@ -74,6 +74,7 @@ if(BUILD_TESTING)
     endif()
 
     add_test_executable(guest_freetype_ot_tests NO_RUNTIME_DLL_STAGING ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOt.cpp)
+    target_compile_definitions(guest_freetype_ot_tests PRIVATE ANYPS5_FREETYPE_BUNDLED=$<NOT:$<BOOL:${ANYPS5_USE_SYSTEM_DEPS}>>)
     target_include_directories(guest_freetype_ot_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_freetype_ot_tests PRIVATE freetype ${CMAKE_DL_LIBS})
     if(WIN32)
@@ -90,6 +91,28 @@ if(BUILD_TESTING)
         set_tests_properties(guest_freetype_ot PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOt>")
         set_tests_properties(guest_freetype_ot_patched PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${PATCHED_DIR}")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_freetype_ot_glyph_mutation_tests NO_RUNTIME_DLL_STAGING ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOtGlyphMutations.cpp)
+    target_include_directories(guest_freetype_ot_glyph_mutation_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_freetype_ot_glyph_mutation_tests PRIVATE freetype ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(guest_freetype_ot_glyph_mutation_tests PRIVATE libc)
+    endif()
+    configure_windows_unwind(guest_freetype_ot_glyph_mutation_tests)
+    add_custom_target(guest_freetype_ot_glyph_mutation_libraries DEPENDS
+        libSceFreeType libSceFreeTypeOt ${PATCHED_DIR}/libSceFreeType.prx ${PATCHED_DIR}/libSceFreeTypeOt.prx ${PATCHED_DIR}/libkernel.prx ${LIBC_PATCHED})
+    add_dependencies(guest_freetype_ot_glyph_mutation_tests guest_freetype_ot_glyph_mutation_libraries)
+    add_test(NAME guest_freetype_ot_glyph_mutation COMMAND guest_freetype_ot_glyph_mutation_tests $<TARGET_FILE:libSceFreeType> $<TARGET_FILE:libSceFreeTypeOt> raw)
+    add_test(NAME guest_freetype_ot_glyph_mutation_patched COMMAND guest_freetype_ot_glyph_mutation_tests ${PATCHED_DIR}/libSceFreeType.prx ${PATCHED_DIR}/libSceFreeTypeOt.prx patched)
+    set_tests_properties(guest_freetype_ot_glyph_mutation guest_freetype_ot_glyph_mutation_patched PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_freetype_ot_glyph_mutation PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOt>")
+        set_tests_properties(guest_freetype_ot_glyph_mutation_patched PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:${PATCHED_DIR}")
     endif()
 endif()
@@ -170,7 +193,7 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-target_sources(libSceFreeTypeOt PRIVATE src/SizeMetrics.cpp)
+target_sources(libSceFreeTypeOt PRIVATE src/SizeMetrics.cpp src/Library.cpp)
 if(ANYPS5_USE_SYSTEM_DEPS)
     target_compile_definitions(libSceFreeTypeOt PRIVATE ANYPS5_FREETYPEOT_SYSTEM_DEPS)
 endif()
@@ -212,6 +235,20 @@ if(BUILD_TESTING)
     set_tests_properties(guest_freetype_ot_system PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_freetype_ot_system PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOt>")
+    endif()
+endif()
+
+target_sources(libSceFreeTypeOt PRIVATE src/GlyphLoader.cpp)
+if(BUILD_TESTING)
+    add_test_executable(guest_freetype_ot_glyph_loader_tests ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOtGlyphLoader.cpp)
+    target_include_directories(guest_freetype_ot_glyph_loader_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_freetype_ot_glyph_loader_tests PRIVATE libSceFreeTypeOt libc)
+    configure_windows_unwind(guest_freetype_ot_glyph_loader_tests)
+    add_test(NAME guest_freetype_ot_glyph_loader COMMAND guest_freetype_ot_glyph_loader_tests)
+    set_tests_properties(guest_freetype_ot_glyph_loader PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_freetype_ot_glyph_loader PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOt>")
     endif()
 endif()
