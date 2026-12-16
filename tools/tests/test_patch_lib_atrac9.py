@@ -15,7 +15,7 @@ BIT_READER_PEEK = "\tconst int byteIndex = br->Position / 8;\n\tconst int bitInd
 DECINIT_GUARD = "header != 0xFE || validationBit != 0"
 UTILITY_REVERSE = "\treturn value >> (32 - bitCount);"
 UTILITY_SIGN_EXTEND = "\treturn (value << shift) >> shift;"
-BIT_ALLOCATION_FINE = "channel->PrecisionsFine[i] = channel->Precisions[i] - 15;"
+FINE_PRECISION = "channel->PrecisionsFine[i] = channel->Precisions[i] - 15;"
 
 
 def write_sources(root, extra_unpack=""):
@@ -24,7 +24,7 @@ def write_sources(root, extra_unpack=""):
     (root / "bit_reader.c").write_text("int peek(void) {\n" + BIT_READER_PEEK + "\n\treturn 0; }\n")
     (root / "decinit.c").write_text("int decinit(void) { return (" + DECINIT_GUARD + "); }\n")
     (root / "utility.c").write_text("int reverse(void) {\n" + UTILITY_REVERSE + "\n}\nint sign_extend(void) {\n" + UTILITY_SIGN_EXTEND + "\n}\n")
-    (root / "bit_allocation.c").write_text("void alloc(void) { " + BIT_ALLOCATION_FINE + " }\n")
+    (root / "bit_allocation.c").write_text("void allocate(void) { " + FINE_PRECISION + " }\n")
 
 
 @unittest.skipUnless(CMAKE, "CMake is required")
