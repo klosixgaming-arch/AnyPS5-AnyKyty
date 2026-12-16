@@ -7,3 +7,4 @@
 ## add Functional
 
 - [WebCore::SecurityOriginData::fromFrame with a frame](../../../core/libs/prx/libSceNKWebKit/src/SecurityOrigin.cpp) (libSceNKWebKit) - a non-null `Frame*` throws `NotImplemented_nid_no_patch` because the console `LocalFrame::document` and `Document::securityOrigin` offsets are not modelled; a null frame returns the default-constructed value as [SecurityOriginData.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/page/SecurityOriginData.cpp#L61-L71) does. Closes when: those offsets are measured on a console.
+

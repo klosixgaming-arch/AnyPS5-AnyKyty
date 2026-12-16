@@ -9,4 +9,4 @@
 
 ## change _Files and fcloseall
 
-- [_Files](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc, NID `qG50MWOiS-Q`, exported at `0x1a0650` by the `libc.prx` of a title) is not implemented. It is that module's array of stream pointers and its length is unmeasured; a table shorter than the console's would let a guest that indexes it read past the end, which is worse than a missing export that fails to resolve. Implementing it needs the console table's length and layout; the stream registry that `fcloseall` walks is not that table.
+- [_Files](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc, NID `qG50MWOiS-Q`, exported at `0x1a0650` by the `libc.prx` of PPSA01341 v01.007.000) is not implemented. It is that module's array of stream pointers and its length is unmeasured; a table shorter than the console's would let a guest that indexes it read past the end, which is worse than a missing export that fails to resolve. Implementing it needs the console table's length and layout; the stream registry that `fcloseall` walks is not that table.

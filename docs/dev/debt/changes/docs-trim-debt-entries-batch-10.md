@@ -6,7 +6,7 @@
 
 ## change [sceAgcDcbSetWorkloadsActive and sceAgcDcbSetWorkloadComplete]
 
-- [sceAgcDcbSetWorkloadsActive and sceAgcDcbSetWorkloadComplete](../../../core/libs/prx/libSceAgc/DcbState/src/Workload.cpp) (libSceAgc) - writes [KytyPS5](https://github.com/KytyPS5/KytyPS5/blob/main/src/libs/agc.cpp) packets: 18-dword (active) or 12-dword (complete) `IT_NOP` with stream id, plus 64-bit workload mask (active) or workload id and clear mask (complete). Returns null for null command buffer, unregistered/out-of-range stream, workload id > 63, or (for active) duplicate id or count 0 or > 63. Layouts and checks come solely from KytyPS5; [prosper](https://github.com/mattias800/prosper/blob/main/prosper/tests/data/console_oracle/agcbuild.golden.tsv) only verifies null return for unregistered streams. A title calls `sceAgcDcbSetWorkloadsActive` while building command buffers (`sceAgcDcbSetWorkloadComplete` unobserved).
+- [sceAgcDcbSetWorkloadsActive and sceAgcDcbSetWorkloadComplete](../../../core/libs/prx/libSceAgc/DcbState/src/Workload.cpp) (libSceAgc) - writes [KytyPS5](https://github.com/KytyPS5/KytyPS5/blob/main/src/libs/agc.cpp) packets: 18-dword (active) or 12-dword (complete) `IT_NOP` with stream id, plus 64-bit workload mask (active) or workload id and clear mask (complete). Returns null for null command buffer, unregistered/out-of-range stream, workload id > 63, or (for active) duplicate id or count 0 or > 63. Layouts and checks come solely from KytyPS5; [prosper](https://github.com/mattias800/prosper/blob/main/prosper/tests/data/console_oracle/agcbuild.golden.tsv) only verifies null return for unregistered streams. `PPSA29866` calls `sceAgcDcbSetWorkloadsActive` while building command buffers (`sceAgcDcbSetWorkloadComplete` unobserved).
 
 # libSceAgcDriver
 
@@ -42,7 +42,7 @@
 
 ## change [sceNgs2RackGetVoiceHandle voice index]
 
-- [sceNgs2RackGetVoiceHandle voice index](../../../core/libs/prx/libSceNgs2.native/src/Rack.cpp) (libSceNgs2.native) - out-of-range voice index returns `0x804A8305` leaving output handle untouched, after invalid-rack (`0x804A8202`) and null-output (`0x804A8010`) checks. Verified in `libSceNgs2.native.sprx` export `MwmHz8pAdAo` (FW 10.01 `0x11f10`, 12.70 `0x12130`, all 1.00–12.70 in [#5916](https://github.com/boykopovar/AnyPS5/pull/5916#issuecomment-6172832590)): out-of-range index uses the same error helper that answers `0x804A8010` for a null output, writing output only on success. Three titles create a 1-voice reverb rack, take voice 0, request voices 1–3 at startup, log the failures, and go on.
+- [sceNgs2RackGetVoiceHandle voice index](../../../core/libs/prx/libSceNgs2.native/src/Rack.cpp) (libSceNgs2.native) - out-of-range voice index returns `0x804A8305` leaving output handle untouched, after invalid-rack (`0x804A8202`) and null-output (`0x804A8010`) checks. Verified in `libSceNgs2.native.sprx` export `MwmHz8pAdAo` (FW 10.01 `0x11f10`, 12.70 `0x12130`, all 1.00–12.70 in [#5916](https://github.com/boykopovar/AnyPS5/pull/5916#issuecomment-6172832590)): out-of-range index uses the same error helper that answers `0x804A8010` for a null output, writing output only on success. *Heretic + Hexen* (`PPSA26525`), *DOOM + DOOM II* (`PPSA21444`), and *STAR WARS: Dark Forces Remaster* (`PPSA19728`) create a 1-voice reverb rack, take voice 0, request voices 1–3 at startup, log the failures, and go on.
 
 # libSceNpSns
 
