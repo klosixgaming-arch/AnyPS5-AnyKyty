@@ -609,21 +609,8 @@ static int mprotect(void* addr, size_t len, int prot) {
     for (const auto& [pieceStart, end] : OutsidePastEnd(start, start + len)) {
         auto* piece = reinterpret_cast<void*>(pieceStart);
         if (prot != PROT_NONE && KernelArena::Get().Owns(piece, end - pieceStart)) CommitArenaRange(piece, end - pieceStart, WinProtFromPosix(prot));
-        auto cursor = pieceStart;
-        while (cursor < end) {
-            MEMORY_BASIC_INFORMATION memory{};
-            if (VirtualQuery(reinterpret_cast<void*>(cursor), &memory, sizeof(memory)) != sizeof(memory))
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "VirtualQuery failed");
-            const auto regionEnd = std::min(end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
-            if (memory.State == MEM_COMMIT) {
-                DWORD old;
-                if (!VirtualProtect(reinterpret_cast<void*>(cursor), regionEnd - cursor, WinProtFromPosix(prot), &old))
-                    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "VirtualProtect failed");
-            } else if (prot != PROT_NONE) {
-                throw std::runtime_error("mprotect of uncommitted memory outside the guest arena");
-            }
-            cursor = regionEnd;
-        }
+        if (!GuestArena::GuestPageTrackProtect_nid_no_patch(piece, end - pieceStart, WinProtFromPosix(prot), prot != PROT_NONE))
+            throw std::runtime_error("mprotect of uncommitted memory outside the guest arena");
     }
     return 0;
 }
@@ -2971,6 +2958,7 @@ int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requir
 int DoMunmap(void* addr, size_t len) {
     Trace("unmap %p+0x%zx", addr, len);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || !addr) return SCE_KERNEL_ERROR_EINVAL;
+    GuestWriteWatch::GuestWriteWatchSettleReads_nid_postfix(addr, len);
     GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
     GuestAllocations::Mutation mutation;
     if (!mutation.Overlaps(addr, len)) return 0;
