@@ -1,3 +1,4 @@
+#include "../src/Faults.hpp"
 #include "TestVulkanDevice.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
@@ -120,6 +121,14 @@ void AppendCondExec32EqualZero(std::vector<uint32_t>& cmd, uint64_t address, uin
 
 void AppendSetPredication32NonZero(std::vector<uint32_t>& cmd, uint32_t condition, uint64_t address) {
 	const uint32_t flags = ((condition & 1u) << 8u) | (3u << 16u);
+	cmd.push_back(KYTY_PM4(4, SetPredicationOpcode, 0));
+	cmd.push_back(flags);
+	cmd.push_back(Low32(address) & 0xfffffff0u);
+	cmd.push_back(High32(address) & 0xffffu);
+}
+
+void AppendSetPredicationOcclusion(std::vector<uint32_t>& cmd, uint32_t condition, uint64_t address) {
+	const uint32_t flags = ((condition & 1u) << 8u) | (1u << 16u);
 	cmd.push_back(KYTY_PM4(4, SetPredicationOpcode, 0));
 	cmd.push_back(flags);
 	cmd.push_back(Low32(address) & 0xfffffff0u);
@@ -1122,6 +1131,239 @@ const char* ProbeDeferredWriteAroundGpuSiblingSkipsReadback(GraphicContext& grap
 	return failure;
 }
 
+const char* ProbeCleanPm4PacketOnGpuModifiedPageSkipsReadback(GraphicContext& graphics) {
+	constexpr uint64_t Page     = 0x4000;
+	constexpr uint32_t Pattern1 = 0x13579BDFu;
+	constexpr uint32_t Pattern2 = 0x2468ACE0u;
+	constexpr uint32_t Pattern3 = 0x55AA33CCu;
+	constexpr uint64_t ReadyBit = 1ull << 63u;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 3 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for clean-packet false-sharing test");
+	const auto base         = reinterpret_cast<uint64_t>(guest);
+	const auto code_store1  = base + 0x000u;
+	const auto code_store3  = base + 0x100u;
+	const auto result_addr1 = base + 0x200u;
+	const auto result_addr2 = base + 0x210u;
+	const auto result_addr3 = base + 0x220u;
+	const auto result_addr4 = base + 0x230u;
+	const auto result_addr5 = base + 0x240u;
+	const auto result_addr6 = base + 0x250u;
+	const auto sync_label   = base + 0x260u;
+	const auto gpu_addr     = base + Page + 0x000u;
+	const auto ib_addr1     = base + Page + 0x400u;
+	const auto pred_addr    = base + Page + 0x800u;
+	const auto pred_addr2   = base + Page + 0xA00u;
+	const auto ib_addr2     = base + 2 * Page + 0x000u;
+	const auto cond_addr    = base + 2 * Page + 0x100u;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 3 * Page); }};
+
+	const std::vector<uint8_t> zeros(3 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	std::array<uint64_t, 32> pred_init {};
+	pred_init.fill(ReadyBit | 10ull);
+	Libs::LibKernel::Memory::WriteBacking(pred_addr, pred_init.data(), sizeof(pred_init));
+	Libs::LibKernel::Memory::WriteBacking(pred_addr2, pred_init.data(), sizeof(pred_init));
+
+	const auto sh_store1 = MakeStoreZeroShader(Pattern1);
+	Libs::LibKernel::Memory::WriteBacking(code_store1, sh_store1.data(), sizeof(sh_store1));
+	ShaderMapUserData(code_store1, {.type = Prospero::ShaderBinaryType::kCs,
+	                                .code_size_bytes = static_cast<uint32_t>(sizeof(sh_store1))});
+
+	const auto sh_store3 = MakeStoreZeroShader(Pattern3);
+	Libs::LibKernel::Memory::WriteBacking(code_store3, sh_store3.data(), sizeof(sh_store3));
+	ShaderMapUserData(code_store3, {.type = Prospero::ShaderBinaryType::kCs,
+	                                .code_size_bytes = static_cast<uint32_t>(sizeof(sh_store3))});
+
+	std::vector<uint32_t> ib1;
+	AppendReleaseMem32(ib1, result_addr1, Pattern2);
+	Libs::LibKernel::Memory::WriteBacking(ib_addr1, ib1.data(), ib1.size() * sizeof(uint32_t));
+
+	std::vector<uint32_t> ib2;
+	AppendReleaseMem32(ib2, result_addr2, 0xDEAD0001u);
+	Libs::LibKernel::Memory::WriteBacking(ib_addr2, ib2.data(), ib2.size() * sizeof(uint32_t));
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		Require(renderer.MapMemory(base, 3 * Page), "could not map memory into renderer for clean-packet test");
+		Libs::LibKernel::Memory::InstallGpuResources(&renderer);
+		KytyShim::InstallFaultChain();
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 3 * Page);
+			renderer.UnmapMemory(base, 3 * Page);
+			KytyShim::RemoveFaultChain();
+			Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+			renderer.ShutdownGpu();
+		}};
+
+		std::vector<uint32_t> setup;
+		AppendCsSetupAndDispatch(setup, code_store1, gpu_addr, 16u);
+		gpu.Submit(setup);
+		gpu.WaitForIdle();
+
+		bool page_mod = false;
+		bool ib_dirty = true;
+		gpu.SendCommandSync([&] {
+			auto& buffers = renderer.GetBufferCache();
+			page_mod = buffers.IsRegionGpuModified(ib_addr1, 4u);
+			ib_dirty = buffers.HasGpuDirtyBytes(ib_addr1, ib1.size() * sizeof(uint32_t));
+		});
+		if (!page_mod || ib_dirty) {
+			failure = "setup did not leave ib_addr1 clean on a GPU-modified page";
+		} else {
+			std::vector<uint32_t> run_ib1 {
+			    KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0),
+			    Low32(ib_addr1),
+			    High32(ib_addr1),
+			    static_cast<uint32_t>(ib1.size()),
+			};
+			gpu.Submit(run_ib1);
+			gpu.WaitForIdle();
+
+			bool still_gpu_modified = false;
+			gpu.SendCommandSync([&] {
+				still_gpu_modified = renderer.GetBufferCache().IsRegionGpuModified(gpu_addr, 4u);
+			});
+			if (!still_gpu_modified) {
+				failure = "clean PM4 packet on GPU-modified page triggered unnecessary readback";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_pred1;
+			AppendSetPredicationOcclusion(cmd_pred1, 1u, pred_addr);
+			AppendWriteData32(cmd_pred1, result_addr4, 0xBAD00001u, true);
+			AppendClearPredication(cmd_pred1);
+			gpu.Submit(cmd_pred1);
+			gpu.WaitForIdle();
+
+			bool still_gpu_modified = false;
+			gpu.SendCommandSync([&] {
+				still_gpu_modified = renderer.GetBufferCache().IsRegionGpuModified(gpu_addr, 4u);
+			});
+			if (!still_gpu_modified) {
+				failure = "clean IT_SET_PREDICATION buffer on GPU-modified page triggered unnecessary readback";
+			} else if (FinishAndReadWord(renderer, result_addr4) != 0u) {
+				failure = "clean IT_SET_PREDICATION did not skip predicated packet when occlusion sum was zero";
+			} else if (FinishAndReadWord(renderer, result_addr1) != Pattern2) {
+				failure = "clean PM4 indirect buffer did not execute expected RELEASE_MEM";
+			} else if (FinishAndReadWord(renderer, gpu_addr) != Pattern1) {
+				failure = "neighboring GPU write on same page was corrupted";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_reseed;
+			AppendCsSetupAndDispatch(cmd_reseed, code_store1, gpu_addr, 4u);
+			gpu.Submit(cmd_reseed);
+			gpu.WaitForIdle();
+
+			bool page_mod2   = false;
+			bool pred2_dirty = true;
+			gpu.SendCommandSync([&] {
+				auto& buffers = renderer.GetBufferCache();
+				page_mod2   = buffers.IsRegionGpuModified(pred_addr2, sizeof(pred_init));
+				pred2_dirty = buffers.HasGpuDirtyBytes(pred_addr2, sizeof(pred_init));
+			});
+			if (!page_mod2 || pred2_dirty) {
+				failure = "setup did not leave pred_addr2 clean on a GPU-modified page";
+			} else {
+				std::binary_semaphore gate_entered {0};
+				std::binary_semaphore gate_release {0};
+				bool gate_released = false;
+				const ScopeExit release_gate {[&] {
+					if (!gate_released) {
+						gate_released = true;
+						gate_release.release();
+					}
+				}};
+				gpu.SendCommand([&] {
+					gate_entered.release();
+					gate_release.acquire();
+				});
+				if (!gate_entered.try_acquire_for(std::chrono::seconds(2))) {
+					failure = "execute thread did not enter gate for untracked decision-memory test";
+				} else {
+					std::vector<uint32_t> comp_pred;
+					AppendCsSetupAndDispatch(comp_pred, code_store3, pred_addr2 + 8u, 4u);
+					AppendReleaseMem32(comp_pred, sync_label, 1u);
+					gpu.SubmitCompute(0x20u, comp_pred);
+
+					std::vector<uint32_t> gfx_pred;
+					AppendWaitRegMem32Equal(gfx_pred, sync_label, 1u);
+					AppendSetPredicationOcclusion(gfx_pred, 1u, pred_addr2);
+					AppendWriteData32(gfx_pred, result_addr6, Pattern3, true);
+					AppendClearPredication(gfx_pred);
+					gpu.Submit(gfx_pred);
+
+					(void)WaitUntil([&] { return gpu.ExecutionWaiting(); }, 100);
+					gate_released = true;
+					gate_release.release();
+					gpu.WaitForIdle();
+
+					if (FinishAndReadWord(renderer, result_addr6) != Pattern3) {
+						failure = "ReadDecisionMemory read stale backing while an untracked compute write was unexecuted";
+					}
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_pred2_setup;
+			AppendCsSetupAndDispatch(cmd_pred2_setup, code_store3, pred_addr + 8u, 4u);
+			gpu.Submit(cmd_pred2_setup);
+			gpu.WaitForIdle();
+			std::vector<uint32_t> cmd_pred2;
+			AppendSetPredicationOcclusion(cmd_pred2, 1u, pred_addr);
+			AppendWriteData32(cmd_pred2, result_addr5, Pattern3, true);
+			AppendClearPredication(cmd_pred2);
+			gpu.Submit(cmd_pred2);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, result_addr5) != Pattern3) {
+				failure = "ReadDecisionMemory read stale backing for GPU-modified IT_SET_PREDICATION buffer";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd2;
+			AppendCsSetupAndDispatch(cmd2, code_store3, ib_addr2 + 20u, 16u);
+			AppendPfpSyncMe(cmd2);
+			cmd2.push_back(KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0));
+			cmd2.push_back(Low32(ib_addr2));
+			cmd2.push_back(High32(ib_addr2));
+			cmd2.push_back(static_cast<uint32_t>(ib2.size()));
+			gpu.Submit(cmd2);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, result_addr2) != Pattern3) {
+				failure = "ProcessPm4 read stale backing for GPU-modified PM4 packet bytes";
+			}
+		}
+
+		if (failure == nullptr) {
+			WriteBackingWord(cond_addr, 0u);
+			WriteBackingWord(result_addr3, 0u);
+			std::vector<uint32_t> cmd3_setup;
+			AppendCsSetupAndDispatch(cmd3_setup, code_store3, cond_addr, 16u);
+			gpu.Submit(cmd3_setup);
+			gpu.WaitForIdle();
+			std::vector<uint32_t> cmd3;
+			AppendCondExec32EqualZero(cmd3, cond_addr, 5u);
+			AppendWriteData32(cmd3, result_addr3, Pattern3, false);
+			gpu.Submit(cmd3);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, result_addr3) != Pattern3) {
+				failure = "CompareMemory read stale backing for GPU-modified IT_COND_EXEC word";
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -1156,6 +1398,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeDeferredWriteAroundGpuSiblingSkipsReadback(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeCleanPm4PacketOnGpuModifiedPageSkipsReadback(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}

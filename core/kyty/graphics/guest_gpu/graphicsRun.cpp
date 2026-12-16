@@ -637,6 +637,23 @@ void GuestGpu::ReadDecisionMemory(const volatile void* address, void* value, siz
 		ExecuteSync([this, begin, size] { SettlePendingLabels(m_renderer.GetCommandScheduler(), begin, size); });
 	}
 #endif
+	if (m_untracked_guest_write > m_executed.Load()) {
+		WaitForExecution(m_untracked_guest_write);
+	}
+	auto& buffers = m_renderer.GetBufferCache();
+	if (GuestRange {begin, size}.Valid() && buffers.MayBeGpuModified(begin, size) &&
+	    buffers.IsRegionGpuModified(begin, size) &&
+	    OrderedSequence(begin, begin + size) <= m_executed.Load() &&
+	    !m_renderer.GetCommandScheduler().HasPendingGuestOperations(begin, size) &&
+	    !m_renderer.GetTextureCache().IsRegionGpuModified(begin, size) &&
+	    !buffers.IndirectWritesPending() &&
+	    (buffers.NeverGpuWritten(begin, size) ||
+	     (buffers.NoGpuBytesNow(begin, size) && !buffers.HasGpuDirtyBytes(begin, size)))) {
+		if (const auto* backing = LibKernel::Memory::FindBackingPointer(begin, size)) {
+			CopyFromGuest(value, backing, size);
+			return;
+		}
+	}
 	CopyFromGuest(value, address, size);
 }
 
@@ -3078,6 +3095,33 @@ void CommandProcessor::ResumePm4(Pm4Execution& execution) {
 	Common::FrameProfile::Count(static_cast<Counter>(static_cast<unsigned>(Counter::CpSuspendLt100Us) + bucket));
 }
 
+const uint32_t* CommandProcessor::TryReadCleanPacketBacking(const uint32_t* packet, uint64_t bytes) const {
+	if (m_pipeline == nullptr || packet == nullptr || bytes == 0) {
+		return nullptr;
+	}
+	const auto address = reinterpret_cast<uint64_t>(packet);
+	if (!GuestRange {address, bytes}.Valid()) {
+		return nullptr;
+	}
+	auto& buffers = m_renderer.GetBufferCache();
+	if (!buffers.MayBeGpuModified(address, bytes) || !buffers.IsRegionGpuModified(address, bytes)) {
+		return nullptr;
+	}
+	if (m_pipeline->OrderedSequence(address, address + bytes) > m_pipeline->m_executed.Load() ||
+	    m_pipeline->m_untracked_guest_write > m_pipeline->m_executed.Load() ||
+	    GetScheduler().HasPendingGuestOperations(address, bytes) ||
+	    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes)) {
+		return nullptr;
+	}
+	const bool clean = !buffers.IndirectWritesPending() &&
+	                   (buffers.NeverGpuWritten(address, bytes) ||
+	                    (buffers.NoGpuBytesNow(address, bytes) && !buffers.HasGpuDirtyBytes(address, bytes)));
+	if (!clean) {
+		return nullptr;
+	}
+	return static_cast<const uint32_t*>(LibKernel::Memory::FindBackingPointer(address, bytes));
+}
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	const auto note_progress = [&] {
@@ -3111,7 +3155,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto* const packet        = cursor.commands.data() + cursor.offset_dw;
 		const auto        total_dw      = static_cast<uint32_t>(cursor.commands.size());
 		const auto        remaining_dw  = total_dw - cursor.offset_dw;
-		const auto        packet_header = packet[0];
+		const auto* const header_backing = TryReadCleanPacketBacking(packet, sizeof(uint32_t));
+		const auto        packet_header  = header_backing != nullptr ? *header_backing : packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 		execution.m_current_opcode = opcode;
 
@@ -3127,7 +3172,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (remaining_dw < 2) {
 			static std::atomic<uint32_t> tail_log_count {0};
 			if (tail_log_count.fetch_add(1, std::memory_order_relaxed) < 16) {
-				LOGF("CP: trailing dword 0x%08" PRIx32 " at offset=0x%05" PRIx32 "\n", packet[0],
+				LOGF("CP: trailing dword 0x%08" PRIx32 " at offset=0x%05" PRIx32 "\n", packet_header,
 				     total_dw - remaining_dw);
 			}
 			execution.m_register_read.reset();
@@ -3144,10 +3189,30 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			     cursor.offset_dw, packet_header, opcode, KYTY_PM4_LEN(packet_header));
 		}
 
+		const auto raw_packet_dw = std::min(KYTY_PM4_LEN(packet_header), remaining_dw);
+		const bool needs_guest_ptr =
+		    opcode == Pm4::IT_REWIND ||
+		    opcode == Pm4::IT_DRAW_INDIRECT ||
+		    opcode == Pm4::IT_DRAW_INDEX_INDIRECT ||
+		    opcode == Pm4::IT_SET_UCONFIG_REG ||
+		    opcode == Pm4::IT_SET_UCONFIG_REG_INDEX ||
+		    opcode == Pm4::IT_WRITE_DATA ||
+		    (opcode == Pm4::IT_NOP && KYTY_PM4_R(packet_header) != Pm4::R_ZERO) ||
+		    (ComputeDispatchTrace::Enabled() &&
+		     (opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT));
+		const uint64_t pkt_addr  = reinterpret_cast<uint64_t>(packet);
+		const uint64_t pkt_bytes = uint64_t {raw_packet_dw} * sizeof(uint32_t);
+		const bool crosses_page  = ((pkt_addr ^ (pkt_addr + pkt_bytes - 1u)) & ~(TRACKER_PAGE_SIZE - 1u)) != 0;
+		const auto* const packet_backing =
+		    (!needs_guest_ptr && (header_backing != nullptr || crosses_page))
+		        ? TryReadCleanPacketBacking(packet, pkt_bytes)
+		        : nullptr;
+		const auto* const read_packet = packet_backing != nullptr ? packet_backing : packet;
+
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
 			auto packet_dw = KYTY_PM4_LEN(packet_header);
 			EXIT_NOT_IMPLEMENTED(packet_dw > remaining_dw);
-			if (m_draw_observer != nullptr) m_draw_observer->ObservePacket(opcode, packet, packet_dw, true);
+			if (m_draw_observer != nullptr) m_draw_observer->ObservePacket(opcode, read_packet, packet_dw, true);
 			execution.m_register_read.reset();
 			execution.m_wait_probe.reset();
 			ResumePm4(execution);
@@ -3156,7 +3221,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			continue;
 		}
 
-		const auto* const view = StageIndirectRegisters(opcode, packet, std::min(KYTY_PM4_LEN(packet_header), remaining_dw));
+		const auto* const view = StageIndirectRegisters(opcode, read_packet, raw_packet_dw);
 		if (view == nullptr) {
 			SuspendPm4();
 			return;
@@ -3164,7 +3229,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 
 		auto handler = g_cp_op_func[opcode];
 		if (m_draw_observer != nullptr) {
-			m_draw_observer->ObservePacket(opcode, view, std::min(KYTY_PM4_LEN(packet_header), remaining_dw), false);
+			m_draw_observer->ObservePacket(opcode, view, raw_packet_dw, false);
 		}
 
 		if (handler == nullptr) {

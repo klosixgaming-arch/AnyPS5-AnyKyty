@@ -238,6 +238,7 @@ private:
 	bool WaitForLabelOnCpu(bool write_data = false);
 	bool RewindSkipsLabelDrain(const Pm4Execution& execution, const uint32_t* packet);
 	uint64_t FetchSequence(uint64_t address, uint64_t size, uint64_t sequence);
+	[[nodiscard]] const uint32_t* TryReadCleanPacketBacking(const uint32_t* packet, uint64_t bytes) const;
 	bool TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word = false);
 	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);
 	const void*         IndexAddress(uint32_t first_index) const;
