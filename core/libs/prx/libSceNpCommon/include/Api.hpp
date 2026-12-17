@@ -426,11 +426,6 @@ int APS5_VABI sceNpBase64Encoder(const void* src, char* dst, std::size_t length)
 int APS5_VABI sceNpBase64UrlGetDecodeSize(const char* src, std::size_t length);
 int APS5_VABI sceNpBase64UrlDecoder(const char* src, std::size_t length, void* dst, std::size_t capacity);
 int APS5_VABI sceNpBase64UrlEncoder(const void* src, char* dst, std::size_t length);
-bool APS5_VABI _sceNpMsgPackStrUtilIsValidUtf8String(const char* text);
-bool APS5_VABI _sceNpMsgPackStrUtilIsValidUtf8StringWithSize(const char* text, std::size_t size);
-int APS5_VABI sceNpUtilNumChars(const char* text);
-int APS5_VABI sceNpJwsHs256GetEncodeSize(std::uint32_t payloadSize, std::uint32_t* encodeSize);
-int APS5_VABI sceNpXmlParseInit(void* context, void* arg2, void* arg3, void* arg4);
 int APS5_VABI sceNpHexToInt(int c);
 int APS5_VABI sceNpIntToHex(std::uint32_t value, bool uppercase);
 int APS5_VABI sceNpUInt32ToStr(char* buf, std::size_t size, std::uint32_t value, std::uint32_t radix, std::uint32_t flags, std::size_t* length);
