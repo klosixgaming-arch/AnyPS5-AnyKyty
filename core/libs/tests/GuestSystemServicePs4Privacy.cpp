@@ -31,7 +31,7 @@ void WriteSfo(const std::filesystem::path& root) {
     const auto metadata = root / "app0" / "sce_sys";
     std::filesystem::create_directories(metadata);
     const std::array<std::string, 2> keys{"TITLE", "TITLE_ID"};
-    const std::array<std::string, 2> text{"System service PS4 test", "TEST00000"};
+    const std::array<std::string, 2> text{"System service PS4 test", "CUSA00000"};
     std::vector<std::uint8_t> entries(20 + keys.size() * 16);
     std::vector<std::uint8_t> names;
     std::vector<std::uint8_t> data;
