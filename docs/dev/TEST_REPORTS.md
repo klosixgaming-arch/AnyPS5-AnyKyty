@@ -8,13 +8,13 @@ The first line of the comment is `<!-- anyps5-test-report <head> -->`, where `<h
 
 ## Fields
 
-- **Head and base:** the tested head, and the `main` commit the change was applied to.
+- **Head and base:** the tested head, and the `AnyKyty` commit the change was applied to.
 - **Machine:** OS and version; CPU; GPU model and driver when a GPU ran the test; the runner image for CI.
 - **Build:** configuration, `BUILD_TESTING`, and `ANYPS5_RELINKER_ONLY` when set.
 - **Commands:** the exact command lines, with the environment variables they used.
 - **Results:** counts of passed, failed, skipped and not run. Name every failing test. A skipped subcase is not a pass: name it, and say why it did not run.
-- **Red and green:** for a regression test, the result with the change and without it. Say which files were reverted and which were kept, and why. A red that fails to compile is not a red result: report it as not built. When the test calls an interface the change adds, a revert does not link; a red may then change only the behaviour under test, and the report names that change as a mutation, not as the behaviour of `main`.
-- **Validation:** only for AGC, shader recompiler and VideoOut changes, as [AGENTS.md](../../AGENTS.md) requires: the validation layer version, the count of `Insert instance layer` lines, the count of `was not found but was requested by env var VK_INSTANCE_LAYERS` lines (must be zero), and the count of `VUID-` lines and the identifiers of any `VUID-` that `main` does not log. Equal counts alone do not show that a change adds no error, so name the comparison result.
+- **Red and green:** for a regression test, the result with the change and without it. Say which files were reverted and which were kept, and why. A red that fails to compile is not a red result: report it as not built. When the test calls an interface the change adds, a revert does not link; a red may then change only the behaviour under test, and the report names that change as a mutation, not as the behaviour of `AnyKyty`.
+- **Validation:** only for AGC, shader recompiler and VideoOut changes, as [AGENTS.md](../../AGENTS.md) requires: the validation layer version, the count of `Insert instance layer` lines, the count of `was not found but was requested by env var VK_INSTANCE_LAYERS` lines (must be zero), and the count of `VUID-` lines and the identifiers of any `VUID-` that `AnyKyty` does not log. Equal counts alone do not show that a change adds no error, so name the comparison result.
 - **Not tested:** what was not run, including platforms the author asked to leave alone.
 - **Agent:** when an AI agent ran the tests, the harness and the model.
 
@@ -24,10 +24,10 @@ The first line of the comment is `<!-- anyps5-test-report <head> -->`, where `<h
 <!-- anyps5-test-report 0123456789 -->
 **Machine:** Windows 11 26300; CPU `<model>`; GPU RTX 3050, driver `<version>`; MSYS2 UCRT64, GCC 16.2.0
 **Build:** Release, `BUILD_TESTING=ON`
-**Base:** main abcdef0123
+**Base:** AnyKyty abcdef0123
 **Commands:** `ctest --test-dir build -R '^(guest_working_directory|windows_working_directory)$' -V`
 **Green:** 2 passed, 0 failed, 0 skipped, 0 not run
-**Red:** General.cpp reverted to main, tests kept: 2 passed, 0 failed, 0 skipped; the tests do not discriminate the change
+**Red:** General.cpp reverted to AnyKyty, tests kept: 2 passed, 0 failed, 0 skipped; the tests do not discriminate the change
 **Not tested:** Linux, macOS, other GPUs
 **Agent:** Claude Code, claude-haiku-5-5
 ```

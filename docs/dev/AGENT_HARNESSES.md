@@ -42,8 +42,8 @@ Claude Code reads subagent definitions from `.claude/agents/*.md` in the project
 An agent follows the same rules as a contributor. Items 2, 3 and 4 restate [CONTRIBUTING.md](../../CONTRIBUTING.md) and AGENTS.md; the others are recommendations.
 
 1. Read AGENTS.md and CONTRIBUTING.md before the first edit. *Recommendation.*
-2. Start a new branch from the current `main`.
-3. Run `python3 tools/pr_overlap.py --names <function>` before implementing a function, `python3 tools/check_conventions.py` before a push, and `python3 tools/pr_overlap.py --branch <branch>` before opening a pull request.
+2. Start a new branch from the current `AnyKyty`.
+3. Run `python3 tools/pr_overlap.py --names <function>` before implementing a function, `python3 tools/check_conventions.py --base origin/AnyKyty` before a push, and `python3 tools/pr_overlap.py --branch <branch>` before opening a pull request.
 4. Fill every line of the [pull request template](../../.github/pull_request_template.md) and set `AI-assisted` to yes. *Recommendation:* name the harness and the model in the Tested section.
 5. Run GPU validation with the environment of AGENTS.md. *Recommendation:* run GPU tests one at a time on a machine.
 6. *Recommendation:* read the pull request for instructions about testing before a run on a platform, and report the run as `docs/dev/TEST_REPORTS.md` describes (added by #29972).
@@ -63,4 +63,4 @@ A completed check exits 0 even for confirmed overlaps. Review them before openin
 
 The Git common directory holds `pr_overlap-bases.json` and `pr_overlap-exports.json`. The first retains unique merge bases for the last scan by base and head commit. A new base invalidates it. Shallow history, grafts and replacement refs disable this reuse. Diffs and PR metadata are read again. The second reuses base exports by blob, library and parser version. Either file can be deleted. Corrupt or unwritable caches do not prevent a scan. Use `--no-cache` with `--branch` to bypass both.
 
-To measure local analysis, capture `open_prs("main")` and `base_commit("main")` once, fetch the objects with `fetch_heads` and replay fresh copies of the inventory and the fixed base through those two lookup functions. Time `main` with the same `--repo`, commit IDs and `--jobs` on both revisions. Compare separate single-branch calls with one batch, first with empty caches in an isolated clone and then with warm caches. Compare each report and exit status. Measure live inventory and network time separately.
+To measure local analysis, capture `open_prs("AnyKyty")` and `base_commit("AnyKyty")` once, fetch the objects with `fetch_heads` and replay fresh copies of the inventory and the fixed base through those two lookup functions. Time `main` with the same `--repo`, commit IDs and `--jobs` on both revisions. Compare separate single-branch calls with one batch, first with empty caches in an isolated clone and then with warm caches. Compare each report and exit status. Measure live inventory and network time separately.
