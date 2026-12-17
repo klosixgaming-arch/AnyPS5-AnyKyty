@@ -2305,9 +2305,6 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
         const int recovery = recover_publication_if_needed();
         if (recovery != SAVE_DATA_OK) return recovery;
         const MountSlot mounted = g_slots[slot];
-        if (invalidate && mounted.transaction_dir.empty()) {
-            throw std::runtime_error("sceSaveDataUmount2: invalidation without a prepared save is not implemented");
-        }
         if (!mounted.transaction_dir.empty()) {
             if (!invalidate) {
                 const int rc = publish_transactions({&mounted});
