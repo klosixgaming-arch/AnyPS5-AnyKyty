@@ -195,10 +195,23 @@ private:
 				const auto* handle = inst.Arg(0).Resolve().TryInstruction();
 				const auto  offset = inst.Arg(1).Resolve();
 				if (handle == nullptr || handle->GetOpcode() != ValueOpcode::GetBufferResource ||
-				    handle->NumArgs() != 4 || static_cast<int32_t>(memory.offset) < 0 || !offset.IsImmediate() ||
+				    handle->NumArgs() != 4 || static_cast<int32_t>(memory.offset) < 0 ||
 				    offset.GetType() != Type::U32)
 					return std::nullopt;
-				const auto bytes = uint64_t {memory.offset & ~3u} + (offset.U32() & ~3u);
+				auto    bytes = uint64_t {memory.offset & ~3u};
+				Operand dyn_offset {};
+				if (offset.IsImmediate()) {
+					const auto imm_bytes = bytes + (offset.U32() & ~3u);
+					if (imm_bytes <= INT32_MAX) {
+						bytes = imm_bytes;
+					} else {
+						dyn_offset = Operand {Kind::Immediate, offset.U32()};
+					}
+				} else {
+					const auto evaluated = Eval32(offset);
+					if (!evaluated) return std::nullopt;
+					dyn_offset = *evaluated;
+				}
 				if (bytes > INT32_MAX) return std::nullopt;
 				const auto low = Eval32(handle->Arg(0)), high = Eval32(handle->Arg(1)),
 				           records = Eval32(handle->Arg(2));
@@ -207,6 +220,7 @@ private:
 				             .a         = *low,
 				             .b         = *high,
 				             .c         = *records,
+				             .d         = dyn_offset,
 				             .immediate = static_cast<int32_t>(bytes),
 				             .bounded   = true});
 			}
@@ -308,14 +322,27 @@ bool EnterTableMode(Program& program, std::string& reason) {
 			const auto* handle = load->Arg(0).Resolve().TryInstruction();
 			const auto  offset = load->Arg(1).Resolve();
 			if (handle == nullptr || handle->GetOpcode() != ValueOpcode::GetBufferResource || handle->NumArgs() != 4 ||
-			    static_cast<int32_t>(memory.offset) < 0 || !offset.IsImmediate() || offset.GetType() != Type::U32)
+			    static_cast<int32_t>(memory.offset) < 0 || offset.GetType() != Type::U32)
 				return refuse("an SRT slot that is no scalar buffer load");
 			const auto low = TableOperand(handle->Arg(0), slot), high = TableOperand(handle->Arg(1), slot),
 			           records = TableOperand(handle->Arg(2), slot);
-			const auto bytes   = uint64_t {memory.offset & ~3u} + (offset.U32() & ~3u);
+			auto               bytes = uint64_t {memory.offset & ~3u};
+			TablePlan::Operand dyn_offset {};
+			if (offset.IsImmediate()) {
+				const auto imm_bytes = bytes + (offset.U32() & ~3u);
+				if (imm_bytes <= INT32_MAX) {
+					bytes = imm_bytes;
+				} else {
+					dyn_offset = TablePlan::Operand {TablePlan::Operand::Kind::Immediate, offset.U32()};
+				}
+			} else {
+				const auto evaluated = TableOperand(offset, slot);
+				if (!evaluated) return refuse("an SRT slot address table mode cannot evaluate");
+				dyn_offset = *evaluated;
+			}
 			if (!low || !high || !records || bytes > INT32_MAX)
 				return refuse("an SRT slot address table mode cannot evaluate");
-			plan.slots.push_back({*low, *high, TablePlan::Operand {}, static_cast<int32_t>(bytes), *records, true});
+			plan.slots.push_back({*low, *high, dyn_offset, static_cast<int32_t>(bytes), *records, true});
 			continue;
 		}
 		if (load == nullptr || load->GetOpcode() != ValueOpcode::LoadAddressU32 || load->NumArgs() != 4 ||

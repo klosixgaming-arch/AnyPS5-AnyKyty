@@ -1090,7 +1090,9 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		if (bounded) {
 			const auto stride = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
 			const auto size   = stride == 0 ? uint64_t {records} : uint64_t {stride} * records;
-			if (immediate < 0 || static_cast<uint64_t>(immediate) + count * 4ull > size) return false;
+			if (immediate < 0 ||
+			    static_cast<uint64_t>(offset & ~3u) + static_cast<uint64_t>(immediate) + count * 4ull > size)
+				return false;
 		}
 		const auto address = ((low | high << 32u) & 0x0000fffffffffffcull) + (offset & ~3u) +
 		                     static_cast<uint64_t>(int64_t {immediate});
@@ -1114,7 +1116,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		using Op = ShaderRecompiler::IR::TablePlan::EvalOp::Opcode;
 		if (opcode == Op::LoadAddressU32 || opcode == Op::ReadConstBuffer) {
 			uint64_t addr = 0;
-			if (!locate(a, b, bounded ? 0u : c, immediate, 1u, addr, bounded, bounded ? c : 0u)) return false;
+			if (!locate(a, b, bounded ? d : c, immediate, 1u, addr, bounded, bounded ? c : 0u)) return false;
 			return reader.Read(addr, 1u, &out);
 		}
 		out = ShaderRecompiler::IR::TablePlan::EvalAlu(opcode, a, b, c, d);
