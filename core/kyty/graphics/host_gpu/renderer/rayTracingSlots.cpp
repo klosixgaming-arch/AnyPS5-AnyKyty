@@ -69,6 +69,10 @@ constexpr uint64_t BudgetMin        = uint64_t {512} << 20u;
 constexpr uint64_t BudgetMax        = uint64_t {4096} << 20u;
 constexpr size_t   MaxRetryKeys     = 4096;
 constexpr uint64_t TableTombstone   = 1;
+constexpr uint32_t MaxCompactQueriesPerReadback = 256;
+constexpr size_t   MaxCompactQueue              = 1024;
+constexpr uint32_t MaxCompactionsPerPrepare     = 16;
+constexpr uint64_t MaxCompactBytesPerPrepare    = uint64_t {64} << 20u;
 
 constexpr uint32_t StateSize      = 96;
 constexpr uint32_t MissingStride  = 48;
@@ -292,7 +296,8 @@ void UpdateBuffer(const CommandRecorder& command, StreamBuffer& upload, vk::Buff
 }
 
 constexpr vk::BuildAccelerationStructureFlagsKHR BlasFlags =
-    vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace;
+    vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace |
+    vk::BuildAccelerationStructureFlagBitsKHR::eAllowCompaction;
 constexpr vk::BuildAccelerationStructureFlagsKHR FastBlasFlags =
     vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastBuild;
 
@@ -961,6 +966,10 @@ void RayTracing::DestroySlots() {
 		device.destroyQueryPool(m_phase_queries);
 		m_phase_queries = nullptr;
 	}
+	if (m_compact_queries != nullptr) {
+		device.destroyQueryPool(m_compact_queries);
+		m_compact_queries = nullptr;
+	}
 	for (auto& slot: m_slot_list) {
 		if (slot && slot->handle) {
 			device.destroyAccelerationStructureKHR(slot->handle);
@@ -1165,7 +1174,9 @@ void RayTracing::AllocateSlot(Slot& slot, const SlotSizes& sizes) {
 	slot.storage       = m_arena.Allocate(sizes.storage, 256);
 	slot.entries       = m_arena.Allocate(sizes.entries, 256);
 	slot.build_scratch = sizes.scratch;
+	slot.uncompacted_storage = sizes.storage;
 	slot.built         = false;
+	slot.compacted     = false;
 	vk::AccelerationStructureCreateInfoKHR create {};
 	create.buffer = slot.storage.buffer->Handle();
 	create.offset = slot.storage.offset;
@@ -1239,6 +1250,17 @@ void RayTracing::RetireResources(Slot& slot, uint32_t slot_index) {
 	for (const auto& allocation: retired.allocations) {
 		m_retired_bytes += allocation.size;
 	}
+	m_retired.push_back(retired);
+}
+
+void RayTracing::RetireStorageOnly(vk::AccelerationStructureKHR handle, Allocation storage) {
+	Retired retired {};
+	retired.tick        = m_scheduler.CurrentTick();
+	retired.prepare_id  = m_prepare_id;
+	retired.handle      = handle;
+	retired.allocations = {storage, {}};
+	retired.slot        = UINT32_MAX;
+	m_retired_bytes += storage.size;
 	m_retired.push_back(retired);
 }
 
@@ -1477,6 +1499,29 @@ bool RayTracing::EnsurePhaseQueries() {
 	return true;
 }
 
+bool RayTracing::EnsureCompactQueries() {
+	if (m_compact_queries != nullptr) {
+		return true;
+	}
+	if (m_compact_failed ||
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdWriteAccelerationStructuresPropertiesKHR == nullptr ||
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdCopyAccelerationStructureKHR == nullptr) {
+		m_compact_failed = true;
+		return false;
+	}
+	m_compact_failed = true;
+	vk::QueryPoolCreateInfo info {};
+	info.queryType  = vk::QueryType::eAccelerationStructureCompactedSizeKHR;
+	info.queryCount = static_cast<uint32_t>(m_readbacks.size()) * MaxCompactQueriesPerReadback;
+	vk::QueryPool pool = nullptr;
+	if (m_graphics.device.createQueryPool(&info, nullptr, &pool) != vk::Result::eSuccess) {
+		return false;
+	}
+	m_compact_queries = pool;
+	m_compact_failed  = false;
+	return true;
+}
+
 void RayTracing::StampPhase(const CommandRecorder& command, uint32_t phase) const {
 	if (!m_readbacks[m_readback_index].timed) {
 		return;
@@ -1560,6 +1605,11 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 				continue;
 			}
 			auto&      slot  = *m_slot_list[index];
+			if (slot.compacted) {
+				m_build_queue.pop_back();
+				deferred.push_back(index);
+				continue;
+			}
 			if (urgent_only && slot.built && !slot.replaced) {
 				m_build_queue.pop_back();
 				deferred.push_back(index);
@@ -1765,6 +1815,32 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 	              vk::AccessFlagBits2::eAccelerationStructureReadKHR | vk::AccessFlagBits2::eShaderRead |
 	                  vk::AccessFlagBits2::eAccelerationStructureWriteKHR |
 	                  vk::AccessFlagBits2::eTransferWrite);
+	std::vector<vk::AccelerationStructureKHR> compact_handles;
+	const uint32_t compact_base = static_cast<uint32_t>(readback.compact_queries.size());
+	if (compact_base < MaxCompactQueriesPerReadback && EnsureCompactQueries()) {
+		const uint32_t compact_limit = MaxCompactQueriesPerReadback - compact_base;
+		for (size_t i = 0; i < slots.size() && compact_handles.size() < compact_limit; i++) {
+			if (records[i].fast == 0 && records[i].handle != nullptr) {
+				const auto index = slots[i];
+				readback.compact_queries.push_back({index, records[i].handle, m_slot_list[index]->storage.size});
+				compact_handles.push_back(records[i].handle);
+			}
+		}
+		if (!compact_handles.empty()) {
+			const auto  pool        = m_compact_queries;
+			const auto  query_first = static_cast<uint32_t>(&readback - m_readbacks.data()) *
+			                              MaxCompactQueriesPerReadback +
+			                          compact_base;
+			const auto  compact_count  = static_cast<uint32_t>(compact_handles.size());
+			const auto* copied_handles = command.CopyArray(compact_handles.data(), compact_handles.size());
+			command.Custom([pool, query_first, compact_count, copied_handles](vk::CommandBuffer c) {
+				c.resetQueryPool(pool, query_first, compact_count);
+				c.writeAccelerationStructuresPropertiesKHR(
+				    compact_count, copied_handles, vk::QueryType::eAccelerationStructureCompactedSizeKHR, pool,
+				    query_first);
+			});
+		}
+	}
 	if (timed_batch != 0) {
 		StampPhase(command, timed_batch + 1);
 	}
@@ -1806,6 +1882,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	}
 	readback.build_count = 0;
 	readback.build_slots.clear();
+	readback.compact_queries.clear();
 	readback.timed = PrepareLogEnabled() && EnsurePhaseQueries();
 	readback.timed_batches = 0;
 	StampPhase(command, 0);
@@ -1822,8 +1899,14 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	uint32_t              tlas_count = 0;
 	std::vector<uint32_t> retry;
 	std::vector<std::pair<uint32_t, uint32_t>> evicted;
-	std::vector<std::pair<uint32_t, SlotInfo>> reallocated;
-	std::vector<uint32_t>                      moved;
+	struct CompactCopy {
+		vk::AccelerationStructureKHR src;
+		vk::AccelerationStructureKHR dst;
+	};
+	std::vector<std::pair<uint32_t, SlotInfo>>          reallocated;
+	std::vector<std::pair<uint32_t, vk::DeviceAddress>> compacted_addresses;
+	std::vector<CompactCopy>                            compactions;
+	std::vector<uint32_t>                               moved;
 	std::vector<std::tuple<uint32_t, uint64_t, uint32_t>> host_writes;
 	{
 		Common::LockGuard lock(m_mutex);
@@ -1875,6 +1958,33 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 			}
 			Defragment(moved);
 		}
+		for (const auto index: m_build_queue) {
+			if (index >= m_slot_list.size() || m_slot_list[index] == nullptr || m_slot_list[index]->evicted ||
+			    !m_slot_list[index]->needs_build || !m_slot_list[index]->compacted ||
+			    m_slot_list[index]->uncompacted_storage == 0) {
+				continue;
+			}
+			auto&      slot     = *m_slot_list[index];
+			auto       restored = m_arena.Allocate(slot.uncompacted_storage, 256);
+			vk::AccelerationStructureCreateInfoKHR create {};
+			create.buffer = restored.buffer->Handle();
+			create.offset = restored.offset;
+			create.size   = slot.uncompacted_storage;
+			create.type   = vk::AccelerationStructureTypeKHR::eBottomLevel;
+			vk::AccelerationStructureKHR new_handle = nullptr;
+			RequireVulkanSuccess(m_graphics.device.createAccelerationStructureKHR(&create, nullptr, &new_handle),
+			                     "restore uncompacted BLAS");
+			vk::AccelerationStructureDeviceAddressInfoKHR address_info {};
+			address_info.accelerationStructure = new_handle;
+			const auto new_address             = m_graphics.device.getAccelerationStructureAddressKHR(address_info);
+			RetireStorageOnly(slot.handle, slot.storage);
+			slot.storage    = restored;
+			slot.handle     = new_handle;
+			slot.as_address = new_address;
+			slot.compacted  = false;
+			slot.built      = false;
+			moved.push_back(index);
+		}
 		for (const auto index: moved) {
 			const auto& slot = *m_slot_list[index];
 			if (slot.evicted) {
@@ -1917,6 +2027,46 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 			return false;
 		});
 		g_prepare_stats.dynamic.store(static_cast<uint32_t>(m_dynamic.size()), std::memory_order_relaxed);
+		if (VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdCopyAccelerationStructureKHR != nullptr) {
+			uint64_t compact_budget_used = 0;
+			while (!m_compact_queue.empty() && compactions.size() < MaxCompactionsPerPrepare &&
+			       compact_budget_used < MaxCompactBytesPerPrepare) {
+				const auto entry = m_compact_queue.front();
+				m_compact_queue.pop_front();
+				if (entry.slot >= m_slot_list.size() || m_slot_list[entry.slot] == nullptr) {
+					continue;
+				}
+				auto& slot = *m_slot_list[entry.slot];
+				if (slot.evicted || !slot.built || slot.needs_build || slot.replaced || slot.dynamic_until != 0 ||
+				    slot.fast_built || slot.compacted || slot.handle != entry.src_handle ||
+				    slot.refit_seq != slot.built_refit_seq || entry.compacted_size == 0 ||
+				    entry.compacted_size >= slot.storage.size) {
+					continue;
+				}
+				auto compact_storage = m_arena.Allocate(entry.compacted_size, 256);
+				vk::AccelerationStructureCreateInfoKHR create {};
+				create.buffer = compact_storage.buffer->Handle();
+				create.offset = compact_storage.offset;
+				create.size   = entry.compacted_size;
+				create.type   = vk::AccelerationStructureTypeKHR::eBottomLevel;
+				vk::AccelerationStructureKHR compact_handle = nullptr;
+				RequireVulkanSuccess(
+				    m_graphics.device.createAccelerationStructureKHR(&create, nullptr, &compact_handle),
+				    "create compacted BLAS");
+				vk::AccelerationStructureDeviceAddressInfoKHR address_info {};
+				address_info.accelerationStructure = compact_handle;
+				const auto compact_address = m_graphics.device.getAccelerationStructureAddressKHR(address_info);
+				const auto old_handle      = slot.handle;
+				RetireStorageOnly(old_handle, slot.storage);
+				slot.storage    = compact_storage;
+				slot.handle     = compact_handle;
+				slot.as_address = compact_address;
+				slot.compacted  = true;
+				compacted_addresses.emplace_back(entry.slot, compact_address);
+				compactions.push_back({old_handle, compact_handle});
+				compact_budget_used += entry.compacted_size;
+			}
+		}
 		const auto counted = std::exchange(m_next_instances, 0u);
 		if (counted != 0) {
 			m_cpu_counted_sources.insert(source_key);
@@ -1933,7 +2083,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
 	                  AsBuildStage,
 	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
-	                  vk::AccessFlagBits2::eTransferWrite |
+	                  vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eAccelerationStructureReadKHR |
 	                  vk::AccessFlagBits2::eAccelerationStructureWriteKHR);
 	if (!m_cleared) {
 		m_cleared = true;
@@ -1968,11 +2118,31 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	for (const auto& [index, info]: reallocated) {
 		UpdateBuffer(command, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride, &info, sizeof(info));
 	}
+	for (const auto& [index, address]: compacted_addresses) {
+		UpdateBuffer(command, *m_upload, m_slots->Handle(),
+		             uint64_t {index} * SlotStride + offsetof(SlotInfo, as_address), &address, sizeof(address));
+	}
+	if (!compactions.empty()) {
+		const auto* copies        = command.CopyArray(compactions.data(), compactions.size());
+		const auto  compact_count = static_cast<uint32_t>(compactions.size());
+		command.Custom([copies, compact_count](vk::CommandBuffer c) {
+			for (uint32_t i = 0; i < compact_count; i++) {
+				vk::CopyAccelerationStructureInfoKHR copy_info {};
+				copy_info.src  = copies[i].src;
+				copy_info.dst  = copies[i].dst;
+				copy_info.mode = vk::CopyAccelerationStructureModeKHR::eCompact;
+				c.copyAccelerationStructureKHR(&copy_info);
+			}
+		});
+	}
 	command.fillBuffer(m_walk_state->Handle(), 0, StateSize, 0);
-	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
-	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer,
+	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer | AsBuildStage,
+	              vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
+	                  AsBuildStage,
 	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
-	                  vk::AccessFlagBits2::eTransferWrite);
+	                  vk::AccessFlagBits2::eTransferWrite |
+	                  vk::AccessFlagBits2::eAccelerationStructureReadKHR);
 	const auto in_srt = [&](uint32_t slot) {
 		return slot != ShaderRecompiler::IR::ShaderInfo::NoRayQuerySlot &&
 		       (uint64_t {slot} + 1) * sizeof(uint32_t) <= flattened_srt.range;
@@ -2297,6 +2467,33 @@ void RayTracing::ProcessReadback(Readback& readback) {
 		}
 	}
 	m_last_instance_counts[readback.source_key] = state.instance_count;
+	if (!readback.compact_queries.empty() && m_compact_queries != nullptr) {
+		const auto first = static_cast<uint32_t>(&readback - m_readbacks.data()) * MaxCompactQueriesPerReadback;
+		const auto count = static_cast<uint32_t>(readback.compact_queries.size());
+		std::vector<uint64_t> compact_sizes(count);
+		if (m_graphics.device.getQueryPoolResults(m_compact_queries, first, count, count * sizeof(uint64_t),
+		                                          compact_sizes.data(), sizeof(uint64_t),
+		                                          vk::QueryResultFlagBits::e64) == vk::Result::eSuccess) {
+			for (uint32_t i = 0; i < count && m_compact_queue.size() < MaxCompactQueue; i++) {
+				const auto&    q       = readback.compact_queries[i];
+				const uint64_t aligned = (compact_sizes[i] + 255u) & ~uint64_t {255};
+				if (aligned == 0 || aligned + 4096 > q.storage_size || aligned * 10 > q.storage_size * 9) {
+					continue;
+				}
+				if (q.slot >= m_slot_list.size() || m_slot_list[q.slot] == nullptr) {
+					continue;
+				}
+				const auto& slot = *m_slot_list[q.slot];
+				if (slot.evicted || !slot.built || slot.needs_build || slot.replaced || slot.dynamic_until != 0 ||
+				    slot.fast_built || slot.compacted || slot.handle != q.handle ||
+				    slot.refit_seq != slot.built_refit_seq) {
+					continue;
+				}
+				m_compact_queue.push_back({q.slot, q.handle, aligned});
+			}
+		}
+		readback.compact_queries.clear();
+	}
 	readback.tick = 0;
 }
 

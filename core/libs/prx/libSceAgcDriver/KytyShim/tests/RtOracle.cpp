@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/Block.h"
 #include "graphics/shader/recompiler/ir/RayQuery.h"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <spirv-tools/libspirv.hpp>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -224,6 +226,85 @@ void TriangleIndexSpirv() {
         std::fprintf(stderr, "%s\n", message);
     });
     Expect(validator.Validate(builder.Build()), "the ray-query triangle index load emits valid SPIR-V");
+}
+
+void RayQueryInitSkipAabbsSpirv() {
+    namespace Emit = Spirv::Emitter;
+    const IR::Value u0(0u);
+    const IR::Value f1(0x3f800000u);
+    const IR::Value b_true(true);
+    const IR::Value b_false(false);
+    IR::Block block;
+    auto& init_all = block.AppendNewInst(
+        IR::ValueOpcode::RayQueryInit,
+        {u0, u0, u0, f1, u0, u0, f1, u0, u0, u0, u0, b_true, b_true, b_false, b_true},
+        IR::RayQueryFlags(0u, IR::RayQueryInitAllCandidates));
+    auto& init_std = block.AppendNewInst(
+        IR::ValueOpcode::RayQueryInit,
+        {u0, u0, u0, f1, u0, u0, f1, u0, u0, u0, u0, b_true, b_true, b_false, b_true},
+        IR::RayQueryFlags(0u, 0u));
+    IR::Program program;
+    program.blocks.push_back(&block);
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.info.uses_dma = true;
+    program.info.ray_query = true;
+    program.info.ray_query_sites = 1u;
+    const Libs::Graphics::ShaderComputeInputInfo compute {};
+    const Spirv::Profile profile {.ray_query = true};
+    Emit::EmitterState state(program, {.compute = &compute}, profile);
+    Emit::ValueEmitContext ctx(state);
+    Emit::DefineModule(state);
+    Emit::DefineIndirectBufferLoads(ctx);
+    auto& builder = state.builder;
+    builder.AddFunction(spv::OpFunction, Emit::TypeVoid(state), state.main_func,
+                        spv::FunctionControlMaskNone, Emit::TypeFunction(state));
+    Emit::EmitLabel(state, state.entry_label);
+    Emit::DeclareRayQueryVariables(state);
+    Emit::EmitRayQueryInit(ctx, init_all);
+    Emit::EmitRayQueryInit(ctx, init_std);
+    builder.AddFunction(spv::OpReturn);
+    builder.AddFunction(spv::OpFunctionEnd);
+    Emit::DefineBdaLoads(state);
+    builder.AddEntryPoint(spv::ExecutionModelGLCompute, state.main_func, "main", state.interface_variables);
+
+    const auto spirv = builder.Build();
+    spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_3);
+    validator.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+        std::fprintf(stderr, "%s\n", message);
+    });
+    Expect(validator.Validate(spirv), "RayQueryInit with SkipAABBs emits valid SPIR-V");
+
+    std::unordered_map<uint32_t, uint32_t> constants;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> selects;
+    std::vector<uint32_t> init_flags;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t word_count = spirv[i] >> 16u;
+        const uint32_t opcode = spirv[i] & 0xffffu;
+        if (word_count == 0 || i + word_count > spirv.size()) break;
+        if (opcode == spv::OpConstant && word_count == 4) {
+            constants[spirv[i + 2]] = spirv[i + 3];
+        } else if (opcode == spv::OpSelect && word_count == 6) {
+            selects[spirv[i + 2]] = {spirv[i + 4], spirv[i + 5]};
+        } else if (opcode == spv::OpRayQueryInitializeKHR && word_count >= 5) {
+            init_flags.push_back(spirv[i + 3]);
+        }
+        i += word_count;
+    }
+    Expect(init_flags.size() == 2, "both RayQueryInit variants emit OpRayQueryInitializeKHR");
+    if (init_flags.size() == 2) {
+        const auto all_it = constants.find(init_flags[0]);
+        Expect(all_it != constants.end() && (all_it->second & 0x200u) != 0u,
+               "AllCandidates OpRayQueryInitializeKHR sets SkipAABBs (0x200)");
+        const auto sel_it = selects.find(init_flags[1]);
+        Expect(sel_it != selects.end(), "standard RayQueryInit selects constant ray flags");
+        if (sel_it != selects.end()) {
+            const auto t_it = constants.find(sel_it->second.first);
+            const auto f_it = constants.find(sel_it->second.second);
+            Expect(t_it != constants.end() && (t_it->second & 0x200u) != 0u &&
+                       f_it != constants.end() && (f_it->second & 0x200u) != 0u,
+                   "both opaque and non-opaque RayQueryInit paths set SkipAABBs (0x200)");
+        }
+    }
 }
 
 enum class HighWord { Exact, StrideBit, SwizzleBit, Masked };
@@ -985,6 +1066,7 @@ int main() {
     NodeCountFacts();
     WaveScalarReadKindFacts();
     TriangleIndexSpirv();
+    RayQueryInitSkipAabbsSpirv();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

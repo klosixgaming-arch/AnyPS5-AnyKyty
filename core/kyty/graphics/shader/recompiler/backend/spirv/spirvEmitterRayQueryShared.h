@@ -38,6 +38,7 @@ constexpr uint32_t RayFlagNoOpaque            = 0x2;
 constexpr uint32_t RayFlagCullBackFacing      = 0x10;
 constexpr uint32_t RayFlagCullFrontFacing     = 0x20;
 constexpr uint32_t RayFlagCullNoOpaque        = 0x80;
+constexpr uint32_t RayFlagSkipAABBs           = 0x200;
 
 struct LaneVariables {
 	uint32_t query   = 0;
