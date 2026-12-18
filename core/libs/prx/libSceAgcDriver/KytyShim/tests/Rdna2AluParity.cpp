@@ -231,21 +231,25 @@ struct HostBuffer {
 	uint64_t         bytes  = 0;
 };
 
-HostBuffer CreateHostBuffer(const Gpu& gpu, uint64_t bytes) {
+HostBuffer CreateHostBuffer(const Gpu& gpu, uint64_t bytes,
+                            vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eStorageBuffer) {
 	HostBuffer           result;
 	vk::BufferCreateInfo info;
 	result.bytes  = std::max<uint64_t>((bytes + 15u) & ~uint64_t {15u}, 16u);
 	info.size     = result.bytes;
-	info.usage    = vk::BufferUsageFlagBits::eStorageBuffer;
+	info.usage    = usage;
 	result.buffer = Checked(gpu.device.createBuffer(info), "buffer creation");
 	const auto needs = gpu.device.getBufferMemoryRequirements(result.buffer);
 	const auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
 	for (uint32_t type = 0; type < gpu.memory.memoryTypeCount && !result.memory; type++) {
 		if ((needs.memoryTypeBits >> type & 1u) == 0u || (gpu.memory.memoryTypes[type].propertyFlags & flags) != flags)
 			continue;
+		vk::MemoryAllocateFlagsInfo addressable;
+		addressable.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
 		vk::MemoryAllocateInfo allocate;
 		allocate.allocationSize  = needs.size;
 		allocate.memoryTypeIndex = type;
+		if (usage & vk::BufferUsageFlagBits::eShaderDeviceAddress) allocate.pNext = &addressable;
 		result.memory            = Checked(gpu.device.allocateMemory(allocate), "memory allocation");
 	}
 	Require(static_cast<bool>(result.memory), "no host-visible memory");
@@ -344,6 +348,16 @@ std::vector<uint32_t> CompileAndRun(const Gpu& gpu, const char* name, std::span<
 	}
 	Require(Recompiler::IR::WriteSnapshotWords(layout, info.info.buffers, snapshot, shader_data),
 	        std::string(name) + ": WriteSnapshotWords failed");
+	HostBuffer extent_buffer;
+	if (layout.dispatch_thread_dword != Recompiler::IR::PushData::NoStart) {
+		auto* words   = shader_data.data() + layout.dispatch_thread_dword;
+		extent_buffer = CreateHostBuffer(gpu, 16u, vk::BufferUsageFlagBits::eStorageBuffer |
+		                                               vk::BufferUsageFlagBits::eShaderDeviceAddress);
+		vk::BufferDeviceAddressInfo address_info;
+		address_info.buffer = extent_buffer.buffer;
+		const uint32_t direct[3] {0u, 0u, 0u};
+		Recompiler::IR::WriteDispatchExtent(words, direct, gpu.device.getBufferAddress(address_info));
+	}
 	Recompiler::IR::PushData push;
 	std::ranges::copy(shader_data, push.dwords.begin() + layout.push_data_start_dword);
 
@@ -413,6 +427,7 @@ std::vector<uint32_t> CompileAndRun(const Gpu& gpu, const char* name, std::span<
 		if (written[index]) std::memcpy(targets[index], buffers[index].mapped, buffers[index].bytes);
 		DestroyHostBuffer(gpu, buffers[index]);
 	}
+	if (extent_buffer.buffer) DestroyHostBuffer(gpu, extent_buffer);
 	gpu.device.destroyCommandPool(command_pool);
 	gpu.device.destroyDescriptorPool(pool);
 	gpu.device.destroyPipeline(pipeline);
