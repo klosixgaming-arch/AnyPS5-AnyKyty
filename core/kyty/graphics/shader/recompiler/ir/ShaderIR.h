@@ -185,7 +185,8 @@ inline constexpr uint32_t ImageBankMipViews      = 16u;
 }
 
 [[nodiscard]] constexpr uint32_t RuntimeStrideKey(uint32_t packed_stride) {
-	return (packed_stride | RuntimeBufferStride) & ~(StructuredBufferBounds | ExactBufferBounds);
+	return (packed_stride | RuntimeBufferStride) &
+	       ~(StructuredBufferBounds | ExactBufferBounds | (1u << 25u));
 }
 
 struct BufferWriteSpan {
@@ -217,7 +218,9 @@ struct BufferReachTerm {
 };
 
 struct BufferResource {
-	static constexpr uint32_t NoIndirectBuffer = UINT32_MAX;
+	static constexpr uint32_t NoIndirectBuffer    = UINT32_MAX;
+	static constexpr uint32_t IndexCheckBit       = 1u << 25u;
+	static constexpr uint32_t MaxIndexCheckedSize = 0xf0000000u;
 
 	uint32_t               source             = 0;
 	uint32_t               descriptor_index   = UINT32_MAX;

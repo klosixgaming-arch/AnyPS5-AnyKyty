@@ -2470,6 +2470,22 @@ add_test(NAME kyty_shim_wqm_exec_active_lanes COMMAND kyty_shim_wqm_exec_active_
 set_tests_properties(kyty_shim_wqm_exec_active_lanes PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_wqm_exec_active_lanes: ok"
         FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_buffer_oob_and_srt_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/BufferOobAndSrt.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_buffer_oob_and_srt_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_buffer_oob_and_srt_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_buffer_oob_and_srt_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_buffer_oob_and_srt_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_buffer_oob_and_srt_tests PRIVATE
+        "$<TARGET_GENEX_EVAL:kyty_shim_buffer_oob_and_srt_tests,$<TARGET_PROPERTY:Kyty::gpu,INTERFACE_LINK_LIBRARIES>>"
+        Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_buffer_oob_and_srt COMMAND kyty_shim_buffer_oob_and_srt_tests)
+set_tests_properties(kyty_shim_buffer_oob_and_srt PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_buffer_oob_and_srt: ok"
+        FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
