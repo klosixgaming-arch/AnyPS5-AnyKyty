@@ -179,6 +179,14 @@ struct RenderExecutor::ThinDispatches {
 	                                                                                             resolved_dispatch_table;
 	std::unordered_map<Thin::BoundDrawKey, BoundDrawEntry, Thin::BoundDrawKeyHash>               draw_table;
 	std::unordered_map<Thin::ResolvedDrawKey, BoundDrawEntry, Thin::ResolvedDrawKeyHash>         resolved_draw_table;
+	const Thin::BoundDispatchKey*    last_bound_key             = nullptr;
+	BoundDispatchEntry*              last_bound_entry           = nullptr;
+	const Thin::ResolvedDispatchKey* last_resolved_dispatch_key = nullptr;
+	BoundDispatchEntry*              last_resolved_dispatch     = nullptr;
+	const Thin::BoundDrawKey*        last_draw_key              = nullptr;
+	BoundDrawEntry*                  last_draw_entry            = nullptr;
+	const Thin::ResolvedDrawKey*     last_resolved_draw_key     = nullptr;
+	BoundDrawEntry*                  last_resolved_draw         = nullptr;
 	uint64_t            last_context_id      = 0;
 	uint64_t            last_context_key     = 0;
 	uint64_t            last_user_config_id  = 0;
@@ -190,6 +198,17 @@ struct RenderExecutor::ThinDispatches {
 	uint64_t            log_frame  = 0;
 	uint64_t            open_ns    = 0;
 	uint64_t            open_frame = 0;
+
+	void ClearMru() noexcept {
+		last_bound_key             = nullptr;
+		last_bound_entry           = nullptr;
+		last_resolved_dispatch_key = nullptr;
+		last_resolved_dispatch     = nullptr;
+		last_draw_key              = nullptr;
+		last_draw_entry            = nullptr;
+		last_resolved_draw_key     = nullptr;
+		last_resolved_draw         = nullptr;
+	}
 };
 
 static constexpr uint64_t ThinSummaryNs     = 10'000'000'000ull;
@@ -271,6 +290,7 @@ void RenderExecutor::InvalidatePipelines(std::span<const vk::Pipeline> retired, 
 	std::erase_if(thin.resolved_dispatch_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
 	std::erase_if(thin.draw_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
 	std::erase_if(thin.resolved_draw_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
+	thin.ClearMru();
 }
 
 void RenderExecutor::BindThinDrawForTest(vk::Pipeline pipeline, uint32_t* last_use) {
@@ -355,14 +375,21 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 			return false;
 		}
 		op->m_bound_key = Thin::MakeBoundDispatchKey(op->m_key, user_sgprs);
-		const auto found = thin.bound_table.find(op->m_bound_key);
-		if (found == thin.bound_table.end() || frame < found->second.learned ||
-		    frame - found->second.learned >= Thin::DispatchTable::RelearnFrames) {
+		BoundDispatchEntry* entry_ptr = nullptr;
+		if (thin.last_bound_key != nullptr && *thin.last_bound_key == op->m_bound_key) {
+			entry_ptr = thin.last_bound_entry;
+		} else if (const auto found = thin.bound_table.find(op->m_bound_key); found != thin.bound_table.end()) {
+			thin.last_bound_key   = &found->first;
+			thin.last_bound_entry = &found->second;
+			entry_ptr             = &found->second;
+		}
+		if (entry_ptr == nullptr || frame < entry_ptr->learned ||
+		    frame - entry_ptr->learned >= Thin::DispatchTable::RelearnFrames) {
 			op->m_learning_bound = true;
 			op->m_refusals       = entry->refusals;
 			return false;
 		}
-		auto& bound = found->second;
+		auto& bound = *entry_ptr;
 		if ((args_addr != 0 && bound.args_addr != args_addr) || m_context.GetOcclusionQueries().Counting() ||
 		    (args_addr != 0 &&
 		     m_context.GetOcclusionQueries().MayPrepareRead(args_addr, sizeof(vk::DispatchIndirectCommand))) ||
@@ -394,14 +421,26 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 				group_counts[axis] = groups[axis] / size + (groups[axis] % size != 0u);
 			}
 		}
-		std::vector<uint32_t> local_shader_data = bound.stage_push.shader_data;
+		std::array<uint32_t, 64>  stack_shader_data;
+		std::vector<uint32_t>     heap_shader_data;
+		std::span<const uint32_t> shader_data_span = bound.stage_push.shader_data;
 		if (bound.thread_dimensions && args_addr == 0 &&
 		    bound.stage_push.dispatch_thread != ShaderRecompiler::IR::PushData::NoStart) {
-			ShaderRecompiler::IR::WriteDispatchExtent(&local_shader_data[bound.stage_push.dispatch_thread], groups,
+			const size_t n = bound.stage_push.shader_data.size();
+			uint32_t*    dst;
+			if (n <= stack_shader_data.size()) {
+				dst = stack_shader_data.data();
+			} else {
+				heap_shader_data.resize(n);
+				dst = heap_shader_data.data();
+			}
+			std::copy_n(bound.stage_push.shader_data.data(), n, dst);
+			ShaderRecompiler::IR::WriteDispatchExtent(dst + bound.stage_push.dispatch_thread, groups,
 			                                          m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress());
+			shader_data_span = std::span<const uint32_t> {dst, n};
 		}
 		CommitThinDispatch(buffer, bound, cs_regs, group_counts, args_addr, cpu_args, indirect_args,
-		                   local_shader_data, {}, {}, {});
+		                   shader_data_span, {}, {}, {});
 		return true;
 	}
 	if (op->m_kind != Thin::OperationKind::Direct) {
@@ -687,14 +726,23 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	}
 	op->m_resolved_dispatch_key =
 	    Thin::MakeResolvedDispatchKey(m_dispatch_resource_key, mode, async_compute, args_addr != 0);
-	const auto frame = m_context.FrameNumber();
-	const auto found = thin.resolved_dispatch_table.find(op->m_resolved_dispatch_key);
-	if (found == thin.resolved_dispatch_table.end() || frame < found->second.learned ||
-	    frame - found->second.learned >= Thin::DispatchTable::RelearnFrames) {
+	const auto          frame     = m_context.FrameNumber();
+	BoundDispatchEntry* entry_ptr = nullptr;
+	if (thin.last_resolved_dispatch_key != nullptr &&
+	    *thin.last_resolved_dispatch_key == op->m_resolved_dispatch_key) {
+		entry_ptr = thin.last_resolved_dispatch;
+	} else if (const auto found = thin.resolved_dispatch_table.find(op->m_resolved_dispatch_key);
+	           found != thin.resolved_dispatch_table.end()) {
+		thin.last_resolved_dispatch_key = &found->first;
+		thin.last_resolved_dispatch     = &found->second;
+		entry_ptr                       = &found->second;
+	}
+	if (entry_ptr == nullptr || frame < entry_ptr->learned ||
+	    frame - entry_ptr->learned >= Thin::DispatchTable::RelearnFrames) {
 		op->m_learning_resolved_dispatch = true;
 		return false;
 	}
-	auto& bound = found->second;
+	auto& bound = *entry_ptr;
 	if (bound.module != input_info.stage.module) {
 		return false;
 	}
@@ -909,6 +957,8 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 		const auto key = Thin::MakeBoundDispatchKey(
 		    op->m_key, std::span<const uint32_t> {cs_regs.cs_user_sgpr.value, user_sgprs});
 		if (thin.bound_table.size() >= BoundDispatchEntry::MaxEntries && !thin.bound_table.contains(key)) {
+			thin.last_bound_key   = nullptr;
+			thin.last_bound_entry = nullptr;
 			thin.bound_table.clear();
 		}
 		if (store_resolved) {
@@ -920,6 +970,8 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	if (store_resolved) {
 		if (thin.resolved_dispatch_table.size() >= BoundDispatchEntry::MaxEntries &&
 		    !thin.resolved_dispatch_table.contains(op->m_resolved_dispatch_key)) {
+			thin.last_resolved_dispatch_key = nullptr;
+			thin.last_resolved_dispatch     = nullptr;
 			thin.resolved_dispatch_table.clear();
 		}
 		thin.resolved_dispatch_table.insert_or_assign(op->m_resolved_dispatch_key, std::move(bound));
@@ -1326,78 +1378,114 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 	if (set.writes_spec.empty()) {
 		return;
 	}
-	auto&                                 buffer_cache = m_context.GetBufferCache();
-	const auto&                           limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
-	const auto                            stream = buffer_cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
-	std::vector<vk::DescriptorBufferInfo> local_buffers = set.buffer_infos;
+	auto&                                    buffer_cache = m_context.GetBufferCache();
+	const auto&                              limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
+	const auto                               stream = buffer_cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
+	bool                                     needs_buffer_patch = false;
 	for (uint32_t slot = 0; slot < 2u; ++slot) {
-		if (!stage_buffer_overrides[slot].empty() && set.stage_buffers_info_offset[slot] != UINT32_MAX) {
-			std::ranges::copy(stage_buffer_overrides[slot],
-			                  local_buffers.begin() + set.stage_buffers_info_offset[slot]);
-		}
-		if (!stage_uniform_overrides[slot].empty() && set.stage_uniforms_info_offset[slot] != UINT32_MAX) {
-			std::ranges::copy(stage_uniform_overrides[slot],
-			                  local_buffers.begin() + set.stage_uniforms_info_offset[slot]);
-		}
-		const std::span<const uint32_t> srt_words =
-		    !stage_srt_overrides[slot].empty() ? stage_srt_overrides[slot] : std::span<const uint32_t> {set.stage_srt_words[slot]};
-		if (!srt_words.empty()) {
-			const auto bytes  = srt_words.size_bytes();
-			const auto offset = buffer_cache.StreamUpload(srt_words.data(), bytes, 256);
-			const vk::DescriptorBufferInfo srt_view {
-			    stream, offset,
-			    set.stage_srt_uniform[slot] ? std::min<vk::DeviceSize>(bytes, limits.maxUniformBufferRange) : bytes};
-			if (set.stage_srt_info_offset[slot] != UINT32_MAX) {
-				local_buffers[set.stage_srt_info_offset[slot]] = srt_view;
-			}
-			if (set.stage_srt_uniform_info_offset[slot] != UINT32_MAX) {
-				auto uniform_view  = srt_view;
-				uniform_view.range = std::min(
-				    std::min<vk::DeviceSize>(uniform_view.range, ShaderRecompiler::IR::UniformBufferBytes),
-				    vk::DeviceSize {limits.maxUniformBufferRange});
-				local_buffers[set.stage_srt_uniform_info_offset[slot]] = uniform_view;
-			}
-		}
-		if (set.stage_shader_data_info_offset[slot] != UINT32_MAX) {
-			const auto bytes  = stage_shader_data[slot].size_bytes();
-			const auto offset = buffer_cache.StreamUpload(stage_shader_data[slot].data(), bytes, 256);
-			local_buffers[set.stage_shader_data_info_offset[slot]] = {stream, offset, bytes};
-		}
-		if (set.stage_mip_stats_info_offset[slot] != UINT32_MAX) {
-			const auto& counters                              = m_context.GetLodStats().CounterBuffer();
-			local_buffers[set.stage_mip_stats_info_offset[slot]] = {counters.Handle(), 0, counters.Size()};
-		}
-		if (set.stage_fault_buffer_info_offset[slot] != UINT32_MAX) {
-			const auto* fault                                    = buffer_cache.GetFaultBuffer();
-			local_buffers[set.stage_fault_buffer_info_offset[slot]] = {fault->Handle(), 0, fault->Size()};
+		if ((!stage_buffer_overrides[slot].empty() && set.stage_buffers_info_offset[slot] != UINT32_MAX) ||
+		    (!stage_uniform_overrides[slot].empty() && set.stage_uniforms_info_offset[slot] != UINT32_MAX) ||
+		    !stage_srt_overrides[slot].empty() || !set.stage_srt_words[slot].empty() ||
+		    set.stage_shader_data_info_offset[slot] != UINT32_MAX ||
+		    set.stage_mip_stats_info_offset[slot] != UINT32_MAX ||
+		    set.stage_fault_buffer_info_offset[slot] != UINT32_MAX) {
+			needs_buffer_patch = true;
+			break;
 		}
 	}
-	std::vector<vk::WriteDescriptorSet> vk_writes;
-	vk_writes.reserve(set.writes_spec.size());
+	std::array<vk::DescriptorBufferInfo, 32> stack_buffers;
+	std::vector<vk::DescriptorBufferInfo>    heap_buffers;
+	const vk::DescriptorBufferInfo*          buffer_data = set.buffer_infos.data();
+	if (needs_buffer_patch) {
+		const size_t              n = set.buffer_infos.size();
+		vk::DescriptorBufferInfo* local_buffers;
+		if (n <= stack_buffers.size()) {
+			local_buffers = stack_buffers.data();
+		} else {
+			heap_buffers.resize(n);
+			local_buffers = heap_buffers.data();
+		}
+		std::copy_n(set.buffer_infos.data(), n, local_buffers);
+		for (uint32_t slot = 0; slot < 2u; ++slot) {
+			if (!stage_buffer_overrides[slot].empty() && set.stage_buffers_info_offset[slot] != UINT32_MAX) {
+				std::ranges::copy(stage_buffer_overrides[slot],
+				                  local_buffers + set.stage_buffers_info_offset[slot]);
+			}
+			if (!stage_uniform_overrides[slot].empty() && set.stage_uniforms_info_offset[slot] != UINT32_MAX) {
+				std::ranges::copy(stage_uniform_overrides[slot],
+				                  local_buffers + set.stage_uniforms_info_offset[slot]);
+			}
+			const std::span<const uint32_t> srt_words =
+			    !stage_srt_overrides[slot].empty() ? stage_srt_overrides[slot]
+			                                       : std::span<const uint32_t> {set.stage_srt_words[slot]};
+			if (!srt_words.empty()) {
+				const auto bytes  = srt_words.size_bytes();
+				const auto offset = buffer_cache.StreamUpload(srt_words.data(), bytes, 256);
+				const vk::DescriptorBufferInfo srt_view {
+				    stream, offset,
+				    set.stage_srt_uniform[slot] ? std::min<vk::DeviceSize>(bytes, limits.maxUniformBufferRange) : bytes};
+				if (set.stage_srt_info_offset[slot] != UINT32_MAX) {
+					local_buffers[set.stage_srt_info_offset[slot]] = srt_view;
+				}
+				if (set.stage_srt_uniform_info_offset[slot] != UINT32_MAX) {
+					auto uniform_view  = srt_view;
+					uniform_view.range = std::min(
+					    std::min<vk::DeviceSize>(uniform_view.range, ShaderRecompiler::IR::UniformBufferBytes),
+					    vk::DeviceSize {limits.maxUniformBufferRange});
+					local_buffers[set.stage_srt_uniform_info_offset[slot]] = uniform_view;
+				}
+			}
+			if (set.stage_shader_data_info_offset[slot] != UINT32_MAX) {
+				const auto bytes  = stage_shader_data[slot].size_bytes();
+				const auto offset = buffer_cache.StreamUpload(stage_shader_data[slot].data(), bytes, 256);
+				local_buffers[set.stage_shader_data_info_offset[slot]] = {stream, offset, bytes};
+			}
+			if (set.stage_mip_stats_info_offset[slot] != UINT32_MAX) {
+				const auto& counters                                  = m_context.GetLodStats().CounterBuffer();
+				local_buffers[set.stage_mip_stats_info_offset[slot]] = {counters.Handle(), 0, counters.Size()};
+			}
+			if (set.stage_fault_buffer_info_offset[slot] != UINT32_MAX) {
+				const auto* fault                                        = buffer_cache.GetFaultBuffer();
+				local_buffers[set.stage_fault_buffer_info_offset[slot]] = {fault->Handle(), 0, fault->Size()};
+			}
+		}
+		buffer_data = local_buffers;
+	}
+	std::array<vk::WriteDescriptorSet, 16> stack_writes;
+	std::vector<vk::WriteDescriptorSet>    heap_writes;
+	const size_t                           write_count = set.writes_spec.size();
+	vk::WriteDescriptorSet*                writes_data;
+	if (write_count <= stack_writes.size()) {
+		writes_data = stack_writes.data();
+	} else {
+		heap_writes.resize(write_count);
+		writes_data = heap_writes.data();
+	}
 	vk::DescriptorSet dst_set = nullptr;
 	if (!set.uses_push_descriptors) {
 		dst_set = m_context.GetDescriptorHeap().Commit(set.descriptor_set_layout);
 	}
-	for (const auto& spec: set.writes_spec) {
-		vk::WriteDescriptorSet write {};
-		write.dstSet          = dst_set;
-		write.dstBinding      = spec.binding;
-		write.descriptorCount = spec.count;
-		write.descriptorType  = spec.type;
+	for (size_t i = 0; i < write_count; ++i) {
+		const auto& spec           = set.writes_spec[i];
+		auto&       write          = writes_data[i];
+		write                      = {};
+		write.dstSet               = dst_set;
+		write.dstBinding           = spec.binding;
+		write.descriptorCount      = spec.count;
+		write.descriptorType       = spec.type;
 		if (spec.is_image) {
 			write.pImageInfo = set.image_infos.data() + spec.offset;
 		} else {
-			write.pBufferInfo = local_buffers.data() + spec.offset;
+			write.pBufferInfo = buffer_data + spec.offset;
 		}
-		vk_writes.push_back(write);
 	}
 	const auto vk_buffer = buffer.Handle();
 	if (set.uses_push_descriptors) {
-		vk_buffer.pushDescriptorSetKHR(bind_point, layout, set.set_index, static_cast<uint32_t>(vk_writes.size()),
-		                               vk_writes.data());
+		vk_buffer.pushDescriptorSetKHR(bind_point, layout, set.set_index, static_cast<uint32_t>(write_count),
+		                               writes_data);
 	} else {
-		m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(vk_writes.size()), vk_writes.data(),
-		                                                    0, nullptr);
+		m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(write_count), writes_data, 0,
+		                                                    nullptr);
 		vk_buffer.bindDescriptorSets(bind_point, layout, set.set_index, 1, &dst_set, 0, nullptr);
 	}
 }
@@ -1602,14 +1690,21 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	                                             index_source.guest_element_size, primitive_restart_enable,
 	                                             static_cast<uint32_t>(offset_source), indirect.address != 0,
 	                                             indirect.offsets);
-	const auto frame = m_context.FrameNumber();
-	const auto found = thin.draw_table.find(op->m_draw_key);
-	if (found == thin.draw_table.end() || frame < found->second.learned ||
-	    frame - found->second.learned >= Thin::DispatchTable::RelearnFrames) {
+	const auto      frame     = m_context.FrameNumber();
+	BoundDrawEntry* entry_ptr = nullptr;
+	if (thin.last_draw_key != nullptr && *thin.last_draw_key == op->m_draw_key) {
+		entry_ptr = thin.last_draw_entry;
+	} else if (const auto found = thin.draw_table.find(op->m_draw_key); found != thin.draw_table.end()) {
+		thin.last_draw_key   = &found->first;
+		thin.last_draw_entry = &found->second;
+		entry_ptr            = &found->second;
+	}
+	if (entry_ptr == nullptr || frame < entry_ptr->learned ||
+	    frame - entry_ptr->learned >= Thin::DispatchTable::RelearnFrames) {
 		op->m_learning_bound_draw = true;
 		return false;
 	}
-	auto&      bound = found->second;
+	auto&      bound = *entry_ptr;
 	const auto& vp   = hw.GetScreenViewport();
 	if ((vp.screen_scissor_right <= vp.screen_scissor_left || vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
 	    !bound.vertex_writes) {
@@ -1682,17 +1777,27 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	std::pair<Buffer*, uint64_t> count_buffer {};
 	ObtainThinIndirectBuffers(buffer_cache, indirect, draw.indexed, args_buffer, count_buffer);
 
-	std::array<std::vector<uint32_t>, 2>     local_shader_data;
+	std::array<std::array<uint32_t, 64>, 2>  stack_shader_data;
+	std::array<std::vector<uint32_t>, 2>     heap_shader_data;
 	std::array<std::span<const uint32_t>, 2> stage_data_spans {};
 	for (uint32_t s = 0; s < bound.stage_count; ++s) {
-		const auto& stage    = bound.stage_push[s];
-		local_shader_data[s] = stage.shader_data;
-		if (stage.clip_plane_dwords != 0) {
-			const auto& planes = hw.GetUserClipPlanes();
-			std::copy_n(planes.begin(), stage.clip_plane_dwords,
-			            local_shader_data[s].begin() + stage.clip_plane_dword);
+		const auto& stage = bound.stage_push[s];
+		if (stage.clip_plane_dwords == 0) {
+			stage_data_spans[s] = stage.shader_data;
+			continue;
 		}
-		stage_data_spans[s] = local_shader_data[s];
+		const size_t n = stage.shader_data.size();
+		uint32_t*    dst;
+		if (n <= stack_shader_data[s].size()) {
+			dst = stack_shader_data[s].data();
+		} else {
+			heap_shader_data[s].resize(n);
+			dst = heap_shader_data[s].data();
+		}
+		std::copy_n(stage.shader_data.data(), n, dst);
+		const auto& planes = hw.GetUserClipPlanes();
+		std::copy_n(planes.begin(), stage.clip_plane_dwords, dst + stage.clip_plane_dword);
+		stage_data_spans[s] = std::span<const uint32_t> {dst, n};
 	}
 
 	const int32_t  vertex_offset = offset_source == DrawOffsetSource::IndirectArgs
@@ -1773,14 +1878,22 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
         m_draw_resource_key, ctx_key, ucfg_key, vertex_layout_hash, static_cast<uint32_t>(ucfg.GetPrimType()),
         draw.indexed, index_source.guest_element_size, primitive_restart_enable,
         static_cast<uint32_t>(offset_source), state.ps_active, indirect.address != 0, indirect.offsets);
-	const auto frame = m_context.FrameNumber();
-	const auto found = thin.resolved_draw_table.find(op->m_resolved_draw_key);
-	if (found == thin.resolved_draw_table.end() || frame < found->second.learned ||
-	    frame - found->second.learned >= Thin::DispatchTable::RelearnFrames) {
+	const auto      frame     = m_context.FrameNumber();
+	BoundDrawEntry* entry_ptr = nullptr;
+	if (thin.last_resolved_draw_key != nullptr && *thin.last_resolved_draw_key == op->m_resolved_draw_key) {
+		entry_ptr = thin.last_resolved_draw;
+	} else if (const auto found = thin.resolved_draw_table.find(op->m_resolved_draw_key);
+	           found != thin.resolved_draw_table.end()) {
+		thin.last_resolved_draw_key = &found->first;
+		thin.last_resolved_draw     = &found->second;
+		entry_ptr                   = &found->second;
+	}
+	if (entry_ptr == nullptr || frame < entry_ptr->learned ||
+	    frame - entry_ptr->learned >= Thin::DispatchTable::RelearnFrames) {
 		op->m_learning_resolved_draw = true;
 		return false;
 	}
-	auto&      bound = found->second;
+	auto&      bound = *entry_ptr;
 	const auto& vp   = hw.GetScreenViewport();
 	if ((vp.screen_scissor_right <= vp.screen_scissor_left || vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
 	    !bound.vertex_writes) {
@@ -2157,6 +2270,8 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	                            m_draw_resource_key == op->m_resolved_draw_key.resource_key;
 	if (learn_bound && !bound.uses_dma) {
 		if (thin.draw_table.size() >= BoundDrawEntry::MaxEntries && !thin.draw_table.contains(op->m_draw_key)) {
+			thin.last_draw_key   = nullptr;
+			thin.last_draw_entry = nullptr;
 			thin.draw_table.clear();
 		}
 		if (store_resolved) {
@@ -2168,6 +2283,8 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	if (store_resolved) {
 		if (thin.resolved_draw_table.size() >= BoundDrawEntry::MaxEntries &&
 		    !thin.resolved_draw_table.contains(op->m_resolved_draw_key)) {
+			thin.last_resolved_draw_key = nullptr;
+			thin.last_resolved_draw     = nullptr;
 			thin.resolved_draw_table.clear();
 		}
 		thin.resolved_draw_table.insert_or_assign(op->m_resolved_draw_key, std::move(bound));
