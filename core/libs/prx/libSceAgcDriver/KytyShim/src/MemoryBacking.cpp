@@ -1276,6 +1276,67 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 	return TryGetPopulatedRuns(host, size, join, runs, cursor_cache);
 }
 
+bool TryGetPopulatedSpan(const uint8_t* host, uint64_t required_bytes, const uint8_t* window_begin, const uint8_t* window_end,
+                         const uint8_t*& span_begin, uint64_t& span_bytes) {
+	span_begin = nullptr;
+	span_bytes = 0;
+#ifdef _WIN32
+	static_cast<void>(host);
+	static_cast<void>(required_bytes);
+	static_cast<void>(window_begin);
+	static_cast<void>(window_end);
+	return false;
+#else
+	const auto& state = State();
+	if (!Shim::ViewEnabled() || state.guest_file < 0 || state.direct_file < 0 || host == nullptr || required_bytes == 0 ||
+	    window_begin == nullptr || window_end == nullptr || window_begin < state.base || window_begin > host ||
+	    window_end < host + required_bytes) {
+		return false;
+	}
+	const auto offset = static_cast<uint64_t>(host - state.base);
+	auto       win_first = static_cast<uint64_t>(window_begin - state.base);
+	auto       win_last  = static_cast<uint64_t>(window_end - state.base);
+	if (win_last > state.view_bytes || required_bytes > state.view_bytes - offset) return false;
+	const bool     guest      = offset < state.guest_bytes;
+	const uint64_t file_start = guest ? 0 : state.guest_bytes;
+	const uint64_t file_stop  = guest ? state.guest_bytes : state.view_bytes;
+	if (offset + required_bytes > file_stop) return false;
+	const int file = guest ? state.guest_file : state.direct_file;
+	win_first = std::max(win_first, file_start);
+	win_last  = std::min(win_last, file_stop);
+	const off_t forward = ::lseek(file, static_cast<off_t>(offset - file_start), SEEK_HOLE);
+	if (forward < 0) return false;
+	const uint64_t hole_after = file_start + static_cast<uint64_t>(forward);
+	if (hole_after < offset + required_bytes) return false;
+	uint64_t span_end   = std::min(win_last, hole_after);
+	uint64_t span_first = offset;
+	if (win_first < offset) {
+		for (uint64_t cursor = win_first; cursor <= offset;) {
+			const off_t d = ::lseek(file, static_cast<off_t>(cursor - file_start), SEEK_DATA);
+			if (d < 0) break;
+			const uint64_t data_at = file_start + static_cast<uint64_t>(d);
+			if (data_at > offset) break;
+			const off_t h = ::lseek(file, static_cast<off_t>(data_at - file_start), SEEK_HOLE);
+			if (h < 0) break;
+			const uint64_t hole_at = file_start + static_cast<uint64_t>(h);
+			if (hole_at >= offset + required_bytes) {
+				span_first = std::max(win_first, data_at);
+				span_end   = std::min(win_last, hole_at);
+				break;
+			}
+			if (hole_at <= cursor) break;
+			cursor = hole_at;
+		}
+	}
+	span_first = (span_first + PageMask) & ~PageMask;
+	span_end   = span_end & ~PageMask;
+	if (span_first > offset || span_end < offset + required_bytes || span_end <= span_first) return false;
+	span_begin = state.base + span_first;
+	span_bytes = span_end - span_first;
+	return true;
+#endif
+}
+
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
 static std::string_view WindowsSparseDirectMode() noexcept {
 	static const std::string_view mode = [] {
