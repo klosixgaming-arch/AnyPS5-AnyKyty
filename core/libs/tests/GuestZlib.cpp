@@ -315,5 +315,29 @@ int main() {
                4096, static_cast<std::int32_t>(0x811200FF));
         Require(produced == 4096);
     }
+    {
+        constexpr std::uint32_t repeatLen = 4096;
+        std::vector<std::uint8_t> repeatPayload(repeatLen);
+        for (std::uint32_t i = 0; i < repeatLen; ++i) repeatPayload[i] = static_cast<std::uint8_t>((i * 13 + 5) & 0xFF);
+        const auto smallStream = MakeStoredZlib(repeatPayload.data(), repeatLen);
+        decode(smallStream.data(), static_cast<std::uint32_t>(smallStream.size()), 4096, 0);
+        Require(produced == repeatLen && std::memcmp(output, repeatPayload.data(), repeatLen) == 0);
+        decode(smallStream.data(), static_cast<std::uint32_t>(smallStream.size()), 4096, 0);
+        Require(produced == repeatLen && std::memcmp(output, repeatPayload.data(), repeatLen) == 0);
+        decode(smallStream.data(), static_cast<std::uint32_t>(smallStream.size()), 2048, static_cast<std::int32_t>(0x8112001C));
+        Require(produced == 2048);
+
+        std::vector<std::uint8_t> multiPayload(2048);
+        for (std::uint32_t i = 0; i < multiPayload.size(); ++i) multiPayload[i] = static_cast<std::uint8_t>((i * 17 + 3) & 0xFF);
+        auto multiStream = MakeStoredZlib(multiPayload.data(), multiPayload.size(), 3000);
+        Require(multiStream.size() > 16384);
+        decode(multiStream.data(), static_cast<std::uint32_t>(multiStream.size()), 2048, 0);
+        Require(produced == multiPayload.size() && std::memcmp(output, multiPayload.data(), multiPayload.size()) == 0);
+        decode(multiStream.data(), static_cast<std::uint32_t>(multiStream.size()), 2048, 0);
+        Require(produced == multiPayload.size() && std::memcmp(output, multiPayload.data(), multiPayload.size()) == 0);
+        multiStream.back() ^= 1;
+        decode(multiStream.data(), static_cast<std::uint32_t>(multiStream.size()), 2048, static_cast<std::int32_t>(0x811200FF));
+        Require(produced == multiPayload.size());
+    }
     Require(sceZlibFinalize() == 0);
 }
