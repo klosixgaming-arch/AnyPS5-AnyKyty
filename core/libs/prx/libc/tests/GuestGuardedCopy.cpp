@@ -293,7 +293,8 @@ int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
     Require(mode == "direct" || mode == "syscall");
-    const bool direct = mode == "direct";
+    const bool direct =
+        mode == "direct" && std::getenv("APS5_NO_DIRECT_GUEST_COPY") == nullptr && std::getenv("APS5_GUEST_COPY_SYSCALL") == nullptr;
     page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
     Require(GuardedCopy::Ready() == direct);
     RequireCopies();
