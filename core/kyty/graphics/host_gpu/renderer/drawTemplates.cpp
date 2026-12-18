@@ -20,61 +20,55 @@ uint64_t DrawResourceKey(std::span<const ShaderStageRuntime* const> stages) {
 	if (stages.empty()) {
 		return 0;
 	}
-	constexpr size_t StackWords = 512;
-	std::array<uint32_t, StackWords> stack_words;
-	size_t                           count = 0;
-	std::vector<uint32_t>            overflow;
-	const auto append_word = [&](uint32_t word) {
-		if (overflow.empty()) {
-			if (count < StackWords) {
-				stack_words[count++] = word;
-				return;
-			}
-			overflow.assign(stack_words.begin(), stack_words.end());
-		}
-		overflow.push_back(word);
-	};
-	const auto append_words = [&](const uint32_t* source, size_t n) {
-		if (n == 0) {
-			return;
-		}
-		if (overflow.empty()) {
-			if (count + n <= StackWords) {
-				std::memcpy(stack_words.data() + count, source, n * sizeof(uint32_t));
-				count += n;
-				return;
-			}
-			overflow.reserve(count + n);
-			overflow.assign(stack_words.begin(), stack_words.begin() + count);
-		}
-		overflow.insert(overflow.end(), source, source + n);
-	};
-	const auto add_pointer = [&](const void* pointer) {
-		const auto value = reinterpret_cast<uint64_t>(pointer);
-		append_word(static_cast<uint32_t>(value));
-		append_word(static_cast<uint32_t>(value >> 32u));
-	};
-	const auto add_values = [&](const std::vector<ShaderRecompiler::IR::DescriptorValue>& values) {
-		append_word(static_cast<uint32_t>(values.size()));
+	const auto values_words = [](const std::vector<ShaderRecompiler::IR::DescriptorValue>& values) {
+		size_t words = 1 + values.size();
 		for (const auto& value: values) {
-			append_word(value.dword_count);
-			append_words(value.dwords.data(), value.dword_count);
+			words += value.dword_count;
+		}
+		return words;
+	};
+	size_t total_words = 0;
+	for (const auto* stage: stages) {
+		const auto& snapshot = *stage->resources;
+		total_words += 3 + snapshot.image_tables.size() * 2 +
+		               values_words(snapshot.images) + values_words(snapshot.samplers);
+	}
+
+	constexpr size_t StackWords = 1024;
+	std::array<uint32_t, StackWords>           stack_words;
+	static thread_local std::vector<uint32_t>  scratch;
+	uint32_t*                                  out = stack_words.data();
+	if (total_words > StackWords) {
+		scratch.resize(total_words);
+		out = scratch.data();
+	}
+
+	uint32_t*       cursor = out;
+	const auto write_u64 = [&](uint64_t value) {
+		*cursor++ = static_cast<uint32_t>(value);
+		*cursor++ = static_cast<uint32_t>(value >> 32u);
+	};
+	const auto write_values = [&](const std::vector<ShaderRecompiler::IR::DescriptorValue>& values) {
+		*cursor++ = static_cast<uint32_t>(values.size());
+		for (const auto& value: values) {
+			*cursor++ = value.dword_count;
+			if (value.dword_count != 0) {
+				std::memcpy(cursor, value.dwords.data(), size_t {value.dword_count} * sizeof(uint32_t));
+				cursor += value.dword_count;
+			}
 		}
 	};
 	for (const auto* stage: stages) {
-		add_pointer(stage->module);
+		write_u64(reinterpret_cast<uint64_t>(stage->module));
 		const auto& snapshot = *stage->resources;
-		add_values(snapshot.images);
-		add_values(snapshot.samplers);
-		append_word(static_cast<uint32_t>(snapshot.image_tables.size()));
+		write_values(snapshot.images);
+		write_values(snapshot.samplers);
+		*cursor++ = static_cast<uint32_t>(snapshot.image_tables.size());
 		for (const auto& table: snapshot.image_tables) {
-			append_word(static_cast<uint32_t>(table->slots_id));
-			append_word(static_cast<uint32_t>(table->slots_id >> 32u));
+			write_u64(table->slots_id);
 		}
 	}
-	const uint32_t* data = overflow.empty() ? stack_words.data() : overflow.data();
-	const size_t    size = overflow.empty() ? count : overflow.size();
-	const auto      key  = XXH3_64bits(data, size * sizeof(uint32_t));
+	const auto key = XXH3_64bits(out, total_words * sizeof(uint32_t));
 	return key != 0 ? key : 1;
 }
 
@@ -112,26 +106,44 @@ struct DrawContextKeyLayout {
 uint64_t DrawContextKey(const HW::Context& context) {
 	using Layout       = HW::DrawContextKeyLayout;
 	const auto* base   = reinterpret_cast<const uint8_t*>(&context);
+	constexpr size_t R0Begin = 0;
+	constexpr size_t R0Size  = Layout::BlendColor;
+	constexpr size_t R1Begin = Layout::BlendColor + sizeof(HW::BlendColor);
+	constexpr size_t R1Size  = Layout::Viewport - R1Begin;
+	constexpr size_t R2Begin = Layout::Viewport + sizeof(HW::ScreenViewport);
+	constexpr size_t R2Size  = Layout::ClipPlanes - R2Begin;
+	constexpr size_t R3Begin = Layout::ClipPlanes + sizeof(context.GetUserClipPlanes());
+	constexpr size_t R3Size  = Layout::StencilMask - R3Begin;
+	constexpr size_t R4Begin = Layout::ModeControl;
+	constexpr size_t R4Size  = Layout::PolyOffset - R4Begin;
+	constexpr size_t R5Begin = Layout::PolyOffset + sizeof(HW::PolyOffset);
+	constexpr size_t R5Size  = sizeof(HW::Context) - R5Begin;
+	constexpr size_t TotalBytes =
+	    R0Size + R1Size + R2Size + R3Size + sizeof(float) + sizeof(uint8_t) + R4Size + R5Size;
 
-	XXH3_state_t state;
-	XXH3_INITSTATE(&state);
-	XXH3_64bits_reset(&state);
-	const auto feed_range = [&](size_t begin, size_t end) {
-		if (end > begin) {
-			XXH3_64bits_update(&state, base + begin, end - begin);
+	std::array<uint8_t, TotalBytes> packed;
+	uint8_t* dst = packed.data();
+	const auto copy_range = [&](size_t begin, size_t size) {
+		if constexpr (sizeof(HW::Context) > 0) {
+			if (size != 0) {
+				std::memcpy(dst, base + begin, size);
+				dst += size;
+			}
 		}
 	};
-	feed_range(0, Layout::BlendColor);
-	feed_range(Layout::BlendColor + sizeof(HW::BlendColor), Layout::Viewport);
-	feed_range(Layout::Viewport + sizeof(HW::ScreenViewport), Layout::ClipPlanes);
-	feed_range(Layout::ClipPlanes + sizeof(context.GetUserClipPlanes()), Layout::StencilMask);
+	copy_range(R0Begin, R0Size);
+	copy_range(R1Begin, R1Size);
+	copy_range(R2Begin, R2Size);
+	copy_range(R3Begin, R3Size);
 	const float   depth_clear   = context.GetDepthClearValue();
 	const uint8_t stencil_clear = context.GetStencilClearValue();
-	XXH3_64bits_update(&state, &depth_clear, sizeof(depth_clear));
-	XXH3_64bits_update(&state, &stencil_clear, sizeof(stencil_clear));
-	feed_range(Layout::ModeControl, Layout::PolyOffset);
-	feed_range(Layout::PolyOffset + sizeof(HW::PolyOffset), sizeof(HW::Context));
-	return XXH3_64bits_digest(&state);
+	std::memcpy(dst, &depth_clear, sizeof(depth_clear));
+	dst += sizeof(depth_clear);
+	std::memcpy(dst, &stencil_clear, sizeof(stencil_clear));
+	dst += sizeof(stencil_clear);
+	copy_range(R4Begin, R4Size);
+	copy_range(R5Begin, R5Size);
+	return XXH3_64bits(packed.data(), packed.size());
 }
 
 uint64_t DrawUserConfigKey(const HW::UserConfig& user_config) {
