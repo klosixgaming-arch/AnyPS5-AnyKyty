@@ -10,6 +10,9 @@
 #include "graphics/shader/shaderCompiler.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstring>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <locale>
@@ -17,6 +20,8 @@
 #include <optional>
 #include <ranges>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -32,6 +37,7 @@ namespace Libs::Graphics {
 
 namespace {
 
+using ShaderRecompiler::IR::Io;
 using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::ResourceSpecialization;
 using ShaderRecompiler::IR::Writer;
@@ -56,23 +62,103 @@ std::string_view TrimPrefix(std::string_view name, std::string_view prefix) {
 	                                                               : name;
 }
 
-template <class E>
-std::string VkName(E value) {
-	auto name = vk::to_string(value);
-	if (name.empty() || name.find_first_of(" (") != std::string::npos) {
-		return std::to_string(static_cast<int64_t>(value));
+constexpr char HexDigits[] = "0123456789abcdef";
+
+inline bool StartsLikeSigned(std::string_view text) {
+	if (text.empty()) return false;
+	const char c = text[0];
+	return (c >= '0' && c <= '9') || c == '-';
+}
+
+inline bool StartsLikeNumber(std::string_view text) {
+	if (text.empty()) return false;
+	const char c = text[0];
+	return c >= '0' && c <= '9';
+}
+
+inline size_t HashKey(std::string_view key) {
+	if (key.empty()) return 0;
+	return (static_cast<size_t>(static_cast<unsigned char>(key.front())) * 33u) ^
+	       (static_cast<size_t>(static_cast<unsigned char>(key.back())) * 131u) ^
+	       (static_cast<size_t>(static_cast<unsigned char>(key[key.size() >> 1u])) * 17u) ^
+	       (key.size() * 7u);
+}
+
+struct HashBuffer {
+	static constexpr size_t StackCap = 1024;
+	uint8_t                 stack[StackCap];
+	size_t                  size = 0;
+	std::vector<uint8_t>    heap;
+
+	void Raw(const void* data, size_t len) {
+		if (len == 0) return;
+		const auto* src = static_cast<const uint8_t*>(data);
+		if (heap.empty()) {
+			if (size + len <= StackCap) {
+				std::memcpy(stack + size, src, len);
+				size += len;
+				return;
+			}
+			heap.reserve(std::max<size_t>(StackCap * 2u, size + len));
+			heap.insert(heap.end(), stack, stack + size);
+		}
+		heap.insert(heap.end(), src, src + len);
 	}
-	return name;
+
+	[[nodiscard]] uint64_t Digest() const {
+		return heap.empty() ? XXH3_64bits(stack, size) : XXH3_64bits(heap.data(), heap.size());
+	}
+};
+
+template <class Fn>
+void ForEachSplit(std::string_view text, char separator, Fn&& fn) {
+	for (size_t start = 0;;) {
+		const auto end = text.find(separator, start);
+		const auto len = end == std::string_view::npos ? text.size() - start : end - start;
+		if (!fn(text.substr(start, len))) return;
+		if (end == std::string_view::npos) return;
+		start = end + 1;
+	}
+}
+
+template <class T>
+void AppendDecimal(std::string& out, T value) {
+	char buf[32];
+	const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+	if (ec == std::errc()) out.append(buf, static_cast<size_t>(end - buf));
+}
+
+void AppendHex(std::string& out, uint64_t value) {
+	char buf[24];
+	const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value, 16);
+	if (ec == std::errc()) out.append(buf, static_cast<size_t>(end - buf));
+}
+
+void AppendHexFixed(std::string& out, uint64_t value, size_t digits) {
+	char buf[16];
+	for (size_t i = digits; i-- > 0;) {
+		buf[i] = HexDigits[value & 0xfu];
+		value >>= 4u;
+	}
+	out.append(buf, digits);
 }
 
 template <class E>
-const std::unordered_map<std::string_view, E>& VkNames() {
-	static const auto storage = [] {
-		std::vector<std::pair<std::string, E>> entries;
-		const auto                             add = [&](int64_t value) {
+struct VkTable {
+	std::vector<std::pair<std::string, E>>        storage;
+	std::unordered_map<std::string_view, E>       by_name;
+	std::array<std::string_view, 512>             base_names {};
+	std::unordered_map<int64_t, std::string_view> ext_names;
+};
+
+template <class E>
+const VkTable<E>& GetVkTable() {
+	static const VkTable<E> table = [] {
+		VkTable<E> result;
+		const auto add = [&](int64_t value) {
 			const auto name = vk::to_string(static_cast<E>(value));
 			if (!name.empty() && name.find_first_of(" (") == std::string::npos) {
-				entries.emplace_back(name, static_cast<E>(value));
+				result.storage.emplace_back(name, static_cast<E>(value));
 			}
 		};
 		for (int64_t value = 0; value < 512; value++) {
@@ -83,17 +169,37 @@ const std::unordered_map<std::string_view, E>& VkNames() {
 				add(1000000000 + extension * 1000 + offset);
 			}
 		}
-		return entries;
-	}();
-	static const auto names = [] {
-		std::unordered_map<std::string_view, E> map;
-		map.reserve(storage.size());
-		for (const auto& [name, value]: storage) {
-			map.emplace(name, value);
+		result.by_name.reserve(result.storage.size());
+		for (const auto& [name, value]: result.storage) {
+			const std::string_view view(name);
+			result.by_name.emplace(view, value);
+			const int64_t raw = static_cast<int64_t>(value);
+			if (raw >= 0 && raw < static_cast<int64_t>(result.base_names.size())) {
+				result.base_names[static_cast<size_t>(raw)] = view;
+			} else {
+				result.ext_names.emplace(raw, view);
+			}
 		}
-		return map;
+		return result;
 	}();
-	return names;
+	return table;
+}
+
+template <class E>
+std::string_view VkNameView(E value, char (&buf)[32], std::string& fallback) {
+	const auto&   table = GetVkTable<E>();
+	const int64_t raw   = static_cast<int64_t>(value);
+	if (raw >= 0 && raw < static_cast<int64_t>(table.base_names.size())) {
+		if (const auto view = table.base_names[static_cast<size_t>(raw)]; !view.empty()) return view;
+	} else if (const auto found = table.ext_names.find(raw); found != table.ext_names.end()) {
+		return found->second;
+	}
+	fallback = vk::to_string(value);
+	if (fallback.empty() || fallback.find_first_of(" (") != std::string::npos) {
+		const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), raw);
+		if (ec == std::errc()) return {buf, static_cast<size_t>(end - buf)};
+	}
+	return fallback;
 }
 
 bool ParseSigned(std::string_view text, int64_t& value) {
@@ -117,82 +223,161 @@ bool ParseFloat(std::string_view text, float& value) {
 
 template <class E>
 bool ParseVk(std::string_view text, E& value) {
-	int64_t number = 0;
-	if (ParseSigned(text, number)) {
-		value = static_cast<E>(number);
-		return true;
+	if (StartsLikeSigned(text)) {
+		int64_t number = 0;
+		if (ParseSigned(text, number)) {
+			value = static_cast<E>(number);
+			return true;
+		}
 	}
-	const auto& names = VkNames<E>();
+	const auto& names = GetVkTable<E>().by_name;
 	const auto  found = names.find(text);
 	if (found == names.end()) return false;
 	value = found->second;
 	return true;
 }
 
-std::string BufferFormatName(Prospero::BufferFormat format) {
-	const auto name = magic_enum::enum_name(format);
-	return name.empty() ? std::to_string(static_cast<uint32_t>(format))
-	                    : std::string(TrimPrefix(name, "k"));
+struct BufferFormatTable {
+	std::array<std::string_view, 256>                        by_value {};
+	std::unordered_map<std::string_view, Prospero::BufferFormat> by_name;
+};
+
+const BufferFormatTable& GetBufferFormatTable() {
+	static const BufferFormatTable table = [] {
+		BufferFormatTable result;
+		constexpr auto    values = magic_enum::enum_values<Prospero::BufferFormat>();
+		result.by_name.reserve(values.size());
+		for (const auto value: values) {
+			const auto raw = magic_enum::enum_name(value);
+			if (raw.empty()) continue;
+			const auto trimmed = TrimPrefix(raw, "k");
+			const auto index   = static_cast<uint32_t>(value);
+			if (index < result.by_value.size()) result.by_value[index] = trimmed;
+			result.by_name.emplace(trimmed, value);
+		}
+		return result;
+	}();
+	return table;
+}
+
+std::string_view BufferFormatNameView(Prospero::BufferFormat format, char (&buf)[32]) {
+	const auto&    table = GetBufferFormatTable();
+	const uint32_t index = static_cast<uint32_t>(format);
+	if (index < table.by_value.size() && !table.by_value[index].empty()) return table.by_value[index];
+	const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), index);
+	return ec == std::errc() ? std::string_view(buf, static_cast<size_t>(end - buf)) : std::string_view {};
 }
 
 bool ParseBufferFormat(std::string_view text, Prospero::BufferFormat& format) {
-	uint64_t number = 0;
-	if (ParseNumber(text, number)) {
-		format = static_cast<Prospero::BufferFormat>(number);
-		return true;
-	}
-	static const auto names = [] {
-		std::unordered_map<std::string_view, Prospero::BufferFormat> map;
-		for (const auto value: magic_enum::enum_values<Prospero::BufferFormat>()) {
-			const auto name = magic_enum::enum_name(value);
-			if (!name.empty()) map.emplace(TrimPrefix(name, "k"), value);
+	if (StartsLikeNumber(text)) {
+		uint64_t number = 0;
+		if (ParseNumber(text, number)) {
+			format = static_cast<Prospero::BufferFormat>(number);
+			return true;
 		}
-		return map;
-	}();
-	const auto found = names.find(text);
+	}
+	const auto& names = GetBufferFormatTable().by_name;
+	const auto  found = names.find(text);
 	if (found == names.end()) return false;
 	format = found->second;
 	return true;
 }
 
-std::string DimensionName(ShaderRecompiler::Decoder::ImageDimension dimension) {
-	const auto name = magic_enum::enum_name(dimension);
-	return name.empty() ? std::to_string(static_cast<uint32_t>(dimension))
-	                    : std::string(TrimPrefix(name, "Dim"));
+struct DimensionTable {
+	static constexpr size_t                           Max = 16;
+	std::array<std::string_view, Max>                 by_value {};
+	std::vector<std::pair<std::string_view, ShaderRecompiler::Decoder::ImageDimension>> entries;
+};
+
+const DimensionTable& GetDimensionTable() {
+	static const DimensionTable table = [] {
+		DimensionTable result;
+		for (const auto value: magic_enum::enum_values<ShaderRecompiler::Decoder::ImageDimension>()) {
+			const auto raw = magic_enum::enum_name(value);
+			if (raw.empty()) continue;
+			const auto     trimmed = TrimPrefix(raw, "Dim");
+			const uint32_t index   = static_cast<uint32_t>(value);
+			if (index < result.by_value.size()) result.by_value[index] = trimmed;
+			result.entries.emplace_back(trimmed, value);
+		}
+		return result;
+	}();
+	return table;
+}
+
+std::string_view DimensionNameView(ShaderRecompiler::Decoder::ImageDimension dimension, char (&buf)[32]) {
+	const auto&    table = GetDimensionTable();
+	const uint32_t index = static_cast<uint32_t>(dimension);
+	if (index < table.by_value.size() && !table.by_value[index].empty()) return table.by_value[index];
+	const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), index);
+	return ec == std::errc() ? std::string_view(buf, static_cast<size_t>(end - buf)) : std::string_view {};
 }
 
 bool ParseDimension(std::string_view text, ShaderRecompiler::Decoder::ImageDimension& dimension) {
-	static const auto names = [] {
-		std::unordered_map<std::string_view, ShaderRecompiler::Decoder::ImageDimension> map;
-		for (const auto value: magic_enum::enum_values<ShaderRecompiler::Decoder::ImageDimension>()) {
-			const auto name = magic_enum::enum_name(value);
-			if (!name.empty()) map.emplace(TrimPrefix(name, "Dim"), value);
+	for (const auto& [name, value]: GetDimensionTable().entries) {
+		if (name.size() == text.size() && name == text) {
+			dimension = value;
+			return true;
 		}
-		return map;
-	}();
-	const auto found = names.find(text);
-	if (found == names.end()) return false;
-	dimension = found->second;
-	return true;
+	}
+	return false;
 }
 
 template <class E>
-std::string GuestName(E value) {
-	const auto name = magic_enum::enum_name(value);
-	return name.empty() ? std::to_string(static_cast<int64_t>(value)) : std::string(name);
+struct GuestTable {
+	std::vector<std::pair<E, std::string_view>> entries;
+	std::array<std::string_view, 16>            by_value {};
+};
+
+template <class E>
+const GuestTable<E>& GetGuestTable() {
+	static const GuestTable<E> table = [] {
+		GuestTable<E> result;
+		for (const auto value: magic_enum::enum_values<E>()) {
+			const auto name = magic_enum::enum_name(value);
+			if (name.empty()) continue;
+			result.entries.emplace_back(value, name);
+			const int64_t raw = static_cast<int64_t>(value);
+			if (raw >= 0 && raw < static_cast<int64_t>(result.by_value.size())) {
+				result.by_value[static_cast<size_t>(raw)] = name;
+			}
+		}
+		return result;
+	}();
+	return table;
+}
+
+template <class E>
+std::string_view GuestNameView(E value, char (&buf)[32]) {
+	const auto&   table = GetGuestTable<E>();
+	const int64_t raw   = static_cast<int64_t>(value);
+	if (raw >= 0 && raw < static_cast<int64_t>(table.by_value.size())) {
+		if (const auto view = table.by_value[static_cast<size_t>(raw)]; !view.empty()) return view;
+	} else {
+		for (const auto& [entry, name]: table.entries) {
+			if (entry == value) return name;
+		}
+	}
+	const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), raw);
+	return ec == std::errc() ? std::string_view(buf, static_cast<size_t>(end - buf)) : std::string_view {};
 }
 
 template <class E>
 bool ParseGuest(std::string_view text, E& value) {
-	int64_t number = 0;
-	if (ParseSigned(text, number)) {
-		value = static_cast<E>(number);
-		return true;
+	if (StartsLikeSigned(text)) {
+		int64_t number = 0;
+		if (ParseSigned(text, number)) {
+			value = static_cast<E>(number);
+			return true;
+		}
 	}
-	const auto parsed = magic_enum::enum_cast<E>(text);
-	if (!parsed) return false;
-	value = *parsed;
-	return true;
+	for (const auto& [entry, name]: GetGuestTable<E>().entries) {
+		if (name.size() == text.size() && name == text) {
+			value = entry;
+			return true;
+		}
+	}
+	return false;
 }
 
 constexpr std::array<std::pair<ShaderType, std::string_view>, 7> StageNames {{
@@ -224,55 +409,74 @@ public:
 	static constexpr bool Reading = false;
 	explicit TextWriter(std::string& text): m_text(text) {}
 
+	std::string& Text() { return m_text; }
+
 	void Value(std::string_view key, std::string_view value) {
 		m_text += ' ';
 		m_text += key;
 		m_text += '=';
 		m_text += value;
 	}
-	template <class T>
-	void Dec(std::string_view key, T& value, T def) {
-		if (value != def)
-			Value(key, std::to_string(
-			               static_cast<std::conditional_t<std::is_signed_v<T>, int64_t, uint64_t>>(
-			                   value)));
+	void AppendKeyPrefix(std::string_view key) {
+		m_text += ' ';
+		m_text += key;
+		m_text += '=';
+	}
+	void HexFixed(std::string_view key, uint64_t value, size_t digits) {
+		AppendKeyPrefix(key);
+		AppendHexFixed(m_text, value, digits);
 	}
 	template <class T>
-	void Hex(std::string_view key, T& value, T def) {
-		if (value != def)
-			Value(key, fmt::format("{:x}", static_cast<uint64_t>(
-			                                   static_cast<std::make_unsigned_t<T>>(value))));
+	void Dec(std::string_view key, const T& value, T def) {
+		if (value != def) {
+			AppendKeyPrefix(key);
+			AppendDecimal(m_text, static_cast<std::conditional_t<std::is_signed_v<T>, int64_t, uint64_t>>(value));
+		}
 	}
-	void Flag(std::string_view key, bool& value, bool def = false) {
+	template <class T>
+	void Hex(std::string_view key, const T& value, T def) {
+		if (value != def) {
+			AppendKeyPrefix(key);
+			AppendHex(m_text, static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(value)));
+		}
+	}
+	void Flag(std::string_view key, bool value, bool def = false) {
 		if (value != def) {
 			m_text += ' ';
 			m_text += key;
 		}
 	}
 	template <class T, size_t N>
-	void DecList(std::string_view key, T (&values)[N], const T (&defs)[N]) {
+	void DecList(std::string_view key, const T (&values)[N], const T (&defs)[N]) {
 		size_t used = N;
 		while (used > 0 && values[used - 1] == defs[used - 1])
 			used--;
 		if (used > 0) {
-			Value(key, fmt::format("{}", fmt::join(std::span(values).first(used), ",")));
+			AppendKeyPrefix(key);
+			for (size_t i = 0; i < used; i++) {
+				if (i > 0) m_text += ',';
+				AppendDecimal(m_text,
+				              static_cast<std::conditional_t<std::is_signed_v<T>, int64_t, uint64_t>>(values[i]));
+			}
 		}
 	}
-	void FloatList(std::string_view key, float (&values)[2], const float (&defs)[2]) {
+	void FloatList(std::string_view key, const float (&values)[2], const float (&defs)[2]) {
 		if (std::memcmp(values, defs, sizeof(values)) != 0) {
-			std::string text;
-			for (const float value: values) {
-				char       buffer[32];
-				const auto end = std::to_chars(buffer, buffer + sizeof(buffer), value).ptr;
-				text += text.empty() ? "" : ",";
-				text.append(buffer, end);
+			AppendKeyPrefix(key);
+			char buffer[32];
+			for (size_t i = 0; i < 2; i++) {
+				if (i > 0) m_text += ',';
+				const auto [end, ec] = std::to_chars(buffer, buffer + sizeof(buffer), values[i]);
+				if (ec == std::errc()) m_text.append(buffer, static_cast<size_t>(end - buffer));
 			}
-			Value(key, text);
 		}
 	}
 	template <class E>
-	void Guest(std::string_view key, E& value, E def) {
-		if (value != def) Value(key, GuestName(value));
+	void Guest(std::string_view key, E value, E def) {
+		if (value != def) {
+			char buf[32];
+			Value(key, GuestNameView(value, buf));
+		}
 	}
 
 private:
@@ -281,25 +485,58 @@ private:
 
 class TextReader {
 public:
-	static constexpr bool Reading = true;
-	bool                  ok      = true;
+	static constexpr bool   Reading   = true;
+	static constexpr size_t InlineCap = 64;
+	static constexpr size_t Buckets   = 128;
+	bool                    ok        = true;
 
 	explicit TextReader(std::span<const std::string_view> tokens) {
-		for (const auto token: tokens) {
+		m_buckets.fill(-1);
+		const size_t inline_count = std::min(tokens.size(), InlineCap);
+		for (size_t i = 0; i < inline_count; i++) {
+			const auto token  = tokens[i];
 			const auto equals = token.find('=');
-			m_fields.emplace_back(token.substr(0, equals), equals == std::string_view::npos
-			                                                   ? std::optional<std::string_view> {}
-			                                                   : token.substr(equals + 1));
+			const auto key    = token.substr(0, equals);
+			const auto val    = equals == std::string_view::npos ? std::string_view {} : token.substr(equals + 1);
+			m_inline[i]       = {key, val};
+			size_t slot       = HashKey(key) & (Buckets - 1u);
+			for (;;) {
+				const int16_t cur = m_buckets[slot];
+				if (cur < 0) {
+					m_buckets[slot] = static_cast<int16_t>(i);
+					break;
+				}
+				if (m_inline[static_cast<size_t>(cur)].first == key) break;
+				slot = (slot + 1u) & (Buckets - 1u);
+			}
+		}
+		if (tokens.size() > InlineCap) {
+			m_overflow.reserve(tokens.size() - InlineCap);
+			for (size_t i = InlineCap; i < tokens.size(); i++) {
+				const auto token  = tokens[i];
+				const auto equals = token.find('=');
+				m_overflow.emplace_back(
+				    token.substr(0, equals),
+				    equals == std::string_view::npos ? std::string_view {} : token.substr(equals + 1));
+			}
 		}
 	}
 	[[nodiscard]] std::optional<std::string_view> Find(std::string_view key) const {
-		for (const auto& [name, value]: m_fields) {
-			if (name == key) return value.value_or(std::string_view {});
+		size_t slot = HashKey(key) & (Buckets - 1u);
+		for (;;) {
+			const int16_t idx = m_buckets[slot];
+			if (idx < 0) break;
+			const auto& [name, value] = m_inline[static_cast<size_t>(idx)];
+			if (name.size() == key.size() && name == key) return value;
+			slot = (slot + 1u) & (Buckets - 1u);
+		}
+		for (const auto& [name, value]: m_overflow) {
+			if (name == key) return value;
 		}
 		return {};
 	}
 	template <class T>
-	void Dec(std::string_view key, T& value, T ) {
+	void Dec(std::string_view key, T& value, T) {
 		if (const auto text = Find(key)) {
 			int64_t number = 0;
 			ok             = ok && ParseSigned(*text, number);
@@ -307,7 +544,7 @@ public:
 		}
 	}
 	template <class T>
-	void Hex(std::string_view key, T& value, T ) {
+	void Hex(std::string_view key, T& value, T) {
 		if (const auto text = Find(key)) {
 			uint64_t number = 0;
 			ok              = ok && ParseNumber(*text, number, 16);
@@ -318,47 +555,73 @@ public:
 		value = Find(key) ? !def : def;
 	}
 	template <class T, size_t N>
-	void DecList(std::string_view key, T (&values)[N], const T (& )[N]) {
+	void DecList(std::string_view key, T (&values)[N], const T (&)[N]) {
+		if (!ok) return;
 		if (const auto text = Find(key)) {
-			const auto parts = Split(*text, ',');
-			ok               = ok && parts.size() <= N;
-			for (size_t i = 0; ok && i < parts.size(); i++) {
+			size_t i = 0;
+			ForEachSplit(*text, ',', [&](std::string_view part) {
+				if (i >= N) {
+					ok = false;
+					return false;
+				}
 				int64_t number = 0;
-				ok             = ParseSigned(parts[i], number);
-				values[i]      = static_cast<T>(number);
-			}
+				ok             = ParseSigned(part, number);
+				if (!ok) return false;
+				values[i++] = static_cast<T>(number);
+				return true;
+			});
 		}
 	}
-	void FloatList(std::string_view key, float (&values)[2], const float (& )[2]) {
+	void FloatList(std::string_view key, float (&values)[2], const float (&)[2]) {
+		if (!ok) return;
 		if (const auto text = Find(key)) {
-			const auto parts = Split(*text, ',');
-			ok               = ok && parts.size() == 2;
-			for (size_t i = 0; ok && i < 2; i++) {
-				ok = ParseFloat(parts[i], values[i]);
-			}
+			size_t i = 0;
+			ForEachSplit(*text, ',', [&](std::string_view part) {
+				if (i >= 2) {
+					i++;
+					ok = false;
+					return false;
+				}
+				ok = ParseFloat(part, values[i++]);
+				return ok;
+			});
+			ok = ok && i == 2;
 		}
 	}
 	template <class E>
-	void Guest(std::string_view key, E& value, E ) {
+	void Guest(std::string_view key, E& value, E) {
 		if (const auto text = Find(key)) {
 			ok = ok && ParseGuest(*text, value);
 		}
 	}
 
 private:
-	std::vector<std::pair<std::string_view, std::optional<std::string_view>>> m_fields;
+	using Field = std::pair<std::string_view, std::string_view>;
+	std::array<Field, InlineCap> m_inline;
+	std::array<int16_t, Buckets> m_buckets;
+	std::vector<Field>           m_overflow;
 };
 
+struct WorkgroupKeys {
+	std::string_view t;
+	std::string_view lds;
+	std::string_view scratch;
+	std::string_view sub;
+	std::string_view wave;
+};
+
+constexpr WorkgroupKeys PlainWorkgroupKeys {"t", "lds", "scratch", "sub", "wave"};
+constexpr WorkgroupKeys MeshWorkgroupKeys {"mt", "mlds", "mscratch", "msub", "mwave"};
+
 template <class V>
-void VisitWorkgroup(V& v, std::string_view prefix, ShaderWorkgroupInputInfo& info,
+void VisitWorkgroup(V& v, const WorkgroupKeys& keys, ShaderWorkgroupInputInfo& info,
                     const ShaderWorkgroupInputInfo& base) {
 	auto& [threads_num, lds_size_dwords, scratch_size_dwords, host_subgroup_size, wave_size] = info;
-	const auto key = [&](std::string_view name) { return std::string(prefix) + std::string(name); };
-	v.DecList(key("t"), threads_num, base.threads_num);
-	v.Dec(key("lds"), lds_size_dwords, base.lds_size_dwords);
-	v.Dec(key("scratch"), scratch_size_dwords, base.scratch_size_dwords);
-	v.Dec(key("sub"), host_subgroup_size, base.host_subgroup_size);
-	v.Dec(key("wave"), wave_size, base.wave_size);
+	v.DecList(keys.t, threads_num, base.threads_num);
+	v.Dec(keys.lds, lds_size_dwords, base.lds_size_dwords);
+	v.Dec(keys.scratch, scratch_size_dwords, base.scratch_size_dwords);
+	v.Dec(keys.sub, host_subgroup_size, base.host_subgroup_size);
+	v.Dec(keys.wave, wave_size, base.wave_size);
 }
 
 template <class V>
@@ -383,7 +646,7 @@ void VisitVertexInput(V& v, ShaderVertexInputInfo& info, const ShaderVertexInput
 	v.Flag("clip", enabled, base.clip_space.enabled);
 	v.FloatList("cscale", scale, base.clip_space.scale);
 	v.FloatList("coffset", offset, base.clip_space.offset);
-	VisitWorkgroup(v, "m", mesh, base.mesh);
+	VisitWorkgroup(v, MeshWorkgroupKeys, mesh, base.mesh);
 	v.Dec("mprim", mesh.input_primitive, base.mesh.input_primitive);
 	v.Dec("mops", mesh.output_primitive_size, base.mesh.output_primitive_size);
 	v.Dec("mppg", mesh.primitives_per_group, base.mesh.primitives_per_group);
@@ -428,17 +691,30 @@ void VisitPixelInput(V& v, ShaderPixelInputInfo& info, const ShaderPixelInputInf
 	v.Flag("pbtests", target_packed_blend_tests, base.target_packed_blend_tests);
 	if constexpr (!V::Reading) {
 		if (target_packed_blend != base.target_packed_blend) {
-			v.Value("pblend", fmt::format("{:x}", fmt::join(target_packed_blend, ",")));
+			v.AppendKeyPrefix("pblend");
+			auto& out = v.Text();
+			for (size_t i = 0; i < target_packed_blend.size(); i++) {
+				if (i > 0) out += ',';
+				AppendHex(out, target_packed_blend[i]);
+			}
 		}
 	} else {
 		if (const auto text = v.Find("pblend")) {
-			const auto parts = Split(*text, ',');
-			v.ok             = v.ok && parts.size() == target_packed_blend.size();
-			for (size_t i = 0; v.ok && i < parts.size(); i++) {
-				uint64_t value         = 0;
-				v.ok                   = ParseNumber(parts[i], value, 16) && value <= UINT32_MAX;
-				target_packed_blend[i] = static_cast<uint32_t>(value);
-			}
+			size_t i = 0;
+			ForEachSplit(*text, ',', [&](std::string_view part) {
+				if (!v.ok) return false;
+				if (i >= target_packed_blend.size()) {
+					i++;
+					v.ok = false;
+					return false;
+				}
+				uint64_t value = 0;
+				v.ok           = ParseNumber(part, value, 16) && value <= UINT32_MAX;
+				if (!v.ok) return false;
+				target_packed_blend[i++] = static_cast<uint32_t>(value);
+				return true;
+			});
+			v.ok = v.ok && i == target_packed_blend.size();
 		}
 	}
 #else
@@ -484,44 +760,61 @@ void VisitPixelInput(V& v, ShaderPixelInputInfo& info, const ShaderPixelInputInf
 	v.Guest("asrc", alpha_blend_source, base.alpha_blend_source);
 	v.Flag("early", ps_early_z, base.ps_early_z);
 	if constexpr (!V::Reading) {
+		auto& out = v.Text();
 		if (!std::ranges::equal(target_export_mapping, base.target_export_mapping)) {
-			std::string text;
-			for (const auto& mapping: target_export_mapping) {
-				text += fmt::format("{}{:x}", text.empty() ? "" : ",", mapping.packed);
+			v.AppendKeyPrefix("emap");
+			for (size_t i = 0; i < target_export_mapping.size(); i++) {
+				if (i > 0) out += ',';
+				AppendHex(out, target_export_mapping[i].packed);
 			}
-			v.Value("emap", text);
 		}
 		if (input_num > 0) {
-			v.Value("in",
-			        fmt::format("{:x}",
-			                    fmt::join(std::span(interpolator_settings).first(input_num), ",")));
+			v.AppendKeyPrefix("in");
+			for (uint32_t i = 0; i < input_num; i++) {
+				if (i > 0) out += ',';
+				AppendHex(out, interpolator_settings[i]);
+			}
 		}
 	} else {
 		if (const auto text = v.Find("emap")) {
-			const auto parts = Split(*text, ',');
-			v.ok             = v.ok && parts.size() == target_export_mapping.size();
-			for (size_t i = 0; v.ok && i < parts.size(); i++) {
+			size_t i = 0;
+			ForEachSplit(*text, ',', [&](std::string_view part) {
+				if (!v.ok) return false;
+				if (i >= target_export_mapping.size()) {
+					i++;
+					v.ok = false;
+					return false;
+				}
 				uint64_t packed = 0;
-				v.ok            = ParseNumber(parts[i], packed, 16) && packed <= 0xff;
-				target_export_mapping[i].packed = static_cast<uint8_t>(packed);
-			}
+				v.ok            = ParseNumber(part, packed, 16) && packed <= 0xff;
+				if (!v.ok) return false;
+				target_export_mapping[i++].packed = static_cast<uint8_t>(packed);
+				return true;
+			});
+			v.ok = v.ok && i == target_export_mapping.size();
 		}
 		if (const auto text = v.Find("in")) {
-			const auto parts = Split(*text, ',');
-			v.ok             = v.ok && parts.size() <= std::size(interpolator_settings);
-			input_num        = static_cast<uint32_t>(parts.size());
-			for (size_t i = 0; v.ok && i < parts.size(); i++) {
-				uint64_t value           = 0;
-				v.ok                     = ParseNumber(parts[i], value, 16);
-				interpolator_settings[i] = static_cast<uint32_t>(value);
-			}
+			size_t i = 0;
+			ForEachSplit(*text, ',', [&](std::string_view part) {
+				if (!v.ok) return false;
+				if (i >= std::size(interpolator_settings)) {
+					v.ok = false;
+					return false;
+				}
+				uint64_t value = 0;
+				v.ok           = ParseNumber(part, value, 16);
+				if (!v.ok) return false;
+				interpolator_settings[i++] = static_cast<uint32_t>(value);
+				return true;
+			});
+			if (v.ok) input_num = static_cast<uint32_t>(i);
 		}
 	}
 }
 
 template <class V>
 void VisitComputeInput(V& v, ShaderComputeInputInfo& info, const ShaderComputeInputInfo& base) {
-	VisitWorkgroup(v, "", info, base);
+	VisitWorkgroup(v, PlainWorkgroupKeys, info, base);
 	v.Hex("fm", info.float_mode, base.float_mode);
 	v.Dec("tid", info.thread_ids_num, base.thread_ids_num);
 	v.Dec("wgr", info.workgroup_register, base.workgroup_register);
@@ -537,56 +830,106 @@ void VisitComputeInput(V& v, ShaderComputeInputInfo& info, const ShaderComputeIn
 
 class ElementWriter {
 public:
-	std::string           text;
+	explicit ElementWriter(std::string& text): m_text(text), m_start(text.size()) {}
 
+	void AppendKeyPrefix(std::string_view key) {
+		if (m_text.size() > m_start) m_text += '/';
+		m_text += key;
+		m_text += ':';
+	}
 	void Value(std::string_view key, std::string_view value) {
-		text += text.empty() ? "" : "/";
-		text += key;
-		text += ':';
-		text += value;
+		AppendKeyPrefix(key);
+		m_text += value;
 	}
 	template <class T>
-	void Dec(std::string_view key, T& value, T def) {
-		if (value != def) Value(key, std::to_string(value));
-	}
-	template <class T>
-	void Hex(std::string_view key, T& value, T def) {
-		if (value != def) Value(key, fmt::format("{:x}", value));
-	}
-	void Flag(std::string_view key, bool& value, bool def = false) {
+	void Dec(std::string_view key, const T& value, T def) {
 		if (value != def) {
-			text += text.empty() ? "" : "/";
-			text += key;
+			AppendKeyPrefix(key);
+			AppendDecimal(m_text, static_cast<std::conditional_t<std::is_signed_v<T>, int64_t, uint64_t>>(value));
 		}
 	}
-	void Format(std::string_view key, Prospero::BufferFormat& value, Prospero::BufferFormat def) {
-		if (value != def) Value(key, BufferFormatName(value));
+	template <class T>
+	void Hex(std::string_view key, const T& value, T def) {
+		if (value != def) {
+			AppendKeyPrefix(key);
+			AppendHex(m_text, static_cast<uint64_t>(static_cast<std::make_unsigned_t<T>>(value)));
+		}
 	}
-	void Dimension(std::string_view key, ShaderRecompiler::Decoder::ImageDimension& value,
+	void Flag(std::string_view key, bool value, bool def = false) {
+		if (value != def) {
+			if (m_text.size() > m_start) m_text += '/';
+			m_text += key;
+		}
+	}
+	void Format(std::string_view key, Prospero::BufferFormat value, Prospero::BufferFormat def) {
+		if (value != def) {
+			char buf[32];
+			Value(key, BufferFormatNameView(value, buf));
+		}
+	}
+	void Dimension(std::string_view key, ShaderRecompiler::Decoder::ImageDimension value,
 	               ShaderRecompiler::Decoder::ImageDimension def) {
-		if (value != def) Value(key, DimensionName(value));
+		if (value != def) {
+			char buf[32];
+			Value(key, DimensionNameView(value, buf));
+		}
 	}
 	template <class E>
-	void Guest(std::string_view key, E& value, E def) {
-		if (value != def) Value(key, GuestName(value));
+	void Guest(std::string_view key, E value, E def) {
+		if (value != def) {
+			char buf[32];
+			Value(key, GuestNameView(value, buf));
+		}
 	}
+
+private:
+	std::string& m_text;
+	size_t       m_start = 0;
 };
 
 class ElementReader {
 public:
-	bool                  ok      = true;
+	static constexpr size_t InlineCap = 20;
+	static constexpr size_t Buckets   = 32;
+	bool                    ok        = true;
 
 	explicit ElementReader(std::string_view text) {
 		if (text == "-") return;
-		for (const auto field: Split(text, '/')) {
+		m_buckets.fill(-1);
+		ForEachSplit(text, '/', [&](std::string_view field) {
 			const auto colon = field.find(':');
-			m_fields.emplace_back(field.substr(0, colon), colon == std::string_view::npos
-			                                                  ? std::string_view {}
-			                                                  : field.substr(colon + 1));
-		}
+			const auto key   = field.substr(0, colon);
+			const auto val   = colon == std::string_view::npos ? std::string_view {} : field.substr(colon + 1);
+			if (m_count < InlineCap) {
+				const size_t idx = m_count++;
+				m_inline[idx]    = {key, val};
+				size_t slot      = HashKey(key) & (Buckets - 1u);
+				for (;;) {
+					const int8_t cur = m_buckets[slot];
+					if (cur < 0) {
+						m_buckets[slot] = static_cast<int8_t>(idx);
+						break;
+					}
+					if (m_inline[static_cast<size_t>(cur)].first == key) break;
+					slot = (slot + 1u) & (Buckets - 1u);
+				}
+			} else {
+				m_overflow.emplace_back(key, val);
+			}
+			return true;
+		});
 	}
 	[[nodiscard]] std::optional<std::string_view> Find(std::string_view key) const {
-		for (const auto& [name, value]: m_fields) {
+		if (m_count == 0) return {};
+		size_t slot = HashKey(key) & (Buckets - 1u);
+		for (;;) {
+			const int8_t idx = m_buckets[slot];
+			if (idx < 0) break;
+			const auto& [name, value] = m_inline[static_cast<size_t>(idx)];
+			if (name.size() == key.size() && name == key) return value;
+			slot = (slot + 1u) & (Buckets - 1u);
+		}
+		for (const auto& [name, value]: m_overflow) {
 			if (name == key) return value;
 		}
 		return {};
@@ -623,11 +966,16 @@ public:
 	}
 
 private:
-	std::vector<std::pair<std::string_view, std::string_view>> m_fields;
+	using Field = std::pair<std::string_view, std::string_view>;
+	std::array<Field, InlineCap> m_inline;
+	std::array<int8_t, Buckets>  m_buckets;
+	std::vector<Field>           m_overflow;
+	size_t                       m_count = 0;
 };
 
-template <class V>
-void VisitElement(V& v, ResourceSpecialization::Buffer& buffer) {
+template <class V, class BufferType>
+requires (std::is_same_v<std::remove_const_t<BufferType>, ResourceSpecialization::Buffer>)
+void VisitElement(V& v, BufferType& buffer) {
 	const ResourceSpecialization::Buffer base;
 	auto& [packed_stride, descriptor_format, descriptor_swizzle, zero_stride_oob, scalar_empty,
 	       indirect_root, indirect_mapping_offset, indirect_search_iterations] = buffer;
@@ -641,8 +989,9 @@ void VisitElement(V& v, ResourceSpecialization::Buffer& buffer) {
 	v.Dec("is", indirect_search_iterations, base.indirect_search_iterations);
 }
 
-template <class V>
-void VisitElement(V& v, ResourceSpecialization::Image& image) {
+template <class V, class ImageType>
+requires (std::is_same_v<std::remove_const_t<ImageType>, ResourceSpecialization::Image>)
+void VisitElement(V& v, ImageType& image) {
 	const ResourceSpecialization::Image base;
 	auto& [numeric_class, dimension, mip_count, conversion_format, shader_swizzle, srgb_decode,
 	       indirect_root, indirect_mapping_offset, indirect_search_iterations, table,
@@ -667,8 +1016,9 @@ void VisitElement(V& v, ResourceSpecialization::Image& image) {
 	v.Flag("heap", heap, base.heap);
 }
 
-template <class V>
-void VisitElement(V& v, ResourceSpecialization::Sampler& sampler) {
+template <class V, class SamplerType>
+requires (std::is_same_v<std::remove_const_t<SamplerType>, ResourceSpecialization::Sampler>)
+void VisitElement(V& v, SamplerType& sampler) {
 	const ResourceSpecialization::Sampler base;
 	auto& [indirect_root, indirect_mapping_offset, indirect_search_iterations] = sampler;
 	v.Dec("ir", indirect_root, base.indirect_root);
@@ -677,16 +1027,17 @@ void VisitElement(V& v, ResourceSpecialization::Sampler& sampler) {
 }
 
 template <class Element>
-void WriteElements(TextWriter& w, std::string_view key, std::vector<Element>& elements) {
+void WriteElements(TextWriter& w, std::string_view key, const std::vector<Element>& elements) {
 	if (elements.empty()) return;
-	std::string text;
-	for (auto& element: elements) {
-		ElementWriter writer;
-		VisitElement(writer, element);
-		text += text.empty() ? "" : ",";
-		text += writer.text.empty() ? "-" : writer.text;
+	auto& out = w.Text();
+	w.AppendKeyPrefix(key);
+	for (size_t i = 0; i < elements.size(); i++) {
+		if (i > 0) out += ',';
+		const size_t  start = out.size();
+		ElementWriter writer(out);
+		VisitElement(writer, elements[i]);
+		if (out.size() == start) out += '-';
 	}
-	w.Value(key, text);
 }
 
 template <class Element>
@@ -699,17 +1050,19 @@ void ReadElements(TextReader& r, std::string_view key, std::vector<Element>& ele
 #else
 	constexpr size_t limit = 4096;
 #endif
-	if (!r.ok || std::ranges::count(*text, ',') >= static_cast<ptrdiff_t>(limit)) {
+	const auto commas = std::ranges::count(*text, ',');
+	if (!r.ok || commas >= static_cast<ptrdiff_t>(limit)) {
 		r.ok = false;
 		return;
 	}
-	const auto parts = Split(*text, ',');
-	elements.assign(parts.size(), Element {});
-	for (size_t i = 0; r.ok && i < parts.size(); i++) {
-		ElementReader reader(parts[i]);
-		VisitElement(reader, elements[i]);
+	elements.assign(static_cast<size_t>(commas) + 1u, Element {});
+	size_t i = 0;
+	ForEachSplit(*text, ',', [&](std::string_view part) {
+		ElementReader reader(part);
+		VisitElement(reader, elements[i++]);
 		r.ok = reader.ok;
-	}
+		return r.ok;
+	});
 }
 
 constexpr size_t MaxFunctionCodeWords = 1u << 16u;
@@ -727,46 +1080,114 @@ ManifestModule DefaultModule(ShaderType stage) {
 	return module;
 }
 
-std::string ModuleText(ManifestModule& module) {
-	auto        base = DefaultModule(module.stage);
-	std::string text(StageName(module.stage));
-	TextWriter  w(text);
-	w.Value("code", fmt::format("{:016x}", module.code_hash));
-	if (module.back_hash != 0) w.Value("back", fmt::format("{:016x}", module.back_hash));
+const ManifestModule& DefaultModuleRef(ShaderType stage) {
+	static const std::array<ManifestModule, 8> table {
+	    DefaultModule(ShaderType::Unknown),
+	    DefaultModule(ShaderType::Vertex),
+	    DefaultModule(ShaderType::Pixel),
+	    DefaultModule(ShaderType::Compute),
+	    DefaultModule(ShaderType::Mesh),
+	    DefaultModule(ShaderType::Local),
+	    DefaultModule(ShaderType::TessellationControl),
+	    DefaultModule(ShaderType::TessellationEvaluation),
+	};
+	const size_t index = static_cast<size_t>(stage);
+	if (index < table.size()) return table[index];
+	static const ManifestModule fallback = DefaultModule(ShaderType::Unknown);
+	return fallback;
+}
+
+void NormalizeModuleFields(ShaderType stage, uint32_t& push_data_cursor,
+                           decltype(ManifestModule::input)& input) {
+	if (stage != ShaderType::Compute) {
+		push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(stage);
+	}
+	if (auto* vertex = std::get_if<ShaderVertexInputInfo>(&input)) {
+		for (int i = 0; i < vertex->resources_num; i++) {
+			vertex->resources[i].UpdateAddress48(0);
+		}
+		for (int i = 0; i < vertex->buffers_num; i++) {
+			vertex->buffers[i].addr = 0;
+		}
+		if (stage == ShaderType::Mesh) {
+			vertex->mesh.host_subgroup_size = 0;
+		}
+		std::ranges::fill(vertex->clip_space.half_extent, 0.0f);
+		if (stage == ShaderType::Vertex) vertex->indirect_draw = false;
+		vertex->stage = {};
+	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&input)) {
+		pixel->parameter_mode = ShaderPixelParameterKeyMode(*pixel);
+		for (uint32_t index = 0; index < pixel->target_export_mapping.size(); index++) {
+			if (ShaderPixelExportMappingIsData(*pixel, index)) pixel->target_export_mapping[index] = {};
+		}
+		pixel->stage = {};
+	} else {
+		auto& compute                      = std::get<ShaderComputeInputInfo>(input);
+		compute.host_subgroup_size         = 0;
+		compute.async_compute              = false;
+		compute.lds_storage                = false;
+		compute.dispatch_thread_dimensions = false;
+		compute.dispatch_indirect_threads  = false;
+		push_data_cursor                   = 0;
+		std::ranges::fill(compute.dispatch_threads_num, 0u);
+		std::ranges::fill(compute.workgroup_counts, 0u);
+		compute.indirect_args_address = 0;
+		compute.stage                 = {};
+	}
+}
+
+std::string ModuleTextNormalized(const ManifestModule& module) {
+	const auto& base             = DefaultModuleRef(module.stage);
+	uint32_t    push_data_cursor = module.push_data_cursor;
+	auto        input            = module.input;
+	NormalizeModuleFields(module.stage, push_data_cursor, input);
+	std::string text;
+	text.reserve(512);
+	text += StageName(module.stage);
+	TextWriter w(text);
+	w.HexFixed("code", module.code_hash, 16);
+	if (module.back_hash != 0) w.HexFixed("back", module.back_hash, 16);
 	w.Dec("ud", module.user_data_count, 0u);
-	w.Dec("cur", module.push_data_cursor, 0u);
+	w.Dec("cur", push_data_cursor, 0u);
 	w.Flag("rb", module.runtime_buffers);
 	w.Flag("rs", module.runtime_samplers);
 	w.Flag("gg", module.generic_graphics);
-	if (auto* vertex = std::get_if<ShaderVertexInputInfo>(&module.input)) {
+	if (auto* vertex = std::get_if<ShaderVertexInputInfo>(&input)) {
 		VisitVertexInput(w, *vertex, std::get<ShaderVertexInputInfo>(base.input));
-	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&module.input)) {
+	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&input)) {
 		VisitPixelInput(w, *pixel, std::get<ShaderPixelInputInfo>(base.input));
 	} else {
-		VisitComputeInput(w, std::get<ShaderComputeInputInfo>(module.input),
+		VisitComputeInput(w, std::get<ShaderComputeInputInfo>(input),
 		                  std::get<ShaderComputeInputInfo>(base.input));
 	}
-	auto& [buffers, images, samplers] = module.specialization;
+	const auto& [buffers, images, samplers] = module.specialization;
 	WriteElements(w, "sb", buffers);
 	WriteElements(w, "si", images);
 	WriteElements(w, "ss", samplers);
 	if (!module.function_code.empty()) {
-		std::string words;
-		words.reserve(module.function_code.size() * 8u);
-		for (const auto word: module.function_code) fmt::format_to(std::back_inserter(words), "{:08x}", word);
-		w.Value("fn", words);
+		text.reserve(text.size() + 4u + module.function_code.size() * 8u);
+		w.AppendKeyPrefix("fn");
+		for (const auto word: module.function_code) {
+			AppendHexFixed(text, word, 8);
+		}
 	}
 	return text;
 }
 
 std::string ModuleId(std::string_view text) {
-	return fmt::format("{:012x}", XXH3_64bits(text.data(), text.size()) >> 16u);
+	std::string id(12, '0');
+	uint64_t    hash = XXH3_64bits(text.data(), text.size()) >> 16u;
+	for (size_t i = 12; i-- > 0;) {
+		id[i] = HexDigits[hash & 0xfu];
+		hash >>= 4u;
+	}
+	return id;
 }
 
 bool ReadModule(std::span<const std::string_view> tokens, ManifestModule& module) {
 	ShaderType stage = ShaderType::Unknown;
 	if (tokens.empty() || !ParseStage(tokens[0], stage)) return false;
-	module = DefaultModule(stage);
+	module = DefaultModuleRef(stage);
 	TextReader r(tokens.subspan(1));
 	const auto code = r.Find("code");
 	r.ok            = code && ParseNumber(*code, module.code_hash, 16) && module.code_hash != 0;
@@ -818,10 +1239,11 @@ bool ReadModule(std::span<const std::string_view> tokens, ManifestModule& module
 }
 
 constexpr std::array<std::string_view, 4> PipelineStageKeys {"v", "h", "d", "p"};
-
-std::string FloatModeKey(size_t stage) {
-	return fmt::format("f{}", PipelineStageKeys[stage]);
-}
+constexpr std::array<std::string_view, 4> FloatModeKeys {"fv", "fh", "fd", "fp"};
+constexpr std::array<std::string_view, 8> ColorKeys {"c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"};
+constexpr std::array<std::string_view, 8> MaskKeys {"m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"};
+constexpr std::array<std::string_view, 8> BlendKeys {"b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7"};
+static_assert(RENDER_COLOR_ATTACHMENTS_MAX <= ColorKeys.size());
 
 std::string PipelineText(const ManifestPipeline&      pipeline,
                          std::span<const std::string> module_ids) {
@@ -836,8 +1258,12 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	[[maybe_unused]] const auto& [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
 	                              s16, s17, s18, s19, s20, s21] = pipeline.key.static_params;
 #endif
-	std::string text                                  = "P";
+	std::string text;
+	text.reserve(256);
+	text += 'P';
 	TextWriter  w(text);
+	std::string vk_fallback;
+	char        vk_buf[32];
 	for (size_t i = 0; i < PipelineStageKeys.size(); i++) {
 		if (pipeline.stages[i] != ManifestPipeline::NoStage) {
 			w.Value(PipelineStageKeys[i], module_ids[pipeline.stages[i]]);
@@ -846,34 +1272,39 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	for (size_t i = 0; i < PipelineStageKeys.size(); i++) {
 		const auto& mode = pipeline.float_modes[i];
 		if (pipeline.stages[i] != ManifestPipeline::NoStage && mode.recorded) {
-			w.Value(FloatModeKey(i), fmt::format("{:x}.{:d}.{:d}", mode.float_mode, mode.ieee,
-			                                     mode.dx10_clamp));
+			w.AppendKeyPrefix(FloatModeKeys[i]);
+			AppendHex(text, mode.float_mode);
+			text += '.';
+			text += mode.ieee ? '1' : '0';
+			text += '.';
+			text += mode.dx10_clamp ? '1' : '0';
 		}
 	}
-	bool plain = pipeline.plain_pixel;
+	const bool plain                     = pipeline.plain_pixel;
+	const bool pre_rasterization_library = pipeline.pre_rasterization_library;
 	w.Flag("plain", plain);
-	bool pre_rasterization_library = pipeline.pre_rasterization_library;
 	w.Flag("prlib", pre_rasterization_library);
 	const auto& rendering = pipeline.key.rendering;
-	uint32_t    count     = rendering.color_count;
+	const uint32_t count  = rendering.color_count;
 	w.Dec("cc", count, 0u);
 	for (uint32_t i = 0; i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
 		if (rendering.color_formats[i] != vk::Format::eUndefined) {
-			w.Value(fmt::format("c{}", i), VkName(rendering.color_formats[i]));
+			w.Value(ColorKeys[i], VkNameView(rendering.color_formats[i], vk_buf, vk_fallback));
 		}
 	}
-	if (rendering.depth_format != vk::Format::eUndefined)
-		w.Value("depth", VkName(rendering.depth_format));
+	if (rendering.depth_format != vk::Format::eUndefined) {
+		w.Value("depth", VkNameView(rendering.depth_format, vk_buf, vk_fallback));
+	}
 	if (rendering.stencil_format == rendering.depth_format &&
 	    rendering.depth_format != vk::Format::eUndefined) {
 		text += " stencil";
 	} else if (rendering.stencil_format != vk::Format::eUndefined) {
-		w.Value("stencil", VkName(rendering.stencil_format));
+		w.Value("stencil", VkNameView(rendering.stencil_format, vk_buf, vk_fallback));
 	}
 	const auto& s = pipeline.key.static_params;
 	for (uint32_t i = 0; i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
-		uint32_t mask = s.color_mask[i];
-		w.Hex(fmt::format("m{}", i), mask, 0u);
+		const uint32_t mask = s.color_mask[i];
+		w.Hex(MaskKeys[i], mask, 0u);
 		const uint32_t blend[] = {s.blend_enable[i] ? 1u : 0u,
 		                          s.color_srcblend[i],
 		                          s.color_comb_fcn[i],
@@ -886,16 +1317,19 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 		while (used > 0 && blend[used - 1] == 0)
 			used--;
 		if (used > 0) {
-			w.Value(fmt::format("b{}", i),
-			        fmt::format("{}", fmt::join(std::span(blend).first(used), ".")));
+			w.AppendKeyPrefix(BlendKeys[i]);
+			for (size_t j = 0; j < used; j++) {
+				if (j > 0) text += '.';
+				AppendDecimal(text, static_cast<uint64_t>(blend[j]));
+			}
 		}
 	}
-	bool negative_one_to_one = s.negative_one_to_one;
-	bool depth_clip          = s.depth_clip_enable;
-	bool restart             = s.primitive_restart_enable;
-	bool sample_shading      = s.sample_shading_enable;
-	bool alpha_to_coverage   = s.alpha_to_coverage_enable;
-	bool provoking_last      = s.provoking_vtx_last;
+	const bool negative_one_to_one = s.negative_one_to_one;
+	const bool depth_clip          = s.depth_clip_enable;
+	const bool restart             = s.primitive_restart_enable;
+	const bool sample_shading      = s.sample_shading_enable;
+	const bool alpha_to_coverage   = s.alpha_to_coverage_enable;
+	const bool provoking_last      = s.provoking_vtx_last;
 	w.Flag("neg", negative_one_to_one);
 	w.Flag("noclip", depth_clip, true);
 	w.Flag("restart", restart);
@@ -903,19 +1337,23 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	w.Flag("a2c", alpha_to_coverage);
 	w.Flag("pvlast", provoking_last);
 #if defined(ANYPS5_KYTY)
-	bool merged_hull = s.merged_hull != 0;
+	const bool merged_hull = s.merged_hull != 0;
 	w.Flag("mhull", merged_hull);
 #endif
-	if (s.topology != PipelineStaticParameters {}.topology) w.Value("topo", VkName(s.topology));
-	uint32_t control_points = s.patch_control_points;
-	uint32_t samples        = s.samples;
-	uint32_t mesh_layer_base  = s.mesh_layer_base;
-	uint32_t mesh_layer_count = s.mesh_layer_count;
+	if (s.topology != PipelineStaticParameters {}.topology) {
+		w.Value("topo", VkNameView(s.topology, vk_buf, vk_fallback));
+	}
+	const uint32_t control_points   = s.patch_control_points;
+	const uint32_t samples          = s.samples;
+	const uint32_t mesh_layer_base  = s.mesh_layer_base;
+	const uint32_t mesh_layer_count = s.mesh_layer_count;
 	w.Dec("pcp", control_points, 0u);
 	w.Dec("ms", samples, 1u);
 	w.Dec("mlb", mesh_layer_base, 0u);
 	w.Dec("mlc", mesh_layer_count, 0u);
-	if (s.polygon_mode != vk::PolygonMode::eFill) w.Value("poly", VkName(s.polygon_mode));
+	if (s.polygon_mode != vk::PolygonMode::eFill) {
+		w.Value("poly", VkNameView(s.polygon_mode, vk_buf, vk_fallback));
+	}
 	return text;
 }
 
@@ -932,14 +1370,23 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 		}
 	}
 	for (size_t i = 0; i < PipelineStageKeys.size(); i++) {
-		const auto text = r.Find(FloatModeKey(i));
+		const auto text = r.Find(FloatModeKeys[i]);
 		if (!text) continue;
-		const auto parts = Split(*text, '.');
-		uint64_t   values[3] {};
-		r.ok = r.ok && pipeline.stages[i] != ManifestPipeline::NoStage && parts.size() == 3 &&
-		       ParseNumber(parts[0], values[0], 16) && values[0] <= UINT8_MAX &&
-		       ParseNumber(parts[1], values[1]) && values[1] <= 1 &&
-		       ParseNumber(parts[2], values[2]) && values[2] <= 1;
+		uint64_t values[3] {};
+		size_t   part_idx = 0;
+		ForEachSplit(*text, '.', [&](std::string_view part) {
+			if (!r.ok) return false;
+			if (part_idx >= 3) {
+				part_idx++;
+				r.ok = false;
+				return false;
+			}
+			r.ok = part_idx == 0 ? (ParseNumber(part, values[0], 16) && values[0] <= UINT8_MAX)
+			                     : (ParseNumber(part, values[part_idx]) && values[part_idx] <= 1);
+			part_idx++;
+			return r.ok;
+		});
+		r.ok                    = r.ok && pipeline.stages[i] != ManifestPipeline::NoStage && part_idx == 3;
 		pipeline.float_modes[i] = {.float_mode = static_cast<uint8_t>(values[0]),
 		                           .ieee       = values[1] != 0,
 		                           .dx10_clamp = values[2] != 0,
@@ -962,18 +1409,23 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 	auto& s = pipeline.key.static_params;
 	for (uint32_t i = 0; i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
 		vk::Format color = vk::Format::eUndefined;
-		format(fmt::format("c{}", i), color);
+		format(ColorKeys[i], color);
 		rendering.color_formats[i] = color;
 		uint32_t mask              = 0;
-		r.Hex(fmt::format("m{}", i), mask, 0u);
+		r.Hex(MaskKeys[i], mask, 0u);
 		s.color_mask[i] = mask;
-		if (const auto text = r.Find(fmt::format("b{}", i))) {
-			const auto parts = Split(*text, '.');
-			uint64_t   blend[8] {};
-			r.ok = r.ok && parts.size() <= 8;
-			for (size_t j = 0; r.ok && j < parts.size(); j++) {
-				r.ok = ParseNumber(parts[j], blend[j]);
-			}
+		if (const auto text = r.Find(BlendKeys[i])) {
+			uint64_t blend[8] {};
+			size_t   part_idx = 0;
+			ForEachSplit(*text, '.', [&](std::string_view part) {
+				if (!r.ok) return false;
+				if (part_idx >= 8) {
+					r.ok = false;
+					return false;
+				}
+				r.ok = ParseNumber(part, blend[part_idx++]);
+				return r.ok;
+			});
 			s.blend_enable[i]         = blend[0] != 0;
 			s.color_srcblend[i]       = static_cast<uint8_t>(blend[1]);
 			s.color_comb_fcn[i]       = static_cast<uint8_t>(blend[2]);
@@ -1102,8 +1554,11 @@ std::string PipelineLinkError(const ManifestPipeline&         pipeline,
 }
 
 std::string LayoutText(uint64_t key, ShaderTessellationInputInfo layout) {
-	std::string text = fmt::format("T {:016x}", key);
-	TextWriter  w(text);
+	std::string text;
+	text.reserve(96);
+	text += "T ";
+	AppendHexFixed(text, key, 16);
+	TextWriter w(text);
 #if defined(ANYPS5_KYTY)
 	auto& [input_control_points, output_control_points, ls_stride, hs_stride, patch_base,
 	       patch_size, domain, partitioning, output_topology, merged_hull] = layout;
@@ -1151,58 +1606,62 @@ bool ReadLayout(std::span<const std::string_view>                 tokens,
 }
 
 void NormalizeManifestInput(ManifestModule& module) {
-	if (module.stage != ShaderType::Compute) {
-		module.push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage);
-	}
-	if (auto* vertex = std::get_if<ShaderVertexInputInfo>(&module.input)) {
-		for (int i = 0; i < vertex->resources_num; i++) {
-			vertex->resources[i].UpdateAddress48(0);
-		}
-		for (int i = 0; i < vertex->buffers_num; i++) {
-			vertex->buffers[i].addr = 0;
-		}
-		if (module.stage == ShaderType::Mesh) {
-			vertex->mesh.host_subgroup_size = 0;
-		}
-		std::ranges::fill(vertex->clip_space.half_extent, 0.0f);
-		if (module.stage == ShaderType::Vertex) vertex->indirect_draw = false;
-		vertex->stage = {};
-	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&module.input)) {
-		pixel->parameter_mode = ShaderPixelParameterKeyMode(*pixel);
-		for (uint32_t index = 0; index < pixel->target_export_mapping.size(); index++) {
-			if (ShaderPixelExportMappingIsData(*pixel, index)) pixel->target_export_mapping[index] = {};
-		}
-		pixel->stage = {};
-	} else {
-		auto& compute                      = std::get<ShaderComputeInputInfo>(module.input);
-		compute.host_subgroup_size         = 0;
-		compute.async_compute              = false;
-		compute.lds_storage                = false;
-		compute.dispatch_thread_dimensions = false;
-		compute.dispatch_indirect_threads  = false;
-		module.push_data_cursor            = 0;
-		std::ranges::fill(compute.dispatch_threads_num, 0u);
-		std::ranges::fill(compute.workgroup_counts, 0u);
-		compute.indirect_args_address = 0;
-		compute.stage                 = {};
-	}
+	NormalizeModuleFields(module.stage, module.push_data_cursor, module.input);
+}
+
+namespace {
+
+uint64_t ManifestGenericModuleIdentity(const ManifestModule&     module,
+                                       std::span<const uint32_t> static_state) {
+	static const ResourceSpecialization EmptySpec {};
+	HashBuffer                          writer;
+	auto                                stage = static_cast<uint8_t>(module.stage);
+	auto                                cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage);
+	auto                                code_hash = module.code_hash;
+	auto                                back_hash = module.back_hash;
+	auto                                user_data = module.user_data_count;
+	IoAll(writer, stage, code_hash, back_hash, user_data, cursor, EmptySpec);
+	uint8_t modes = static_cast<uint8_t>(1u << 2u);
+	Io(writer, modes);
+	writer.Raw(static_state.data(), static_state.size_bytes());
+	return writer.Digest();
+}
+
+uint64_t ManifestPipelineIdentityWithStages(const ManifestPipeline&        pipeline,
+                                            const std::array<uint32_t, 4>& stages) {
+	static_assert(offsetof(GraphicsPipelineKey, stage_ids) == 0);
+	static constexpr std::array<uint64_t, 4> ZeroStages {};
+	HashBuffer                               writer;
+	auto                                     stages_copy = stages;
+	auto                                     plain       = pipeline.plain_pixel;
+	IoAll(writer, stages_copy, plain);
+	writer.Raw(ZeroStages.data(), sizeof(ZeroStages));
+	writer.Raw(reinterpret_cast<const uint8_t*>(&pipeline.key) + sizeof(pipeline.key.stage_ids),
+	           sizeof(pipeline.key) - sizeof(pipeline.key.stage_ids));
+	if (pipeline.pre_rasterization_library) writer.Raw("prlib", 5);
+	return writer.Digest();
+}
+
 }
 
 uint64_t ManifestModuleIdentity(const ManifestModule&     module,
                                 std::span<const uint32_t> static_state) {
-	Writer writer;
-	auto   stage = static_cast<uint8_t>(module.stage);
-	IoAll(writer, stage, module.code_hash, module.back_hash, module.user_data_count,
-	      module.push_data_cursor, module.specialization);
-	auto modes = static_cast<uint8_t>(uint32_t(module.runtime_samplers) | (uint32_t(module.runtime_buffers) << 1u) |
-	                                  (uint32_t(module.generic_graphics) << 2u));
+	HashBuffer writer;
+	auto       stage     = static_cast<uint8_t>(module.stage);
+	auto       code_hash = module.code_hash;
+	auto       back_hash = module.back_hash;
+	auto       user_data = module.user_data_count;
+	auto       cursor    = module.push_data_cursor;
+	IoAll(writer, stage, code_hash, back_hash, user_data, cursor, module.specialization);
+	uint8_t modes = static_cast<uint8_t>(uint32_t(module.runtime_samplers) | (uint32_t(module.runtime_buffers) << 1u) |
+	                                     (uint32_t(module.generic_graphics) << 2u));
 	if (modes != 0) Io(writer, modes);
 	writer.Raw(static_state.data(), static_state.size_bytes());
 	if (!module.function_code.empty()) {
 		auto linked = XXH3_64bits(module.function_code.data(), module.function_code.size() * sizeof(uint32_t));
 		Io(writer, linked);
 	}
-	return XXH3_64bits(writer.bytes.data(), writer.bytes.size());
+	return writer.Digest();
 }
 
 ManifestFloatModes ReadManifestFloatModes(const HW::Shader&             shaders,
@@ -1228,18 +1687,17 @@ ManifestFloatModes ReadManifestFloatModes(const HW::Shader&             shaders,
 }
 
 uint64_t ManifestPipelineIdentity(const ManifestPipeline& pipeline) {
-	auto key      = pipeline.key;
-	key.stage_ids = {};
-	Writer writer;
-	auto   stages = pipeline.stages;
-	auto   plain  = pipeline.plain_pixel;
-	IoAll(writer, stages, plain);
-	writer.Raw(&key, sizeof(key));
-	if (pipeline.pre_rasterization_library) writer.Raw("prlib", 5);
-	return XXH3_64bits(writer.bytes.data(), writer.bytes.size());
+	return ManifestPipelineIdentityWithStages(pipeline, pipeline.stages);
 }
 
 std::vector<uint8_t> SaveManifest(const PipelineManifest& manifest) {
+	(void)DefaultModuleRef(ShaderType::Vertex);
+	(void)DefaultModuleRef(ShaderType::Vertex);
+	(void)GetVkTable<vk::Format>();
+	(void)GetVkTable<vk::PrimitiveTopology>();
+	(void)GetVkTable<vk::PolygonMode>();
+	(void)GetBufferFormatTable();
+	(void)GetDimensionTable();
 	struct ModuleLine {
 		uint64_t    code = 0;
 		uint64_t    back = 0;
@@ -1250,10 +1708,9 @@ std::vector<uint8_t> SaveManifest(const PipelineManifest& manifest) {
 	std::vector<std::string> ids(manifest.modules.size());
 	modules.reserve(manifest.modules.size());
 	for (size_t i = 0; i < manifest.modules.size(); i++) {
-		auto module = manifest.modules[i];
-		NormalizeManifestInput(module);
-		auto text = ModuleText(module);
-		ids[i]    = ModuleId(text);
+		const auto& module = manifest.modules[i];
+		auto        text   = ModuleTextNormalized(module);
+		ids[i]             = ModuleId(text);
 		modules.push_back({module.code_hash, module.back_hash, ids[i], std::move(text)});
 	}
 	std::ranges::sort(modules, {}, [](const ModuleLine& line) {
@@ -1275,19 +1732,51 @@ std::vector<uint8_t> SaveManifest(const PipelineManifest& manifest) {
 	    std::ranges::unique(layouts, {}, &std::pair<uint64_t, ShaderTessellationInputInfo>::first);
 	layouts.erase(same_layouts.begin(), same_layouts.end());
 
-	std::string out = fmt::format("{}{}\n", ManifestHeader, ManifestFormat);
+	std::string header(ManifestHeader);
+	AppendDecimal(header, static_cast<uint64_t>(ManifestFormat));
+	header += '\n';
+
+	std::vector<std::string> layout_lines;
+	layout_lines.reserve(layouts.size());
+	size_t total_size = header.size();
 	for (const auto& module: modules) {
-		out += fmt::format("M {} {}\n", module.id, module.text);
+		total_size += 4u + module.id.size() + module.text.size();
 	}
 	for (const auto& pipeline: pipelines) {
-		out += pipeline;
-		out += '\n';
+		total_size += pipeline.size() + 1u;
 	}
 	for (const auto& [key, layout]: layouts) {
-		out += LayoutText(key, layout);
-		out += '\n';
+		layout_lines.push_back(LayoutText(key, layout));
+		total_size += layout_lines.back().size() + 1u;
 	}
-	return {out.begin(), out.end()};
+
+	std::vector<uint8_t> out(total_size);
+	char*                dst = reinterpret_cast<char*>(out.data());
+	const auto append_str    = [&](std::string_view s) {
+		if (!s.empty()) {
+			std::memcpy(dst, s.data(), s.size());
+			dst += s.size();
+		}
+	};
+	append_str(header);
+	for (const auto& module: modules) {
+		dst[0] = 'M';
+		dst[1] = ' ';
+		dst += 2;
+		append_str(module.id);
+		*dst++ = ' ';
+		append_str(module.text);
+		*dst++ = '\n';
+	}
+	for (const auto& pipeline: pipelines) {
+		append_str(pipeline);
+		*dst++ = '\n';
+	}
+	for (const auto& line: layout_lines) {
+		append_str(line);
+		*dst++ = '\n';
+	}
+	return out;
 }
 
 bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, uint32_t* skipped,
@@ -1298,7 +1787,10 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 		if (skipped != nullptr) *skipped = bad;
 	};
 	const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-	std::vector<std::string_view> raw_lines;
+	std::vector<std::string_view> module_lines;
+	std::vector<std::string_view> other_lines;
+	module_lines.reserve(bytes.size() / 512u + 16u);
+	other_lines.reserve(bytes.size() / 512u + 16u);
 	bool header_checked = false;
 	for (size_t start = 0; start < text.size();) {
 		const auto end = text.find('\n', start);
@@ -1321,30 +1813,42 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 			header_checked = true;
 			continue;
 		}
-		if (!line.empty() && line[0] != '#') raw_lines.push_back(line);
-	}
-	if (!header_checked) {
-		set_skipped();
-		return false;
-	}
-	(void)VkNames<vk::Format>();
-	(void)VkNames<vk::PrimitiveTopology>();
-	(void)VkNames<vk::PolygonMode>();
-	const auto tokenize = [](std::string_view line, std::vector<std::string_view>& out) {
-		out.clear();
-		for (const auto token: Split(line, ' ')) {
-			if (!token.empty()) out.push_back(token);
-		}
-	};
-	std::vector<std::string_view> module_lines;
-	std::vector<std::string_view> other_lines;
-	for (const auto line: raw_lines) {
 		if (line.starts_with("M ")) {
 			module_lines.push_back(line);
 		} else if (line.starts_with("P ") || line.starts_with("T ")) {
 			other_lines.push_back(line);
 		}
 	}
+	if (!header_checked) {
+		set_skipped();
+		return false;
+	}
+	(void)DefaultModuleRef(ShaderType::Vertex);
+	(void)GetVkTable<vk::Format>();
+	(void)GetVkTable<vk::PrimitiveTopology>();
+	(void)GetVkTable<vk::PolygonMode>();
+	(void)GetBufferFormatTable();
+	(void)GetDimensionTable();
+	(void)GetGuestTable<Prospero::TextureNumericClass>();
+	(void)GetGuestTable<ShaderPixelParameterMode>();
+	(void)GetGuestTable<ShaderAlphaBlendSource>();
+	const auto tokenize = [](std::string_view line, std::array<std::string_view, 128>& inline_tokens,
+	                         std::vector<std::string_view>& overflow_tokens, size_t& count) {
+		count = 0;
+		overflow_tokens.clear();
+		ForEachSplit(line, ' ', [&](std::string_view token) {
+			if (token.empty()) return true;
+			if (overflow_tokens.empty() && count < inline_tokens.size()) {
+				inline_tokens[count++] = token;
+			} else {
+				if (overflow_tokens.empty()) {
+					overflow_tokens.assign(inline_tokens.begin(), inline_tokens.end());
+				}
+				overflow_tokens.push_back(token);
+			}
+			return true;
+		});
+	};
 	struct ParsedModule {
 		std::string_view id;
 		ManifestModule   module;
@@ -1352,11 +1856,15 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 	};
 	std::vector<ParsedModule> parsed_modules(module_lines.size());
 	Common::ParallelFor(module_lines.size(), [&](size_t i) {
-		std::vector<std::string_view> tokens;
-		tokenize(module_lines[i], tokens);
+		std::array<std::string_view, 128> inline_tokens;
+		std::vector<std::string_view>     overflow_tokens;
+		size_t                            count = 0;
+		tokenize(module_lines[i], inline_tokens, overflow_tokens, count);
+		const auto tokens = overflow_tokens.empty() ? std::span<const std::string_view>(inline_tokens.data(), count)
+		                                            : std::span<const std::string_view>(overflow_tokens);
 		if (tokens.size() < 2 || tokens[0] != "M") return;
 		parsed_modules[i].id = tokens[1];
-		parsed_modules[i].ok = ReadModule(std::span(tokens).subspan(2), parsed_modules[i].module);
+		parsed_modules[i].ok = ReadModule(tokens.subspan(2), parsed_modules[i].module);
 	});
 	std::unordered_map<std::string_view, uint32_t> modules;
 	modules.reserve(module_lines.size());
@@ -1377,12 +1885,16 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 	};
 	std::vector<ParsedOther> parsed_other(other_lines.size());
 	Common::ParallelFor(other_lines.size(), [&](size_t i) {
-		std::vector<std::string_view> tokens;
-		tokenize(other_lines[i], tokens);
+		std::array<std::string_view, 128> inline_tokens;
+		std::vector<std::string_view>     overflow_tokens;
+		size_t                            count = 0;
+		tokenize(other_lines[i], inline_tokens, overflow_tokens, count);
+		const auto tokens = overflow_tokens.empty() ? std::span<const std::string_view>(inline_tokens.data(), count)
+		                                            : std::span<const std::string_view>(overflow_tokens);
 		if (tokens.empty()) return;
 		if (tokens[0] == "P") {
 			ManifestPipeline pipeline;
-			if (!ReadPipeline(std::span(tokens).subspan(1), modules, pipeline) ||
+			if (!ReadPipeline(tokens.subspan(1), modules, pipeline) ||
 			    pipeline.stages[0] == ManifestPipeline::NoStage ||
 			    (pipeline.plain_pixel && pipeline.stages[3] == ManifestPipeline::NoStage)) {
 				return;
@@ -1390,11 +1902,12 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 			if (auto error = PipelineLinkError(pipeline, manifest.modules); !error.empty()) {
 				if (unlinked != nullptr) {
 					std::string ids;
-					for (const auto token: std::span(tokens).subspan(1)) {
+					for (const auto token: tokens.subspan(1)) {
 						if (std::ranges::any_of(PipelineStageKeys, [&](std::string_view key) {
 							    return token.starts_with(key) && token.substr(key.size(), 1) == "=";
 						    })) {
-							ids += fmt::format("{}{}", ids.empty() ? "" : " ", token);
+							if (!ids.empty()) ids += ' ';
+							ids += token;
 						}
 					}
 					parsed_other[i].unlinked_note = fmt::format("{} ({})", ids, error);
@@ -1405,7 +1918,7 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 			parsed_other[i].pipeline = pipeline;
 		} else if (tokens[0] == "T") {
 			std::pair<uint64_t, ShaderTessellationInputInfo> layout;
-			if (ReadLayout(std::span(tokens).subspan(1), layout)) {
+			if (ReadLayout(tokens.subspan(1), layout)) {
 				parsed_other[i].kind   = ParsedOther::Kind::Layout;
 				parsed_other[i].layout = layout;
 			}
@@ -1527,10 +2040,15 @@ void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uin
                          std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
                          PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
                          std::vector<uint32_t>* exact_map, std::vector<uint32_t>* generic_map) {
-	const auto static_key = [](const ManifestModule& module) {
-		std::vector<uint32_t> key;
-		std::visit([&](const auto& input) { BuildStageStaticKey(input, key); }, module.input);
-		return key;
+	all.modules.reserve(all.modules.size() + loaded.modules.size());
+	all.pipelines.reserve(all.pipelines.size() + loaded.pipelines.size());
+	module_index.reserve(module_index.size() + loaded.modules.size());
+	pipeline_index.reserve(pipeline_index.size() + loaded.pipelines.size());
+	std::vector<uint32_t> key_buf;
+	const auto            compute_static_key = [&](const ManifestModule& module) -> std::span<const uint32_t> {
+		key_buf.clear();
+		std::visit([&](const auto& input) { BuildStageStaticKey(input, key_buf); }, module.input);
+		return key_buf;
 	};
 	const auto merge_float_modes = [](ManifestFloatModes& known, const ManifestFloatModes& seen) {
 		bool mixed = false;
@@ -1544,17 +2062,13 @@ void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uin
 		}
 		return mixed;
 	};
-	const auto add_module = [&](ManifestModule&& module) {
-		const auto [found, inserted] =
-		    module_index.try_emplace(ManifestModuleIdentity(module, static_key(module)), static_cast<uint32_t>(all.modules.size()));
-		if (inserted) all.modules.push_back(std::move(module));
-		return found->second;
-	};
-	const auto add_pipeline = [&](const ManifestPipeline& pipeline) {
-		const auto [found, inserted] =
-		    pipeline_index.try_emplace(ManifestPipelineIdentity(pipeline), static_cast<uint32_t>(all.pipelines.size()));
+	const auto add_pipeline = [&](const ManifestPipeline& pipeline, const std::array<uint32_t, 4>& stages, bool from_assets) {
+		const auto [found, inserted] = pipeline_index.try_emplace(
+		    ManifestPipelineIdentityWithStages(pipeline, stages), static_cast<uint32_t>(all.pipelines.size()));
 		if (inserted) {
 			all.pipelines.push_back(pipeline);
+			all.pipelines.back().stages      = stages;
+			all.pipelines.back().from_assets = from_assets;
 		} else if (merge_float_modes(all.pipelines[found->second].float_modes, pipeline.float_modes)) {
 			mixed_float_modes.insert(found->second);
 		}
@@ -1564,26 +2078,65 @@ void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uin
 	for (size_t i = 0; i < loaded.modules.size(); i++) {
 		auto& module = loaded.modules[i];
 		if (host_input) host_input(module);
+		const auto sk = compute_static_key(module);
 		if (generic_forms && ManifestHasGenericForm(module)) {
-			generic_indices[i] = add_module(ManifestGenericForm(module));
+			const auto [found, inserted] = module_index.try_emplace(
+			    ManifestGenericModuleIdentity(module, sk), static_cast<uint32_t>(all.modules.size()));
+			if (inserted) all.modules.push_back(ManifestGenericForm(module));
+			generic_indices[i] = found->second;
 		}
-		const bool generic = module.generic_graphics;
-		indices[i]         = add_module(std::move(module));
+		const bool generic           = module.generic_graphics;
+		const auto [found, inserted] = module_index.try_emplace(
+		    ManifestModuleIdentity(module, sk), static_cast<uint32_t>(all.modules.size()));
+		if (inserted) all.modules.push_back(std::move(module));
+		indices[i] = found->second;
 		if (generic) generic_indices[i] = indices[i];
 	}
 	static_assert(ManifestNoStage == ManifestPipeline::NoStage);
 	for (auto& pipeline: loaded.pipelines) {
-		const auto projections = GenericStageProjections(pipeline.stages, indices, generic_indices);
-		for (auto& stage: pipeline.stages) {
-			if (stage != ManifestPipeline::NoStage) stage = indices[stage];
+		std::array<std::array<uint32_t, 4>, 3> projections {};
+		size_t                                 proj_count = 0;
+		std::array<uint32_t, 4>                own        = pipeline.stages;
+		uint32_t                               present    = 0;
+		uint32_t                               capable    = 0;
+		bool                                   valid      = true;
+		for (size_t slot = 0; slot < pipeline.stages.size(); slot++) {
+			const uint32_t src = pipeline.stages[slot];
+			if (src == ManifestNoStage) continue;
+			if (src >= indices.size()) {
+				valid = false;
+				break;
+			}
+			own[slot] = indices[src];
+			present |= 1u << slot;
+			if (src < generic_indices.size() && generic_indices[src] != ManifestNoStage) capable |= 1u << slot;
 		}
-		for (const auto& stages: projections) {
-			auto candidate        = pipeline;
-			candidate.stages      = stages;
-			candidate.from_assets = false;
-			add_pipeline(candidate);
+		if (valid && capable != 0u) {
+			const bool pair = std::popcount(present) <= 2;
+			if (pair || capable == present) {
+				for (uint32_t subset = capable; subset != 0u; subset = (subset - 1u) & capable) {
+					if (!pair && subset != present) continue;
+					auto candidate = own;
+					for (size_t slot = 0; slot < pipeline.stages.size(); slot++) {
+						if ((subset & (1u << slot)) != 0u) candidate[slot] = generic_indices[pipeline.stages[slot]];
+					}
+					if (candidate == own) continue;
+					bool seen = false;
+					for (size_t p = 0; p < proj_count; p++) {
+						if (projections[p] == candidate) {
+							seen = true;
+							break;
+						}
+					}
+					if (!seen) projections[proj_count++] = candidate;
+				}
+			}
 		}
-		add_pipeline(pipeline);
+		pipeline.stages = own;
+		for (size_t p = 0; p < proj_count; p++) {
+			add_pipeline(pipeline, projections[p], false);
+		}
+		add_pipeline(pipeline, pipeline.stages, pipeline.from_assets);
 	}
 	if (exact_map != nullptr) *exact_map = std::move(indices);
 	if (generic_map != nullptr) *generic_map = std::move(generic_indices);
