@@ -3,20 +3,40 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
-#include <map>
 #include <optional>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
 
-using Slots = std::unordered_map<uint32_t, Value>;
-
 struct Match {
 	Value    index;
 	uint32_t offset = 0;
+};
+
+struct Slots {
+	std::vector<uint8_t> present;
+	std::vector<Value>   values;
+
+	void Init(uint32_t spare) {
+		present.assign(spare, 0u);
+		values.assign(spare, Value {});
+	}
+
+	void Clear() {
+		std::fill(present.begin(), present.end(), uint8_t {0});
+	}
+
+	void Set(uint32_t slot, Value value) {
+		present[slot] = 1u;
+		values[slot]  = value;
+	}
+
+	void Erase(uint32_t slot) {
+		present[slot] = 0u;
+	}
 };
 
 uint32_t FlagBase(uint64_t flags) {
@@ -50,17 +70,17 @@ struct ReadSite {
 	std::vector<Value> registers;
 };
 
-std::optional<ReadSite> MatchRead(Inst& head) {
+std::optional<ReadSite> MatchRead(Inst& head, std::vector<std::optional<Value>>& present) {
 	if (std::ranges::any_of(head.Uses(), [&](const Use& use) { return use.operand == 2 && IsMarked(use.user, false); })) {
 		return std::nullopt;
 	}
-	const auto                        flags = head.Flags<uint64_t>();
-	const auto                        steps = static_cast<uint32_t>((flags >> 32u) & 0xffffu);
-	ReadSite                          site {.base = FlagBase(flags)};
-	std::vector<std::optional<Value>> present(steps + 1u);
-	Inst*                             select = &head;
-	uint32_t                          below  = steps + 1u;
-	Value                             bottom;
+	const auto flags = head.Flags<uint64_t>();
+	const auto steps = static_cast<uint32_t>((flags >> 32u) & 0xffffu);
+	ReadSite   site {.base = FlagBase(flags)};
+	present.assign(steps + 1u, std::nullopt);
+	Inst*    select = &head;
+	uint32_t below  = steps + 1u;
+	Value    bottom;
 	while (true) {
 		const auto match = IndexMatch(select->Arg(0));
 		if (!match || match->offset == 0 || match->offset >= below ||
@@ -79,7 +99,7 @@ std::optional<ReadSite> MatchRead(Inst& head) {
 		}
 		select = next_select;
 	}
-	site.registers.resize(steps + 1u, bottom);
+	site.registers.assign(steps + 1u, bottom);
 	for (uint32_t offset = 1; offset <= steps; offset++) {
 		if (present[offset]) site.registers[offset] = *present[offset];
 	}
@@ -94,20 +114,21 @@ struct WriteSite {
 	Value              value;
 };
 
-std::optional<WriteSite> MatchWrite(Block::iterator first, Block::iterator end) {
-	const auto flags = first->Flags<uint64_t>();
-	const auto site  = static_cast<uint32_t>(flags & 0xffffffu);
-	const auto count = static_cast<uint32_t>((flags >> 48u) & 0x3fffu);
-	WriteSite  write {.base = FlagBase(flags), .selects = std::vector<Inst*>(count, nullptr)};
-	bool       seen = false;
-	for (auto it = first; it != end; ++it) {
-		if (!IsMarked(&*it, true) || static_cast<uint32_t>(it->Flags<uint64_t>() & 0xffffffu) != site ||
-		    FlagBase(it->Flags<uint64_t>()) != write.base) {
-			continue;
-		}
-		const auto offset = static_cast<uint32_t>((it->Flags<uint64_t>() >> 32u) & 0xffffu);
+struct WriteEntry {
+	Inst*    inst;
+	uint32_t offset;
+	uint32_t write_idx;
+};
+
+std::optional<WriteSite> MatchWriteGroup(uint32_t base, uint32_t count, const std::vector<WriteEntry>& entries,
+                                         size_t start, std::vector<uint8_t>& consumed) {
+	WriteSite write {.base = base, .selects = std::vector<Inst*>(count, nullptr)};
+	bool      seen = false;
+	for (size_t i = start; i < entries.size(); i++) {
+		const auto& entry  = entries[i];
+		const auto  offset = entry.offset;
 		if (offset >= count || write.selects[offset] != nullptr) return std::nullopt;
-		auto        condition = it->Arg(0).Resolve();
+		auto        condition = entry.inst->Arg(0).Resolve();
 		Value       exec      = Value(true);
 		const auto* both      = condition.TryInstruction();
 		if (both != nullptr && both->GetOpcode() == ValueOpcode::LogicalAnd) {
@@ -115,7 +136,7 @@ std::optional<WriteSite> MatchWrite(Block::iterator first, Block::iterator end) 
 			condition = both->Arg(1).Resolve();
 		}
 		const auto match = IndexMatch(condition);
-		const auto value = it->Arg(1).Resolve();
+		const auto value = entry.inst->Arg(1).Resolve();
 		if (!match || match->offset != offset ||
 		    (seen && (!(match->index == write.index) || !(exec == write.exec) || !(value == write.value)))) {
 			return std::nullopt;
@@ -123,77 +144,235 @@ std::optional<WriteSite> MatchWrite(Block::iterator first, Block::iterator end) 
 		write.index           = match->index;
 		write.exec            = exec;
 		write.value           = value;
-		write.selects[offset] = &*it;
+		write.selects[offset] = entry.inst;
 		seen                  = true;
 	}
-	return seen ? std::optional<WriteSite>(write) : std::nullopt;
+	if (!seen) return std::nullopt;
+	for (size_t i = start; i < entries.size(); i++) {
+		consumed[entries[i].write_idx] = 1u;
+	}
+	return write;
+}
+
+struct BlockSite {
+	Block::iterator at;
+	bool            is_write = false;
+	ReadSite        read;
+	WriteSite       write;
+};
+
+struct WriteGroup {
+	uint32_t                key = 0;
+	std::vector<WriteEntry> entries;
+};
+
+struct MarkedNode {
+	Block::iterator at;
+	bool            is_write   = false;
+	uint32_t        write_idx  = 0;
+	uint32_t        group_idx  = 0;
+	uint32_t        group_pos  = 0;
+};
+
+void CollectBlockSites(Block& block, std::vector<BlockSite>& out, std::vector<std::optional<Value>>& present_scratch,
+                       std::vector<MarkedNode>& nodes, std::vector<WriteGroup>& groups,
+                       std::vector<uint8_t>& consumed) {
+	nodes.clear();
+	for (auto& group: groups) group.entries.clear();
+	size_t   active_groups = 0;
+	uint32_t write_count   = 0;
+
+	auto& instructions = block.Instructions();
+	for (auto it = instructions.begin(); it != instructions.end(); ++it) {
+		if (it->GetOpcode() != ValueOpcode::SelectU32) continue;
+		const auto flags = it->Flags<uint64_t>();
+		if ((flags & RelativeVgprMark) == 0) continue;
+		if ((flags & RelativeVgprWrite) == 0) {
+			nodes.push_back(MarkedNode {.at = it, .is_write = false});
+			continue;
+		}
+		const auto site   = static_cast<uint32_t>(flags & 0xffffffu);
+		const auto base   = FlagBase(flags);
+		const auto offset = static_cast<uint32_t>((flags >> 32u) & 0xffffu);
+		const auto key    = (base << 24u) | site;
+		uint32_t   gidx   = UINT32_MAX;
+		for (size_t g = 0; g < active_groups; g++) {
+			if (groups[g].key == key) {
+				gidx = static_cast<uint32_t>(g);
+				break;
+			}
+		}
+		if (gidx == UINT32_MAX) {
+			if (active_groups == groups.size()) groups.emplace_back();
+			gidx = static_cast<uint32_t>(active_groups++);
+			groups[gidx].key = key;
+			groups[gidx].entries.clear();
+		}
+		const auto widx = write_count++;
+		const auto pos  = static_cast<uint32_t>(groups[gidx].entries.size());
+		groups[gidx].entries.push_back(WriteEntry {.inst = &*it, .offset = offset, .write_idx = widx});
+		nodes.push_back(MarkedNode {.at = it, .is_write = true, .write_idx = widx, .group_idx = gidx, .group_pos = pos});
+	}
+
+	consumed.assign(write_count, 0u);
+	for (const auto& node: nodes) {
+		if (!node.is_write) {
+			auto read = MatchRead(*node.at, present_scratch);
+			if (!read) continue;
+			out.push_back(BlockSite {.at = node.at, .is_write = false, .read = std::move(*read)});
+			continue;
+		}
+		if (consumed[node.write_idx] != 0u) continue;
+		const auto flags = node.at->Flags<uint64_t>();
+		const auto base  = FlagBase(flags);
+		const auto count = static_cast<uint32_t>((flags >> 48u) & 0x3fffu);
+		auto       write = MatchWriteGroup(base, count, groups[node.group_idx].entries, node.group_pos, consumed);
+		if (!write) continue;
+		out.push_back(BlockSite {.at = node.at, .is_write = true, .write = std::move(*write)});
+	}
 }
 
 struct Window {
-	uint32_t                     end    = 0;
-	bool                         writes = false;
-	std::unordered_set<uint32_t> registers;
+	uint32_t             end    = 0;
+	bool                 writes = false;
+	std::vector<uint8_t> registers;
+	std::vector<uint8_t> block_has_marked;
 };
 
 Window FindWindow(const Program& program) {
 	Window window;
-	for (const auto* block: program.blocks) {
+	window.block_has_marked.assign(program.blocks.size(), 0u);
+	for (size_t bi = 0; bi < program.blocks.size(); bi++) {
+		const auto* block = program.blocks[bi];
 		for (const auto& inst: *block) {
 			if (inst.GetOpcode() != ValueOpcode::SelectU32) continue;
 			const auto flags = inst.Flags<uint64_t>();
 			if ((flags & RelativeVgprMark) == 0) continue;
-			const auto base  = FlagBase(flags);
-			const auto count = (flags & RelativeVgprWrite) != 0 ? static_cast<uint32_t>((flags >> 48u) & 0x3fffu)
-			                                                    : static_cast<uint32_t>((flags >> 32u) & 0xffffu) + 1u;
-			for (uint32_t reg = base; reg < base + count; reg++) window.registers.insert(reg);
+			window.block_has_marked[bi] = 1u;
+			const auto base             = FlagBase(flags);
+			const auto count            = (flags & RelativeVgprWrite) != 0
+			                                  ? static_cast<uint32_t>((flags >> 48u) & 0x3fffu)
+			                                  : static_cast<uint32_t>((flags >> 32u) & 0xffffu) + 1u;
+			const auto new_end          = base + count;
+			if (new_end > window.end) {
+				window.end = new_end;
+				window.registers.resize(new_end, 0u);
+			}
+			for (uint32_t reg = base; reg < new_end; reg++) window.registers[reg] = 1u;
 			window.writes = window.writes || (flags & RelativeVgprWrite) != 0;
-			window.end = std::max(window.end, base + count);
 		}
 	}
 	return window;
 }
 
-std::vector<Block*> ReversePostorder(Block* entry) {
-	std::vector<Block*>                    order;
-	std::unordered_set<const Block*>       visited {entry};
-	std::vector<std::pair<Block*, size_t>> stack {{entry, 0u}};
+class BlockIndex {
+public:
+	explicit BlockIndex(const Program& program) : listed_count(static_cast<uint32_t>(program.blocks.size())) {
+		to_id.reserve(program.blocks.size() * 2u + 16u);
+		id_to_block.reserve(program.blocks.size() + 16u);
+		for (uint32_t i = 0; i < listed_count; i++) {
+			auto* block = program.blocks[i];
+			const auto [it, inserted] = to_id.try_emplace(block, static_cast<uint32_t>(id_to_block.size()));
+			if (inserted) id_to_block.push_back(block);
+		}
+	}
+
+	uint32_t Find(const Block* block) const {
+		if (block == nullptr) return UINT32_MAX;
+		const auto it = to_id.find(block);
+		return it == to_id.end() ? UINT32_MAX : it->second;
+	}
+
+	uint32_t Ensure(Block* block) {
+		const auto [it, inserted] = to_id.try_emplace(block, static_cast<uint32_t>(id_to_block.size()));
+		if (inserted) id_to_block.push_back(block);
+		return it->second;
+	}
+
+	uint32_t EnsureConst(const Block* block) {
+		const auto [it, inserted] = to_id.try_emplace(block, static_cast<uint32_t>(id_to_block.size()));
+		if (inserted) id_to_block.push_back(nullptr);
+		return it->second;
+	}
+
+	bool IsListedId(uint32_t id) const {
+		return id < listed_count;
+	}
+
+	uint32_t TotalIds() const {
+		return static_cast<uint32_t>(id_to_block.size());
+	}
+
+	uint32_t            listed_count = 0;
+	std::vector<Block*> id_to_block;
+
+private:
+	std::unordered_map<const Block*, uint32_t> to_id;
+};
+
+struct Dominators {
+	std::vector<uint32_t> order_ids;
+	std::vector<uint32_t> rpo_pos;
+	std::vector<uint32_t> parent;
+
+	bool Dominates(uint32_t dom_id, uint32_t blk_id) const {
+		if (dom_id >= rpo_pos.size() || blk_id >= rpo_pos.size()) return false;
+		const auto top = rpo_pos[dom_id];
+		const auto at  = rpo_pos[blk_id];
+		if (top == UINT32_MAX || at == UINT32_MAX) return false;
+		auto position = at;
+		while (position > top) position = parent[position];
+		return position == top;
+	}
+};
+
+Dominators FindDominators(const Program& program, BlockIndex& blocks) {
+	Dominators dominators;
+	if (program.blocks.empty()) return dominators;
+
+	std::vector<uint8_t>                     visited(blocks.TotalIds() + 8u, 0u);
+	std::vector<std::pair<uint32_t, size_t>> stack;
+	const auto                               entry_id = blocks.Find(program.blocks.front());
+	if (entry_id >= visited.size()) visited.resize(entry_id + 1u, 0u);
+	visited[entry_id] = 1u;
+	stack.emplace_back(entry_id, 0u);
 	while (!stack.empty()) {
-		auto [block, next]    = stack.back();
-		const auto successors = block->ImmSuccessors();
+		auto [bid, next]      = stack.back();
+		const auto* block     = blocks.id_to_block[bid];
+		const auto  successors = block->ImmSuccessors();
 		if (next == successors.size()) {
-			order.push_back(block);
+			dominators.order_ids.push_back(bid);
 			stack.pop_back();
 			continue;
 		}
 		stack.back().second++;
-		if (visited.insert(successors[next]).second) stack.emplace_back(successors[next], 0u);
+		const auto succ_id = blocks.Ensure(successors[next]);
+		if (succ_id >= visited.size()) visited.resize(succ_id + 1u, 0u);
+		if (visited[succ_id] == 0u) {
+			visited[succ_id] = 1u;
+			stack.emplace_back(succ_id, 0u);
+		}
 	}
-	std::ranges::reverse(order);
-	return order;
-}
+	std::ranges::reverse(dominators.order_ids);
 
-struct Dominators {
-	std::vector<Block*>                        order;
-	std::unordered_map<const Block*, uint32_t> index;
-	std::vector<uint32_t>                      parent;
-
-	bool Dominates(const Block* dominator, const Block* block) const {
-		const auto top = index.find(dominator);
-		const auto at  = index.find(block);
-		if (top == index.end() || at == index.end()) return false;
-		auto position = at->second;
-		while (position > top->second) position = parent[position];
-		return position == top->second;
+	const auto rpo_count = static_cast<uint32_t>(dominators.order_ids.size());
+	dominators.rpo_pos.assign(blocks.TotalIds(), UINT32_MAX);
+	std::vector<std::vector<uint32_t>> rpo_preds(rpo_count);
+	for (uint32_t i = 0; i < rpo_count; i++) {
+		dominators.rpo_pos[dominators.order_ids[i]] = i;
 	}
-};
+	for (uint32_t i = 1; i < rpo_count; i++) {
+		const auto* block = blocks.id_to_block[dominators.order_ids[i]];
+		for (const auto* pred: block->ImmPredecessors()) {
+			const auto pid = blocks.Find(pred);
+			if (pid != UINT32_MAX && dominators.rpo_pos[pid] != UINT32_MAX) {
+				rpo_preds[i].push_back(dominators.rpo_pos[pid]);
+			}
+		}
+	}
 
-Dominators FindDominators(const Program& program) {
-	Dominators dominators;
-	if (program.blocks.empty()) return dominators;
-	dominators.order = ReversePostorder(program.blocks.front());
-	for (uint32_t i = 0; i < dominators.order.size(); i++) dominators.index.emplace(dominators.order[i], i);
 	auto& parent = dominators.parent;
-	parent.assign(dominators.order.size(), UINT32_MAX);
+	parent.assign(rpo_count, UINT32_MAX);
 	parent[0]            = 0;
 	const auto intersect = [&](uint32_t left, uint32_t right) {
 		while (left != right) {
@@ -204,12 +383,11 @@ Dominators FindDominators(const Program& program) {
 	};
 	for (bool changed = true; changed;) {
 		changed = false;
-		for (uint32_t i = 1; i < dominators.order.size(); i++) {
+		for (uint32_t i = 1; i < rpo_count; i++) {
 			auto dominator = UINT32_MAX;
-			for (const auto* predecessor: dominators.order[i]->ImmPredecessors()) {
-				const auto found = dominators.index.find(predecessor);
-				if (found == dominators.index.end() || parent[found->second] == UINT32_MAX) continue;
-				dominator = dominator == UINT32_MAX ? found->second : intersect(found->second, dominator);
+			for (const auto pred_pos: rpo_preds[i]) {
+				if (parent[pred_pos] == UINT32_MAX) continue;
+				dominator = dominator == UINT32_MAX ? pred_pos : intersect(pred_pos, dominator);
 			}
 			if (parent[i] == dominator) continue;
 			parent[i] = dominator;
@@ -220,34 +398,54 @@ Dominators FindDominators(const Program& program) {
 }
 
 struct Loop {
-	Block*                           preheader = nullptr;
-	std::unordered_set<const Block*> blocks;
+	uint32_t              preheader_id = UINT32_MAX;
+	std::vector<uint32_t> block_ids;
 };
 
-std::vector<Loop> FindLoops(const Dominators& dominators) {
-	std::vector<Loop> loops;
-	for (auto* header: dominators.order) {
-		std::vector<Block*> pending;
-		for (auto* predecessor: header->ImmPredecessors()) {
-			if (dominators.Dominates(header, predecessor)) pending.push_back(predecessor);
+std::vector<Loop> FindLoops(const Dominators& dominators, BlockIndex& blocks) {
+	std::vector<Loop>     loops;
+	std::vector<uint32_t> loop_stamp(blocks.TotalIds() + 8u, 0u);
+	std::vector<uint32_t> pending;
+	uint32_t              current_stamp = 0u;
+	const auto mark = [&](uint32_t bid) {
+		if (bid >= loop_stamp.size()) loop_stamp.resize(bid + 8u, 0u);
+		if (loop_stamp[bid] == current_stamp) return false;
+		loop_stamp[bid] = current_stamp;
+		return true;
+	};
+	for (const auto header_id: dominators.order_ids) {
+		const auto* header = blocks.id_to_block[header_id];
+		pending.clear();
+		for (const auto* predecessor: header->ImmPredecessors()) {
+			const auto pid = blocks.Find(predecessor);
+			if (pid != UINT32_MAX && dominators.Dominates(header_id, pid)) pending.push_back(pid);
 		}
 		if (pending.empty()) continue;
-		Loop loop {.blocks = {header}};
+		current_stamp++;
+		mark(header_id);
+		Loop loop;
+		loop.block_ids.push_back(header_id);
 		while (!pending.empty()) {
-			auto* block = pending.back();
+			const auto bid = pending.back();
 			pending.pop_back();
-			if (!loop.blocks.insert(block).second) continue;
-			for (auto* predecessor: block->ImmPredecessors()) pending.push_back(predecessor);
+			if (!mark(bid)) continue;
+			loop.block_ids.push_back(bid);
+			const auto* block = blocks.id_to_block[bid];
+			if (block == nullptr) continue;
+			for (const auto* predecessor: block->ImmPredecessors()) {
+				pending.push_back(blocks.EnsureConst(predecessor));
+			}
 		}
-		for (auto* predecessor: header->ImmPredecessors()) {
-			if (loop.blocks.contains(predecessor)) continue;
-			if (loop.preheader != nullptr || predecessor->ImmSuccessors().size() != 1u) {
-				loop.preheader = nullptr;
+		for (const auto* predecessor: header->ImmPredecessors()) {
+			const auto pid = blocks.Find(predecessor);
+			if (pid != UINT32_MAX && pid < loop_stamp.size() && loop_stamp[pid] == current_stamp) continue;
+			if (loop.preheader_id != UINT32_MAX || predecessor->ImmSuccessors().size() != 1u) {
+				loop.preheader_id = UINT32_MAX;
 				break;
 			}
-			loop.preheader = predecessor;
+			loop.preheader_id = pid != UINT32_MAX ? pid : blocks.EnsureConst(predecessor);
 		}
-		if (loop.preheader != nullptr) loops.push_back(std::move(loop));
+		if (loop.preheader_id != UINT32_MAX) loops.push_back(std::move(loop));
 	}
 	return loops;
 }
@@ -258,129 +456,191 @@ uint32_t LowerRelativeVgprs(Program& program) {
 	if (program.stage == ShaderType::Pixel) return 0;
 	const auto window = FindWindow(program);
 	if (window.end == 0) return 0;
-	const auto spare = window.end;
+	const auto spare        = window.end;
+	const auto listed_count = static_cast<uint32_t>(program.blocks.size());
 
-	std::vector<std::pair<Block*, Block::iterator>>                         phis;
-	std::unordered_map<const Block*, Block::iterator>                      bodies;
-	std::unordered_map<const Block*, std::unordered_map<uint32_t, Value>> incoming_by_edge;
-	std::unordered_set<uint32_t>                                           split_registers;
-	for (auto* block: program.blocks) {
-		if (!window.writes) break;
-		auto& instructions = block->Instructions();
-		auto  body         = std::ranges::find_if(instructions, [](const Inst& inst) {
-			return inst.GetOpcode() != ValueOpcode::Phi && inst.GetOpcode() != ValueOpcode::Identity;
-		});
-		bodies.emplace(block, body);
-		for (auto it = instructions.begin(); it != body; ++it) {
-			const auto reg = PhiRegister(*it);
-			if (!reg || !window.registers.contains(*reg)) continue;
-			phis.emplace_back(block, it);
-			for (size_t index = 0; index < it->NumArgs(); index++) {
-				const auto incoming = it->Arg(index).Resolve();
-				const auto [found, inserted] = incoming_by_edge[it->PhiBlock(index)].try_emplace(*reg, incoming);
-				if (!inserted && !(found->second == incoming)) split_registers.insert(*reg);
+	BlockIndex block_index(program);
+
+	std::vector<std::vector<std::pair<uint32_t, Value>>> entry(listed_count);
+	std::vector<std::vector<std::pair<uint32_t, Value>>> outgoing(listed_count);
+	uint32_t                                             lowered = 0;
+
+	if (window.writes) {
+		std::vector<std::pair<uint32_t, Block::iterator>> phis;
+		std::vector<Block::iterator>                      bodies(listed_count);
+		std::vector<uint32_t>                             edge_row_map;
+		std::vector<Slots>                                edge_slots;
+		std::vector<uint8_t>                              split_registers(spare, 0u);
+
+		for (uint32_t bi = 0; bi < listed_count; bi++) {
+			auto* block        = program.blocks[bi];
+			auto& instructions = block->Instructions();
+			auto  body         = std::ranges::find_if(instructions, [](const Inst& inst) {
+				return inst.GetOpcode() != ValueOpcode::Phi && inst.GetOpcode() != ValueOpcode::Identity;
+			});
+			bodies[bi] = body;
+			for (auto it = instructions.begin(); it != body; ++it) {
+				const auto reg = PhiRegister(*it);
+				if (!reg || *reg >= spare || window.registers[*reg] == 0u) continue;
+				phis.emplace_back(bi, it);
+				for (size_t index = 0; index < it->NumArgs(); index++) {
+					const auto incoming = it->Arg(index).Resolve();
+					const auto pb_id    = block_index.Ensure(it->PhiBlock(index));
+					if (pb_id >= edge_row_map.size()) edge_row_map.resize(pb_id + 1u, UINT32_MAX);
+					auto row = edge_row_map[pb_id];
+					if (row == UINT32_MAX) {
+						row                 = static_cast<uint32_t>(edge_slots.size());
+						edge_row_map[pb_id] = row;
+						edge_slots.emplace_back();
+						edge_slots.back().Init(spare);
+					}
+					auto& es = edge_slots[row];
+					if (es.present[*reg] == 0u) {
+						es.Set(*reg, incoming);
+					} else if (!(es.values[*reg] == incoming)) {
+						split_registers[*reg] = 1u;
+					}
+				}
 			}
+		}
+
+		for (auto& [bi, it]: phis) {
+			const auto reg = *PhiRegister(*it);
+			if (split_registers[reg] != 0u) continue;
+			for (size_t index = 0; index < it->NumArgs(); index++) {
+				const auto pid = block_index.Find(it->PhiBlock(index));
+				if (pid < listed_count) {
+					outgoing[pid].emplace_back(reg, it->Arg(index));
+				}
+			}
+			auto*      block  = program.blocks[bi];
+			const auto loaded = Value(&*block->PrependNewInst(bodies[bi], ValueOpcode::LoadRelativeVgpr, {Value(reg)}));
+			bool       found  = false;
+			for (auto& [slot, val]: entry[bi]) {
+				if (slot == reg) {
+					val   = loaded;
+					found = true;
+					break;
+				}
+			}
+			if (!found) entry[bi].emplace_back(reg, loaded);
+			it->SetFlags(it->Flags<Type>());
+			it->ReplaceUsesWith(loaded);
+			lowered++;
 		}
 	}
 
-	uint32_t                                                                   lowered = 0;
-	std::unordered_map<const Block*, Slots>                                    entry;
-	std::unordered_map<const Block*, std::vector<std::pair<uint32_t, Value>>> outgoing;
-	for (auto& [block, it]: phis) {
-		const auto reg = *PhiRegister(*it);
-		if (split_registers.contains(reg)) continue;
-		for (size_t index = 0; index < it->NumArgs(); index++) {
-			outgoing[it->PhiBlock(index)].emplace_back(reg, it->Arg(index));
+	std::vector<std::vector<BlockSite>> block_sites(listed_count);
+	{
+		std::vector<std::optional<Value>> present_scratch;
+		std::vector<MarkedNode>           nodes;
+		std::vector<WriteGroup>           groups;
+		std::vector<uint8_t>              consumed;
+		for (uint32_t bi = 0; bi < listed_count; bi++) {
+			if (window.block_has_marked[bi] == 0u) continue;
+			CollectBlockSites(*program.blocks[bi], block_sites[bi], present_scratch, nodes, groups, consumed);
 		}
-		const auto loaded =
-		    Value(&*block->PrependNewInst(bodies.at(block), ValueOpcode::LoadRelativeVgpr, {Value(reg)}));
-		entry[block][reg] = loaded;
-		it->SetFlags(it->Flags<Type>());
-		it->ReplaceUsesWith(loaded);
-		lowered++;
+	}
+
+	std::vector<uint8_t>               has_unlisted_pred(listed_count, 0u);
+	std::vector<std::vector<uint32_t>> listed_preds(listed_count);
+	for (uint32_t bi = 0; bi < listed_count; bi++) {
+		const auto preds = program.blocks[bi]->ImmPredecessors();
+		listed_preds[bi].reserve(preds.size());
+		for (const auto* pred: preds) {
+			const auto pid = block_index.Find(pred);
+			if (pid >= listed_count) {
+				has_unlisted_pred[bi] = 1u;
+				break;
+			}
+			listed_preds[bi].push_back(pid);
+		}
 	}
 
 	std::unordered_map<const Inst*, Value> replaced;
 	std::unordered_map<const Inst*, Value> lowered_as;
 	const auto identity = [&](Value value) {
 		value = value.Resolve();
-		if (const auto* inst = value.TryInstruction(); inst != nullptr) {
-			if (const auto found = replaced.find(inst); found != replaced.end()) return found->second;
+		if (!replaced.empty()) {
+			if (const auto* inst = value.TryInstruction(); inst != nullptr) {
+				if (const auto found = replaced.find(inst); found != replaced.end()) return found->second;
+			}
 		}
 		return value;
 	};
 	const auto current = [&](Value value) {
-		if (const auto* inst = value.TryInstruction(); inst != nullptr) {
-			if (const auto found = lowered_as.find(inst); found != lowered_as.end()) return found->second;
+		if (!lowered_as.empty()) {
+			if (const auto* inst = value.TryInstruction(); inst != nullptr) {
+				if (const auto found = lowered_as.find(inst); found != lowered_as.end()) return found->second;
+			}
 		}
 		return value;
 	};
+
 	using Touched = std::vector<std::pair<uint32_t, std::optional<Value>>>;
-	std::unordered_map<const Block*, std::vector<std::pair<uint32_t, Value>>> hoisted;
-	const auto walk = [&](Block* block, Slots stored, bool apply, Touched* touched) {
-		std::unordered_set<const Inst*> written;
-		const auto sync = [&](Block::iterator at, uint32_t slot, Value value) {
+	std::vector<std::vector<std::pair<uint32_t, Value>>> hoisted(listed_count);
+
+	const auto walk = [&](uint32_t bi, Slots& stored, bool apply, Touched* touched) {
+		auto*      block = program.blocks[bi];
+		const auto sync  = [&](Block::iterator at, uint32_t slot, Value value) {
 			const auto known = identity(value);
 			if (touched != nullptr) touched->emplace_back(slot, known);
-			const auto found = stored.find(slot);
-			if (found != stored.end() && found->second == known) return;
+			if (stored.present[slot] != 0u && stored.values[slot] == known) return;
 			if (apply) block->PrependNewInst(at, ValueOpcode::StoreRelativeVgpr, {Value(slot), value});
-			stored[slot] = known;
+			stored.Set(slot, known);
 		};
 		const auto emit = [&](Block::iterator at, ValueOpcode opcode, std::initializer_list<Value> args) {
 			return Value(&*block->PrependNewInst(at, opcode, args));
 		};
-		auto& instructions = block->Instructions();
-		for (auto it = instructions.begin(); it != instructions.end(); ++it) {
-			if (it->GetOpcode() != ValueOpcode::SelectU32 || written.contains(&*it)) continue;
-			const auto flags = it->Flags<uint64_t>();
-			if ((flags & RelativeVgprMark) == 0) continue;
-			if ((flags & RelativeVgprWrite) == 0) {
-				const auto read = MatchRead(*it);
-				if (!read) continue;
-				const auto count = static_cast<uint32_t>(read->registers.size());
+		for (const auto& bsite: block_sites[bi]) {
+			if (!bsite.is_write) {
+				const auto& read  = bsite.read;
+				const auto  count = static_cast<uint32_t>(read.registers.size());
 				for (uint32_t offset = 0; offset < count; offset++) {
-					sync(it, read->base + offset, read->registers[offset]);
+					const auto val = apply ? read.registers[offset].Resolve() : read.registers[offset];
+					sync(bsite.at, read.base + offset, val);
 				}
 				if (!apply) continue;
-				const auto in_range = emit(it, ValueOpcode::ULessThan32, {read->index, Value(count)});
-				const auto shifted  = emit(it, ValueOpcode::IAdd32, {read->index, Value(read->base)});
-				const auto slot     = emit(it, ValueOpcode::SelectU32, {in_range, shifted, Value(read->base)});
-				const auto loaded   = emit(it, ValueOpcode::LoadRelativeVgpr, {slot});
-				replaced.emplace(loaded.TryInstruction(), Value(&*it));
-				lowered_as.emplace(&*it, loaded);
-				it->SetFlags(uint64_t {0});
-				it->ReplaceUsesWith(loaded);
+				const auto index    = read.index.Resolve();
+				const auto in_range = emit(bsite.at, ValueOpcode::ULessThan32, {index, Value(count)});
+				const auto shifted  = emit(bsite.at, ValueOpcode::IAdd32, {index, Value(read.base)});
+				const auto slot     = emit(bsite.at, ValueOpcode::SelectU32, {in_range, shifted, Value(read.base)});
+				const auto loaded   = emit(bsite.at, ValueOpcode::LoadRelativeVgpr, {slot});
+				replaced.emplace(loaded.TryInstruction(), Value(&*bsite.at));
+				lowered_as.emplace(&*bsite.at, loaded);
+				bsite.at->SetFlags(uint64_t {0});
+				bsite.at->ReplaceUsesWith(loaded);
 				lowered++;
 				continue;
 			}
-			const auto write = MatchWrite(it, instructions.end());
-			if (!write) continue;
-			const auto count = static_cast<uint32_t>(write->selects.size());
+			const auto& write = bsite.write;
+			const auto  count = static_cast<uint32_t>(write.selects.size());
 			for (uint32_t offset = 0; offset < count; offset++) {
-				if (write->selects[offset] != nullptr) {
-					written.insert(write->selects[offset]);
-					sync(it, write->base + offset, write->selects[offset]->Arg(2).Resolve());
+				if (write.selects[offset] != nullptr) {
+					sync(bsite.at, write.base + offset, write.selects[offset]->Arg(2).Resolve());
 				}
 			}
 			if (apply) {
-				const auto in_range = emit(it, ValueOpcode::ULessThan32, {write->index, Value(count)});
-				const auto active   = emit(it, ValueOpcode::LogicalAnd, {write->exec, in_range});
-				const auto shifted  = emit(it, ValueOpcode::IAdd32, {write->index, Value(write->base)});
-				const auto slot     = emit(it, ValueOpcode::SelectU32, {active, shifted, Value(spare)});
-				block->PrependNewInst(it, ValueOpcode::StoreRelativeVgpr, {slot, write->value});
+				const auto index    = write.index.Resolve();
+				const auto exec     = write.exec.Resolve();
+				const auto val      = write.value.Resolve();
+				const auto in_range = emit(bsite.at, ValueOpcode::ULessThan32, {index, Value(count)});
+				const auto active   = emit(bsite.at, ValueOpcode::LogicalAnd, {exec, in_range});
+				const auto shifted  = emit(bsite.at, ValueOpcode::IAdd32, {index, Value(write.base)});
+				const auto slot     = emit(bsite.at, ValueOpcode::SelectU32, {active, shifted, Value(spare)});
+				block->PrependNewInst(bsite.at, ValueOpcode::StoreRelativeVgpr, {slot, val});
 			}
 			for (uint32_t offset = 0; offset < count; offset++) {
-				const auto reg = write->base + offset;
-				auto*      select = write->selects[offset];
+				const auto reg    = write.base + offset;
+				auto*      select = write.selects[offset];
 				if (touched != nullptr) touched->emplace_back(reg, std::nullopt);
 				if (select == nullptr) {
-					stored.erase(reg);
+					stored.Erase(reg);
 					continue;
 				}
-				stored[reg] = Value(select);
+				stored.Set(reg, Value(select));
 				if (!apply) continue;
-				const auto loaded = emit(it, ValueOpcode::LoadRelativeVgpr, {Value(reg)});
+				const auto loaded = emit(bsite.at, ValueOpcode::LoadRelativeVgpr, {Value(reg)});
 				replaced.emplace(loaded.TryInstruction(), Value(select));
 				lowered_as.emplace(select, loaded);
 				select->SetFlags(uint64_t {0});
@@ -388,80 +648,125 @@ uint32_t LowerRelativeVgprs(Program& program) {
 			}
 			if (apply) lowered++;
 		}
-		if (const auto found = hoisted.find(block); found != hoisted.end()) {
-			for (const auto& [slot, value]: found->second) sync(block->end(), slot, current(value));
+		for (const auto& [slot, value]: hoisted[bi]) {
+			sync(block->end(), slot, current(value));
 		}
-		if (const auto found = outgoing.find(block); found != outgoing.end()) {
-			for (const auto& [reg, incoming]: found->second) {
-				sync(block->end(), reg, incoming.Resolve());
-			}
+		for (const auto& [reg, incoming]: outgoing[bi]) {
+			sync(block->end(), reg, incoming.Resolve());
 		}
-		return stored;
 	};
 
-	const std::unordered_set<const Block*>   listed(program.blocks.begin(), program.blocks.end());
-	std::unordered_map<const Block*, Slots> exit_state;
-	const auto known_on_entry = [&](const Block* block) {
-		Slots stored;
-		bool  first = true;
-		for (const auto* predecessor: block->ImmPredecessors()) {
-			if (!listed.contains(predecessor)) {
-				stored.clear();
-				break;
-			}
-			const auto found = exit_state.find(predecessor);
-			if (found == exit_state.end()) continue;
-			if (first) {
-				stored = found->second;
-				first  = false;
-				continue;
-			}
-			std::erase_if(stored, [&](const auto& item) {
-				const auto other = found->second.find(item.first);
-				return other == found->second.end() || !(other->second == item.second);
-			});
-		}
-		for (const auto& [slot, value]: entry[block]) stored.insert_or_assign(slot, value);
-		return stored;
-	};
-	std::unordered_map<const Block*, Touched> touched;
-	for (auto* block: program.blocks) static_cast<void>(walk(block, {}, false, &touched[block]));
-	const auto dominators = FindDominators(program);
-	for (const auto& loop: FindLoops(dominators)) {
-		if (!listed.contains(loop.preheader)) continue;
-		std::map<uint32_t, std::optional<Value>> slots;
-		for (const auto* block: loop.blocks) {
-			if (const auto found = touched.find(block); found != touched.end()) {
-				for (const auto& [slot, value]: found->second) {
-					const auto [at, inserted] = slots.try_emplace(slot, value);
-					if (!inserted && at->second != value) at->second.reset();
+	std::vector<uint8_t> exit_has(listed_count, 0u);
+	std::vector<uint8_t> exit_present(static_cast<size_t>(listed_count) * spare, 0u);
+	std::vector<Value>   exit_values(static_cast<size_t>(listed_count) * spare);
+
+	const auto known_on_entry = [&](uint32_t bi, Slots& out) {
+		out.Clear();
+		if (has_unlisted_pred[bi] == 0u) {
+			bool first = true;
+			for (const auto pid: listed_preds[bi]) {
+				if (exit_has[pid] == 0u) continue;
+				const size_t base_off = static_cast<size_t>(pid) * spare;
+				if (first) {
+					std::copy_n(exit_present.data() + base_off, spare, out.present.data());
+					std::copy_n(exit_values.data() + base_off, spare, out.values.data());
+					first = false;
+					continue;
+				}
+				for (uint32_t s = 0; s < spare; s++) {
+					if (out.present[s] != 0u &&
+					    (exit_present[base_off + s] == 0u || !(exit_values[base_off + s] == out.values[s]))) {
+						out.present[s] = 0u;
+					}
 				}
 			}
-			if (const auto found = entry.find(block); found != entry.end()) {
-				for (const auto& item: found->second) slots.insert_or_assign(item.first, std::nullopt);
-			}
 		}
-		for (const auto& [slot, value]: slots) {
-			if (!value) continue;
-			const auto* inst = value->TryInstruction();
-			if (inst != nullptr && !dominators.Dominates(inst->Parent(), loop.preheader)) continue;
-			hoisted[loop.preheader].emplace_back(slot, *value);
+		for (const auto& [slot, value]: entry[bi]) {
+			out.Set(slot, value);
+		}
+	};
+
+	Slots scratch_slots;
+	scratch_slots.Init(spare);
+
+	std::vector<Touched> touched(listed_count);
+	for (uint32_t bi = 0; bi < listed_count; bi++) {
+		scratch_slots.Clear();
+		walk(bi, scratch_slots, false, &touched[bi]);
+	}
+
+	const auto dominators = FindDominators(program, block_index);
+	const auto loops      = FindLoops(dominators, block_index);
+	if (!loops.empty()) {
+		std::vector<uint8_t> slot_state(spare, 0u);
+		std::vector<Value>   slot_value(spare);
+		for (const auto& loop: loops) {
+			if (!block_index.IsListedId(loop.preheader_id)) continue;
+			std::fill(slot_state.begin(), slot_state.end(), uint8_t {0});
+			for (const auto bid: loop.block_ids) {
+				if (bid >= listed_count) continue;
+				for (const auto& [slot, value]: touched[bid]) {
+					if (slot_state[slot] == 0u) {
+						if (value) {
+							slot_state[slot] = 1u;
+							slot_value[slot] = *value;
+						} else {
+							slot_state[slot] = 2u;
+						}
+					} else if (slot_state[slot] == 1u && (!value || !(slot_value[slot] == *value))) {
+						slot_state[slot] = 2u;
+					}
+				}
+				for (const auto& item: entry[bid]) {
+					slot_state[item.first] = 2u;
+				}
+			}
+			for (uint32_t slot = 0; slot < spare; slot++) {
+				if (slot_state[slot] != 1u) continue;
+				const auto* inst = slot_value[slot].TryInstruction();
+				if (inst != nullptr) {
+					const auto parent_id = block_index.Find(inst->Parent());
+					if (!dominators.Dominates(parent_id, loop.preheader_id)) continue;
+				}
+				hoisted[loop.preheader_id].emplace_back(slot, slot_value[slot]);
+			}
 		}
 	}
 
 	for (bool changed = true; changed;) {
 		changed = false;
-		for (auto* block: program.blocks) {
-			auto state = walk(block, known_on_entry(block), false, nullptr);
-			const auto found = exit_state.find(block);
-			if (found != exit_state.end() && found->second == state) continue;
-			exit_state.insert_or_assign(block, std::move(state));
+		for (uint32_t bi = 0; bi < listed_count; bi++) {
+			known_on_entry(bi, scratch_slots);
+			walk(bi, scratch_slots, false, nullptr);
+			const size_t base_off = static_cast<size_t>(bi) * spare;
+			bool         same     = exit_has[bi] != 0u;
+			if (same) {
+				for (uint32_t s = 0; s < spare; s++) {
+					if (exit_present[base_off + s] != scratch_slots.present[s] ||
+					    (scratch_slots.present[s] != 0u && !(exit_values[base_off + s] == scratch_slots.values[s]))) {
+						same = false;
+						break;
+					}
+				}
+			}
+			if (same) continue;
+			exit_has[bi] = 1u;
+			std::copy_n(scratch_slots.present.data(), spare, exit_present.data() + base_off);
+			std::copy_n(scratch_slots.values.data(), spare, exit_values.data() + base_off);
 			changed = true;
 		}
 	}
-	std::unordered_map<const Block*, Slots> on_entry;
-	for (auto* block: program.blocks) on_entry.emplace(block, known_on_entry(block));
-	for (auto* block: program.blocks) static_cast<void>(walk(block, std::move(on_entry.at(block)), true, nullptr));
+
+	size_t approx_sites = 0;
+	for (uint32_t bi = 0; bi < listed_count; bi++) approx_sites += block_sites[bi].size();
+	if (approx_sites != 0) {
+		replaced.reserve(approx_sites * 2u + 8u);
+		lowered_as.reserve(approx_sites * 2u + 8u);
+	}
+	for (uint32_t bi = 0; bi < listed_count; bi++) {
+		known_on_entry(bi, scratch_slots);
+		walk(bi, scratch_slots, true, nullptr);
+	}
 	program.relative_vgpr_dwords = spare + 1u;
 	return lowered;
 }
