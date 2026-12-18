@@ -123,6 +123,121 @@ void WriteOperations(std::FILE* file, uint64_t reached, uint64_t now) {
 	}
 }
 
+constexpr size_t MaxThreadWaitSlots = 128;
+
+struct ThreadWaitSlot {
+	std::atomic<bool>               claimed {false};
+	std::atomic<uint64_t>           seq {0};
+	std::atomic<uint64_t>           tid {0};
+	std::array<std::atomic<char>, 32> name {};
+	std::atomic<WaitKind>           kind {WaitKind::None};
+	std::atomic<const char*>        detail {nullptr};
+	std::atomic<uint64_t>           key {0};
+	std::atomic<uint64_t>           since_ns {0};
+	std::atomic<uint32_t>           depth {0};
+};
+
+std::array<ThreadWaitSlot, MaxThreadWaitSlots> g_thread_waits {};
+
+uint64_t CurrentThreadId() noexcept {
+#if defined(__linux__)
+	return static_cast<uint64_t>(gettid());
+#else
+	return static_cast<uint64_t>(std::hash<std::thread::id> {}(std::this_thread::get_id()));
+#endif
+}
+
+struct ThreadSlotClaim {
+	ThreadWaitSlot* slot = nullptr;
+
+	~ThreadSlotClaim() noexcept {
+		if (slot == nullptr) return;
+		slot->seq.fetch_add(1, std::memory_order_acq_rel);
+		slot->depth.store(0, std::memory_order_relaxed);
+		slot->kind.store(WaitKind::None, std::memory_order_relaxed);
+		slot->detail.store(nullptr, std::memory_order_relaxed);
+		slot->key.store(0, std::memory_order_relaxed);
+		slot->since_ns.store(0, std::memory_order_relaxed);
+		slot->tid.store(0, std::memory_order_relaxed);
+		slot->name[0].store('\0', std::memory_order_relaxed);
+		slot->seq.fetch_add(1, std::memory_order_release);
+		slot->claimed.store(false, std::memory_order_release);
+		slot = nullptr;
+	}
+};
+
+thread_local ThreadSlotClaim g_thread_slot_claim {};
+
+ThreadWaitSlot* EnsureThreadSlot() noexcept {
+	if (g_thread_slot_claim.slot != nullptr) return g_thread_slot_claim.slot;
+	const uint64_t tid = CurrentThreadId();
+	for (auto& slot: g_thread_waits) {
+		if (slot.claimed.load(std::memory_order_relaxed)) continue;
+		bool expected = false;
+		if (!slot.claimed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) continue;
+		slot.seq.fetch_add(1, std::memory_order_acq_rel);
+		slot.tid.store(tid, std::memory_order_relaxed);
+		slot.kind.store(WaitKind::None, std::memory_order_relaxed);
+		slot.detail.store(nullptr, std::memory_order_relaxed);
+		slot.key.store(0, std::memory_order_relaxed);
+		slot.since_ns.store(0, std::memory_order_relaxed);
+		slot.depth.store(0, std::memory_order_relaxed);
+		slot.name[0].store('\0', std::memory_order_relaxed);
+		slot.seq.fetch_add(1, std::memory_order_release);
+		g_thread_slot_claim.slot = &slot;
+		return &slot;
+	}
+	return nullptr;
+}
+
+std::vector<ThreadWait> CollectThreadWaits(uint64_t now) {
+	std::vector<ThreadWait> waits;
+	for (const auto& slot: g_thread_waits) {
+		if (!slot.claimed.load(std::memory_order_acquire)) continue;
+		for (int attempt = 0; attempt < 8; ++attempt) {
+			const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+			if ((s1 & 1u) != 0) continue;
+			const uint32_t depth    = slot.depth.load(std::memory_order_relaxed);
+			const WaitKind kind     = slot.kind.load(std::memory_order_relaxed);
+			const uint64_t tid      = slot.tid.load(std::memory_order_relaxed);
+			const char*    detail   = slot.detail.load(std::memory_order_relaxed);
+			const uint64_t key      = slot.key.load(std::memory_order_relaxed);
+			const uint64_t since_ns = slot.since_ns.load(std::memory_order_relaxed);
+			char           name_buf[32] {};
+			for (size_t i = 0; i < slot.name.size(); ++i) name_buf[i] = slot.name[i].load(std::memory_order_relaxed);
+			name_buf[31] = '\0';
+			std::atomic_thread_fence(std::memory_order_acquire);
+			const uint64_t s2 = slot.seq.load(std::memory_order_acquire);
+			if (s1 != s2 || !slot.claimed.load(std::memory_order_acquire)) continue;
+			if (depth == 0 && kind == WaitKind::None) break;
+			waits.push_back({tid, std::string(name_buf), kind, detail, key, Ago(now, since_ns), depth});
+			break;
+		}
+	}
+	std::sort(waits.begin(), waits.end(), [](const ThreadWait& a, const ThreadWait& b) {
+		if (a.seconds != b.seconds) return a.seconds > b.seconds;
+		return a.tid < b.tid;
+	});
+	return waits;
+}
+
+void WriteThreadWaits(std::FILE* file, uint64_t now) {
+	const auto waits = CollectThreadWaits(now);
+	std::fprintf(file, "\n== thread waits: %zu\n", waits.size());
+	for (const auto& wait: waits) {
+		if (!wait.thread_name.empty()) {
+			std::fprintf(file, "tid %" PRIu64 " (%s)", wait.tid, wait.thread_name.c_str());
+		} else {
+			std::fprintf(file, "tid %" PRIu64, wait.tid);
+		}
+		std::fprintf(file, " %s", WaitKindName(wait.kind));
+		if (wait.detail != nullptr && wait.detail[0] != '\0') {
+			std::fprintf(file, " %s", wait.detail);
+		}
+		std::fprintf(file, " 0x%016" PRIx64 " depth %u for %.3f s\n", wait.key, wait.depth, wait.seconds);
+	}
+}
+
 void WriteCompiles(std::FILE* file, uint64_t now) {
 	std::scoped_lock lock(g_compiles_mutex);
 	std::fprintf(file, "\n== pipeline compile waits in progress: %zu\n", g_compiles.size());
@@ -376,6 +491,70 @@ void NoteOperation(uint64_t tick, const char* kind, uint32_t queue, uint64_t sub
 	g_operation_next.fetch_add(1, std::memory_order_release);
 }
 
+const char* WaitKindName(WaitKind kind) noexcept {
+	switch (kind) {
+		case WaitKind::None: return "none";
+		case WaitKind::QueueWait: return "queue_wait";
+		case WaitKind::FenceWait: return "fence_wait";
+		case WaitKind::CompileWait: return "compile_wait";
+		case WaitKind::ResourceLock: return "resource_lock";
+		case WaitKind::SemaphoreWait: return "semaphore_wait";
+		case WaitKind::PresentWait: return "present_wait";
+		case WaitKind::Custom: return "custom";
+	}
+	return "unknown";
+}
+
+void SetThreadWaitName(const char* name) noexcept {
+	auto* slot = EnsureThreadSlot();
+	if (slot == nullptr) return;
+	slot->seq.fetch_add(1, std::memory_order_acq_rel);
+	if (name == nullptr) {
+		slot->name[0].store('\0', std::memory_order_relaxed);
+	} else {
+		size_t i = 0;
+		for (; i + 1 < slot->name.size() && name[i] != '\0'; ++i) {
+			slot->name[i].store(name[i], std::memory_order_relaxed);
+		}
+		slot->name[i].store('\0', std::memory_order_relaxed);
+	}
+	slot->seq.fetch_add(1, std::memory_order_release);
+}
+
+WaitScope::WaitScope(WaitKind kind, const char* detail, uint64_t key) noexcept {
+	auto* slot = EnsureThreadSlot();
+	if (slot == nullptr) return;
+	m_slot        = slot;
+	m_prev_kind   = slot->kind.load(std::memory_order_relaxed);
+	m_prev_detail = slot->detail.load(std::memory_order_relaxed);
+	m_prev_key    = slot->key.load(std::memory_order_relaxed);
+	m_prev_since  = slot->since_ns.load(std::memory_order_relaxed);
+	m_prev_depth  = slot->depth.load(std::memory_order_relaxed);
+	slot->seq.fetch_add(1, std::memory_order_acq_rel);
+	slot->kind.store(kind, std::memory_order_relaxed);
+	slot->detail.store(detail, std::memory_order_relaxed);
+	slot->key.store(key, std::memory_order_relaxed);
+	slot->since_ns.store(SteadyNs(), std::memory_order_relaxed);
+	slot->depth.store(m_prev_depth + 1u, std::memory_order_relaxed);
+	slot->seq.fetch_add(1, std::memory_order_release);
+}
+
+WaitScope::~WaitScope() noexcept {
+	if (m_slot == nullptr) return;
+	auto* slot = static_cast<ThreadWaitSlot*>(m_slot);
+	slot->seq.fetch_add(1, std::memory_order_acq_rel);
+	slot->kind.store(m_prev_kind, std::memory_order_relaxed);
+	slot->detail.store(m_prev_detail, std::memory_order_relaxed);
+	slot->key.store(m_prev_key, std::memory_order_relaxed);
+	slot->since_ns.store(m_prev_since, std::memory_order_relaxed);
+	slot->depth.store(m_prev_depth, std::memory_order_relaxed);
+	slot->seq.fetch_add(1, std::memory_order_release);
+}
+
+std::vector<ThreadWait> ActiveThreadWaits() {
+	return CollectThreadWaits(SteadyNs());
+}
+
 void EnterCompileWait(const void* key, const char* what, uint64_t hash) {
 	std::scoped_lock lock(g_compiles_mutex);
 	g_compiles.push_back({key, what, hash, SteadyNs()});
@@ -455,6 +634,7 @@ std::string Write(GraphicContext& graphics, uint64_t awaited, uint64_t reached, 
 		}
 	}
 	WriteCompiles(file, now);
+	WriteThreadWaits(file, now);
 	WriteOperations(file, reached, now);
 	WriteHeaps(file, graphics);
 	std::fflush(file);

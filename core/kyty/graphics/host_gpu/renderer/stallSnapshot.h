@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -46,6 +47,50 @@ struct StallWatch {
 private:
 	uint64_t submitted_by_ns = 0;
 };
+
+enum class WaitKind : uint8_t {
+	None,
+	QueueWait,
+	FenceWait,
+	CompileWait,
+	ResourceLock,
+	SemaphoreWait,
+	PresentWait,
+	Custom,
+};
+
+struct ThreadWait {
+	uint64_t    tid         = 0;
+	std::string thread_name;
+	WaitKind    kind        = WaitKind::None;
+	const char* detail      = nullptr;
+	uint64_t    key         = 0;
+	double      seconds     = 0.0;
+	uint32_t    depth       = 0;
+};
+
+[[nodiscard]] const char* WaitKindName(WaitKind kind) noexcept;
+void                      SetThreadWaitName(const char* name) noexcept;
+
+class WaitScope {
+public:
+	explicit WaitScope(WaitKind kind, const char* detail = nullptr, uint64_t key = 0) noexcept;
+	~WaitScope() noexcept;
+	WaitScope(const WaitScope&)            = delete;
+	WaitScope& operator=(const WaitScope&) = delete;
+	WaitScope(WaitScope&&)                 = delete;
+	WaitScope& operator=(WaitScope&&)      = delete;
+
+private:
+	void*       m_slot        = nullptr;
+	WaitKind    m_prev_kind   = WaitKind::None;
+	const char* m_prev_detail = nullptr;
+	uint64_t    m_prev_key    = 0;
+	uint64_t    m_prev_since  = 0;
+	uint32_t    m_prev_depth  = 0;
+};
+
+[[nodiscard]] std::vector<ThreadWait> ActiveThreadWaits();
 
 enum class Holder : uint8_t { NotIssued, Recording, Driver, Gpu };
 inline constexpr double DriverHoldSeconds = 10.0;
