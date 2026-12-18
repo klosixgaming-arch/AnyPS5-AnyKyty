@@ -367,15 +367,25 @@ void Blame(Stats& stats, uint32_t holder, uint64_t ns) {
 
 }
 
+namespace Detail {
+
+std::atomic<uint8_t>  g_enabled_cache {0};
+std::atomic<uint32_t> g_slow_release_count {0};
+
+}
+
 bool Enabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_LOCK_STATS");
 		if (value == nullptr || value[0] == '\0' || std::string_view(value) == "0") {
+			Detail::g_enabled_cache.store(1u, std::memory_order_relaxed);
 			return false;
 		}
 		if (std::string_view(value) != "1") {
 			EXIT("invalid KYTY_LOCK_STATS: %s (0 or 1)\n", value);
 		}
+		Detail::g_slow_release_count.fetch_add(1u, std::memory_order_relaxed);
+		Detail::g_enabled_cache.store(2u, std::memory_order_release);
 		return true;
 	}();
 	return enabled;
@@ -396,10 +406,23 @@ bool Narrow() {
 }
 
 void DeferLine(std::string&& line) {
-	LockTls().shader_line += line;
+	if (line.empty()) {
+		return;
+	}
+	auto&      tls       = LockTls();
+	const bool was_empty = tls.shader_line.empty();
+	tls.shader_line += line;
+	if (was_empty) {
+		Detail::g_slow_release_count.fetch_add(1u, std::memory_order_relaxed);
+	}
 }
 
-void Acquire(std::atomic_flag& flag, const std::source_location& where) {
+namespace Detail {
+
+#if defined(__clang__) || defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+void AcquireSlow(std::atomic_flag& flag, const std::source_location& where) {
 	if (!Enabled()) {
 		SpinAcquire(flag);
 		return;
@@ -441,7 +464,10 @@ void Acquire(std::atomic_flag& flag, const std::source_location& where) {
 	tls.holding    = true;
 }
 
-void Release(std::atomic_flag& flag) {
+#if defined(__clang__) || defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+void ReleaseSlow(std::atomic_flag& flag) {
 	if (t_lock_tls && t_lock_tls->holding) {
 		auto&      tls      = *t_lock_tls;
 		auto&      stats    = GetStats();
@@ -456,7 +482,10 @@ void Release(std::atomic_flag& flag) {
 	if (t_lock_tls && !t_lock_tls->shader_line.empty()) {
 		std::fputs(t_lock_tls->shader_line.c_str(), stdout);
 		t_lock_tls->shader_line.clear();
+		g_slow_release_count.fetch_sub(1u, std::memory_order_relaxed);
 	}
+}
+
 }
 
 bool TimedGuestRead(uint64_t address, std::span<uint32_t> values) {
