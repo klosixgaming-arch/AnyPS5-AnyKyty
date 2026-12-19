@@ -39,15 +39,37 @@ static bool DccAlphaOnMsb(const HW::ColorInfo& info) {
 	       info.channel_order == Prospero::ChannelOrder::kAlt;
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+static void LogDisabledColorTarget(uint32_t rt_slot, uint64_t base_addr, uint32_t mask,
+                                   uint32_t target_mask) {
+	static std::atomic_uint log_count = 0;
+	const auto              log_id    = log_count.fetch_add(1, std::memory_order_relaxed);
+	if (log_id < 128) {
+		LOGF("RenderColorTarget: no color output slot=%" PRIu32 " base=0x%010" PRIx64
+		     " slot_mask=0x%01" PRIx32 " target_mask=0x%08" PRIx32 "\n",
+		     rt_slot, base_addr, mask, target_mask);
+	}
+}
+
 struct RenderExecutor::ColorTargetMemo {
 	struct Entry {
 		HW::RenderTarget registers {};
-		bool             valid        = false;
+		bool             valid = false;
 		RenderColorInfo  info;
 	};
-	static constexpr uint32_t                                         Ways = 2;
+	static constexpr uint32_t                                         Ways = 4;
 	std::array<std::array<Entry, Ways>, RENDER_COLOR_ATTACHMENTS_MAX> slots {};
 	std::array<uint32_t, RENDER_COLOR_ATTACHMENTS_MAX>                next {};
+	std::array<uint32_t, RENDER_COLOR_ATTACHMENTS_MAX>                last {};
+
+#if defined(__clang__) || defined(__GNUC__)
+	[[gnu::noinline]]
+#endif
+	static std::unique_ptr<ColorTargetMemo, void (*)(ColorTargetMemo*)> Create() {
+		return {new ColorTargetMemo {}, [](ColorTargetMemo* memo) { delete memo; }};
+	}
 };
 
 void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& r,
@@ -56,42 +78,49 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	KYTY_PROFILER_FUNCTION();
 	const auto& hw = buffer.GetRegisters();
 
-	const auto& rt      = hw.GetRenderTarget(rt_slot);
-	auto        mask    = render_target_mask_slot(hw.GetRenderTargetMask(), rt_slot);
+	const auto& rt   = hw.GetRenderTarget(rt_slot);
+	auto        mask = render_target_mask_slot(hw.GetRenderTargetMask(), rt_slot);
 	if (ignore_target_mask && rt.base.addr != 0 && mask == 0) {
 		mask = 0x0f;
 	}
 
-	r             = {};
-	r.target_slot = rt_slot;
-
 	if (rt.base.addr == 0 || mask == 0) {
+		r             = {};
+		r.target_slot = rt_slot;
 		if (graphics_debug_dump_enabled()) {
-			static std::atomic_uint log_count = 0;
-			const auto              log_id    = log_count.fetch_add(1, std::memory_order_relaxed);
-			if (log_id < 128) {
-				LOGF("RenderColorTarget: no color output slot=%" PRIu32 " base=0x%010" PRIx64
-				     " slot_mask=0x%01" PRIx32 " target_mask=0x%08" PRIx32 "\n",
-				     rt_slot, rt.base.addr, mask, hw.GetRenderTargetMask());
-			}
+			LogDisabledColorTarget(rt_slot, rt.base.addr, mask, hw.GetRenderTargetMask());
 		}
-
 		return;
 	}
-	if (m_color_target_memo == nullptr) {
-		m_color_target_memo = {new ColorTargetMemo {}, [](ColorTargetMemo* memo) { delete memo; }};
-	}
-	auto& memo = m_color_target_memo->slots[rt_slot];
-	if (!graphics_debug_dump_enabled()) {
-		for (const auto& entry: memo) {
-			if (entry.valid && std::memcmp(&entry.registers, &rt, sizeof(rt)) == 0) {
-				r          = entry.info;
-				r.image_id = m_context.GetTextureCache().FindImage(r.desc, exact_format);
+	if (m_color_target_memo != nullptr && !graphics_debug_dump_enabled()) {
+		const auto& memo    = m_color_target_memo->slots[rt_slot];
+		auto&       last_id = m_color_target_memo->last[rt_slot];
+		const auto  first   = last_id;
+		const auto& mru     = memo[first];
+		if (mru.valid && mru.registers.base.addr == rt.base.addr &&
+		    std::memcmp(&mru.registers, &rt, sizeof(rt)) == 0) {
+			r              = mru.info;
+			r.image_id     = m_context.GetTextureCache().FindImage(r.desc, exact_format);
+			r.image_serial = BindRenderTarget(r.image_id).serial;
+			return;
+		}
+		for (uint32_t i = 0; i < ColorTargetMemo::Ways; i++) {
+			if (i == first) {
+				continue;
+			}
+			const auto& entry = memo[i];
+			if (entry.valid && entry.registers.base.addr == rt.base.addr &&
+			    std::memcmp(&entry.registers, &rt, sizeof(rt)) == 0) {
+				last_id        = i;
+				r              = entry.info;
+				r.image_id     = m_context.GetTextureCache().FindImage(r.desc, exact_format);
 				r.image_serial = BindRenderTarget(r.image_id).serial;
 				return;
 			}
 		}
 	}
+	r             = {};
+	r.target_slot = rt_slot;
 	const auto samples = render_sample_count(rt.attrib.num_fragments);
 	const bool approximate_eqaa = rt.attrib.num_samples == 2 && rt.attrib.num_fragments == 1;
 	if (approximate_eqaa) {
@@ -265,13 +294,18 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	r.guest_mip_level          = mip;
 	r.guest_array_layer        = view.base_layer;
 	r.export_mapping           = target_format.export_mapping;
-	auto& entry                = memo[m_color_target_memo->next[rt_slot]];
-	m_color_target_memo->next[rt_slot] =
-	    (m_color_target_memo->next[rt_slot] + 1u) % ColorTargetMemo::Ways;
+	if (m_color_target_memo == nullptr) {
+		m_color_target_memo = ColorTargetMemo::Create();
+	}
+	auto&      memo                    = m_color_target_memo->slots[rt_slot];
+	const auto slot_idx                = m_color_target_memo->next[rt_slot];
+	m_color_target_memo->next[rt_slot] = (slot_idx + 1u) % ColorTargetMemo::Ways;
+	m_color_target_memo->last[rt_slot] = slot_idx;
+	auto& entry                        = memo[slot_idx];
 	std::memcpy(&entry.registers, &rt, sizeof(rt));
-	entry.info         = r;
-	entry.valid        = true;
-	r.image_id         = texture_cache.FindImage(r.desc, exact_format);
+	entry.info     = r;
+	entry.valid    = true;
+	r.image_id     = texture_cache.FindImage(r.desc, exact_format);
 	r.image_serial = BindRenderTarget(r.image_id).serial;
 }
 
