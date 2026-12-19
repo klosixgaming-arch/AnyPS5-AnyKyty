@@ -235,7 +235,7 @@ int APS5_VABI sceKernelMemoryPoolReserve(void* addr_in, size_t len, size_t align
   return SCE_KERNEL_ERROR_EINVAL;
  }
  constexpr int MapFixed = 0x10;
- if (addr_in != nullptr && (flags & MapFixed) != 0 && FixedReserveValid(addr_in, len, alignment)) GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr_in, len);
+ if (addr_in != nullptr && (flags & MapFixed) != 0 && FixedReserveValid(addr_in, len, alignment)) RequireMapperAccess(addr_in, len);
  if (!GuestCopyOut_nid_no_patch(addr_out, &addr_in, sizeof(addr_in))) return SCE_KERNEL_ERROR_EFAULT;
  void* reserved = addr_in;
  const int ret = Guarded([&] { return DoReserveVirtual(&reserved, len, flags, alignment); });

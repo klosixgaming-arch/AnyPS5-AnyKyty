@@ -55,6 +55,9 @@ void DirectMemoryRetypeLocked(const std::unique_lock<std::mutex>& pool, int64_t 
 void DirectMemoryPauseBeforeRetypeForTest(void (*pause)());
 int DirectMemoryLargestFree(int64_t searchStart, int64_t searchEnd, size_t alignment, int64_t* startOut, size_t* sizeOut);
 size_t DirectMemoryFreeRun(uint64_t offset, uint64_t limit);
+void RequireMapperAccess(const void* addr, size_t len);
+bool ValidFixedTarget(const void* addr, size_t len);
+bool MapperOnlyTarget(const void* addr, size_t len);
 void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int prot);
 bool FixedReserveValid(const void* addr, size_t len, size_t alignment);
 void RequireProtectTarget(const void* addr, size_t len, int prot);

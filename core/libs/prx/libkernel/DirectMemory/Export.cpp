@@ -151,7 +151,7 @@ bool CopyMappedName(const char* name, std::string& copy) {
 int NameVirtualRange(const void* addr, uint64_t len, std::string name) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
  if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
- GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
+ RequireMapperAccess(addr, len);
  std::lock_guard lock(g_rangeNameLock);
  EraseRangeNames(start, start + len);
  g_rangeNames.emplace(start, NamedRange{start + len, std::move(name)});
@@ -521,7 +521,7 @@ int APS5_VABI sceKernelReleaseFlexibleMemory(void* addr, size_t len) {
  if (start == 0 || (start & (PS5_PAGE_SIZE - 1)) != 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || len > std::numeric_limits<uintptr_t>::max() - start)
   return SCE_KERNEL_ERROR_EINVAL;
  if (len == 0) return 0;
- GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
+ RequireMapperAccess(addr, len);
  _releaseFlexible(start, len);
  return 0;
 }
@@ -757,7 +757,7 @@ int APS5_VABI sceKernelSetVirtualRangeName(const void* addr, uint64_t len, const
 int APS5_VABI sceKernelClearVirtualRangeName(const void* addr, uint64_t len) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
  if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
- GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
+ RequireMapperAccess(addr, len);
  std::lock_guard lock(g_rangeNameLock);
  EraseRangeNames(start, start + len);
  return 0;
@@ -1131,7 +1131,7 @@ int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length) {
     std::uintptr_t end = 0;
     if (!PageRange(address, length, start, end)) return SCE_KERNEL_ERROR_EINVAL;
     if (start == end) return 0;
-    GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<void*>(start), end - start);
+    RequireMapperAccess(reinterpret_cast<void*>(start), end - start);
     return LockHostPages(start, end);
 }
 
@@ -1140,7 +1140,7 @@ int APS5_VABI sceKernelMunlock_nid_postfix(void* address, std::uint64_t length) 
     std::uintptr_t end = 0;
     if (!PageRange(address, length, start, end)) return SCE_KERNEL_ERROR_EINVAL;
     if (start == end) return 0;
-    GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<void*>(start), end - start);
+    RequireMapperAccess(reinterpret_cast<void*>(start), end - start);
     return UnlockHostPages(start, end);
 }
 
