@@ -2264,6 +2264,14 @@ bool MapperOnlyTarget(const void* addr, size_t len) {
     return !KytyMapAdmissionActive() && GuestArena::GuestArenaMapperOnly_nid_no_patch(addr, len);
 }
 
+bool DirectMemoryViewEnabled() {
+#if defined(ANYPS5_KYTY)
+    return View().enabled.load(std::memory_order_acquire);
+#else
+    return false;
+#endif
+}
+
 void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int prot) {
     constexpr int GuestMapNoOverwrite = 0x80;
     constexpr int GuestMapNoCoalesce = 0x400000;
