@@ -535,6 +535,25 @@ if(BUILD_TESTING)
         add_test(NAME audit_dump COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_audit_dump.py)
         set_tests_properties(audit_dump PROPERTIES TIMEOUT 30)
+        add_test(NAME investigate_runs COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_investigate.py)
+        add_test(NAME performance_csv COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_csv.py)
+        set_tests_properties(performance_csv PROPERTIES TIMEOUT 20)
+        set(diagnostics_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diagnostics.py")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${diagnostics_test_source}")
+        file(STRINGS "${diagnostics_test_source}" diagnostics_cases REGEX "^    def test_")
+        foreach(test_case IN LISTS diagnostics_cases)
+            string(REGEX MATCH "test_[a-z0-9_]+" case_name "${test_case}")
+            add_test(NAME diagnostics_${case_name} COMMAND ${Python3_EXECUTABLE}
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diagnostics.py" DiagnosticsTests.${case_name})
+        endforeach()
+        add_test(NAME trace_intervals_csv COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_trace_intervals_csv.py)
+        set_tests_properties(trace_intervals_csv PROPERTIES TIMEOUT 20)
+        add_test(NAME trace_timeline COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_trace_timeline.py)
+        set_tests_properties(trace_timeline PROPERTIES TIMEOUT 60)
         add_test(NAME forced_include_paths COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_forced_include_paths.py
             --cmake "${CMAKE_COMMAND}" --compiler "${CMAKE_CXX_COMPILER}"

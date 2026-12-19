@@ -21,7 +21,7 @@ SUMMARY = {
     "top_phases_ms_per_frame": {"Driver.Packet": 12.0, "Driver.Present": 2.0},
     "trace_dropped": False, "trace": "aps5-trace-abc123-7.json.gz",
 }
-TEMPLATE = ("- [ ] Unblocks: <!-- title ID and Game bring-up discussion, e.g. TEST99004 #3232, or none -->\n"
+TEMPLATE = ("- [ ] Unblocks: <!-- title ID and Game bring-up discussion, e.g. PPSA01325 #3232, or none -->\n"
             "- [ ] Depends on: none\n")
 
 
@@ -105,12 +105,12 @@ class LabelPlanJsonTests(unittest.TestCase):
 
     def test_unblocks_plan_only_reads_standalone_fields(self):
         bodies = (
-            ("This describes Unblocks: TEST99004 #3232", []),
-            ("NotAnUnblocks: TEST99004 #3232", []),
-            ("> Unblocks: TEST99004 #3232", []),
-            ("    Unblocks: TEST99004 #3232", []),
-            ("Details\r\nUnblocks: TEST99004 #3232", [pr_labels.UNBLOCKS_LABEL]),
-            ("- Unblocks: TEST99004 #3232", [pr_labels.UNBLOCKS_LABEL]),
+            ("This describes Unblocks: PPSA01325 #3232", []),
+            ("NotAnUnblocks: PPSA01325 #3232", []),
+            ("> Unblocks: PPSA01325 #3232", []),
+            ("    Unblocks: PPSA01325 #3232", []),
+            ("Details\r\nUnblocks: PPSA01325 #3232", [pr_labels.UNBLOCKS_LABEL]),
+            ("- Unblocks: PPSA01325 #3232", [pr_labels.UNBLOCKS_LABEL]),
         )
         for body, add in bodies:
             with self.subTest(body=body):
@@ -123,7 +123,7 @@ class LabelPlanJsonTests(unittest.TestCase):
                 api.assert_called_once_with("api", "repos/test/repo/pulls/7")
 
     def test_plan_rows_match_the_text_plan(self):
-        body = "Unblocks: TEST99004"
+        body = "Unblocks: PPSA01325"
         records = [
             {"number": 11, "title": "fix(core): x", "body": "", "labels": [{"name": n} for n in ("perf numbers missing", "unblocks title", "perf", "bug")], "state": "open"},
             {"number": 12, "title": "perf(core): x", "body": body, "labels": [], "state": "open"},
@@ -187,17 +187,17 @@ class TitleIdTests(unittest.TestCase):
     def test_forms(self):
         cases = [
             (TEMPLATE, set()),
-            ("- [x] Unblocks: TEST99004 #3232\n", {"TEST99004"}),
-            ("- [ ] Unblocks: **TEST99004 #3232, TEST99001 #1**", {"TEST99004", "TEST99001"}),
-            ("- [ ] Unblocks: none\nSeen on TEST99004.\n", set()),
-            ("- [x] Unblocks: none by itself; foundation for TEST99007 in #6570\n", set()),
-            ("- [x] Unblocks: None (TEST99005 #5146 is already in game; this is a speedup)\n", set()),
-            ("- [x] Unblocks: TEST99004 #3232 (none of the others)\n", {"TEST99004"}),
-            ("- [ ] Unblocks:\n  - TEST99004 #3232\n  - TEST99002\n- [ ] Depends on: none\n", {"TEST99004", "TEST99002"}),
-            ("- [ ] Unblocks:\n- [ ] Depends on: TEST99004\n", set()),
-            ("- [ ] Unblocks: <!-- TEST99004 -->\n", set()),
-            ("- [x] Unblocks: TEST99004_00 #3232\n", {"TEST99004"}),
-            ("- [x] Unblocks: TEST990040, XTEST99004\n", set()),
+            ("- [x] Unblocks: PPSA01325 #3232\n", {"PPSA01325"}),
+            ("- [ ] Unblocks: **PPSA01325 #3232, CUSA12345 #1**", {"PPSA01325", "CUSA12345"}),
+            ("- [ ] Unblocks: none\nSeen on PPSA01325.\n", set()),
+            ("- [x] Unblocks: none by itself; foundation for PPSA27836 in #6570\n", set()),
+            ("- [x] Unblocks: None (PPSA03912 #5146 is already in game; this is a speedup)\n", set()),
+            ("- [x] Unblocks: PPSA01325 #3232 (none of the others)\n", {"PPSA01325"}),
+            ("- [ ] Unblocks:\n  - PPSA01325 #3232\n  - PPSA00001\n- [ ] Depends on: none\n", {"PPSA01325", "PPSA00001"}),
+            ("- [ ] Unblocks:\n- [ ] Depends on: PPSA01325\n", set()),
+            ("- [ ] Unblocks: <!-- PPSA01325 -->\n", set()),
+            ("- [x] Unblocks: PPSA01325_00 #3232\n", {"PPSA01325"}),
+            ("- [x] Unblocks: PPSA013250, XPPSA01325\n", set()),
             ("", set()),
         ]
         for body, expected in cases:
@@ -205,36 +205,36 @@ class TitleIdTests(unittest.TestCase):
                 self.assertEqual(pr_labels.title_ids(body), expected)
 
     def test_checklist_unblocks_wins_over_an_earlier_prose_line(self):
-        body = "### Tested\nUnblocks: none in this change.\n### Checklist\n- [x] Unblocks: TEST99004 #3232\n"
-        self.assertEqual(pr_labels.title_ids(body), {"TEST99004"})
+        body = "### Tested\nUnblocks: none in this change.\n### Checklist\n- [x] Unblocks: PPSA01325 #3232\n"
+        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
 
     def test_examples_in_fenced_blocks_cannot_add_or_hide_unblocks(self):
         cases = [
-            ("```markdown\n- [x] Unblocks: TEST99004 #3232\n```\n- [x] Unblocks: none\n", set()),
-            ("~~~text\n- [x] Unblocks: none\n~~~\n- [x] Unblocks: TEST99004 #3232\n", {"TEST99004"}),
-            ("  ````text\r\n```\r\nUnblocks: TEST99002\r\n~~~~\r\n  `````\r\nUnblocks: TEST99004",
-             {"TEST99004"}),
-            ("~~~text\n~~~ not a closer\nUnblocks: TEST99002\n~~~  \t\nUnblocks: TEST99004", {"TEST99004"}),
-            ("~~~text\nUnblocks: TEST99004 #3232", set()),
-            ("- [x] Unblocks: none\n```text\nUnblocks: TEST99004\n```\n", set()),
+            ("```markdown\n- [x] Unblocks: PPSA01325 #3232\n```\n- [x] Unblocks: none\n", set()),
+            ("~~~text\n- [x] Unblocks: none\n~~~\n- [x] Unblocks: PPSA01325 #3232\n", {"PPSA01325"}),
+            ("  ````text\r\n```\r\nUnblocks: PPSA00001\r\n~~~~\r\n  `````\r\nUnblocks: PPSA01325",
+             {"PPSA01325"}),
+            ("~~~text\n~~~ not a closer\nUnblocks: PPSA00001\n~~~  \t\nUnblocks: PPSA01325", {"PPSA01325"}),
+            ("~~~text\nUnblocks: PPSA01325 #3232", set()),
+            ("- [x] Unblocks: none\n```text\nUnblocks: PPSA01325\n```\n", set()),
         ]
         for body, expected in cases:
             with self.subTest(body=body):
                 self.assertEqual(pr_labels.title_ids(body), expected)
 
     def test_fenced_example_does_not_join_checklist_bullets_across_it(self):
-        body = "- [x] Unblocks: TEST99004\n```\n- TEST99002\n```\n- TEST99003\n"
-        self.assertEqual(pr_labels.title_ids(body), {"TEST99004"})
+        body = "- [x] Unblocks: PPSA01325\n```\n- PPSA00001\n```\n- PPSA00002\n"
+        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
 
     def test_commented_and_escaped_fences_do_not_hide_prose(self):
-        body = "<!--\n```markdown\n-->\n\\```markdown\nUnblocks: TEST99004"
-        self.assertEqual(pr_labels.title_ids(body), {"TEST99004"})
+        body = "<!--\n```markdown\n-->\n\\```markdown\nUnblocks: PPSA01325"
+        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
 
     def test_checklist_continuation_bullets_are_read(self):
         cases = [
-            ("- [x] Unblocks: titles below\n  - TEST99004 #3232\n- [x] Depends on: none\n", {"TEST99004"}),
-            ("- [x] Unblocks: TEST99004 #3232\n  - TEST99006 #4000\n- [x] GPUs tested: n/a\n", {"TEST99004", "TEST99006"}),
-            ("Unblocks: none in this change.\n### Checklist\n- [x] Unblocks:\n  - TEST99004 #3232\n", {"TEST99004"}),
+            ("- [x] Unblocks: titles below\n  - PPSA01325 #3232\n- [x] Depends on: none\n", {"PPSA01325"}),
+            ("- [x] Unblocks: PPSA01325 #3232\n  - PPSA04609 #4000\n- [x] GPUs tested: n/a\n", {"PPSA01325", "PPSA04609"}),
+            ("Unblocks: none in this change.\n### Checklist\n- [x] Unblocks:\n  - PPSA01325 #3232\n", {"PPSA01325"}),
         ]
         for body, expected in cases:
             with self.subTest(body=body):
@@ -261,7 +261,7 @@ class NumbersTests(unittest.TestCase):
             ("os", "other OS"),
             ("resolution", "2560x1440"),
             ("cpu", "other CPU"),
-            ("title_id", "TEST99002"),
+            ("title_id", "PPSA00001"),
             ("window", {"spec": "frames 601:4", "first_present": 601, "ms": 80.0}),
             ("env", {"APS5_TRACE_FRAMES": "601:4"}),
         )
@@ -277,7 +277,7 @@ class NumbersTests(unittest.TestCase):
     def test_matching_context_from_distinct_commits_still_counts(self):
         first = json.loads(summary("a"))
         second = json.loads(summary("b"))
-        first["title_id"] = second["title_id"] = "TEST99002"
+        first["title_id"] = second["title_id"] = "PPSA00001"
         first["cpu"] = second["cpu"] = "CPU"
         body = json.dumps(first) + "\n" + json.dumps(second)
         self.assertTrue(pr_labels.has_numbers(body))
@@ -361,7 +361,7 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(pr_labels.labels_for(pr("perf: x", TEMPLATE)), ({"perf", "perf numbers missing"}, set()))
         both = TEMPLATE + summary("a") + "\n" + summary("b")
         self.assertEqual(pr_labels.labels_for(pr("perf: x", both, ["perf", "perf numbers missing"])), (set(), {"perf numbers missing"}))
-        self.assertEqual(pr_labels.labels_for(pr("fix: x", "Unblocks: TEST99004", ["perf", "other"])), ({"unblocks title"}, {"perf"}))
+        self.assertEqual(pr_labels.labels_for(pr("fix: x", "Unblocks: PPSA01325", ["perf", "other"])), ({"unblocks title"}, {"perf"}))
         self.assertEqual(pr_labels.labels_for(pr("fix: x", "Unblocks: none", ["unblocks title", "other"])), (set(), {"unblocks title"}))
 
 
@@ -633,25 +633,102 @@ class DefaultBaseBranchTests(unittest.TestCase):
             return "[]"
 
         output = io.StringIO()
-        with patch.object(pr_labels, "repository", return_value="simnJS/AnyPS5"), \
+        with patch.object(pr_labels, "repository", return_value="example/repo"), \
                 patch.object(pr_labels, "gh", side_effect=fake_gh), \
                 contextlib.redirect_stdout(output):
-            self.assertEqual(pr_labels.main(["--all", "--base", "AnyKyty", "--dry-run", "--json"]), 0)
-        self.assertEqual(calls, [("api", "--paginate", "repos/simnJS/AnyPS5/pulls?state=open&base=AnyKyty&per_page=100")])
+            self.assertEqual(pr_labels.main(["--all", "--base", "release", "--dry-run", "--json"]), 0)
+        self.assertEqual(calls, [("api", "--paginate", "repos/example/repo/pulls?state=open&base=release&per_page=100")])
 
     def test_default_base_branch_uses_env_or_remote_head(self):
-        with patch.dict(pr_labels.os.environ, {"PR_LABELS_BASE": "refs/heads/AnyKyty"}, clear=False):
-            self.assertEqual(pr_labels.default_base_branch(), "AnyKyty")
-        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF", "GITHUB_REF_NAME")}
+        with patch.dict(pr_labels.os.environ, {"PR_LABELS_BASE": "refs/heads/release"}, clear=False):
+            self.assertEqual(pr_labels.default_base_branch(), "release")
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
         with patch.dict(pr_labels.os.environ, clean_env, clear=True):
-            with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 0, stdout="refs/remotes/origin/AnyKyty\n", stderr="")):
-                self.assertEqual(pr_labels.default_base_branch(), "AnyKyty")
+            with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 0, stdout="refs/remotes/origin/release\n", stderr="")):
+                self.assertEqual(pr_labels.default_base_branch(), "release")
 
     def test_default_base_branch_falls_back_to_main(self):
-        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF", "GITHUB_REF_NAME")}
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
         with patch.dict(pr_labels.os.environ, clean_env, clear=True):
             with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 1, stdout="", stderr="")):
                 self.assertEqual(pr_labels.default_base_branch(), "main")
+            with patch.object(pr_labels.subprocess, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(pr_labels.default_base_branch(), "main")
+
+    def test_default_base_branch_matches_target_repository_remote(self):
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["git", "remote"] and len(cmd) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="origin\nupstream\n", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                urls = {
+                    "origin": "https://github.com/owner/fork.git\n",
+                    "upstream": "git@github.com:other/repo.git\n",
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=urls[cmd[3]], stderr="")
+            if cmd[:3] == ["git", "ls-remote", "--symref"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            if cmd[:3] == ["git", "symbolic-ref", "--quiet"]:
+                refs = {
+                    "refs/remotes/origin/HEAD": "refs/remotes/origin/main\n",
+                    "refs/remotes/upstream/HEAD": "refs/remotes/upstream/release\n",
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=refs[cmd[3]], stderr="")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True), \
+                patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(pr_labels.default_base_branch("owner/fork"), "main")
+            self.assertEqual(pr_labels.default_base_branch("other/repo"), "release")
+            self.assertEqual(pr_labels.default_base_branch("unmatched/repo"), "main")
+
+    def test_default_base_branch_prefers_advertised_remote_head_and_handles_missing_git(self):
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["git", "remote"] and len(cmd) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="origin\n", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ssh://git@github.com:22/owner/fork.git\n", stderr="")
+            if cmd[:3] == ["git", "ls-remote", "--symref"]:
+                self.assertEqual(kwargs.get("timeout"), pr_labels.REMOTE_HEAD_TIMEOUT)
+                return subprocess.CompletedProcess(cmd, 0, stdout="ref: refs/heads/trunk\tHEAD\nabcd\tHEAD\n", stderr="")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        def timeout_run(cmd, **_kwargs):
+            if cmd[:2] == ["git", "remote"] and len(cmd) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="origin\n", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ssh://git@github.com:22/owner/fork.git\n", stderr="")
+            if cmd[:3] == ["git", "ls-remote", "--symref"]:
+                raise subprocess.TimeoutExpired(cmd, pr_labels.REMOTE_HEAD_TIMEOUT)
+            if cmd[:3] == ["git", "symbolic-ref", "--quiet"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="refs/remotes/origin/cached\n", stderr="")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True):
+            with patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(pr_labels.default_base_branch("owner/fork"), "trunk")
+            with patch.object(pr_labels.subprocess, "run", side_effect=timeout_run):
+                self.assertEqual(pr_labels.default_base_branch("owner/fork"), "cached")
+            with patch.object(pr_labels.subprocess, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(pr_labels.default_base_branch("owner/fork"), "main")
+
+    def test_advertised_remote_head_uses_file_backed_stdout_without_pipes(self):
+        def fake_run(cmd, **kwargs):
+            self.assertNotIn("capture_output", kwargs)
+            self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertIs(kwargs.get("stderr"), subprocess.DEVNULL)
+            stdout_file = kwargs.get("stdout")
+            self.assertIsNotNone(stdout_file)
+            self.assertNotEqual(stdout_file, subprocess.PIPE)
+            stdout_file.fileno()
+            stdout_file.write(b"ref: refs/heads/release\tHEAD\n1234\tHEAD\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout=None, stderr=None)
+
+        with patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(pr_labels._advertised_remote_head_branch("origin"), "release")
 
 
 if __name__ == "__main__":
