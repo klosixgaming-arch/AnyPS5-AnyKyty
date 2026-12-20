@@ -80,6 +80,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::vector<Codegen::TrampolineSite> trampolines;
     std::optional<std::vector<Domain::CodeRange>> dataTables;
     std::vector<Domain::CodeRange> tables;
+    std::vector<Domain::CodeRange> trailingData;
     {
         Relinker::ElfReader reader(std::move(sourceBytes));
         const auto segments = reader.ReadProgramHeaders();
@@ -98,9 +99,10 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         }
         tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
         if (options.ToIntel) dataTables = tables;
+        trailingData = Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
         auto loweredData = tables;
         if (options.ToIntel)
-            for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
+            for (const auto& range : trailingData) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;
         if (sceImage)
             for (const auto& function : functions)
@@ -153,7 +155,9 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::size_t redZoneLeft = 0;
     if (options.FrameRedZone) {
         const auto headers = Relinker::ElfReader(sourceBytes).ReadProgramHeaders();
-        auto framing = Relinker::FrameRedZoneImage(sourceBytes, headers, result.DynamicSection.RelaData, trampolines, "Red-zone framing", [&](std::string_view text) { inputProgress.Message(text); }, tables);
+        auto framingData = tables;
+        for (const auto& range : trailingData) framingData.push_back(range);
+        auto framing = Relinker::FrameRedZoneImage(sourceBytes, headers, result.DynamicSection.RelaData, trampolines, "Red-zone framing", [&](std::string_view text) { inputProgress.Message(text); }, framingData);
         if (!framing.HasBounds) inputProgress.Message("Red-zone framing: the executable has no .eh_frame function bounds; all its functions come from splitting\n");
         redZoneRanges = Relinker::RedZoneRvaRanges(sourceBytes, headers, framing);
         redZoneLeft = framing.Skipped + framing.Unexamined;

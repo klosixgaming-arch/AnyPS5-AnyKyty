@@ -342,7 +342,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (candidate != found->second.end()) declaredProvider = &*candidate;
         }
         if (needed != 1 && declaredProvider == nullptr) rejectSharedImport(base, Io::Utf8Path(inputPath));
-        if (windows && (dynamic.DynSymData[offset + 4] & 15) == 6 && executableReferences[offset / 24]) {
+        if ((windows || macos) && (dynamic.DynSymData[offset + 4] & 15) == 6 && executableReferences[offset / 24]) {
             const auto& library = executableModules[offset / 24];
             const auto guest = library.empty() ? guestNames.end() : findGuest(library);
             const GuestExport* provider = nullptr;
@@ -353,7 +353,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                     provider = &candidate;
                 }
             }
-            if (provider == nullptr) throw Domain::RelinkerException("Windows executable TLS import requires a guest TLS export: " + name);
+            if (provider == nullptr) throw Domain::RelinkerException(std::string(windows ? "Windows" : "macOS") + " executable TLS import requires a guest TLS export: " + name);
             if (provider->Type != 6) throw Domain::RelinkerException("Guest import/export type mismatch: " + name);
             dynamic.GuestTlsImportSymbols.insert(offset / 24);
         }
@@ -641,9 +641,10 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const bool hasEhFrame = sceImage || std::any_of(image.Headers.begin(), image.Headers.end(), [](const Domain::ProgramHeader& header) { return header.Type == 0x6474e550; });
         const auto unwindFunctions = hasEhFrame ? UnusedNidFilter::ReadExceptionFunctions(image.Bytes, image.Headers, {}, {}) : std::vector<UnusedNidFilter::StrictCodeRegion>{};
         const auto dataTables = DataTableRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size());
+        const auto trailingData = SceTrailingDataRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size());
         auto loweredData = dataTables;
         if (toIntel)
-            for (const auto& range : SceTrailingDataRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size())) loweredData.push_back(range);
+            for (const auto& range : trailingData) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;
         if (sceImage)
             for (const auto& function : unwindFunctions)
@@ -746,7 +747,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         std::optional<std::vector<RedZoneRvaRange>> redZoneRanges;
         if (frameRedZone) {
             const auto prefix = "Red-zone framing (" + Io::Utf8Path(image.SourcePath.filename()) + ")";
-            auto framing = FrameRedZoneImage(image.Bytes, image.Headers, image.Dynamic.RelaData, image.Trampolines, prefix, [&](std::string_view text) { progress.Message(text); }, dataTables);
+            auto framingData = dataTables;
+            for (const auto& range : trailingData) framingData.push_back(range);
+            auto framing = FrameRedZoneImage(image.Bytes, image.Headers, image.Dynamic.RelaData, image.Trampolines, prefix, [&](std::string_view text) { progress.Message(text); }, framingData);
             if (!framing.HasBounds) {
                 ++redZoneUnbounded;
                 progress.Message(prefix + ": no .eh_frame function bounds; all its functions come from splitting\n");

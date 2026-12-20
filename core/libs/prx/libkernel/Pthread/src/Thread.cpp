@@ -1170,7 +1170,7 @@ void ThreadCancel::BeginWait(TimedWait::Condition* condition) {
     if (!state.current) return;
     std::lock_guard lock(state.current->cancelLock);
     state.current->cancelWait = condition;
-    state.current->cancelWaitExiting = condition && state.exiting;
+    state.current->cancelWaitExiting = condition && (state.exiting || state.cancelState != GUEST_CANCEL_ENABLE);
 }
 
 void ThreadCancel::EndWait() {
