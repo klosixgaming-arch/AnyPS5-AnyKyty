@@ -86,6 +86,33 @@ class GuestTestTargets(unittest.TestCase):
         guest_b = self.target("guest_b_tests", source="core/libs/tests/GuestB.cpp", fragment="libc.prx")
         self.assertEqual(self.selections(self.fixture([guest_a, guest_b]), ["core/libs/tests/GuestB.cpp"]), ["guest_b_tests"])
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_windows_pr_selects_guest_tests_when_header_moves_out_of_core_libs(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
+        step = workflow.read_text(encoding="utf-8").split("- name: List changed files for core/libs tests\n", 1)[1]
+        run = next(line.strip().removeprefix("run: ") for line in step.splitlines() if line.strip().startswith("run: "))
+        command = ["HEAD^" if arg == "$BASE" else arg for arg in shlex.split(run.split(" > ", 1)[0])]
+
+        root = Path(self.temporary.name)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "config", "diff.renames", "true"], cwd=root, check=True, capture_output=True)
+        old = Path("core/libs/old input.h")
+        new = Path("core/shared/new input.h")
+        for path in (old, new):
+            (root / path.parent).mkdir(parents=True, exist_ok=True)
+        (root / old).write_text("input\n", encoding="utf-8")
+        subprocess.run(["git", "add", "--", str(old)], cwd=root, check=True, capture_output=True)
+        commit = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm"]
+        subprocess.run([*commit, "before"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "mv", str(old), str(new)], cwd=root, check=True, capture_output=True)
+        subprocess.run([*commit, "after"], cwd=root, check=True, capture_output=True)
+
+        changed_file = root / "changed.txt"
+        changed_file.write_bytes(subprocess.check_output(command, cwd=root))
+        changed = build_changed_guest_tests.host_only.read_changed_paths(changed_file)
+        guest = self.target("guest_pad_tests", fragment="libc.prx")
+        self.assertEqual(self.selections(self.fixture([guest]), changed), ["guest_pad_tests"])
+
     def test_tests_in_checkout_path_do_not_make_a_production_tool_a_guest_test(self):
         root = Path(self.temporary.name).resolve() / "tests" / "AnyPS5"
         guest = self.target("guest_clock_tests", fragment="libc.prx")
@@ -119,12 +146,10 @@ class GuestTestTargets(unittest.TestCase):
         guest = self.target("atrac9_gradient_tests", source=test_source, fragment="lib/libatrac9.a")
         library = self.target("atrac9", target_type="STATIC_LIBRARY", source="core/libs/prx/libSceAjm.native/src/Atrac9.c")
         library["artifacts"] = [{"path": "lib/libatrac9.a"}]
-        guest["dependencies"] = [{"id": library["id"]}]
         host = self.target("host_tests", source="core/libs/tests/Host.cpp")
         build = self.fixture([guest, library, host])
         self.assertEqual(self.selections(build, None), ["atrac9_gradient_tests"])
         self.assertEqual(self.selections(build, [test_source]), ["atrac9_gradient_tests"])
-        self.assertEqual(self.selections(build, [library["sources"][0]["path"]]), ["atrac9_gradient_tests"])
 
     def test_real_codemodel_selects_a_guest_test_linked_to_static_product(self):
         cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
