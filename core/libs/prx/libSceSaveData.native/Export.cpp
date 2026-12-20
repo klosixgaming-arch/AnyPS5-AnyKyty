@@ -2896,7 +2896,7 @@ int APS5_VABI sceSaveDataIsDeletingUsbDb(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataIsMounted(std::int32_t, std::uint32_t* result) {
+int APS5_VABI sceSaveDataIsMounted(std::int32_t /*unknown*/, std::uint32_t* result) {
     if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
     if (result == nullptr) NotImplemented_nid_no_patch(__func__);
     std::uint32_t value;
