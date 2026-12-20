@@ -1206,20 +1206,35 @@ static void ReleaseLibContextArena(LibContextState* state) {
     }
 }
 
+static bool LibContextOwnsObject(const LibContextState* state, const void* object) {
+    if (state == nullptr || state->destroyed || state->mspace == nullptr || state->mapping == nullptr || state->mappingSize == 0 || object == nullptr) return false;
+    const auto base = reinterpret_cast<std::uintptr_t>(state->mapping);
+    const auto address = reinterpret_cast<std::uintptr_t>(object);
+    return address >= base && address - base < state->mappingSize;
+}
+
 static LibContextState* FindLibContextLocked(void* libContext) {
     if (libContext == nullptr) return nullptr;
     void* stored = nullptr;
-    std::memcpy(&stored, libContext, sizeof(stored));
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&stored, libContext, sizeof(stored));
+    errno = savedErrno;
+    LibContextState* terminatedMatch = nullptr;
     for (LibContextState* state : g_libContextStates) {
-        if (state->magic != LibContextMagic || state->context != libContext) continue;
-        if (state->terminated || state == stored) return state;
+        if (state->magic != LibContextMagic || state->destroyed || state->context != libContext) continue;
+        if (!state->terminated) {
+            if (copied && state == stored) return state;
+        } else if (terminatedMatch == nullptr) {
+            terminatedMatch = state;
+        }
     }
-    return nullptr;
+    return terminatedMatch;
 }
 
 static LibContextState* AcquireLibContextLocked(void* libContext) {
     LibContextState* state = FindLibContextLocked(libContext);
-    if (state != nullptr) ++state->operations;
+    if (state == nullptr || state->destroyed || state->mspace == nullptr) return nullptr;
+    ++state->operations;
     return state;
 }
 
@@ -1231,9 +1246,25 @@ static LibContextState* AcquireLibContext(void* libContext) {
 static LibContextState* AcquireWritableLibContext(void* libContext) {
     std::lock_guard<std::mutex> lock(g_libContextGuard);
     LibContextState* state = FindLibContextLocked(libContext);
-    if (state == nullptr || state->terminated || state->destroyed) return nullptr;
+    if (state == nullptr || state->terminated || state->destroyed || state->mspace == nullptr) return nullptr;
     ++state->operations;
     return state;
+}
+
+static LibContextState* AcquireDeallocateLibContext(void* libContext, const void* object) {
+    std::lock_guard<std::mutex> lock(g_libContextGuard);
+    LibContextState* state = FindLibContextLocked(libContext);
+    if (LibContextOwnsObject(state, object)) {
+        ++state->operations;
+        return state;
+    }
+    for (LibContextState* candidate : g_libContextStates) {
+        if (candidate->magic == LibContextMagic && LibContextOwnsObject(candidate, object)) {
+            ++candidate->operations;
+            return candidate;
+        }
+    }
+    return nullptr;
 }
 
 static void ReleaseLibContext(LibContextState* state) {
@@ -1245,6 +1276,13 @@ static void ReleaseLibContext(LibContextState* state) {
         g_libContextDestroyed.notify_all();
     }
 }
+
+struct LibContextOperationGuard {
+    LibContextState* state;
+    ~LibContextOperationGuard() {
+        if (state != nullptr) ReleaseLibContext(state);
+    }
+};
 
 static void DetachLibContextLocked(LibContextState* state) {
     for (auto it = g_libContextStates.begin(); it != g_libContextStates.end(); ++it) {
@@ -1259,18 +1297,16 @@ static void* LibContextAllocate(void* libContext, const std::size_t size) {
     if (libContext == nullptr) return std::malloc(size);
     LibContextState* state = AcquireWritableLibContext(libContext);
     if (state == nullptr) throw std::runtime_error("libSceNpCppWebApi allocates through an uninitialized or terminated LibContext");
-    void* block = sceLibcMspaceMalloc_nid_postfix(state->mspace, size);
-    ReleaseLibContext(state);
-    return block;
+    const LibContextOperationGuard guard{state};
+    return sceLibcMspaceMalloc_nid_postfix(state->mspace, size);
 }
 
 static void* LibContextReallocate(void* libContext, void* object, const std::size_t size) {
     if (libContext == nullptr) return std::realloc(object, size);
     LibContextState* state = AcquireWritableLibContext(libContext);
     if (state == nullptr) throw std::runtime_error("libSceNpCppWebApi reallocates through an uninitialized or terminated LibContext");
-    void* block = sceLibcMspaceRealloc_nid_postfix(state->mspace, object, size);
-    ReleaseLibContext(state);
-    return block;
+    const LibContextOperationGuard guard{state};
+    return sceLibcMspaceRealloc_nid_postfix(state->mspace, object, size);
 }
 
 static void LibContextDeallocate(void* libContext, void* object) {
@@ -1279,10 +1315,10 @@ static void LibContextDeallocate(void* libContext, void* object) {
         std::free(object);
         return;
     }
-    LibContextState* state = AcquireLibContext(libContext);
+    LibContextState* state = AcquireDeallocateLibContext(libContext, object);
     if (state == nullptr) return;
+    const LibContextOperationGuard guard{state};
     sceLibcMspaceFree_nid_postfix(state->mspace, object);
-    ReleaseLibContext(state);
 }
 
 static void* AllocateContextOrHost(void* libContext, const std::size_t size) {

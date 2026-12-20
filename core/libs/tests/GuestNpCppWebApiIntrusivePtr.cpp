@@ -768,6 +768,7 @@ static void TestObjectsOutlivingContext() {
     Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
     auto* reused = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));
     Require(reused != nullptr);
+    NpCppWebApiContextDeallocate(&context, body);
     NpCppWebApiContextDeallocate(&context, reused);
     Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
 }
