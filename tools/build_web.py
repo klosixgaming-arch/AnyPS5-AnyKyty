@@ -18,14 +18,6 @@ from package_release import WEB_FILES
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_EXPANDED_BYTES = 512 * 1024 * 1024
-DEFAULT_REPOSITORY = "boykopovar/AnyPS5"
-
-
-def validate_repository(repository=None):
-    repo = (repository if repository is not None else os.environ.get("ANYPS5_RELEASE_REPOSITORY", "")).strip() or DEFAULT_REPOSITORY
-    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo) or ".." in repo:
-        raise ValueError(f"Invalid repository: {repo}")
-    return repo
 
 
 def release_web_files(revision):
@@ -138,10 +130,9 @@ def load_release(response):
         raise ValueError(f"Invalid release metadata: {error}") from error
 
 
-def publish_libraries(output, release=None, repository=None):
+def publish_libraries(output, release=None):
     if release is None:
-        repo = validate_repository(repository)
-        with request(f"https://api.github.com/repos/{repo}/releases/latest") as response:
+        with request("https://api.github.com/repos/boykopovar/AnyPS5/releases/latest") as response:
             release = load_release(response)
     release = release_metadata(release)
     tag = release["tag_name"]
@@ -227,9 +218,8 @@ def rename(source, target):
             time.sleep(0.05)
 
 
-def publish_release(output, repository=None):
-    repo = validate_repository(repository)
-    with request(f"https://api.github.com/repos/{repo}/releases/latest") as response:
+def publish_release(output):
+    with request("https://api.github.com/repos/boykopovar/AnyPS5/releases/latest") as response:
         release = load_release(response)
     release = release_metadata(release)
     tag = release["tag_name"]
@@ -316,13 +306,11 @@ def main(argv=None):
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--release", "--libraries", dest="release", action="store_true",
                         help="Download the matching converter and libraries from the latest release")
-    parser.add_argument("--repo", default=None,
-                        help="GitHub owner/repo for --release (default: ANYPS5_RELEASE_REPOSITORY or boykopovar/AnyPS5)")
     args = parser.parse_args(argv)
     output = Path(os.path.realpath(args.build)) / "web"
     try:
         if args.release:
-            publish_release(output, repository=args.repo)
+            publish_release(output)
             print(output)
             return 0
         for name in ("relinker_wasm.mjs", "relinker_wasm.wasm"):

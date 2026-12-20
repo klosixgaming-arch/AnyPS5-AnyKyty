@@ -22,7 +22,7 @@ class CaptureFixture(unittest.TestCase):
             "commit": "native123", "dirty": False,
             "env": {"APS5_TRACE_FRAMES": "3:2", "APS5_TRACE_DIR": "<path>", "APS5_DRAW_PIPELINE": "1"},
             "gpu": "GPU", "driver": "Driver", "os": "OS", "resolution": "1920x1080",
-            "title_id": "TEST99001", "title": "Fixture", "content_version": "01.000.000",
+            "title_id": "PPSA00001", "title": "Fixture", "content_version": "01.000.000",
             "window": {"spec": "frames 3:2", "first_present": 3, "ms": 40.0}, "presents": 2,
             "frame_ms": {"p50": 20.0, "p90": 20.0, "p99": 20.0, "max": 20.0},
             "gpu_busy_ms_per_present": 5.0, "worker_busy_pct": {}, "phase_totals_ms": {},
@@ -54,7 +54,7 @@ class CaptureFixture(unittest.TestCase):
         self.trace_path.write_bytes(raw)
         return raw
 
-    def capture_fixture(self, kind="frames", window=(3, 2), title_id="TEST99001", content_version="01.000.000", metadata_only=False):
+    def capture_fixture(self, kind="frames", window=(3, 2), title_id="PPSA00001", content_version="01.000.000", metadata_only=False):
         return performance_capture.inspect_capture(self.directory, kind, window, title_id, content_version, metadata_only)
 
 
@@ -178,7 +178,7 @@ class CompletedCapture(CaptureFixture):
             self.write_trace()
             return session
 
-        capture = (self.directory, "frames", (3, 2), "TEST99001", "01.000.000")
+        capture = (self.directory, "frames", (3, 2), "PPSA00001", "01.000.000")
         with mock.patch.object(title_run, "Session", side_effect=launch):
             result = title_run.performance_phase(self.directory / "app", self.directory, child, mock.Mock(), 5, pad, capture)
         self.assertEqual(result["state"], "complete", result)
@@ -227,7 +227,7 @@ class CompletedCapture(CaptureFixture):
 
     def test_native_identity_mismatch(self):
         self.write_trace()
-        for field, value in (("title_id", "TEST99002"), ("content_version", "02.000.000"), ("commit", "other")):
+        for field, value in (("title_id", "PPSA99999"), ("content_version", "02.000.000"), ("commit", "other")):
             with self.subTest(field=field):
                 summary = {**self.summary, field: value}
                 self.write_summary(summary)
@@ -374,7 +374,7 @@ class BoundsAndLinks(CaptureFixture):
         self.addCleanup(os.rmdir, link)
         for metadata_only in (False, True):
             with self.subTest(metadata_only=metadata_only):
-                result = performance_capture.inspect_capture(link, "frames", (3, 2), "TEST99001", "01.000.000", metadata_only)
+                result = performance_capture.inspect_capture(link, "frames", (3, 2), "PPSA00001", "01.000.000", metadata_only)
                 self.assertEqual(result["state"], "invalid")
                 self.assertIn("reparse points", result["reason"])
 

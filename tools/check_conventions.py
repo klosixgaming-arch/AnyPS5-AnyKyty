@@ -30,6 +30,7 @@ RULES = {
     "title-specific": ("error", "CONTRIBUTING.md#code", "Implement the general behaviour, not what one title needs; title-specific code belongs in its sce_module"),
     "extension": ("error", "CONTRIBUTING.md#code", "Avoid non-standard extensions where standard C++ is enough"),
     "alignment": ("error", "CONTRIBUTING.md#code", "MinGW GCC rejects static objects aligned above 8192 bytes; align a larger block at run time inside a bigger buffer"),
+    "heap-table": ("error", "CONTRIBUTING.md#code", "ApplicationHeapRegister_nid_no_patch copies 10 allocator entries: pass a table of 10, the entries you do not use null"),
     "notes-file": ("error", "CONTRIBUTING.md#branches-and-pull-requests", "Notes, investigation and agent files go in the pull request, not in the repository; only the root AGENTS.md is allowed"),
     "binary": ("error", "docs/dev/CONVENTIONS.md", "Only UTF-8 text files in the repository; images go in the gist comments"),
     "ci-gate": ("error", "CONTRIBUTING.md#build-and-test", "A job that runs for pull requests needs a file filter: paths on the pull_request trigger, or needs eligibility and an if on its outputs"),
@@ -45,6 +46,7 @@ RULES = {
 }
 
 CPP = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
+ENV_CPP = CPP | {".inc", ".tpp"}
 ASSEMBLY = {".S", ".s", ".asm"}
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", ".ico", ".tga", ".dds"}
 NOTES = {".md", ".markdown", ".rst", ".log", ".patch", ".diff"}
@@ -96,6 +98,11 @@ CONSTANT = re.compile(rf"\bconstexpr\b[^;=]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s
 NAMESPACE = re.compile(r"\bnamespace\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:inline\s+)?)*[A-Za-z_][A-Za-z0-9_]*)\s*$|\bnamespace\s*$")
 LINKAGE = re.compile(r'\bextern\s*""\s*$')
 ALIGNMENT_LIMIT = 8192
+HEAP_TABLE = re.compile(rf"\bstd::array\s*<\s*void\s*\*\s*,\s*(?P<array_size>{INTEGER})\s*>\s*(?:const\b\s*)?(?:&&?\s*)?(?P<array_name>\w+)"
+                        rf"|\bauto\s+(?P<auto_name>\w+)\s*=\s*std::array\s*<\s*void\s*\*\s*,\s*(?P<auto_size>{INTEGER})\s*>"
+                        rf"|\bvoid\s*\*\s*(?:const\s+)?(?P<c_name>\w+)\s*\[\s*(?P<c_size>{INTEGER})?\s*\]")
+HEAP_REGISTER = re.compile(r"\bApplicationHeapRegister_nid_no_patch\s*\(\s*(\w+)(?:\s*\.\s*data\s*\(\s*\))?\s*\)")
+HEAP_TABLE_ENTRIES = 10
 LINK = re.compile(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<)[^)\s]+)")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
@@ -144,9 +151,8 @@ def git(*args, text=True):
 
 
 class Check:
-    def __init__(self, base, head, exclude=()):
+    def __init__(self, base, head):
         self.head = head
-        self.exclude = list(exclude)
         self.target = base
         self.base = git("merge-base", base, head).strip()
         self.findings = []
@@ -299,6 +305,7 @@ class Check:
                             debt = self.stub_debt()
                         if not listed(debt, match.group(1), path):
                             self.report("silent-stub", path, number, match.group(1))
+        self.heap_tables()
         self.touched_stubs(debt)
         self.duplicates(exports)
         self.duplicate_nids(exports, aliases)
@@ -313,6 +320,19 @@ class Check:
                     self.report("comment", path, number)
         if self.changes_debt():
             self.findings = [finding for finding in self.findings if finding[0] != "comment"]
+
+    def heap_tables(self):
+        for path in sorted(set(self.added) | set(self.deletions)):
+            if PurePosixPath(path).suffix not in CPP or path.startswith("3rdparty/") or path not in self.tree:
+                continue
+            stripped = cpp_text(self.show(path))
+            if "ApplicationHeapRegister_nid_no_patch" not in stripped:
+                continue
+            added = {number for number, _ in self.added.get(path, ())}
+            deleted = self.deletions.get(path, ())
+            for first, last, table in short_heap_tables(stripped):
+                if added.intersection(range(first, last + 1)) or any(first <= number < last for number in deleted):
+                    self.report("heap-table", path, first, table)
 
     def touched_stubs(self, debt):
         seen = {(path, line) for rule, path, line, _ in self.findings if rule == "silent-stub"}
@@ -708,7 +728,7 @@ class Check:
                     self.report("ci-gate", path, number, name)
 
     def commits(self):
-        for line in filter(None, git("log", "--no-merges", "--format=%H %h %s", f"{self.base}..{self.head}", *(["--not", *self.exclude] if self.exclude else [])).split("\n")):
+        for line in filter(None, git("log", "--no-merges", "--format=%H %h %s", f"{self.base}..{self.head}").split("\n")):
             commit, short, subject = line.split(" ", 2)
             if CONVENTIONAL.match(subject):
                 continue
@@ -760,9 +780,9 @@ class Check:
             elif line.startswith("+++ b/"):
                 path = line[6:].removesuffix("\t")
         changed_core = {path for path in self.status.keys() | self.renamed_from
-                        if path.startswith("core/") and PurePosixPath(path).suffix in CPP}
-        head_switches = self.environment_source_paths(self.head, ("SwitchOn",)) if changed_core or dropped else set()
-        base_switches = self.environment_source_paths(self.base, ("SwitchOn",)) if changed_core else set()
+                        if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP}
+        head_switches = self.environment_source_paths(self.head, ("SwitchOn",), ENV_CPP) if changed_core or dropped else set()
+        base_switches = self.environment_source_paths(self.base, ("SwitchOn",), ENV_CPP) if changed_core else set()
         previous = self.switch_literals(base_switches & changed_core, lambda path: git("show", f"{self.base}:{path}"))
         current = self.switch_literals(head_switches & changed_core, self.show)
         removed_switches = previous.keys() - current.keys()
@@ -773,7 +793,7 @@ class Check:
             return
         reads = set()
         need_reads = sorted(removed | dropped)
-        verify_in_source = removed_switches | ((removed | dropped) if head_switches else set())
+        verify_in_source = removed | dropped
         if need_reads:
             patterns = [arg for name in need_reads for arg in ("-e", name)] if len(need_reads) <= 64 else ["-e", "APS5_", "-e", "ANYPS5_"]
             result = subprocess.run(["git", "grep", "--no-color", "-nF", "--full-name", *patterns,
@@ -785,15 +805,15 @@ class Check:
         missing = verify_in_source - reads
         if missing:
             tokens = sorted(missing) if len(missing) <= 64 else env_reference.PREFIXES
-            paths = self.environment_source_paths(self.head, tokens, CPP | {".py"})
+            paths = self.environment_source_paths(self.head, tokens, ENV_CPP | {".py"})
             self.read(paths)
             for source in paths:
                 strip_comments = env_reference.python_reads if PurePosixPath(source).suffix == ".py" else env_reference.cpp_reads
                 text = strip_comments(self.show(source))
                 reads.update(match.group("name") for _, match in env_reference.line_reads(text))
         if set(need_reads) - reads:
-            readers = self.environment_source_paths(self.head, env_reference.IDENTIFIER_READERS)
-            candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in CPP]
+            readers = self.environment_source_paths(self.head, env_reference.IDENTIFIER_READERS, ENV_CPP)
+            candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP]
             reads.update(env_reference.reads_with_includes(
                 map(PurePosixPath, readers), candidates, lambda path: self.show(path.as_posix())))
         pattern = env_reference.documented_pattern(env_reference.PREFIXES)
@@ -1469,6 +1489,106 @@ def over_aligned(text, constants=((), ()), offset=0):
     return None
 
 
+def class_scope(text, scope):
+    if scope[0] != "block":
+        return False
+    head = re.sub(r"(?m)^[ \t]*#.*$", "", re.split(r"[;{}]", text[:scope[1]])[-1])
+    return bool(re.match(r"\s*(?:(?:public|protected|private)\s*:\s*)*(?:template\s*<[^>]*>\s*)?(?:struct|class|union)\b", head))
+
+
+def visible_scope(key):
+    return ("namespace", key[1].replace("::{anonymous}", "")) if key and key[0] == "namespace" else key
+
+
+def initializer_entries(text, position):
+    opening = re.match(r"\s*=?\s*\{", text[position:])
+    if not opening:
+        return None
+    depth, items, content, end = 0, 0, False, len(text)
+    for index in range(position + opening.end(), len(text)):
+        character = text[index]
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            if depth == 0:
+                end = index + 1
+                break
+            depth -= 1
+        elif character == "," and depth == 0:
+            items, content = items + 1, False
+            continue
+        content = content or not character.isspace()
+    return items + content, end
+
+
+def parameter_body(text, scopes, position):
+    """("parameter" or "condition", the brace of the body that follows the parentheses holding position, -1 when none follows,
+    where the statement or declaration starts), or None when position is not inside parentheses of its block. A for, if, while or
+    switch holds a condition, not parameters."""
+    inner = max((start for start, end, _ in scopes if start < position < end), default=-1)
+    depth, paren = 0, None
+    for index in range(position - 1, inner, -1):
+        if text[index] == ")":
+            depth += 1
+        elif text[index] == "(":
+            if depth == 0:
+                paren = index
+                break
+            depth -= 1
+    if paren is None:
+        return None
+    control = re.search(r"\b(?:for|if(?:\s+constexpr)?|while|switch)\s*$", text[:paren])
+    kind, start = ("condition", control.start()) if control else ("parameter", paren)
+    depth = 0
+    for index in range(paren, len(text)):
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                tail = re.match(r"[^;{}]*", text[index + 1:]).end() + index + 1
+                return kind, tail if tail < len(text) and text[tail] == "{" else -1, start
+    return kind, -1, start
+
+
+def short_heap_tables(text):
+    scopes = brace_scopes(text)
+    tables = []
+    for match in HEAP_TABLE.finditer(text):
+        name = match.group("array_name") or match.group("auto_name") or match.group("c_name")
+        size = match.group("array_size") or match.group("auto_size") or match.group("c_size")
+        scope = visible_scope(scope_chain(scopes, match.start())[0])
+        entries = integer_literal(re.sub(r"[uUlLzZ]+$", "", size)) if size else None
+        holder = parameter_body(text, scopes, match.start())
+        visible_until, last = len(text), match.end()
+        if holder is not None and holder[0] == "parameter":
+            if holder[1] < 0:
+                continue
+            scope = ("block", holder[1])
+            if match.group("c_name"):
+                entries = HEAP_TABLE_ENTRIES
+        elif holder is not None:
+            visible_until = env_reference._statement_end(text, holder[2]) + 1
+        if entries is None:
+            initializer = initializer_entries(text, match.end())
+            if initializer is None:
+                continue
+            entries, last = initializer
+        tables.append((name, entries, match.start(), match.end(), last, scope, visible_until))
+    found = set()
+    for call in HEAP_REGISTER.finditer(text):
+        chain = [visible_scope(key) for key in scope_chain(scopes, call.start())]
+        visible = [(-chain.index(scope), start if start < call.start() else -start, start, end, last, entries)
+                   for name, entries, start, end, last, scope, visible_until in tables
+                   if name == call.group(1) and scope in chain and call.start() < visible_until
+                   and (start < call.start() or class_scope(text, scope))]
+        if visible:
+            *_, start, end, last, entries = max(visible)
+            if entries < HEAP_TABLE_ENTRIES:
+                found.add((text.count("\n", 0, start) + 1, text.count("\n", 0, last) + 1, " ".join(text[start:end].split())))
+    return sorted(found)
+
+
 def function_span(lines, start):
     body, depth, end = None, 0, start
     for piece in cpp_pieces("\n".join(lines[start:start + 400])):
@@ -1493,24 +1613,7 @@ def function_body(lines, start):
     return None if span is None else span[0]
 
 
-def base_branch_name(ref):
-    name = (ref or "").strip()
-    if name.startswith("refs/remotes/"):
-        parts = name.removeprefix("refs/remotes/").split("/", 1)
-        name = parts[1] if len(parts) == 2 else ""
-    elif name.startswith("refs/heads/"):
-        name = name.removeprefix("refs/heads/")
-    else:
-        for prefix in ("upstream/", "origin/"):
-            if name.startswith(prefix):
-                name = name.removeprefix(prefix)
-                break
-    if not name or name == "HEAD" or any(tok in name for tok in ("~", "^", "..")) or re.fullmatch(r"[0-9a-fA-F]{40}", name):
-        return "main"
-    return name
-
-
-def output(check, repo, branch="main"):
+def output(check, repo):
     errors = 0
     rows = []
     actions = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -1526,7 +1629,7 @@ def output(check, repo, branch="main"):
             print(f"{path or '(pull request)'}{f':{line}' if line else ''}: {level}: [{rule}] {text}")
         where = f"`{path}:{line}`" if line else f"`{path}`" if path else ""
         cell = text.replace("|", "\\|")
-        rows.append(f"| {level} | [{rule}](https://github.com/{repo}/blob/{branch}/{doc}) | {where} | {cell} |")
+        rows.append(f"| {level} | [{rule}](https://github.com/{repo}/blob/main/{doc}) | {where} | {cell} |")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as out:
@@ -1547,7 +1650,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="check a branch against the contributing rules; errors fail the check")
     parser.add_argument("--base", help="branch the pull request targets (default: upstream/main, then origin/main, then main)")
     parser.add_argument("--head", default="HEAD")
-    parser.add_argument("--exclude", action="append", default=[], help="skip the commit subjects of commits reachable from this ref (an upstream branch merged in)")
     parser.add_argument("--title", help="pull request title to check")
     parser.add_argument("--body", help="file with the pull request description to check")
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_PATH"), help="GitHub event JSON (set in CI)")
@@ -1573,7 +1675,7 @@ if __name__ == "__main__":
         base = base_ref.resolve(".", args.base)
     except ValueError as error:
         parser.error(str(error))
-    check = Check(base, args.head, args.exclude)
+    check = Check(base, args.head)
     check.code()
     check.build()
     check.shaders()
@@ -1590,4 +1692,4 @@ if __name__ == "__main__":
         check.pull_request(pr["title"], pr["body"])
     elif args.title is not None or args.body:
         check.pull_request(args.title or "", body, check_title=args.title is not None, check_body=bool(args.body))
-    raise SystemExit(output(check, os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5"), base_branch_name(base)))
+    raise SystemExit(output(check, os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")))

@@ -19,8 +19,6 @@ TFunction LibcFunction(const char* name) {
 
 extern "C" int __wrap_main(int argc, char** argv) {
     const int code = __real_main(argc, argv);
-    const auto shutdown = LibcFunction<void (*)()>("LibcRunShutdown_nid_postfix");
-    if (shutdown != nullptr) shutdown();
     const auto terminate = LibcFunction<void (*)(int)>("LibcTerminate_nid_no_patch");
     if (terminate == nullptr) return code;
     _cexit();

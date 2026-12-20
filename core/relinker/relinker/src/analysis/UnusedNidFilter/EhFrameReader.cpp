@@ -2,19 +2,10 @@
 #include <cstring>
 #include <limits>
 #include <algorithm>
-#include <ranges>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace Relinker::UnusedNidFilter {
 
 namespace {
-
-struct PairHash {
-    std::size_t operator()(const std::pair<VirtualAddress, VirtualAddress>& p) const noexcept {
-        return std::hash<VirtualAddress>{}(p.first) ^ (std::hash<VirtualAddress>{}(p.second) * 0x9e3779b97f4a7c15ull);
-    }
-};
 
 struct Cie {
     std::uint8_t PointerEncoding = 0;
@@ -25,12 +16,7 @@ struct Cie {
 
 class Reader {
 public:
-    Reader(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::map<VirtualAddress, VirtualAddress>& pointers, const std::set<VirtualAddress>& importSlots) : bytes(bytes), headers(headers), pointers(pointers), importSlots(importSlots) {
-        auto loadHeaders = headers | std::views::filter([](const auto& header) { return header.Type == 1 && header.FileSize != 0; });
-        canCacheHeaders = std::ranges::adjacent_find(loadHeaders, [](const auto& left, const auto& right) {
-            return right.MappedAddress < left.MappedAddress || right.MappedAddress - left.MappedAddress < left.FileSize;
-        }) == loadHeaders.end();
-    }
+    Reader(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::map<VirtualAddress, VirtualAddress>& pointers, const std::set<VirtualAddress>& importSlots) : bytes(bytes), headers(headers), pointers(pointers), importSlots(importSlots) {}
 
     std::vector<StrictCodeRegion> Read() {
         std::vector<StrictCodeRegion> result;
@@ -49,34 +35,12 @@ public:
             if (position < segment.MappedAddress || position - segment.MappedAddress > segment.FileSize)
                 throw RelinkerException("Strict filter: EH frame header exceeds segment", position);
             if (count > segment.FileSize / 2) throw RelinkerException("Strict filter: invalid EH frame count", position);
-            const auto safeReserve = std::min<std::uint64_t>(count, 65536);
-            result.reserve(result.size() + safeReserve);
-            bool monotonic = true;
-            bool hasPrevious = false;
-            VirtualAddress previousBegin = 0;
-            std::unordered_set<std::pair<VirtualAddress, VirtualAddress>, PairHash> listed;
-            std::vector<std::pair<VirtualAddress, VirtualAddress>> monotonicEntries;
-            monotonicEntries.reserve(safeReserve);
+            std::set<std::pair<VirtualAddress, VirtualAddress>> listed;
             for (std::uint64_t index = 0; index < count; ++index) {
                 const auto begin = encoded(position, tableEncoding, segment.MappedAddress);
                 const auto fde = encoded(position, tableEncoding, segment.MappedAddress);
                 if (position < segment.MappedAddress || position - segment.MappedAddress > segment.FileSize) throw RelinkerException("Strict filter: EH frame table exceeds segment", position);
-                if (monotonic) {
-                    if (!hasPrevious || begin > previousBegin) {
-                        previousBegin = begin;
-                        hasPrevious = true;
-                        monotonicEntries.emplace_back(begin, fde);
-                    } else {
-                        monotonic = false;
-                        listed.reserve(safeReserve);
-                        for (const auto& item : monotonicEntries) listed.insert(item);
-                        monotonicEntries.clear();
-                        monotonicEntries.shrink_to_fit();
-                        if (!listed.emplace(begin, fde).second) continue;
-                    }
-                } else {
-                    if (!listed.emplace(begin, fde).second) continue;
-                }
+                if (!listed.emplace(begin, fde).second) continue;
                 auto region = readFde(begin, fde);
                 if (region.End != region.Begin) result.push_back(std::move(region));
             }
@@ -89,27 +53,13 @@ private:
     const std::vector<ProgramHeader>& headers;
     const std::map<VirtualAddress, VirtualAddress>& pointers;
     const std::set<VirtualAddress>& importSlots;
-    std::unordered_map<VirtualAddress, Cie> cies;
-    mutable VirtualAddress cachedCieAddress = 0;
-    mutable bool hasCachedCie = false;
-    mutable Cie cachedCie{};
-    bool canCacheHeaders = false;
-    mutable const ProgramHeader* cachedHeader = nullptr;
+    std::map<VirtualAddress, Cie> cies;
 
     VirtualAddress checkedRangeEnd(VirtualAddress address, std::uint64_t size) const {
         if (size > std::numeric_limits<VirtualAddress>::max() - address)
             throw RelinkerException("Strict filter: unwind range overflowed", address);
         const auto end = address + size;
         while (address < end) {
-            if (canCacheHeaders && cachedHeader != nullptr && address >= cachedHeader->MappedAddress && address - cachedHeader->MappedAddress < cachedHeader->FileSize) {
-                const auto relative = address - cachedHeader->MappedAddress;
-                const auto chunk = std::min(end - address, cachedHeader->FileSize - relative);
-                if (cachedHeader->Offset > bytes.size() || relative > bytes.size() - cachedHeader->Offset ||
-                    chunk > bytes.size() - cachedHeader->Offset - relative)
-                    throw RelinkerException("Strict filter: unwind data exceeds file", address);
-                address += chunk;
-                continue;
-            }
             bool found = false;
             for (const auto& segment : headers) {
                 if (segment.Type != 1 || address < segment.MappedAddress) continue;
@@ -119,7 +69,6 @@ private:
                 if (segment.Offset > bytes.size() || relative > bytes.size() - segment.Offset ||
                     chunk > bytes.size() - segment.Offset - relative)
                     throw RelinkerException("Strict filter: unwind data exceeds file", address);
-                cachedHeader = &segment;
                 address += chunk;
                 found = true;
                 break;
@@ -131,21 +80,8 @@ private:
 
     template<typename TValue>
     TValue read(VirtualAddress& address) const {
-        if (canCacheHeaders && cachedHeader != nullptr && address >= cachedHeader->MappedAddress && address - cachedHeader->MappedAddress <= cachedHeader->FileSize && sizeof(TValue) <= cachedHeader->FileSize - (address - cachedHeader->MappedAddress)) {
-            const auto relative = address - cachedHeader->MappedAddress;
-            if (cachedHeader->Offset > bytes.size() || relative > bytes.size() - cachedHeader->Offset ||
-                sizeof(TValue) > std::numeric_limits<VirtualAddress>::max() - address)
-                throw RelinkerException("Strict filter: unwind data range overflowed", address);
-            const auto offset = cachedHeader->Offset + relative;
-            if (offset > bytes.size() || sizeof(TValue) > bytes.size() - offset) throw RelinkerException("Strict filter: unwind data exceeds file", address);
-            TValue value;
-            std::memcpy(&value, bytes.data() + offset, sizeof(value));
-            address += sizeof(value);
-            return value;
-        }
         for (const auto& segment : headers) {
             if (segment.Type != 1 || address < segment.MappedAddress || address - segment.MappedAddress > segment.FileSize || sizeof(TValue) > segment.FileSize - (address - segment.MappedAddress)) continue;
-            cachedHeader = &segment;
             const auto relative = address - segment.MappedAddress;
             if (segment.Offset > bytes.size() || relative > bytes.size() - segment.Offset ||
                 sizeof(TValue) > std::numeric_limits<VirtualAddress>::max() - address)
@@ -221,13 +157,7 @@ private:
     }
 
     Cie readCie(VirtualAddress address) {
-        if (hasCachedCie && cachedCieAddress == address) return cachedCie;
-        if (const auto found = cies.find(address); found != cies.end()) {
-            cachedCieAddress = address;
-            hasCachedCie = true;
-            cachedCie = found->second;
-            return found->second;
-        }
+        if (const auto found = cies.find(address); found != cies.end()) return found->second;
         auto position = address;
         const auto length = read<std::uint32_t>(position);
         if (length == 0xFFFFFFFF || length < 8) throw RelinkerException("Strict filter: unsupported CIE record size", address);
@@ -273,9 +203,6 @@ private:
         }
         if (position > end) throw RelinkerException("Strict filter: CIE fields exceed record", address);
         cies.emplace(address, cie);
-        cachedCieAddress = address;
-        hasCachedCie = true;
-        cachedCie = cie;
         return cie;
     }
 
