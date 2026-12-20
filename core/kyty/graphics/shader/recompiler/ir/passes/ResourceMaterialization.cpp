@@ -208,9 +208,13 @@ bool SpecializationFail(std::string_view message) {
 		hash ^= static_cast<uint8_t>(ch);
 		hash *= 1099511628211ull;
 	}
-	static thread_local std::array<uint64_t, 64> recent {};
-	static thread_local uint32_t                 recent_next = 0;
-	for (const uint64_t seen: recent) {
+	struct RecentFailures {
+		std::array<uint64_t, 64> hashes {};
+		uint32_t                 next = 0;
+	};
+	static thread_local std::unique_ptr<RecentFailures> recent;
+	if (!recent) recent = std::make_unique<RecentFailures>();
+	for (const uint64_t seen: recent->hashes) {
 		if (seen == hash) return false;
 	}
 	static std::mutex                   mutex;
@@ -218,14 +222,14 @@ bool SpecializationFail(std::string_view message) {
 	{
 		std::lock_guard lock(mutex);
 		if (reported.contains(hash)) {
-			recent[recent_next++ & 63u] = hash;
+			recent->hashes[recent->next++ & 63u] = hash;
 			return false;
 		}
 		if (reported.size() < 4096u) {
 			reported.insert(hash);
 		}
 	}
-	recent[recent_next++ & 63u] = hash;
+	recent->hashes[recent->next++ & 63u] = hash;
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;
