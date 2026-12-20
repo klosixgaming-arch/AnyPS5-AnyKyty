@@ -124,9 +124,17 @@ int main() {
     SystemServiceHdrToneMapLuminance hdr{};
     Require(sceSystemServiceGetHdrToneMapLuminance(&hdr) == SYSTEM_SERVICE_OK);
 
-    Require(sceSystemServiceGetStatus(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(span.end() - 4)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(ro.ptr())) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    auto checkStatusFault = [](auto&& fn) {
+        try {
+            fn();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    Require(checkStatusFault([&] { return sceSystemServiceGetStatus(nullptr); }));
+    Require(checkStatusFault([&] { return sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(span.end() - 4)); }));
+    Require(checkStatusFault([&] { return sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(ro.ptr())); }));
     SystemServiceStatus status{};
     Require(sceSystemServiceGetStatus(&status) == SYSTEM_SERVICE_OK);
 
