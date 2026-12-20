@@ -3409,6 +3409,38 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			}
 		}
 	}
+	struct ActiveEpochs {
+		uint64_t global_cpu = 0;
+		uint64_t image      = 0;
+		uint64_t mapping    = 0;
+		uint64_t backing    = 0;
+		uint64_t clear      = 0;
+		uint64_t meta       = 0;
+		uint64_t gpu        = 0;
+		uint64_t hot_gen    = 0;
+		uint64_t clear_watch = 0;
+		uint64_t change     = 0;
+		uint64_t gc_tick    = 0;
+		bool     has_hot    = false;
+	};
+	const auto read_active_epochs = [&]() {
+		return ActiveEpochs {
+		    .global_cpu  = RegionManager::CpuDirtyEpoch(),
+		    .image       = textures.ImageSetEpoch(),
+		    .mapping     = m_context.MappingEpoch(),
+		    .backing     = LibKernel::Memory::BackingEpoch(),
+		    .clear       = textures.ColorClearEpoch(),
+		    .meta        = textures.SurfaceMetaInsertEpoch(),
+		    .gpu         = buffers.GpuWriteGeneration(),
+		    .hot_gen     = textures.HotPromotionCount(),
+		    .clear_watch = textures.DccWatchClearEpoch(),
+		    .change      = Image::DccWatchedChangeEpoch(),
+		    .gc_tick     = textures.m_gc_tick,
+		    .has_hot     = textures.HasHotPages(),
+		};
+	};
+	ActiveEpochs loop_epochs {};
+	if (!m_dcc_active.empty()) loop_epochs = read_active_epochs();
 	std::erase_if(m_dcc_active, [&](DccEntry& entry) {
 		const auto& element = m_elements[entry.last.index];
 		if (element.generation == entry.last.generation && element.state == State::Live && !element.freed &&
@@ -3420,13 +3452,14 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		++cost.dcc;
 		const auto pre_data          = entry.last.data;
 		const auto pre_metadata      = entry.last.metadata;
-		const auto pre_global_cpu    = RegionManager::CpuDirtyEpoch();
+		const auto pre_global_cpu    = loop_epochs.global_cpu;
 		const auto pre_last_cpu      = CpuEpochOf(entry.last);
 		GuestRange pre_img_data {};
 		GuestRange pre_img_meta {};
 		uint64_t   pre_img_cpu       = 0;
 		bool       have_pre_img      = false;
-		if (element.image) {
+		const bool can_stamp_aliased = !m_verify_discovery && !loop_epochs.has_hot;
+		if (can_stamp_aliased && element.image) {
 			if (const auto* pre_img = textures.m_slot_images.try_get(element.image);
 			    pre_img != nullptr && pre_img->serial == element.serial) {
 				have_pre_img = true;
@@ -3440,21 +3473,24 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				}
 			}
 		}
-		auto       pre_image_epoch   = textures.ImageSetEpoch();
-		auto       pre_mapping_epoch = m_context.MappingEpoch();
-		auto       pre_backing_epoch = LibKernel::Memory::BackingEpoch();
-		auto       pre_clear_epoch   = textures.ColorClearEpoch();
-		auto       pre_meta_epoch    = textures.SurfaceMetaInsertEpoch();
-		auto       pre_gpu_epoch     = buffers.GpuWriteGeneration();
-		auto       pre_hot_gen       = textures.HotPromotionCount();
-		auto       pre_clear_watch   = textures.DccWatchClearEpoch();
-		auto       pre_change        = Image::DccWatchedChangeEpoch();
-		auto       pre_gc_tick       = textures.m_gc_tick;
-		bool       pre_has_hot       = textures.HasHotPages();
+		auto       pre_image_epoch   = loop_epochs.image;
+		auto       pre_mapping_epoch = loop_epochs.mapping;
+		auto       pre_backing_epoch = loop_epochs.backing;
+		auto       pre_clear_epoch   = loop_epochs.clear;
+		auto       pre_meta_epoch    = loop_epochs.meta;
+		auto       pre_gpu_epoch     = loop_epochs.gpu;
+		auto       pre_hot_gen       = loop_epochs.hot_gen;
+		auto       pre_clear_watch   = loop_epochs.clear_watch;
+		auto       pre_change        = loop_epochs.change;
+		auto       pre_gc_tick       = loop_epochs.gc_tick;
+		bool       pre_has_hot       = loop_epochs.has_hot;
 		bool       settled           = false;
 		bool       watched           = false;
 		bool       resolved          = false;
-		if (retry(entry.last, &entry, &settled, &epoch_cache, &watched, &resolved)) return true;
+		if (retry(entry.last, &entry, &settled, &epoch_cache, &watched, &resolved)) {
+			loop_epochs = read_active_epochs();
+			return true;
+		}
 		if (resolved) {
 			entry.stamp = {};
 			if (entry.last.data == pre_data && entry.last.metadata == pre_metadata &&
@@ -3488,36 +3524,40 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 					entry.stamp = post;
 				}
 			}
+			loop_epochs       = read_active_epochs();
+			pre_image_epoch   = loop_epochs.image;
+			pre_mapping_epoch = loop_epochs.mapping;
+			pre_backing_epoch = loop_epochs.backing;
+			pre_clear_epoch   = loop_epochs.clear;
+			pre_meta_epoch    = loop_epochs.meta;
+			pre_gpu_epoch     = loop_epochs.gpu;
+			pre_hot_gen       = loop_epochs.hot_gen;
+			pre_clear_watch   = loop_epochs.clear_watch;
+			pre_change        = loop_epochs.change;
+			pre_gc_tick       = loop_epochs.gc_tick;
+			pre_has_hot       = loop_epochs.has_hot;
 			if (!m_verify_discovery && entry.last.sole_image) {
-				pre_image_epoch   = textures.ImageSetEpoch();
-				pre_mapping_epoch = m_context.MappingEpoch();
-				pre_backing_epoch = LibKernel::Memory::BackingEpoch();
-				pre_clear_epoch   = textures.ColorClearEpoch();
-				pre_meta_epoch    = textures.SurfaceMetaInsertEpoch();
-				pre_gpu_epoch     = buffers.GpuWriteGeneration();
-				pre_hot_gen       = textures.HotPromotionCount();
-				pre_clear_watch   = textures.DccWatchClearEpoch();
-				pre_change        = Image::DccWatchedChangeEpoch();
-				pre_gc_tick       = textures.m_gc_tick;
-				pre_has_hot       = textures.HasHotPages();
 				bool post_settled = false;
 				bool post_watched = false;
 				if (ReuseDcc(entry, post_settled, post_watched, &epoch_cache)) {
 					settled = post_settled;
 					watched = post_watched;
+					loop_epochs = read_active_epochs();
 				}
 			}
 		} else {
 			entry.stamp = {};
-			auto post   = StampDcc(entry);
-			if (post.valid && post.frame == m_frame && post.hot_pages == pre_has_hot &&
-			    post.hot == pre_hot_gen && entry.last.data == pre_data &&
-			    entry.last.metadata == pre_metadata && post.cpu == pre_last_cpu &&
-			    textures.ImageSetEpoch() == pre_image_epoch) {
-				post.clears = pre_clear_epoch;
-				post.metas  = pre_meta_epoch;
-				post.gpu    = pre_gpu_epoch;
-				entry.stamp = post;
+			if (!m_verify_discovery && (entry.last.sole_image || !pre_has_hot)) {
+				auto post = StampDcc(entry);
+				if (post.valid && post.frame == m_frame && post.hot_pages == pre_has_hot &&
+				    post.hot == pre_hot_gen && entry.last.data == pre_data &&
+				    entry.last.metadata == pre_metadata && post.cpu == pre_last_cpu &&
+				    textures.ImageSetEpoch() == pre_image_epoch) {
+					post.clears = pre_clear_epoch;
+					post.metas  = pre_meta_epoch;
+					post.gpu    = pre_gpu_epoch;
+					entry.stamp = post;
+				}
 			}
 		}
 		if (settled && !m_verify_discovery) {
