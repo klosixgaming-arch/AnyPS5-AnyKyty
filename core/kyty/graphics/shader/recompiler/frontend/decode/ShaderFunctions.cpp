@@ -984,9 +984,9 @@ std::vector<uint8_t> ReachesCall(const ShaderAnalysis& analysis, std::span<const
 }
 
 struct PreservedCacheEntry {
-	const std::vector<uint32_t>* code = nullptr;
-	uint32_t                     reg  = 0;
-	bool                         ok   = false;
+	std::vector<uint32_t> code;
+	uint32_t              reg = 0;
+	bool                  ok  = false;
 };
 
 bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
@@ -1082,12 +1082,12 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 				const uint64_t h = target.content_key ^ (uint64_t {reg} * 0x9e3779b97f4a7c15ull);
 				auto&          bucket = preserved[h];
 				for (const auto& entry: bucket) {
-					if (entry.reg == reg && *entry.code == target.function.code) {
+					if (entry.reg == reg && entry.code == target.function.code) {
 						return entry.ok ? nullptr : &*found;
 					}
 				}
 				const bool ok = ReturnsWithEntryValue(target.function, reg, wave_size);
-				bucket.push_back({&target.function.code, reg, ok});
+				bucket.push_back({target.function.code, reg, ok});
 				if (ok) return nullptr;
 			}
 			return &*found;
