@@ -48,7 +48,7 @@ public:
 	static constexpr uint64_t LargestSize     = 864 * GiB;
 	static constexpr uint64_t Headroom        = 96 * GiB;
 	static constexpr uint32_t MinBlockBits    = 16;
-	static constexpr uint64_t ChunkBytes      = uint64_t {8} << 20u;
+	static constexpr uint64_t ChunkBytes      = uint64_t {2} << 20u;
 	static constexpr uint64_t AdmitBytes      = uint64_t {32} << 20u;
 	static constexpr uint32_t PageBits        = 14;
 	static constexpr size_t   MaxBindsPerCall = 256;
