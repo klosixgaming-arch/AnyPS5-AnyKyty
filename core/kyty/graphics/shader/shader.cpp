@@ -64,7 +64,8 @@ struct TlsShaderMapSlot {
 	ShaderMapEntry entry;
 };
 
-static thread_local std::array<TlsShaderMapSlot, 16> t_shader_map_cache {};
+using TlsShaderMapCache = std::array<TlsShaderMapSlot, 16>;
+static thread_local std::unique_ptr<TlsShaderMapCache> t_shader_map_cache;
 
 [[nodiscard]] static size_t ShaderCacheIndex(uint64_t addr) noexcept {
 	return ((addr >> 4u) ^ (addr >> 12u)) & 15u;
@@ -81,16 +82,21 @@ static bool ShaderLookupSlow(uint64_t addr, ShaderMapEntry& out) {
 	}
 	const uint64_t gen                         = g_shader_map_generation.load(std::memory_order_relaxed);
 	out                                        = iter->second;
-	t_shader_map_cache[ShaderCacheIndex(addr)] = {addr, gen + 1u, out};
+	if (!t_shader_map_cache) {
+		t_shader_map_cache = std::make_unique<TlsShaderMapCache>();
+	}
+	(*t_shader_map_cache)[ShaderCacheIndex(addr)] = {addr, gen + 1u, out};
 	return true;
 }
 
 static bool ShaderLookupCached(uint64_t addr, ShaderMapEntry& out) {
-	const uint64_t gen  = g_shader_map_generation.load(std::memory_order_acquire);
-	const auto&    slot = t_shader_map_cache[ShaderCacheIndex(addr)];
-	if (slot.tag == gen + 1u && slot.addr == addr) {
-		out = slot.entry;
-		return true;
+	const uint64_t gen = g_shader_map_generation.load(std::memory_order_acquire);
+	if (const auto* cache = t_shader_map_cache.get(); cache != nullptr) {
+		const auto& slot = (*cache)[ShaderCacheIndex(addr)];
+		if (slot.tag == gen + 1u && slot.addr == addr) {
+			out = slot.entry;
+			return true;
+		}
 	}
 	return ShaderLookupSlow(addr, out);
 }
