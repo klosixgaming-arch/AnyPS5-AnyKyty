@@ -426,7 +426,6 @@ int main() {
             rejected = std::string(error.what()).find("ANYPS5_LANGUAGE") != std::string::npos;
         }
         Require(rejected && untouched == 0x5A5A);
-        untouched = 0x5A5A;
         Require(sceUserServiceGetKeyboardType(123, &untouched) == USER_SERVICE_ERROR_NO_SUCH_USER && untouched == 0x5A5A);
         Require(sceUserServiceGetJapaneseInputType(USER_SERVICE_INITIAL_USER_ID, &untouched) == USER_SERVICE_OK && untouched == 0);
     }
