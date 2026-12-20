@@ -7,17 +7,314 @@
 #include <array>
 #include <bit>
 #include <compare>
-#include <map>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <tuple>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
 namespace {
+
+[[nodiscard]] constexpr uint64_t Mix64(uint64_t x) noexcept {
+	x += 0x9e3779b97f4a7c15ull;
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+	return x ^ (x >> 31);
+}
+
+[[nodiscard]] inline uint64_t HashCombine(uint64_t h, uint64_t v) noexcept {
+	return Mix64(h ^ Mix64(v));
+}
+
+template <class T>
+struct FlatPtrHash {
+	[[nodiscard]] size_t operator()(const T* p) const noexcept {
+		return static_cast<size_t>(Mix64(reinterpret_cast<uintptr_t>(p)));
+	}
+};
+
+struct FlatU32Hash {
+	[[nodiscard]] size_t operator()(uint32_t v) const noexcept {
+		return static_cast<size_t>(Mix64(v));
+	}
+};
+
+template <class K1, class K2>
+struct FlatPairPtrHash {
+	[[nodiscard]] size_t operator()(const std::pair<K1, K2>& p) const noexcept {
+		return static_cast<size_t>(HashCombine(Mix64(reinterpret_cast<uintptr_t>(p.first)),
+		                                       reinterpret_cast<uintptr_t>(p.second)));
+	}
+};
+
+struct FlatTriplePtrHash {
+	[[nodiscard]] size_t operator()(const std::array<const Block*, 3>& t) const noexcept {
+		uint64_t h = Mix64(reinterpret_cast<uintptr_t>(t[0]));
+		h          = HashCombine(h, reinterpret_cast<uintptr_t>(t[1]));
+		return static_cast<size_t>(HashCombine(h, reinterpret_cast<uintptr_t>(t[2])));
+	}
+};
+
+template <class K, class Hash, class Eq, size_t InlineCap = 8>
+class FlatOpenSet {
+	struct Slot {
+		K       key {};
+		uint8_t state = 0;
+	};
+
+public:
+	[[nodiscard]] bool   Empty() const noexcept { return m_count == 0; }
+	[[nodiscard]] size_t Size() const noexcept { return m_count; }
+
+	[[nodiscard]] bool Contains(const K& key) const noexcept {
+		if (m_table.empty()) {
+			for (size_t i = 0; i < m_inline_size; ++i) {
+				if (Eq {}(m_inline[i], key)) return true;
+			}
+			return false;
+		}
+		return FindSlot(key) != npos;
+	}
+
+	bool Insert(const K& key) {
+		if (m_table.empty()) {
+			for (size_t i = 0; i < m_inline_size; ++i) {
+				if (Eq {}(m_inline[i], key)) return false;
+			}
+			if (m_inline_size < InlineCap) {
+				m_inline[m_inline_size++] = key;
+				++m_count;
+				return true;
+			}
+			Spill((InlineCap < 8 ? 16 : InlineCap * 4));
+		}
+		if ((m_count + m_tombs + 1) * 10 >= m_table.size() * 7) Rehash(m_table.size() * 2);
+		const size_t mask  = m_table.size() - 1;
+		size_t       idx   = Hash {}(key)&mask;
+		size_t       first = npos;
+		while (true) {
+			auto& s = m_table[idx];
+			if (s.state == 0) {
+				const size_t dst = first != npos ? first : idx;
+				if (first != npos) --m_tombs;
+				m_table[dst].key   = key;
+				m_table[dst].state = 1;
+				++m_count;
+				return true;
+			}
+			if (s.state == 1 && Eq {}(s.key, key)) return false;
+			if (s.state == 2 && first == npos) first = idx;
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	void Erase(const K& key) noexcept {
+		if (m_table.empty()) {
+			for (size_t i = 0; i < m_inline_size; ++i) {
+				if (Eq {}(m_inline[i], key)) {
+					m_inline[i] = m_inline[--m_inline_size];
+					--m_count;
+					return;
+				}
+			}
+			return;
+		}
+		const size_t idx = FindSlot(key);
+		if (idx == npos) return;
+		m_table[idx].state = 2;
+		--m_count;
+		++m_tombs;
+	}
+
+private:
+	static constexpr size_t npos = ~size_t {0};
+
+	[[nodiscard]] size_t FindSlot(const K& key) const noexcept {
+		const size_t mask = m_table.size() - 1;
+		size_t       idx  = Hash {}(key)&mask;
+		while (true) {
+			const auto& s = m_table[idx];
+			if (s.state == 0) return npos;
+			if (s.state == 1 && Eq {}(s.key, key)) return idx;
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	void Spill(size_t cap) {
+		m_table.assign(cap, Slot {});
+		m_count = 0;
+		m_tombs = 0;
+		for (size_t i = 0; i < m_inline_size; ++i) InsertTableOnly(m_inline[i]);
+		m_inline_size = 0;
+	}
+
+	void Rehash(size_t cap) {
+		auto old = std::move(m_table);
+		m_table.assign(cap, Slot {});
+		m_count = 0;
+		m_tombs = 0;
+		for (auto& s: old) {
+			if (s.state == 1) InsertTableOnly(s.key);
+		}
+	}
+
+	void InsertTableOnly(const K& key) noexcept {
+		const size_t mask = m_table.size() - 1;
+		size_t       idx  = Hash {}(key)&mask;
+		while (m_table[idx].state == 1) idx = (idx + 1) & mask;
+		m_table[idx].key   = key;
+		m_table[idx].state = 1;
+		++m_count;
+	}
+
+	std::array<K, InlineCap> m_inline {};
+	size_t                   m_inline_size = 0;
+	std::vector<Slot>        m_table;
+	size_t                   m_count = 0;
+	size_t                   m_tombs = 0;
+};
+
+template <class K, class V, class Hash, class Eq, size_t InlineCap = 8>
+class FlatOpenMap {
+	struct Slot {
+		K       key {};
+		V       value {};
+		uint8_t state = 0;
+	};
+
+public:
+	void Reserve(size_t expected) {
+		if (expected <= InlineCap) return;
+		size_t cap = 16;
+		while (cap * 7 < expected * 10) cap *= 2;
+		if (m_table.empty()) {
+			m_table.resize(cap);
+			for (size_t i = 0; i < m_inline_size; ++i) {
+				MoveIntoTable(m_table, std::move(m_inline[i].key), std::move(m_inline[i].value));
+			}
+			m_inline_size = 0;
+		} else if (cap > m_table.size()) {
+			Rehash(cap);
+		}
+	}
+
+	[[nodiscard]] const V* Find(const K& key) const noexcept {
+		if (m_table.empty()) {
+			for (size_t i = 0; i < m_inline_size; ++i) {
+				if (Eq {}(m_inline[i].key, key)) return &m_inline[i].value;
+			}
+			return nullptr;
+		}
+		const size_t idx = FindSlot(key);
+		return idx == npos ? nullptr : &m_table[idx].value;
+	}
+
+	[[nodiscard]] V* Find(const K& key) noexcept {
+		if (m_table.empty()) {
+			for (size_t i = 0; i < m_inline_size; ++i) {
+				if (Eq {}(m_inline[i].key, key)) return &m_inline[i].value;
+			}
+			return nullptr;
+		}
+		const size_t idx = FindSlot(key);
+		return idx == npos ? nullptr : &m_table[idx].value;
+	}
+
+	template <class... Args>
+	std::pair<V*, bool> TryEmplace(const K& key, Args&&... args) {
+		if (m_table.empty()) {
+			for (size_t i = 0; i < m_inline_size; ++i) {
+				if (Eq {}(m_inline[i].key, key)) return {&m_inline[i].value, false};
+			}
+			if (m_inline_size < InlineCap) {
+				auto& slot = m_inline[m_inline_size++];
+				slot.key   = key;
+				slot.value = V(std::forward<Args>(args)...);
+				++m_count;
+				return {&slot.value, true};
+			}
+			Reserve(InlineCap + 1);
+		}
+		if ((m_count + 1) * 10 >= m_table.size() * 7) Rehash(m_table.size() * 2);
+		const size_t mask = m_table.size() - 1;
+		size_t       idx  = Hash {}(key)&mask;
+		while (true) {
+			auto& s = m_table[idx];
+			if (s.state == 0) {
+				s.key   = key;
+				s.value = V(std::forward<Args>(args)...);
+				s.state = 1;
+				++m_count;
+				return {&s.value, true};
+			}
+			if (Eq {}(s.key, key)) return {&s.value, false};
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	V& operator[](const K& key) { return *TryEmplace(key).first; }
+
+private:
+	struct InlineSlot {
+		K key {};
+		V value {};
+	};
+	static constexpr size_t npos = ~size_t {0};
+
+	[[nodiscard]] size_t FindSlot(const K& key) const noexcept {
+		const size_t mask = m_table.size() - 1;
+		size_t       idx  = Hash {}(key)&mask;
+		while (true) {
+			const auto& s = m_table[idx];
+			if (s.state == 0) return npos;
+			if (Eq {}(s.key, key)) return idx;
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	static void MoveIntoTable(std::vector<Slot>& table, K&& key, V&& value) {
+		const size_t mask = table.size() - 1;
+		size_t       idx  = Hash {}(key)&mask;
+		while (table[idx].state != 0) idx = (idx + 1) & mask;
+		table[idx].key   = std::move(key);
+		table[idx].value = std::move(value);
+		table[idx].state = 1;
+	}
+
+	void Rehash(size_t cap) {
+		std::vector<Slot> next(cap);
+		for (auto& s: m_table) {
+			if (s.state != 0) MoveIntoTable(next, std::move(s.key), std::move(s.value));
+		}
+		m_table = std::move(next);
+	}
+
+	std::array<InlineSlot, (InlineCap > 0 ? InlineCap : 1)> m_inline {};
+	size_t                                                  m_inline_size = 0;
+	std::vector<Slot>                                       m_table;
+	size_t                                                  m_count = 0;
+};
+
+template <class T, size_t InlineCap = 8>
+using SmallPtrSet = FlatOpenSet<T, FlatPtrHash<std::remove_pointer_t<T>>, std::equal_to<T>, InlineCap>;
+
+template <size_t InlineCap = 8>
+using SmallU32Set = FlatOpenSet<uint32_t, FlatU32Hash, std::equal_to<uint32_t>, InlineCap>;
+
+template <class K, class V, size_t InlineCap = 8>
+using FlatPtrMap = FlatOpenMap<K, V, FlatPtrHash<std::remove_pointer_t<K>>, std::equal_to<K>, InlineCap>;
+
+template <class K1, class K2, class V, size_t InlineCap = 4>
+using FlatPairMap = FlatOpenMap<std::pair<K1, K2>, V, FlatPairPtrHash<K1, K2>, std::equal_to<std::pair<K1, K2>>, InlineCap>;
+
+template <class V, size_t InlineCap = 8>
+using FlatU32Map = FlatOpenMap<uint32_t, V, FlatU32Hash, std::equal_to<uint32_t>, InlineCap>;
+
+using FlatDeadMap = FlatOpenMap<std::array<const Block*, 3>, bool, FlatTriplePtrHash, std::equal_to<std::array<const Block*, 3>>, 8>;
 
 constexpr size_t   MaxChoices    = 16;
 constexpr size_t   MaxHypotheses = 8;
@@ -30,8 +327,83 @@ constexpr uint64_t ScalarBuffer  = 0x10004;
 constexpr uint32_t None          = 0xffffffffu;
 constexpr uint32_t One           = 0xfffffffeu;
 
+template <size_t InlineCap = 16>
+class SmallU32Vec {
+public:
+	SmallU32Vec() = default;
+	SmallU32Vec(std::initializer_list<uint32_t> init) {
+		if (init.size() <= InlineCap) {
+			for (uint32_t v: init) m_inline[m_size++] = v;
+		} else {
+			m_spill.assign(init.begin(), init.end());
+		}
+	}
+
+	[[nodiscard]] bool            empty() const noexcept { return size() == 0; }
+	[[nodiscard]] size_t          size() const noexcept { return m_spill.empty() ? m_size : m_spill.size(); }
+	[[nodiscard]] const uint32_t* data() const noexcept { return m_spill.empty() ? m_inline.data() : m_spill.data(); }
+	[[nodiscard]] uint32_t*       data() noexcept { return m_spill.empty() ? m_inline.data() : m_spill.data(); }
+	[[nodiscard]] const uint32_t* begin() const noexcept { return data(); }
+	[[nodiscard]] const uint32_t* end() const noexcept { return data() + size(); }
+	[[nodiscard]] uint32_t*       begin() noexcept { return data(); }
+	[[nodiscard]] uint32_t*       end() noexcept { return data() + size(); }
+	[[nodiscard]] uint32_t        front() const noexcept { return data()[0]; }
+	[[nodiscard]] uint32_t        back() const noexcept { return data()[size() - 1]; }
+	[[nodiscard]] uint32_t&       operator[](size_t i) noexcept { return data()[i]; }
+	[[nodiscard]] const uint32_t& operator[](size_t i) const noexcept { return data()[i]; }
+
+	void push_back(uint32_t v) {
+		if (m_spill.empty()) {
+			if (m_size < InlineCap) {
+				m_inline[m_size++] = v;
+				return;
+			}
+			m_spill.assign(m_inline.begin(), m_inline.begin() + m_size);
+			m_size = 0;
+		}
+		m_spill.push_back(v);
+	}
+
+	void emplace_back(uint32_t v) { push_back(v); }
+
+	void resize(size_t n) {
+		if (!m_spill.empty()) {
+			if (n <= InlineCap) {
+				std::copy_n(m_spill.data(), n, m_inline.data());
+				m_size = static_cast<uint32_t>(n);
+				m_spill.clear();
+				return;
+			}
+			m_spill.resize(n);
+			return;
+		}
+		if (n <= InlineCap) {
+			if (n > m_size) std::fill(m_inline.begin() + m_size, m_inline.begin() + n, 0u);
+			m_size = static_cast<uint32_t>(n);
+			return;
+		}
+		m_spill.assign(m_inline.begin(), m_inline.begin() + m_size);
+		m_size = 0;
+		m_spill.resize(n, 0u);
+	}
+
+	void clear() noexcept {
+		m_size = 0;
+		m_spill.clear();
+	}
+
+	[[nodiscard]] bool operator==(const SmallU32Vec& other) const noexcept {
+		return size() == other.size() && std::equal(begin(), end(), other.begin());
+	}
+
+private:
+	std::array<uint32_t, InlineCap> m_inline {};
+	uint32_t                        m_size = 0;
+	std::vector<uint32_t>           m_spill;
+};
+
 using Key     = std::vector<uint64_t>;
-using Choices = std::vector<uint32_t>;
+using Choices = SmallU32Vec<MaxChoices>;
 
 enum class Kind : uint64_t { Opaque, Word, Pointer, Load, Op, Half, Join };
 
@@ -61,41 +433,118 @@ public:
 	}
 	[[nodiscard]] const std::vector<uint32_t>& UnboundedBases() const { return m_unbounded; }
 
-	uint32_t Atomic(Kind kind, uint32_t width, Key args, const Inst* inst = nullptr) {
-		Key key {static_cast<uint64_t>(kind), width, reinterpret_cast<uintptr_t>(inst)};
-		key.insert(key.end(), args.begin(), args.end());
-		const auto [at, fresh] = m_atom_ids.try_emplace(std::move(key), static_cast<uint32_t>(m_atoms.size()));
-		if (fresh) m_atoms.push_back({kind, width, std::move(args), inst});
-		return at->second;
+	uint32_t InternAtom(Kind kind, uint32_t width, std::span<const uint64_t> args, const Inst* inst = nullptr) {
+		if (m_atom_buckets.empty()) m_atom_buckets.assign(64, 0);
+		if ((m_atoms.size() + 1) * 10 >= m_atom_buckets.size() * 7) RehashAtoms(m_atom_buckets.size() * 2);
+		const uint64_t h    = HashAtom(kind, width, inst, args);
+		const size_t   mask = m_atom_buckets.size() - 1;
+		size_t         slot = static_cast<size_t>(h) & mask;
+		while (m_atom_buckets[slot] != 0) {
+			const uint32_t id = m_atom_buckets[slot] - 1;
+			const Atom&    a  = m_atoms[id];
+			if (a.kind == kind && a.width == width && a.inst == inst && std::ranges::equal(a.args, args)) return id;
+			slot = (slot + 1) & mask;
+		}
+		const uint32_t id    = static_cast<uint32_t>(m_atoms.size());
+		m_atoms.push_back({kind, width, Key(args.begin(), args.end()), inst});
+		m_atom_buckets[slot] = id + 1;
+		return id;
+	}
+
+	uint32_t AtomicVec(Kind kind, uint32_t width, Key args, const Inst* inst = nullptr) {
+		if (m_atom_buckets.empty()) m_atom_buckets.assign(64, 0);
+		if ((m_atoms.size() + 1) * 10 >= m_atom_buckets.size() * 7) RehashAtoms(m_atom_buckets.size() * 2);
+		const uint64_t h    = HashAtom(kind, width, inst, args);
+		const size_t   mask = m_atom_buckets.size() - 1;
+		size_t         slot = static_cast<size_t>(h) & mask;
+		while (m_atom_buckets[slot] != 0) {
+			const uint32_t id = m_atom_buckets[slot] - 1;
+			const Atom&    a  = m_atoms[id];
+			if (a.kind == kind && a.width == width && a.inst == inst && a.args == args) return id;
+			slot = (slot + 1) & mask;
+		}
+		const uint32_t id    = static_cast<uint32_t>(m_atoms.size());
+		m_atoms.push_back({kind, width, std::move(args), inst});
+		m_atom_buckets[slot] = id + 1;
+		return id;
+	}
+
+	uint32_t Atomic(Kind kind, uint32_t width, std::initializer_list<uint64_t> args, const Inst* inst = nullptr) {
+		return InternAtom(kind, width, std::span<const uint64_t>(args.begin(), args.size()), inst);
+	}
+
+	uint32_t InternNormalized(uint32_t width, uint64_t constant, std::span<const std::pair<uint32_t, uint64_t>> terms) {
+		if (m_form_buckets.empty()) m_form_buckets.assign(64, 0);
+		if ((m_forms.size() + 1) * 10 >= m_form_buckets.size() * 7) RehashForms(m_form_buckets.size() * 2);
+		const uint64_t h     = HashFormParts(width, constant, terms);
+		const size_t   bmask = m_form_buckets.size() - 1;
+		size_t         slot  = static_cast<size_t>(h) & bmask;
+		while (m_form_buckets[slot] != 0) {
+			const uint32_t id = m_form_buckets[slot] - 1;
+			const Form&    f  = m_forms[id];
+			if (f.width == width && f.constant == constant && std::ranges::equal(f.terms, terms)) return id;
+			slot = (slot + 1) & bmask;
+		}
+		const uint32_t id = static_cast<uint32_t>(m_forms.size());
+		m_forms.push_back(Form {width, constant, std::vector<std::pair<uint32_t, uint64_t>>(terms.begin(), terms.end())});
+		m_form_buckets[slot] = id + 1;
+		return id;
 	}
 
 	uint32_t Make(Form form) {
 		const auto mask = WidthMask(form.width);
-		std::ranges::sort(form.terms);
-		std::vector<std::pair<uint32_t, uint64_t>> merged;
-		for (const auto& [atom, scale]: form.terms) {
-			if (!merged.empty() && merged.back().first == atom) {
-				merged.back().second += scale;
-			} else {
-				merged.emplace_back(atom, scale);
+		if (form.terms.size() == 2) {
+			if (form.terms[1] < form.terms[0]) std::swap(form.terms[0], form.terms[1]);
+		} else if (form.terms.size() > 2) {
+			std::ranges::sort(form.terms);
+		}
+		size_t write = 0;
+		for (size_t i = 0; i < form.terms.size();) {
+			const uint32_t atom  = form.terms[i].first;
+			uint64_t       scale = form.terms[i].second;
+			size_t         j     = i + 1;
+			while (j < form.terms.size() && form.terms[j].first == atom) {
+				scale += form.terms[j].second;
+				++j;
 			}
+			scale &= mask;
+			if (scale != 0) form.terms[write++] = {atom, scale};
+			i = j;
 		}
-		form.terms.clear();
-		for (auto [atom, scale]: merged) {
-			if ((scale & mask) != 0) form.terms.emplace_back(atom, scale & mask);
-		}
+		form.terms.resize(write);
 		form.constant &= mask;
-		const auto [at, fresh] = m_form_ids.try_emplace(form, static_cast<uint32_t>(m_forms.size()));
-		if (fresh) m_forms.push_back(std::move(form));
-		return at->second;
+		if (m_form_buckets.empty()) m_form_buckets.assign(64, 0);
+		if ((m_forms.size() + 1) * 10 >= m_form_buckets.size() * 7) RehashForms(m_form_buckets.size() * 2);
+		const uint64_t h     = HashForm(form);
+		const size_t   bmask = m_form_buckets.size() - 1;
+		size_t         slot  = static_cast<size_t>(h) & bmask;
+		while (m_form_buckets[slot] != 0) {
+			const uint32_t id = m_form_buckets[slot] - 1;
+			if (m_forms[id] == form) return id;
+			slot = (slot + 1) & bmask;
+		}
+		const uint32_t id   = static_cast<uint32_t>(m_forms.size());
+		m_forms.push_back(std::move(form));
+		m_form_buckets[slot] = id + 1;
+		return id;
 	}
 
 	[[nodiscard]] const Form& F(uint32_t id) const { return m_forms[id]; }
 	[[nodiscard]] const Atom& A(uint32_t id) const { return m_atoms[id]; }
 
-	uint32_t Constant(uint32_t width, uint64_t value) { return Make({width, value, {}}); }
-	uint32_t Of(uint32_t atom, uint32_t width) { return Make({width, 0, {{atom, 1}}}); }
-	uint32_t Op(uint32_t width, Key args) { return Of(Atomic(Kind::Op, width, std::move(args)), width); }
+	uint32_t Constant(uint32_t width, uint64_t value) {
+		return InternNormalized(width, value & WidthMask(width), {});
+	}
+	uint32_t Of(uint32_t atom, uint32_t width) {
+		const std::pair<uint32_t, uint64_t> term {atom, 1};
+		return InternNormalized(width, 0, {&term, 1});
+	}
+	uint32_t Op(uint32_t width, std::initializer_list<uint64_t> args) {
+		return Of(Atomic(Kind::Op, width, args), width);
+	}
+	uint32_t OpVec(uint32_t width, Key args) {
+		return Of(AtomicVec(Kind::Op, width, std::move(args)), width);
+	}
 
 	uint32_t Load(uint32_t address, uint32_t bytes, uint32_t checked_address = None) {
 		const uint32_t width = bytes * 8u;
@@ -104,29 +553,68 @@ public:
 
 	uint32_t NextCheckedAddress(uint32_t address) {
 		if (address == None || address == One) return address;
-		const auto args = OpOf(address, ScalarBuffer)->args;
-		return Op(64, {ScalarBuffer, args[1], args[2], Add(static_cast<uint32_t>(args[3]), Constant(64, 4))});
+		const auto& args = OpOf(address, ScalarBuffer)->args;
+		const auto  a1   = args[1];
+		const auto  a2   = args[2];
+		const auto  a3   = static_cast<uint32_t>(args[3]);
+		return Op(64, {ScalarBuffer, a1, a2, Add(a3, Constant(64, 4))});
 	}
 
 	uint32_t Add(uint32_t a, uint32_t b, uint64_t factor = 1) {
-		auto       form  = m_forms[a];
-		const auto other = m_forms[b];
-		form.constant += other.constant * factor;
-		for (const auto& [atom, scale]: other.terms) form.terms.emplace_back(atom, scale * factor);
-		return Make(std::move(form));
+		const auto& fa    = m_forms[a];
+		const auto& fb    = m_forms[b];
+		const auto  mask  = WidthMask(fa.width);
+		const auto& ta    = fa.terms;
+		const auto& tb    = fb.terms;
+		m_scratch_terms.clear();
+		size_t ia = 0;
+		size_t ib = 0;
+		while (ia < ta.size() && ib < tb.size()) {
+			const uint32_t ka = ta[ia].first;
+			const uint32_t kb = tb[ib].first;
+			uint32_t       k  = ka;
+			uint64_t       s  = 0;
+			if (ka < kb) {
+				s = ta[ia++].second;
+			} else if (kb < ka) {
+				k = kb;
+				s = tb[ib++].second * factor;
+			} else {
+				s = ta[ia++].second + tb[ib++].second * factor;
+			}
+			s &= mask;
+			if (s != 0) m_scratch_terms.emplace_back(k, s);
+		}
+		while (ia < ta.size()) {
+			const uint64_t s = ta[ia].second & mask;
+			if (s != 0) m_scratch_terms.emplace_back(ta[ia].first, s);
+			++ia;
+		}
+		while (ib < tb.size()) {
+			const uint64_t s = (tb[ib].second * factor) & mask;
+			if (s != 0) m_scratch_terms.emplace_back(tb[ib].first, s);
+			++ib;
+		}
+		return InternNormalized(fa.width, (fa.constant + fb.constant * factor) & mask, m_scratch_terms);
 	}
 
 	uint32_t Scale(uint32_t a, uint64_t factor) {
-		auto form = m_forms[a];
-		form.constant *= factor;
-		for (auto& term: form.terms) term.second *= factor;
-		return Make(std::move(form));
+		if (factor == 1) return a;
+		const auto& fa   = m_forms[a];
+		const auto  mask = WidthMask(fa.width);
+		m_scratch_terms.clear();
+		for (const auto& [atom, scale]: fa.terms) {
+			const uint64_t scaled = (scale * factor) & mask;
+			if (scaled != 0) m_scratch_terms.emplace_back(atom, scaled);
+		}
+		return InternNormalized(fa.width, (fa.constant * factor) & mask, m_scratch_terms);
 	}
 
 	uint32_t Strip(uint32_t a) {
-		auto form     = m_forms[a];
-		form.constant = 0;
-		return Make(std::move(form));
+		const auto& fa = m_forms[a];
+		if (fa.constant == 0) return a;
+		m_scratch_terms = fa.terms;
+		return InternNormalized(fa.width, 0, m_scratch_terms);
 	}
 
 	[[nodiscard]] std::optional<uint64_t> ConstantOf(uint32_t id) const {
@@ -148,33 +636,41 @@ public:
 	}
 
 	uint32_t Widen(uint32_t id) {
-		const auto form = m_forms[id];
+		const auto& form = m_forms[id];
 		if (form.width == 64) return id;
 		if (form.terms.empty()) return Constant(64, form.constant);
 		if (form.constant == 0 && form.terms.size() == 1 && form.terms[0].second < (1u << 16)) {
-			return Make({64, 0, {form.terms[0]}});
+			const auto term = form.terms[0];
+			return InternNormalized(64, 0, {&term, 1});
 		}
 		return Op(64, {Zext, id});
 	}
 
 	uint32_t Lo(uint32_t id) {
-		const auto form = m_forms[id];
+		const auto& form = m_forms[id];
 		if (form.width == 32) return id;
-		uint32_t result = Constant(32, form.constant);
-		for (const auto& [atom, scale]: form.terms) result = Add(result, LoAtom(atom), scale);
+		const uint64_t constant = form.constant;
+		const size_t   n        = form.terms.size();
+		uint32_t       result   = Constant(32, constant);
+		for (size_t i = 0; i < n; ++i) {
+			const auto [atom, scale] = m_forms[id].terms[i];
+			result                   = Add(result, LoAtom(atom), scale);
+		}
 		return result;
 	}
 
 	uint32_t Hi(uint32_t id) {
-		const auto form = m_forms[id];
+		const auto& form = m_forms[id];
 		if (form.width == 32) return Constant(32, 0);
 		if (form.terms.empty()) return Constant(32, form.constant >> 32u);
 		if (form.constant == 0 && form.terms.size() == 1 && form.terms[0].second == 1) {
-			const auto atom = m_atoms[form.terms[0].first];
+			const auto& atom = m_atoms[form.terms[0].first];
 			if (atom.width == 32) return Constant(32, 0);
 			if (atom.kind == Kind::Pointer) return Of(Atomic(Kind::Word, 32, {atom.args[0] + 1u}), 32);
 			if (atom.kind == Kind::Load) {
-				return Load(Add(static_cast<uint32_t>(atom.args[0]), Constant(64, 4)), 4, NextCheckedAddress(static_cast<uint32_t>(atom.args[2])));
+				const auto a0 = static_cast<uint32_t>(atom.args[0]);
+				const auto a2 = static_cast<uint32_t>(atom.args[2]);
+				return Load(Add(a0, Constant(64, 4)), 4, NextCheckedAddress(a2));
 			}
 			if (atom.kind == Kind::Join) return static_cast<uint32_t>(atom.args[1]);
 		}
@@ -187,14 +683,19 @@ public:
 		if (const auto low = ConstantOf(lo); low && high) return Constant(64, *low | *high << 32u);
 		const auto la = AtomOf(lo), ha = AtomOf(hi);
 		if (la && ha) {
-			const auto l = m_atoms[*la], h = m_atoms[*ha];
+			const auto& l = m_atoms[*la];
+			const auto& h = m_atoms[*ha];
 			if (l.kind == Kind::Word && h.kind == Kind::Word && h.args[0] == l.args[0] + 1u) {
 				return Of(Atomic(Kind::Pointer, 64, {l.args[0]}), 64);
 			}
-			if (l.kind == Kind::Load && h.kind == Kind::Load && l.args[1] == 4 && h.args[1] == 4 &&
-			    h.args[0] == Add(static_cast<uint32_t>(l.args[0]), Constant(64, 4))) {
+			if (l.kind == Kind::Load && h.kind == Kind::Load && l.args[1] == 4 && h.args[1] == 4) {
+				const auto l0      = static_cast<uint32_t>(l.args[0]);
 				const auto checked = static_cast<uint32_t>(l.args[2]);
-				return Load(static_cast<uint32_t>(l.args[0]), 8, NextCheckedAddress(checked) == h.args[2] ? checked : One);
+				const auto h0      = h.args[0];
+				const auto h2      = h.args[2];
+				if (h0 == Add(l0, Constant(64, 4))) {
+					return Load(l0, 8, NextCheckedAddress(checked) == h2 ? checked : One);
+				}
 			}
 			if (l.kind == Kind::Half && h.kind == Kind::Half && l.args[0] == h.args[0] && l.args[1] == 0 && h.args[1] == 1) {
 				return static_cast<uint32_t>(l.args[0]);
@@ -212,7 +713,7 @@ public:
 
 private:
 	uint32_t LoAtom(uint32_t id) {
-		const auto atom = m_atoms[id];
+		const auto& atom = m_atoms[id];
 		if (atom.width == 32) return Of(id, 32);
 		switch (atom.kind) {
 			case Kind::Pointer: return Of(Atomic(Kind::Word, 32, {atom.args[0]}), 32);
@@ -222,25 +723,93 @@ private:
 		}
 	}
 
-	std::vector<Atom>             m_atoms;
-	std::vector<uint32_t>         m_unbounded;
-	std::map<Key, uint32_t>       m_atom_ids;
-	std::vector<Form>             m_forms;
-	std::map<Form, uint32_t>      m_form_ids;
+	std::vector<Atom>                                  m_atoms;
+	std::vector<uint32_t>                              m_unbounded;
+	std::vector<std::pair<uint32_t, uint64_t>>         m_scratch_terms;
+
+	[[nodiscard]] static uint64_t HashFormParts(uint32_t width, uint64_t constant, std::span<const std::pair<uint32_t, uint64_t>> terms) noexcept {
+		uint64_t h = Mix64(width);
+		h          = HashCombine(h, constant);
+		h          = HashCombine(h, terms.size());
+		for (const auto& [atom, scale]: terms) {
+			h = HashCombine(h, atom);
+			h = HashCombine(h, scale);
+		}
+		return h;
+	}
+
+	[[nodiscard]] static uint64_t HashAtom(Kind kind, uint32_t width, const Inst* inst, std::span<const uint64_t> args) noexcept {
+		uint64_t h = Mix64(static_cast<uint64_t>(kind));
+		h          = HashCombine(h, width);
+		h          = HashCombine(h, reinterpret_cast<uintptr_t>(inst));
+		h          = HashCombine(h, args.size());
+		for (uint64_t a: args) h = HashCombine(h, a);
+		return h;
+	}
+
+	[[nodiscard]] static uint64_t HashForm(const Form& form) noexcept {
+		return HashFormParts(form.width, form.constant, form.terms);
+	}
+
+	void RehashAtoms(size_t cap) {
+		m_atom_buckets.assign(cap, 0);
+		const size_t mask = cap - 1;
+		for (uint32_t id = 0; id < m_atoms.size(); ++id) {
+			const Atom& a    = m_atoms[id];
+			size_t      slot = static_cast<size_t>(HashAtom(a.kind, a.width, a.inst, a.args)) & mask;
+			while (m_atom_buckets[slot] != 0) slot = (slot + 1) & mask;
+			m_atom_buckets[slot] = id + 1;
+		}
+	}
+
+	void RehashForms(size_t cap) {
+		m_form_buckets.assign(cap, 0);
+		const size_t mask = cap - 1;
+		for (uint32_t id = 0; id < m_forms.size(); ++id) {
+			size_t slot = static_cast<size_t>(HashForm(m_forms[id])) & mask;
+			while (m_form_buckets[slot] != 0) slot = (slot + 1) & mask;
+			m_form_buckets[slot] = id + 1;
+		}
+	}
+
+	std::vector<uint32_t> m_atom_buckets;
+	std::vector<Form>     m_forms;
+	std::vector<uint32_t> m_form_buckets;
 };
 
 void Cap(Choices& choices) {
-	std::vector<uint32_t> unique;
-	for (const auto choice: choices) {
-		if (std::ranges::find(unique, choice) == unique.end()) unique.push_back(choice);
+	if (choices.size() <= 1) return;
+	size_t write = 0;
+	for (size_t i = 0; i < choices.size(); ++i) {
+		const uint32_t c    = choices[i];
+		bool           seen = false;
+		for (size_t k = 0; k < write; ++k) {
+			if (choices[k] == c) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen) {
+			choices[write++] = c;
+			if (write == MaxChoices) break;
+		}
 	}
-	if (unique.size() > MaxChoices) unique.resize(MaxChoices);
-	choices = std::move(unique);
+	choices.resize(write);
 }
 
 void Append(Choices& to, const Choices& from) {
-	to.insert(to.end(), from.begin(), from.end());
 	Cap(to);
+	for (const uint32_t c: from) {
+		if (to.size() >= MaxChoices) break;
+		bool seen = false;
+		for (size_t k = 0; k < to.size(); ++k) {
+			if (to[k] == c) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen) to.push_back(c);
+	}
 }
 
 std::optional<uint32_t> ImmediateU32(Value value) {
@@ -254,19 +823,16 @@ const Inst* ProducerOf(Value value, ValueOpcode opcode) {
 	return inst != nullptr && inst->GetOpcode() == opcode ? inst : nullptr;
 }
 
-size_t BlockIndex(const Program& program, const Block* block) {
-	return static_cast<size_t>(std::ranges::find(program.blocks, block) - program.blocks.begin());
-}
-
 class Order {
 public:
 	explicit Order(const Program& program) {
-		for (size_t index = 0; index < program.blocks.size(); ++index) m_index.emplace(program.blocks[index], index);
+		m_index.Reserve(program.blocks.size());
+		for (size_t index = 0; index < program.blocks.size(); ++index) m_index.TryEmplace(program.blocks[index], index);
 	}
 
 	[[nodiscard]] size_t Of(const Block* block) const {
-		const auto at = m_index.find(block);
-		return at == m_index.end() ? SIZE_MAX : at->second;
+		const auto* at = m_index.Find(block);
+		return at == nullptr ? SIZE_MAX : *at;
 	}
 
 	[[nodiscard]] bool Carried(const Inst& inst) const {
@@ -280,7 +846,7 @@ public:
 	}
 
 private:
-	std::unordered_map<const Block*, size_t> m_index;
+	FlatPtrMap<const Block*, size_t, 16> m_index;
 };
 
 Value Incoming(const Inst& phi, const Block* from) {
@@ -293,33 +859,62 @@ Value Incoming(const Inst& phi, const Block* from) {
 using FForm = std::array<uint32_t, 7>;
 class EdgeReach {
 public:
-	explicit EdgeReach(const Program& program): m_program(program) {
-		for (const auto* block: program.blocks) {
+	explicit EdgeReach(const Program& program, const Order& order): m_program(program) {
+		m_order = &order;
+		const size_t n = program.blocks.size();
+		m_roots.reserve(4);
+		m_succs.resize(n);
+		m_visit.assign(n, 0);
+		m_work.reserve(n < 64 ? n : 64);
+		m_known.resize(n);
+		m_known_ready.assign(n, 0);
+		for (size_t i = 0; i < n; ++i) {
+			const Block* block = program.blocks[i];
 			if (block->ImmPredecessors().empty()) m_roots.push_back(block);
+			auto& out = m_succs[i];
+			out.reserve(block->ImmSuccessors().size());
+			for (const auto* next: block->ImmSuccessors()) {
+				const size_t ni = order.Of(next);
+				if (ni < n) out.push_back(static_cast<uint32_t>(ni));
+			}
 		}
 	}
 
 	[[nodiscard]] bool Dead(const Block* block, const Block* from, const Block* target) const {
-		const auto key = std::tuple {block, from, target};
-		if (const auto at = m_dead.find(key); at != m_dead.end()) return at->second;
+		const std::array<const Block*, 3> key {block, from, target};
+		if (const auto* at = m_dead.Find(key)) return *at;
 		const bool dead = Decided(block, from, target);
-		m_dead.emplace(key, dead);
+		m_dead.TryEmplace(key, dead);
 		return dead;
 	}
 
 private:
 	using Known = std::vector<std::pair<Value, bool>>;
 
-	static bool Reaches(const Block* from, const Block* to, const Block* avoid) {
+	bool Reaches(const Block* from, const Block* to, const Block* avoid) const {
 		if (from == avoid) return false;
-		std::unordered_set<const Block*> seen {from};
-		std::vector<const Block*>        work {from};
-		while (!work.empty()) {
-			const auto* block = work.back();
-			work.pop_back();
-			if (block == to) return true;
-			for (const auto* next: block->ImmSuccessors()) {
-				if (next != avoid && seen.insert(next).second) work.push_back(next);
+		const size_t n        = m_program.blocks.size();
+		const size_t from_idx = m_order->Of(from);
+		const size_t to_idx   = m_order->Of(to);
+		if (from_idx >= n || to_idx >= n) return false;
+		if (from_idx == to_idx) return true;
+		const size_t avoid_idx = avoid != nullptr ? m_order->Of(avoid) : SIZE_MAX;
+		if (++m_visit_gen == 0) {
+			std::ranges::fill(m_visit, 0);
+			m_visit_gen = 1;
+		}
+		const uint32_t gen = m_visit_gen;
+		m_visit[from_idx]  = gen;
+		m_work.clear();
+		m_work.push_back(static_cast<uint32_t>(from_idx));
+		while (!m_work.empty()) {
+			const uint32_t b = m_work.back();
+			m_work.pop_back();
+			for (const uint32_t next: m_succs[b]) {
+				if (next == avoid_idx || m_visit[next] == gen) continue;
+				if (next == to_idx) return true;
+				m_visit[next] = gen;
+				m_work.push_back(next);
 			}
 		}
 		return false;
@@ -331,7 +926,7 @@ private:
 		return std::ranges::none_of(m_roots, [&](const Block* root) { return Reaches(root, block, dominator); });
 	}
 
-	static void Learn(Known& known, Value value, bool truth, const Block* taken, const Block* branch, uint32_t depth = 0) {
+	void Learn(Known& known, Value value, bool truth, const Block* taken, const Block* branch, uint32_t depth = 0) const {
 		value = value.Resolve();
 		if (value.IsImmediate() || depth > 8) return;
 		const auto* inst = value.TryInstruction();
@@ -361,8 +956,8 @@ private:
 	}
 
 	const Known& KnownAt(const Block* from) const {
-		const auto at = m_known.find(from);
-		if (at != m_known.end()) return at->second;
+		const size_t from_idx = m_order->Of(from);
+		if (from_idx < m_known_ready.size() && m_known_ready[from_idx] != 0) return m_known[from_idx];
 		Known known;
 		for (const auto* block: m_program.blocks) {
 			const auto& term = block->terminator;
@@ -375,7 +970,12 @@ private:
 				Learn(known, block->condition, taken, taken ? term.true_block : term.false_block, block);
 			}
 		}
-		return m_known.emplace(from, std::move(known)).first->second;
+		if (from_idx < m_known_ready.size()) {
+			m_known[from_idx]       = std::move(known);
+			m_known_ready[from_idx] = 1;
+			return m_known[from_idx];
+		}
+		return *m_known_fallback.TryEmplace(from, std::move(known)).first;
 	}
 
 	static std::optional<bool> Evaluate(Value value, const Block* block, const Block* from, const Known& known, uint32_t depth) {
@@ -435,8 +1035,15 @@ private:
 
 	const Program&                                                           m_program;
 	std::vector<const Block*>                                                m_roots;
-	mutable std::map<std::tuple<const Block*, const Block*, const Block*>, bool> m_dead;
-	mutable std::unordered_map<const Block*, Known>                          m_known;
+	const Order*                           m_order = nullptr;
+	std::vector<std::vector<uint32_t>>     m_succs;
+	mutable std::vector<uint32_t>          m_visit;
+	mutable uint32_t                       m_visit_gen = 0;
+	mutable std::vector<uint32_t>          m_work;
+	mutable FlatDeadMap                    m_dead;
+	mutable std::vector<Known>             m_known;
+	mutable std::vector<uint8_t>           m_known_ready;
+	mutable FlatPtrMap<const Block*, Known, 4> m_known_fallback;
 };
 
 using World = std::array<std::vector<Value>, 6>;
@@ -512,19 +1119,17 @@ public:
 	}
 
 	uint32_t AlignDword(uint32_t value) {
-		auto form = m_store.F(value);
+		const auto& form = m_store.F(value);
 		if (std::ranges::all_of(form.terms, [](const auto& term) { return (term.second & 3u) == 0u; })) {
-			form.constant &= ~uint64_t {3};
-			return m_store.Make(std::move(form));
+			return (form.constant & ~uint64_t {3}) == form.constant ? value : m_store.InternNormalized(form.width, form.constant & ~uint64_t {3}, form.terms);
 		}
 		return m_store.Op(32, {static_cast<uint64_t>(ValueOpcode::BitwiseAnd32), value, Literal | 0xfffffffcu});
 	}
 
 	uint32_t AlignAddress(uint32_t value) {
-		auto form = m_store.F(value);
+		const auto& form = m_store.F(value);
 		if (std::ranges::all_of(form.terms, [](const auto& term) { return (term.second & 3u) == 0u; })) {
-			form.constant &= ~uint64_t {3};
-			return m_store.Make(std::move(form));
+			return (form.constant & ~uint64_t {3}) == form.constant ? value : m_store.InternNormalized(form.width, form.constant & ~uint64_t {3}, form.terms);
 		}
 		return m_store.Op(64, {DwordBase, value});
 	}
@@ -541,10 +1146,10 @@ public:
 		}
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) return {};
-		if (const auto at = m_words.find(inst); at != m_words.end()) return at->second;
-		if (!m_busy.insert(inst).second) return {Opaque(*inst, 32)};
+		if (const auto* at = m_words.Find(inst)) return *at;
+		if (!m_busy.Insert(inst)) return {Opaque(*inst, 32)};
 		auto result = WordOf(*inst);
-		m_busy.erase(inst);
+		m_busy.Erase(inst);
 		Cap(result);
 		m_words[inst] = result;
 		return result;
@@ -557,10 +1162,10 @@ public:
 		}
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) return {};
-		if (const auto at = m_wides.find(inst); at != m_wides.end()) return at->second;
-		if (!m_busy.insert(inst).second) return {Opaque(*inst, 64)};
+		if (const auto* at = m_wides.Find(inst)) return *at;
+		if (!m_busy.Insert(inst)) return {Opaque(*inst, 64)};
 		auto result = WideOf(*inst);
-		m_busy.erase(inst);
+		m_busy.Erase(inst);
 		Cap(result);
 		m_wides[inst] = result;
 		return result;
@@ -587,14 +1192,14 @@ public:
 		if (l != nullptr && h != nullptr && l->GetOpcode() == ValueOpcode::Phi && h->GetOpcode() == ValueOpcode::Phi &&
 		    l->Parent() == h->Parent()) {
 			if (m_order.Carried(*l)) return {Carried(*l, *h)};
-			if (!m_busy.insert(l).second) return {Opaque(*l, 64)};
+			if (!m_busy.Insert(l)) return {Opaque(*l, 64)};
 			Choices result;
 			for (size_t index = 0; index < l->NumArgs(); ++index) {
 				if (Unreached(*l, index, h)) continue;
 				const auto from = l->PhiBlock(index);
 				Append(result, Pair(l->Arg(index), Incoming(*h, from), depth + 1));
 			}
-			m_busy.erase(l);
+			m_busy.Erase(l);
 			return result;
 		}
 		std::vector<Value> leaves;
@@ -931,7 +1536,7 @@ public:
 		}
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) return {};
-		if (const auto at = m_floats.find(inst); at != m_floats.end()) return at->second;
+		if (const auto* at = m_floats.Find(inst)) return *at;
 		auto result = FloatOf(*inst, value, world, depth);
 		m_floats[inst] = result;
 		return result;
@@ -974,12 +1579,12 @@ public:
 				return Limit(std::move(result));
 			}
 			case ValueOpcode::Phi: {
-				if (m_order.Carried(*inst) || !m_busy.insert(inst).second) break;
+				if (m_order.Carried(*inst) || !m_busy.Insert(inst)) break;
 				std::vector<FForm> result;
 				for (size_t index = 0; index < inst->NumArgs(); ++index) {
 					for (const auto& other: Float(inst->Arg(index), world, depth + 1)) result.push_back(other);
 				}
-				m_busy.erase(inst);
+				m_busy.Erase(inst);
 				return Limit(std::move(result));
 			}
 			case ValueOpcode::FPAdd32:
@@ -1343,7 +1948,7 @@ private:
 			keys = std::move(next);
 		}
 		Choices result;
-		for (auto& key: keys) result.push_back(m_store.Op(width, std::move(key)));
+		for (auto& key: keys) result.push_back(m_store.OpVec(width, std::move(key)));
 		return result;
 	}
 
@@ -1480,12 +2085,12 @@ private:
 	const Order&                                    m_order;
 	Store&                                          m_store;
 	std::vector<Value>                              m_facts;
-	std::unordered_set<const Inst*>                 m_busy;
-	std::unordered_map<const Inst*, Choices>        m_words;
-	std::unordered_map<const Inst*, Choices>        m_wides;
-	std::unordered_map<const Inst*, std::vector<FForm>> m_floats;
-	std::unordered_map<const Inst*, std::unique_ptr<Evaluator>> m_given;
-	std::map<std::pair<const Block*, const Block*>, std::unique_ptr<Evaluator>> m_edges;
+	SmallPtrSet<const Inst*, 8>                               m_busy;
+	FlatPtrMap<const Inst*, Choices, 16>                      m_words;
+	FlatPtrMap<const Inst*, Choices, 16>                      m_wides;
+	FlatPtrMap<const Inst*, std::vector<FForm>, 8>            m_floats;
+	FlatPtrMap<const Inst*, std::unique_ptr<Evaluator>, 4>    m_given;
+	FlatPairMap<const Block*, const Block*, std::unique_ptr<Evaluator>, 4> m_edges;
 	const EdgeReach*                                m_reach  = nullptr;
 	const Block*                                    m_target = nullptr;
 };
@@ -1918,26 +2523,26 @@ std::optional<uint32_t> EdgeTypes(const Block* to, const Block* from) {
 	return std::nullopt;
 }
 
-Block* EnclosingLoop(const Program& program, const Block* block) {
-	const auto at = BlockIndex(program, block);
+Block* EnclosingLoop(const Program& program, const Order& order, const Block* block) {
+	const auto at = order.Of(block);
 	for (auto header = at; header-- > 0;) {
 		const auto& term = program.blocks[header]->terminator;
-		if (term.loop_header && term.continue_block != nullptr && BlockIndex(program, term.continue_block) >= at) {
+		if (term.loop_header && term.continue_block != nullptr && order.Of(term.continue_block) >= at) {
 			return program.blocks[header];
 		}
 	}
 	return nullptr;
 }
 
-Block* OutermostLoop(const Program& program, const Block* block) {
-	Block* loop = EnclosingLoop(program, block);
+Block* OutermostLoop(const Program& program, const Order& order, const Block* block) {
+	Block* loop = EnclosingLoop(program, order, block);
 	while (loop != nullptr) {
-		const auto at    = BlockIndex(program, loop);
-		const auto end   = BlockIndex(program, loop->terminator.continue_block);
+		const auto at    = order.Of(loop);
+		const auto end   = order.Of(loop->terminator.continue_block);
 		Block*     outer = nullptr;
 		for (auto header = at; header-- > 0 && outer == nullptr;) {
 			const auto& term = program.blocks[header]->terminator;
-			if (term.loop_header && term.continue_block != nullptr && BlockIndex(program, term.continue_block) >= end) {
+			if (term.loop_header && term.continue_block != nullptr && order.Of(term.continue_block) >= end) {
 				outer = program.blocks[header];
 			}
 		}
@@ -1947,14 +2552,9 @@ Block* OutermostLoop(const Program& program, const Block* block) {
 	return loop;
 }
 
-bool InLoop(const Program& program, const Block* block, const Block* header, const Block* latch) {
-	const auto at = BlockIndex(program, block);
-	return at >= BlockIndex(program, header) && at <= BlockIndex(program, latch);
-}
-
 std::vector<std::pair<Value, uint32_t>> NodeSources(const Evaluator& ev, const std::vector<Value>& starts) {
 	std::vector<std::pair<Value, uint32_t>> found;
-	std::unordered_set<const Inst*>         seen;
+	SmallPtrSet<const Inst*, 16>            seen;
 	std::vector<std::pair<Value, uint32_t>> queue;
 	for (const auto start: starts) queue.emplace_back(start, 0);
 	for (size_t at = 0; at < queue.size() && at < 8192; ++at) {
@@ -1965,7 +2565,7 @@ std::vector<std::pair<Value, uint32_t>> NodeSources(const Evaluator& ev, const s
 			continue;
 		}
 		const auto* inst = value.TryInstruction();
-		if (inst == nullptr || !seen.insert(inst).second) continue;
+		if (inst == nullptr || !seen.Insert(inst)) continue;
 		switch (inst->GetOpcode()) {
 			case ValueOpcode::Phi:
 				for (size_t index = 0; index < inst->NumArgs(); ++index) queue.emplace_back(inst->Arg(index), distance + 1);
@@ -2143,15 +2743,15 @@ Known Executes(const Inst& load) {
 	return known;
 }
 
-std::unordered_set<const Inst*> Feeding(const Order& order, std::span<const Value> starts) {
-	std::unordered_set<const Inst*> carried, seen;
-	std::vector<Value>              pending(starts.begin(), starts.end());
-	while (!pending.empty() && seen.size() < 4096) {
+SmallPtrSet<const Inst*, 16> Feeding(const Order& order, std::span<const Value> starts) {
+	SmallPtrSet<const Inst*, 16> carried, seen;
+	std::vector<Value>           pending(starts.begin(), starts.end());
+	while (!pending.empty() && seen.Size() < 4096) {
 		const auto* inst = pending.back().Resolve().TryInstruction();
 		pending.pop_back();
-		if (inst == nullptr || !seen.insert(inst).second) continue;
+		if (inst == nullptr || !seen.Insert(inst)) continue;
 		if (inst->GetOpcode() == ValueOpcode::Phi && order.Carried(*inst)) {
-			carried.insert(inst);
+			carried.Insert(inst);
 			continue;
 		}
 		if (inst->GetOpcode() == ValueOpcode::LoadAddressU32 || inst->GetOpcode() == ValueOpcode::ReadConstBuffer) continue;
@@ -2160,7 +2760,7 @@ std::unordered_set<const Inst*> Feeding(const Order& order, std::span<const Valu
 	return carried;
 }
 
-std::optional<bool> Commits(const Order& order, const std::unordered_set<const Inst*>& bases, const Inst& load, Value test, bool want) {
+std::optional<bool> Commits(const Order& order, const SmallPtrSet<const Inst*, 16>& bases, const Inst& load, Value test, bool want) {
 	struct Step {
 		const Inst* inst = nullptr;
 		Known       known;
@@ -2174,7 +2774,7 @@ std::optional<bool> Commits(const Order& order, const std::unordered_set<const I
 		for (const auto& use: step.inst->Uses()) {
 			const auto* user = use.user;
 			const auto  op   = user->GetOpcode();
-			if (op == ValueOpcode::MakeImageAddress || op == ValueOpcode::CompositeConstructU32x4 || bases.contains(user)) {
+			if (op == ValueOpcode::MakeImageAddress || op == ValueOpcode::CompositeConstructU32x4 || bases.Contains(user)) {
 				reached = true;
 				if (Lookup(step.known, test) != want) return false;
 				continue;
@@ -2195,14 +2795,14 @@ std::optional<bool> Commits(const Order& order, const std::unordered_set<const I
 	return reached ? std::optional(true) : std::nullopt;
 }
 
-bool Reach(const Program& program, Block* header, std::vector<std::pair<uint32_t, uint32_t>>& reach, Block*& latch) {
+bool Reach(const Program& program, const Order& order, Block* header, std::vector<std::pair<uint32_t, uint32_t>>& reach, Block*& latch) {
 	if (header == nullptr || header->terminator.continue_block == nullptr || header->terminator.merge_block == nullptr) return false;
 	latch              = header->terminator.continue_block;
 	const auto entries = header->ImmPredecessors();
 	if (entries.size() != 2 || std::ranges::find(entries, latch) == entries.end()) return false;
 	uint32_t begin = UINT32_MAX;
 	uint32_t last  = 0;
-	for (auto at = BlockIndex(program, header); at <= BlockIndex(program, latch) && at < program.blocks.size(); ++at) {
+	for (auto at = order.Of(header); at <= order.Of(latch) && at < program.blocks.size(); ++at) {
 		const auto* block = program.blocks[at];
 		if (block->end_pc > block->start_pc) {
 			begin = std::min(begin, block->start_pc);
@@ -2229,7 +2829,7 @@ OracleWalks Refuse(const char* reason, uint32_t detail = 0) {
 OracleWalks DeriveOracleWalks(const Program& program, std::span<Inst* const> intersections) {
 	if (intersections.empty()) return Refuse("no intersection");
 	const Order       order(program);
-	const EdgeReach   edges(program);
+	const EdgeReach   edges(program, order);
 	Store             store;
 	std::vector<Site> sites;
 	for (auto* bvh: intersections) {
@@ -2285,7 +2885,7 @@ OracleWalks DeriveOracleWalks(const Program& program, std::span<Inst* const> int
 			}
 		}
 	}
-	std::map<uint32_t, Source> computed;
+	FlatU32Map<Source, 8> computed;
 	for (auto& site: sites) {
 		if (site.top) continue;
 		Evaluator ev(program, order, store, site.bvh->Arg(2));
@@ -2307,14 +2907,14 @@ OracleWalks DeriveOracleWalks(const Program& program, std::span<Inst* const> int
 			} else {
 				++std::get<2>(*at);
 			}
-			computed.emplace(base, std::move(*source));
+			computed.TryEmplace(base, std::move(*source));
 			site.top = true;
 		}
 	}
 	const auto source_of = [&](uint32_t base) -> std::optional<Source> {
 		if (auto named = NamedSourceOf(store, base)) return named;
-		const auto at = computed.find(base);
-		return at == computed.end() ? std::nullopt : std::optional<Source> {at->second};
+		const auto* at = computed.Find(base);
+		return at == nullptr ? std::nullopt : std::optional<Source> {*at};
 	};
 	if (named_sources.empty()) return Refuse("no intersection reads a structure named by the user data");
 	std::ranges::stable_sort(named_sources, [](const auto& a, const auto& b) {
@@ -2506,7 +3106,7 @@ OracleWalks DeriveOracleWalks(const Program& program, std::span<Inst* const> int
 	}
 	if (!transform) return Refuse("the instance transform is not affine in the ray");
 	layout.transform = *transform;
-	std::unordered_set<uint32_t> floats;
+	SmallU32Set<16> floats;
 	{
 		Evaluator ev(program, order, store, Value {});
 		for (auto* block: program.blocks) {
@@ -2521,13 +3121,13 @@ OracleWalks DeriveOracleWalks(const Program& program, std::span<Inst* const> int
 				});
 				if (!number) continue;
 				for (const auto word: ev.Word(Value(&inst))) {
-					if (const auto dword = fields.LoadDword(store, word)) floats.insert(*dword);
+					if (const auto dword = fields.LoadDword(store, word)) floats.Insert(*dword);
 				}
 			}
 		}
 	}
 	const auto excluded = [&](uint32_t dword) {
-		return floats.contains(dword) || std::ranges::find(layout.transform, static_cast<uint8_t>(dword)) != layout.transform.end() ||
+		return floats.Contains(dword) || std::ranges::find(layout.transform, static_cast<uint8_t>(dword)) != layout.transform.end() ||
 		       dword == layout.blas_dword || dword == layout.blas_dword + 1u;
 	};
 	std::vector<std::pair<uint32_t, uint32_t>> roots;
@@ -2752,13 +3352,13 @@ OracleWalks DeriveOracleWalks(const Program& program, std::span<Inst* const> int
 	}
 	for (const auto& site: sites) {
 		if (!site.top) continue;
-		Block* header_block = OutermostLoop(program, site.bvh->Parent());
+		Block* header_block = OutermostLoop(program, order, site.bvh->Parent());
 		if (header_block == nullptr) return Refuse("a top-level intersection is not in a natural loop");
 		const auto known = std::ranges::find_if(walks.loops, [&](const auto& loop) { return loop.first == header_block; });
 		auto       at    = static_cast<size_t>(known - walks.loops.begin());
 		if (known == walks.loops.end()) {
 			Block* latch = nullptr;
-			if (!Reach(program, header_block, reach, latch)) return Refuse("the walk has no code range");
+			if (!Reach(program, order, header_block, reach, latch)) return Refuse("the walk has no code range");
 			walks.loops.emplace_back(header_block, latch);
 			walks.loop_headers.emplace_back();
 			at = walks.loops.size() - 1;
