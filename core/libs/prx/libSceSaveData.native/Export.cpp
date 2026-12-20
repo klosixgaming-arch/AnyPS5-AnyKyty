@@ -2305,9 +2305,6 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
         const int recovery = recover_publication_if_needed();
         if (recovery != SAVE_DATA_OK) return recovery;
         const MountSlot mounted = g_slots[slot];
-        if (invalidate && mounted.transaction_dir.empty()) {
-            throw std::runtime_error("sceSaveDataUmount2: invalidation without a prepared save is not implemented");
-        }
         if (!mounted.transaction_dir.empty()) {
             if (!invalidate) {
                 const int rc = publish_transactions({&mounted});
@@ -2343,9 +2340,13 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
 
 static int umount2(uint32_t mode, const SaveDataMountPoint* mount_point, std::string* tracePoint) {
     if (mode == SAVE_DATA_UMOUNT_MODE_INVALIDATE) return unmountMountPoint(mount_point, tracePoint, false, true);
-    if ((mode & ~(SAVE_DATA_UMOUNT_MODE_BACKUP | SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE)) != 0) {
-        SAVEDATA_TRACE("umount2 unsupported mode=0x%x", mode);
-        throw std::runtime_error("sceSaveDataUmount2: unknown mode");
+    const uint32_t unknownBits = mode & ~(SAVE_DATA_UMOUNT_MODE_BACKUP | SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE);
+    if (unknownBits != 0) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "[SAVEDATA:native] sceSaveDataUmount2: mode 0x%x has unknown bits 0x%x, ignored\n", mode, unknownBits);
+            std::fflush(stderr);
+        }
     }
     return unmountMountPoint(mount_point, tracePoint, (mode & SAVE_DATA_UMOUNT_MODE_BACKUP) != 0);
 }
@@ -2896,7 +2897,7 @@ int APS5_VABI sceSaveDataIsDeletingUsbDb(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataIsMounted(std::int32_t /*unknown*/, std::uint32_t* result) {
+int APS5_VABI sceSaveDataIsMounted(std::int32_t, std::uint32_t* result) {
     if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
     if (result == nullptr) NotImplemented_nid_no_patch(__func__);
     std::uint32_t value;
