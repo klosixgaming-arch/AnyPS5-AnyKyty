@@ -261,6 +261,7 @@ public:
 	void DispatchIndirectThreads(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                             bool async_compute);
 	void ReportThin();
+	[[nodiscard]] uint64_t ReadOnlyBufferCacheHits() const noexcept { return m_ro_buffer_cache_hits; }
 	void InvalidatePipelines(std::span<const vk::Pipeline> retired, bool invalidate_graphics_pointers);
 	static void UpdateGraphicsDynamicStateValues(const CommandBuffer& buffer, DynamicState& dynamic_state,
 	                                             bool indexed_viewports, const RenderDepthInfo& depth,
@@ -715,9 +716,10 @@ private:
 		uint32_t                 offset        = 0;
 		vk::DescriptorBufferInfo view;
 	};
-	static constexpr size_t                           ComputeBufferViewSets = 256;
-	std::array<std::array<ComputeBufferView, 2>, ComputeBufferViewSets> m_compute_buffer_views {};
+	static constexpr size_t                           ComputeBufferViewSets = 1024;
+	std::vector<std::array<ComputeBufferView, 2>>     m_compute_buffer_views {ComputeBufferViewSets};
 	std::array<uint8_t, ComputeBufferViewSets>        m_compute_buffer_view_way {};
+	uint64_t                                          m_ro_buffer_cache_hits             = 0;
 	uint64_t                                          m_compute_buffer_view_frame        = UINT64_MAX;
 	uint64_t                                          m_compute_buffer_view_mapping      = 0;
 	uint64_t                                          m_compute_buffer_view_backing      = 0;

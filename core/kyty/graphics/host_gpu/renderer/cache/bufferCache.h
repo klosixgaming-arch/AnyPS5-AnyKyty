@@ -156,6 +156,7 @@ public:
 	[[nodiscard]] bool SettleInFlightReadbacks(uint64_t vaddr, uint64_t size);
 	void ForgetGuestMemory(uint64_t vaddr, uint64_t size);
 	void EnsureRangeContents(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool NoImageStartsAt(uint64_t vaddr) const noexcept;
 	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept { return buffer != nullptr && buffer == m_storage.get(); }
 	[[nodiscard]] std::pair<uint64_t, uint64_t> OwnedRun(uint64_t vaddr, uint64_t size, uint64_t low, uint64_t high) const;
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainRange(uint64_t vaddr, uint64_t size, bool is_written,
@@ -419,7 +420,6 @@ private:
 	[[nodiscard]] bool MayMarkAhead() const noexcept;
 
 	void DiscardGpuWrites(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] bool NoImageStartsAt(uint64_t vaddr) const noexcept;
 	[[nodiscard]] bool SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer);
 	void RecordUploadBatch();
 	[[nodiscard]] bool FlushAndSubmitUploadBatch();

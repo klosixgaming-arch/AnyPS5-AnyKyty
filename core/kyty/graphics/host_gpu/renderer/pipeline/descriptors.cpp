@@ -4842,7 +4842,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 	    cur_backing != m_compute_buffer_view_backing ||
 	    cur_registration != m_compute_buffer_view_registration) {
 		if (++m_compute_buffer_view_gen == 0u) {
-			m_compute_buffer_views    = {};
+			std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
+			          std::array<ComputeBufferView, 2> {});
 			m_compute_buffer_view_way = {};
 			m_compute_buffer_view_gen = 1u;
 		}
@@ -4861,7 +4862,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		                       (resource.formatted ? 2u : 0u);
 		const bool     share = m_draw_buffer_views_on && !resource.written && source.address != 0 && source.size != 0;
 		const DrawStreamRead* streamed = nullptr;
-		if (m_draw_stream_read_count != 0 && !resource.written && (flags & 2u) == 0) {
+		if (m_draw_stream_read_count != 0 && !resource.written &&
+		    ((flags & 2u) == 0 || cache.NoImageStartsAt(source.address))) {
 			for (uint32_t i = 0; i < m_draw_stream_read_count; i++) {
 				const auto& read = m_draw_stream_reads[i];
 				if (read.address == source.address && read.size == source.size && read.offset != UINT64_MAX) {
@@ -4895,7 +4897,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 			const uint64_t reach_size = reach ? reach->size : 0u;
 			const uint64_t lookup_addr = reach ? reach_addr : source.address;
 			const uint64_t lookup_size = reach ? reach_size : source.size;
-			const bool     use_ro_cache = !resource.written && !resource.formatted &&
+			const bool     use_ro_cache = !resource.written &&
+			                              (!resource.formatted ||
+			                               (cache.NoImageStartsAt(source.address) &&
+			                                (!reach || cache.NoImageStartsAt(reach_addr)))) &&
 			                              resource.proven_writes.empty() && source.address != 0 &&
 			                              source.size != 0 &&
 			                              GuestRange {lookup_addr, lookup_size}.Valid() &&
@@ -4905,7 +4910,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 			if (use_ro_cache) {
 				const uint64_t hash =
 				    (source.address >> 4) ^ (source.size >> 4) ^ (reach_addr >> 4) ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull);
-				compute_set = static_cast<size_t>(((hash * 0x9e3779b97f4a7c15ull) >> 56) & (ComputeBufferViewSets - 1));
+				compute_set = static_cast<size_t>(((hash * 0x9e3779b97f4a7c15ull) >> 54) & (ComputeBufferViewSets - 1));
 				for (auto& entry: m_compute_buffer_views[compute_set]) {
 					if (entry.generation == m_compute_buffer_view_gen &&
 					    entry.address == source.address && entry.size == source.size &&
@@ -4930,6 +4935,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				}
 			}
 			if (compute_hit != nullptr) {
+				++m_ro_buffer_cache_hits;
 				prepared.buffers[index] = compute_hit->view;
 				buffer_offset           = compute_hit->offset;
 				if (share && !reach && m_draw_buffer_view_count < m_draw_buffer_views.size()) {
@@ -5259,7 +5265,7 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 				continue;
 			}
 			if (source.size > MaxRange || m_draw_stream_read_count == m_draw_stream_reads.size() ||
-			    resource.formatted ||
+			    (resource.formatted && !cache.NoImageStartsAt(source.address)) ||
 			    queries.MayPrepareRead(source.address, source.size) ||
 			    !cache.IsRegionCpuModified(source.address, source.size)) {
 				continue;

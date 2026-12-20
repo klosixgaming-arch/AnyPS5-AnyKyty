@@ -1009,6 +1009,61 @@ const char* CheckGuestHostViewSharedSlabCoalescing(CommandScheduler& scheduler, 
 	return nullptr;
 }
 
+const char* CheckFormattedReadBufferUsesCacheWhenNoImageStarts(RenderContext& renderer, uint64_t address) {
+	namespace IR = ShaderRecompiler::IR;
+	auto& executor = renderer.GetRenderExecutor();
+	auto& cache    = renderer.GetBufferCache();
+	auto& textures = renderer.GetTextureCache();
+	if (!cache.NoImageStartsAt(address)) return "clean address unexpectedly reported a registered image";
+	ShaderModule module;
+	module.info.stage = ShaderType::Pixel;
+	module.info.info.buffers.push_back({.descriptor_index = 0, .read = true, .formatted = true});
+	module.info.bindings.descriptor_counts[static_cast<size_t>(IR::DescriptorBindingKind::Buffers)] = 1;
+	IR::ResourceSnapshot snapshot;
+	ShaderStageRuntime runtime {.module = &module, .resources = &snapshot};
+	PreparedBindings prepared;
+	prepared.runtime = &runtime;
+	prepared.buffer_sources.push_back({address, Page});
+	prepared.shader_data.resize(module.info.bindings.ShaderDataDwords());
+	const auto hits0 = executor.ReadOnlyBufferCacheHits();
+	executor.RebindBuffers(prepared);
+	const auto first_view = prepared.buffers.front();
+	executor.RebindBuffers(prepared);
+	const auto hits1 = executor.ReadOnlyBufferCacheHits();
+	if (prepared.buffers.front() != first_view) return "formatted read-only buffer returned inconsistent cached view";
+	if (hits1 <= hits0) return "formatted read-only buffer without image missed read-only cache";
+	TextureCache::ImageDesc desc {};
+	desc.info.data            = {address, Page};
+	desc.info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+	desc.info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+	desc.info.type            = Prospero::ImageType::kColor2D;
+	desc.info.extent          = vk::Extent3D {16u, 16u, 1u};
+	desc.info.resources       = {.levels = 1u, .layers = 1u};
+	desc.info.pitch           = 16u;
+	desc.info.bytes_per_block = 4u;
+	desc.info.tile_mode       = Prospero::TileMode::kLinear;
+	desc.info.UpdateSize();
+	desc.view_info.format     = vk::Format::eR8G8B8A8Unorm;
+	desc.view_info.type       = vk::ImageViewType::e2D;
+	desc.type                 = TextureCache::BindingType::Texture;
+	const auto image_id = textures.FindImage(desc);
+	if (!image_id) return "failed to register overlapping image for formatted buffer test";
+	if (cache.NoImageStartsAt(address)) return "NoImageStartsAt ignored registered overlapping image";
+	const auto hits2 = executor.ReadOnlyBufferCacheHits();
+	executor.RebindBuffers(prepared);
+	const auto hits3 = executor.ReadOnlyBufferCacheHits();
+	if (hits3 != hits2) return "formatted read-only buffer hit cache despite overlapping registered image";
+	const uint64_t clean_addr = address + Page;
+	if (!cache.NoImageStartsAt(clean_addr)) return "clean adjacent address unexpectedly reported an image";
+	prepared.buffer_sources[0] = {clean_addr, 2 * Page};
+	const auto hits4 = executor.ReadOnlyBufferCacheHits();
+	executor.RebindBuffers(prepared);
+	executor.RebindBuffers(prepared);
+	const auto hits5 = executor.ReadOnlyBufferCacheHits();
+	if (hits5 <= hits4) return "multi-page formatted read-only buffer without image missed cache";
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1086,6 +1141,16 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 			failures += Report(CheckGpuLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, label_pages));
 			failures += Report(CheckWaitLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, label_pages + Page));
 			renderer.UnmapMemory(label_pages, 2 * Page);
+		}
+	}
+	if (failures == 0) {
+		const auto fmt_page = BlockAt(address, 2) + 9 * Page;
+		if (!renderer.MapMemory(fmt_page, 3 * Page)) {
+			failures += Report("could not register formatted-buffer pages in renderer");
+		} else {
+			failures += Report(CheckFormattedReadBufferUsesCacheWhenNoImageStarts(renderer, fmt_page));
+			scheduler.Finish();
+			renderer.UnmapMemory(fmt_page, 3 * Page);
 		}
 	}
 	if (failures == 0) {
