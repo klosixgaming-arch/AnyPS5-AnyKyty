@@ -84,7 +84,8 @@ extern "C" bool GuestCopyRecoverFault_nid_no_patch(int signal, siginfo_t* info, 
 namespace GuardedCopy {
 
 bool Ready() {
-    static const bool ready = std::getenv("APS5_NO_DIRECT_GUEST_COPY") == nullptr && FaultsCaught();
+    static const bool ready = std::getenv("APS5_NO_DIRECT_GUEST_COPY") == nullptr &&
+                              std::getenv("APS5_GUEST_COPY_SYSCALL") == nullptr && FaultsCaught();
     return ready;
 }
 
