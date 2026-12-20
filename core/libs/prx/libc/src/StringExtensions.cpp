@@ -293,9 +293,11 @@ char* APS5_VABI strsep_nid_postfix(char** text, const char* delimiters) {
         return value == 0;
     });
     const auto [end, value] = scan(token, [&separators](unsigned char character) { return separators[character]; });
+    GuestArena::HostWrite stateAccess(text, sizeof(*text));
+    if (!stateAccess.Open() || !GuestWritable_nid_no_patch(text, sizeof(*text)))
+        throw std::runtime_error("strsep: unwritable cursor");
     char* next = nullptr;
     if (value != 0) {
-        if (!GuestCopyOut_nid_no_patch(text, &token, sizeof(token))) throw std::runtime_error("strsep: unwritable cursor");
         const char nul = 0;
         if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(end), &nul, sizeof(nul)))
             throw std::runtime_error("strsep: unwritable delimiter");
