@@ -1,0 +1,259 @@
+#include "TestVulkanDevice.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
+
+#include <spirv-tools/libspirv.hpp>
+#include <spirv/unified1/spirv.hpp>
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace Libs::Graphics;
+namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+namespace IR         = Recompiler::IR;
+
+constexpr const char* Name = "kyty_shim_stage_position_interp_tess";
+
+uint32_t g_failures = 0;
+
+void Require(bool ok, const std::string& what) {
+	if (ok) return;
+	std::fprintf(stderr, "%s: FAILED: %s\n", Name, what.c_str());
+	std::abort();
+}
+
+void Check(bool ok, const std::string& what) {
+	if (ok) return;
+	if (g_failures++ < 16) std::fprintf(stderr, "%s: FAILED: %s\n", Name, what.c_str());
+}
+
+void ValidateAndDisassemble(const std::vector<uint32_t>& spirv, const std::string& label, std::string& text) {
+	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+	std::string          messages;
+	tools.SetMessageConsumer([&messages](spv_message_level_t, const char*, const spv_position_t&, const char* msg) {
+		messages += msg;
+		messages += '\n';
+	});
+	spvtools::ValidatorOptions options;
+	options.SetUniformBufferStandardLayout(true);
+	options.SetScalarBlockLayout(true);
+	Require(tools.Validate(spirv.data(), spirv.size(), options), label + ": SPIR-V validation failed:\n" + messages);
+	Require(tools.Disassemble(spirv, &text, SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES),
+	        label + ": SPIR-V disassembly failed");
+}
+
+void TestVertexPositionInvariant() {
+	constexpr std::array<uint32_t, 7> VertexPosCode {
+	    0x7e000280u, 0x7e020280u, 0x7e040280u, 0x7e0602f2u,
+	    0xf80008cfu, 0x03020100u, 0xbf810000u,
+	};
+	ShaderVertexInputInfo vertex {};
+	vertex.logical_stage = ShaderType::Vertex;
+	vertex.wave_size     = 64u;
+	std::array<uint32_t, 4> user_data {};
+	Recompiler::CompileOptions options {};
+	options.stage              = ShaderType::Vertex;
+	options.wave_size          = 64u;
+	options.user_data_base     = 0u;
+	options.user_data          = user_data;
+	options.shader_hash        = 0x28210001ull;
+	options.input_info.vertex  = &vertex;
+	const auto                 source     = Recompiler::PrepareShaderSource(VertexPosCode, options);
+	auto                       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto                 plan       = IR::ExtractResourcePlan(translated.program);
+	const IR::SrtRuntime       runtime {.user_data = user_data};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Require(IR::MaterializeResources(plan, runtime, snapshot, specialization), "vertex materialization failed");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+	std::string text;
+	ValidateAndDisassemble(compiled.spirv, "VertexPositionInvariant", text);
+	Check(text.find("OpMemberDecorate %gl_PerVertex 0 Invariant") != std::string::npos ||
+	          text.find(" 0 Invariant") != std::string::npos,
+	      "vertex Position output missing Invariant decoration");
+}
+
+void TestMeshPositionInvariant() {
+	constexpr std::array<uint32_t, 20> MeshPosCode {
+	    0xbefc03ffu, 0x00001003u, 0xbf900009u, 0x7e0202f3u, 0x7e0402f3u, 0x7e060280u, 0x7e0802f2u,
+	    0x7e0c02ffu, 0x40400000u, 0x7d840a81u, 0x02020d01u, 0x7d840a82u, 0x02040d02u, 0x7e0e02ffu,
+	    0x00200400u, 0xf80000cfu, 0x04030201u, 0xf8000941u, 0x00000007u, 0xbf810000u,
+	};
+	ShaderVertexInputInfo vertex {};
+	vertex.logical_stage              = ShaderType::Mesh;
+	vertex.wave_size                  = 64u;
+	vertex.mesh.lds_size_dwords       = 128u;
+	vertex.mesh.threads_num[0]        = 64u;
+	vertex.mesh.threads_num[1]        = 1u;
+	vertex.mesh.threads_num[2]        = 1u;
+	vertex.mesh.host_subgroup_size    = 32u;
+	vertex.mesh.vertices_per_group    = 3u;
+	vertex.mesh.primitives_per_group  = 1u;
+	vertex.mesh.max_vertices          = 64u;
+	vertex.mesh.max_primitives        = 1u;
+	vertex.mesh.input_primitive       = static_cast<uint32_t>(Prospero::PrimitiveType::kTriList);
+	vertex.mesh.output_primitive_size = 3u;
+	vertex.mesh.fast_launch           = false;
+
+	std::array<uint32_t, 2>    user_data {};
+	Recompiler::Spirv::Profile profile {};
+	Recompiler::CompileOptions options {};
+	options.stage             = ShaderType::Mesh;
+	options.wave_size         = 64u;
+	options.user_data_base    = 8u;
+	options.user_data         = user_data;
+	options.shader_hash       = 0x28210002ull;
+	options.profile           = &profile;
+	options.input_info.vertex = &vertex;
+
+	const auto                 source     = Recompiler::PrepareShaderSource(MeshPosCode, options);
+	auto                       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto                 plan       = IR::ExtractResourcePlan(translated.program);
+	const IR::SrtRuntime       runtime {};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Require(IR::MaterializeResources(plan, runtime, snapshot, specialization), "mesh materialization failed");
+	const auto compiled =
+	    Recompiler::CompileProgram(std::move(translated), options, specialization, IR::PushData::MeshDrawDwordCount);
+	std::string text;
+	ValidateAndDisassemble(compiled.spirv, "MeshPositionInvariant", text);
+	Check(text.find("BuiltIn Position") != std::string::npos && text.find("Invariant") != std::string::npos,
+	      "mesh Position output missing Invariant decoration");
+}
+
+void TestPerVertexInterpolationUsesVertexDeltas() {
+	IR::Program program;
+	program.stage     = ShaderType::Pixel;
+	program.wave_size = 64u;
+	program.block_storage.push_back(std::make_unique<IR::Block>());
+	auto& block       = *program.block_storage.back();
+	program.blocks.push_back(&block);
+	block.terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+
+	auto& attr   = block.AppendNewInst(IR::ValueOpcode::GetAttribute, {IR::Value(0u), IR::Value(0u)});
+	auto& attr_f = block.AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&attr)});
+	auto& p0     = block.AppendNewInst(IR::ValueOpcode::GetInterpolationParameter,
+	                                   {IR::Value(0u), IR::Value(0u), IR::Value(0u)});
+	auto& p0_f   = block.AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&p0)});
+	auto& sum    = block.AppendNewInst(IR::ValueOpcode::FPAdd32, {IR::Value(&attr_f), IR::Value(&p0_f)});
+	auto& sum_u  = block.AppendNewInst(IR::ValueOpcode::BitCastU32F32, {IR::Value(&sum)});
+	auto& vec4   = block.AppendNewInst(IR::ValueOpcode::CompositeConstructU32x4,
+	                                   {IR::Value(&sum_u), IR::Value(0u), IR::Value(0u), IR::Value(0u)});
+	program.export_info.push_back({IR::ExportTargetKind::Mrt, 0u, 0xfu, false, false});
+	block.AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&vec4), IR::Value(true)},
+	                    std::bit_cast<uint64_t>(IR::ExportFlags {.index = 0u}));
+
+	ShaderPixelInputInfo pixel {};
+	pixel.wave_size                 = 64u;
+	pixel.input_num                 = 1u;
+	pixel.custom_interpolation_mask = 1u;
+	pixel.target_shader_mask        = 0xfu;
+	pixel.target_output_mode[0]     = 9u;
+	pixel.target_export_mapping.fill(Prospero::ColorComponentMapping {});
+
+	program.srt_plan_complete          = true;
+	program.resource_tracking_complete = true;
+	IR::CollectShaderInfo(program, {.pixel = &pixel});
+
+	const Recompiler::Spirv::Profile profile {};
+	const auto spirv = Recompiler::Spirv::EmitProgram(program, {.pixel = &pixel},
+	                                                  IR::PushData::PixelStart, profile);
+	std::string text;
+	ValidateAndDisassemble(spirv, "PerVertexDeltas", text);
+	Check(text.find("PerVertexKHR") != std::string::npos,
+	      "expected PerVertexKHR interface for GetAttribute + GetInterpolationParameter");
+	Check(text.find("OpFSub") != std::string::npos && text.find("Fma") != std::string::npos,
+	      "PerVertexKHR attribute interpolation did not emit FSub + Fma deltas");
+}
+
+std::string CompileTessIr(bool constant_address, uint32_t attr_offset) {
+	IR::Program program;
+	program.stage     = ShaderType::TessellationControl;
+	program.wave_size = 64u;
+	program.block_storage.push_back(std::make_unique<IR::Block>());
+	auto& block       = *program.block_storage.back();
+	program.blocks.push_back(&block);
+	block.terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+
+	IR::Value addr = IR::Value(attr_offset);
+	if (!constant_address) {
+		auto& lane = block.AppendNewInst(IR::ValueOpcode::LaneId);
+		auto& mul  = block.AppendNewInst(IR::ValueOpcode::IMul32, {IR::Value(&lane), IR::Value(16u)});
+		addr       = IR::Value(&block.AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&mul), IR::Value(attr_offset)}));
+	} else {
+		auto& lane   = block.AppendNewInst(IR::ValueOpcode::LaneId);
+		auto& scaled = block.AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&lane), IR::Value(6u)});
+		auto& sum    = block.AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&scaled), IR::Value(attr_offset)});
+		addr         = IR::Value(&sum);
+	}
+	auto& loaded = block.AppendNewInst(
+	    IR::ValueOpcode::GetTessellationAttribute,
+	    {IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::ControlInput)), addr, IR::Value(true)});
+	block.AppendNewInst(
+	    IR::ValueOpcode::SetTessellationAttribute,
+	    {IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::ControlOutput)), IR::Value(attr_offset),
+	     IR::Value(&loaded), IR::Value(true)});
+
+	ShaderTessellationInputInfo tess {};
+	tess.domain                = 1u;
+	tess.input_control_points  = 3u;
+	tess.output_control_points = 3u;
+	tess.ls_stride             = 64u;
+	tess.hs_stride             = 64u;
+	tess.patch_base            = 0x7fc0u;
+	tess.patch_size            = 16u;
+	ShaderVertexInputInfo vertex {};
+	vertex.logical_stage = ShaderType::TessellationControl;
+	vertex.wave_size     = 64u;
+	vertex.tess          = tess;
+
+	program.srt_plan_complete          = true;
+	program.resource_tracking_complete = true;
+	IR::CollectShaderInfo(program, {.vertex = &vertex});
+
+	const Recompiler::Spirv::Profile profile {};
+	const auto spirv = Recompiler::Spirv::EmitProgram(program, {.vertex = &vertex}, 0u, profile);
+	std::string text;
+	ValidateAndDisassemble(spirv, constant_address ? "TessConstIndex" : "TessDynIndex", text);
+	return text;
+}
+
+void TestConstantTessellationIndices() {
+	for (uint32_t attr = 0u; attr < 4u; attr++) {
+		for (uint32_t comp = 0u; comp < 4u; comp++) {
+			const uint32_t offset   = attr * 16u + comp * 4u;
+			const auto     const_ir = CompileTessIr(true, offset);
+			Check(const_ir.find("OpUMod") == std::string::npos,
+			      "constant tessellation record offset emitted runtime OpUMod at offset " + std::to_string(offset));
+		}
+	}
+	const auto dyn_ir = CompileTessIr(false, 12u);
+	Check(dyn_ir.find("OpUMod") != std::string::npos,
+	      "varying tessellation record offset lost runtime OpUMod");
+}
+
+}
+
+int main() {
+	TestVertexPositionInvariant();
+	TestMeshPositionInvariant();
+	TestPerVertexInterpolationUsesVertexDeltas();
+	TestConstantTessellationIndices();
+	if (g_failures != 0) {
+		std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
+		return 1;
+	}
+	std::printf("%s: ok\n", Name);
+	return 0;
+}

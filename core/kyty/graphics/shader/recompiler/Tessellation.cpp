@@ -1281,10 +1281,12 @@ bool LowerTessellationMemory(IR::Program& program, const CompileOptions& options
 				}
 			}
 #endif
-			if (TessellationBufferBase(*it) == nullptr) continue;
+			const bool shared = SharedAccessOf(it->GetOpcode()) != SharedAccess::None;
+			if (!shared && TessellationBufferBase(*it) == nullptr) continue;
+			const size_t                     address = shared ? 0u : 2u;
 			std::unordered_map<Inst*, Value> resolved;
-			it->SetArg(
-			    2, ActiveAddress(*block, it, it->Arg(2), it->Arg(it->NumArgs() - 1u), resolved));
+			it->SetArg(address, ActiveAddress(*block, it, it->Arg(address),
+			                                  it->Arg(it->NumArgs() - 1u), resolved));
 		}
 	}
 	ConstantPropagationPass(program.blocks, program.wave_size);
