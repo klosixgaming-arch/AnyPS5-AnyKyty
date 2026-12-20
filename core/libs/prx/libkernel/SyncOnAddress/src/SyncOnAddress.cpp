@@ -39,7 +39,6 @@
 #include <cstdio>
 #include <cstdint>
 #include <limits>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -184,14 +183,67 @@ static_assert(sizeof(RobustListsParams) == 24);
 
 struct AddressWaiter {
     TimedWait::SingleWaiterCondition condition;
+    AddressWaiter* prev = nullptr;
+    AddressWaiter* next = nullptr;
     bool woken = false;
+};
+
+struct AddressWaiterQueue {
+    AddressWaiter* head = nullptr;
+    AddressWaiter* tail = nullptr;
+    std::size_t count = 0;
+
+    bool empty() const noexcept { return count == 0; }
+    std::size_t size() const noexcept { return count; }
+    AddressWaiter* front() const noexcept { return head; }
+
+    void push_back(AddressWaiter* waiter) noexcept {
+        waiter->prev = tail;
+        waiter->next = nullptr;
+        if (tail != nullptr) {
+            tail->next = waiter;
+        } else {
+            head = waiter;
+        }
+        tail = waiter;
+        ++count;
+    }
+
+    void pop_front() noexcept {
+        AddressWaiter* first = head;
+        head = first->next;
+        if (head != nullptr) {
+            head->prev = nullptr;
+        } else {
+            tail = nullptr;
+        }
+        first->prev = nullptr;
+        first->next = nullptr;
+        --count;
+    }
+
+    void erase(AddressWaiter* waiter) noexcept {
+        if (waiter->prev != nullptr) {
+            waiter->prev->next = waiter->next;
+        } else {
+            head = waiter->next;
+        }
+        if (waiter->next != nullptr) {
+            waiter->next->prev = waiter->prev;
+        } else {
+            tail = waiter->prev;
+        }
+        waiter->prev = nullptr;
+        waiter->next = nullptr;
+        --count;
+    }
 };
 
 constexpr std::size_t kBucketCount = 64;
 
 struct alignas(64) WaiterBucket {
     std::mutex mutex;
-    std::unordered_map<std::uintptr_t, std::list<AddressWaiter*>> waiters;
+    std::unordered_map<std::uintptr_t, AddressWaiterQueue> waiters;
 };
 
 std::array<WaiterBucket, kBucketCount> g_buckets;
@@ -226,19 +278,22 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
 
     AddressWaiter waiter;
     auto& queue = bucket.waiters[key];
-    const auto position = queue.insert(queue.end(), &waiter);
+    queue.push_back(&waiter);
     const auto isWoken = [&] { return waiter.woken; };
-    const auto waitStart = std::chrono::steady_clock::now();
+    const bool traceEnabled = KernelTraceWaitEnabled();
+    const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!deadlineNanos) {
         waiter.condition.Wait(lock, isWoken);
     } else {
         waiter.condition.WaitUntil(lock, *deadlineNanos, isWoken);
     }
-    const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+    const auto waited = traceEnabled
+        ? std::optional<std::chrono::nanoseconds>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart))
+        : std::nullopt;
 
     woken = waiter.woken;
     if (!woken) {
-        queue.erase(position);
+        queue.erase(&waiter);
         if (queue.empty()) {
             bucket.waiters.erase(key);
         }
@@ -331,7 +386,7 @@ int WaitOnAddress(TValue* address, TValue expected, KernelUseconds* timeout, con
         return SCE_KERNEL_ERROR_EAGAIN;
     }
     if (timeout != nullptr) {
-        const std::uint64_t now = TimedWait::NowNanos();
+        const std::uint64_t now = TimedWait::ClockNanos();
         *timeout = woken && *deadline > now ? static_cast<KernelUseconds>((*deadline - now) / 1000) : 0;
     }
     return woken ? SYNC_ON_ADDRESS_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
@@ -377,7 +432,7 @@ std::uint64_t SaturatingNanos(std::int64_t seconds, std::int64_t nanos) {
     return total <= 0 ? 0 : static_cast<std::uint64_t>(total);
 }
 
-int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::optional<std::uint64_t>& deadlineNanos) {
+int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::optional<std::uint64_t>& deadlineNanos, TimedWait::CivilClockWait& civil) {
     deadlineNanos.reset();
     if (timeArgument == nullptr) {
         return 0;
@@ -401,13 +456,14 @@ int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::option
     if ((time.flags & UMTX_ABSTIME) == 0) {
         remaining = SaturatingNanos(time.timeout.tv_sec, time.timeout.tv_nsec);
     } else {
+        if (!KernelClockStandsStillInPauses(static_cast<int>(time.clockId))) civil.Engage();
         KernelTimespec now{};
         clock_gettime_nid_postfix(static_cast<int>(time.clockId), &now);
 
         remaining = SaturatingNanos(time.timeout.tv_sec - now.tv_sec, time.timeout.tv_nsec - now.tv_nsec);
     }
     if (remaining < UNBOUNDED_WAIT_NANOS) {
-        deadlineNanos = TimedWait::NowNanos() + remaining;
+        deadlineNanos = TimedWait::ClockNanos() + remaining;
     }
     return 0;
 }
@@ -415,7 +471,8 @@ int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::option
 template <class TValue>
 int UmtxWait(void* object, std::uint64_t expected, const void* sizeArgument, const void* timeArgument, const void* caller) {
     std::optional<std::uint64_t> deadline;
-    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline); error != 0) {
+    TimedWait::CivilClockWait civil;
+    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline, civil); error != 0) {
         return error;
     }
     if (object == nullptr) {
@@ -484,7 +541,8 @@ void WakeSemaphoreLocked(std::uintptr_t key, UserSemaphore* semaphore) {
 
 int SemWait(UserSemaphore* semaphore, const void* sizeArgument, const void* timeArgument, const void* caller) {
     std::optional<std::uint64_t> deadline;
-    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline); error != 0) {
+    TimedWait::CivilClockWait civil;
+    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline, civil); error != 0) {
         return error;
     }
     if (semaphore == nullptr) {
@@ -521,7 +579,8 @@ int SemWake(UserSemaphore* semaphore) {
 
 int Sem2Wait(UserSemaphore2* semaphore, const void* sizeArgument, const void* timeArgument, const void* caller) {
     std::optional<std::uint64_t> deadline;
-    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline); error != 0) {
+    TimedWait::CivilClockWait civil;
+    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline, civil); error != 0) {
         return error;
     }
     if (semaphore == nullptr) {
@@ -695,7 +754,8 @@ int MutexLock(UserMutex* mutex, bool acquire, const void* sizeArgument, const vo
         return GUEST_EINVAL;
     }
     std::optional<std::uint64_t> deadline;
-    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline); error != 0) {
+    TimedWait::CivilClockWait civil;
+    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline, civil); error != 0) {
         return error;
     }
     const std::uint32_t id = CurrentOwnerId();
@@ -788,7 +848,7 @@ int MutexWake(UserMutex* mutex) {
     return 0;
 }
 
-int ConditionDeadline(UserCondition* condition, std::uint64_t flags, const void* timeArgument, std::optional<std::uint64_t>& deadlineNanos) {
+int ConditionDeadline(UserCondition* condition, std::uint64_t flags, const void* timeArgument, std::optional<std::uint64_t>& deadlineNanos, TimedWait::CivilClockWait& civil) {
     deadlineNanos.reset();
     if (timeArgument == nullptr) {
         return 0;
@@ -802,12 +862,13 @@ int ConditionDeadline(UserCondition* condition, std::uint64_t flags, const void*
         remaining = SaturatingNanos(timeout.tv_sec, timeout.tv_nsec);
     } else {
         const int clock = (flags & CVWAIT_CLOCKID) != 0 ? static_cast<int>(std::atomic_ref<std::uint32_t>(condition->clockId).load()) : GUEST_CLOCK_REALTIME;
+        if (!KernelClockStandsStillInPauses(clock)) civil.Engage();
         KernelTimespec now{};
         clock_gettime_nid_postfix(clock, &now);
         remaining = SaturatingNanos(timeout.tv_sec - now.tv_sec, timeout.tv_nsec - now.tv_nsec);
     }
     if (remaining < UNBOUNDED_WAIT_NANOS) {
-        deadlineNanos = TimedWait::NowNanos() + remaining;
+        deadlineNanos = TimedWait::ClockNanos() + remaining;
     }
     return 0;
 }
@@ -820,7 +881,8 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
         return error;
     }
     std::optional<std::uint64_t> deadline;
-    if (const int error = ConditionDeadline(condition, flags, timeArgument, deadline); error != 0) {
+    TimedWait::CivilClockWait civil;
+    if (const int error = ConditionDeadline(condition, flags, timeArgument, deadline, civil); error != 0) {
         return error;
     }
     if ((std::atomic_ref<std::uint32_t>(mutex->flags).load() & (UMUTEX_PRIO_INHERIT | UMUTEX_PRIO_PROTECT)) == UMUTEX_PRIO_PROTECT &&
@@ -837,24 +899,27 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
         std::unique_lock<std::mutex> lock(bucket.mutex);
         std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(1);
         auto& queue = bucket.waiters[key];
-        const auto position = queue.insert(queue.end(), &waiter);
+        queue.push_back(&waiter);
         lock.unlock();
         error = MutexUnlock(mutex);
         lock.lock();
         if (error == 0) {
             const auto isWoken = [&] { return waiter.woken; };
-            const auto waitStart = std::chrono::steady_clock::now();
+            const bool traceEnabled = KernelTraceWaitEnabled();
+            const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (!deadline) {
                 waiter.condition.Wait(lock, isWoken);
             } else {
                 waiter.condition.WaitUntil(lock, *deadline, isWoken);
             }
-            waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+            if (traceEnabled) {
+                waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+            }
         }
         woken = waiter.woken;
         if (!woken) {
             auto& current = bucket.waiters[key];
-            current.erase(position);
+            current.erase(&waiter);
             if (current.empty()) {
                 bucket.waiters.erase(key);
                 std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(0);
@@ -917,7 +982,8 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
         return error;
     }
     std::optional<std::uint64_t> deadline;
-    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline); error != 0) {
+    TimedWait::CivilClockWait civil;
+    if (const int error = UmtxDeadline(sizeArgument, timeArgument, deadline, civil); error != 0) {
         return error;
     }
     std::atomic_ref<std::uint32_t> state(rwlock->state);
