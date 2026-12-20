@@ -4,7 +4,7 @@
 
 #include <atomic>
 #include <cstdlib>
-#include <limits>
+#include <utility>
 
 namespace SleepWake {
 
@@ -13,6 +13,8 @@ namespace {
 struct ThreadState {
     unsigned earlyWakes = 0;
     std::uint64_t lastSleepEndNanos = 0;
+    std::uint64_t seenCompletions = 0;
+    bool submitted = false;
     bool sleeping = false;
 };
 
@@ -32,15 +34,19 @@ bool Enabled() {
     return enabled;
 }
 
-bool SleepOnce(std::uint64_t nanos, bool wakeable) {
+}
+
+void Sleep(std::uint64_t nanos) {
     ThreadState& state = State();
     bool woken = false;
-    bool early = false;
-    if (wakeable && nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
-        if (TimedWait::NowNanos() - state.lastSleepEndNanos >= nanos) state.earlyWakes = 0;
+    if (nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
+        const bool run = TimedWait::NowNanos() - state.lastSleepEndNanos < nanos;
+        if (!run) state.earlyWakes = 0;
+        const bool submitted = std::exchange(state.submitted, false);
+        const std::uint64_t observed = run || submitted ? state.seenCompletions : completions.load(std::memory_order_seq_cst);
         if (state.earlyWakes < EARLY_WAKES_PER_RUN) {
             state.sleeping = true;
-            early = TimedWait::SleepNanosUnlessChanged(nanos, completions, completions.load(std::memory_order_seq_cst));
+            const bool early = TimedWait::SleepNanosUnlessChanged(nanos, completions, observed);
             state.sleeping = false;
             if (early) ++state.earlyWakes;
             woken = true;
@@ -48,20 +54,7 @@ bool SleepOnce(std::uint64_t nanos, bool wakeable) {
     }
     if (!woken) TimedWait::SleepNanos(nanos);
     state.lastSleepEndNanos = TimedWait::NowNanos();
-    return early;
-}
-
-}
-
-void Sleep(std::uint64_t nanos) {
-    const bool guest = TimedWait::FollowsGuestClock();
-    const std::uint64_t start = guest ? TimedWait::ClockNanos() : 0;
-    const bool wakeable = nanos <= MAX_WAKEABLE_NANOS;
-    if (SleepOnce(nanos, wakeable) || !guest) return;
-    const std::uint64_t deadline = nanos > std::numeric_limits<std::uint64_t>::max() - start ? std::numeric_limits<std::uint64_t>::max() : start + nanos;
-    for (std::uint64_t wait = TimedWait::WaitNanos(deadline); wait != 0; wait = TimedWait::WaitNanos(deadline)) {
-        if (SleepOnce(wait, wakeable)) return;
-    }
+    state.seenCompletions = completions.load(std::memory_order_seq_cst);
 }
 
 }
@@ -74,7 +67,10 @@ void KernelWakeSleepers_nid_no_patch() {
 }
 
 void KernelNoteGpuSubmit_nid_no_patch() {
-    SleepWake::State().earlyWakes = 0;
+    auto& state = SleepWake::State();
+    state.earlyWakes = 0;
+    state.seenCompletions = SleepWake::completions.load(std::memory_order_seq_cst);
+    state.submitted = true;
 }
 
 }
