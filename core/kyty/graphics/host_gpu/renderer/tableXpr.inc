@@ -38,6 +38,9 @@ bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&         
 		packed_stride |= ShaderRecompiler::IR::StructuredBufferBounds;
 	if (descriptor.OutOfBounds() == 3u)
 		packed_stride |= ShaderRecompiler::IR::ExactBufferBounds;
+	if (descriptor.ChecksIndex() &&
+	    descriptor.GetSize() <= ShaderRecompiler::IR::BufferResource::MaxIndexCheckedSize)
+		packed_stride |= ShaderRecompiler::IR::BufferResource::IndexCheckBit;
 	if (!vector_access) packed_stride = 0u;
 	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
 	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
