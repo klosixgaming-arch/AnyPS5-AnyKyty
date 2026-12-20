@@ -1,6 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/RunReport.hpp"
+
+#include <vulkan/vulkan_core.h>
 #include "prx/libc/include/Shutdown.hpp"
 
 #include <algorithm>
@@ -17,9 +19,11 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <algorithm>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -206,9 +210,29 @@ void FinishTests() {
     Require(SamePath(collector.ReportPath(), executable.path / "anyps5-report.json"), "the report is not next to the executable");
     Require(!fs::exists(collector.ReportPath()), "Start wrote a file");
     collector.NoteQuitRequested(true);
+    {
+        auto held = collector.LockTablesForTest();
+        collector.NoteRenderFailure(RunReport::FailureKind::NullImage, static_cast<uint8_t>(RunReport::NullImageCause::IncompatibleView),
+                                    VK_FORMAT_R16_UNORM, VK_FORMAT_R32_UINT);
+        collector.NoteRenderFailure(RunReport::FailureKind::NullImage, static_cast<uint8_t>(RunReport::NullImageCause::IncompatibleView),
+                                    VK_FORMAT_R16_UNORM, VK_FORMAT_R32_UINT);
+        collector.NoteRenderFailure(RunReport::FailureKind::Dispatch, static_cast<uint8_t>(RunReport::SkipCause::CompileCancelled));
+    }
+    const auto observed = collector.Snapshot(RunReport::Exit::Clean, {}, 3).observed;
+    Require(observed.renderFailureCount == 3 && observed.renderFailures.size() == 2,
+            "render failures were not counted");
+    Require(observed.renderFailures[0].kind == "null-image" &&
+                observed.renderFailures[0].format == "R16Unorm as R32Uint" &&
+                observed.renderFailures[0].count == 2 &&
+                observed.renderFailures[1].kind == "dispatch" &&
+                observed.renderFailures[1].cause == "compile-cancelled",
+            "render failure counts lost their cause or format");
     collector.Finish(RunReport::Exit::Clean, {RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, 3);
     const auto report = Read(collector.ReportPath());
     Require(Contains(report, "\"exit\": \"clean\"") && Contains(report, "\"exitCode\": 3") && Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "\"message\": \"The window was closed.\"") && Contains(report, "\"recovered\": false"), "the finished report is wrong: " + report);
+    Require(Contains(report, "\"renderFailures\"") && Contains(report, "\"total\": 3") &&
+                Contains(report, "\"kind\": \"null-image\"") && Contains(report, "\"kind\": \"dispatch\""),
+            "render failures are missing from the report");
     collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Other, RunReport::Reason::Crash, std::nullopt}, std::nullopt);
     Require(Read(collector.ReportPath()) == report, "a second finish changed the report");
     std::size_t files = 0;
@@ -227,6 +251,46 @@ void SignalQuitTests() {
     collector.Finish(RunReport::Exit::Clean, {RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, 0);
     const auto report = Read(collector.ReportPath());
     Require(Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "without its window being closed") && !Contains(report, "The window was closed."), "a quit without a window close was reported as a closed window: " + report);
+}
+
+void BufferDefectTests() {
+    Directory executable, user;
+    RunReport::Collector collector(SettingsFor(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    const std::uint64_t first = 0x0123456789abcdefull;
+    const std::uint64_t second = 0xfedcba9876543210ull;
+    const auto note = [&](std::uint64_t program, RunReport::BufferDefect defect, std::uint32_t format) {
+        collector.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(defect, format),
+                                    static_cast<std::int32_t>(static_cast<std::uint32_t>(program)),
+                                    static_cast<std::int32_t>(static_cast<std::uint32_t>(program >> 32u)));
+    };
+    {
+        auto held = collector.LockTablesForTest();
+        for (int i = 0; i < 3; ++i) note(first, RunReport::BufferDefect::UndecodableFormat, 79);
+        note(second, RunReport::BufferDefect::ReservedDstSel, 30);
+        note(second, RunReport::BufferDefect::UndecodableFormat, 0);
+    }
+    const auto observed = collector.Snapshot(RunReport::Exit::Clean, {}, 0).observed;
+    Require(observed.renderFailureCount == 5 && observed.renderFailures.size() == 3, "buffer defects were not counted");
+    const auto has = [&](std::string_view cause, std::string_view where, std::int64_t count) {
+        return std::ranges::any_of(observed.renderFailures, [&](const RunReport::RenderFailure& failure) {
+            return failure.kind == "buffer" && failure.cause == cause && failure.format == where && failure.count == count;
+        });
+    };
+    Require(has("undecodable buffer format", "format 79 in program 0123456789abcdef", 3) &&
+                has("reserved buffer dst_sel", "format 30 in program fedcba9876543210", 1) &&
+                has("undecodable buffer format", "format 0 in program fedcba9876543210", 1),
+            "buffer defects lost their program, format or cause");
+    std::vector<std::thread> threads;
+    for (std::uint64_t thread = 0; thread < 4; ++thread) {
+        threads.emplace_back([&, thread] {
+            for (std::uint64_t program = 1; program <= 40; ++program)
+                note((thread << 40u) | program, RunReport::BufferDefect::ReservedDstSel, 5);
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    const auto crowded = collector.Snapshot(RunReport::Exit::Clean, {}, 0).observed;
+    Require(crowded.renderFailureCount == 165, "buffer defects were lost when the program table filled up");
 }
 
 void ConcurrentFinishTests() {
@@ -1303,6 +1367,29 @@ void LongestFrameTest() {
     Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": 12.500"), "a covered longest frame must be written");
 }
 
+void BackendCoverageTest() {
+    const auto own = RunReport::BackendCoverage(false);
+    Require(own.milestones && own.missing && own.shaders && own.unsupported && own.imageFormats && own.descriptors, "the default backend collects every section");
+    const auto kyty = RunReport::BackendCoverage(true);
+    Require(kyty.milestones && kyty.missing, "the Kyty backend collects the milestones, the frame counts and the missing functions");
+    Require(!kyty.shaders && !kyty.unsupported && !kyty.imageFormats && !kyty.descriptors, "the Kyty backend feeds no shader, format or descriptor counter");
+    Directory executable, user;
+    auto settings = Covered(executable.path, user.path, IdA);
+    settings.coverage = kyty;
+    RunReport::Collector collector(std::move(settings));
+    Require(collector.Start(), "the collector did not start");
+    collector.NoteShader(0);
+    collector.NoteGpu(RunReport::GpuInfo{"NVIDIA", "Test GPU", "NVIDIA 575.64.03", "1.3.280"});
+    collector.NoteFramePresented();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    collector.NoteFramePresented();
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto text = Read(collector.ReportPath());
+    Require(Contains(text, "\"framesPresented\": 2") && Contains(text, "\"stage\": \"presents\"") && !Contains(text, "\"averageFps\": null"), "the frames of a Kyty run must be counted: " + text);
+    Require(Contains(text, "\"name\": \"Test GPU\"") && Contains(text, "\"driver\": \"NVIDIA 575.64.03\""), "the GPU of a Kyty run must be written: " + text);
+    Require(Contains(text, "\"shaders\": false") || Contains(text, "\"shaders\":false"), "the report must say that a Kyty run collected no shader section: " + text);
+}
+
 void CompileTimeTest() {
     Directory executable, user;
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
@@ -1344,6 +1431,68 @@ void SlowCompileTest() {
     Require(Contains(Read(collector.ReportPath()), "\"slowCompiles\": 2"), "compiles above 100 ms must be counted, exactly 100 ms is not slow");
 }
 
+void ComputeCompileDefectsTest() {
+    Directory executable, user;
+    auto settings = SettingsFor(executable.path, user.path, IdA);
+    settings.coverage = RunReport::BackendCoverage(true);
+    RunReport::Collector collector(std::move(settings));
+    collector.NoteComputeCompileDefect(0xabcdefULL);
+    collector.NoteComputeCompileDefect(0xabcdefULL);
+    for (std::uint64_t index = 0; index < RunReport::MaxComputeCompileDefects + 1; ++index) {
+        collector.NoteComputeCompileDefect(0xabcdefULL + index);
+    }
+    collector.NoteComputeCompileDefect(0xabcdefULL + RunReport::MaxComputeCompileDefects);
+    collector.NoteComputeCompileDefect(0xabcdefULL + 5);
+    const auto snapshot = collector.Snapshot(RunReport::Exit::Clean, {}, 0);
+    const auto json = RunReport::Serialize(snapshot, {});
+    Require(snapshot.observed.computeCompileDefects == RunReport::MaxComputeCompileDefects + 5,
+            "the total missed a post-startup compile");
+    Require(snapshot.observed.computeCompilePrograms.size() == RunReport::MaxComputeCompileDefects,
+            "the program list must hold each program once, up to the cap");
+    std::set<std::uint64_t> distinct(snapshot.observed.computeCompilePrograms.begin(), snapshot.observed.computeCompilePrograms.end());
+    Require(distinct.size() == snapshot.observed.computeCompilePrograms.size() && distinct.count(0xabcdefULL) == 1 &&
+            distinct.count(0xabcdefULL + RunReport::MaxComputeCompileDefects) == 0,
+            "a program that compiled twice must be listed once, and a program past the cap not at all");
+    Require(Contains(json, "\"computeCompileDefects\"") && Contains(json, "\"severity\": \"DEFECT\"") &&
+            Contains(json, "\"0000000000abcdef\"") && Contains(json, "\"unlisted\": 2"),
+            "the run report omitted the compute defect, its shader hash, or its unlisted count");
+}
+
+void GraphicsCompileDefectsTest() {
+    Directory executable, user;
+    auto settings = SettingsFor(executable.path, user.path, IdA);
+    settings.coverage = RunReport::BackendCoverage(true);
+    RunReport::Collector collector(std::move(settings));
+    collector.NoteGraphicsCompileDefect(1, 0xfeedULL);
+    collector.NoteGraphicsCompileDefect(1, 0xfeedULL);
+    collector.NoteGraphicsCompileDefect(0, 0xfeedULL);
+    collector.NoteGraphicsCompileDefect(2, 0xbeefULL);
+    for (std::uint64_t index = 0; index < RunReport::MaxGraphicsCompileDefects + 1; ++index) {
+        collector.NoteGraphicsCompileDefect(0, 0x100000ULL + index);
+    }
+    collector.NoteGraphicsCompileDefect(7, 0xabcULL);
+    collector.NoteGraphicsCompileDefect(2, 0);
+    const auto snapshot = collector.Snapshot(RunReport::Exit::Clean, {}, 0);
+    const auto json = RunReport::Serialize(snapshot, {});
+    const auto& programs = snapshot.observed.graphicsCompilePrograms;
+    Require(snapshot.observed.graphicsCompileDefects == RunReport::MaxGraphicsCompileDefects + 7,
+            "the total missed a graphics compile after the first draw");
+    Require(programs[0].size() == RunReport::MaxGraphicsCompileDefects && programs[1] == std::vector<std::uint64_t>{0xfeedULL} &&
+            programs[2] == std::vector<std::uint64_t>{0xbeefULL},
+            "each stage must list its programs once, up to the cap, apart from the other stages");
+    Require(programs[0].front() == 0xfeedULL &&
+            std::ranges::find(programs[0], 0x100000ULL + RunReport::MaxGraphicsCompileDefects - 1) == programs[0].end(),
+            "a program past the cap of its stage must not be listed");
+    Require(snapshot.observed.graphicsCompileUnlisted == 4,
+            "compiles past the cap, of an unknown stage or without a program must be counted as unlisted");
+    Require(Contains(json, "\"graphicsCompileDefects\"") && Contains(json, "\"pr\": [") && Contains(json, "\"fs\": [") &&
+            Contains(json, "\"whole\": [") && Contains(json, "\"000000000000beef\"") && Contains(json, "\"unlisted\": 4"),
+            "the run report omitted the graphics defects, a stage, a shader hash, or the unlisted count");
+    RunReport::Collector quiet(SettingsFor(executable.path, user.path, IdA));
+    Require(!Contains(RunReport::Serialize(quiet.Snapshot(RunReport::Exit::Clean, {}, 0), {}), "graphicsCompileDefects"),
+            "a run without graphics defects must not report the block");
+}
+
 void RecipeRedactionTest() {
     RunReport::HostIdentifiers host;
     host.users.push_back("alice");
@@ -1356,6 +1505,7 @@ void RecipeRedactionTest() {
 
 void RecipeEnvironmentTest() {
     Require(RunReport::RecipeVariableAllowed("ANYPS5_GPU"), "an ANYPS5 variable is kept");
+    Require(RunReport::RecipeVariableAllowed("KYTY_NATIVE_RT"), "a KYTY variable is kept");
     Require(!RunReport::RecipeVariableAllowed("PATH"), "a variable outside ANYPS5_ is not recorded");
 #ifdef _WIN32
     Require(RunReport::RecipeVariableAllowed("anyps5_gpu"), "Windows ANYPS5 names are case insensitive");
@@ -1365,12 +1515,20 @@ void RecipeEnvironmentTest() {
     for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE"}) {
         Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named variable was allowed: ") + name);
     }
-    const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}};
-    const auto kept = RunReport::RecipeEnvironment(all);
-    Require(kept == RunReport::EnvironmentVariables({{"ANYPS5_ALPHA", "0"}, {"ANYPS5_ZETA", "1"}}), "the recipe keeps sorted ANYPS5 variables only");
-    const RunReport::EnvironmentVariables mixed{{"anyps5_gpu", "GPU"}, {"AnYpS5_ApI_ToKeN", "hidden"}};
 #ifdef _WIN32
-    Require(RunReport::RecipeEnvironment(mixed) == RunReport::EnvironmentVariables({{"anyps5_gpu", "GPU"}}),
+    Require(RunReport::RecipeVariableAllowed("kyty_native_rt"), "Windows KYTY names are case insensitive");
+#else
+    Require(!RunReport::RecipeVariableAllowed("kyty_native_rt"), "Linux KYTY names are case sensitive");
+#endif
+    for (const char* name : {"KYTY_API_TOKEN", "KYTY_KEYFILE", "KYTY_DB_PASSWORD", "KYTY_client_secret", "KYTY_PSN_PASSCODE", "KYTY_NP_AUTH", "KYTY_SESSION_COOKIE", "KYTY_CREDENTIAL", "KYTY_LOGIN"}) {
+        Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named KYTY variable was allowed: ") + name);
+    }
+    const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}, {"KYTY_NATIVE_RT", "0"}, {"KYTY_ASYNC_PIPELINES", "2"}, {"KYTY_API_TOKEN", "hidden"}};
+    const auto kept = RunReport::RecipeEnvironment(all);
+    Require(kept == RunReport::EnvironmentVariables({{"ANYPS5_ALPHA", "0"}, {"ANYPS5_ZETA", "1"}, {"KYTY_ASYNC_PIPELINES", "2"}, {"KYTY_NATIVE_RT", "0"}}), "the recipe keeps sorted non-secret runtime variables only");
+    const RunReport::EnvironmentVariables mixed{{"kyty_NATIVE_RT", "1"}, {"anyps5_gpu", "GPU"}, {"KyTy_Api_ToKeN", "hidden"}};
+#ifdef _WIN32
+    Require(RunReport::RecipeEnvironment(mixed) == RunReport::EnvironmentVariables({{"anyps5_gpu", "GPU"}, {"kyty_NATIVE_RT", "1"}}),
             "Windows recipe keeps mixed-case settings with their original names and rejects secrets");
 #else
     Require(RunReport::RecipeEnvironment(mixed).empty(), "Linux recipe requires exact-case prefixes");
@@ -1379,18 +1537,22 @@ void RecipeEnvironmentTest() {
         Require(RunReport::RecipeVariableAllowed(name), "the captured environment holds a name the recipe may not record: " + name);
     }
 #ifdef _WIN32
-    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", L"2") != 0, "the mixed-case Windows canary was not set");
-    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", L"hidden") != 0, "the secret Windows canary was not set");
-    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", L"\u00e9") != 0, "the UTF-8 Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"KyTy_ReCiPe_CaSe_TeSt", L"1") != 0, "the mixed-case Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", L"2") != 0, "the second mixed-case Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"KyTy_ReCiPe_Api_ToKeN", L"hidden") != 0, "the secret Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"KyTy_ReCiPe_UtF8_TeSt", L"\u00e9") != 0, "the UTF-8 Windows canary was not set");
     const auto process = RunReport::ProcessEnvironment();
+    SetEnvironmentVariableW(L"KyTy_ReCiPe_CaSe_TeSt", nullptr);
     SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", nullptr);
-    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", nullptr);
-    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", nullptr);
+    SetEnvironmentVariableW(L"KyTy_ReCiPe_Api_ToKeN", nullptr);
+    SetEnvironmentVariableW(L"KyTy_ReCiPe_UtF8_TeSt", nullptr);
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"KyTy_ReCiPe_CaSe_TeSt", "1"}) != process.end(),
+            "the Windows process recipe missed a mixed-case KYTY variable");
     Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_CaSe_TeSt", "2"}) != process.end(),
             "the Windows process recipe missed a mixed-case ANYPS5 variable");
-    Require(std::ranges::none_of(process, [](const auto& entry) { return entry.first == "AnYpS5_ReCiPe_Api_ToKeN"; }),
+    Require(std::ranges::none_of(process, [](const auto& entry) { return entry.first == "KyTy_ReCiPe_Api_ToKeN"; }),
             "the Windows process recipe included a mixed-case secret");
-    Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_UtF8_TeSt", "\xc3\xa9"}) != process.end(),
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"KyTy_ReCiPe_UtF8_TeSt", "\xc3\xa9"}) != process.end(),
             "the Windows process recipe lost a UTF-8 value");
 #endif
     Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", "/home/a/pad/input.json"}, {"ANYPS5_GPU", "x"}}) == std::vector<std::string>({"input.json"}),
@@ -1414,12 +1576,13 @@ void RecipeSerializeTest() {
     recipe.runId = std::string(32u, 'a');
     recipe.build.commit = std::string(40u, 'b');
     recipe.arguments = {"/home/alice/prx/game.elf", "--aps5-report=on"};
-    recipe.environment = {{"ANYPS5_GPU", "AMD Radeon"}, {"ANYPS5_INPUT_CONFIG", "/home/alice/pad.json"}};
+    recipe.environment = {{"ANYPS5_GPU", "AMD Radeon"}, {"ANYPS5_INPUT_CONFIG", "/home/alice/pad.json"}, {"KYTY_NATIVE_RT", "0"}, {"KYTY_SESSION_LOG", "/home/alice/session.log"}};
     recipe.configFiles = {"pad.json"};
     const auto text = RunReport::SerializeRecipe(recipe, host);
     Require(Contains(text, "\"format\": \"anyps5-recipe\"") && Contains(text, "\"version\": 1"), "the recipe lacks its format header: " + text);
     Require(Contains(text, "\"argv\": [\n    \"[redacted]\",\n    \"--aps5-report=on\"\n  ]"), "argv is redacted per value: " + text);
     Require(Contains(text, "\"ANYPS5_GPU\": \"AMD Radeon\"") && Contains(text, "\"ANYPS5_INPUT_CONFIG\": \"[redacted]\""), "environment values are redacted per value: " + text);
+    Require(Contains(text, "\"KYTY_NATIVE_RT\": \"0\"") && !Contains(text, "KYTY_SESSION_LOG"), "KYTY settings are recorded without secret-named variables: " + text);
     Require(Contains(text, "\"configFiles\": [\n    \"pad.json\"\n  ]") && Contains(text, "\"commit\": \"" + std::string(40u, 'b') + "\""), "config names or the build commit are missing: " + text);
     Require(!Contains(text, "alice"), "a user name reached the recipe: " + text);
     Require(Contains(text, "\"input\": {\n    \"recording\": null,\n    \"recordingTruncated\": false,\n    \"script\": null,\n    \"scriptLoopMs\": null,\n    \"replay\": null,\n    \"record\": null,\n    \"live\": false,\n    \"keyboardIgnored\": false\n  }"),
@@ -1433,7 +1596,7 @@ void RecipeSerializeTest() {
     Require(Contains(input, "\"recording\": \"anyps5-pad.txt\",\n    \"recordingTruncated\": true") && Contains(input, "\"scriptLoopMs\": 500") && Contains(input, "\"live\": true"),
             "the input settings are missing: " + input);
     Require(Contains(input, "\"script\": \"[redacted]\"") && !Contains(input, "alice"), "an input file name is filtered like any value: " + input);
-    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}};
+    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}, {"KYTY_API_TOKEN", "hidden"}};
     Require(!Contains(RunReport::SerializeRecipe(recipe, host), "hidden"), "a secret variable value reached the recipe");
 }
 
@@ -1498,7 +1661,7 @@ void RecipeFileTest() {
     Directory executable, user;
     auto settings = Covered(executable.path, user.path, IdA);
     settings.arguments = {"/home/alice/game.elf", "--aps5-report=on"};
-    settings.environment = {{"ANYPS5_GPU", "AMD"}, {"ANYPS5_API_KEY", "hidden"}};
+    settings.environment = {{"ANYPS5_GPU", "AMD"}, {"ANYPS5_API_KEY", "hidden"}, {"KYTY_NATIVE_RT", "0"}, {"KYTY_API_KEY", "hidden"}};
     settings.configFiles = {"pad.json"};
     RunReport::Collector collector(settings);
     Require(collector.Start(), "the collector did not start");
@@ -1507,7 +1670,8 @@ void RecipeFileTest() {
     Require(fs::exists(recipePath), "the recipe was not written next to the report");
     const auto text = Read(recipePath);
     Require(Contains(text, "\"ANYPS5_GPU\": \"AMD\"") && Contains(text, "\"pad.json\"") && Contains(text, "[redacted]"), "the recipe lacks its captured fields: " + text);
-    Require(!Contains(text, "hidden") && !Contains(text, "ANYPS5_API_KEY"), "a secret reached the recipe file");
+    Require(Contains(text, "\"KYTY_NATIVE_RT\": \"0\""), "the recipe file lacks its KYTY setting: " + text);
+    Require(!Contains(text, "hidden") && !Contains(text, "ANYPS5_API_KEY") && !Contains(text, "KYTY_API_KEY"), "a secret reached the recipe file");
 }
 
 void Dump(const fs::path& directory) {
@@ -1552,6 +1716,12 @@ void Dump(const fs::path& directory) {
     o.unsupported = {{std::string("VOP3"), std::string("V_CVT_PK_U8_F32"), 256, std::vector<std::string>{"clamp"}, 150}, {std::nullopt, std::nullopt, 4000, std::nullopt, 2}};
     o.imageFormats = {{1, std::string("GuestFormat1"), RunReport::Status::Rejected, 0, 100}, {2, std::nullopt, RunReport::Status::Unknown, 5, 3}};
     o.descriptors = {{0, RunReport::Status::Accepted, 0, 900}, {6, RunReport::Status::Unknown, 3, 2}};
+    o.computeCompileDefects = 5;
+    o.computeCompilePrograms = {0x0123456789abcdefULL, 0x00000000000000ffULL};
+    o.computeCompileUnlisted = 1;
+    o.graphicsCompileDefects = 6;
+    o.graphicsCompilePrograms = {std::vector<std::uint64_t>{0x1111222233334444ULL}, std::vector<std::uint64_t>{0x00000000000000aaULL, 0x00000000000000bbULL}, std::vector<std::uint64_t>{}};
+    o.graphicsCompileUnlisted = 2;
     auto zero = SampleReport();
     zero.observed.coverage = {true, true, true, true, true, true};
     zero.observed.loaded = 1.0; zero.observed.started = 1.2; zero.observed.firstDraw = 3.0;
@@ -1571,6 +1741,21 @@ void Dump(const fs::path& directory) {
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
     collector.Finish(RunReport::Exit::Clean, {}, 0);
     fs::copy_file(collector.ReportPath(), directory / "collector-clean.json", fs::copy_options::overwrite_existing);
+    Directory bufferExecutable, bufferUser;
+    RunReport::Collector buffers(Covered(bufferExecutable.path, bufferUser.path, IdB));
+    buffers.Start();
+    {
+        auto held = buffers.LockTablesForTest();
+        buffers.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(RunReport::BufferDefect::UndecodableFormat, 79),
+                                  static_cast<std::int32_t>(0x89abcdefu), static_cast<std::int32_t>(0x01234567u));
+        buffers.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(RunReport::BufferDefect::ReservedDstSel, 30),
+                                  static_cast<std::int32_t>(0x89abcdefu), static_cast<std::int32_t>(0x01234567u));
+    }
+    buffers.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto bufferReport = Read(buffers.ReportPath());
+    Require(Contains(bufferReport, "\"kind\": \"buffer\"") && Contains(bufferReport, "undecodable buffer format"),
+            "a buffer defect is missing from the written report: " + bufferReport);
+    fs::copy_file(buffers.ReportPath(), directory / "collector-buffer-defects.json", fs::copy_options::overwrite_existing);
 }
 
 #ifndef _WIN32
@@ -1844,6 +2029,7 @@ int main(int argc, char** argv) {
         Run("privacy", PrivacyTests);
         Run("serialize", SerializeTests);
         Run("finish", FinishTests);
+        Run("buffer-defects", BufferDefectTests);
         Run("signal-quit", SignalQuitTests);
         Run("concurrent-finish", ConcurrentFinishTests);
         Run("fallback", FallbackTests);
@@ -1894,9 +2080,12 @@ int main(int argc, char** argv) {
         Run("frame-ring-wiring", FrameRingWiringTest);
         Run("frame-times-report", FrameTimesReportTest);
         Run("longest-frame", LongestFrameTest);
+        Run("backend-coverage", BackendCoverageTest);
         Run("compile-time-total", CompileTimeTest);
         Run("compile-time-report", CompileTimeReportTest);
         Run("slow-compile-count", SlowCompileTest);
+        Run("compute-compile-defects", ComputeCompileDefectsTest);
+        Run("graphics-compile-defects", GraphicsCompileDefectsTest);
         Run("recipe-redaction", RecipeRedactionTest);
         Run("recipe-environment", RecipeEnvironmentTest);
         Run("recipe-serialize", RecipeSerializeTest);

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <windows.h>
 #include "../prx/libc/include/general/VabiMacros.hpp"
 #include "../prx/libc/include/FailureReport.hpp"
@@ -87,11 +88,68 @@ LONG WINAPI ShrinkSourceInterval(EXCEPTION_POINTERS* info) {
     std::exit(1);
 }
 
+[[noreturn]] void Park() {
+    Sleep(INFINITE);
+    std::abort();
+}
+
+LONG WINAPI ParkFaultingThread(EXCEPTION_POINTERS* info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    info->ContextRecord->Rsp = (info->ContextRecord->Rsp & ~static_cast<DWORD64>(15)) - 8;
+    info->ContextRecord->Rip = reinterpret_cast<DWORD64>(&Park);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+DWORD WINAPI FaultReadingAddressEight(LPVOID) {
+    const std::uintptr_t unmapped = 8;
+    asm volatile("movq (%0), %%rax" : : "r"(unmapped) : "rax", "memory");
+    return 0;
+}
+
+[[noreturn]] void FaultThenWait() {
+    if (AddVectoredExceptionHandler(0, ParkFaultingThread) == nullptr) std::exit(1);
+    HANDLE faulting = CreateThread(nullptr, 0, FaultReadingAddressEight, nullptr, 0, nullptr);
+    if (faulting == nullptr) std::exit(1);
+    WaitForSingleObject(faulting, INFINITE);
+    std::exit(1);
+}
+
+int TestExitAfterReport(const wchar_t* childMode, const DWORD expectedCode) {
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (length == 0 || length == MAX_PATH) return 1;
+    std::wstring command = L"\"" + std::wstring(path) + L"\" " + childMode;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(path, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &child)) return 1;
+    CloseHandle(child.hThread);
+    if (WaitForSingleObject(child.hProcess, 15000) != WAIT_OBJECT_0) {
+        std::fputs("the process is still running 15 s after its fatal report\n", stderr);
+        TerminateProcess(child.hProcess, 1);
+        CloseHandle(child.hProcess);
+        return 1;
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(child.hProcess, &code);
+    CloseHandle(child.hProcess);
+    std::fprintf(stderr, "the process ended with 0x%08lx\n", static_cast<unsigned long>(code));
+    return code == expectedCode ? 0 : 1;
+}
+
 }
 
 int main(int argc, char** argv) {
     if (__error_nid_postfix() == nullptr) return 1;
     if (argc == 2 && std::strcmp(argv[1], "repeat-fatal") == 0) return TestRepeatedFatal();
+    if (argc == 2 && std::strcmp(argv[1], "exit-after-report") == 0) return TestExitAfterReport(L"fault-then-wait", EXCEPTION_ACCESS_VIOLATION);
+    if (argc == 2 && std::strcmp(argv[1], "abort-exits-after-report") == 0) return TestExitAfterReport(L"abort-now", STATUS_STACK_BUFFER_OVERRUN);
+    if (argc == 2 && std::strcmp(argv[1], "abort-now") == 0) {
+        std::fputs("aborting\n", stderr);
+        std::fflush(stderr);
+        std::abort();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "fault-then-wait") == 0) FaultThenWait();
     if (argc == 2 && std::strcmp(argv[1], "fault") == 0) FaultHoldingObject();
     if (argc == 2 && std::strncmp(argv[1], "guarded-", 8) == 0) GuardedWildFault(argv[1]);
     if (argc == 2 && std::strcmp(argv[1], "report") == 0) {

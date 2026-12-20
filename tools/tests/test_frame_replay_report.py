@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import frame_replay_compare as compare
 import frame_replay_report as report
 import frame_replay_sweep as sweep
 
@@ -177,6 +178,34 @@ class WarmPassSummaryTests(unittest.TestCase):
 
 
 class FrameReplayReportTests(unittest.TestCase):
+    def test_skipped_memory_counts(self):
+        cases = (
+            ({}, False),
+            ({"skipped_mib": 0.1}, True),
+            ({"skipped_bytes": 0}, False),
+            ({"skipped_bytes": 4096}, True),
+            ({"skipped_bytes": 0, "skipped_mib": 0.1}, True),
+            ({"skipped_bytes": (1 << 64) - 1}, True),
+        )
+        for fields, unhealthy in cases:
+            with self.subTest(fields=fields):
+                native = {**NATIVE, **fields}
+                result = report.parse_replay_result(json.dumps(native), HOST, COMMIT)
+                self.assertEqual(result["native"], native)
+                if unhealthy:
+                    self.assertEqual(len(result["issues"]), 1)
+                    self.assertIn("skipped memory", result["issues"][0])
+                else:
+                    self.assertEqual(result["issues"], [])
+
+        for count in (None, False, True, -1, 4096.0, "4096", 1 << 64):
+            with self.subTest(malformed=count):
+                native = dict(NATIVE, skipped_bytes=count)
+                result = report.parse_replay_result(json.dumps(native), HOST, COMMIT)
+                self.assertIsNone(result["native"])
+                self.assertEqual(len(result["issues"]), 1)
+                self.assertIn("skipped_bytes", result["issues"][0])
+
     def test_bad_saved_metrics_do_not_break_other_observations(self):
         assessment = report.parse_replay_result(json.dumps(NATIVE), HOST)
         trial = {"phase": "trial", "iteration": 1, "returncode": 0, "timed_out": False, "log_limit": False}
@@ -363,7 +392,7 @@ class FrameReplayReportTests(unittest.TestCase):
             self.assertEqual(value["host"]["gpu"]["driver"], "Test Driver")
             self.assertEqual(value["host"]["count"], 1)
             self.assertEqual(value["issues"], [])
-            self.assertTrue(any("zero does not prove" in item for item in value["unknowns"]))
+            self.assertTrue(any("without skipped_bytes" in item and "skipped_mib" in item for item in value["unknowns"]))
             self.assertTrue(any("UUID" in item for item in value["unknowns"]))
             self.assertEqual(value["host"]["sha256"], hashlib.sha256(value["host"]["raw"].encode()).hexdigest())
             self.assertEqual(report.parse_replay_host_report(HOST.replace("\n", "\r\n"))["raw"], HOST.replace("\n", "\r\n"))
@@ -558,7 +587,7 @@ class FrameReplaySweepTests(unittest.TestCase):
     def bundle(self, name, *, capture=b"same capture", baseline_environment=None,
                baseline_executable=b"replay executable", candidate_exit=0, missing_candidate=False,
                repeat=None, trials=1, baseline_native=None, candidate_native=None,
-               baseline_exit=0, candidate_host=None):
+               baseline_exit=0, candidate_host=None, kyty_title_id=None):
         root = self.root / name
         metadata = {"magic": "aps5-frame-capture 1", "frames": 3, "unreadable_bytes": 0,
                     "host_only_sample_bytes": 0, "warnings": []}
@@ -580,6 +609,8 @@ class FrameReplaySweepTests(unittest.TestCase):
                            "candidate": {**arm, "environment": {"APS5_TEST_SETTING": "private setting value"}}}}
         if repeat is not None:
             recipe["repeat"] = repeat
+        if kyty_title_id is not None:
+            recipe["kyty_title_id"] = kyty_title_id
         runs = []
         for iteration in range(1, trials + 1):
             for arm_name in ("baseline", "candidate"):
@@ -589,6 +620,10 @@ class FrameReplaySweepTests(unittest.TestCase):
                 runs.append({"arm": arm_name, "phase": "trial", "iteration": iteration, "path": relative})
                 run = root / relative
                 run.mkdir(parents=True)
+                if kyty_title_id is not None:
+                    metadata = run / "app0" / "sce_sys" / "param.json"
+                    metadata.parent.mkdir(parents=True)
+                    metadata.write_bytes(compare._kyty_title_metadata(kyty_title_id))
                 native = baseline_native if arm_name == "baseline" else candidate_native
                 stderr = candidate_host if arm_name == "candidate" and candidate_host is not None else HOST
                 code = baseline_exit if arm_name == "baseline" else candidate_exit
@@ -716,6 +751,30 @@ class FrameReplaySweepTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(result.stdout, "")
+
+    def test_rejects_mismatched_kyty_title_id(self):
+        plain = self.bundle("plain")
+        alpha = self.bundle("alpha", kyty_title_id="TEST_ALPHA")
+        beta = self.bundle("beta", kyty_title_id="TEST_BETA")
+        for label, first, second in (
+            ("absent-vs-present", plain, alpha),
+            ("present-vs-absent", alpha, plain),
+            ("different-ids", alpha, beta),
+        ):
+            with self.subTest(pair=label):
+                result = self.sweep(("First", first), ("Second", second))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("Second: staged baseline or baseline settings differ", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_accepts_matching_kyty_title_recipes(self):
+        first = self.bundle("first", kyty_title_id="TEST_ALPHA")
+        second = self.bundle("second", kyty_title_id="TEST_ALPHA")
+        result = self.sweep(("First", first), ("Second", second))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("The cases share the same staged capture and baseline recipe", result.stdout)
+        self.assertEqual(result.stdout.count("| healthy (1) | complete |"), 2)
+        self.assertNotIn("evidence issues", result.stdout)
 
     def test_refuses_tampered_evidence(self):
         first = self.bundle("first")

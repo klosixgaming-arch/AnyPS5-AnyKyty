@@ -200,7 +200,6 @@ static void TestDestroy(const DestroyCase& testCase) {
     Require(last.deleter == nullptr);
     Require(last.libContext == &context);
 
-    // A deleterless pointer with no live LibContext is left alone, as the module does.
     WriteCount(object, offset, 1);
     IntrusivePtr pooled{object, nullptr, &context};
     testCase.destroy(&pooled);

@@ -67,6 +67,30 @@ OTHER = [
 
 
 class SkipJsonTests(unittest.TestCase):
+    def test_lavapipe_allowances_require_exact_test_reason(self):
+        allowed = TOOL.parent / "lavapipe_allowed_skips.txt"
+        reasons = (
+            ("kyty_shim_rt_corpus", "KYTY_RT_CORPUS_DIR names no folder with a manifest.txt, skipped"),
+            ("kyty_shim_hot_write_watch", "skipped, asynchronous userfaultfd write protection is unavailable"),
+            ("kyty_shim_buffer_budget_preflight",
+             "skipped, every memory heap has VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: no host heap for the spill allocator"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "result.xml"
+            for name, reason in reasons:
+                for output, skipped_message, expected in ((f"{name}: {reason}", "SKIP_RETURN_CODE=77", 0),
+                                                          (f"{name}: skipped, assertion failed, coverage lost", "SKIP_RETURN_CODE=77", 1),
+                                                          (f"{name}: {reason}\n{name}: skipped, assertion failed", "SKIP_RETURN_CODE=77", 1),
+                                                          (f"{name}: {reason}", "assertion failed", 1)):
+                    with self.subTest(name=name, output=output, skipped_message=skipped_message):
+                        root = f'<testsuite><testcase name="{name}"><skipped message="{skipped_message}"/><system-out>{output}</system-out></testcase></testsuite>'
+                        report.write_text(root, encoding="utf-8")
+                        text = io.StringIO()
+                        with contextlib.redirect_stdout(text):
+                            status = check_skips.main([str(report), "--allowed", str(allowed), "--json"])
+                        self.assertEqual(status, expected)
+                        self.assertEqual(json.loads(text.getvalue())["unexpected"], [name] if expected else [])
+
     def test_policy_decisions_match_text_mode(self):
         import json
         with tempfile.TemporaryDirectory() as directory:

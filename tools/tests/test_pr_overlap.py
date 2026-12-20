@@ -1338,6 +1338,58 @@ class MergeBaseTests(unittest.TestCase):
             self.assertEqual(pr_overlap.merge_base("refs/pr/2"), "two")
 
 
+class DefaultBaseTests(unittest.TestCase):
+    def test_detects_remote_head_symref(self):
+        def fake_git(*args):
+            if args[:3] == ("symbolic-ref", "--quiet", "--short") and args[3] == "refs/remotes/origin/HEAD":
+                return "origin/AnyKyty\n"
+            raise subprocess.CalledProcessError(1, ["git", *args])
+
+        with patch.object(pr_overlap, "git", side_effect=fake_git):
+            self.assertEqual(pr_overlap.default_base(), "AnyKyty")
+
+    def test_falls_back_to_anykyty_branch_when_main_is_absent(self):
+        def fake_git(*args):
+            if args[:3] == ("rev-parse", "--verify", "--quiet") and args[3] == "refs/remotes/origin/AnyKyty^0":
+                return "deadbeef\n"
+            raise subprocess.CalledProcessError(1, ["git", *args])
+
+        with patch.object(pr_overlap, "git", side_effect=fake_git):
+            self.assertEqual(pr_overlap.default_base(), "AnyKyty")
+
+    def test_falls_back_to_main_when_no_refs_match(self):
+        with patch.object(pr_overlap, "git", side_effect=subprocess.CalledProcessError(1, ["git"])):
+            self.assertEqual(pr_overlap.default_base(), "main")
+
+    def test_main_uses_detected_default_base_when_base_is_omitted(self):
+        seen_open_prs = []
+        seen_base_commit = []
+        stdout = []
+
+        def fake_open_prs(base):
+            seen_open_prs.append(base)
+            return {}
+
+        def fake_base_commit(base):
+            seen_base_commit.append(base)
+            return "a" * 40
+
+        with patch.object(pr_overlap, "REPO", getattr(pr_overlap, "REPO", None), create=True), \
+                patch.object(pr_overlap, "BASE_REF", pr_overlap.BASE_REF), \
+                patch.object(pr_overlap, "default_base", return_value="AnyKyty"), \
+                patch.object(pr_overlap, "open_prs", side_effect=fake_open_prs), \
+                patch.object(pr_overlap, "base_commit", side_effect=fake_base_commit), \
+                patch.object(pr_overlap, "fetch_heads", return_value="a" * 40), \
+                patch.object(pr_overlap, "pull_requests_with", return_value={}), \
+                patch.object(pr_overlap, "main_status", return_value={"sceFoo": {}}), \
+                patch("builtins.print", side_effect=lambda text, end="": stdout.append(text)):
+            code = pr_overlap.main(["--repo", "simnJS/AnyPS5", "--names", "sceFoo"])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen_open_prs, ["AnyKyty"])
+        self.assertEqual(seen_base_commit, ["AnyKyty"])
+        self.assertIn("  AnyKyty: no matching PS5 export\n", stdout[0])
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--shard":
         if len(sys.argv) != 3 or "/" not in sys.argv[2]:
