@@ -1280,7 +1280,7 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 	auto cmd_offset = NormalizeRegisterOffset(buffer[0]);
 
 	if (cmd_offset == Pm4::CX_NOP) {
-		return 2;
+		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
 	return SetRegisters(cp, g_hw_ctx_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
@@ -1291,7 +1291,7 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 
 	auto cmd_offset = buffer[0];
 	if (cmd_offset == Pm4::SH_NOP) {
-		return 2;
+		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
 	EXIT_NOT_IMPLEMENTED(cmd_offset >= Pm4::SH_NUM);
