@@ -909,9 +909,9 @@ DirectBacking ChooseDirectBacking() {
     } preserve;
     const auto requested = RequestedDirectPages();
     const auto mode = ShmemHugeMode();
-    if (requested == DirectPages::Demand) {
-        std::fprintf(stderr, "[memory] direct memory: 4 KiB pages on demand, as KYTY_DIRECT_MEMORY_PAGES asks\n");
-        return {CreatePhysicalFile(), DirectPages::Demand};
+    if (requested == DirectPages::Populated) {
+        std::fprintf(stderr, "[memory] direct memory: mappings populated when they are made while the host has room, as KYTY_DIRECT_MEMORY_PAGES asks\n");
+        return {CreatePhysicalFile(), DirectPages::Populated};
     }
     if (requested == DirectPages::PrivateHuge || (!requested && !mode.empty() && mode != "deny")) {
         if (const int file = CreatePrivateHugeFile(); file >= 0) {
@@ -920,9 +920,9 @@ DirectBacking ChooseDirectBacking() {
         }
         if (requested) throw std::runtime_error("KYTY_DIRECT_MEMORY_PAGES=private: cannot mount a private tmpfs in a user namespace");
     }
-    std::fprintf(stderr, "[memory] direct memory: mappings populated when they are made while the host has room%s\n",
+    std::fprintf(stderr, "[memory] direct memory: 4 KiB pages on demand%s\n",
                  requested ? ", as KYTY_DIRECT_MEMORY_PAGES asks" : ", since huge pages are unavailable");
-    return {CreatePhysicalFile(), DirectPages::Populated};
+    return {CreatePhysicalFile(), DirectPages::Demand};
 }
 
 const DirectBacking& Backing() {
