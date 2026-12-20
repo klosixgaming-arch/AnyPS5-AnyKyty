@@ -81,6 +81,24 @@ std::vector<uint32_t> BuildDynamicVfetchVs() {
 	};
 }
 
+std::vector<uint32_t> BuildDynamicSamplerPs(bool supported_offset) {
+	return {
+	    Sop2(supported_offset ? 0x1eu : 0x26u, 13u, supported_offset ? (0x80u + 4u) : (0x80u + 16u), 12u),
+	    SmemW0(0x0au, 12u, 0u),
+	    SmemW1(13u, 0u),
+	    0xbf8c0000u,
+	    0x7e0402ffu,
+	    0x3fa00000u,
+	    0x7e0602f0u,
+	    0xf0800f08u,
+	    0x00610402u,
+	    0xbf8c3f70u,
+	    ExpW0(0u, 0xfu, true),
+	    ExpW1(4u, 5u, 6u, 7u),
+	    0xbf810000u,
+	};
+}
+
 }
 
 int main() {
@@ -117,6 +135,45 @@ int main() {
 		Require(!Recompiler::IR::EnterTableMode(bad_translated.program, bad_reason),
 		        "expected EnterTableMode to refuse unsafe buffer flag");
 	}
+
+	ShaderPixelInputInfo ps_input {};
+	ps_input.wave_size = 64;
+	const std::array<uint32_t, 16> ps_user_data {};
+	Recompiler::CompileOptions ps_options;
+	ps_options.stage              = ShaderType::Pixel;
+	ps_options.wave_size          = 64;
+	ps_options.host_subgroup_size = 64;
+	ps_options.user_data_base     = 0;
+	ps_options.shader_hash        = 0x0fedcba987654321ull;
+	ps_options.user_data          = ps_user_data;
+	ps_options.input_info.pixel   = &ps_input;
+	ps_options.table_mode         = true;
+
+	const auto ps_words      = BuildDynamicSamplerPs(true);
+	auto       ps_translated = Recompiler::TranslateProgram(ps_words, ps_options);
+	auto&      ps_ir         = ps_translated.program;
+	std::string ps_reason;
+	Require(Recompiler::IR::EnterTableMode(ps_ir, ps_reason),
+	        "expected dynamic sampler EnterTableMode to succeed, got refusal: " + ps_reason);
+	Require(ps_ir.table_plan.samplers.size() == 1, "expected 1 sampler descriptor in table_plan");
+	uint32_t shift_evals = 0;
+	uint32_t buffer_evals = 0;
+	for (const auto& op : ps_ir.table_plan.eval_ops) {
+		if (op.opcode == Recompiler::IR::TablePlan::EvalOp::Opcode::ShiftLeftLogical32) ++shift_evals;
+		if (op.opcode == Recompiler::IR::TablePlan::EvalOp::Opcode::ReadConstBuffer) {
+			Require(op.bounded, "expected ReadConstBuffer eval_op to be bounded");
+			Require(op.d.kind == Recompiler::IR::TablePlan::Operand::Kind::Eval,
+			        "expected dynamic ReadConstBuffer offset to reference Eval operand");
+			++buffer_evals;
+		}
+	}
+	Require(shift_evals == 1 && buffer_evals == 4, "expected 1 ShiftLeftLogical32 and 4 bounded ReadConstBuffer ops");
+
+	const auto bad_ps_words      = BuildDynamicSamplerPs(false);
+	auto       bad_ps_translated = Recompiler::TranslateProgram(bad_ps_words, ps_options);
+	std::string bad_ps_reason;
+	Require(!Recompiler::IR::EnterTableMode(bad_ps_translated.program, bad_ps_reason),
+	        "expected EnterTableMode to refuse unsupported dynamic ReadConstBuffer offset");
 
 	std::printf("%s: ok\n", Name);
 	return 0;
