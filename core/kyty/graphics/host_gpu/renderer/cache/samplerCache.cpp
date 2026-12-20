@@ -63,7 +63,7 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	float      max_lod    = 0.0f;
 	if (static_cast<Prospero::SamplerMipFilter>(mip_filter) != Prospero::SamplerMipFilter::kNone) {
 		min_lod = static_cast<float>(r.MinLod()) / 256.0f;
-		max_lod = static_cast<float>(r.MaxLod()) / 256.0f;
+		max_lod = std::max(static_cast<float>(r.MaxLod()) / 256.0f, min_lod);
 	}
 
 	vk::SamplerCreateInfo sampler_info {};
@@ -120,13 +120,15 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	sampler_info.addressModeU = to_vk_address_mode(r.ClampX());
 	sampler_info.addressModeV = to_vk_address_mode(r.ClampY());
 	sampler_info.addressModeW = to_vk_address_mode(r.ClampZ());
-    const auto max_lod_bias = m_graphics.GetPhysicalDeviceProperties().limits.maxSamplerLodBias;
+    const auto& limits = m_graphics.GetPhysicalDeviceProperties().limits;
+    const auto max_lod_bias = limits.maxSamplerLodBias;
     sampler_info.mipLodBias = std::clamp(
         static_cast<float>(static_cast<int16_t>((r.LodBias() ^ 0x2000u) - 0x2000u)) / 256.0f,
         -max_lod_bias, max_lod_bias
     );
-	sampler_info.anisotropyEnable        = (aniso ? VK_TRUE : VK_FALSE);
-	sampler_info.maxAnisotropy           = aniso_ratio;
+	const float max_anisotropy           = std::min(aniso_ratio, limits.maxSamplerAnisotropy);
+	sampler_info.anisotropyEnable        = (aniso && max_anisotropy > 1.0f ? VK_TRUE : VK_FALSE);
+	sampler_info.maxAnisotropy           = sampler_info.anisotropyEnable == VK_TRUE ? max_anisotropy : 1.0f;
 	sampler_info.compareEnable           = depth_compare;
 	sampler_info.compareOp               = static_cast<vk::CompareOp>(r.DepthCompareFunc());
 	sampler_info.minLod                  = min_lod;
@@ -135,6 +137,7 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	sampler_info.unnormalizedCoordinates = (r.ForceUnormCoords() ? VK_TRUE : VK_FALSE);
 
 	if (r.ForceUnormCoords()) {
+		sampler_info.minFilter        = sampler_info.magFilter;
 		sampler_info.addressModeU     = vk::SamplerAddressMode::eClampToEdge;
 		sampler_info.addressModeV     = vk::SamplerAddressMode::eClampToEdge;
 		sampler_info.addressModeW     = vk::SamplerAddressMode::eClampToEdge;

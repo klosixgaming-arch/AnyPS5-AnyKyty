@@ -71,8 +71,10 @@ void SysFileClose(sys_file_t* f) {
 }
 
 uint64_t SysFileSize(sys_file_t& f) {
-	LARGE_INTEGER s;
-	GetFileSizeEx(f.handle, &s);
+	LARGE_INTEGER s {};
+	if (GetFileSizeEx(f.handle, &s) == 0) {
+		return 0;
+	}
 	return s.QuadPart;
 }
 

@@ -20,7 +20,9 @@
 #include <utility>
 #include <vector>
 
-#if defined(__linux__)
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -433,12 +435,17 @@ std::string Write(GraphicContext& graphics, uint64_t awaited, uint64_t reached, 
 	const auto now  = SteadyNs();
 	const auto wall = std::time(nullptr);
 	char       stamp[32] {};
-	std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&wall));
-#if defined(__linux__)
-	const auto pid = static_cast<long long>(getpid());
+	std::tm    local_time {};
+#if defined(_WIN32)
+	const bool have_time = localtime_s(&local_time, &wall) == 0;
+	const auto pid       = static_cast<long long>(_getpid());
 #else
-	const long long pid = 0;
+	const bool have_time = localtime_r(&wall, &local_time) != nullptr;
+	const auto pid       = static_cast<long long>(getpid());
 #endif
+	if (!have_time || std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local_time) == 0) {
+		std::snprintf(stamp, sizeof(stamp), "00000000-000000");
+	}
 	const auto path = (std::filesystem::path(Directory()) /
 	                   ("stall-" + std::string(stamp) + "-tick" + std::to_string(awaited) + ".txt"))
 	                      .string();

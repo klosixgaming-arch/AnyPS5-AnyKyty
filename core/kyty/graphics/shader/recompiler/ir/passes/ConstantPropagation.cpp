@@ -778,7 +778,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				Replace(inst, Value(static_cast<uint32_t>(value.U16())));
 			} else if (auto* producer = value.TryInstruction();
 			           producer != nullptr && producer->GetOpcode() == ValueOpcode::ConvertU16U32) {
-				Replace(inst, producer->Arg(0));
+				Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::BitwiseAnd32,
+				                                       {producer->Arg(0), Value(0xffffu)})));
 			}
 			return;
 		}
@@ -795,7 +796,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				Replace(inst, Value(static_cast<uint32_t>(value.U8())));
 			} else if (auto* producer = value.TryInstruction();
 			           producer != nullptr && producer->GetOpcode() == ValueOpcode::ConvertU8U32) {
-				Replace(inst, producer->Arg(0));
+				Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::BitwiseAnd32,
+				                                       {producer->Arg(0), Value(0xffu)})));
 			}
 			return;
 		}

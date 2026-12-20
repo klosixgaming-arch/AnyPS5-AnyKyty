@@ -345,7 +345,7 @@ std::vector<File::DirEntry> File::GetDirEntries(const std::filesystem::path& pat
 bool File::RenameFile(const std::filesystem::path& src,
                       const std::filesystem::path& dst)
 {
-	if (IsArchivePath(src) || IsArchivePath(dst)) {
+	if (IsArchivePath(src) || IsArchivePath(dst) || !GetInfo(src)) {
 		return false;
 	}
 	if (IsFileExisting(dst)) {
