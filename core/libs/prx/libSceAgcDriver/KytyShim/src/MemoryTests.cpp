@@ -1187,6 +1187,33 @@ void TestBackingDmaBuf() {
             alias[0] = 0x29;
             Require(original[Page] == 0x29 && original[0] == 0x37);
             Require(::munmap(alias, Page) == 0 && ::close(fd) == 0);
+            Require(host[0] == 0x29);
+            const auto view_rss_kb = [&]() -> std::uint64_t {
+                std::FILE* smaps = std::fopen("/proc/self/smaps", "r");
+                Require(smaps != nullptr);
+                const auto target = reinterpret_cast<std::uintptr_t>(host);
+                char line[512];
+                bool inside = false;
+                std::uint64_t rss = 0;
+                while (std::fgets(line, sizeof(line), smaps) != nullptr) {
+                    unsigned long long start = 0, end = 0, val = 0;
+                    if (std::sscanf(line, "%llx-%llx ", &start, &end) == 2) {
+                        inside = start <= target && target < end;
+                    } else if (inside && std::sscanf(line, "Rss: %llu kB", &val) == 1) {
+                        rss = val;
+                        break;
+                    }
+                }
+                std::fclose(smaps);
+                return rss;
+            };
+            const auto rss_before = view_rss_kb();
+            Require(rss_before > 0);
+            Memory::TrimViewPages();
+            const auto rss_after = view_rss_kb();
+            Require(rss_after < rss_before);
+            std::uint8_t check = 0;
+            Require(original[Page] == 0x29 && Memory::TryReadBacking(Address(mapping) + Page, &check, 1) && check == 0x29);
         }
         Require(sceKernelMunmap(Address(direct), 2 * Page) == 0 && sceKernelReleaseDirectMemory(phys, 2 * Page) == 0);
         Require(sceKernelMunmap(Address(flexible), 2 * Page) == 0);

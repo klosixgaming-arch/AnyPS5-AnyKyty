@@ -614,6 +614,7 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 						next_heap_check = Clock::now() + std::chrono::seconds(30);
 					}
 				}
+				LibKernel::Memory::TrimViewPages();
 			}
 		}
 		if (m_libraries != nullptr) {
