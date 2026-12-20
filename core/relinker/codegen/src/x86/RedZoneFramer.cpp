@@ -1370,6 +1370,7 @@ void frameSegment(
                 const auto& insn = body[k];
                 if (insn.Info.FlowKind == ControlFlowKind::IndirectJump) return !tables.contains(k);
                 if (insn.Info.FlowKind != ControlFlowKind::UnconditionalJump || !insn.Info.HasBranchTarget) return false;
+                if (insn.Info.HasRipRelativeDisp) return true;
                 const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;
                 return (target < static_cast<std::int64_t>(start) || target >= static_cast<std::int64_t>(limit)) && tailCallTarget(target);
             };
@@ -1399,7 +1400,7 @@ void frameSegment(
             };
             const auto copiedJump = [&](const std::size_t k) -> std::optional<Copied> {
                 const auto& insn = body[k];
-                if (insn.Info.FlowKind == ControlFlowKind::UnconditionalJump)
+                if (insn.Info.FlowKind == ControlFlowKind::UnconditionalJump && !insn.Info.HasRipRelativeDisp)
                     return Copied{{0xe9, 0, 0, 0, 0}, {{1, 5, static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp, false}}};
                 Copied jump{std::vector<std::uint8_t>(at(k), at(k) + insn.Length), {}};
                 if (insn.Info.HasRipRelativeDisp) {
@@ -1567,7 +1568,7 @@ void frameSegment(
                 if ((flow == ControlFlowKind::UnconditionalJump || flow == ControlFlowKind::ConditionalBranch) && insn.Info.HasBranchTarget) {
                     const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;
                     if (insn.Info.HasRipRelativeDisp || target < static_cast<std::int64_t>(start) || target >= static_cast<std::int64_t>(functionEnd)) {
-                        if (flow != ControlFlowKind::UnconditionalJump || !tailCallTarget(target)) { reason = "branch leaves the function"; continue; }
+                        if (flow != ControlFlowKind::UnconditionalJump || (!insn.Info.HasRipRelativeDisp && !tailCallTarget(target))) { reason = "branch leaves the function"; continue; }
                         tailCall = true;
                     }
                 }
@@ -1673,7 +1674,7 @@ void frameSegment(
                             if (!reach(c, layout)) return false;
                         continue;
                     }
-                    if ((flow == ControlFlowKind::ConditionalBranch || flow == ControlFlowKind::UnconditionalJump) && insn.Info.HasBranchTarget) {
+                    if ((flow == ControlFlowKind::ConditionalBranch || flow == ControlFlowKind::UnconditionalJump) && insn.Info.HasBranchTarget && !insn.Info.HasRipRelativeDisp) {
                         const auto target = index.find(static_cast<std::size_t>(static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp));
                         if (target == index.end() || !reach(target->second, layout)) return false;
                     }
