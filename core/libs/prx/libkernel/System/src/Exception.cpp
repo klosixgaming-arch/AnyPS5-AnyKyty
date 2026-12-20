@@ -1586,11 +1586,12 @@ void ChainFault(int hostSignal, siginfo_t* info, void* context) {
     for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
         if (FaultSignals[i] != hostSignal) continue;
         const auto& previous = previousFaultActions[i];
-        if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
+        const bool hasHandler = previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr;
+        if ((previous.sa_flags & SA_SIGINFO) != 0 && hasHandler && previous.sa_sigaction != nullptr) {
             previous.sa_sigaction(hostSignal, info, context);
             return;
         }
-        if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr) {
+        if (hasHandler) {
             previous.sa_handler(hostSignal);
             return;
         }
@@ -1639,15 +1640,36 @@ void InstallFaultDelivery() {
     (void)installed;
 }
 
+int HostFaultSignal(int guest) {
+    if (guest == SignalIllegal) return SIGILL;
+    if (guest == SignalFloatingPoint) return SIGFPE;
+    if (guest == SignalBus) return SIGBUS;
+    if (guest == SignalSegmentation) return SIGSEGV;
+    return 0;
+}
+
+int GuestFaultSignal(int hostSignal) {
+    if (hostSignal == SIGILL) return SignalIllegal;
+    if (hostSignal == SIGFPE) return SignalFloatingPoint;
+    if (hostSignal == SIGBUS) return SignalBus;
+    if (hostSignal == SIGSEGV) return SignalSegmentation;
+    return 0;
+}
+
 void RebindFaultDelivery(int hostSignal, void (*superseded)(int)) {
     for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
         auto& previous = previousFaultActions[i];
-        if (FaultSignals[i] == hostSignal && (previous.sa_flags & SA_SIGINFO) == 0 && previous.sa_handler == superseded) previous.sa_handler = SIG_DFL;
+        if (FaultSignals[i] == hostSignal && superseded != nullptr && (previous.sa_flags & SA_SIGINFO) == 0 && previous.sa_handler == superseded) previous.sa_handler = SIG_DFL;
     }
     struct sigaction current{};
     if (sigaction(hostSignal, nullptr, &current) != 0)
         throw std::system_error(errno, std::generic_category(), "sigaction: cannot read the host fault handler");
     if ((current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == DeliverFault) return;
+    if (superseded == nullptr) {
+        for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
+            if (FaultSignals[i] == hostSignal) previousFaultActions[i] = current;
+        }
+    }
     const auto action = FaultAction();
     if (sigaction(hostSignal, &action, nullptr) != 0)
         throw std::system_error(errno, std::generic_category(), "sigaction: cannot install the host fault handler");
@@ -2027,10 +2049,28 @@ void InstallSiginfoFaultDelivery(int guest, void (*dispatcher)(int)) {
     InstallFaultDelivery();
 #endif
 #ifdef __linux__
-    if (guest == SignalFloatingPoint) RebindFaultDelivery(SIGFPE, dispatcher);
+    if (const int hostSignal = HostFaultSignal(guest)) RebindFaultDelivery(hostSignal, dispatcher);
 #else
     static_cast<void>(guest);
     static_cast<void>(dispatcher);
+#endif
+}
+
+void RebindActiveFaultDelivery(int hostSignal) {
+#ifdef __linux__
+    const int guest = GuestFaultSignal(hostSignal);
+    if (guest == 0) return;
+    if (Handler(guest) == nullptr && !SiginfoFaultHandlerInstalled(guest)) return;
+    struct sigaction current{};
+    if (sigaction(hostSignal, nullptr, &current) != 0) return;
+    if ((current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == DeliverFault) return;
+    for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
+        if (FaultSignals[i] == hostSignal) previousFaultActions[i] = current;
+    }
+    const auto action = FaultAction();
+    sigaction(hostSignal, &action, nullptr);
+#else
+    static_cast<void>(hostSignal);
 #endif
 }
 
@@ -2051,7 +2091,12 @@ int APS5_VABI sceKernelInstallExceptionHandler(int signum, void* handler) {
  void* expected = nullptr;
  if (!handlers[signum].compare_exchange_strong(expected, handler, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_EAGAIN;
 #if defined(_WIN32) || defined(__linux__)
- if (FaultSignal(signum)) InstallFaultDelivery();
+ if (FaultSignal(signum)) {
+  InstallFaultDelivery();
+#ifdef __linux__
+  if (const int hostSignal = HostFaultSignal(signum)) RebindFaultDelivery(hostSignal, nullptr);
+#endif
+ }
 #endif
  return 0;
 }

@@ -266,25 +266,41 @@ def load_frame_intervals(path):
     if not stripped:
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
-    if stripped[0] in "[{":
+    parsed_single = False
+    if stripped[0] == "[":
         try:
             payload = json.loads(stripped, object_pairs_hook=unique_json_object)
         except (ValueError, RecursionError) as error:
             raise ValueError(f"{path}: {error}") from error
-        if isinstance(payload, list):
-            raw_values = payload
-        elif isinstance(payload, dict):
+        if not isinstance(payload, list):
+            raise ValueError(f"{path}: expected JSON array or object")
+        raw_values = payload
+        parsed_single = True
+    elif stripped[0] == "{":
+        try:
+            payload = json.loads(stripped, object_pairs_hook=unique_json_object)
+        except json.JSONDecodeError as error:
+            if "\n" not in stripped:
+                raise ValueError(f"{path}: {error}") from error
+            payload = None
+        except (ValueError, RecursionError) as error:
+            raise ValueError(f"{path}: {error}") from error
+        if payload is not None:
+            if not isinstance(payload, dict):
+                raise ValueError(f"{path}: expected JSON array or object")
             for key in ("frame_intervals_ms", "intervals_ms", "frame_ms", "interval_ms", "ms"):
                 if key in payload:
-                    if not isinstance(payload[key], list):
+                    if isinstance(payload[key], list):
+                        raw_values = payload[key]
+                    elif key in ("frame_ms", "interval_ms", "ms") and not isinstance(payload[key], bool) and isinstance(payload[key], (int, float)):
+                        raw_values = [payload[key]]
+                    else:
                         raise ValueError(f"{path}: {key} must be a JSON array")
-                    raw_values = payload[key]
+                    parsed_single = True
                     break
             else:
                 raise ValueError(f"{path}: JSON object missing frame interval list")
-        else:
-            raise ValueError(f"{path}: expected JSON array or object")
-    else:
+    if not parsed_single:
         for line_number, line in enumerate(stripped.splitlines(), 1):
             item = line.strip()
             if not item or item.startswith("#"):

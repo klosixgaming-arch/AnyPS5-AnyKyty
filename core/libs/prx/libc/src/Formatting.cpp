@@ -409,37 +409,206 @@ public:
     void Advance(std::ptrdiff_t count) { consumed += count; }
     std::ptrdiff_t Consumed() const { return consumed; }
 
-    bool MalformedFloatAhead(unsigned long width) const {
-        const unsigned long limit = width == 0 ? ULONG_MAX : width;
-        char ahead[9]{};
-        unsigned long read = 0;
-        const auto next = [&]() -> int {
-            if (read >= sizeof(ahead) || read >= limit) return EOF;
-            const int byte = ReadHost([this] { return std::fgetc(file); });
-            if (byte != EOF) ahead[read++] = static_cast<char>(byte);
-            return byte;
+    int ScanFloat(const char* directive, unsigned long width, bool suppress, void* target, int* count, bool& malformed) const {
+        const std::size_t limit = width == 0 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(width);
+        std::string token;
+        const auto pull = [&]() -> int {
+            if (token.size() >= limit) return EOF;
+            return ReadHost([this] { return std::fgetc(file); });
+        };
+        const auto putBackOne = [&](int byte) {
+            if (byte != EOF) std::ungetc(byte, file);
+        };
+        const auto putBackToken = [&]() {
+            for (std::size_t index = token.size(); index > 0; --index) {
+                if (std::ungetc(static_cast<unsigned char>(token[index - 1]), file) == EOF) break;
+            }
         };
         const auto lower = [](int byte) { return byte == EOF ? EOF : std::tolower(byte); };
-        bool malformed = false;
-        int byte = next();
-        if (byte == '+' || byte == '-') byte = next();
-        if (byte == '0') {
-            byte = next();
+
+        int byte = pull();
+        if (byte == EOF) return EOF;
+        if (byte == '+' || byte == '-') {
+            token.push_back(static_cast<char>(byte));
+            byte = pull();
+            if (byte == EOF) {
+                *count = -1;
+                return 0;
+            }
+        }
+
+        if (lower(byte) == 'i') {
+            token.push_back(static_cast<char>(byte));
+            bool matchedInf = true;
+            for (const char expected : {'n', 'f'}) {
+                byte = pull();
+                if (lower(byte) != expected) {
+                    putBackOne(byte);
+                    matchedInf = false;
+                    break;
+                }
+                token.push_back(static_cast<char>(byte));
+            }
+            if (matchedInf) {
+                byte = pull();
+                if (lower(byte) == 'i') {
+                    token.push_back(static_cast<char>(byte));
+                    bool matchedInfinity = true;
+                    for (const char expected : {'n', 'i', 't', 'y'}) {
+                        byte = pull();
+                        if (lower(byte) != expected) {
+                            putBackOne(byte);
+                            matchedInfinity = false;
+                            break;
+                        }
+                        token.push_back(static_cast<char>(byte));
+                    }
+                    if (!matchedInfinity) {
+                        malformed = true;
+                        putBackToken();
+                        return 0;
+                    }
+                } else {
+                    putBackOne(byte);
+                }
+            }
+        } else if (lower(byte) == 'n') {
+            token.push_back(static_cast<char>(byte));
+            bool matchedNan = true;
+            for (const char expected : {'a', 'n'}) {
+                byte = pull();
+                if (lower(byte) != expected) {
+                    putBackOne(byte);
+                    matchedNan = false;
+                    break;
+                }
+                token.push_back(static_cast<char>(byte));
+            }
+            if (matchedNan) {
+                byte = pull();
+                if (byte == '(') {
+                    token.push_back(static_cast<char>(byte));
+                    for (;;) {
+                        byte = pull();
+                        if (byte == EOF) break;
+                        if (byte == ')') {
+                            token.push_back(static_cast<char>(byte));
+                            break;
+                        }
+                        const int lowered = lower(byte);
+                        if (!(byte >= '0' && byte <= '9') && !(lowered >= 'a' && lowered <= 'z') && byte != '_') {
+                            putBackOne(byte);
+                            break;
+                        }
+                        token.push_back(static_cast<char>(byte));
+                    }
+                } else {
+                    putBackOne(byte);
+                }
+            }
+        } else if (byte == '0') {
+            token.push_back(static_cast<char>(byte));
+            byte = pull();
             if (byte == 'x' || byte == 'X') {
-                byte = next();
-                malformed = byte == EOF || (std::isxdigit(byte) == 0 && byte != '.');
+                token.push_back(static_cast<char>(byte));
+                byte = pull();
+                if (byte == EOF || (std::isxdigit(byte) == 0 && byte != '.')) {
+                    putBackOne(byte);
+                    malformed = true;
+                    putBackToken();
+                    return 0;
+                }
+                bool sawHexDigit = false;
+                bool sawDot = false;
+                while (byte != EOF) {
+                    if (std::isxdigit(byte) != 0) {
+                        sawHexDigit = true;
+                        token.push_back(static_cast<char>(byte));
+                    } else if (byte == '.' && !sawDot) {
+                        sawDot = true;
+                        token.push_back(static_cast<char>(byte));
+                    } else {
+                        break;
+                    }
+                    byte = pull();
+                }
+                if (sawHexDigit && (byte == 'p' || byte == 'P')) {
+                    token.push_back(static_cast<char>(byte));
+                    byte = pull();
+                    if (byte == '+' || byte == '-') {
+                        token.push_back(static_cast<char>(byte));
+                        byte = pull();
+                    }
+                    while (byte != EOF && std::isdigit(byte) != 0) {
+                        token.push_back(static_cast<char>(byte));
+                        byte = pull();
+                    }
+                }
+                putBackOne(byte);
+            } else {
+                bool sawDot = false;
+                while (byte != EOF) {
+                    if (std::isdigit(byte) != 0) {
+                        token.push_back(static_cast<char>(byte));
+                    } else if (byte == '.' && !sawDot) {
+                        sawDot = true;
+                        token.push_back(static_cast<char>(byte));
+                    } else {
+                        break;
+                    }
+                    byte = pull();
+                }
+                if (byte == 'e' || byte == 'E') {
+                    token.push_back(static_cast<char>(byte));
+                    byte = pull();
+                    if (byte == '+' || byte == '-') {
+                        token.push_back(static_cast<char>(byte));
+                        byte = pull();
+                    }
+                    while (byte != EOF && std::isdigit(byte) != 0) {
+                        token.push_back(static_cast<char>(byte));
+                        byte = pull();
+                    }
+                }
+                putBackOne(byte);
             }
-        } else if (lower(byte) == 'i' && lower(next()) == 'n' && lower(next()) == 'f' && lower(next()) == 'i') {
-            malformed = true;
-            for (const char expected : {'n', 'i', 't', 'y'}) {
-                if (lower(next()) != expected) break;
-                if (expected == 'y') malformed = false;
+        } else if (std::isdigit(byte) != 0 || byte == '.') {
+            bool sawDigit = std::isdigit(byte) != 0;
+            bool sawDot = byte == '.';
+            token.push_back(static_cast<char>(byte));
+            byte = pull();
+            while (byte != EOF) {
+                if (std::isdigit(byte) != 0) {
+                    sawDigit = true;
+                    token.push_back(static_cast<char>(byte));
+                } else if (byte == '.' && !sawDot) {
+                    sawDot = true;
+                    token.push_back(static_cast<char>(byte));
+                } else {
+                    break;
+                }
+                byte = pull();
             }
+            if (sawDigit && (byte == 'e' || byte == 'E')) {
+                token.push_back(static_cast<char>(byte));
+                byte = pull();
+                if (byte == '+' || byte == '-') {
+                    token.push_back(static_cast<char>(byte));
+                    byte = pull();
+                }
+                while (byte != EOF && std::isdigit(byte) != 0) {
+                    token.push_back(static_cast<char>(byte));
+                    byte = pull();
+                }
+            }
+            putBackOne(byte);
+        } else {
+            putBackOne(byte);
+            *count = -1;
+            return 0;
         }
-        for (unsigned long index = read; index > 0; --index) {
-            if (std::ungetc(static_cast<unsigned char>(ahead[index - 1]), file) == EOF) throw std::runtime_error("float scan prefix pushback failed");
-        }
-        return malformed;
+
+        return ReadHost([&] { return suppress ? HostSscanf(token.c_str(), directive, count) : HostSscanf(token.c_str(), directive, target, count); });
     }
 
     int Scan(const char* directive, bool suppress, void* target, int* count) const {
@@ -687,11 +856,16 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
                 continue;
             }
         }
-        if constexpr (!TSource::Contiguous) if (floating && source.MalformedFloatAhead(width)) return finish(assigned);
         const int savedError = errno;
         int consumed = -1;
         int matched = 0;
         bool scanned = false;
+        if constexpr (!TSource::Contiguous) if (floating) {
+            bool malformed = false;
+            matched = source.ScanFloat(directive.c_str(), width, suppress, target, &consumed, malformed);
+            if (malformed) return finish(assigned);
+            scanned = true;
+        }
         if constexpr (TSource::Contiguous) if (floating) {
             std::size_t span = 0;
             if (const std::size_t mantissa = LibcDetail::DanglingExponentMantissa(source.Remaining(), width, span); mantissa != 0) {

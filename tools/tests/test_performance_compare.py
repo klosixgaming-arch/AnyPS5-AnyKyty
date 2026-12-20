@@ -936,6 +936,12 @@ class FrameIntervalSummaryTests(unittest.TestCase):
             compared = performance_compare.compare_frame_intervals(base_ms, cand_ms)
             self.assertEqual(compared["deltas"]["hitches_100ms"]["change"], -1)
             self.assertGreater(compared["deltas"]["one_pct_low_fps"]["change"], 0.0)
+            jsonl_multi = Path(directory) / "multi.jsonl"
+            jsonl_multi.write_text('{"frame_ms": 16.5}\n{"interval_ms": 17.25}\n{"ms": 18.0}\n', encoding="utf-8")
+            self.assertEqual(performance_compare.load_frame_intervals(jsonl_multi), [16.5, 17.25, 18.0])
+            jsonl_single = Path(directory) / "single.jsonl"
+            jsonl_single.write_text('{"frame_ms": 16.5}\n', encoding="utf-8")
+            self.assertEqual(performance_compare.load_frame_intervals(jsonl_single), [16.5])
 
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

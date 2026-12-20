@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <barrier>
 #include <cerrno>
+#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -3019,6 +3020,46 @@ int main(int argc, char** argv) {
         Require(fclose_nid_postfix(stream) == 0);
         Require(std::filesystem::file_size(argv[1]) == 0);
         Require(std::remove(argv[1]) == 0);
+    }
+    {
+        auto* writer = std::fopen(argv[1], "wb");
+        Require(writer != nullptr);
+        constexpr char payload[] = "-1.5 0x1.8p+1 infinity -inf nan 1e99999 x";
+        Require(std::fwrite(payload, 1, sizeof(payload) - 1, writer) == sizeof(payload) - 1);
+        Require(std::fclose(writer) == 0);
+        auto* native = std::fopen(argv[1], "rb");
+        Require(native != nullptr);
+        Require(std::setvbuf(native, nullptr, _IONBF, 0) == 0);
+        FileStream unbuffered(native);
+        float a = 0.0f;
+        float b = 0.0f;
+        float c = 0.0f;
+        float d = 0.0f;
+        float e = 0.0f;
+        float f = 0.0f;
+        char tail = '?';
+        errno = 0;
+        const int scanned = fscanf_nid_postfix(&unbuffered, "%f %f %f %f %f %f %c", &a, &b, &c, &d, &e, &f, &tail);
+        Require(scanned == 7 && a == -1.5f && b == 3.0f && std::isinf(c) && c > 0.0f && std::isinf(d) && d < 0.0f && std::isnan(e) && std::isinf(f) && tail == 'x',
+                "unbuffered stream float scan failed");
+        Require(errno == ERANGE, "unbuffered stream float overflow did not set ERANGE");
+        Require(std::fclose(native) == 0 && std::remove(argv[1]) == 0);
+    }
+    {
+        for (const char* bad : {"0x", "infi", "-0xZ"}) {
+            auto* writer = std::fopen(argv[1], "wb");
+            Require(writer != nullptr);
+            Require(std::fwrite(bad, 1, std::strlen(bad), writer) == std::strlen(bad));
+            Require(std::fclose(writer) == 0);
+            auto* native = std::fopen(argv[1], "rb");
+            Require(native != nullptr);
+            Require(std::setvbuf(native, nullptr, _IONBF, 0) == 0);
+            FileStream unbuffered(native);
+            float value = 42.0f;
+            Require(fscanf_nid_postfix(&unbuffered, "%f", &value) == 0 && value == 42.0f,
+                    "unbuffered stream malformed float threw or modified output");
+            Require(std::fclose(native) == 0 && std::remove(argv[1]) == 0);
+        }
     }
     std::cout << "PASS: stream objects, file operations, EOF and error handling\n";
 }

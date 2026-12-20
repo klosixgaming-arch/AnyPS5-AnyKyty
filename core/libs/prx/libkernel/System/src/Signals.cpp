@@ -507,6 +507,7 @@ void ResetToDefault(int guest) {
     siginfoHandlers[guest].store(0);
     if (const int native = NativeSignal(guest)) {
         SetHostHandler(native, SIG_DFL);
+        RebindActiveFaultDelivery(native);
         if (native == SIGSEGV) GuestFaultCopyReinstall_nid_no_patch();
     }
 }
@@ -653,6 +654,7 @@ bool Install(int guest, const GuestSigaction& action) {
         handlers[guest].store(previous);
         return false;
     }
+    RebindActiveFaultDelivery(native);
     if (native == SIGSEGV) GuestFaultCopyReinstall_nid_no_patch();
     return true;
 }
