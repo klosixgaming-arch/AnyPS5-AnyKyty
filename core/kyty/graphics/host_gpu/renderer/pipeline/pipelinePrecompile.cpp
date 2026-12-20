@@ -600,20 +600,20 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 							              released, (vram_pressure || pipeline_pressure) ? 1 : 0);
 						}
 					}
-#if defined(__GLIBC__)
-					if (host_pressure) {
-						const auto start = Clock::now();
-						if (const auto trim = Common::TrimUnusedHeap()) {
-							PrecompileLog("[kyty-heap-trim] available={} malloc_free={} rss_before={} rss_after={} elapsed_ms={}",
-							              memory->available, trim->free_bytes, trim->rss_before, trim->rss_after,
-							              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
-						}
-					}
-#endif
 					if (!vram_pressure && !pipeline_pressure) {
 						next_heap_check = Clock::now() + std::chrono::seconds(30);
 					}
 				}
+#if defined(__GLIBC__)
+				const auto trim_start = Clock::now();
+				if (const auto trim = Common::TrimUnusedHeap()) {
+					if (host_pressure) {
+						PrecompileLog("[kyty-heap-trim] available={} malloc_free={} rss_before={} rss_after={} elapsed_ms={}",
+						              memory->available, trim->free_bytes, trim->rss_before, trim->rss_after,
+						              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - trim_start).count());
+					}
+				}
+#endif
 			}
 		}
 		if (m_libraries != nullptr) {
