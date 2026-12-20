@@ -290,11 +290,19 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
         waited = GuestSockets::WaitAny(wait.interests, deadlineNanos);
     } catch (...) {
         ReleaseWatched(wait, waker);
+        lock.lock();
+        const auto found = std::find(m_pollers.begin(), m_pollers.end(), waker);
+        if (found != m_pollers.end()) {
+            m_pollers.erase(found);
+        }
         throw;
     }
     ReleaseWatched(wait, waker);
     lock.lock();
-    m_pollers.erase(std::find(m_pollers.begin(), m_pollers.end(), waker));
+    const auto found = std::find(m_pollers.begin(), m_pollers.end(), waker);
+    if (found != m_pollers.end()) {
+        m_pollers.erase(found);
+    }
     if (!waited) {
         m_cond.WaitUntil(lock, deadlineNanos);
     }
@@ -699,7 +707,7 @@ void KernelEqueuePrivate::WakeReadWaiters(uintptr_t ident) {
 
 KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq) {
     const auto descriptor = static_cast<std::uint32_t>(eq);
-    if (descriptor == 0 || descriptor > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+    if (eq == 0 || descriptor > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
         return {};
     }
     auto owner = FindKqueueDescriptor(static_cast<int>(descriptor));

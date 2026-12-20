@@ -471,7 +471,7 @@ public:
 
     void Write() {
         Text("\n");
-        log_file::CrashWrite(log_file::StandardError, _buffer, _length);
+        log_file::SignalWrite_nid_no_patch(log_file::StandardError, _buffer, _length);
         _length = 0;
     }
 
