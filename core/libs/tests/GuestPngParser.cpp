@@ -285,27 +285,27 @@ void TestInternationalText() {
 
 void TestPlainText() {
     ReadOk(Write(kDir + "/text_all.png", Png(1, 1, 2, {Text("Title", "ab"), Text("Comment", "c"), Text("Game Title", "g"),
-        Text("Title ID", "TEST01234"), Text("Display Type", "VRHMD"), Text("Copyright", "x"), Text("Creation Time", "2021-06-07T08:09:10Z")})));
+        Text("Title ID", "PPSA01234"), Text("Display Type", "VRHMD"), Text("Copyright", "x"), Text("Creation Time", "2021-06-07T08:09:10Z")})));
     Require(TextOf("title") == "text_all" && Find("embedded_title") == nullptr);
     for (const char* key : {"comment", "appli_title", "appli_title_id", "vrhmd"}) Require(Find(key) == nullptr);
     Require(NumberOf("created_time") == Stat(kDir + "/text_all.png").st_birthtim.tv_sec);
 
-    ReadOk(Write(kDir + "/title_id.png", Png(1, 1, 2, {Text("Title ID", "TEST01234")})));
-    Require(TextOf("appli_title_id") == "TEST01234");
+    ReadOk(Write(kDir + "/title_id.png", Png(1, 1, 2, {Text("Title ID", "PPSA01234")})));
+    Require(TextOf("appli_title_id") == "PPSA01234");
 
-    ReadOk(Write(kDir + "/title_id_prefix.png", Png(1, 1, 2, {Text("Title IDX", "TEST01234")})));
+    ReadOk(Write(kDir + "/title_id_prefix.png", Png(1, 1, 2, {Text("Title IDX", "PPSA01234")})));
     Require(TextOf("appli_title_id") == "");
 
-    ReadOk(Write(kDir + "/short_stop.png", Png(1, 1, 2, {Text("ab", "c"), Text("Title ID", "TEST01234")})));
+    ReadOk(Write(kDir + "/short_stop.png", Png(1, 1, 2, {Text("ab", "c"), Text("Title ID", "PPSA01234")})));
     Require(Find("appli_title_id") == nullptr);
 
     ReadOk(Write(kDir + "/short_title.png", Png(1, 1, 2, {Chunk("iTXt", "abcd"), International("Title", "Shot")})));
     Require(TextOf("title") == "short_title" && Find("embedded_title") == nullptr);
 
-    ReadOk(Write(kDir + "/skip_other.png", Png(1, 1, 2, {Text("Comment", "a long comment"), Text("Title ID", "TEST01234")})));
-    Require(TextOf("appli_title_id") == "TEST01234");
+    ReadOk(Write(kDir + "/skip_other.png", Png(1, 1, 2, {Text("Comment", "a long comment"), Text("Title ID", "PPSA01234")})));
+    Require(TextOf("appli_title_id") == "PPSA01234");
 
-    ReadOk(Write(kDir + "/after_end.png", Png(1, 1, 2, {}) + Text("Title ID", "TEST01234")));
+    ReadOk(Write(kDir + "/after_end.png", Png(1, 1, 2, {}) + Text("Title ID", "PPSA01234")));
     Require(Find("appli_title_id") == nullptr);
 }
 
