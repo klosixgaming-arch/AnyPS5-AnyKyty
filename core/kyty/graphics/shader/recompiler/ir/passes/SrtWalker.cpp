@@ -62,7 +62,7 @@ bool IsRawRead(const ResourcePlan& values, const Inst& inst) {
 	}
 	if (inst.NumArgs() != 5u || memory.kind != ResourceKind::Buffer || memory.typed ||
 	    memory.formatted || memory.coherent || memory.data_bits != 32u ||
-	    memory.data_dwords != 1u || memory.idxen || memory.offen || memory.offset != 0u ||
+	    memory.data_dwords != 1u || memory.idxen || memory.offen || memory.offset % 4u != 0u ||
 	    inst.Arg(4).GetType() != Type::U1) {
 		return false;
 	}
@@ -396,8 +396,9 @@ void SkipZeroTestedLoad(Xbyak::CodeGenerator& code, const Xbyak::RegExp& address
 class RuntimeValidator {
 public:
 	explicit RuntimeValidator(const ResourcePlan& program, RuntimeValueType type,
-	                          bool wave_uniform = false)
-	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform) {}
+	                          bool                   wave_uniform = false,
+	                          std::vector<HostLoad>* host_loads   = nullptr)
+	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform), m_host_loads(host_loads) {}
 
 	bool Run(Value value) {
 		m_inserted.clear();
@@ -511,7 +512,7 @@ private:
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
 		if (IsDispatchBoundTest(value)) return true;
 		const uint8_t valid_bit = require_uniform ? ValidatedUniform : ValidatedDependencies;
-		const bool    cacheable = !require_uniform || m_active_mask.IsEmpty();
+		const bool    cacheable = !require_uniform || (m_active_mask.IsEmpty() && m_lane_masks.empty());
 		auto&         flags     = m_states.Emplace(inst);
 		if (cacheable && (flags & valid_bit) != 0u) return true;
 		if ((flags & Visiting) != 0u) {
@@ -609,7 +610,9 @@ private:
 			}
 			const auto active_mask = m_active_mask;
 			m_active_mask          = inst->Arg(1).Resolve();
+			m_lane_masks.push_back(m_active_mask);
 			const bool valid       = Validate(inst->Arg(0));
+			m_lane_masks.pop_back();
 			m_active_mask          = active_mask;
 			return finish(valid);
 		}
@@ -630,6 +633,11 @@ private:
 				return finish(false);
 			}
 			if (op == ValueOpcode::LoadBufferU32) {
+				if (m_host_loads != nullptr) {
+					m_host_loads->push_back({inst, m_lane_masks});
+				} else if (m_program.memory_info[inst->Flags<MemoryFlags>().index].offset != 0u) {
+					return finish(false);
+				}
 				const auto guard = inst->Arg(4).Resolve();
 				return finish(Validate(inst->Arg(0)) &&
 				              ((!m_active_mask.IsEmpty() && guard == m_active_mask) || Validate(guard)));
@@ -667,7 +675,9 @@ private:
 	const ResourcePlan&             m_program;
 	RuntimeValueType                m_type;
 	bool                            m_wave_uniform;
+	std::vector<HostLoad>*          m_host_loads;
 	Value                           m_active_mask;
+	std::vector<Value>              m_lane_masks;
 	InstStateTable                            m_states;
 	std::vector<std::pair<bool, const Inst*>> m_inserted;
 	size_t                                    m_lane_reads = 0;
@@ -901,6 +911,7 @@ private:
 		EXIT("missing SRT base slot\n");
 	}
 	Memo                                              m_memo;
+	std::unordered_map<const Inst*, Value>            m_invariant_phis;
 	std::vector<Value>                                m_outputs;
 	std::vector<std::vector<uint32_t>>                m_output_gates;
 	std::vector<BaseSlot>                             m_bases;
@@ -1205,8 +1216,9 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 		case ValueOpcode::GetShaderBase: return {{Kind::ShaderBase}};
 		case ValueOpcode::Phi:
 			if (!m_plan.control_phi_predecessors.contains(inst)) {
-				const auto invariant = ResolveInvariantPhi(m_plan, value);
-				return invariant.IsEmpty() ? Ref {} : Evaluate(invariant, context);
+				const auto [invariant, inserted] = m_invariant_phis.try_emplace(inst);
+				if (inserted) invariant->second = ResolveInvariantPhi(m_plan, value);
+				return invariant->second.IsEmpty() ? Ref {} : Evaluate(invariant->second, context);
 			}
 			break;
 		default: break;
@@ -1655,6 +1667,10 @@ void WalkerCompiler::EmitRead(const Node& node, uint32_t index) {
 				c.jz(zero, Near);
 			}
 			c.and_(c.r11d, 0x3fffu);
+			if (vector && immediate > 0) {
+				c.cmp(c.r11d, static_cast<uint32_t>(immediate));
+				c.jbe(zero, Near);
+			}
 			Load(c.rcx, args[3]);
 			if (vector) {
 				c.test(c.ecx, c.ecx);
@@ -2483,8 +2499,9 @@ bool IsDispatchBoundTest(Value value) {
 	       global->Arg(1).Resolve() == extent->Arg(0).Resolve();
 }
 
-bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type) {
-	return RuntimeValidator(program, type).Run(value);
+bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type,
+                          std::vector<HostLoad>* host_loads) {
+	return RuntimeValidator(program, type, false, host_loads).Run(value);
 }
 
 struct RuntimeValueValidator::Impl {
