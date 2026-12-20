@@ -1083,12 +1083,10 @@ bool TextureCache::ArmDccMetadataWatch(GuestRange viewed, uint64_t expected_view
 		extra_aliases.ranges[extra_aliases.count++] = candidate;
 		watch_ranges.push_back(candidate);
 	}
-	for (const auto& range: watch_ranges) {
-		if (m_buffer_cache.IsRegionGpuModified(range.address, range.size)) {
-			extra_aliases = {};
-			m_dcc_watch_diag.fail_gpu.fetch_add(1, std::memory_order_relaxed);
-			return false;
-		}
+	if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
+		extra_aliases = {};
+		m_dcc_watch_diag.fail_gpu.fetch_add(1, std::memory_order_relaxed);
+		return false;
 	}
 	for (const auto& range: watch_ranges) {
 		if (!LibKernel::Memory::IsBackingReadable(range.address, range.size)) {
@@ -3528,8 +3526,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 	if (armed_watch) {
 		for (uint8_t i = 0; i < armed_aliases.count; ++i) {
 			const auto& alias = armed_aliases.ranges[i];
-			if (m_buffer_cache.IsRegionGpuModified(alias.address, alias.size) ||
-			    !m_buffer_cache.GpuUnwrittenSince(gpu_gen, alias.address, alias.size)) {
+			if (!m_buffer_cache.GpuUnwrittenSince(gpu_gen, alias.address, alias.size)) {
 				all_aliases_gpu_clean = false;
 				break;
 			}
