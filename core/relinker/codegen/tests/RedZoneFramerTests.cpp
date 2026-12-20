@@ -1569,6 +1569,27 @@ void skipsLeavesThatCodeInADataRangeBranchesInto() {
     require(sites.size() == 1 && displacements.empty() && report.RedZoneFunctions == 1 && report.Relocated == 1 && report.Exits == 0 && sites[0].Address + sites[0].Length <= Base + 0x40 + Prologue.size() + body.size() + 1, "a leaf whose exit a jmp inside a data range reaches got an exit stub");
 }
 
+void preservesRipRelativeIndirectTailCall() {
+    std::vector<std::uint8_t> code = Prologue;
+    append(code, StoreBelowPushes);
+    append(code, LoadBelowPushes);
+    const std::size_t popsStart = code.size();
+    append(code, {0x5b, 0x41, 0x5f, 0x5d});
+    const std::uint32_t disp = 0x1000u;
+    const std::int64_t siteTarget = static_cast<std::int64_t>((code.size() - popsStart) + 6) + static_cast<std::int64_t>(disp);
+    append(code, {0xff, 0x25, static_cast<std::uint8_t>(disp), static_cast<std::uint8_t>(disp >> 8), static_cast<std::uint8_t>(disp >> 16), static_cast<std::uint8_t>(disp >> 24)});
+    auto input = image({code});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.Framed == 1 && sites.size() == 2, "a leaf ending in jmp qword ptr [rip + disp32] was not framed");
+    const auto& exitStub = sites[1];
+    require(exitStub.ReturnBranchOffset >= 6, "exit stub for RIP-relative indirect tail call is too short");
+    const std::size_t tailPos = exitStub.ReturnBranchOffset - 6;
+    require(exitStub.Body[tailPos] == 0xff && exitStub.Body[tailPos + 1] == 0x25, "RIP-relative indirect tail call was corrupted into a direct jump");
+    require(exitStub.Relocations.size() == 1 && exitStub.Relocations[0].DisplacementOffset == tailPos + 2 && exitStub.Relocations[0].InstructionEnd == exitStub.ReturnBranchOffset && exitStub.Relocations[0].SiteTarget == siteTarget && !exitStub.Relocations[0].AddressSize32, "RIP-relative indirect tail call relocation does not target the original slot");
+}
+
 }
 
 void splitsCodeOutsideFunctionBounds() {
@@ -1671,6 +1692,7 @@ int main() {
         framesNextToAnExecutableSegmentWithoutFdes();
         skipsLeavesThatCodeInADataRangeInsideAnFdeBranchesInto();
         framesLeavesInASegmentWhoseEndWrapsTheAddressSpace();
+        preservesRipRelativeIndirectTailCall();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
