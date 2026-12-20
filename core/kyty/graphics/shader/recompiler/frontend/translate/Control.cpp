@@ -432,10 +432,11 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
 			break;
 		}
 	}
+	const auto exec = ir.GetExec();
 	for (uint32_t index = base; index < end; index++) {
 		const auto reg   = static_cast<IR::VectorReg>(index);
 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
-		const auto write = ir.LogicalAnd(ir.GetExec(), match);
+		const auto write = ir.LogicalAnd(exec, match);
 		const auto flags = IR::RelativeVgprWriteFlags(current_pc >> 2u, base, index - base, end - base);
 		ir.SetVectorReg(reg, IR::U32(ir.Emit(IR::ValueOpcode::SelectU32, {write, value, ir.GetVectorReg(reg)}, flags)));
 	}

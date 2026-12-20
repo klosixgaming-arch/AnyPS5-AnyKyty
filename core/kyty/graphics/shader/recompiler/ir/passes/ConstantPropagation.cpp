@@ -29,9 +29,11 @@ bool IsImmediate(Value value, Type type) {
 void Replace(Inst& inst, Value value);
 
 bool HasOneUse(const Inst& inst) {
-	return std::ranges::count_if(inst.Uses(), [](const Use& use) {
-		return use.user->GetOpcode() != ValueOpcode::Identity;
-	}) == 1;
+	size_t count = 0;
+	for (const auto& use: inst.Uses()) {
+		if (use.user->GetOpcode() != ValueOpcode::Identity && ++count > 1u) return false;
+	}
+	return count == 1u;
 }
 
 class FoldWorklist {
