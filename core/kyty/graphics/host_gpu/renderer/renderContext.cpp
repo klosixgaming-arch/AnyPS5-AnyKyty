@@ -578,11 +578,21 @@ void RenderContext::WriteQwordsFromCompletion(void* destination, const uint64_t*
 	if (GuestRange {vaddr, size}.Valid() &&
 	    LibKernel::Memory::TryWriteBackingQwords(vaddr, values, count, stride)) {
 		Common::SmallVector<uint64_t, 16> watched;
+		uint64_t                          last_page    = UINT64_MAX;
+		bool                              last_watched = false;
 		for (uint32_t i = 0; i < count; i++) {
 			const auto address = vaddr + i * stride;
-			if (m_page_manager.IsWatched(address & ~(TRACKER_PAGE_SIZE - 1))) {
+			const auto page    = address & ~(TRACKER_PAGE_SIZE - 1);
+			if (page != last_page) {
+				last_page    = page;
+				last_watched = m_page_manager.IsWatched(page);
+			}
+			if (last_watched) {
 				watched.push_back(address);
 			}
+		}
+		if (watched.size() == 0) {
+			return;
 		}
 		for (const auto address: watched) {
 			m_texture_cache.NoteCompletionWrite(address, sizeof(uint64_t));

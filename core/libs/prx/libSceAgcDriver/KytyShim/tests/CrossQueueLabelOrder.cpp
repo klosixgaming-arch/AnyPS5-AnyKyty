@@ -1046,6 +1046,73 @@ const char* ProbeNarrowCompareWaitEpochs(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* ProbeOcclusionBatchedPublishAndReset(GraphicContext& graphics) {
+	constexpr uint32_t DumpCount  = 64u;
+	constexpr uint64_t SlotStride = 0x200u;
+	constexpr uint64_t GuestBytes = 0x10000u;
+	auto* guest = static_cast<uint8_t*>(
+	    GuestArena::GuestArenaAllocate_nid_postfix(GuestBytes, GuestBytes));
+	Require(guest != nullptr, "could not allocate batched occlusion test memory");
+	GuestArena::GuestArenaCommit_nid_postfix(guest, GuestBytes, 0x04, GuestBytes);
+	const auto base = reinterpret_cast<uint64_t>(guest);
+	std::memset(guest, 0, GuestBytes);
+	const char* failure = nullptr;
+
+	{
+		RenderContext renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		auto& queries = renderer.GetOcclusionQueries();
+		Require(queries.Enabled(), "the test needs an occlusion query pool");
+
+		const uint64_t pub_before   = queries.PublishCalls();
+		const uint64_t reset_before = queries.ResetCalls();
+		for (uint32_t i = 0; i < DumpCount; ++i) {
+			const auto recorder = scheduler.Current().Handle();
+			queries.OnBeginRendering(recorder);
+			queries.OnEndRendering(recorder);
+			queries.Dump(scheduler, base + uint64_t {i} * SlotStride);
+		}
+		const auto tick = scheduler.CurrentTick();
+		scheduler.Flush();
+		WaitForTick(scheduler, tick);
+		const uint64_t pub_delta = queries.PublishCalls() - pub_before;
+		if (pub_delta >= 8u) {
+			std::fprintf(stderr, "batched occlusion publish_calls=%llu expected<8\n",
+			             static_cast<unsigned long long>(pub_delta));
+			failure = "consecutive occlusion dumps were not batched in PublishUpTo";
+		}
+		if (failure == nullptr) {
+			const uint64_t reset_after_dump = queries.ResetCalls() - reset_before;
+			queries.OnFrame();
+			const uint64_t reset_after_frame = queries.ResetCalls() - reset_before;
+			if (reset_after_frame <= reset_after_dump) {
+				std::fprintf(stderr, "batched occlusion reset_after_dump=%llu reset_after_frame=%llu\n",
+				             static_cast<unsigned long long>(reset_after_dump),
+				             static_cast<unsigned long long>(reset_after_frame));
+				failure = "OnFrame did not flush deferred occlusion query slot resets";
+			}
+		}
+		for (uint32_t i = 0; failure == nullptr && i < DumpCount; ++i) {
+			uint64_t q = 0;
+			std::memcpy(&q, guest + uint64_t {i} * SlotStride, sizeof(q));
+			if ((q & OcclusionCounters::ReadyBit) == 0) {
+				failure = "batched occlusion dump did not write ReadyBit";
+			} else if ((q & ~OcclusionCounters::ReadyBit) != 0) {
+				std::fprintf(stderr, "batched occlusion dump[%u]=0x%llx unexpected samples/uncounted\n",
+				             i, static_cast<unsigned long long>(q));
+				failure = "batched occlusion dump reported unexpected UncountedSamples";
+			}
+		}
+	}
+
+	GuestArena::GuestArenaReset_nid_postfix(guest, GuestBytes);
+	GuestArena::GuestArenaRelease_nid_postfix(guest, GuestBytes);
+	return failure;
+}
+
 }
 
 extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage) {
@@ -1055,6 +1122,7 @@ extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage) {
 	return RunProbe("kyty_shim_cross_queue_label_order", [](GraphicContext& graphics) -> const char* {
 		if (const auto* failure = ProbeCrossQueueLabelOrder(graphics)) return failure;
 		if (const auto* failure = ProbeOcclusionDeferredWriteOrder(graphics)) return failure;
+		if (const auto* failure = ProbeOcclusionBatchedPublishAndReset(graphics)) return failure;
 		return ProbeNarrowCompareWaitEpochs(graphics);
 	});
 }

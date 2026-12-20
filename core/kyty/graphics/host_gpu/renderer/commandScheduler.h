@@ -68,8 +68,8 @@ public:
 	void               WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint64_t id);
 	void DeferOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
 	                    uint64_t size = UINT64_MAX);
-	void DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
-	                            uint64_t size = UINT64_MAX);
+	uint64_t DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
+	                                uint64_t size = UINT64_MAX);
 	enum class LabelProducer : uint8_t { ReleaseMem, WriteData, DmaData };
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address, uint64_t size,
 	                     uint64_t value, LabelProducer producer = LabelProducer::ReleaseMem,
@@ -127,7 +127,7 @@ public:
 private:
 	friend struct VramBudgetTestAccess;
 	void QueueOperation(Common::UniqueFunction<void>&& operation);
-	void QueuePriorityOperation(Common::UniqueFunction<void>&& operation);
+	uint64_t QueuePriorityOperation(Common::UniqueFunction<void>&& operation);
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&& operation,
 	                                                 uint64_t address, uint64_t size,
 	                                                 std::optional<uint64_t> label = std::nullopt,
@@ -226,6 +226,7 @@ private:
 	OperationState               m_operation_state KYTY_GUARDED_BY(m_operation_mutex) = OperationState::Open;
 	uint64_t                     m_priority_active_tick KYTY_GUARDED_BY(m_operation_mutex) = 0;
 	std::atomic<uint64_t>        m_oldest_priority_tick {UINT64_MAX};
+	std::atomic<uint64_t>        m_priority_enqueued {0};
 	struct GuestWrite {
 		uint64_t tick  = 0;
 		uint64_t id    = 0;

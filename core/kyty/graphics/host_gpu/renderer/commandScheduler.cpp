@@ -406,9 +406,9 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation, 
 	QueueOperation(TrackGuestOperation(std::move(operation), address, size));
 }
 
-void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
-                                              uint64_t address, uint64_t size) {
-	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, std::nullopt, true));
+uint64_t CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
+                                                  uint64_t address, uint64_t size) {
+	return QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, std::nullopt, true));
 }
 
 void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
@@ -704,21 +704,22 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation) 
 	operation();
 }
 
-void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& operation) {
+uint64_t CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& operation) {
 	CheckActive();
 	EXIT_IF(!operation);
 	Common::UniqueLock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
 		m_priority_operations.push({std::move(operation), CurrentTick()});
+		const auto seq = m_priority_enqueued.fetch_add(1, std::memory_order_release) + 1u;
 		UpdateOldestPriorityTick();
 		lock.unlock();
 		m_operation_available.notify_one();
-		return;
+		return seq;
 	}
 	if (g_deferred_callback_scheduler == this) {
 		lock.unlock();
 		operation();
-		return;
+		return 0;
 	}
 	++m_priority_waiters;
 	m_priority_done.wait(lock.Native(),
@@ -726,6 +727,7 @@ void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& ope
 	--m_priority_waiters;
 	lock.unlock();
 	operation();
+	return 0;
 }
 
 void CommandScheduler::UpdateOldestPriorityTick() noexcept {
