@@ -212,6 +212,7 @@ struct FunctionEntry {
     std::optional<std::string> library;
     std::string name;
     std::int64_t calls = 0;
+    std::vector<std::string> callers;
 };
 
 struct UnsupportedEntry {
@@ -431,7 +432,7 @@ public:
     std::vector<double> FrameTimesMilliseconds() const;
     void NotePadInput(std::string_view text);
     std::string PadInput(bool* truncated = nullptr) const;
-    void NoteMissingFunction(std::string_view library, std::string_view name, std::string_view source);
+   void NoteMissingFunction(std::string_view library, std::string_view name, std::string_view source, std::string_view caller = {});
     void NoteShader(int what);
     void NoteRenderFailure(FailureKind kind, uint8_t cause, int32_t format = 0, int32_t viewFormat = 0) noexcept;
     void NoteCompileTime(long long nanoseconds);

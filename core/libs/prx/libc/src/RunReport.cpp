@@ -1,11 +1,13 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "BacktraceInternal.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +40,10 @@
 #endif
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <execinfo.h>
 #endif
 #include <climits>
 #include <fcntl.h>
@@ -548,7 +554,8 @@ Toggle ResolveToggle(std::optional<std::string_view> flag, std::optional<std::st
         if (!value) return Choice::Default;
         if (*value == on) return Choice::On;
         if (*value == off) return Choice::Off;
-        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + std::string(*value) + "'");
+        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + std::string(*value) +
+                                  "' (expected " + std::string(on) + " or " + std::string(off) + ")");
         return Choice::Default;
     };
     Choice choice = parse(flag, "on", "off", "--aps5-report");
@@ -658,24 +665,10 @@ EnvironmentVariables ProcessEnvironment() {
         const auto equals = entry.find('=');
         if (equals == std::string::npos || equals == 0u) continue;
         const auto name = entry.substr(0, equals);
-        if (RecipeVariableAllowed(name)) all.emplace_back(name, entry.substr(equals + 1u));
+        if (!RecipeVariableAllowed(name) || std::ranges::any_of(all, [&](const auto& kept) { return kept.first == name; })) continue;
+        all.emplace_back(name, entry.substr(equals + 1u));
     }
     return RecipeEnvironment(all);
-}
-
-std::vector<std::string> ConfigFileNames(const EnvironmentVariables& environment) {
-    std::vector<std::string> names;
-    for (const auto& [name, value] : environment) {
-#ifdef _WIN32
-        const bool inputConfig = UpperRecipeName(name) == "ANYPS5_INPUT_CONFIG";
-#else
-        const bool inputConfig = name == "ANYPS5_INPUT_CONFIG";
-#endif
-        if (!inputConfig || value.empty()) continue;
-        const auto leaf = fs::path(value).filename().string();
-        if (!leaf.empty()) names.push_back(leaf);
-    }
-    return names;
 }
 
 InputSetup InputSetupFrom(const std::function<std::optional<std::string>(const char*)>& variable) {
@@ -722,6 +715,21 @@ InputSetup ProcessInputSetup() {
         return std::string(value);
 #endif
     });
+}
+
+std::vector<std::string> ConfigFileNames(const EnvironmentVariables& environment) {
+    std::vector<std::string> names;
+    for (const auto& [name, value] : environment) {
+#ifdef _WIN32
+        const bool inputConfig = UpperRecipeName(name) == "ANYPS5_INPUT_CONFIG";
+#else
+        const bool inputConfig = name == "ANYPS5_INPUT_CONFIG";
+#endif
+        if (!inputConfig || value.empty()) continue;
+        const auto leaf = fs::path(value).filename().string();
+        if (!leaf.empty()) names.push_back(leaf);
+    }
+    return names;
 }
 
 fs::path ExecutableDirectory() {
@@ -852,6 +860,10 @@ bool Matches(const std::string& text, const char* pattern) {
     return std::regex_match(text, std::regex(pattern));
 }
 
+bool ValidCaller(std::string_view caller) {
+    return Matches(std::string(caller), R"([A-Za-z0-9_.-]{1,64}\+0x[0-9a-f]{1,16})");
+}
+
 std::int64_t CountOf(const FunctionEntry& entry) { return entry.calls; }
 template <typename Entry> std::int64_t CountOf(const Entry& entry) { return entry.count; }
 
@@ -869,7 +881,16 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
     const auto optionalOk = [&](std::optional<std::string>& value, const char* pattern) {
         if (value && (!Matches(*value, pattern) || !SafeText(*value, host).has_value())) value.reset();
     };
-    for (auto& entry : o.functions) optionalOk(entry.library, "[A-Za-z0-9_.-]{1,64}");
+    for (auto& entry : o.functions) {
+        optionalOk(entry.library, "[A-Za-z0-9_.-]{1,64}");
+        std::erase_if(entry.callers, [&](const std::string& caller) {
+            const auto plus = caller.rfind("+0x");
+            if (plus == std::string::npos || plus == 0u) return true;
+            const auto mod = caller.substr(0, plus);
+            return !Matches(caller, R"([A-Za-z0-9_.-]{1,64}\+0x[0-9a-f]{1,16})") || !SafeText(mod, host).has_value();
+        });
+        if (entry.callers.size() > 8u) entry.callers.resize(8u);
+    }
     clean(o.functions, o.truncated.functions, MaxListedFunctions,
           [&](const FunctionEntry& entry) { return Matches(entry.name, "[A-Za-z0-9_.$]{1,128}") && SafeText(entry.name, host).has_value(); },
           [](const FunctionEntry& a, const FunctionEntry& b) { return a.calls != b.calls ? a.calls > b.calls : std::tie(a.library, a.name) < std::tie(b.library, b.name); });
@@ -1013,6 +1034,11 @@ std::string RenderReport(const Report& report) {
         json.String("library", entry.library);
         json.String("name", std::string_view(entry.name));
         json.Int("calls", entry.calls);
+        if (!entry.callers.empty()) {
+            json.BeginArray("callers");
+            for (const auto& caller : entry.callers) json.String(nullptr, std::string_view(caller));
+            json.EndArray();
+        }
         json.EndObject();
     }
     json.EndArray();
@@ -1865,7 +1891,7 @@ void Collector::NoteQuitRequested(bool windowClosed) noexcept {
     }
 }
 
-void Collector::NoteMissingFunction(std::string_view library, std::string_view name, std::string_view) {
+void Collector::NoteMissingFunction(std::string_view library, std::string_view name, std::string_view, std::string_view caller) {
     if (!started_) return;
     std::unique_lock guard(tables->mutex, std::defer_lock);
     if (!guard.try_lock_for(settings.tableWait)) {
@@ -1878,8 +1904,15 @@ void Collector::NoteMissingFunction(std::string_view library, std::string_view n
     });
     if (found != list.end()) {
         ++found->calls;
+        if (!caller.empty() && ValidCaller(caller) && found->callers.size() < 8u) {
+            if (std::ranges::find(found->callers, caller) == found->callers.end()) {
+                found->callers.emplace_back(caller);
+            }
+        }
     } else if (list.size() < TrackedEntries) {
-        list.push_back({library.empty() ? std::nullopt : std::optional<std::string>(library), std::string(name), 1});
+        std::vector<std::string> callers;
+        if (!caller.empty() && ValidCaller(caller)) callers.emplace_back(caller);
+        list.push_back({library.empty() ? std::nullopt : std::optional<std::string>(library), std::string(name), 1, std::move(callers)});
     } else if (tables->droppedFunctionKeys.size() < 4096u) {
         if (tables->droppedFunctionKeys.insert(std::string(library) + "|" + std::string(name)).second) ++tables->dropped.functions;
     } else {
@@ -2093,8 +2126,10 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 }
             }
             if (exit != Exit::Abort) {
-                if (written) std::fprintf(stderr, "[run-report] wrote %s\n", reportPath.filename().string().c_str());
-                else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
+                if (written) {
+                    const auto shown = reportPath.u8string();
+                    std::fprintf(stderr, "[run-report] wrote %s\n", reinterpret_cast<const char*>(shown.c_str()));
+                } else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
             }
         } catch (const std::exception& failure) {
             if (exit != Exit::Abort) std::fprintf(stderr, "[run-report] could not write the report: %s\n", failure.what());
@@ -2162,6 +2197,10 @@ bool GameProcess() {
 }
 
 bool StartRunReport() noexcept {
+    const struct ErrnoGuard {
+        int saved = errno;
+        ~ErrnoGuard() { errno = saved; }
+    } restoreErrno{};
     try {
         const char* environment = std::getenv("APS5_REPORT");
         const auto arguments = RunReport::CommandLineArguments();
@@ -2344,6 +2383,24 @@ extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<un
     if (collector != nullptr) collector->SetFormatCounters(counters, count);
 }
 
+namespace {
+
+std::string CaptureCallerSite() {
+    const auto frames = LibcBacktrace::CaptureFrames(-1, __builtin_return_address(0));
+    constexpr std::string_view guestSuffix = ".guest.prx";
+    for (const auto& frame : frames) {
+        if (frame.module.size() <= guestSuffix.size() ||
+            frame.module.compare(frame.module.size() - guestSuffix.size(), guestSuffix.size(), guestSuffix) != 0) continue;
+        const auto module = frame.module.substr(0, frame.module.size() - guestSuffix.size());
+        if (module.empty()) return {};
+        char buffer[128];
+        std::snprintf(buffer, sizeof(buffer), "%s+0x%x", module.c_str(), static_cast<unsigned int>(frame.offset));
+        return buffer;
+    }
+    return {};
+}
+
+}
 extern "C" void LibcRunReportMissingFunction_nid_no_patch(const char* name, const char* file, int line) noexcept {
     try {
         if (collector == nullptr || name == nullptr) return;
@@ -2354,7 +2411,8 @@ extern "C" void LibcRunReportMissingFunction_nid_no_patch(const char* name, cons
         missing.library = source ? LibraryOf(*source) : std::string();
         missing.name = std::string(ExportName(name));
         missing.source = source;
-        collector->NoteMissingFunction(missing.library, missing.name, source.value_or(""));
+        const auto caller = CaptureCallerSite();
+        collector->NoteMissingFunction(missing.library, missing.name, source.value_or(""), caller);
     } catch (...) {
     }
 }
