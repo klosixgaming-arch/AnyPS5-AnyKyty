@@ -4,6 +4,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -116,7 +117,11 @@ struct Header {
     bool indefinite;
 };
 
-thread_local const char* unsupportedEncoding = nullptr;
+struct UnsupportedEncodingTag {};
+
+const char*& UnsupportedEncoding() {
+    return HostThreadLocal<const char*, UnsupportedEncodingTag>();
+}
 
 bool ReadTlv(std::span<const unsigned char>& input, Tlv& value);
 
@@ -342,7 +347,7 @@ Encoding ScanEncoding(std::span<const unsigned char>& input, int depth, NonMinim
 
 bool Accepts(Encoding encoding, const char* name) {
     if (encoding == Encoding::Ber) {
-        unsupportedEncoding = name;
+        UnsupportedEncoding() = name;
         return false;
     }
     if (encoding == Encoding::NotPrimitive) {
@@ -1373,12 +1378,12 @@ LibreSsl3Pkcs7* APS5_VABI d2i_PKCS7_nid_postfix(LibreSsl3Pkcs7** output, const u
         if (!outputWritable) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
     }
     std::span<const unsigned char> remaining(cursor, extent);
-    unsupportedEncoding = nullptr;
+    UnsupportedEncoding() = nullptr;
     LibreSsl3Pkcs7* pkcs7 = DecodePkcs7(remaining, 1);
-    if (unsupportedEncoding) {
+    if (UnsupportedEncoding()) {
         FreePkcs7(pkcs7);
-        const char* name = unsupportedEncoding;
-        unsupportedEncoding = nullptr;
+        const char* name = UnsupportedEncoding();
+        UnsupportedEncoding() = nullptr;
         NotImplemented_nid_no_patch(name);
     }
     if (!pkcs7) {

@@ -206,11 +206,19 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIcSt19ostreambuf_iteratorIcS
     }
     const GuestWriteScope streamWrite(stream, sizeof(*stream));
     if (!streamWrite.ok) throw std::invalid_argument("num_put<char>::_Iput: an unwritable stream");
-    if (count != 0 && !RangeReadable(digits, count)) {
+    if (count == 0) return LibcNumPutInteger_nid_no_patch(out, stream, fill, "", 0);
+    if (!RangeReadable(digits, count)) {
         throw std::invalid_argument("num_put<char>::_Iput: an unreadable digit buffer");
     }
+    if (count <= 256) {
+        std::array<char, 256> buf{};
+        if (!CopyInBytes(buf.data(), digits, count)) {
+            throw std::invalid_argument("num_put<char>::_Iput: an unreadable digit buffer");
+        }
+        return LibcNumPutInteger_nid_no_patch(out, stream, fill, buf.data(), count);
+    }
     std::string text(count, '\0');
-    if (count != 0 && !CopyInBytes(text.data(), digits, count)) {
+    if (!CopyInBytes(text.data(), digits, count)) {
         throw std::invalid_argument("num_put<char>::_Iput: an unreadable digit buffer");
     }
     return LibcNumPutInteger_nid_no_patch(out, stream, fill, text.data(), count);

@@ -212,9 +212,9 @@ void* Map(void* address, std::size_t length, int protection,
         const auto start = reinterpret_cast<std::uintptr_t>(address);
         if (fixedAnonymous && (start == 0 || (start & (PS5_PAGE_SIZE - 1)) != 0 ||
             rounded > std::numeric_limits<std::uintptr_t>::max() - start)) return failed(GuestInvalid);
-        if (fixedAnonymous) GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(address, rounded);
+        if (fixedAnonymous) RequireMapperAccess(address, rounded);
 #ifndef _WIN32
-        if (fixedAnonymous && !GuestArena::GuestArenaFixedTarget_nid_no_patch(address, rounded)) return failed(GuestInvalid);
+        if (fixedAnonymous && !ValidFixedTarget(address, rounded)) return failed(GuestInvalid);
 #endif
         if (!alignmentFits) return failed(GuestNoMemory);
         const int placement = fixedAnonymous ? GuestMapFixed : 0;
@@ -244,10 +244,10 @@ void* Map(void* address, std::size_t length, int protection,
         static_cast<std::uint64_t>(offset) > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - rounded)
         return failed(GuestInvalid);
     const auto invalidFixedTarget = [&] {
-        if ((placement & GuestMapFixed) == 0 || !GuestArena::GuestArenaMapperOnly_nid_no_patch(address, rounded)) return false;
+        if ((placement & GuestMapFixed) == 0 || !MapperOnlyTarget(address, rounded)) return false;
         const auto start = reinterpret_cast<std::uintptr_t>(address);
         if (start == 0 || (start & (alignment - 1)) != 0 || rounded > std::numeric_limits<std::uintptr_t>::max() - start) return true;
-        GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(address, rounded);
+        RequireMapperAccess(address, rounded);
         return false;
     };
     ArchiveMappingDescriptor archive;
@@ -358,7 +358,7 @@ int APS5_VABI munmap_nid_postfix(void* address, std::size_t length) {
     const auto start = first & ~mask;
     const std::size_t rounded = (length + (first - start) + mask) & ~mask;
     if (length != 0 && start >= GuestUserAddressStart && start + rounded >= start && start + rounded <= GuestUserAddressEnd)
-        GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<void*>(start), rounded);
+        RequireMapperAccess(reinterpret_cast<void*>(start), rounded);
     try {
         if (sceKernelMunmap(reinterpret_cast<std::uintptr_t>(address), length) != 0) return failed(GuestInvalid);
         return 0;

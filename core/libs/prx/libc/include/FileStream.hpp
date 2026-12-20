@@ -116,8 +116,6 @@ static_assert(offsetof(GuestFilePrefix, descriptor) == 18);
 static_assert(offsetof(GuestFilePrefix, buffer) == 24);
 static_assert(offsetof(GuestFilePrefix, lineBufferSize) == 40);
 
-// FileStream is not standard-layout; mirror only its fixed host-handle prefix so
-// the probe offset is computed from a standard-layout type without starting a FileStream lifetime.
 struct FileStreamHostProbeLayout {
     GuestFilePrefix guest;
     std::byte reserved[256 - sizeof(GuestFilePrefix)];
