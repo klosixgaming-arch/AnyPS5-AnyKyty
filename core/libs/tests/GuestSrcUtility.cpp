@@ -254,6 +254,15 @@ void CheckResampleAndFlush() {
     Require(total >= 420 && total <= 465, "total downsampled frames near 441");
     Require(sceSrcUtilityDeleteEx(handle.data()) == 0, "delete ex succeeds");
     Require(sceSrcUtilityDeleteEx(handle.data()) == INVALID_HANDLE, "delete ex clears magic");
+    const std::uint32_t initialized = sharedContext;
+    Require(sceSrcUtilityTerminateEx(&sharedContext) == 0 && sharedContext == initialized, "terminate ex accepts the shared context");
+}
+
+void CheckTerminateEx() {
+    std::uint32_t context = 0;
+    Require(sceSrcUtilityInitializeEx(&context) == 0 && context != 0, "initialize ex succeeds");
+    const std::uint32_t initialized = context;
+    Require(sceSrcUtilityTerminateEx(&context) == 0 && context == initialized, "terminate ex right after initialize ex");
 }
 
 }
@@ -264,4 +273,5 @@ int main() {
     CheckGuestPointerAccess();
     CheckEarlyAnswers();
     CheckResampleAndFlush();
+    CheckTerminateEx();
 }
