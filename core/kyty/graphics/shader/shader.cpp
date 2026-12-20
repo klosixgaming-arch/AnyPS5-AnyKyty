@@ -58,10 +58,54 @@ static std::mutex        g_shader_listener_mutex;
 static ShaderMapListener g_shader_listener          = nullptr;
 static void*             g_shader_listener_userdata = nullptr;
 
+struct TlsShaderMapSlot {
+	uint64_t       addr;
+	uint64_t       tag;
+	ShaderMapEntry entry;
+};
+
+using TlsShaderMapCache = std::array<TlsShaderMapSlot, 16>;
+static thread_local std::unique_ptr<TlsShaderMapCache> t_shader_map_cache;
+
+[[nodiscard]] static size_t ShaderCacheIndex(uint64_t addr) noexcept {
+	return ((addr >> 4u) ^ (addr >> 12u)) & 15u;
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+static bool ShaderLookupSlow(uint64_t addr, ShaderMapEntry& out) {
+	std::scoped_lock lock(g_shader_map_mutex);
+	const auto       iter = g_shader_map->find(addr);
+	if (iter == g_shader_map->end()) {
+		return false;
+	}
+	const uint64_t gen                         = g_shader_map_generation.load(std::memory_order_relaxed);
+	out                                        = iter->second;
+	if (!t_shader_map_cache) {
+		t_shader_map_cache = std::make_unique<TlsShaderMapCache>();
+	}
+	(*t_shader_map_cache)[ShaderCacheIndex(addr)] = {addr, gen + 1u, out};
+	return true;
+}
+
+static bool ShaderLookupCached(uint64_t addr, ShaderMapEntry& out) {
+	const uint64_t gen = g_shader_map_generation.load(std::memory_order_acquire);
+	if (const auto* cache = t_shader_map_cache.get(); cache != nullptr) {
+		const auto& slot = (*cache)[ShaderCacheIndex(addr)];
+		if (slot.tag == gen + 1u && slot.addr == addr) {
+			out = slot.entry;
+			return true;
+		}
+	}
+	return ShaderLookupSlow(addr, out);
+}
+
 void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
 
 	g_shader_map = std::make_unique<std::unordered_map<uint64_t, ShaderMapEntry>>();
+	g_shader_map_generation.fetch_add(1, std::memory_order_release);
 }
 
 static uint32_t ShaderProgramSize(const uint32_t* binary, uint32_t size) {
@@ -108,9 +152,8 @@ uint64_t ShaderMapGeneration() {
 
 uint64_t ShaderHashAt(uint64_t addr) {
 	EXIT_IF(g_shader_map == nullptr);
-	std::scoped_lock lock(g_shader_map_mutex);
-	const auto       found = g_shader_map->find(addr);
-	return found != g_shader_map->end() ? found->second.hash : 0;
+	ShaderMapEntry entry;
+	return ShaderLookupCached(addr, entry) ? entry.hash : 0;
 }
 
 void ShaderSetMapListener(ShaderMapListener listener, void* userdata) {
@@ -131,33 +174,29 @@ void ShaderSetMapListener(ShaderMapListener listener, void* userdata) {
 std::span<const uint32_t> ShaderMappedBinary(uint64_t addr) {
 	EXIT_IF(g_shader_map == nullptr);
 
-	std::scoped_lock lock(g_shader_map_mutex);
-	const auto       iter = g_shader_map->find(addr);
-	if (iter == g_shader_map->end()) {
+	ShaderMapEntry entry;
+	if (!ShaderLookupCached(addr, entry)) {
 		return {};
 	}
-	return {reinterpret_cast<const uint32_t*>(addr), iter->second.data.binary_size_bytes / sizeof(uint32_t)};
+	return {reinterpret_cast<const uint32_t*>(addr), entry.data.binary_size_bytes / sizeof(uint32_t)};
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+[[noreturn]] static void ShaderMissingExit(uint64_t addr, const char* label) {
+	EXIT("%s shader=0x%016" PRIx64 " is missing from ShaderMap\n", label, addr);
 }
 
 static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
 	EXIT_IF(g_shader_map == nullptr);
 
-#if defined(ANYPS5_KYTY)
-	{
-		std::scoped_lock lock(g_shader_map_mutex);
-		if (auto iter = g_shader_map->find(addr); iter != g_shader_map->end()) {
-			return iter->second;
-		}
+	ShaderMapEntry entry;
+	if (ShaderLookupCached(addr, entry)) {
+		return entry;
 	}
-#else
-	std::scoped_lock lock(g_shader_map_mutex);
 
-	if (auto iter = g_shader_map->find(addr); iter != g_shader_map->end()) {
-		return iter->second;
-	}
-#endif
-
-	EXIT("%s shader=0x%016" PRIx64 " is missing from ShaderMap\n", label, addr);
+	ShaderMissingExit(addr, label);
 }
 
 static ShaderParams GetShaderParams(uint64_t shader_addr, uint64_t hash,
@@ -204,32 +243,8 @@ static uint32_t ShaderCalcPsSystemInputBase(const HW::ShaderRegisters& regs) {
 	EXIT_NOT_IMPLEMENTED(regs.ps_input_ena != regs.ps_input_addr);
 
 	const uint32_t inputs = regs.ps_input_addr;
-	uint32_t       reg    = 0;
-	if ((inputs & ps_input_persp_sample) != 0) {
-		reg += 2;
-	}
-	if ((inputs & ps_input_persp_center) != 0) {
-		reg += 2;
-	}
-	if ((inputs & ps_input_persp_centroid) != 0) {
-		reg += 2;
-	}
-	if ((inputs & ps_input_persp_pull) != 0) {
-		reg += 3;
-	}
-	if ((inputs & ps_input_linear_sample) != 0) {
-		reg += 2;
-	}
-	if ((inputs & ps_input_linear_center) != 0) {
-		reg += 2;
-	}
-	if ((inputs & ps_input_linear_centroid) != 0) {
-		reg += 2;
-	}
-	if ((inputs & ps_input_line_stipple) != 0) {
-		reg += 1;
-	}
-	return reg;
+	return 2u * static_cast<uint32_t>(std::popcount(inputs & 0x77u)) + 3u * ((inputs >> 3u) & 1u) +
+	       ((inputs >> 7u) & 1u);
 }
 
 static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, uint32_t user_sgpr_num,
@@ -343,139 +358,131 @@ static void ShaderGetStaticInputInfoCS(const HW::ComputeShaderInfo& regs,
 	info.workgroup_register = regs.cs_regs.user_sgpr;
 }
 
-namespace {
-
-class StaticKeyBuilder {
-public:
-	void push_back(uint32_t word) {
-		EXIT_IF(m_size == m_words.size());
-		m_words[m_size++] = word;
-	}
-	void insert(std::initializer_list<uint32_t> words) {
-		for (const auto word: words) {
-			push_back(word);
-		}
-	}
-	template <typename Iterator>
-	void insert(Iterator first, Iterator last) {
-		for (; first != last; ++first) {
-			push_back(static_cast<uint32_t>(*first));
-		}
-	}
-	void CopyTo(std::vector<uint32_t>& key) const {
-		key.assign(m_words.begin(), m_words.begin() + m_size);
-	}
-
-private:
-	std::array<uint32_t, 512> m_words;
-	uint32_t                  m_size = 0;
-};
-
-}
-
 void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t>& key) {
 	EXIT_IF(info.resources_num < 0 || info.resources_num > ShaderVertexInputInfo::RES_MAX);
-	StaticKeyBuilder words;
-	words.push_back(static_cast<uint32_t>(info.has_dynamic_vertex_fetch));
-	words.push_back(static_cast<uint32_t>(info.fetch_attrib_reg));
-	words.push_back(static_cast<uint32_t>(info.fetch_buffer_reg));
-	words.push_back(info.resources_num);
-	words.push_back(info.wave_size);
-	words.push_back(info.scratch_size_dwords);
-	words.push_back(info.lds_size_dwords);
-	words.push_back(info.pa_cl_vs_out_cntl);
-	words.push_back(info.user_clip_planes);
-	words.push_back(info.indirect_offsets.vertex | (uint32_t {info.indirect_offsets.instance} << 8u) |
-	                (uint32_t {info.indirect_draw && info.logical_stage == ShaderType::Mesh} << 16u));
-	words.push_back(static_cast<uint32_t>(info.clip_space.enabled));
+	const size_t total_words = 13u + (info.clip_space.enabled ? 6u : 0u) +
+	                           (info.mesh.threads_num[0] != 0u ? 12u : 0u) +
+	                           (info.tess.input_control_points != 0u ? 8u : 0u) +
+	                           3u * static_cast<size_t>(info.resources_num);
+	key.resize(total_words);
+	uint32_t* out = key.data();
+	*out++        = static_cast<uint32_t>(info.has_dynamic_vertex_fetch);
+	*out++        = static_cast<uint32_t>(info.fetch_attrib_reg);
+	*out++        = static_cast<uint32_t>(info.fetch_buffer_reg);
+	*out++        = info.resources_num;
+	*out++        = info.wave_size;
+	*out++        = info.scratch_size_dwords;
+	*out++        = info.lds_size_dwords;
+	*out++        = info.pa_cl_vs_out_cntl;
+	*out++        = info.user_clip_planes;
+	*out++ = info.indirect_offsets.vertex | (uint32_t {info.indirect_offsets.instance} << 8u) |
+	         (uint32_t {info.indirect_draw && info.logical_stage == ShaderType::Mesh} << 16u);
+	*out++ = static_cast<uint32_t>(info.clip_space.enabled);
 	if (info.clip_space.enabled) {
 		for (const float value: info.clip_space.scale) {
-			words.push_back(std::bit_cast<uint32_t>(value));
+			*out++ = std::bit_cast<uint32_t>(value);
 		}
 		for (const float value: info.clip_space.offset) {
-			words.push_back(std::bit_cast<uint32_t>(value));
+			*out++ = std::bit_cast<uint32_t>(value);
 		}
 		for (const float value: info.clip_space.half_extent) {
-			words.push_back(std::bit_cast<uint32_t>(value));
+			*out++ = std::bit_cast<uint32_t>(value);
 		}
 	}
 
-	words.push_back(info.mesh.threads_num[0]);
+	*out++ = info.mesh.threads_num[0];
 	if (info.mesh.threads_num[0] != 0) {
 		const auto& mesh = info.mesh;
-		words.insert({mesh.wave_size, mesh.host_subgroup_size, mesh.lds_size_dwords,
-		              mesh.scratch_size_dwords, mesh.input_primitive, mesh.output_primitive_size,
-		              mesh.primitives_per_group, mesh.vertices_per_group, mesh.max_vertices,
-		              mesh.max_primitives, mesh.provoking_vertex,
-		              static_cast<uint32_t>(mesh.fast_launch)});
+		*out++           = mesh.wave_size;
+		*out++           = mesh.host_subgroup_size;
+		*out++           = mesh.lds_size_dwords;
+		*out++           = mesh.scratch_size_dwords;
+		*out++           = mesh.input_primitive;
+		*out++           = mesh.output_primitive_size;
+		*out++           = mesh.primitives_per_group;
+		*out++           = mesh.vertices_per_group;
+		*out++           = mesh.max_vertices;
+		*out++           = mesh.max_primitives;
+		*out++           = mesh.provoking_vertex;
+		*out++           = static_cast<uint32_t>(mesh.fast_launch);
 	}
-	words.push_back(info.tess.input_control_points);
+	*out++ = info.tess.input_control_points;
 	if (info.tess.input_control_points != 0) {
 		const auto& tess = info.tess;
 #if defined(ANYPS5_KYTY)
-		words.insert({tess.output_control_points | (tess.merged_hull << 31u), tess.ls_stride,
-		              tess.hs_stride, tess.patch_base, tess.patch_size, tess.domain,
-		              tess.partitioning, tess.output_topology});
+		*out++ = tess.output_control_points | (tess.merged_hull << 31u);
 #else
-		words.insert({tess.output_control_points, tess.ls_stride, tess.hs_stride,
-		              tess.patch_base, tess.patch_size, tess.domain, tess.partitioning,
-		              tess.output_topology});
+		*out++ = tess.output_control_points;
 #endif
+		*out++ = tess.ls_stride;
+		*out++ = tess.hs_stride;
+		*out++ = tess.patch_base;
+		*out++ = tess.patch_size;
+		*out++ = tess.domain;
+		*out++ = tess.partitioning;
+		*out++ = tess.output_topology;
 	}
 
 	for (int i = 0; i < info.resources_num; i++) {
 		const auto& resource    = info.resources[i];
 		const auto& destination = info.resources_dst[i];
-		words.push_back(destination.registers_num);
-		words.push_back(static_cast<uint32_t>(destination.attr_id));
-		words.push_back(resource.fields[3] & 0x7ffffu);
+		*out++                  = destination.registers_num;
+		*out++                  = static_cast<uint32_t>(destination.attr_id);
+		*out++                  = resource.fields[3] & 0x7ffffu;
 	}
-	words.CopyTo(key);
 }
 
 void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>& key) {
 	EXIT_IF(info.input_num > std::size(info.interpolator_settings));
-	StaticKeyBuilder words;
-	words.push_back(info.scratch_size_dwords);
-	words.push_back(info.lds_size_dwords);
-	words.push_back(info.input_num);
-	words.push_back(info.wave_size);
-	words.push_back(info.ps_system_input_base);
-	words.push_back(info.custom_interpolation_mask);
-	words.push_back(info.ps_perspective_center_vgpr);
-	words.push_back(info.ps_perspective_sample_vgpr);
-	words.push_back(info.ps_perspective_centroid_vgpr);
-	words.push_back(static_cast<uint32_t>(info.ps_pos_x));
-	words.push_back(static_cast<uint32_t>(info.ps_pos_y));
-	words.push_back(static_cast<uint32_t>(info.ps_pos_z));
-	words.push_back(static_cast<uint32_t>(info.ps_pos_w));
-	words.push_back(static_cast<uint32_t>(info.ps_front_face));
-	words.push_back(static_cast<uint32_t>(info.ps_front_face && info.ps_front_face_all_bits));
-	words.push_back(static_cast<uint32_t>(info.ps_ancillary));
-	words.push_back(static_cast<uint32_t>(info.ps_no_perspective));
-	words.push_back(info.input_num != 0 ? static_cast<uint32_t>(ShaderPixelParameterKeyMode(info)) : 0u);
-	words.push_back(static_cast<uint32_t>(info.ps_pixel_kill_enable));
-	words.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
-	words.push_back(static_cast<uint32_t>(info.ps_sample_mask_export_enable));
-	words.push_back(static_cast<uint32_t>(info.ps_early_z));
-	words.push_back(static_cast<uint32_t>(info.dual_source_blending));
-	words.push_back(static_cast<uint32_t>(info.object_primitive_id));
-	words.push_back(static_cast<uint32_t>(info.alpha_blend_source));
-	words.insert(std::begin(info.target_output_mode), std::end(info.target_output_mode));
-	words.push_back(info.target_packed_unorm_mask | (uint32_t {info.target_round_mode} << 8u) |
-	              (uint32_t {info.target_uint_mask} << 16u) |
-	              (uint32_t {info.target_sint_mask} << 24u));
 #if defined(ANYPS5_KYTY)
-	words.push_back(info.target_packed_blend_mask |
-	                (static_cast<uint32_t>(info.target_packed_blend_tests) << 8u));
+	const size_t packed_blend_words = 1u + static_cast<size_t>(std::popcount(info.target_packed_blend_mask));
+#else
+	constexpr size_t packed_blend_words = 0u;
+#endif
+	key.resize(37u + packed_blend_words + static_cast<size_t>(info.input_num));
+	uint32_t* out = key.data();
+	*out++        = info.scratch_size_dwords;
+	*out++        = info.lds_size_dwords;
+	*out++        = info.input_num;
+	*out++        = info.wave_size;
+	*out++        = info.ps_system_input_base;
+	*out++        = info.custom_interpolation_mask;
+	*out++        = info.ps_perspective_center_vgpr;
+	*out++        = info.ps_perspective_sample_vgpr;
+	*out++        = info.ps_perspective_centroid_vgpr;
+	*out++        = static_cast<uint32_t>(info.ps_pos_x);
+	*out++        = static_cast<uint32_t>(info.ps_pos_y);
+	*out++        = static_cast<uint32_t>(info.ps_pos_z);
+	*out++        = static_cast<uint32_t>(info.ps_pos_w);
+	*out++        = static_cast<uint32_t>(info.ps_front_face);
+	*out++        = static_cast<uint32_t>(info.ps_front_face && info.ps_front_face_all_bits);
+	*out++        = static_cast<uint32_t>(info.ps_ancillary);
+	*out++        = static_cast<uint32_t>(info.ps_no_perspective);
+	*out++ = info.input_num != 0 ? static_cast<uint32_t>(ShaderPixelParameterKeyMode(info)) : 0u;
+	*out++ = static_cast<uint32_t>(info.ps_pixel_kill_enable);
+	*out++ = static_cast<uint32_t>(info.ps_depth_export_enable);
+	*out++ = static_cast<uint32_t>(info.ps_sample_mask_export_enable);
+	*out++ = static_cast<uint32_t>(info.ps_early_z);
+	*out++ = static_cast<uint32_t>(info.dual_source_blending);
+	*out++ = static_cast<uint32_t>(info.object_primitive_id);
+	*out++ = static_cast<uint32_t>(info.alpha_blend_source);
+	for (const uint8_t mode: info.target_output_mode) {
+		*out++ = mode;
+	}
+	*out++ = info.target_packed_unorm_mask | (uint32_t {info.target_round_mode} << 8u) |
+	         (uint32_t {info.target_uint_mask} << 16u) |
+	         (uint32_t {info.target_sint_mask} << 24u);
+#if defined(ANYPS5_KYTY)
+	*out++ = info.target_packed_blend_mask |
+	         (static_cast<uint32_t>(info.target_packed_blend_tests) << 8u);
 	for (uint32_t i = 0; i < info.target_packed_blend.size(); i++) {
 		if ((info.target_packed_blend_mask & (1u << i)) != 0u) {
-			words.push_back(info.target_packed_blend[i]);
+			*out++ = info.target_packed_blend[i];
 		}
 	}
 #endif
 	const auto mask = info.target_shader_mask;
-	words.push_back((mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u);
+	*out++          = (mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u;
 	for (uint32_t base = 0; base < info.target_export_mapping.size(); base += 4u) {
 		uint32_t packed = 0;
 		for (uint32_t i = 0; i < 4u; i++) {
@@ -483,27 +490,27 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 			                                                                     : info.target_export_mapping[base + i];
 			packed |= static_cast<uint32_t>(mapping.packed) << (i * 8u);
 		}
-		words.push_back(packed);
+		*out++ = packed;
 	}
-	words.insert(std::begin(info.interpolator_settings),
-	             std::begin(info.interpolator_settings) + info.input_num);
-	words.CopyTo(key);
+	for (uint32_t i = 0; i < info.input_num; i++) {
+		*out++ = info.interpolator_settings[i];
+	}
 }
 
 void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_t>& key) {
-	StaticKeyBuilder words;
-	words.push_back(info.workgroup_register);
-	words.push_back(info.wave_size | (static_cast<uint32_t>(info.float_mode) << 8u));
-	words.push_back(info.host_subgroup_size);
-	words.push_back(info.thread_ids_num);
-	words.push_back(info.lds_size_dwords);
-	words.push_back(info.scratch_size_dwords);
+	key.resize(13u);
+	uint32_t* out = key.data();
+	*out++        = info.workgroup_register;
+	*out++        = info.wave_size | (static_cast<uint32_t>(info.float_mode) << 8u);
+	*out++        = info.host_subgroup_size;
+	*out++        = info.thread_ids_num;
+	*out++        = info.lds_size_dwords;
+	*out++        = info.scratch_size_dwords;
 	for (int i = 0; i < 3; i++) {
-		words.push_back(info.threads_num[i]);
-		words.push_back(static_cast<uint32_t>(info.group_id[i]));
+		*out++ = info.threads_num[i];
+		*out++ = static_cast<uint32_t>(info.group_id[i]);
 	}
-	words.push_back(static_cast<uint32_t>(info.tg_size_en));
-	words.CopyTo(key);
+	*out++ = static_cast<uint32_t>(info.tg_size_en);
 }
 
 ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context& context,

@@ -164,7 +164,9 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
         if (bounded) {
             const auto stride = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
             const auto size   = stride == 0 ? uint64_t {records} : uint64_t {stride} * records;
-            if (immediate < 0 || static_cast<uint64_t>(immediate) + count * 4ull > size) return Loss::Refused;
+            if (immediate < 0 ||
+                static_cast<uint64_t>(offset & ~3u) + static_cast<uint64_t>(immediate) + count * 4ull > size)
+                return Loss::Refused;
         }
         const auto address = ((low | high << 32u) & 0x0000fffffffffffcull) + (offset & ~3u) +
                              static_cast<uint64_t>(int64_t {immediate});
@@ -230,8 +232,9 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 				const bool bounded = op.bounded != 0;
 				uint64_t   address = 0;
 				bool       watched = false;
-				if (const auto loss = locate(get(op.args[0]), get(op.args[1]), bounded ? 0u : get(op.args[2]),
-				                             op.immediate, 1u, address, bounded, bounded ? get(op.args[2]) : 0u, watched);
+				if (const auto loss = locate(get(op.args[0]), get(op.args[1]),
+				                             bounded ? get(op.args[3]) : get(op.args[2]), op.immediate, 1u, address,
+				                             bounded, bounded ? get(op.args[2]) : 0u, watched);
 				    loss != Loss::None)
 					return loss;
 				state.ranges.push_back({address, 4ull, watched ? 1ull : 0ull});

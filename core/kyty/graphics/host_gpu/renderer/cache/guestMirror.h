@@ -48,7 +48,7 @@ public:
 	static constexpr uint64_t LargestSize     = 864 * GiB;
 	static constexpr uint64_t Headroom        = 96 * GiB;
 	static constexpr uint32_t MinBlockBits    = 16;
-	static constexpr uint64_t ChunkBytes      = uint64_t {8} << 20u;
+	static constexpr uint64_t ChunkBytes      = uint64_t {2} << 20u;
 	static constexpr uint64_t AdmitBytes      = uint64_t {32} << 20u;
 	static constexpr uint32_t PageBits        = 14;
 	static constexpr size_t   MaxBindsPerCall = 256;
@@ -226,6 +226,7 @@ public:
 	};
 	void               PickVictims(uint64_t over, uint32_t older_than, Runs& victims,
 	                               const EvictionContext* context = nullptr);
+	void               PickIdleLocal(uint32_t older_than, uint64_t max_bytes, Runs& victims);
 	void               FilterAgeVictims(Runs& victims) const;
 	void               Release(const Runs& runs);
 	[[nodiscard]] Wait Submit();
@@ -293,6 +294,7 @@ private:
 	void               Free(Slot slot);
 	void               Post(Command&& command);
 	[[nodiscard]] bool AllSet(const std::atomic<uint64_t>* bits, uint32_t shift, uint64_t vaddr, uint64_t size) const noexcept;
+	void               AppendChosenRuns(std::span<const uint64_t> chosen, Runs& victims) const;
 	void               Disown(uint64_t begin, uint64_t end) noexcept;
 	template <typename Func>
 	void ForEachSet(const std::atomic<uint64_t>* map, uint32_t shift, uint64_t vaddr, uint64_t size, Func&& func) const {

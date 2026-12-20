@@ -17,10 +17,13 @@ struct MirrorEviction {
 	static constexpr uint64_t Margin     = 256 * MiB;
 	static constexpr uint64_t MaxBytes   = 512 * MiB;
 	static constexpr uint64_t RushBytes  = 64 * MiB;
-	static constexpr uint32_t YoungMs    = 3'000;
-	static constexpr uint32_t YoungFolds = 3;
-	static constexpr int64_t  CheckNs    = 1'000'000'000;
-	static constexpr int64_t  RushNs     = 100'000'000;
+	static constexpr uint32_t YoungMs     = 3'000;
+	static constexpr uint32_t IdleLocalMs = 20'000;
+	static constexpr uint32_t YoungFolds  = 3;
+	static constexpr int64_t  CheckNs     = 1'000'000'000;
+	static constexpr int64_t  IdleCheckNs = 5'000'000'000;
+	static constexpr uint64_t IdleMaxBytes = 32 * MiB;
+	static constexpr int64_t  RushNs      = 100'000'000;
 	static constexpr int64_t  HorizonNs  = 1'000'000'000;
 	static constexpr uint32_t NoChunk    = UINT32_MAX;
 
@@ -180,34 +183,43 @@ struct MirrorEviction {
 		std::sort(out.begin(), out.end());
 	}
 
-	static void Reclaim(const std::vector<Candidate>& candidates, std::span<const ChunkState> chunks, uint64_t block_bytes,
-	                    std::vector<uint64_t>& out) {
+	static void ReclaimWholeChunks(const std::vector<Candidate>& candidates, std::span<const ChunkState> chunks,
+	                               uint64_t block_bytes, bool want_local, uint64_t max_bytes,
+	                               std::vector<uint64_t>& out) {
 		std::vector<uint32_t> picked(chunks.size(), 0), newest(chunks.size(), 0);
 		std::vector<uint8_t>  addressed(chunks.size(), 0);
 		for (const auto& candidate: candidates) {
-			if (candidate.chunk >= chunks.size() || chunks[candidate.chunk].local) continue;
+			if (candidate.chunk >= chunks.size() || chunks[candidate.chunk].local != want_local) continue;
 			picked[candidate.chunk]++;
 			newest[candidate.chunk] = std::max(newest[candidate.chunk], candidate.age);
 			addressed[candidate.chunk] |= candidate.device ? 1u : 0u;
 		}
 		std::vector<uint32_t> whole;
 		for (uint32_t chunk = 0; chunk < chunks.size(); chunk++) {
-			if (!chunks[chunk].local && chunks[chunk].live != 0 && picked[chunk] == chunks[chunk].live && addressed[chunk] == 0) {
+			if (chunks[chunk].local == want_local && chunks[chunk].live != 0 && picked[chunk] == chunks[chunk].live &&
+			    addressed[chunk] == 0) {
 				whole.push_back(chunk);
 			}
 		}
-		std::sort(whole.begin(), whole.end(), [&](uint32_t a, uint32_t b) { return newest[a] != newest[b] ? newest[a] < newest[b] : a < b; });
+		std::sort(whole.begin(), whole.end(), [&](uint32_t a, uint32_t b) {
+			return newest[a] != newest[b] ? newest[a] < newest[b] : a < b;
+		});
 		std::vector<uint8_t> chosen(chunks.size(), 0);
 		uint64_t             bytes = 0;
 		for (const auto chunk: whole) {
 			const auto live = uint64_t {chunks[chunk].live} * block_bytes;
-			if (bytes + live > MaxBytes) continue;
+			if (bytes + live > max_bytes) continue;
 			chosen[chunk] = 1;
 			bytes += live;
 		}
 		for (const auto& candidate: candidates) {
 			if (candidate.chunk < chunks.size() && chosen[candidate.chunk] != 0) out.push_back(candidate.block);
 		}
+	}
+
+	static void Reclaim(const std::vector<Candidate>& candidates, std::span<const ChunkState> chunks, uint64_t block_bytes,
+	                    std::vector<uint64_t>& out) {
+		ReclaimWholeChunks(candidates, chunks, block_bytes, false, MaxBytes, out);
 	}
 
 	class Picker {
@@ -244,6 +256,22 @@ struct MirrorEviction {
 				Choose(m_candidates, m_live, slots, block_bytes, over, m_pressed);
 				m_chosen.insert(m_chosen.end(), m_pressed.begin(), m_pressed.end());
 			}
+			std::sort(m_chosen.begin(), m_chosen.end());
+			return m_chosen;
+		}
+
+		template <typename Bound, typename Device, typename Host, typename Settle, typename ChunkOf, typename Chunks>
+		const std::vector<uint64_t>& PickIdleLocal(uint64_t words, Bound&& bound, Device&& device, Host&& host,
+		                                           const UsageBitmap& used, uint32_t older_than, uint64_t block_bytes,
+		                                           uint64_t max_bytes, Settle&& settle, ChunkOf&& chunk_of, Chunks&& chunks) {
+			m_chosen.clear();
+			Collect(words, bound, device, host, used, older_than, m_candidates);
+			std::erase_if(m_candidates, [](const Candidate& candidate) { return candidate.host || candidate.device; });
+			if (m_candidates.empty()) return m_chosen;
+			Locate(m_candidates, settle, chunk_of);
+			m_chunks.clear();
+			chunks(m_chunks);
+			ReclaimWholeChunks(m_candidates, m_chunks, block_bytes, true, max_bytes, m_chosen);
 			std::sort(m_chosen.begin(), m_chosen.end());
 			return m_chosen;
 		}

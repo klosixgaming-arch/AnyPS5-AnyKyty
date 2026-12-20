@@ -851,6 +851,10 @@ void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims,
 			m_residency_trace_stopped = true;
 		}
 	}
+	AppendChosenRuns(chosen, victims);
+}
+
+void GuestMirror::AppendChosenRuns(std::span<const uint64_t> chosen, Runs& victims) const {
 	for (const auto block: chosen) {
 		const auto begin = m_base + (block << m_block_bits);
 		if (!victims.empty() && victims.back().second == begin) {
@@ -859,6 +863,31 @@ void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims,
 			victims.emplace_back(begin, begin + BlockSize());
 		}
 	}
+}
+
+void GuestMirror::PickIdleLocal(uint32_t older_than, uint64_t max_bytes, Runs& victims) {
+	victims.clear();
+	if (m_size == 0 || older_than == 0) return;
+	const auto& chosen = m_picker.PickIdleLocal(
+	    m_words, [this](uint64_t word) { return m_bound[word].load(std::memory_order_acquire); },
+	    [this](uint64_t word) { return m_device[word]; },
+	    [this](uint64_t word) { return m_host[word].load(std::memory_order_acquire); },
+	    m_used, older_than, BlockSize(), max_bytes,
+	    [this] {
+		    m_settles.fetch_add(1, std::memory_order_relaxed);
+		    WaitIdle();
+	    },
+	    [this](uint64_t block) {
+		    const auto found = m_block_slots.find(block);
+		    return found == m_block_slots.end() ? MirrorEviction::NoChunk : found->second.chunk;
+	    },
+	    [this](std::vector<MirrorEviction::ChunkState>& chunks) {
+		    chunks.resize(m_chunks.size());
+		    for (size_t index = 0; index < m_chunks.size(); index++) {
+			    chunks[index] = {m_chunks[index].memory ? m_chunks[index].used : 0u, m_chunks[index].local};
+		    }
+	    });
+	AppendChosenRuns(chosen, victims);
 }
 
 void GuestMirror::FilterAgeVictims(Runs& victims) const {
@@ -1408,14 +1437,7 @@ void GuestMirror::PickCold(uint64_t bytes, uint32_t older_than, Runs& victims,
 		chosen.push_back(candidate.block);
 	}
 	std::sort(chosen.begin(), chosen.end());
-	for (const auto block: chosen) {
-		const auto begin = m_base + (block << m_block_bits);
-		if (!victims.empty() && victims.back().second == begin) {
-			victims.back().second += BlockSize();
-		} else {
-			victims.emplace_back(begin, begin + BlockSize());
-		}
-	}
+	AppendChosenRuns(chosen, victims);
 }
 
 void GuestMirror::Enter(Stage stage) noexcept {

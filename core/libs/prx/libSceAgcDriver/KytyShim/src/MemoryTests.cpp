@@ -1187,6 +1187,33 @@ void TestBackingDmaBuf() {
             alias[0] = 0x29;
             Require(original[Page] == 0x29 && original[0] == 0x37);
             Require(::munmap(alias, Page) == 0 && ::close(fd) == 0);
+            Require(host[0] == 0x29);
+            const auto view_rss_kb = [&]() -> std::uint64_t {
+                std::FILE* smaps = std::fopen("/proc/self/smaps", "r");
+                Require(smaps != nullptr);
+                const auto target = reinterpret_cast<std::uintptr_t>(host);
+                char line[512];
+                bool inside = false;
+                std::uint64_t rss = 0;
+                while (std::fgets(line, sizeof(line), smaps) != nullptr) {
+                    unsigned long long start = 0, end = 0, val = 0;
+                    if (std::sscanf(line, "%llx-%llx ", &start, &end) == 2) {
+                        inside = start <= target && target < end;
+                    } else if (inside && std::sscanf(line, "Rss: %llu kB", &val) == 1) {
+                        rss = val;
+                        break;
+                    }
+                }
+                std::fclose(smaps);
+                return rss;
+            };
+            const auto rss_before = view_rss_kb();
+            Require(rss_before > 0);
+            Memory::TrimViewPages();
+            const auto rss_after = view_rss_kb();
+            Require(rss_after < rss_before);
+            std::uint8_t check = 0;
+            Require(original[Page] == 0x29 && Memory::TryReadBacking(Address(mapping) + Page, &check, 1) && check == 0x29);
         }
         Require(sceKernelMunmap(Address(direct), 2 * Page) == 0 && sceKernelReleaseDirectMemory(phys, 2 * Page) == 0);
         Require(sceKernelMunmap(Address(flexible), 2 * Page) == 0);
@@ -1623,6 +1650,39 @@ int main() {
     TestSparseReadsSwappedPage();
     TestPopulatedRunsThousandsOfMaps();
     TestPopulatedRunsDirectAliases();
+    {
+        const auto directSize = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+        const int64_t low = directSize - 384 * 1024 * 1024;
+        constexpr uint64_t Total = 32u * Page;
+        int guestFile = -1;
+        int directFile = -1;
+        ViewFiles(&guestFile, &directFile);
+        off_t phys = 0;
+        Require(sceKernelAllocateDirectMemory(low, directSize - 256 * 1024 * 1024, Total, 0, 0, &phys) == 0 && phys >= low);
+        Require(FileHole(directFile, static_cast<std::uint64_t>(phys), Total));
+        void* mapped = nullptr;
+        Require(sceKernelMapDirectMemory(&mapped, Total, CpuReadWrite | GpuReadWrite, 0, phys, 0) == 0 && mapped != nullptr);
+        auto* bytes = static_cast<uint8_t*>(mapped);
+        std::memset(bytes + 2 * Page, 0x11, 8 * Page);
+        std::memset(bytes + 12 * Page, 0x22, 6 * Page);
+        std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
+        Require(Memory::TryGetBackingPieces(Address(mapped), Total, pieces) && pieces.size() == 1);
+        const uint8_t* spanBegin = nullptr;
+        uint64_t spanBytes = 0;
+        const auto* mid = pieces[0].first + 5 * Page;
+        if (SparseReadsOn()) {
+            Require(Memory::TryGetPopulatedSpan(mid, Page, pieces[0].first, pieces[0].first + Total, spanBegin, spanBytes));
+            Require(spanBegin == pieces[0].first + 2 * Page && spanBytes == 8 * Page);
+            const uint8_t* holeSpanBegin = nullptr;
+            uint64_t holeSpanBytes = 0;
+            Require(!Memory::TryGetPopulatedSpan(pieces[0].first + 10 * Page, Page, pieces[0].first, pieces[0].first + Total, holeSpanBegin, holeSpanBytes));
+        } else {
+            Require(!Memory::TryGetPopulatedSpan(mid, Page, pieces[0].first, pieces[0].first + Total, spanBegin, spanBytes));
+        }
+        Require(sceKernelMunmap(Address(mapped), Total) == 0);
+        Require(sceKernelReleaseDirectMemory(phys, Total) == 0);
+        std::printf("populated span: ok (%llu bytes contiguous)\n", static_cast<unsigned long long>(spanBytes));
+    }
     TestBackingFileBlocksByFile();
     TestBackingDmaBuf();
     TestHostWriteHoldRaised();

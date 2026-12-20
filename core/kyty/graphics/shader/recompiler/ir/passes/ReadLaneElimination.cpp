@@ -2,10 +2,9 @@
 
 #include <algorithm>
 #include <array>
-#include <map>
+#include <cstdint>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
+#include <span>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -41,17 +40,244 @@ ChainResult SearchChain(Value value, uint32_t lane, uint32_t wave_size) {
 	}
 }
 
-bool IsPossibleToEliminate(Value source, uint32_t lane, uint32_t wave_size, std::vector<Value>& queue,
-                           std::vector<Inst*>& visited_vec, std::unordered_set<Inst*>& visited_set) {
-	queue.clear();
-	visited_vec.clear();
-	visited_set.clear();
-	queue.push_back(source);
+template <typename T>
+size_t HashPtr(const T* ptr) {
+	const uintptr_t x = reinterpret_cast<uintptr_t>(ptr) >> 4u;
+	return static_cast<size_t>((x * 11400714819323198485ull) ^ (x >> 16u));
+}
+
+template <typename Key>
+class FlatPtrSet {
+public:
+	void Clear() {
+		m_count = 0;
+		if (m_keys.empty()) {
+			return;
+		}
+		if (++m_generation == 0) {
+			std::fill(m_gens.begin(), m_gens.end(), 0);
+			m_generation = 1;
+		}
+	}
+
+	bool Insert(const Key* key) {
+		if (m_keys.empty()) {
+			Init(64);
+		} else if ((m_count + 1u) * 4u > static_cast<uint32_t>(m_keys.size()) * 3u) {
+			Grow();
+		}
+		for (uint32_t i = static_cast<uint32_t>(HashPtr(key)) & m_mask;; i = (i + 1u) & m_mask) {
+			if (m_gens[i] != m_generation) {
+				m_keys[i] = key;
+				m_gens[i] = m_generation;
+				++m_count;
+				return true;
+			}
+			if (m_keys[i] == key) {
+				return false;
+			}
+		}
+	}
+
+private:
+	void Init(uint32_t cap) {
+		m_keys.assign(cap, nullptr);
+		m_gens.assign(cap, 0);
+		m_mask       = cap - 1u;
+		m_generation = 1;
+		m_count      = 0;
+	}
+
+	void Grow() {
+		const uint32_t    new_cap  = static_cast<uint32_t>(m_keys.size()) * 2u;
+		const uint32_t    new_mask = new_cap - 1u;
+		std::vector<const Key*> new_keys(new_cap, nullptr);
+		std::vector<uint32_t>   new_gens(new_cap, 0);
+		for (size_t idx = 0; idx < m_keys.size(); idx++) {
+			if (m_gens[idx] != m_generation) {
+				continue;
+			}
+			uint32_t pos = static_cast<uint32_t>(HashPtr(m_keys[idx])) & new_mask;
+			while (new_gens[pos] != 0) {
+				pos = (pos + 1u) & new_mask;
+			}
+			new_keys[pos] = m_keys[idx];
+			new_gens[pos] = 1;
+		}
+		m_keys       = std::move(new_keys);
+		m_gens       = std::move(new_gens);
+		m_mask       = new_mask;
+		m_generation = 1;
+	}
+
+	std::vector<const Key*> m_keys;
+	std::vector<uint32_t>   m_gens;
+	uint32_t                m_mask       = 0;
+	uint32_t                m_generation = 1;
+	uint32_t                m_count      = 0;
+};
+
+template <typename Key, typename ValueT>
+class FlatPtrMap {
+public:
+	void Clear() {
+		m_count = 0;
+		if (m_keys.empty()) {
+			return;
+		}
+		if (++m_generation == 0) {
+			std::fill(m_gens.begin(), m_gens.end(), 0);
+			m_generation = 1;
+		}
+	}
+
+	[[nodiscard]] ValueT* Find(const Key* key) {
+		if (m_count == 0) {
+			return nullptr;
+		}
+		for (uint32_t i = static_cast<uint32_t>(HashPtr(key)) & m_mask;; i = (i + 1u) & m_mask) {
+			if (m_gens[i] != m_generation) {
+				return nullptr;
+			}
+			if (m_keys[i] == key) {
+				return &m_vals[i];
+			}
+		}
+	}
+
+	void Insert(const Key* key, ValueT value) {
+		if (m_keys.empty()) {
+			Init(64);
+		} else if ((m_count + 1u) * 4u > static_cast<uint32_t>(m_keys.size()) * 3u) {
+			Grow();
+		}
+		for (uint32_t i = static_cast<uint32_t>(HashPtr(key)) & m_mask;; i = (i + 1u) & m_mask) {
+			if (m_gens[i] != m_generation) {
+				m_keys[i] = key;
+				m_vals[i] = std::move(value);
+				m_gens[i] = m_generation;
+				++m_count;
+				return;
+			}
+			if (m_keys[i] == key) {
+				m_vals[i] = std::move(value);
+				return;
+			}
+		}
+	}
+
+private:
+	void Init(uint32_t cap) {
+		m_keys.assign(cap, nullptr);
+		m_vals.resize(cap);
+		m_gens.assign(cap, 0);
+		m_mask       = cap - 1u;
+		m_generation = 1;
+		m_count      = 0;
+	}
+
+	void Grow() {
+		const uint32_t          new_cap  = static_cast<uint32_t>(m_keys.size()) * 2u;
+		const uint32_t          new_mask = new_cap - 1u;
+		std::vector<const Key*> new_keys(new_cap, nullptr);
+		std::vector<ValueT>     new_vals(new_cap);
+		std::vector<uint32_t>   new_gens(new_cap, 0);
+		for (size_t idx = 0; idx < m_keys.size(); idx++) {
+			if (m_gens[idx] != m_generation) {
+				continue;
+			}
+			uint32_t pos = static_cast<uint32_t>(HashPtr(m_keys[idx])) & new_mask;
+			while (new_gens[pos] != 0) {
+				pos = (pos + 1u) & new_mask;
+			}
+			new_keys[pos] = m_keys[idx];
+			new_vals[pos] = std::move(m_vals[idx]);
+			new_gens[pos] = 1;
+		}
+		m_keys       = std::move(new_keys);
+		m_vals       = std::move(new_vals);
+		m_gens       = std::move(new_gens);
+		m_mask       = new_mask;
+		m_generation = 1;
+	}
+
+	std::vector<const Key*> m_keys;
+	std::vector<ValueT>     m_vals;
+	std::vector<uint32_t>   m_gens;
+	uint32_t                m_mask       = 0;
+	uint32_t                m_generation = 1;
+	uint32_t                m_count      = 0;
+};
+
+class VisitedSet {
+public:
+	void Clear() {
+		m_small_count = 0;
+		m_using_table = false;
+	}
+
+	bool Insert(Inst* inst) {
+		if (!m_using_table) {
+			for (uint32_t i = 0; i < m_small_count; i++) {
+				if (m_small[i] == inst) {
+					return false;
+				}
+			}
+			if (m_small_count < m_small.size()) {
+				m_small[m_small_count++] = inst;
+				return true;
+			}
+			m_table.Clear();
+			for (auto* item: m_small) {
+				m_table.Insert(item);
+			}
+			m_using_table = true;
+		}
+		return m_table.Insert(inst);
+	}
+
+private:
+	std::array<Inst*, 16> m_small {};
+	uint32_t              m_small_count = 0;
+	bool                  m_using_table = false;
+	FlatPtrSet<Inst>      m_table;
+};
+
+struct EliminationState {
+	std::vector<Value>               queue;
+	VisitedSet                       visited;
+	FlatPtrMap<Inst, Inst*>          phi_map;
+	FlatPtrSet<Block>                indexed_blocks;
+	FlatPtrMap<Inst, Block::iterator> phi_iters;
+
+	Block::iterator FindPhiInsertionPoint(Block* block, Inst* inst) {
+		if (auto* found = phi_iters.Find(inst); found != nullptr) {
+			return *found;
+		}
+		if (indexed_blocks.Insert(block)) {
+			for (auto it = block->begin(); it != block->end(); ++it) {
+				if (it->GetOpcode() == ValueOpcode::Phi) {
+					phi_iters.Insert(&*it, it);
+				}
+			}
+			if (auto* found = phi_iters.Find(inst); found != nullptr) {
+				return *found;
+			}
+		}
+		EXIT_IF(true);
+		return block->end();
+	}
+};
+
+bool IsPossibleToEliminate(Value source, uint32_t lane, uint32_t wave_size, EliminationState& state) {
+	state.queue.clear();
+	state.visited.Clear();
+	state.queue.push_back(source);
 	size_t head    = 0;
 	bool   written = false;
 
-	while (head < queue.size()) {
-		const auto chain = SearchChain(queue[head++], lane, wave_size);
+	while (head < state.queue.size()) {
+		const auto chain = SearchChain(state.queue[head++], lane, wave_size);
 		if (chain.write != nullptr) {
 			written = true;
 			continue;
@@ -63,30 +289,17 @@ bool IsPossibleToEliminate(Value source, uint32_t lane, uint32_t wave_size, std:
 		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::Phi || inst->NumArgs() == 0) {
 			return false;
 		}
-		if (visited_set.empty()) {
-			if (std::find(visited_vec.begin(), visited_vec.end(), inst) != visited_vec.end()) {
-				continue;
-			}
-			if (visited_vec.size() < 32u) {
-				visited_vec.push_back(inst);
-			} else {
-				visited_set.insert(visited_vec.begin(), visited_vec.end());
-				visited_vec.clear();
-				visited_set.insert(inst);
-			}
-		} else if (!visited_set.insert(inst).second) {
+		if (!state.visited.Insert(inst)) {
 			continue;
 		}
 		for (size_t index = inst->NumArgs(); index-- > 0;) {
-			queue.push_back(inst->Arg(index));
+			state.queue.push_back(inst->Arg(index));
 		}
 	}
 	return written;
 }
 
-using PhiMap = std::unordered_map<Inst*, Inst*>;
-
-Value GetRealValue(PhiMap& phi_map, Value source, uint32_t lane, uint32_t wave_size) {
+Value GetRealValue(EliminationState& state, Value source, uint32_t lane, uint32_t wave_size) {
 	const auto chain = SearchChain(source, lane, wave_size);
 	if (chain.write != nullptr) {
 		return chain.write->Arg(1);
@@ -97,31 +310,38 @@ Value GetRealValue(PhiMap& phi_map, Value source, uint32_t lane, uint32_t wave_s
 
 	auto* inst = chain.value.ResolveInstruction();
 	EXIT_IF(inst->GetOpcode() != ValueOpcode::Phi);
-	const auto [entry, is_new] = phi_map.try_emplace(inst);
-	if (!is_new) {
-		return Value(entry->second);
+	if (auto* existing = state.phi_map.Find(inst); existing != nullptr) {
+		return Value(*existing);
 	}
 
-	auto* block           = inst->Parent();
-	auto  insertion_point = std::find_if(block->begin(), block->end(),
-	                                     [&](const Inst& candidate) { return &candidate == inst; });
-	EXIT_IF(insertion_point == block->end());
-	auto& phi = *block->PrependNewInst(insertion_point, ValueOpcode::Phi);
-	phi.SetFlags(Type::U32);
-	entry->second = &phi;
+	auto*      block           = inst->Parent();
+	const auto insertion_point = state.FindPhiInsertionPoint(block, inst);
+	const auto inserted        = block->PrependNewInst(insertion_point, ValueOpcode::Phi);
+	inserted->SetFlags(Type::U32);
+	auto& phi = *inserted;
+	state.phi_iters.Insert(&phi, inserted);
+	state.phi_map.Insert(inst, &phi);
 
-	std::vector<Value> arguments;
-	arguments.reserve(inst->NumArgs());
-	for (size_t index = 0; index < inst->NumArgs(); index++) {
-		arguments.push_back(GetRealValue(phi_map, inst->Arg(index), lane, wave_size));
+	constexpr size_t             StackArgs = 8;
+	std::array<Value, StackArgs> stack_args {};
+	std::vector<Value>           heap_args;
+	const size_t                 num_args = inst->NumArgs();
+	Value*                       args     = stack_args.data();
+	if (num_args > StackArgs) {
+		heap_args.resize(num_args);
+		args = heap_args.data();
 	}
-	const auto first = arguments.front().Resolve();
-	if (std::ranges::all_of(arguments,
+	for (size_t index = 0; index < num_args; index++) {
+		args[index] = GetRealValue(state, inst->Arg(index), lane, wave_size);
+	}
+	const auto args_span = std::span<const Value>(args, num_args);
+	const auto first     = args_span.front().Resolve();
+	if (std::ranges::all_of(args_span,
 	                        [&](Value argument) { return argument.Resolve() == first; })) {
 		phi.ReplaceUsesWith(first);
 	} else {
-		for (size_t index = 0; index < arguments.size(); index++) {
-			phi.AddPhiOperand(inst->PhiBlock(index), arguments[index]);
+		for (size_t index = 0; index < num_args; index++) {
+			phi.AddPhiOperand(inst->PhiBlock(index), args_span[index]);
 		}
 	}
 	return Value(&phi);
@@ -288,10 +508,7 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 		return stats;
 	}
 
-	std::vector<Value>        queue;
-	std::vector<Inst*>        visited_vec;
-	std::unordered_set<Inst*> visited_set;
-	PhiMap                    phi_map;
+	EliminationState state;
 
 	for (auto* block: program.blocks) {
 		for (auto it = block->begin(); it != block->end(); ++it) {
@@ -323,12 +540,12 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 			}
 			auto* producer = chain.value.TryInstruction();
 			if (producer == nullptr || producer->GetOpcode() != ValueOpcode::Phi ||
-			    !IsPossibleToEliminate(chain.value, lane, wave_size, queue, visited_vec, visited_set)) {
+			    !IsPossibleToEliminate(chain.value, lane, wave_size, state)) {
 				continue;
 			}
 
-			phi_map.clear();
-			inst.ReplaceUsesWith(GetRealValue(phi_map, chain.value, lane, wave_size));
+			state.phi_map.Clear();
+			inst.ReplaceUsesWith(GetRealValue(state, chain.value, lane, wave_size));
 			stats.rewritten_reads++;
 		}
 	}

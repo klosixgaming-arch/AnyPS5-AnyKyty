@@ -7,13 +7,16 @@
 #include "graphics/host_gpu/rangeSet.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <deque>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -205,11 +208,16 @@ private:
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
 	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit);
 	[[nodiscard]] bool FitsHeap(uint32_t type, uint64_t bytes);
+	[[nodiscard]] bool UsingSharedHostImports() const noexcept;
+	[[nodiscard]] uint64_t ShareLocked(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
 	[[nodiscard]] uint64_t Share(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
+	[[nodiscard]] bool ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import,
+	                                    ImportAudit* audit);
 	void               Seal(const Imported& import);
 	[[nodiscard]] bool Unshare(Imported& import);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
+	void               WriteEntriesBatch(std::span<const Imported> batch);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
 	void               Retire(Imported& import, uint64_t tick);
 	bool               WaitTick(uint64_t tick);
@@ -239,6 +247,7 @@ private:
 
 	mutable std::mutex    m_mutex;
 	std::vector<Imported> m_arrivals;
+	RangeSet              m_arrival_ranges;
 	std::deque<std::pair<uint64_t, Imported>> m_retired;
 	uint64_t              m_retired_bytes = 0;
 	std::atomic<uint64_t> m_retiring {0};
@@ -266,6 +275,12 @@ private:
 	ImportAudit   m_populated_import_audit;
 	ImportAudit   m_unchecked_import_audit;
 	std::atomic<int64_t>   m_next_import_audit_ms {};
+	struct HeapBudget {
+		uint64_t headroom   = 0;
+		int64_t  checked_ms = INT64_MIN;
+	};
+	std::mutex                            m_heap_mutex;
+	std::array<HeapBudget, VK_MAX_MEMORY_HEAPS> m_heap_budgets {};
 	std::mutex                            m_hosted_mutex;
 	std::map<VkDeviceMemory, Hosted>      m_hosted;
 	std::map<const uint8_t*, VkDeviceMemory> m_shareable;

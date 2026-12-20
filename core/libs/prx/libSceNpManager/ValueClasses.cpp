@@ -50,6 +50,24 @@ bool SameOnlineId(const char* lhs, const char* rhs) {
     return std::strncmp(lhs, rhs, NP_ONLINE_ID_SIZE) == 0;
 }
 
+template <typename T>
+T LoadObject(const T* source, const char* function) {
+    T value{};
+    if (!ReadGuest(source, value)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return value;
+}
+
+void StoreBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+constexpr std::size_t OnlineIdFieldBytes = offsetof(NpOnlineIdObject, term) + sizeof(std::uint32_t);
+constexpr std::size_t NpIdFieldBytes = offsetof(NpIdObject, id) + sizeof(SceNpId);
+constexpr std::size_t UserFieldBytes = offsetof(UserObject, userId) + sizeof(std::int32_t);
+
 void* const NpOnlineIdVtable[] = {
     nullptr, nullptr,
     reinterpret_cast<void*>(&_ZN3sce2np10NpOnlineIdD1Ev),
@@ -85,9 +103,9 @@ void* const NpAccessTokenVtable[] = {
 extern "C" {
 
 void APS5_VABI _ZN3sce2np10NpOnlineIdC1Ev(NpOnlineIdObject* self) {
-    self->vtable = &NpOnlineIdVtable[2];
-    std::memset(self->data, 0, sizeof(self->data));
-    self->term = 0;
+    NpOnlineIdObject object{};
+    object.vtable = &NpOnlineIdVtable[2];
+    StoreBytes(self, &object, OnlineIdFieldBytes, __func__);
 }
 
 void APS5_VABI _ZN3sce2np10NpOnlineIdC2Ev(NpOnlineIdObject* self) {
@@ -95,9 +113,9 @@ void APS5_VABI _ZN3sce2np10NpOnlineIdC2Ev(NpOnlineIdObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np10NpOnlineIdC1ERKS1_(NpOnlineIdObject* self, const NpOnlineIdObject* other) {
-    self->vtable = &NpOnlineIdVtable[2];
-    std::memcpy(self->data, other->data, sizeof(self->data));
-    self->term = other->term;
+    auto object = LoadObject(other, __func__);
+    object.vtable = &NpOnlineIdVtable[2];
+    StoreBytes(self, &object, OnlineIdFieldBytes, __func__);
 }
 
 void APS5_VABI _ZN3sce2np10NpOnlineIdC2ERKS1_(NpOnlineIdObject* self, const NpOnlineIdObject* other) {
@@ -105,9 +123,12 @@ void APS5_VABI _ZN3sce2np10NpOnlineIdC2ERKS1_(NpOnlineIdObject* self, const NpOn
 }
 
 void APS5_VABI _ZN3sce2np10NpOnlineIdC1ERK13SceNpOnlineId(NpOnlineIdObject* self, const SceNpOnlineId* source) {
-    self->vtable = &NpOnlineIdVtable[2];
-    std::memcpy(self->data, source->data, sizeof(self->data));
-    self->term = source->term;
+    const auto id = LoadObject(source, __func__);
+    NpOnlineIdObject object{};
+    object.vtable = &NpOnlineIdVtable[2];
+    std::memcpy(object.data, id.data, sizeof(object.data));
+    object.term = id.term;
+    StoreBytes(self, &object, OnlineIdFieldBytes, __func__);
 }
 
 void APS5_VABI _ZN3sce2np10NpOnlineIdC2ERK13SceNpOnlineId(NpOnlineIdObject* self, const SceNpOnlineId* source) {
@@ -115,8 +136,8 @@ void APS5_VABI _ZN3sce2np10NpOnlineIdC2ERK13SceNpOnlineId(NpOnlineIdObject* self
 }
 
 void APS5_VABI _ZN3sce2np10NpOnlineId5ClearEv(NpOnlineIdObject* self) {
-    std::memset(self->data, 0, sizeof(self->data));
-    self->term = 0;
+    const NpOnlineIdObject object{};
+    StoreBytes(self->data, object.data, OnlineIdFieldBytes - offsetof(NpOnlineIdObject, data), __func__);
 }
 
 int APS5_VABI _ZN3sce2np10NpOnlineId16SetNpOnlineIdStrEPKc(NpOnlineIdObject* self, const char* text) {
@@ -139,7 +160,7 @@ int APS5_VABI _ZN3sce2np10NpOnlineId16SetNpOnlineIdStrEPKc(NpOnlineIdObject* sel
 }
 
 bool APS5_VABI _ZNK3sce2np10NpOnlineId7IsEmptyEv(const NpOnlineIdObject* self) {
-    return self->data[0] == '\0';
+    return LoadObject(self, __func__).data[0] == '\0';
 }
 
 int APS5_VABI _ZN3sce2np10NpOnlineId13GetNpOnlineIdERKNS0_4UserEP13SceNpOnlineId(const UserObject* user, SceNpOnlineId* out) {
@@ -161,32 +182,45 @@ int APS5_VABI _ZN3sce2np10NpOnlineId13GetNpOnlineIdERKNS0_4UserEPS1_(const UserO
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_10NpOnlineIdES3_(const NpOnlineIdObject* lhs, const NpOnlineIdObject* rhs) {
-    return SameOnlineId(lhs->data, rhs->data);
+    const auto left = LoadObject(lhs, __func__);
+    const auto right = LoadObject(rhs, __func__);
+    return SameOnlineId(left.data, right.data);
 }
 
 bool APS5_VABI _ZN3sce2npeqERK13SceNpOnlineIdRKNS0_10NpOnlineIdE(const SceNpOnlineId* lhs, const NpOnlineIdObject* rhs) {
-    return SameOnlineId(lhs->data, rhs->data);
+    const auto left = LoadObject(lhs, __func__);
+    const auto right = LoadObject(rhs, __func__);
+    return SameOnlineId(left.data, right.data);
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_10NpOnlineIdERK13SceNpOnlineId(const NpOnlineIdObject* lhs, const SceNpOnlineId* rhs) {
-    return SameOnlineId(lhs->data, rhs->data);
+    const auto left = LoadObject(lhs, __func__);
+    const auto right = LoadObject(rhs, __func__);
+    return SameOnlineId(left.data, right.data);
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_10NpOnlineIdES3_(const NpOnlineIdObject* lhs, const NpOnlineIdObject* rhs) {
-    return !SameOnlineId(lhs->data, rhs->data);
+    const auto left = LoadObject(lhs, __func__);
+    const auto right = LoadObject(rhs, __func__);
+    return !SameOnlineId(left.data, right.data);
 }
 
 bool APS5_VABI _ZN3sce2npneERK13SceNpOnlineIdRKNS0_10NpOnlineIdE(const SceNpOnlineId* lhs, const NpOnlineIdObject* rhs) {
-    return !SameOnlineId(lhs->data, rhs->data);
+    const auto left = LoadObject(lhs, __func__);
+    const auto right = LoadObject(rhs, __func__);
+    return !SameOnlineId(left.data, right.data);
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_10NpOnlineIdERK13SceNpOnlineId(const NpOnlineIdObject* lhs, const SceNpOnlineId* rhs) {
-    return !SameOnlineId(lhs->data, rhs->data);
+    const auto left = LoadObject(lhs, __func__);
+    const auto right = LoadObject(rhs, __func__);
+    return !SameOnlineId(left.data, right.data);
 }
 
 void APS5_VABI _ZN3sce2np4NpIdC1Ev(NpIdObject* self) {
-    self->vtable = &NpIdVtable[2];
-    std::memset(&self->id, 0, sizeof(self->id));
+    NpIdObject object{};
+    object.vtable = &NpIdVtable[2];
+    StoreBytes(self, &object, NpIdFieldBytes, __func__);
 }
 
 void APS5_VABI _ZN3sce2np4NpIdC2Ev(NpIdObject* self) {
@@ -194,8 +228,9 @@ void APS5_VABI _ZN3sce2np4NpIdC2Ev(NpIdObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np4NpIdC1ERKS1_(NpIdObject* self, const NpIdObject* other) {
-    self->vtable = &NpIdVtable[2];
-    std::memcpy(&self->id, &other->id, sizeof(self->id));
+    auto object = LoadObject(other, __func__);
+    object.vtable = &NpIdVtable[2];
+    StoreBytes(self, &object, NpIdFieldBytes, __func__);
 }
 
 void APS5_VABI _ZN3sce2np4NpIdC2ERKS1_(NpIdObject* self, const NpIdObject* other) {
@@ -203,8 +238,10 @@ void APS5_VABI _ZN3sce2np4NpIdC2ERKS1_(NpIdObject* self, const NpIdObject* other
 }
 
 void APS5_VABI _ZN3sce2np4NpIdC1ERK7SceNpId(NpIdObject* self, const SceNpId* source) {
-    self->vtable = &NpIdVtable[2];
-    std::memcpy(&self->id, source, sizeof(self->id));
+    NpIdObject object{};
+    object.vtable = &NpIdVtable[2];
+    object.id = LoadObject(source, __func__);
+    StoreBytes(self, &object, NpIdFieldBytes, __func__);
 }
 
 void APS5_VABI _ZN3sce2np4NpIdC2ERK7SceNpId(NpIdObject* self, const SceNpId* source) {
@@ -212,12 +249,15 @@ void APS5_VABI _ZN3sce2np4NpIdC2ERK7SceNpId(NpIdObject* self, const SceNpId* sou
 }
 
 void APS5_VABI _ZN3sce2np4NpId5ClearEv(NpIdObject* self) {
-    std::memset(&self->id, 0, sizeof(self->id));
+    const SceNpId id{};
+    StoreBytes(&self->id, &id, sizeof(id), __func__);
 }
 
 void APS5_VABI _ZN3sce2np4UserC1Ev(UserObject* self) {
-    self->vtable = &UserVtable[2];
-    self->userId = USER_SERVICE_USER_ID_INVALID;
+    UserObject object{};
+    object.vtable = &UserVtable[2];
+    object.userId = USER_SERVICE_USER_ID_INVALID;
+    StoreBytes(self, &object, UserFieldBytes, __func__);
 }
 
 void APS5_VABI _ZN3sce2np4UserC2Ev(UserObject* self) {
@@ -225,8 +265,10 @@ void APS5_VABI _ZN3sce2np4UserC2Ev(UserObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np4UserC1Ei(UserObject* self, int userId) {
-    self->vtable = &UserVtable[2];
-    self->userId = userId;
+    UserObject object{};
+    object.vtable = &UserVtable[2];
+    object.userId = userId;
+    StoreBytes(self, &object, UserFieldBytes, __func__);
 }
 
 void APS5_VABI _ZN3sce2np4UserC2Ei(UserObject* self, int userId) {
@@ -234,8 +276,10 @@ void APS5_VABI _ZN3sce2np4UserC2Ei(UserObject* self, int userId) {
 }
 
 void APS5_VABI _ZN3sce2np4UserC1ERKS1_(UserObject* self, const UserObject* other) {
-    self->vtable = &UserVtable[2];
-    self->userId = other->userId;
+    UserObject object{};
+    object.vtable = &UserVtable[2];
+    object.userId = LoadObject(other, __func__).userId;
+    StoreBytes(self, &object, UserFieldBytes, __func__);
 }
 
 void APS5_VABI _ZN3sce2np4UserC2ERKS1_(UserObject* self, const UserObject* other) {
@@ -250,28 +294,30 @@ void APS5_VABI _ZN3sce2np4User5ClearEv(UserObject* self) {
 }
 
 bool APS5_VABI _ZNK3sce2np4User7IsEmptyEv(const UserObject* self) {
-    return self->userId == USER_SERVICE_USER_ID_INVALID;
+    return LoadObject(self, __func__).userId == USER_SERVICE_USER_ID_INVALID;
 }
 
 int APS5_VABI _ZNK3sce2np4User9GetUserIdEv(const UserObject* self) {
-    return self->userId;
+    return LoadObject(self, __func__).userId;
 }
 
 bool APS5_VABI _ZNK3sce2np4User10IsLoggedInEv(const UserObject* self) {
-    if (self->userId == USER_SERVICE_USER_ID_INVALID) return false;
+    const int userId = LoadObject(self, __func__).userId;
+    if (userId == USER_SERVICE_USER_ID_INVALID) return false;
     std::uint64_t accountId = 0;
-    return sceUserServiceGetNpAccountId(self->userId, &accountId) == 0;
+    return sceUserServiceGetNpAccountId(userId, &accountId) == 0;
 }
 
 bool APS5_VABI _ZNK3sce2np4User7IsGuestEv(const UserObject* self) {
-    return sceUserServiceIsGuestUser(self->userId) != 0;
+    return sceUserServiceIsGuestUser(LoadObject(self, __func__).userId) != 0;
 }
 
 int APS5_VABI _ZNK3sce2np4User12GetAccountIdEPm(const UserObject* self, std::uint64_t* accountId) {
     if (accountId == nullptr) return NP_ERROR_INVALID_ARGUMENT;
+    const int userId = LoadObject(self, __func__).userId;
     std::uint64_t value = 0;
     if (!GuestCopyOut_nid_no_patch(accountId, &value, sizeof(value))) return NP_ERROR_INVALID_ARGUMENT;
-    const int result = sceUserServiceGetNpAccountId(self->userId, &value);
+    const int result = sceUserServiceGetNpAccountId(userId, &value);
     if (result < 0) return result;
     if (!GuestCopyOut_nid_no_patch(accountId, &value, sizeof(value))) return NP_ERROR_INVALID_ARGUMENT;
     if (value == 0) return NP_ERROR_ACCOUNT_ID_MISSING;
@@ -281,7 +327,7 @@ int APS5_VABI _ZNK3sce2np4User12GetAccountIdEPm(const UserObject* self, std::uin
 int APS5_VABI _ZNK3sce2np4User12HasAccountIdEPb(const UserObject* self, bool* hasAccountId) {
     if (hasAccountId == nullptr) return NP_ERROR_INVALID_ARGUMENT;
     std::uint64_t accountId = 0;
-    const int result = sceUserServiceGetNpAccountId(self->userId, &accountId);
+    const int result = sceUserServiceGetNpAccountId(LoadObject(self, __func__).userId, &accountId);
     if (result < 0) return result;
     const bool has = accountId != 0;
     if (!GuestCopyOut_nid_no_patch(hasAccountId, &has, sizeof(has))) return NP_ERROR_INVALID_ARGUMENT;
@@ -289,7 +335,7 @@ int APS5_VABI _ZNK3sce2np4User12HasAccountIdEPb(const UserObject* self, bool* ha
 }
 
 int APS5_VABI _ZNK3sce2np4User25GetAccountIdFromRegistoryEPm(const UserObject* self, std::uint64_t* accountId) {
-    const int result = sceUserServiceGetNpAccountId(self->userId, accountId);
+    const int result = sceUserServiceGetNpAccountId(LoadObject(self, __func__).userId, accountId);
     return result < 0 ? result : 0;
 }
 
@@ -307,24 +353,25 @@ int APS5_VABI _ZN3sce2np4User7GetUserEiPS1_(int userId, UserObject* out) {
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_4UserES3_(const UserObject* lhs, const UserObject* rhs) {
-    return lhs->userId == rhs->userId;
+    return LoadObject(lhs, __func__).userId == LoadObject(rhs, __func__).userId;
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_4UserERKi(const UserObject* lhs, const int* rhs) {
-    return lhs->userId == *rhs;
+    return LoadObject(lhs, __func__).userId == LoadObject(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_4UserES3_(const UserObject* lhs, const UserObject* rhs) {
-    return lhs->userId != rhs->userId;
+    return LoadObject(lhs, __func__).userId != LoadObject(rhs, __func__).userId;
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_4UserERKi(const UserObject* lhs, const int* rhs) {
-    return lhs->userId != *rhs;
+    return LoadObject(lhs, __func__).userId != LoadObject(rhs, __func__);
 }
 
 void APS5_VABI _ZN3sce2np12NpTitleTokenC1Ev(NpTitleTokenObject* self) {
-    self->vtable = &NpTitleTokenVtable[2];
-    std::memset(self->data, 0, sizeof(self->data));
+    NpTitleTokenObject object{};
+    object.vtable = &NpTitleTokenVtable[2];
+    StoreBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np12NpTitleTokenC2Ev(NpTitleTokenObject* self) {
@@ -332,8 +379,9 @@ void APS5_VABI _ZN3sce2np12NpTitleTokenC2Ev(NpTitleTokenObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np12NpTitleTokenC1ERKS1_(NpTitleTokenObject* self, const NpTitleTokenObject* other) {
-    self->vtable = &NpTitleTokenVtable[2];
-    std::memcpy(self->data, other->data, sizeof(self->data));
+    auto object = LoadObject(other, __func__);
+    object.vtable = &NpTitleTokenVtable[2];
+    StoreBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np12NpTitleTokenC2ERKS1_(NpTitleTokenObject* self, const NpTitleTokenObject* other) {
@@ -341,7 +389,8 @@ void APS5_VABI _ZN3sce2np12NpTitleTokenC2ERKS1_(NpTitleTokenObject* self, const 
 }
 
 void APS5_VABI _ZN3sce2np12NpTitleToken5ClearEv(NpTitleTokenObject* self) {
-    std::memset(self->data, 0, sizeof(self->data));
+    const NpTitleTokenObject object{};
+    StoreBytes(self->data, object.data, sizeof(object.data), __func__);
 }
 
 const char* APS5_VABI _ZNK3sce2np12NpTitleToken6GetStrEv(const NpTitleTokenObject* self) {
@@ -353,8 +402,9 @@ const char* APS5_VABI _ZNK3sce2np12NpTitleToken6GetStrEv(const NpTitleTokenObjec
 }
 
 void APS5_VABI _ZN3sce2np13NpAccessTokenC1Ev(NpAccessTokenObject* self) {
-    self->vtable = &NpAccessTokenVtable[2];
-    std::memset(self->data, 0, sizeof(self->data));
+    NpAccessTokenObject object{};
+    object.vtable = &NpAccessTokenVtable[2];
+    StoreBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np13NpAccessTokenC2Ev(NpAccessTokenObject* self) {
@@ -362,8 +412,9 @@ void APS5_VABI _ZN3sce2np13NpAccessTokenC2Ev(NpAccessTokenObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np13NpAccessTokenC1ERKS1_(NpAccessTokenObject* self, const NpAccessTokenObject* other) {
-    self->vtable = &NpAccessTokenVtable[2];
-    std::memcpy(self->data, other->data, sizeof(self->data));
+    auto object = LoadObject(other, __func__);
+    object.vtable = &NpAccessTokenVtable[2];
+    StoreBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np13NpAccessTokenC2ERKS1_(NpAccessTokenObject* self, const NpAccessTokenObject* other) {
@@ -371,8 +422,11 @@ void APS5_VABI _ZN3sce2np13NpAccessTokenC2ERKS1_(NpAccessTokenObject* self, cons
 }
 
 void APS5_VABI _ZN3sce2np13NpAccessTokenC1ERK16SceNpAccessToken(NpAccessTokenObject* self, const SceNpAccessToken* source) {
-    self->vtable = &NpAccessTokenVtable[2];
-    std::memcpy(self->data, source->data, sizeof(self->data));
+    const auto token = LoadObject(source, __func__);
+    NpAccessTokenObject object{};
+    object.vtable = &NpAccessTokenVtable[2];
+    std::memcpy(object.data, token.data, sizeof(object.data));
+    StoreBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np13NpAccessTokenC2ERK16SceNpAccessToken(NpAccessTokenObject* self, const SceNpAccessToken* source) {
@@ -380,21 +434,24 @@ void APS5_VABI _ZN3sce2np13NpAccessTokenC2ERK16SceNpAccessToken(NpAccessTokenObj
 }
 
 void APS5_VABI _ZN3sce2np13NpAccessToken5ClearEv(NpAccessTokenObject* self) {
-    std::memset(self->data, 0, sizeof(self->data));
+    const NpAccessTokenObject object{};
+    StoreBytes(self->data, object.data, sizeof(object.data), __func__);
 }
 
 bool APS5_VABI _ZNK3sce2np13NpAccessToken7IsEmptyEv(const NpAccessTokenObject* self) {
-    std::uint8_t empty[sizeof(self->data)] {};
-    return std::memcmp(self->data, empty, sizeof(self->data)) == 0;
+    const auto token = LoadObject(self, __func__);
+    std::uint8_t empty[sizeof(token.data)] {};
+    return std::memcmp(token.data, empty, sizeof(token.data)) == 0;
 }
 
 void* APS5_VABI _ZNK3sce2np8NpTicket13GetTicketDataEv(const NpTicketObject* self) {
-    if (self->data == nullptr) throw std::runtime_error("NpTicket data is empty");
-    return self->data;
+    const auto ticket = LoadObject(self, __func__);
+    if (ticket.data == nullptr) throw std::runtime_error("NpTicket data is empty");
+    return ticket.data;
 }
 
 std::size_t APS5_VABI _ZNK3sce2np8NpTicket13GetTicketSizeEv(const NpTicketObject* self) {
-    return self->size;
+    return LoadObject(self, __func__).size;
 }
 
 }

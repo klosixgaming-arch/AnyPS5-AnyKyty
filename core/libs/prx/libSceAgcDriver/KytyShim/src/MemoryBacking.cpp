@@ -604,13 +604,48 @@ bool SparseReadsEnabled() {
 }
 #endif
 
+#ifndef _WIN32
+bool PreadExact(int file, uint8_t* destination, uint64_t bytes, uint64_t file_offset) {
+	uint64_t done = 0;
+	while (done < bytes) {
+		const auto chunk = static_cast<size_t>(std::min<uint64_t>(bytes - done, uint64_t {1} << 30u));
+		const auto read = ::pread(file, destination + done, chunk, static_cast<off_t>(file_offset + done));
+		if (read > 0) {
+			done += static_cast<uint64_t>(read);
+			continue;
+		}
+		if (read < 0 && errno == EINTR) continue;
+		return false;
+	}
+	return true;
+}
+
+void ReadViewSlice(const ViewState& state, uint8_t* destination, uint64_t offset, uint64_t bytes) {
+	for (uint64_t cursor = offset; cursor < offset + bytes;) {
+		const bool guest = cursor < state.guest_bytes;
+		const int file = guest ? state.guest_file : state.direct_file;
+		const uint64_t file_start = guest ? 0 : state.guest_bytes;
+		const uint64_t stop = guest ? std::min(offset + bytes, state.guest_bytes) : offset + bytes;
+		auto* out = destination + (cursor - offset);
+		if (file < 0 || !PreadExact(file, out, stop - cursor, cursor - file_start)) {
+			std::memcpy(out, state.base + cursor, stop - cursor);
+		}
+		cursor = stop;
+	}
+}
+#endif
+
 void CopyFromView(uint8_t* destination, uint64_t offset, uint64_t bytes) {
 	const auto& state = State();
 #ifdef _WIN32
 	std::memcpy(destination, state.base + offset, bytes);
 #else
-	if (bytes < SeekMinBytes || state.guest_file < 0) {
+	if (state.guest_file < 0) {
 		std::memcpy(destination, state.base + offset, bytes);
+		return;
+	}
+	if (bytes < SeekMinBytes) {
+		ReadViewSlice(state, destination, offset, bytes);
 		return;
 	}
 	const auto end = offset + bytes;
@@ -623,7 +658,9 @@ void CopyFromView(uint8_t* destination, uint64_t offset, uint64_t bytes) {
 		auto* out = destination + (cursor - offset);
 		const auto data = ::lseek(file, static_cast<off_t>(cursor - file_start), SEEK_DATA);
 		if (data < 0 && errno != ENXIO) {
-			std::memcpy(out, state.base + cursor, file_stop - cursor);
+			if (!PreadExact(file, out, file_stop - cursor, cursor - file_start)) {
+				std::memcpy(out, state.base + cursor, file_stop - cursor);
+			}
 			cursor = file_stop;
 			continue;
 		}
@@ -635,7 +672,9 @@ void CopyFromView(uint8_t* destination, uint64_t offset, uint64_t bytes) {
 			continue;
 		}
 		const auto copy_end = std::min(file_stop, (cursor & ~(chunk - 1u)) + chunk);
-		std::memcpy(out, state.base + cursor, copy_end - cursor);
+		if (!PreadExact(file, out, copy_end - cursor, cursor - file_start)) {
+			std::memcpy(out, state.base + cursor, copy_end - cursor);
+		}
 		cursor = copy_end;
 		chunk = std::min(chunk * 2u, SeekLastChunk);
 	}
@@ -1178,6 +1217,15 @@ bool GuestViewRange(const uint8_t** base, uint64_t* guest_bytes, uint64_t* view_
 	return true;
 }
 
+void TrimViewPages() noexcept {
+#ifdef __linux__
+	if (!Shim::ViewEnabled()) return;
+	const auto& state = State();
+	if (state.base == nullptr || state.guest_file < 0 || state.view_bytes == 0) return;
+	::madvise(state.base, state.view_bytes, MADV_DONTNEED);
+#endif
+}
+
 #ifdef __linux__
 int ExportBackingDmaBuf(int exporter, const uint8_t* host, uint64_t size) {
 	if (exporter < 0 || !Shim::ViewEnabled() || host == nullptr || size == 0) return -1;
@@ -1274,6 +1322,67 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
 	PopulatedRunsCursor cursor_cache;
 	return TryGetPopulatedRuns(host, size, join, runs, cursor_cache);
+}
+
+bool TryGetPopulatedSpan(const uint8_t* host, uint64_t required_bytes, const uint8_t* window_begin, const uint8_t* window_end,
+                         const uint8_t*& span_begin, uint64_t& span_bytes) {
+	span_begin = nullptr;
+	span_bytes = 0;
+#ifdef _WIN32
+	static_cast<void>(host);
+	static_cast<void>(required_bytes);
+	static_cast<void>(window_begin);
+	static_cast<void>(window_end);
+	return false;
+#else
+	const auto& state = State();
+	if (!Shim::ViewEnabled() || state.guest_file < 0 || state.direct_file < 0 || host == nullptr || required_bytes == 0 ||
+	    window_begin == nullptr || window_end == nullptr || window_begin < state.base || window_begin > host ||
+	    window_end < host + required_bytes) {
+		return false;
+	}
+	const auto offset = static_cast<uint64_t>(host - state.base);
+	auto       win_first = static_cast<uint64_t>(window_begin - state.base);
+	auto       win_last  = static_cast<uint64_t>(window_end - state.base);
+	if (win_last > state.view_bytes || required_bytes > state.view_bytes - offset) return false;
+	const bool     guest      = offset < state.guest_bytes;
+	const uint64_t file_start = guest ? 0 : state.guest_bytes;
+	const uint64_t file_stop  = guest ? state.guest_bytes : state.view_bytes;
+	if (offset + required_bytes > file_stop) return false;
+	const int file = guest ? state.guest_file : state.direct_file;
+	win_first = std::max(win_first, file_start);
+	win_last  = std::min(win_last, file_stop);
+	const off_t forward = ::lseek(file, static_cast<off_t>(offset - file_start), SEEK_HOLE);
+	if (forward < 0) return false;
+	const uint64_t hole_after = file_start + static_cast<uint64_t>(forward);
+	if (hole_after < offset + required_bytes) return false;
+	uint64_t span_end   = std::min(win_last, hole_after);
+	uint64_t span_first = offset;
+	if (win_first < offset) {
+		for (uint64_t cursor = win_first; cursor <= offset;) {
+			const off_t d = ::lseek(file, static_cast<off_t>(cursor - file_start), SEEK_DATA);
+			if (d < 0) break;
+			const uint64_t data_at = file_start + static_cast<uint64_t>(d);
+			if (data_at > offset) break;
+			const off_t h = ::lseek(file, static_cast<off_t>(data_at - file_start), SEEK_HOLE);
+			if (h < 0) break;
+			const uint64_t hole_at = file_start + static_cast<uint64_t>(h);
+			if (hole_at >= offset + required_bytes) {
+				span_first = std::max(win_first, data_at);
+				span_end   = std::min(win_last, hole_at);
+				break;
+			}
+			if (hole_at <= cursor) break;
+			cursor = hole_at;
+		}
+	}
+	span_first = (span_first + PageMask) & ~PageMask;
+	span_end   = span_end & ~PageMask;
+	if (span_first > offset || span_end < offset + required_bytes || span_end <= span_first) return false;
+	span_begin = state.base + span_first;
+	span_bytes = span_end - span_first;
+	return true;
+#endif
 }
 
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)

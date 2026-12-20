@@ -89,7 +89,7 @@ set(KYTY_FLAGS "-fno-rtti -fno-exceptions -fcolor-diagnostics -finput-charset=UT
 if(WIN32)
     set(KYTY_SHARED_LIBRARY_FLAGS "-mno-red-zone")
 else()
-    set(KYTY_SHARED_LIBRARY_FLAGS "-mtls-dialect=gnu2 -ftls-model=initial-exec -fvisibility=hidden")
+    set(KYTY_SHARED_LIBRARY_FLAGS "-mtls-dialect=gnu2 -fvisibility=hidden")
 endif()
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${KYTY_FLAGS} ${KYTY_SHARED_LIBRARY_FLAGS}")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${KYTY_FLAGS} ${KYTY_SHARED_LIBRARY_FLAGS}")

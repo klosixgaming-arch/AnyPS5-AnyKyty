@@ -273,7 +273,9 @@ private:
 		vk::AccelerationStructureKHR handle      = nullptr;
 		vk::DeviceAddress            as_address  = 0;
 		uint64_t                     build_scratch = 0;
+		uint64_t                     uncompacted_storage = 0;
 		bool                         built       = false;
+		bool                         compacted   = false;
 		bool                         needs_build = false;
 		uint64_t                     dynamic_until = 0;
 		uint64_t                     built_frame   = UINT64_MAX;
@@ -310,17 +312,28 @@ private:
 	};
 
 	struct Readback {
-		std::unique_ptr<Buffer> buffer;
-		uint64_t                tick  = 0;
-		uint32_t                build_count = 0;
-		std::vector<uint32_t>   build_slots;
-		uint32_t                source_key  = 0;
-		uint64_t                frame       = 0;
-		uint64_t                shader_hash = 0;
-		uint64_t                preparation = 0;
-		uint32_t                capacity    = 0;
-		bool                    timed       = false;
-		uint32_t                timed_batches = 0;
+		struct CompactQuery {
+			uint32_t                     slot         = 0;
+			vk::AccelerationStructureKHR handle       = nullptr;
+			uint64_t                     storage_size = 0;
+		};
+		std::unique_ptr<Buffer>   buffer;
+		uint64_t                  tick  = 0;
+		uint32_t                  build_count = 0;
+		std::vector<uint32_t>     build_slots;
+		std::vector<CompactQuery> compact_queries;
+		uint32_t                  source_key  = 0;
+		uint64_t                  frame       = 0;
+		uint64_t                  shader_hash = 0;
+		uint64_t                  preparation = 0;
+		uint32_t                  capacity    = 0;
+		bool                      timed       = false;
+		uint32_t                  timed_batches = 0;
+	};
+	struct PendingCompaction {
+		uint32_t                     slot           = 0;
+		vk::AccelerationStructureKHR src_handle     = nullptr;
+		uint64_t                     compacted_size = 0;
 	};
 	struct IncompleteRun {
 		uint32_t count = 0;
@@ -344,6 +357,7 @@ private:
 	[[nodiscard]] static uint64_t SlotBytes(const Slot& slot) noexcept;
 	void ReportAgain(uint64_t blas_va, uint32_t root, uint32_t table_index);
 	void RetireResources(Slot& slot, uint32_t slot_index);
+	void RetireStorageOnly(vk::AccelerationStructureKHR handle, Allocation storage);
 	void DestroyRetired();
 	void EvictUnused(std::vector<uint32_t>& evicted);
 	void EvictOverBudget(std::vector<uint32_t>& evicted);
@@ -352,6 +366,7 @@ private:
 	[[nodiscard]] static uint32_t VerifyEpoch(bool psr, bool gathered, uint64_t frame, uint32_t prepare_id) noexcept;
 	bool RecordBuilds(const CommandRecorder& command);
 	bool EnsurePhaseQueries();
+	bool EnsureCompactQueries();
 	void StampPhase(const CommandRecorder& command, uint32_t phase) const;
 	void ReadPhases(const Readback& readback);
 	bool RecordBuildBatch(const CommandRecorder& command, bool urgent_only, bool& gathered);
@@ -397,10 +412,12 @@ private:
 	Arena                        m_arena;
 
 	std::array<Readback, 32 + MaxContexts> m_readbacks;
-	vk::QueryPool                m_phase_queries = nullptr;
-	uint64_t                     m_phase_mask    = 0;
-	double                       m_phase_ns      = 0.0;
-	bool                         m_phase_failed  = false;
+	vk::QueryPool                m_phase_queries   = nullptr;
+	uint64_t                     m_phase_mask      = 0;
+	double                       m_phase_ns        = 0.0;
+	bool                         m_phase_failed    = false;
+	vk::QueryPool                m_compact_queries = nullptr;
+	bool                         m_compact_failed  = false;
 	Preparation              m_reuse {};
 	bool                     m_reusable = false;
 	std::atomic<uint64_t>    m_generation {0};
@@ -426,6 +443,7 @@ private:
 	std::vector<std::pair<uint64_t, uint32_t>> m_late_retries;
 	std::vector<uint32_t>     m_free_slots;
 	std::deque<Retired>       m_retired;
+	std::deque<PendingCompaction> m_compact_queue;
 	uint64_t                  m_retired_bytes     = 0;
 	uint64_t                  m_budget            = 0;
 	uint64_t                  m_defrag_after      = 0;

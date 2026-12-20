@@ -170,7 +170,6 @@ struct HandleEntry {
 struct TransferEntry {
     std::int32_t isoCapacity = 0;
     bool allocated = false;
-    bool hostWrite = false;
     libusb_transfer* host = nullptr;
 };
 
@@ -396,7 +395,11 @@ int HandleAsHandler(UsbdEvents& events, const UsbdTimeval* timeout) {
     } else {
         while (result == 0 && events.completions.load() == before) {
             if (context == nullptr) {
+#ifdef _WIN32
+                PreciseSleepUs(100000);
+#else
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+#endif
             } else {
                 timeval slice{};
                 slice.tv_sec = 1;
@@ -423,19 +426,15 @@ void LIBUSB_CALL CompleteTransfer(libusb_transfer* host) {
         guest->isoPacketDescriptors[packet].actualLength = host->iso_packet_desc[packet].actual_length;
         guest->isoPacketDescriptors[packet].status = host->iso_packet_desc[packet].status;
     }
-    bool written = false;
     {
         auto& state = State();
         std::lock_guard lock(state.mutex);
         if (auto* entry = state.transfers.Find(guest); entry != nullptr && entry->host != nullptr) {
-            written = entry->hostWrite;
-            entry->hostWrite = false;
             entry->host = nullptr;
             --state.inFlightCount;
             if (!entry->allocated) state.transfers.Erase(guest);
         }
     }
-    if (written) GuestArena::GuestArenaEndHostWrite_nid_postfix(host->buffer, static_cast<std::size_t>(host->length));
     libusb_free_transfer(host);
     Events().completions.fetch_add(1);
     if (guest->callback != nullptr) guest->callback(guest);
@@ -988,31 +987,18 @@ std::int32_t APS5_VABI sceUsbdSubmitTransfer(UsbdTransfer* transfer) {
             return ToGuestError(LIBUSB_ERROR_BUSY);
         }
         entry.host = host;
-        entry.hostWrite = false;
         ++state.inFlightCount;
-    }
-    const bool written = host->buffer != nullptr && host->length > 0 &&
-                         GuestArena::GuestArenaBeginHostWrite_nid_postfix(host->buffer, static_cast<std::size_t>(host->length));
-    if (written) {
-        std::lock_guard lock(state.mutex);
-        if (auto* entry = state.transfers.Find(transfer); entry != nullptr && entry->host == host) {
-            entry->hostWrite = true;
-        }
     }
     const int result = libusb_submit_transfer(host);
     if (result != 0) {
-        bool open = false;
         {
             std::lock_guard lock(state.mutex);
             if (auto* entry = state.transfers.Find(transfer); entry != nullptr && entry->host == host) {
-                open = entry->hostWrite;
-                entry->hostWrite = false;
                 entry->host = nullptr;
                 --state.inFlightCount;
                 if (!entry->allocated) state.transfers.Erase(transfer);
             }
         }
-        if (open) GuestArena::GuestArenaEndHostWrite_nid_postfix(host->buffer, static_cast<std::size_t>(host->length));
         libusb_free_transfer(host);
     }
     return ToGuestError(result);

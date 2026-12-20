@@ -513,6 +513,7 @@ bool IsLaneLocal(ValueOpcode op) {
 		case ValueOpcode::FPMul64:
 		case ValueOpcode::FPFma64:
 		case ValueOpcode::FPRecip64:
+		case ValueOpcode::FPRecipSqrt64:
 		case ValueOpcode::FPMin32:
 		case ValueOpcode::FPMax32:
 		case ValueOpcode::FPMin64:

@@ -10,7 +10,6 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -81,11 +80,6 @@ int Wait(UltReaderWriterLockState& state, std::unique_lock<std::mutex>& lock, bo
 
 }
 
-std::shared_mutex& UltFinalizeMutex() {
-    static std::shared_mutex mutex;
-    return mutex;
-}
-
 bool UltReaderWriterLocksWaitOn(void* pool) {
     for (auto& shard : gLockShards) {
         std::lock_guard<std::mutex> lock(shard.mutex);
@@ -123,12 +117,11 @@ int APS5_VABI sceUltReaderWriterLockCreate(void* rwlock, const char* name, void*
     if (rwlock == nullptr) {
         return ULT_ERROR_NULL;
     }
-    auto state = std::make_shared<UltReaderWriterLockState>();
-    state->_waitingPool = waitingQueueResourcePool;
-    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     if (waitingQueueResourcePool != nullptr && !UltWaitingPoolExists(waitingQueueResourcePool)) {
         return ULT_ERROR_INVALID;
     }
+    auto state = std::make_shared<UltReaderWriterLockState>();
+    state->_waitingPool = waitingQueueResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
     auto& shard = gLockShards[RwShardIndex(rwlock)];
     std::lock_guard<std::mutex> lock(shard.mutex);
@@ -260,10 +253,7 @@ int APS5_VABI _sceUltReaderWriterLockCreate(void* rwlock, const char* name, void
 }
 
 int APS5_VABI sceUltGetReaderWriterLockInfo(void* object, UltReaderWriterLockInfo* info, UltWaitingThreadInfo* waitingThreads, std::uint32_t capacity) {
-    struct RestoreErrno {
-        int value = errno;
-        ~RestoreErrno() { errno = value; }
-    } restore;
+    const UltRestoreErrno restore;
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (waitingThreads == nullptr && capacity != 0) return ULT_ERROR_NULL;
     std::shared_ptr<UltReaderWriterLockState> state;
@@ -282,17 +272,9 @@ int APS5_VABI sceUltGetReaderWriterLockInfo(void* object, UltReaderWriterLockInf
     localInfo.owner = state->_ownerIdentity.thread;
     localInfo.ownerType = state->_ownerIdentity.type;
     const std::size_t count = std::min<std::size_t>(capacity, state->_waiterRecords.size());
-    UltReaderWriterLockInfo previousInfo{};
-    if (count > 0 && !GuestCopyIn_nid_no_patch(&previousInfo, info, sizeof(previousInfo))) return ULT_ERROR_NULL;
-    if (!GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo))) return ULT_ERROR_NULL;
-    if (count > 0) {
-        const int writeStatus = WriteWaitRecords(state->_waiterRecords, waitingThreads, capacity);
-        if (writeStatus != ULT_OK) {
-            GuestCopyOut_nid_no_patch(info, &previousInfo, sizeof(previousInfo));
-            return writeStatus;
-        }
-    }
-    return ULT_OK;
+    return WriteUltInfoWithTrailing(info, localInfo, count > 0, [&] {
+        return WriteWaitRecords(state->_waiterRecords, waitingThreads, capacity);
+    });
 }
 
 }

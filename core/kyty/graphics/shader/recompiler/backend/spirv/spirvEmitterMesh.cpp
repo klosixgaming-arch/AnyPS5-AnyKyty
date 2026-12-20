@@ -112,6 +112,10 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 					                            : spv::BuiltInPosition;
 					state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn,
 					                            builtin);
+					if (output.kind == IR::StageOutputKind::Position) {
+						state.builder.AddAnnotation(spv::OpDecorate, variable,
+						                            spv::DecorationInvariant);
+					}
 				}
 			}
 			output.variable_id = variable;

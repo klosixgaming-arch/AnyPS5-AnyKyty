@@ -247,6 +247,7 @@ static void TestGuestPointers() {
     cairo_region_destroy(region);
 }
 
+// cairo-region-private.h (Cairo 1.18.0): the int reference count, then the status.
 static void SetStatus(CairoRegion* region, int status) {
     std::memcpy(reinterpret_cast<unsigned char*>(region) + sizeof(int), &status, sizeof(status));
 }

@@ -14,9 +14,8 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -47,6 +46,325 @@ constexpr uint32_t TaintMemory = 290;
 constexpr uint32_t TaintOracle = 291;
 
 using Taint = std::bitset<TaintBits>;
+
+template <typename K>
+[[nodiscard]] size_t FlatHash(const K& key) {
+	uint64_t x = 0;
+	if constexpr (std::is_pointer_v<K>) {
+		const uintptr_t p = reinterpret_cast<uintptr_t>(key);
+		x                 = (p >> 4u) ^ (p >> 16u);
+	} else {
+		const uint64_t v = static_cast<uint64_t>(key);
+		x                = (v >> 2u) ^ (v >> 32u);
+	}
+	const uint64_t h = x * 11400714819323198485ull;
+	return static_cast<size_t>(h ^ (h >> 32u));
+}
+
+template <typename K, typename V>
+class FlatMap {
+	static constexpr size_t SmallCap = 8u;
+	struct SmallEntry {
+		K key {};
+		V val {};
+	};
+	struct Bucket {
+		K        key {};
+		V        val {};
+		uint32_t stamp = 0;
+	};
+
+public:
+	void Clear() {
+		m_small_n = 0;
+		m_size    = 0;
+		if (m_buckets.empty()) return;
+		if (m_gen == std::numeric_limits<uint32_t>::max()) {
+			for (auto& b: m_buckets) b.stamp = 0u;
+			m_gen = 1u;
+		} else {
+			++m_gen;
+		}
+	}
+
+	void Reserve(size_t count) {
+		if (m_buckets.empty()) {
+			if (count <= SmallCap) return;
+			size_t cap = 32u;
+			while (cap * 7u < (count + 1u) * 10u) cap *= 2u;
+			Rehash(cap);
+		} else if ((count + 1u) * 10u > m_buckets.size() * 7u) {
+			size_t cap = m_buckets.size();
+			while (cap * 7u < (count + 1u) * 10u) cap *= 2u;
+			Rehash(cap);
+		}
+	}
+
+	[[nodiscard]] V* FindPtr(const K& key) {
+		if (m_size == 0) return nullptr;
+		if (m_buckets.empty()) {
+			for (size_t i = 0; i < m_small_n; ++i) {
+				if (m_small[i].key == key) return &m_small[i].val;
+			}
+			return nullptr;
+		}
+		const size_t mask = m_buckets.size() - 1u;
+		size_t       idx  = FlatHash(key) & mask;
+		for (;;) {
+			auto& b = m_buckets[idx];
+			if (b.stamp != m_gen) return nullptr;
+			if (b.key == key) return &b.val;
+			idx = (idx + 1u) & mask;
+		}
+	}
+
+	[[nodiscard]] const V* FindPtr(const K& key) const {
+		if (m_size == 0) return nullptr;
+		if (m_buckets.empty()) {
+			for (size_t i = 0; i < m_small_n; ++i) {
+				if (m_small[i].key == key) return &m_small[i].val;
+			}
+			return nullptr;
+		}
+		const size_t mask = m_buckets.size() - 1u;
+		size_t       idx  = FlatHash(key) & mask;
+		for (;;) {
+			const auto& b = m_buckets[idx];
+			if (b.stamp != m_gen) return nullptr;
+			if (b.key == key) return &b.val;
+			idx = (idx + 1u) & mask;
+		}
+	}
+
+	[[nodiscard]] bool Contains(const K& key) const { return FindPtr(key) != nullptr; }
+
+	[[nodiscard]] const V& At(const K& key) const { return *FindPtr(key); }
+
+	std::pair<V*, bool> Emplace(const K& key, V value) {
+		if (m_buckets.empty()) {
+			for (size_t i = 0; i < m_small_n; ++i) {
+				if (m_small[i].key == key) return {&m_small[i].val, false};
+			}
+			if (m_small_n < SmallCap) {
+				auto& e = m_small[m_small_n++];
+				e.key   = key;
+				e.val   = std::move(value);
+				++m_size;
+				return {&e.val, true};
+			}
+			Rehash(32u);
+		} else if ((m_size + 1u) * 10u > m_buckets.size() * 7u) {
+			Rehash(m_buckets.size() * 2u);
+		}
+		const size_t mask = m_buckets.size() - 1u;
+		size_t       idx  = FlatHash(key) & mask;
+		for (;;) {
+			auto& b = m_buckets[idx];
+			if (b.stamp != m_gen) {
+				b.stamp = m_gen;
+				b.key   = key;
+				b.val   = std::move(value);
+				++m_size;
+				return {&b.val, true};
+			}
+			if (b.key == key) return {&b.val, false};
+			idx = (idx + 1u) & mask;
+		}
+	}
+
+	V& operator[](const K& key) {
+		if (m_buckets.empty()) {
+			for (size_t i = 0; i < m_small_n; ++i) {
+				if (m_small[i].key == key) return m_small[i].val;
+			}
+			if (m_small_n < SmallCap) {
+				auto& e = m_small[m_small_n++];
+				e.key   = key;
+				e.val   = V {};
+				++m_size;
+				return e.val;
+			}
+			Rehash(32u);
+		} else if ((m_size + 1u) * 10u > m_buckets.size() * 7u) {
+			Rehash(m_buckets.size() * 2u);
+		}
+		const size_t mask = m_buckets.size() - 1u;
+		size_t       idx  = FlatHash(key) & mask;
+		for (;;) {
+			auto& b = m_buckets[idx];
+			if (b.stamp != m_gen) {
+				b.stamp = m_gen;
+				b.key   = key;
+				b.val   = V {};
+				++m_size;
+				return b.val;
+			}
+			if (b.key == key) return b.val;
+			idx = (idx + 1u) & mask;
+		}
+	}
+
+	template <typename Fn>
+	void ForEach(Fn&& fn) const {
+		if (m_size == 0) return;
+		if (m_buckets.empty()) {
+			for (size_t i = 0; i < m_small_n; ++i) fn(m_small[i].key, m_small[i].val);
+			return;
+		}
+		for (const auto& b: m_buckets) {
+			if (b.stamp == m_gen) fn(b.key, b.val);
+		}
+	}
+
+private:
+	void Rehash(size_t cap) {
+		if (m_buckets.empty()) {
+			m_buckets.resize(cap);
+			m_gen             = 1u;
+			m_size            = 0;
+			const size_t mask = cap - 1u;
+			for (size_t i = 0; i < m_small_n; ++i) {
+				size_t idx = FlatHash(m_small[i].key) & mask;
+				while (m_buckets[idx].stamp == 1u) idx = (idx + 1u) & mask;
+				m_buckets[idx].stamp = 1u;
+				m_buckets[idx].key   = std::move(m_small[i].key);
+				m_buckets[idx].val   = std::move(m_small[i].val);
+				++m_size;
+			}
+			m_small_n = 0;
+			return;
+		}
+		std::vector<Bucket> old_buckets = std::move(m_buckets);
+		const uint32_t      old_gen     = m_gen;
+		m_buckets.resize(cap);
+		m_gen             = 1u;
+		m_size            = 0;
+		const size_t mask = cap - 1u;
+		for (auto& ob: old_buckets) {
+			if (ob.stamp != old_gen) continue;
+			size_t idx = FlatHash(ob.key) & mask;
+			while (m_buckets[idx].stamp == 1u) idx = (idx + 1u) & mask;
+			m_buckets[idx].stamp = 1u;
+			m_buckets[idx].key   = std::move(ob.key);
+			m_buckets[idx].val   = std::move(ob.val);
+			++m_size;
+		}
+	}
+
+	std::array<SmallEntry, SmallCap> m_small {};
+	uint8_t                          m_small_n = 0;
+	uint32_t                         m_gen     = 1u;
+	size_t                           m_size    = 0;
+	std::vector<Bucket>              m_buckets;
+};
+
+template <typename K>
+class FlatSet {
+	static constexpr size_t SmallCap = 8u;
+	struct Bucket {
+		K        key {};
+		uint32_t stamp = 0;
+	};
+
+public:
+	void Clear() {
+		m_small_n = 0;
+		m_size    = 0;
+		if (m_buckets.empty()) return;
+		if (m_gen == std::numeric_limits<uint32_t>::max()) {
+			for (auto& b: m_buckets) b.stamp = 0u;
+			m_gen = 1u;
+		} else {
+			++m_gen;
+		}
+	}
+
+	[[nodiscard]] bool Contains(const K& key) const {
+		if (m_size == 0) return false;
+		if (m_buckets.empty()) {
+			for (size_t i = 0; i < m_small_n; ++i) {
+				if (m_small[i] == key) return true;
+			}
+			return false;
+		}
+		const size_t mask = m_buckets.size() - 1u;
+		size_t       idx  = FlatHash(key) & mask;
+		for (;;) {
+			const auto& b = m_buckets[idx];
+			if (b.stamp != m_gen) return false;
+			if (b.key == key) return true;
+			idx = (idx + 1u) & mask;
+		}
+	}
+
+	bool Insert(const K& key) {
+		if (m_buckets.empty()) {
+			for (size_t i = 0; i < m_small_n; ++i) {
+				if (m_small[i] == key) return false;
+			}
+			if (m_small_n < SmallCap) {
+				m_small[m_small_n++] = key;
+				++m_size;
+				return true;
+			}
+			Rehash(32u);
+		} else if ((m_size + 1u) * 10u > m_buckets.size() * 7u) {
+			Rehash(m_buckets.size() * 2u);
+		}
+		const size_t mask = m_buckets.size() - 1u;
+		size_t       idx  = FlatHash(key) & mask;
+		for (;;) {
+			auto& b = m_buckets[idx];
+			if (b.stamp != m_gen) {
+				b.stamp = m_gen;
+				b.key   = key;
+				++m_size;
+				return true;
+			}
+			if (b.key == key) return false;
+			idx = (idx + 1u) & mask;
+		}
+	}
+
+private:
+	void Rehash(size_t cap) {
+		if (m_buckets.empty()) {
+			m_buckets.resize(cap);
+			m_gen             = 1u;
+			m_size            = 0;
+			const size_t mask = cap - 1u;
+			for (size_t i = 0; i < m_small_n; ++i) {
+				size_t idx = FlatHash(m_small[i]) & mask;
+				while (m_buckets[idx].stamp == 1u) idx = (idx + 1u) & mask;
+				m_buckets[idx].stamp = 1u;
+				m_buckets[idx].key   = std::move(m_small[i]);
+				++m_size;
+			}
+			m_small_n = 0;
+			return;
+		}
+		std::vector<Bucket> old_buckets = std::move(m_buckets);
+		const uint32_t      old_gen     = m_gen;
+		m_buckets.resize(cap);
+		m_gen             = 1u;
+		m_size            = 0;
+		const size_t mask = cap - 1u;
+		for (auto& ob: old_buckets) {
+			if (ob.stamp != old_gen) continue;
+			size_t idx = FlatHash(ob.key) & mask;
+			while (m_buckets[idx].stamp == 1u) idx = (idx + 1u) & mask;
+			m_buckets[idx].stamp = 1u;
+			m_buckets[idx].key   = std::move(ob.key);
+			++m_size;
+		}
+	}
+
+	std::array<K, SmallCap> m_small {};
+	uint8_t                 m_small_n = 0;
+	uint32_t                m_gen     = 1u;
+	size_t                  m_size    = 0;
+	std::vector<Bucket>     m_buckets;
+};
 
 uint64_t Mix(uint64_t x) {
 	x += 0x9e3779b97f4a7c15ull;
@@ -119,7 +437,248 @@ struct Layout {
 	[[nodiscard]] uint32_t Words() const { return stride / 4u; }
 };
 
+struct CompiledArg {
+	uint32_t                slot            = NoSlot;
+	uint8_t                 inside_or_merge = 0;
+	uint8_t                 live_bit        = 0xffu;
+	std::array<uint64_t, 4> imm {};
+};
+
+struct CompiledPhiEdge {
+	uint32_t    from_idx = NoSlot;
+	CompiledArg value;
+};
+
+struct CompiledPhi {
+	uint32_t out_slot   = 0;
+	uint32_t edge_begin = 0;
+	uint32_t edge_end   = 0;
+};
+
+struct CompiledInst {
+	Op       op                = Op::Void;
+	Type     type              = Type::Void;
+	uint32_t slot              = 0;
+	uint32_t arg_begin         = 0;
+	uint32_t num_args          = 0;
+	uint32_t extra0            = 0;
+	uint32_t extra1            = 0;
+	uint8_t  cond_mode         = 0;
+	uint8_t  track_select      = 0;
+	uint8_t  u1_kill_candidate = 0;
+	uint8_t  extra_flags       = 0;
+};
+
+struct CompiledBlock {
+	const Block*        block                = nullptr;
+	uint32_t            slot_begin           = 0;
+	uint32_t            slot_end             = 0;
+	uint32_t            inst_begin           = 0;
+	uint32_t            inst_end             = 0;
+	uint32_t            phi_begin            = 0;
+	uint32_t            phi_end              = 0;
+	size_t              total_insts          = 0;
+	CFG::TerminatorKind term_kind            = CFG::TerminatorKind::Return;
+	uint32_t            true_idx             = NoSlot;
+	uint32_t            false_idx            = NoSlot;
+	uint32_t            prologue_forced_next = NoSlot;
+	bool                compiled             = false;
+	CompiledArg         cond;
+};
+
+[[nodiscard]] constexpr bool IsKnownScalarType(Type type) {
+	return type == Type::U1 || type == Type::U32 || type == Type::F32 || type == Type::U64 || type == Type::Void;
+}
+
+[[nodiscard]] constexpr bool IsVec4Inst(Op op, Type type) {
+	switch (op) {
+		case Op::CompositeConstructU32x2:
+		case Op::CompositeConstructU32x3:
+		case Op::CompositeConstructU32x4:
+		case Op::CompositeConstructF32x2:
+		case Op::GetBufferResource:
+		case Op::GetAddressResource:
+		case Op::Ballot:
+		case Op::LiveMask:
+		case Op::LoadBufferU32x2:
+		case Op::LoadBufferU32x3:
+		case Op::LoadBufferU32x4:
+		case Op::LoadSharedU32x2:
+		case Op::LoadSharedU32x3:
+		case Op::LoadSharedU32x4:
+		case Op::BvhIntersect: return true;
+		case Op::Phi:
+		case Op::Identity: return !IsKnownScalarType(type);
+		case Op::SelectU1:
+		case Op::SelectU32:
+		case Op::SelectF32:
+		case Op::SelectF64: return !IsKnownScalarType(type);
+		case Op::Reference:
+		case Op::ReferenceU32:
+		case Op::Void:
+		case Op::ControlNop:
+		case Op::InstPrefetch:
+		case Op::StoreCompletion:
+		case Op::DataCacheInvalidate:
+		case Op::Barrier:
+		case Op::Sendmsg:
+		case Op::TtraceData:
+		case Op::MakeImageAddress:
+		case Op::ConditionRef:
+		case Op::UndefU1:
+		case Op::UndefU32:
+		case Op::GetUserData:
+		case Op::GetBuiltin:
+		case Op::LaneId:
+		case Op::BitCastU32F32:
+		case Op::BitCastF32U32:
+		case Op::BitCastU64F64:
+		case Op::BitCastF64U64:
+		case Op::BitCastU16F16:
+		case Op::BitCastF16U16:
+		case Op::ConvertU16U32:
+		case Op::ConvertU32U16:
+		case Op::ConvertU8U32:
+		case Op::ConvertU32U8:
+		case Op::ConvertS32F32:
+		case Op::ConvertU32F32:
+		case Op::ConvertF32S32:
+		case Op::ConvertF32U32:
+		case Op::CompositeConstructU64:
+		case Op::CompositeExtractU64:
+		case Op::CompositeExtractU32x2:
+		case Op::CompositeExtractU32x3:
+		case Op::CompositeExtractU32x4:
+		case Op::FPAbs32:
+		case Op::FPNeg32:
+		case Op::FPSaturate32:
+		case Op::BitFieldInsert:
+		case Op::BitFieldUExtract:
+		case Op::BitFieldSExtract:
+		case Op::IAdd32:
+		case Op::IAdd64:
+		case Op::ISub32:
+		case Op::ISub64:
+		case Op::IMul32:
+		case Op::UDiv32:
+		case Op::SMulHi:
+		case Op::UMulHi:
+		case Op::IAbs32:
+		case Op::ShiftLeftLogical32:
+		case Op::ShiftLeftLogical64:
+		case Op::ShiftRightLogical32:
+		case Op::ShiftRightLogical64:
+		case Op::ShiftRightArithmetic32:
+		case Op::ShiftRightArithmetic64:
+		case Op::BitwiseAnd32:
+		case Op::BitwiseAnd64:
+		case Op::BitwiseOr32:
+		case Op::BitwiseXor32:
+		case Op::BitwiseNot32:
+		case Op::BitReverse32:
+		case Op::BitCount32:
+		case Op::FindUMsb32:
+		case Op::FindILsb32:
+		case Op::SMin32:
+		case Op::UMin32:
+		case Op::SMax32:
+		case Op::UMax32:
+		case Op::SMinTri32:
+		case Op::UMinTri32:
+		case Op::SMaxTri32:
+		case Op::UMaxTri32:
+		case Op::SMedTri32:
+		case Op::UMedTri32:
+		case Op::SLessThan32:
+		case Op::SLessThan64:
+		case Op::SLessThanEqual64:
+		case Op::ULessThanEqual64:
+		case Op::UGreaterThanEqual64:
+		case Op::ULessThan32:
+		case Op::ULessThan64:
+		case Op::IEqual32:
+		case Op::IEqual64:
+		case Op::SLessThanEqual32:
+		case Op::ULessThanEqual32:
+		case Op::SGreaterThan32:
+		case Op::UGreaterThan32:
+		case Op::UGreaterThan64:
+		case Op::INotEqual32:
+		case Op::INotEqual64:
+		case Op::SGreaterThanEqual32:
+		case Op::UGreaterThanEqual32:
+		case Op::LogicalOr:
+		case Op::LogicalAnd:
+		case Op::LogicalXor:
+		case Op::LogicalNot:
+		case Op::FPOrdEqual32:
+		case Op::FPUnordEqual32:
+		case Op::FPOrdNotEqual32:
+		case Op::FPUnordNotEqual32:
+		case Op::FPOrdLessThan32:
+		case Op::FPUnordLessThan32:
+		case Op::FPOrdGreaterThan32:
+		case Op::FPUnordGreaterThan32:
+		case Op::FPOrdLessThanEqual32:
+		case Op::FPUnordLessThanEqual32:
+		case Op::FPOrdGreaterThanEqual32:
+		case Op::FPUnordGreaterThanEqual32:
+		case Op::FPIsNan32:
+		case Op::FPCmpClass32:
+		case Op::FPAdd32:
+		case Op::FPSub32:
+		case Op::FPMul32:
+		case Op::FPFma32:
+		case Op::FPMad32:
+		case Op::FPMin32:
+		case Op::FPMax32:
+		case Op::FPMinTri32:
+		case Op::FPMaxTri32:
+		case Op::FPMedTri32:
+		case Op::FPRecip32:
+		case Op::FPRecipIFlag32:
+		case Op::FPRecipSqrt32:
+		case Op::FPSqrt:
+		case Op::FPSin:
+		case Op::FPCos:
+		case Op::FPExp2:
+		case Op::FPLog2:
+		case Op::FPLdexp:
+		case Op::FPRoundEven32:
+		case Op::FPFloor32:
+		case Op::FPCeil32:
+		case Op::FPTrunc32:
+		case Op::FPFract32:
+		case Op::ReadFirstLane:
+		case Op::ReadLane:
+		case Op::WriteLane:
+		case Op::SubgroupUMinU32:
+		case Op::SubgroupUMaxU32:
+		case Op::SubgroupOrU32:
+		case Op::ReadConstBuffer:
+		case Op::StoreAddressU32:
+		case Op::LoadBufferU32:
+		case Op::LoadAddressU32:
+		case Op::LoadAddressU16:
+		case Op::LoadAddressU8:
+		case Op::LoadDeviceAddressU32:
+		case Op::LoadSharedU32:
+		case Op::WriteSharedU32:
+		case Op::WriteSharedU32x2:
+		case Op::WriteSharedU32x3:
+		case Op::WriteSharedU32x4:
+		case Op::GetScratchResource: return false;
+		default: return true;
+	}
+}
+
 class Machine {
+	static constexpr uint8_t FlagVarying   = 1u << 0u;
+	static constexpr uint8_t FlagFree      = 1u << 1u;
+	static constexpr uint8_t FlagKept      = 1u << 2u;
+	static constexpr uint8_t FlagRefused   = 1u << 3u;
+	static constexpr uint8_t MaskHalfShift = 4u;
+
 public:
 	struct Call {
 		uint32_t                lane   = 0;
@@ -132,49 +691,89 @@ public:
 
 	Machine(const Program& program, uint32_t wave, const Block* header, const Block* latch)
 	    : m_program(program), m_wave(wave) {
-		for (size_t index = 0; index < program.blocks.size(); ++index) m_block_index.emplace(program.blocks[index], index);
-		m_first = m_block_index.at(header);
-		m_last  = m_block_index.at(latch);
+		m_block_index.Reserve(program.blocks.size());
+		m_blocks.resize(program.blocks.size());
+		for (size_t index = 0; index < program.blocks.size(); ++index) m_block_index.Emplace(program.blocks[index], index);
+		m_first  = m_block_index.At(header);
+		m_last   = m_block_index.At(latch);
 		m_header = header;
 		uint32_t slots = 0;
-		for (const auto* block: program.blocks) {
+		for (const auto* block: program.blocks) slots += static_cast<uint32_t>(block->Instructions().size());
+		m_slot.Reserve(slots);
+		m_insts.reserve(slots);
+		m_vec4_slot.assign(slots, NoSlot);
+		uint32_t cur_slot   = 0;
+		uint32_t vec4_count = 0;
+		for (size_t bidx = 0; bidx < program.blocks.size(); ++bidx) {
+			const auto* block  = program.blocks[bidx];
+			auto&       cb     = m_blocks[bidx];
+			cb.block           = block;
+			cb.total_insts     = block->Instructions().size();
+			cb.slot_begin      = cur_slot;
+			cb.term_kind       = block->terminator.kind;
+			cb.true_idx        = block->terminator.true_block != nullptr ? static_cast<uint32_t>(m_block_index.At(block->terminator.true_block)) : NoSlot;
+			cb.false_idx       = block->terminator.false_block != nullptr ? static_cast<uint32_t>(m_block_index.At(block->terminator.false_block)) : NoSlot;
 			for (const auto& inst: *block) {
-				m_slot.emplace(&inst, slots++);
+				m_slot.Emplace(&inst, cur_slot);
 				m_insts.push_back(const_cast<Inst*>(&inst));
+				if (IsVec4Inst(inst.GetOpcode(), inst.GetType())) m_vec4_slot[cur_slot] = vec4_count++;
+				++cur_slot;
 			}
+			cb.slot_end = cur_slot;
 		}
-		m_values.assign(static_cast<size_t>(slots) * m_wave * 4u, 0);
-		m_taint.assign(slots, Taint {});
-		m_decision.assign(slots, Taint {});
-		m_merge = header->terminator.merge_block;
+		m_values.assign(static_cast<size_t>(slots) * m_wave, 0);
+		if (vec4_count != 0) m_values_hi.assign(static_cast<size_t>(vec4_count) * m_wave * 3u, 0);
+		m_merge     = header->terminator.merge_block;
+		m_merge_idx = m_merge != nullptr ? static_cast<uint32_t>(m_block_index.At(m_merge)) : NoSlot;
 		m_active.assign(m_wave, 1u);
-		m_varying.assign(slots, 0u);
-		m_kept.assign(slots, 0u);
-		m_refused.assign(slots, 0u);
-		m_free.assign(slots, 0u);
+		m_slot_flags.assign(slots, 0u);
 		{
 			std::vector<size_t> ends(program.blocks.size(), 0);
 			for (size_t index = 0; index < program.blocks.size(); ++index) {
 				for (const auto* next: program.blocks[index]->ImmSuccessors()) {
-					const auto at = m_block_index.at(next);
+					const auto at = m_block_index.At(next);
 					if (at <= index) ends[at] = std::max(ends[at], index + 1);
 				}
 			}
 			for (size_t start = 0; start < program.blocks.size(); ++start) {
 				if (ends[start] == 0 || (start <= m_first && m_first < ends[start])) continue;
 				for (size_t index = start; index < ends[start]; ++index) {
-					for (const auto& inst: *program.blocks[index]) m_free[m_slot.at(&inst)] = 1u;
+					const auto& cb = m_blocks[index];
+					std::fill(m_slot_flags.begin() + cb.slot_begin, m_slot_flags.begin() + cb.slot_end, FlagFree);
 				}
+			}
+		}
+		m_reaches_flag.assign(program.blocks.size(), 0u);
+		{
+			std::vector<const Block*> pending {header};
+			m_reaches_flag[m_first] = 1u;
+			while (!pending.empty()) {
+				const auto* block = pending.back();
+				pending.pop_back();
+				for (const auto* pred: block->ImmPredecessors()) {
+					const auto pred_idx = m_block_index.At(pred);
+					if ((pred_idx >= m_first && pred_idx <= m_last) || m_reaches_flag[pred_idx] != 0) continue;
+					m_reaches_flag[pred_idx] = 1u;
+					pending.push_back(pred);
+				}
+			}
+		}
+		for (auto& cb: m_blocks) {
+			if (cb.term_kind == CFG::TerminatorKind::ConditionalBranch && cb.true_idx != NoSlot && cb.false_idx != NoSlot &&
+			    m_reaches_flag[cb.true_idx] != m_reaches_flag[cb.false_idx]) {
+				cb.prologue_forced_next = m_reaches_flag[cb.true_idx] != 0 ? cb.true_idx : cb.false_idx;
 			}
 		}
 		for (bool changed = true; changed;) {
 			changed = false;
-			for (const auto* block: program.blocks) {
-				for (const auto& inst: *block) {
-					const auto slot = m_slot.at(&inst);
-					if (m_varying[slot] != 0) continue;
-					const auto op = inst.GetOpcode();
-					bool varying  = false;
+			for (size_t bidx = 0; bidx < program.blocks.size(); ++bidx) {
+				if (bidx >= m_first && bidx <= m_last) continue;
+				const auto& cb = m_blocks[bidx];
+				for (uint32_t slot = cb.slot_begin; slot < cb.slot_end; ++slot) {
+					if ((m_slot_flags[slot] & FlagVarying) != 0) continue;
+					const auto& inst    = *m_insts[slot];
+					const auto  op      = inst.GetOpcode();
+					bool        varying = false;
 					switch (op) {
 						case Op::ReadFirstLane:
 						case Op::ReadLane:
@@ -198,30 +797,32 @@ public:
 						case Op::LaneId: varying = true; break;
 						case Op::GetBuiltin: {
 							const auto kind = static_cast<StageInputKind>(inst.Arg(0).U32());
-							varying = kind != StageInputKind::WorkgroupId && kind != StageInputKind::NumWorkgroups;
+							varying         = kind != StageInputKind::WorkgroupId && kind != StageInputKind::NumWorkgroups;
 							break;
 						}
 						default: {
 							const auto info = ImageOpcodeInfoOf(op);
-							varying = info.access != ImageAccess::None || op == Op::ImageSampleRaw || op == Op::ImageGatherRaw ||
+							varying         = info.access != ImageAccess::None || op == Op::ImageSampleRaw || op == Op::ImageGatherRaw ||
 							          op == Op::ImageQueryLod || op == Op::GetAttribute || op == Op::GetAttributeF16 ||
 							          op == Op::GetInterpolationParameter;
 							for (size_t arg = 0; arg < inst.NumArgs() && !varying; ++arg) {
 								const auto* used = inst.Arg(arg).Resolve().TryInstruction();
-								varying = used != nullptr && m_varying[m_slot.at(used)] != 0;
+								varying          = used != nullptr && (m_slot_flags[m_slot.At(used)] & FlagVarying) != 0;
 							}
 						}
 					}
 					if (varying) {
-						m_varying[slot] = 1u;
-						changed         = true;
+						m_slot_flags[slot] |= FlagVarying;
+						changed             = true;
 					}
 				}
 			}
 		}
-		m_mask_half.assign(slots, 0u);
-		for (const auto* block: program.blocks) {
-			for (const auto& inst: *block) {
+		for (size_t bidx = 0; bidx < program.blocks.size(); ++bidx) {
+			if (bidx >= m_first && bidx <= m_last) continue;
+			const auto& cb = m_blocks[bidx];
+			for (uint32_t slot = cb.slot_begin; slot < cb.slot_end; ++slot) {
+				const auto& inst = *m_insts[slot];
 				if (inst.GetOpcode() != Op::SelectU32 || !LowLanes(inst.Arg(0))) continue;
 				const bool picks_lane_bit = std::ranges::any_of(inst.Uses(), [](const Use& use) {
 					return use.user->GetOpcode() == Op::ShiftRightLogical32 && use.operand == 0;
@@ -229,121 +830,146 @@ public:
 				if (!picks_lane_bit) continue;
 				for (uint32_t half = 0; half < 2; ++half) {
 					if (const auto* mask = inst.Arg(1 + half).Resolve().TryInstruction(); mask != nullptr && mask->GetType() == Type::U32) {
-						m_mask_half[m_slot.at(mask)] = static_cast<uint8_t>(1u + half);
+						const auto mslot = m_slot.At(mask);
+						m_slot_flags[mslot] = static_cast<uint8_t>((m_slot_flags[mslot] & ~(3u << MaskHalfShift)) | ((1u + half) << MaskHalfShift));
 					}
 				}
 			}
 		}
-		std::vector<const Block*> pending {header};
-		m_reaches.insert(header);
-		while (!pending.empty()) {
-			const auto* block = pending.back();
-			pending.pop_back();
-			for (const auto* pred: block->ImmPredecessors()) {
-				if (Inside(pred) || !m_reaches.insert(pred).second) continue;
-				pending.push_back(pred);
-			}
-		}
-		for (const auto* block: program.blocks) {
-			if (!Inside(block)) continue;
-			for (const auto& inst: *block) {
+		m_live_id_by_slot.assign(slots, NoSlot);
+		for (size_t bidx = m_first; bidx <= m_last; ++bidx) {
+			const auto& cb = m_blocks[bidx];
+			for (uint32_t slot = cb.slot_begin; slot < cb.slot_end; ++slot) {
+				const auto& inst = *m_insts[slot];
 				for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
 					const auto* used = inst.Arg(arg).Resolve().TryInstruction();
 					if (used == nullptr || Inside(used->Parent())) continue;
-					m_live_ids.try_emplace(m_slot.at(used), static_cast<uint32_t>(m_live_ids.size()));
+					const auto u_slot = m_slot.At(used);
+					if (m_live_id_by_slot[u_slot] == NoSlot) {
+						const auto id             = static_cast<uint32_t>(m_live_id_list.size());
+						m_live_id_by_slot[u_slot] = id;
+						m_live_id_list.emplace_back(u_slot, id);
+					}
 				}
 			}
 		}
+		m_compiled_insts.resize(slots);
+		m_block_inst_slots.reserve(slots);
+		m_compiled_args.reserve(static_cast<size_t>(slots) * 3u);
+		m_refs.resize(16u);
+		m_calls.reserve(m_wave);
+		m_answers.reserve(m_wave);
 	}
 
 	[[nodiscard]] bool Inside(const Block* block) const {
-		const auto at = m_block_index.find(block);
-		return at != m_block_index.end() && at->second >= m_first && at->second <= m_last;
+		const auto* at = m_block_index.FindPtr(block);
+		return at != nullptr && *at >= m_first && *at <= m_last;
 	}
 
 	[[nodiscard]] uint32_t Wave() const { return m_wave; }
 	[[nodiscard]] const std::vector<const Block*>& Visited() const { return m_visited; }
 	[[nodiscard]] const Block* Merge() const { return m_merge; }
-	[[nodiscard]] uint32_t SlotOf(const Inst* inst) const { return m_slot.at(inst); }
+	[[nodiscard]] uint32_t SlotOf(const Inst* inst) const { return m_slot.At(inst); }
 	[[nodiscard]] Inst*    InstOf(uint32_t slot) const { return m_insts[slot]; }
 
-	uint64_t& At(uint32_t slot, uint32_t lane, uint32_t k = 0) {
-		return m_values[(static_cast<size_t>(slot) * m_wave + lane) * 4u + k];
+	uint64_t& At(uint32_t slot, uint32_t lane) {
+		return m_values[static_cast<size_t>(slot) * m_wave + lane];
+	}
+
+	void SetWord(uint32_t slot, uint32_t lane, uint32_t k, uint64_t value) {
+		if (k == 0) {
+			m_values[static_cast<size_t>(slot) * m_wave + lane] = value;
+			return;
+		}
+		const uint32_t vs = m_vec4_slot[slot];
+		if (vs != NoSlot) m_values_hi[(static_cast<size_t>(vs) * m_wave + lane) * 3u + (k - 1u)] = value;
 	}
 
 	[[nodiscard]] uint64_t Read(Value value, uint32_t lane, uint32_t k = 0) const {
 		value = value.Resolve();
 		if (const auto* inst = value.TryInstruction()) {
-			return m_values[(static_cast<size_t>(m_slot.at(inst)) * m_wave + lane) * 4u + k];
+			const uint32_t slot = m_slot.At(inst);
+			if (k == 0) return m_values[static_cast<size_t>(slot) * m_wave + lane];
+			const uint32_t vs = m_vec4_slot[slot];
+			return vs != NoSlot ? m_values_hi[(static_cast<size_t>(vs) * m_wave + lane) * 3u + (k - 1u)] : 0u;
 		}
 		return Immediate(value, k);
 	}
 
 	[[nodiscard]] Taint TaintOf(Value value) const { return ArgTaint(value); }
-	[[nodiscard]] Taint DecisionTaint(const Inst* inst) const { return m_decision[m_slot.at(inst)]; }
+	[[nodiscard]] Taint DecisionTaint(const Inst* inst) const {
+		if (m_decision.empty()) return {};
+		return m_decision[m_slot.At(inst)];
+	}
 
 	void Activate(std::vector<uint8_t> active) { m_active = std::move(active); }
 	[[nodiscard]] uint64_t Work() const { return m_work; }
 
 	void Reset(uint64_t seed) {
 		m_seed = seed;
-		m_written.clear();
-		m_shared.clear();
-		m_scratch.clear();
-		m_user.clear();
-		m_reads.clear();
+		m_written.Clear();
+		m_shared.Clear();
+		m_scratch.Clear();
+		m_user.Clear();
+		m_reads.Clear();
 		m_planted = nullptr;
 	}
 
-	void Plant(const std::unordered_map<uint64_t, uint32_t>* planted) {
+	void Plant(const FlatMap<uint64_t, uint32_t>* planted) {
 		m_planted = planted;
-		m_planted_reads.clear();
+		m_planted_reads.Clear();
 	}
-	[[nodiscard]] bool PlantedRead(uint64_t address) const { return m_planted_reads.contains(address & ~uint64_t {3}); }
+	[[nodiscard]] bool PlantedRead(uint64_t address) const { return m_planted_reads.Contains(address & ~uint64_t {3}); }
 	[[nodiscard]] uint32_t UserData(uint32_t reg) const {
-		if (const auto at = m_user.find(reg); at != m_user.end()) return at->second;
+		if (const auto* at = m_user.FindPtr(reg); at != nullptr) return *at;
 		return Hash(0x5553000000000000ull + reg) & 3u;
 	}
 	void SetUserData(uint32_t reg, uint32_t value) { m_user[reg] = value; }
 	void Preset(uint64_t address, uint32_t value) { m_written[address & ~uint64_t {3}] = value; }
 	[[nodiscard]] uint32_t Peek(uint64_t address) const {
 		address &= ~uint64_t {3};
-		if (const auto at = m_written.find(address); at != m_written.end()) return at->second;
+		if (const auto* at = m_written.FindPtr(address); at != nullptr) return *at;
 		return Hash(address);
 	}
 	void TrackTaint(bool on) {
 		m_tracking = on;
-		if (on) m_control.reset();
+		if (on) {
+			if (m_taint.empty()) {
+				m_taint.assign(m_insts.size(), Taint {});
+				m_decision.assign(m_insts.size(), Taint {});
+			}
+			m_control.reset();
+		}
 	}
 	[[nodiscard]] const Taint& Control() const { return m_control; }
 	void SetRecords(std::vector<std::pair<uint64_t, uint32_t>> records) { m_records = std::move(records); }
 	void SetLists(std::vector<uint64_t> lists) { m_lists = std::move(lists); }
-	void Force(const std::unordered_map<const Block*, const Block*>* forced) { m_forced = forced; }
+	void Force(const FlatMap<const Block*, const Block*>* forced) { m_forced = forced; }
 
-	[[nodiscard]] const std::unordered_set<uint64_t>& PreReads() const { return m_reads; }
-	[[nodiscard]] const std::unordered_map<uint32_t, uint32_t>& LiveIds() const { return m_live_ids; }
+	[[nodiscard]] const FlatSet<uint64_t>& PreReads() const { return m_reads; }
+	[[nodiscard]] const std::vector<std::pair<uint32_t, uint32_t>>& LiveIds() const { return m_live_id_list; }
 
 	const char* RunPrologue(const Block*& from) {
-		m_walk = false;
-		const Block* previous = nullptr;
-		const Block* block    = m_program.blocks.front();
-		const auto   start    = m_work;
+		m_walk            = false;
+		uint32_t previous = NoSlot;
+		uint32_t block    = 0;
+		const auto start  = m_work;
 		for (uint32_t visits = 0; visits < 4 * MaxVisits; ++visits) {
 			if (m_work - start > PrologueWork) return "the prologue exceeds its work bound";
 			if (m_work > TotalWork) return "the derivation exceeds its work budget";
-			if (block == m_header) {
-				from = previous;
+			if (block == m_first) {
+				from = previous != NoSlot ? m_blocks[previous].block : nullptr;
 				return nullptr;
 			}
 			if (const char* failure = Visit(block, previous)) return failure;
-			const Block* next = nullptr;
-			if (block->terminator.kind == CFG::TerminatorKind::ConditionalBranch &&
-			    m_reaches.contains(block->terminator.true_block) != m_reaches.contains(block->terminator.false_block)) {
-				next = m_reaches.contains(block->terminator.true_block) ? block->terminator.true_block : block->terminator.false_block;
+			uint32_t next = NoSlot;
+			const auto& cb = m_blocks[block];
+			if (cb.prologue_forced_next != NoSlot) {
+				next = cb.prologue_forced_next;
 			} else if (const char* failure = Successor(block, next)) {
 				return failure;
 			}
-			if (next == nullptr) {
+			if (next == NoSlot) {
 				return "the program returns before the walk";
 			}
 			previous = block;
@@ -356,25 +982,31 @@ public:
 		m_walk   = true;
 		m_oracle = &oracle;
 		m_visited.clear();
-		const Block* previous = from;
-		const Block* block    = m_header;
-		const auto   start    = m_work;
+		uint32_t   previous = NoSlot;
+		if (from != nullptr) {
+			if (const auto* ptr = m_block_index.FindPtr(from); ptr != nullptr) previous = static_cast<uint32_t>(*ptr);
+		}
+		uint32_t   block = static_cast<uint32_t>(m_first);
+		const auto start = m_work;
 		for (uint32_t visits = 0; visits < MaxVisits; ++visits) {
 			if (m_work - start > WalkWork) return "the walk exceeds its work bound";
 			if (m_work > TotalWork) return "the derivation exceeds its work budget";
-			m_visited.push_back(block);
+			const auto& cb = m_blocks[block];
+			m_visited.push_back(cb.block);
 			if (const char* failure = Visit(block, previous)) return failure;
-			const Block* next = nullptr;
+			uint32_t next = NoSlot;
 			if (m_forced != nullptr) {
-				if (const auto at = m_forced->find(block); at != m_forced->end()) next = at->second;
+				if (const auto* at = m_forced->FindPtr(cb.block); at != nullptr) {
+					if (const auto* idx = m_block_index.FindPtr(*at); idx != nullptr) next = static_cast<uint32_t>(*idx);
+				}
 			}
-			if (next == nullptr) {
+			if (next == NoSlot) {
 				if (const char* failure = Successor(block, next)) return failure;
 			}
-			if (next == nullptr) return "the walk returns";
-			if (!Inside(next)) {
-				if (next != m_merge) return "the walk leaves through another block than its merge";
-				exit_from = block;
+			if (next == NoSlot) return "the walk returns";
+			if (next < m_first || next > m_last) {
+				if (next != m_merge_idx) return "the walk leaves through another block than its merge";
+				exit_from = cb.block;
 				Phis(next, block);
 				return nullptr;
 			}
@@ -419,14 +1051,14 @@ private:
 
 	uint32_t Memory(uint64_t address) {
 		address &= ~uint64_t {3};
-		if (!m_walk) m_reads.insert(address);
+		if (!m_walk) m_reads.Insert(address);
 		if (m_planted != nullptr) {
-			if (const auto at = m_planted->find(address); at != m_planted->end()) {
-				if (m_walk) m_planted_reads.insert(address);
-				return at->second;
+			if (const auto* at = m_planted->FindPtr(address); at != nullptr) {
+				if (m_walk) m_planted_reads.Insert(address);
+				return *at;
 			}
 		}
-		if (const auto at = m_written.find(address); at != m_written.end()) return at->second;
+		if (const auto* at = m_written.FindPtr(address); at != nullptr) return *at;
 		return Hash(address);
 	}
 
@@ -449,115 +1081,262 @@ private:
 		return taint;
 	}
 
-	void Phis(const Block* block, const Block* from) {
-		std::vector<std::pair<uint32_t, Value>> phis;
-		for (const auto& inst: *block) {
-			if (inst.GetOpcode() != Op::Phi) continue;
-			Value chosen;
-			for (size_t index = 0; index < inst.NumArgs(); ++index) {
-				if (inst.PhiBlock(index) == from) chosen = inst.Arg(index);
+	[[nodiscard]] uint64_t ReadArg(const CompiledArg& arg, uint32_t lane, uint32_t k = 0) const {
+		if (arg.slot == NoSlot) return arg.imm[k];
+		if (k == 0) return m_values[static_cast<size_t>(arg.slot) * m_wave + lane];
+		const uint32_t vs = m_vec4_slot[arg.slot];
+		return vs != NoSlot ? m_values_hi[(static_cast<size_t>(vs) * m_wave + lane) * 3u + (k - 1u)] : 0u;
+	}
+
+	[[nodiscard]] CompiledArg CompileArg(Value v) const {
+		CompiledArg carg;
+		if (v.IsEmpty()) return carg;
+		const auto r = v.Resolve();
+		if (const auto* u = r.TryInstruction()) {
+			const auto u_slot    = m_slot.At(u);
+			carg.slot            = u_slot;
+			const auto* b        = u->Parent();
+			carg.inside_or_merge = (Inside(b) || b == m_merge) ? 1u : 0u;
+			if (carg.inside_or_merge == 0 && m_live_id_by_slot[u_slot] != NoSlot) {
+				carg.live_bit = static_cast<uint8_t>(std::min(m_live_id_by_slot[u_slot], TaintLives - 1u));
 			}
-			phis.emplace_back(m_slot.at(&inst), chosen);
+		} else if (!r.IsEmpty()) {
+			for (uint32_t k = 0; k < 4; ++k) carg.imm[k] = Immediate(r, k);
 		}
-		auto& staged = m_staged;
-		staged.assign(phis.size() * m_wave * 4u, 0u);
-		std::vector<Taint> taints(m_tracking ? phis.size() : 0u);
-		std::vector<Taint> decisions(m_tracking ? phis.size() : 0u);
-		for (size_t index = 0; index < phis.size(); ++index) {
-			const auto& [slot, value] = phis[index];
-			if (value.IsEmpty()) continue;
-			const auto resolved = value.Resolve();
-			if (const auto* used = resolved.TryInstruction()) {
-				const auto* source = &m_values[static_cast<size_t>(m_slot.at(used)) * m_wave * 4u];
-				std::copy(source, source + m_wave * 4u, staged.begin() + static_cast<std::ptrdiff_t>(index * m_wave * 4u));
+		return carg;
+	}
+
+	void CompileBlock(uint32_t bidx) {
+		auto& cb = m_blocks[bidx];
+		if (cb.compiled) return;
+		cb.compiled   = true;
+		cb.inst_begin = static_cast<uint32_t>(m_block_inst_slots.size());
+		cb.phi_begin  = static_cast<uint32_t>(m_compiled_phis.size());
+		if (cb.term_kind == CFG::TerminatorKind::ConditionalBranch) cb.cond = CompileArg(cb.block->condition);
+		uint32_t cur_slot = cb.slot_begin;
+		for (const auto& inst: *cb.block) {
+			const auto slot = cur_slot++;
+			const auto op   = inst.GetOpcode();
+			if (op == Op::Phi) {
+				CompiledPhi cphi;
+				cphi.out_slot   = slot;
+				cphi.edge_begin = static_cast<uint32_t>(m_compiled_phi_edges.size());
+				for (size_t index = 0; index < inst.NumArgs(); ++index) {
+					const auto* pb   = inst.PhiBlock(index);
+					const auto* pidx = pb != nullptr ? m_block_index.FindPtr(pb) : nullptr;
+					m_compiled_phi_edges.push_back({pidx != nullptr ? static_cast<uint32_t>(*pidx) : NoSlot, CompileArg(inst.Arg(index))});
+				}
+				cphi.edge_end = static_cast<uint32_t>(m_compiled_phi_edges.size());
+				m_compiled_phis.push_back(cphi);
+				continue;
+			}
+			m_block_inst_slots.push_back(slot);
+			auto& ci     = m_compiled_insts[slot];
+			ci.op        = op;
+			ci.type      = inst.GetType();
+			ci.slot      = slot;
+			ci.num_args  = static_cast<uint32_t>(inst.NumArgs());
+			ci.arg_begin = static_cast<uint32_t>(m_compiled_args.size());
+			if (ci.num_args > m_refs.size()) m_refs.resize(ci.num_args);
+			for (size_t a = 0; a < inst.NumArgs(); ++a) m_compiled_args.push_back(CompileArg(inst.Arg(a)));
+			ci.track_select      = (op == Op::SelectU1 || op == Op::SelectU32 || op == Op::SelectF32 || op == Op::SelectF64) ? 1u : 0u;
+			ci.u1_kill_candidate = (op != Op::ConditionRef && ci.type == Type::U1 && (m_slot_flags[slot] & (FlagVarying | FlagFree)) == FlagVarying) ? 1u : 0u;
+			switch (op) {
+				case Op::ConditionRef: {
+					const auto kind = inst.Flags<CFG::BranchCondition>();
+					if (kind == CFG::BranchCondition::ScalarInstruction) {
+						ci.cond_mode = 0u;
+					} else if (kind == CFG::BranchCondition::ExecZero || kind == CFG::BranchCondition::VccZero || kind == CFG::BranchCondition::SccZero) {
+						ci.cond_mode = 2u;
+					} else {
+						ci.cond_mode = 1u;
+					}
+					break;
+				}
+				case Op::GetUserData: ci.extra0 = static_cast<uint32_t>(inst.Arg(0).ScalarRegister()); break;
+				case Op::GetBuiltin:
+					ci.extra0 = static_cast<uint32_t>(inst.Arg(0).U32());
+					ci.extra1 = inst.Arg(1).U32();
+					break;
+				case Op::ReadConstBuffer:
+				case Op::StoreAddressU32:
+				case Op::LoadBufferU32:
+				case Op::LoadBufferU32x2:
+				case Op::LoadBufferU32x3:
+				case Op::LoadBufferU32x4:
+				case Op::LoadAddressU32:
+				case Op::LoadAddressU16:
+				case Op::LoadAddressU8: {
+					ci.extra0          = inst.Flags<MemoryFlags>().index;
+					const auto* handle = inst.Arg(0).Resolve().TryInstruction();
+					if (handle != nullptr && handle->GetOpcode() == Op::GetScratchResource) ci.extra_flags |= 1u;
+					break;
+				}
+				case Op::BvhIntersect: {
+					ci.extra0        = inst.Flags<uint32_t>() & 0xffu;
+					const auto* addr = inst.Arg(1).Resolve().TryInstruction();
+					ci.extra1        = (addr != nullptr && addr->GetOpcode() == Op::MakeImageAddress) ? m_slot.At(addr) : NoSlot;
+					break;
+				}
+				default: break;
+			}
+		}
+		cb.inst_end = static_cast<uint32_t>(m_block_inst_slots.size());
+		cb.phi_end  = static_cast<uint32_t>(m_compiled_phis.size());
+	}
+
+	[[nodiscard]] Taint CompiledArgTaint(const CompiledArg& arg) const {
+		if (arg.slot == NoSlot) return {};
+		if (arg.inside_or_merge == 0) {
+			Taint taint;
+			if (arg.live_bit != 0xffu) taint.set(TaintLive + arg.live_bit);
+			return taint;
+		}
+		return m_taint[arg.slot];
+	}
+
+	[[nodiscard]] Taint CompiledArgDecision(const CompiledArg& arg) const {
+		if (arg.slot == NoSlot || arg.inside_or_merge == 0) return {};
+		return m_decision[arg.slot];
+	}
+
+	void Phis(uint32_t block_idx, uint32_t from_idx) {
+		CompileBlock(block_idx);
+		const auto& cb = m_blocks[block_idx];
+		if (cb.phi_begin == cb.phi_end) return;
+		m_phi_buf.clear();
+		bool any_vec4 = false;
+		for (uint32_t pi = cb.phi_begin; pi < cb.phi_end; ++pi) {
+			const auto& cphi = m_compiled_phis[pi];
+			CompiledArg chosen;
+			bool        found = false;
+			for (uint32_t ei = cphi.edge_begin; ei < cphi.edge_end; ++ei) {
+				if (m_compiled_phi_edges[ei].from_idx == from_idx) {
+					chosen = m_compiled_phi_edges[ei].value;
+					found  = true;
+				}
+			}
+			if (m_vec4_slot[cphi.out_slot] != NoSlot) any_vec4 = true;
+			m_phi_buf.push_back({cphi.out_slot, chosen, found});
+		}
+		const size_t n = m_phi_buf.size();
+		m_staged.assign(n * m_wave, 0u);
+		if (any_vec4) m_staged_hi.assign(n * m_wave * 3u, 0u);
+		if (m_tracking) {
+			m_phi_taints.assign(n, Taint {});
+			m_phi_decisions.assign(n, Taint {});
+		}
+		for (size_t index = 0; index < n; ++index) {
+			const auto& entry = m_phi_buf[index];
+			if (!entry.has_value) continue;
+			const bool dst_v4 = m_vec4_slot[entry.slot] != NoSlot;
+			if (entry.arg.slot != NoSlot) {
+				std::copy_n(&m_values[static_cast<size_t>(entry.arg.slot) * m_wave], m_wave,
+				            m_staged.begin() + static_cast<std::ptrdiff_t>(index * m_wave));
+				if (dst_v4) {
+					const uint32_t src_v4 = m_vec4_slot[entry.arg.slot];
+					if (src_v4 != NoSlot) {
+						std::copy_n(&m_values_hi[static_cast<size_t>(src_v4) * m_wave * 3u], static_cast<size_t>(m_wave) * 3u,
+						            m_staged_hi.begin() + static_cast<std::ptrdiff_t>(index * m_wave * 3u));
+					}
+				}
 			} else {
-				for (uint32_t lane = 0; lane < m_wave; ++lane) {
-					for (uint32_t k = 0; k < 4; ++k) staged[(index * m_wave + lane) * 4u + k] = Immediate(resolved, k);
+				uint64_t* dst = &m_staged[index * m_wave];
+				std::fill_n(dst, m_wave, entry.arg.imm[0]);
+				if (dst_v4) {
+					uint64_t* dhi = &m_staged_hi[index * m_wave * 3u];
+					for (uint32_t lane = 0; lane < m_wave; ++lane) {
+						dhi[lane * 3u + 0u] = entry.arg.imm[1];
+						dhi[lane * 3u + 1u] = entry.arg.imm[2];
+						dhi[lane * 3u + 2u] = entry.arg.imm[3];
+					}
 				}
 			}
 			if (m_tracking) {
-				taints[index]    = ArgTaint(value);
-				decisions[index] = ArgDecision(value);
+				m_phi_taints[index]    = CompiledArgTaint(entry.arg);
+				m_phi_decisions[index] = CompiledArgDecision(entry.arg);
 			}
 		}
-		for (size_t index = 0; index < phis.size(); ++index) {
-			const auto slot = phis[index].first;
-			for (uint32_t lane = 0; lane < m_wave; ++lane) {
-				for (uint32_t k = 0; k < 4; ++k) At(slot, lane, k) = staged[(index * m_wave + lane) * 4u + k];
+		for (size_t index = 0; index < n; ++index) {
+			const auto slot = m_phi_buf[index].slot;
+			std::copy_n(&m_staged[index * m_wave], m_wave, &m_values[static_cast<size_t>(slot) * m_wave]);
+			if (const uint32_t dst_v4 = m_vec4_slot[slot]; dst_v4 != NoSlot) {
+				std::copy_n(&m_staged_hi[index * m_wave * 3u], static_cast<size_t>(m_wave) * 3u,
+				            &m_values_hi[static_cast<size_t>(dst_v4) * m_wave * 3u]);
 			}
 			if (m_tracking) {
-				m_taint[slot]    = taints[index];
-				m_decision[slot] = decisions[index];
+				m_taint[slot]    = m_phi_taints[index];
+				m_decision[slot] = m_phi_decisions[index];
 			}
 		}
 	}
 
 	[[nodiscard]] Taint ArgDecision(Value value) const {
+		if (m_decision.empty()) return {};
 		value = value.Resolve();
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr || (!Inside(inst->Parent()) && inst->Parent() != m_merge)) return {};
-		return m_decision[m_slot.at(inst)];
+		return m_decision[m_slot.At(inst)];
 	}
 
 	[[nodiscard]] Taint ArgTaint(Value value) const {
 		value = value.Resolve();
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) return {};
-		const auto slot = m_slot.at(inst);
+		const auto slot = m_slot.At(inst);
 		if (!Inside(inst->Parent()) && inst->Parent() != m_merge) {
 			Taint taint;
-			const auto at = m_live_ids.find(slot);
-			if (at != m_live_ids.end()) taint.set(TaintLive + std::min(at->second, TaintLives - 1u));
+			const auto id = m_live_id_by_slot[slot];
+			if (id != NoSlot) taint.set(TaintLive + std::min(id, TaintLives - 1u));
 			return taint;
 		}
-		return m_taint[slot];
+		return m_taint.empty() ? Taint {} : m_taint[slot];
 	}
 
-	const char* Successor(const Block* block, const Block*& next) {
-		const auto& term = block->terminator;
-		switch (term.kind) {
-			case CFG::TerminatorKind::Branch: next = term.true_block; return nullptr;
+	const char* Successor(uint32_t block_idx, uint32_t& next) {
+		const auto& cb = m_blocks[block_idx];
+		switch (cb.term_kind) {
+			case CFG::TerminatorKind::Branch: next = cb.true_idx; return nullptr;
 			case CFG::TerminatorKind::ConditionalBranch: {
-				if (m_tracking && m_walk) m_control |= ArgTaint(block->condition);
-				auto first = Read(block->condition, 0) & 1u;
+				if (m_tracking && m_walk) m_control |= CompiledArgTaint(cb.cond);
+				auto first = ReadArg(cb.cond, 0) & 1u;
 				for (uint32_t lane = 1; lane < m_wave; ++lane) {
-					if ((Read(block->condition, lane) & 1u) == first) continue;
+					if ((ReadArg(cb.cond, lane) & 1u) == first) continue;
 					if (m_walk) return "a branch condition is not uniform";
 					first = 1u;
 				}
-				next = first != 0 ? term.true_block : term.false_block;
+				next = first != 0 ? cb.true_idx : cb.false_idx;
 				return nullptr;
 			}
-			case CFG::TerminatorKind::Return: next = nullptr; return nullptr;
+			case CFG::TerminatorKind::Return: next = NoSlot; return nullptr;
 			default: return "an indirect or unsupported branch";
 		}
 	}
 
-	const char* Visit(const Block* block, const Block* from) {
-		m_work += block->Instructions().size();
-		Phis(block, from);
-		for (const auto& inst: *block) {
-			if (inst.GetOpcode() == Op::Phi) continue;
-			if (const char* failure = Execute(inst)) return failure;
+	const char* Visit(uint32_t block_idx, uint32_t from_idx) {
+		CompileBlock(block_idx);
+		const auto& cb = m_blocks[block_idx];
+		m_work += cb.total_insts;
+		Phis(block_idx, from_idx);
+		for (uint32_t idx = cb.inst_begin; idx < cb.inst_end; ++idx) {
+			if (const char* failure = Execute(m_block_inst_slots[idx])) return failure;
 		}
 		return nullptr;
 	}
 
 	template <class Fn>
 	void Map(uint32_t out, Fn&& fn) {
-		for (uint32_t lane = 0; lane < m_wave; ++lane) At(out, lane) = fn(lane);
+		uint64_t* dst = &m_values[static_cast<size_t>(out) * m_wave];
+		for (uint32_t lane = 0; lane < m_wave; ++lane) dst[lane] = fn(lane);
 	}
-
-
 
 	enum class Space { Global, Private, Shared };
 
 	template <class Arg>
-	std::pair<Space, uint64_t> Route(const Inst& inst, uint32_t lane, const Arg& a) const {
-		const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
+	std::pair<Space, uint64_t> Route(const CompiledInst& ci, uint32_t lane, const Arg& a) const {
+		const auto& memory = m_program.memory_info[ci.extra0];
 		const auto  offset = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(memory.offset)));
-		const auto* handle = inst.Arg(0).Resolve().TryInstruction();
-		if ((handle != nullptr && handle->GetOpcode() == Op::GetScratchResource) || memory.kind == ResourceKind::Scratch) {
+		if ((ci.extra_flags & 1u) != 0 || memory.kind == ResourceKind::Scratch) {
 			return {Space::Private, (a(1, lane) & 0xffffffffu) + offset};
 		}
 		if (memory.kind == ResourceKind::Lds) return {Space::Shared, (a(1, lane) & 0xffffffffu) + offset};
@@ -579,102 +1358,109 @@ private:
 		return lane != nullptr && lane->GetOpcode() == Op::LaneId && limit.IsImmediate() && limit.U32() == 32u;
 	}
 
-	const char* Execute(const Inst& inst) {
-		const char* failure = Compute(inst);
+	const char* Execute(uint32_t slot) {
+		const auto& ci = m_compiled_insts[slot];
+		const char* failure = Compute(ci);
 		if (failure != nullptr || m_walk) return failure;
-		const auto out = m_slot.at(&inst);
-		if (inst.GetOpcode() != Op::ConditionRef && inst.GetType() == Type::U1 && m_varying[out] != 0 && m_kept[out] == 0 &&
-		    m_free[out] == 0) {
-			const bool off = m_refused[out] != 0;
-			for (uint32_t lane = 0; lane < m_wave; ++lane) At(out, lane) = off ? 0u : m_active[lane];
+		if (ci.u1_kill_candidate != 0 && (m_slot_flags[slot] & FlagKept) == 0) {
+			const bool off = (m_slot_flags[slot] & FlagRefused) != 0;
+			uint64_t*  dst = &m_values[static_cast<size_t>(slot) * m_wave];
+			if (off) {
+				std::fill_n(dst, m_wave, 0u);
+			} else {
+				for (uint32_t lane = 0; lane < m_wave; ++lane) dst[lane] = m_active[lane];
+			}
 		}
 		return nullptr;
 	}
 
 public:
-	[[nodiscard]] uint8_t MaskHalf(uint32_t slot) const { return m_mask_half[slot]; }
-	void                  Keep(uint32_t slot) { m_kept[slot] = 1u; }
+	[[nodiscard]] uint8_t MaskHalf(uint32_t slot) const { return static_cast<uint8_t>(m_slot_flags[slot] >> MaskHalfShift); }
+	void                  Keep(uint32_t slot) { m_slot_flags[slot] |= FlagKept; }
 
 	void Demand(std::span<Inst* const> served) {
-		std::unordered_map<uint32_t, bool> demands;
-		std::unordered_set<uint32_t>       conflicts;
-		std::unordered_set<uint64_t>       seen;
-		const auto forced = [&](const Inst& inst) {
-			const auto slot = m_slot.at(&inst);
-			return inst.GetType() == Type::U1 && inst.GetOpcode() != Op::ConditionRef && !Inside(inst.Parent()) && m_varying[slot] != 0 &&
-			       m_kept[slot] == 0 && m_free[slot] == 0;
-		};
-		const auto lane_bits = [&](const Inst& test) -> const Inst* {
+		const size_t          n_slots = m_insts.size();
+		std::vector<int8_t>   demands(n_slots, -1);
+		std::vector<uint8_t>  conflicts(n_slots, 0u);
+		std::vector<uint8_t>  seen(n_slots, 0u);
+		std::vector<uint32_t> demand_slots;
+		const auto            lane_bits = [&](const Inst& test) -> const Inst* {
 			if (test.Arg(1).Resolve() != Value(0u)) return nullptr;
 			const auto* bit = test.Arg(0).Resolve().TryInstruction();
 			if (bit == nullptr || bit->GetOpcode() != Op::BitwiseAnd32) return nullptr;
 			for (uint32_t side = 0; side < 2; ++side) {
 				if (bit->Arg(1 - side).Resolve() != Value(1u)) continue;
 				const auto* shift = bit->Arg(side).Resolve().TryInstruction();
-				if (shift == nullptr || shift->GetOpcode() != Op::ShiftRightLogical32) return nullptr;
+				if (shift == nullptr || shift->GetOpcode() != Op::ShiftRightLogical32) continue;
 				const auto* lane = shift->Arg(1).Resolve().TryInstruction();
 				if (lane != nullptr && lane->GetOpcode() == Op::BitwiseAnd32) lane = lane->Arg(0).Resolve().TryInstruction();
-				if (lane == nullptr || lane->GetOpcode() != Op::LaneId) return nullptr;
+				if (lane == nullptr || lane->GetOpcode() != Op::LaneId) continue;
 				return shift->Arg(0).Resolve().TryInstruction();
 			}
 			return nullptr;
 		};
-		const std::function<void(Value, bool, bool, uint32_t)> visit = [&](Value value, bool want, bool mask, uint32_t depth) {
+		const auto visit = [&](auto& self, Value value, bool want, bool mask, uint32_t depth) -> void {
 			const auto* inst = value.Resolve().TryInstruction();
-			if (inst == nullptr || depth > 96) return;
-			const auto slot = m_slot.at(inst);
-			if (!seen.insert(static_cast<uint64_t>(slot) << 2u | (want ? 2u : 0u) | (mask ? 1u : 0u)).second) return;
-			const auto op = inst->GetOpcode();
+			if (inst == nullptr || depth > 96u) return;
+			const auto    slot = m_slot.At(inst);
+			const uint8_t tag  = static_cast<uint8_t>(1u << ((want ? 2u : 0u) | (mask ? 1u : 0u)));
+			if ((seen[slot] & tag) != 0) return;
+			seen[slot] |= tag;
+			const auto op   = inst->GetOpcode();
 			const auto each = [&](bool next, bool all) {
 				if (all) {
-					visit(inst->Arg(0), next, mask, depth + 1);
-					visit(inst->Arg(1), next, mask, depth + 1);
+					self(self, inst->Arg(0), next, mask, depth + 1u);
+					self(self, inst->Arg(1), next, mask, depth + 1u);
 					return;
 				}
 				const auto settled = [&](size_t arg) {
 					const auto* used = inst->Arg(arg).Resolve().TryInstruction();
 					if (used == nullptr) return false;
-					const auto known = demands.find(m_slot.at(used));
-					return known != demands.end() && known->second != next;
+					const auto uslot = m_slot.At(used);
+					return demands[uslot] != -1 && (demands[uslot] != 0) != next;
 				};
-				visit(inst->Arg(settled(0) && !settled(1) ? 1 : 0), next, mask, depth + 1);
+				self(self, inst->Arg(settled(0) && !settled(1) ? 1 : 0), next, mask, depth + 1u);
 			};
 			if (op == Op::Phi) {
 				for (size_t index = 0; index < inst->NumArgs(); ++index) {
-					if (!Inside(inst->PhiBlock(index))) visit(inst->Arg(index), want, mask, depth + 1);
+					if (!Inside(inst->PhiBlock(index))) self(self, inst->Arg(index), want, mask, depth + 1u);
 				}
 				return;
 			}
 			if (mask) {
 				if (op == Op::BitwiseAnd32) return each(want, want);
 				if (op == Op::BitwiseOr32) return each(want, !want);
-				if (op == Op::BitwiseNot32) return visit(inst->Arg(0), !want, true, depth + 1);
+				if (op == Op::BitwiseNot32) return self(self, inst->Arg(0), !want, true, depth + 1u);
 				if (op == Op::SelectU32 && LowLanes(inst->Arg(0))) {
-					visit(inst->Arg(1), want, true, depth + 1);
-					return visit(inst->Arg(2), want, true, depth + 1);
+					self(self, inst->Arg(1), want, true, depth + 1u);
+					return self(self, inst->Arg(2), want, true, depth + 1u);
 				}
 				if (op == Op::CompositeExtractU32x4) {
 					const auto* ballot = inst->Arg(0).Resolve().TryInstruction();
-					if (ballot != nullptr && ballot->GetOpcode() == Op::Ballot) visit(ballot->Arg(0), want, false, depth + 1);
+					if (ballot != nullptr && ballot->GetOpcode() == Op::Ballot) self(self, ballot->Arg(0), want, false, depth + 1u);
 				}
 				return;
 			}
 			if (inst->GetType() != Type::U1) return;
-			if (forced(*inst)) {
-				const auto [known, fresh] = demands.try_emplace(slot, want);
-				if (!fresh && known->second != want) conflicts.insert(slot);
+			if (op != Op::ConditionRef && (m_slot_flags[slot] & (FlagVarying | FlagFree | FlagKept)) == FlagVarying && !Inside(inst->Parent())) {
+				if (demands[slot] == -1) {
+					demands[slot] = want ? 1 : 0;
+					demand_slots.push_back(slot);
+				} else if ((demands[slot] != 0) != want) {
+					conflicts[slot] = 1u;
+				}
 				return;
 			}
-			if (op == Op::LogicalNot) return visit(inst->Arg(0), !want, false, depth + 1);
+			if (op == Op::LogicalNot) return self(self, inst->Arg(0), !want, false, depth + 1u);
 			if (op == Op::LogicalAnd) return each(want, want);
 			if (op == Op::LogicalOr) return each(want, !want);
 			if (op == Op::INotEqual32 || op == Op::IEqual32) {
-				if (const auto* bits = lane_bits(*inst)) visit(Value(const_cast<Inst*>(bits)), (op == Op::INotEqual32) == want, true, depth + 1);
+				if (const auto* bits = lane_bits(*inst)) self(self, Value(const_cast<Inst*>(bits)), (op == Op::INotEqual32) == want, true, depth + 1u);
 			}
 		};
-		for (const auto* bvh: served) visit(bvh->Arg(2), true, false, 0);
-		for (const auto& [slot, want]: demands) {
-			if (!want && !conflicts.contains(slot)) m_refused[slot] = 1u;
+		for (const auto* bvh: served) visit(visit, bvh->Arg(2), true, false, 0u);
+		for (const uint32_t slot: demand_slots) {
+			if (demands[slot] == 0 && conflicts[slot] == 0) m_slot_flags[slot] |= FlagRefused;
 		}
 	}
 	[[nodiscard]] bool    IsActive(uint32_t lane) const { return m_active[lane] != 0; }
@@ -689,36 +1475,48 @@ private:
 
 	struct Ref {
 		const uint64_t*         base = nullptr;
+		const uint64_t*         hi   = nullptr;
 		std::array<uint64_t, 4> immediate {};
 	};
 
-	const char* Compute(const Inst& inst) {
-		const auto op  = inst.GetOpcode();
-		const auto out = m_slot.at(&inst);
-		const auto count = inst.NumArgs();
-		m_refs.resize(std::max<size_t>(m_refs.size(), count));
-		for (size_t arg = 0; arg < count; ++arg) {
-			const auto value = inst.Arg(arg).Resolve();
-			auto&      ref   = m_refs[arg];
-			if (const auto* used = value.TryInstruction()) {
-				ref.base = &m_values[static_cast<size_t>(m_slot.at(used)) * m_wave * 4u];
+	struct PhiRef {
+		uint32_t    slot = 0;
+		CompiledArg arg;
+		bool        has_value = false;
+	};
+
+	const char* Compute(const CompiledInst& ci) {
+		const auto     op    = ci.op;
+		const auto     out   = ci.slot;
+		const uint32_t count = ci.num_args;
+		const auto*    cargs = &m_compiled_args[ci.arg_begin];
+		for (uint32_t arg = 0; arg < count; ++arg) {
+			const auto& ca  = cargs[arg];
+			auto&       ref = m_refs[arg];
+			if (ca.slot != NoSlot) {
+				ref.base         = &m_values[static_cast<size_t>(ca.slot) * m_wave];
+				const uint32_t v = m_vec4_slot[ca.slot];
+				ref.hi           = v != NoSlot ? &m_values_hi[static_cast<size_t>(v) * m_wave * 3u] : nullptr;
 			} else {
-				ref.base = nullptr;
-				for (uint32_t k = 0; k < 4; ++k) ref.immediate[k] = value.IsEmpty() ? 0u : Immediate(value, k);
+				ref.base      = nullptr;
+				ref.hi        = nullptr;
+				ref.immediate = ca.imm;
 			}
 		}
-		const auto a   = [&](size_t arg, uint32_t lane, uint32_t k = 0) {
+		const auto a = [&](size_t arg, uint32_t lane, uint32_t k = 0) {
 			const auto& ref = m_refs[arg];
-			return ref.base != nullptr ? ref.base[lane * 4u + k] : ref.immediate[k];
+			if (k == 0) return ref.base != nullptr ? ref.base[lane] : ref.immediate[0];
+			if (ref.base == nullptr) return ref.immediate[k];
+			return ref.hi != nullptr ? ref.hi[lane * 3u + (k - 1u)] : 0u;
 		};
-		const auto f   = [&](size_t arg, uint32_t lane) { return F(a(arg, lane)); };
+		const auto f = [&](size_t arg, uint32_t lane) { return F(a(arg, lane)); };
 		if (m_tracking) {
 			Taint taint, decision;
-			for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
-				taint |= ArgTaint(inst.Arg(arg));
-				decision |= ArgDecision(inst.Arg(arg));
+			for (uint32_t arg = 0; arg < count; ++arg) {
+				taint |= CompiledArgTaint(cargs[arg]);
+				decision |= CompiledArgDecision(cargs[arg]);
 			}
-			if (op == Op::SelectU1 || op == Op::SelectU32 || op == Op::SelectF32 || op == Op::SelectF64) decision |= ArgTaint(inst.Arg(0));
+			if (ci.track_select != 0 && count > 0) decision |= CompiledArgTaint(cargs[0]);
 			m_taint[out]    = taint;
 			m_decision[out] = decision;
 		}
@@ -738,18 +1536,19 @@ private:
 			case Op::MakeImageAddress: return nullptr;
 			case Op::Identity:
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
-					for (uint32_t k = 0; k < 4; ++k) At(out, lane, k) = a(0, lane, k);
+					At(out, lane) = a(0, lane, 0);
+					if (m_vec4_slot[out] != NoSlot) {
+						for (uint32_t k = 1; k < 4; ++k) SetWord(out, lane, k, a(0, lane, k));
+					}
 				}
 				return nullptr;
 			case Op::ConditionRef: {
-				const auto kind = inst.Flags<CFG::BranchCondition>();
-				if (kind == CFG::BranchCondition::ScalarInstruction) {
+				if (ci.cond_mode == 0u) {
 					Map(out, [&](uint32_t lane) { return a(0, lane) & 1u; });
 					return nullptr;
 				}
-				const bool zero = kind == CFG::BranchCondition::ExecZero || kind == CFG::BranchCondition::VccZero ||
-				                  kind == CFG::BranchCondition::SccZero;
-				bool any = false, all = true;
+				const bool zero = ci.cond_mode == 2u;
+				bool       any = false, all = true;
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
 					const bool value = (a(0, lane) & 1u) != 0;
 					any              = any || value;
@@ -762,11 +1561,11 @@ private:
 			case Op::UndefU1:
 			case Op::UndefU32: Map(out, [](uint32_t) { return uint64_t {0}; }); return nullptr;
 			case Op::GetUserData:
-				Map(out, [&](uint32_t) { return uint64_t {UserData(static_cast<uint32_t>(inst.Arg(0).ScalarRegister()))}; });
+				Map(out, [&](uint32_t) { return uint64_t {UserData(ci.extra0)}; });
 				return nullptr;
 			case Op::GetBuiltin: {
-				const auto kind  = static_cast<StageInputKind>(inst.Arg(0).U32());
-				const auto index = inst.Arg(1).U32();
+				const auto kind  = static_cast<StageInputKind>(ci.extra0);
+				const auto index = ci.extra1;
 				Map(out, [&](uint32_t lane) -> uint64_t {
 					switch (kind) {
 						case StageInputKind::LocalInvocationId: return index == 0 ? lane % 8u : index == 1 ? lane / 8u : 0u;
@@ -816,7 +1615,7 @@ private:
 			case Op::GetBufferResource:
 			case Op::GetAddressResource:
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
-					for (uint32_t k = 0; k < 4; ++k) At(out, lane, k) = k < inst.NumArgs() ? a(k, lane) : 0u;
+					for (uint32_t k = 0; k < 4; ++k) SetWord(out, lane, k, k < count ? a(k, lane) : 0u);
 				}
 				return nullptr;
 			case Op::CompositeExtractU64: Map(out, [&](uint32_t lane) { return u32(a(0, lane) >> (a(1, lane) != 0 ? 32u : 0u)); }); return nullptr;
@@ -852,9 +1651,13 @@ private:
 			case Op::SelectU32:
 			case Op::SelectF32:
 			case Op::SelectF64:
-				for (uint32_t lane = 0; lane < m_wave; ++lane) {
-					const auto pick = (a(0, lane) & 1u) != 0 ? 1u : 2u;
-					for (uint32_t k = 0; k < 4; ++k) At(out, lane, k) = a(pick, lane, k);
+				if (m_vec4_slot[out] == NoSlot) {
+					Map(out, [&](uint32_t lane) { return a((a(0, lane) & 1u) != 0 ? 1u : 2u, lane); });
+				} else {
+					for (uint32_t lane = 0; lane < m_wave; ++lane) {
+						const auto pick = (a(0, lane) & 1u) != 0 ? 1u : 2u;
+						for (uint32_t k = 0; k < 4; ++k) SetWord(out, lane, k, a(pick, lane, k));
+					}
 				}
 				return nullptr;
 			case Op::IAdd32: Map(out, [&](uint32_t lane) { return u32(a(0, lane) + a(1, lane)); }); return nullptr;
@@ -994,21 +1797,25 @@ private:
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
 					if ((a(0, lane) & 1u) != 0) mask |= 1ull << lane;
 				}
+				const uint64_t lo = mask & 0xffffffffu;
+				const uint64_t hi = mask >> 32u;
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
-					At(out, lane, 0) = mask & 0xffffffffu;
-					At(out, lane, 1) = mask >> 32u;
-					At(out, lane, 2) = 0;
-					At(out, lane, 3) = 0;
+					SetWord(out, lane, 0, lo);
+					SetWord(out, lane, 1, hi);
+					SetWord(out, lane, 2, 0);
+					SetWord(out, lane, 3, 0);
 				}
 				return nullptr;
 			}
 			case Op::LiveMask: {
 				const uint64_t mask = m_wave == 64 ? ~0ull : (1ull << m_wave) - 1u;
+				const uint64_t lo   = mask & 0xffffffffu;
+				const uint64_t hi   = mask >> 32u;
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
-					At(out, lane, 0) = mask & 0xffffffffu;
-					At(out, lane, 1) = mask >> 32u;
-					At(out, lane, 2) = 0;
-					At(out, lane, 3) = 0;
+					SetWord(out, lane, 0, lo);
+					SetWord(out, lane, 1, hi);
+					SetWord(out, lane, 2, 0);
+					SetWord(out, lane, 3, 0);
 				}
 				return nullptr;
 			}
@@ -1048,15 +1855,23 @@ private:
 				return nullptr;
 			}
 			case Op::ReadConstBuffer: {
-				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
-				const auto* buffer = inst.Arg(0).Resolve().TryInstruction();
-				if (buffer == nullptr) return "a constant buffer read without resource";
+				const auto& memory = m_program.memory_info[ci.extra0];
+				if (cargs[0].slot == NoSlot) return "a constant buffer read without resource";
+				bool     has_prev  = false;
+				uint64_t prev_addr = 0;
+				uint32_t prev_val  = 0;
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
 					const auto raw_base = (a(0, lane, 0) & 0xffffffffu) | ((a(0, lane, 1) & 0xffffu) << 32u);
-					const auto base = memory.kind == ResourceKind::IndirectBuffer ? raw_base & ~uint64_t {3} : raw_base;
-					const auto address = base + (u32(a(1, lane)) & ~3u) +
-					                     (memory.offset & ~3u);
-					At(out, lane)      = Memory(address);
+					const auto base     = memory.kind == ResourceKind::IndirectBuffer ? raw_base & ~uint64_t {3} : raw_base;
+					const auto address  = (base + (u32(a(1, lane)) & ~3u) + (memory.offset & ~3u)) & ~uint64_t {3};
+					if (has_prev && address == prev_addr) {
+						At(out, lane) = prev_val;
+						continue;
+					}
+					prev_addr     = address;
+					prev_val      = Memory(address);
+					At(out, lane) = prev_val;
+					has_prev      = true;
 					if (m_tracking && m_walk) {
 						if (lane == 0) m_taint[out].reset();
 						m_taint[out] |= MemoryTaint(address);
@@ -1067,7 +1882,7 @@ private:
 			case Op::StoreAddressU32: {
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
 					if ((a(4, lane) & 1u) == 0) continue;
-					const auto [space, address] = Route(inst, lane, a);
+					const auto [space, address] = Route(ci, lane, a);
 					if (space == Space::Global && m_walk) return "the walk writes memory";
 					const auto value = static_cast<uint32_t>(a(3, lane));
 					if (space == Space::Private) m_scratch[(address & ~uint64_t {3}) << 6u | lane] = value;
@@ -1080,12 +1895,18 @@ private:
 			case Op::LoadBufferU32x2:
 			case Op::LoadBufferU32x3:
 			case Op::LoadBufferU32x4: {
-				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
-				const uint32_t count = op == Op::LoadBufferU32 ? 1u : op == Op::LoadBufferU32x2 ? 2u : op == Op::LoadBufferU32x3 ? 3u : 4u;
+				const auto&    memory  = m_program.memory_info[ci.extra0];
+				const uint32_t count_w = op == Op::LoadBufferU32 ? 1u : op == Op::LoadBufferU32x2 ? 2u : op == Op::LoadBufferU32x3 ? 3u : 4u;
 				if (m_walk && (memory.formatted || memory.typed)) return "a formatted buffer load in the walk";
+				bool                    has_prev  = false;
+				uint64_t                prev_addr = 0;
+				std::array<uint64_t, 4> prev_vals {};
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
 					if ((a(4, lane) & 1u) == 0) {
-						for (uint32_t k = 0; k < 4; ++k) At(out, lane, k) = 0;
+						At(out, lane) = 0;
+						if (count_w > 1u) {
+							for (uint32_t k = 1; k < 4; ++k) SetWord(out, lane, k, 0);
+						}
 						continue;
 					}
 					const auto w0 = a(0, lane, 0), w1 = a(0, lane, 1), w3 = a(0, lane, 3);
@@ -1093,10 +1914,23 @@ private:
 					const auto base    = (w0 & 0xffffffffu) | ((w1 & 0xffffu) << 32u);
 					const auto stride  = (w1 >> 16u) & 0x3fffu;
 					const auto address = base + (a(1, lane) & 0xffffffffu) * stride + (a(2, lane) & 0xffffffffu) + (a(3, lane) & 0xffffffffu) + memory.offset;
-					for (uint32_t k = 0; k < 4; ++k) At(out, lane, k) = k < count ? UnalignedDword(address + 4u * k) : 0u;
+					if (has_prev && address == prev_addr) {
+						At(out, lane) = prev_vals[0];
+						if (count_w > 1u) {
+							for (uint32_t k = 1; k < 4; ++k) SetWord(out, lane, k, prev_vals[k]);
+						}
+						continue;
+					}
+					for (uint32_t k = 0; k < count_w; ++k) prev_vals[k] = UnalignedDword(address + 4u * k);
+					At(out, lane) = prev_vals[0];
+					if (count_w > 1u) {
+						for (uint32_t k = 1; k < 4; ++k) SetWord(out, lane, k, k < count_w ? prev_vals[k] : 0u);
+					}
+					prev_addr = address;
+					has_prev  = true;
 					if (m_tracking && m_walk) {
 						if (lane == 0) m_taint[out].reset();
-						for (uint32_t k = 0; k < count; ++k) m_taint[out] |= UnalignedTaint(address + 4u * k);
+						for (uint32_t k = 0; k < count_w; ++k) m_taint[out] |= UnalignedTaint(address + 4u * k);
 					}
 				}
 				return nullptr;
@@ -1104,9 +1938,9 @@ private:
 			case Op::LoadAddressU32:
 			case Op::LoadAddressU16:
 			case Op::LoadAddressU8: {
-				const auto& kind = m_program.memory_info[inst.Flags<MemoryFlags>().index].kind;
-				const auto* handle = inst.Arg(0).Resolve().TryInstruction();
-				if ((handle != nullptr && handle->GetOpcode() == Op::GetScratchResource) || kind == ResourceKind::FlatLocal ||
+				const auto& memory = m_program.memory_info[ci.extra0];
+				const auto& kind = memory.kind;
+				if ((ci.extra_flags & 1u) != 0 || kind == ResourceKind::FlatLocal ||
 				    kind == ResourceKind::Scratch || kind == ResourceKind::Flat) {
 					bool local = true;
 					for (uint32_t lane = 0; lane < m_wave; ++lane) {
@@ -1114,18 +1948,18 @@ private:
 							At(out, lane) = 0;
 							continue;
 						}
-						const auto [space, address] = Route(inst, lane, a);
+						const auto [space, address] = Route(ci, lane, a);
 						if (space == Space::Global) {
 							local = false;
 							break;
 						}
 						uint64_t value = 0;
 						if (space == Space::Private) {
-							const auto at = m_scratch.find((address & ~uint64_t {3}) << 6u | lane);
-							value         = at != m_scratch.end() ? at->second : Hash(0x5c00000000000000ull + (address << 6u) + lane);
+							const auto* at = m_scratch.FindPtr((address & ~uint64_t {3}) << 6u | lane);
+							value          = at != nullptr ? *at : Hash(0x5c00000000000000ull + (address << 6u) + lane);
 						} else {
-							const auto at = m_shared.find(static_cast<uint32_t>(address & ~uint64_t {3}));
-							value         = at != m_shared.end() ? at->second : Hash(0x1d50000000000000ull + (address & 0xffffffffu));
+							const auto* at = m_shared.FindPtr(static_cast<uint32_t>(address & ~uint64_t {3}));
+							value          = at != nullptr ? *at : Hash(0x1d50000000000000ull + (address & 0xffffffffu));
 						}
 						value >>= (address & 3u) * 8u;
 						if (op == Op::LoadAddressU16) value &= 0xffffu;
@@ -1134,25 +1968,34 @@ private:
 					}
 					if (local) return nullptr;
 				}
-				bool cleared = false;
+				bool     cleared   = false;
+				bool     has_prev  = false;
+				uint64_t prev_addr = 0;
+				uint64_t prev_val  = 0;
+				const auto width   = op == Op::LoadAddressU8 ? 8u : op == Op::LoadAddressU16 ? 16u : 32u;
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
 					if ((a(3, lane) & 1u) == 0) {
 						At(out, lane) = 0;
 						continue;
 					}
-					const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
-					const bool  scalar = memory.kind == ResourceKind::ScalarAddress;
-					const auto  low = u32(a(1, lane));
-					const auto  base_low = memory.address_is_full ? low : u32(a(0, lane, 0));
-					const auto  base_high = memory.address_is_full ? u32(a(2, lane)) : u32(a(0, lane, 1));
-					const auto  base = uint64_t {scalar ? base_low & ~3u : base_low} | (uint64_t {base_high} << 32u);
-					const auto  dynamic = memory.address_is_full ? 0u : scalar ? low & ~3u : low;
-					const auto  offset = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(memory.offset)));
-					const auto  address = base + dynamic + (scalar ? offset & ~uint64_t {3} : offset);
-					const auto  width   = op == Op::LoadAddressU8 ? 8u : op == Op::LoadAddressU16 ? 16u : 32u;
-					auto        value   = static_cast<uint64_t>(UnalignedDword(address, width));
+					const bool scalar = memory.kind == ResourceKind::ScalarAddress;
+					const auto low = u32(a(1, lane));
+					const auto base_low = memory.address_is_full ? low : u32(a(0, lane, 0));
+					const auto base_high = memory.address_is_full ? u32(a(2, lane)) : u32(a(0, lane, 1));
+					const auto base = uint64_t {scalar ? base_low & ~3u : base_low} | (uint64_t {base_high} << 32u);
+					const auto dynamic = memory.address_is_full ? 0u : scalar ? low & ~3u : low;
+					const auto offset = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(memory.offset)));
+					const auto address = base + dynamic + (scalar ? offset & ~uint64_t {3} : offset);
+					if (has_prev && address == prev_addr) {
+						At(out, lane) = prev_val;
+						continue;
+					}
+					auto value = static_cast<uint64_t>(UnalignedDword(address, width));
 					if (op == Op::LoadAddressU16) value &= 0xffffu;
 					if (op == Op::LoadAddressU8) value &= 0xffu;
+					prev_addr     = address;
+					prev_val      = value;
+					has_prev      = true;
 					At(out, lane) = value;
 					if (m_tracking && m_walk) {
 						if (!cleared) m_taint[out].reset();
@@ -1162,31 +2005,42 @@ private:
 				}
 				return nullptr;
 			}
-			case Op::LoadDeviceAddressU32:
+			case Op::LoadDeviceAddressU32: {
+				bool     has_prev  = false;
+				uint64_t prev_addr = 0;
+				uint32_t prev_val  = 0;
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
 					if ((a(3, lane) & 1u) == 0) {
 						At(out, lane) = 0;
 						continue;
 					}
 					const auto address = (u32(a(0, lane)) | u32(a(1, lane)) << 32u) + u32(a(2, lane));
-					At(out, lane)      = UnalignedDword(address);
+					if (has_prev && address == prev_addr) {
+						At(out, lane) = prev_val;
+						continue;
+					}
+					prev_addr     = address;
+					prev_val      = UnalignedDword(address);
+					has_prev      = true;
+					At(out, lane) = prev_val;
 					if (m_tracking && m_walk) m_taint[out] |= UnalignedTaint(address);
 				}
 				return nullptr;
+			}
 			case Op::LoadSharedU32:
 			case Op::LoadSharedU32x2:
 			case Op::LoadSharedU32x3:
 			case Op::LoadSharedU32x4: {
-				const uint32_t count = op == Op::LoadSharedU32 ? 1u : op == Op::LoadSharedU32x2 ? 2u : op == Op::LoadSharedU32x3 ? 3u : 4u;
+				const uint32_t count_w = op == Op::LoadSharedU32 ? 1u : op == Op::LoadSharedU32x2 ? 2u : op == Op::LoadSharedU32x3 ? 3u : 4u;
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
 					const auto address = static_cast<uint32_t>(a(0, lane));
 					for (uint32_t k = 0; k < 4; ++k) {
-						if (k >= count || (a(1, lane) & 1u) == 0) {
-							At(out, lane, k) = 0;
+						if (k >= count_w || (a(1, lane) & 1u) == 0) {
+							SetWord(out, lane, k, 0);
 							continue;
 						}
-						const auto at    = m_shared.find(address + 4u * k);
-						At(out, lane, k) = at != m_shared.end() ? at->second : Hash(0x1d50000000000000ull + address + 4u * k);
+						const auto* at = m_shared.FindPtr(address + 4u * k);
+						SetWord(out, lane, k, at != nullptr ? *at : Hash(0x1d50000000000000ull + address + 4u * k));
 					}
 				}
 				return nullptr;
@@ -1195,69 +2049,70 @@ private:
 			case Op::WriteSharedU32x2:
 			case Op::WriteSharedU32x3:
 			case Op::WriteSharedU32x4: {
-				const uint32_t count = op == Op::WriteSharedU32 ? 1u : op == Op::WriteSharedU32x2 ? 2u : op == Op::WriteSharedU32x3 ? 3u : 4u;
+				const uint32_t count_w = op == Op::WriteSharedU32 ? 1u : op == Op::WriteSharedU32x2 ? 2u : op == Op::WriteSharedU32x3 ? 3u : 4u;
 				for (uint32_t lane = 0; lane < m_wave; ++lane) {
-					if ((a(count + 1u, lane) & 1u) == 0) continue;
+					if ((a(count_w + 1u, lane) & 1u) == 0) continue;
 					const auto address = static_cast<uint32_t>(a(0, lane));
-					for (uint32_t k = 0; k < count; ++k) m_shared[address + 4u * k] = static_cast<uint32_t>(a(1u + k, lane));
+					for (uint32_t k = 0; k < count_w; ++k) m_shared[address + 4u * k] = static_cast<uint32_t>(a(1u + k, lane));
 				}
 				return nullptr;
 			}
 			case Op::GetScratchResource:
-				for (uint32_t lane = 0; lane < m_wave; ++lane) {
-					for (uint32_t k = 0; k < 4; ++k) At(out, lane, k) = 0;
-				}
+				std::fill_n(&m_values[static_cast<size_t>(out) * m_wave], m_wave, 0u);
 				return nullptr;
-			case Op::BvhIntersect: return Intersect(inst);
+			case Op::BvhIntersect: return Intersect(ci, cargs);
 			default: break;
 		}
 		if (m_walk) {
 			return "an instruction the interpreter does not run";
 		}
-		if (TypeOf(op) == Type::Void) return nullptr;
+		if (ci.type == Type::Void) return nullptr;
 		const bool query = HostQuery(op);
 		for (uint32_t lane = 0; lane < m_wave; ++lane) {
-			for (uint32_t k = 0; k < 4; ++k) At(out, lane, k) = query ? 0u : Hash((static_cast<uint64_t>(out) << 20u) + k);
+			for (uint32_t k = 0; k < 4; ++k) SetWord(out, lane, k, query ? 0u : Hash((static_cast<uint64_t>(out) << 20u) + k));
 		}
 		return nullptr;
 	}
 
-	const char* Intersect(const Inst& inst) {
+	const char* Intersect(const CompiledInst& ci, const CompiledArg* cargs) {
+		const uint32_t out = ci.slot;
 		if (!m_walk) {
-			const auto out = m_slot.at(&inst);
-			const auto* ray = inst.Arg(1).Resolve().TryInstruction();
+			const CompiledArg* ray_arg0 = nullptr;
+			if (ci.extra1 != NoSlot) {
+				const auto& rci = m_compiled_insts[ci.extra1];
+				if (rci.num_args > 0) ray_arg0 = &m_compiled_args[rci.arg_begin];
+			}
 			for (uint32_t lane = 0; lane < m_wave; ++lane) {
-				const bool triangle = ray != nullptr && ray->GetOpcode() == Op::MakeImageAddress && (Read(ray->Arg(0), lane) & 7u) < 4u;
+				const bool triangle = ray_arg0 != nullptr && (ReadArg(*ray_arg0, lane) & 7u) < 4u;
 				const std::array<uint64_t, 4> missed = triangle ? std::array<uint64_t, 4> {InfBits, OneBits, Miss, 0u} : std::array<uint64_t, 4> {Miss, Miss, Miss, Miss};
-				for (uint32_t k = 0; k < 4; ++k) At(out, lane, k) = (Read(inst.Arg(2), lane) & 1u) != 0 ? missed[k] : 0u;
+				for (uint32_t k = 0; k < 4; ++k) SetWord(out, lane, k, (ReadArg(cargs[2], lane) & 1u) != 0 ? missed[k] : 0u);
 			}
 			return nullptr;
 		}
 		if (m_oracle == nullptr) return "an intersection outside the walk";
-		const auto* address = inst.Arg(1).Resolve().TryInstruction();
-		if (address == nullptr || address->GetOpcode() != Op::MakeImageAddress) return "an intersection without its ray";
-		const uint32_t words = inst.Flags<uint32_t>() & 0xffu;
+		if (ci.extra1 == NoSlot) return "an intersection without its ray";
+		const uint32_t words = ci.extra0;
 		if (words != 1u && words != 2u) return "an intersection with an unknown node width";
-		std::vector<Call> calls;
+		const CompiledArg* ray_args = &m_compiled_args[m_compiled_insts[ci.extra1].arg_begin];
+		m_calls.clear();
 		for (uint32_t lane = 0; lane < m_wave; ++lane) {
-			if ((Read(inst.Arg(2), lane) & 1u) == 0) continue;
+			if ((ReadArg(cargs[2], lane) & 1u) == 0) continue;
 			Call call;
 			call.lane = lane;
-			for (uint32_t k = 0; k < 4; ++k) call.descriptor[k] = static_cast<uint32_t>(Read(inst.Arg(0), lane, k));
+			for (uint32_t k = 0; k < 4; ++k) call.descriptor[k] = static_cast<uint32_t>(ReadArg(cargs[0], lane, k));
 			call.base   = ((static_cast<uint64_t>(call.descriptor[0]) | (static_cast<uint64_t>(call.descriptor[1] & 0xffu) << 32u)) << 8u);
-			call.node   = Read(address->Arg(0), lane) & 0xffffffffu;
-			if (words == 2u) call.node |= (Read(address->Arg(1), lane) & 0xffffffffu) << 32u;
-			call.extent = static_cast<uint32_t>(Read(address->Arg(words), lane));
-			calls.push_back(call);
+			call.node   = ReadArg(ray_args[0], lane) & 0xffffffffu;
+			if (words == 2u) call.node |= (ReadArg(ray_args[1], lane) & 0xffffffffu) << 32u;
+			call.extent = static_cast<uint32_t>(ReadArg(ray_args[words], lane));
+			m_calls.push_back(call);
 		}
-		std::vector<std::array<uint32_t, 4>> answers(calls.size());
-		if (!(*m_oracle)(inst, calls, answers)) return "the oracle refuses a call";
-		const auto out = m_slot.at(&inst);
+		m_answers.assign(m_calls.size(), std::array<uint32_t, 4> {});
+		if (!(*m_oracle)(*m_insts[out], m_calls, m_answers)) return "the oracle refuses a call";
 		for (uint32_t lane = 0; lane < m_wave; ++lane) {
-			for (uint32_t k = 0; k < 4; ++k) At(out, lane, k) = 0;
+			for (uint32_t k = 0; k < 4; ++k) SetWord(out, lane, k, 0);
 		}
-		for (size_t index = 0; index < calls.size(); ++index) {
-			for (uint32_t k = 0; k < 4; ++k) At(out, calls[index].lane, k) = answers[index][k];
+		for (size_t index = 0; index < m_calls.size(); ++index) {
+			for (uint32_t k = 0; k < 4; ++k) SetWord(out, m_calls[index].lane, k, m_answers[index][k]);
 		}
 		if (m_tracking) {
 			m_taint[out].reset();
@@ -1269,40 +2124,52 @@ private:
 
 	const Program&                             m_program;
 	uint32_t                                   m_wave;
-	std::unordered_map<const Block*, size_t>   m_block_index;
-	std::unordered_map<const Inst*, uint32_t>  m_slot;
+	FlatMap<const Block*, size_t>              m_block_index;
+	FlatMap<const Inst*, uint32_t>             m_slot;
 	std::vector<Inst*>                         m_insts;
 	std::vector<uint64_t>                      m_values;
+	std::vector<uint64_t>                      m_values_hi;
+	std::vector<uint32_t>                      m_vec4_slot;
 	std::vector<Taint>                         m_taint;
 	std::vector<Taint>                         m_decision;
 	Taint                                      m_control;
-	size_t                                     m_first  = 0;
-	size_t                                     m_last   = 0;
-	const Block*                               m_header = nullptr;
-	const Block*                               m_merge  = nullptr;
-	uint64_t                                   m_seed   = 0;
-	bool                                       m_walk   = false;
-	bool                                       m_tracking = false;
-	const Oracle*                              m_oracle = nullptr;
-	const std::unordered_map<uint64_t, uint32_t>* m_planted = nullptr;
-	const std::unordered_map<const Block*, const Block*>* m_forced = nullptr;
-	std::unordered_map<uint64_t, uint32_t>     m_written;
-	std::unordered_map<uint32_t, uint32_t>     m_shared;
-	std::unordered_map<uint64_t, uint32_t>     m_scratch;
-	std::unordered_map<uint32_t, uint32_t>     m_user;
-	std::unordered_set<uint64_t>               m_reads;
-	std::unordered_set<uint64_t>               m_planted_reads;
+	size_t                                     m_first     = 0;
+	size_t                                     m_last      = 0;
+	uint32_t                                   m_merge_idx = NoSlot;
+	const Block*                               m_header    = nullptr;
+	const Block*                               m_merge     = nullptr;
+	uint64_t                                   m_seed      = 0;
+	bool                                       m_walk      = false;
+	bool                                       m_tracking  = false;
+	const Oracle*                              m_oracle    = nullptr;
+	const FlatMap<uint64_t, uint32_t>*         m_planted   = nullptr;
+	const FlatMap<const Block*, const Block*>* m_forced    = nullptr;
+	FlatMap<uint64_t, uint32_t>                m_written;
+	FlatMap<uint32_t, uint32_t>                m_shared;
+	FlatMap<uint64_t, uint32_t>                m_scratch;
+	FlatMap<uint32_t, uint32_t>                m_user;
+	FlatSet<uint64_t>                          m_reads;
+	FlatSet<uint64_t>                          m_planted_reads;
 	std::vector<const Block*>                  m_visited;
 	std::vector<Ref>                           m_refs;
 	std::vector<uint64_t>                      m_staged;
-	std::unordered_map<uint32_t, uint32_t>     m_live_ids;
-	std::unordered_set<const Block*>           m_reaches;
+	std::vector<uint64_t>                      m_staged_hi;
+	std::vector<uint32_t>                      m_live_id_by_slot;
+	std::vector<std::pair<uint32_t, uint32_t>> m_live_id_list;
+	std::vector<uint8_t>                       m_reaches_flag;
 	std::vector<uint8_t>                       m_active;
-	std::vector<uint8_t>                       m_mask_half;
-	std::vector<uint8_t>                       m_varying;
-	std::vector<uint8_t>                       m_kept;
-	std::vector<uint8_t>                       m_refused;
-	std::vector<uint8_t>                       m_free;
+	std::vector<uint8_t>                       m_slot_flags;
+	std::vector<CompiledBlock>                 m_blocks;
+	std::vector<uint32_t>                      m_block_inst_slots;
+	std::vector<CompiledPhi>                   m_compiled_phis;
+	std::vector<CompiledPhiEdge>               m_compiled_phi_edges;
+	std::vector<CompiledInst>                  m_compiled_insts;
+	std::vector<CompiledArg>                   m_compiled_args;
+	std::vector<PhiRef>                        m_phi_buf;
+	std::vector<Taint>                         m_phi_taints;
+	std::vector<Taint>                         m_phi_decisions;
+	std::vector<Call>                          m_calls;
+	std::vector<std::array<uint32_t, 4>>       m_answers;
 	uint64_t                                   m_work = 0;
 	std::vector<std::pair<uint64_t, uint32_t>> m_records;
 	std::vector<uint64_t>                      m_lists;
@@ -1380,7 +2247,7 @@ struct World {
 	uint32_t                               root          = 0;
 	std::vector<Instance>                  instances;
 	std::vector<Triangle>                  triangles;
-	std::unordered_map<uint64_t, uint32_t> memory;
+	FlatMap<uint64_t, uint32_t>            memory;
 	std::vector<LaneScript>                lanes;
 
 	void Put(uint64_t address, uint32_t value) {
@@ -1492,7 +2359,7 @@ private:
 	const char* Search();
 	const char* Validate();
 	const char* Hoist(const Start& start);
-	Value       Peel(Value value, std::unordered_map<const Inst*, Value>& peeled, bool& failed);
+	Value       Peel(Value value, FlatMap<const Inst*, Value>& peeled, bool& failed);
 	const char* ForcedPath();
 
 	World    MakeWorld(const Start& start, Random& random) const;
@@ -1805,6 +2672,7 @@ uint32_t Analysis::AddTriangle(World& world, Random& random, uint32_t instance, 
 }
 
 void Analysis::PlantWorld(World& world) const {
+	world.memory.Reserve(world.instances.size() * m_layout.Words() + world.triangles.size() * 2u);
 	for (const auto& instance: world.instances) {
 		for (uint32_t k = 0; k < m_layout.Words(); ++k) world.Put(instance.record + 4u * k, instance.words[k]);
 	}
@@ -1819,12 +2687,16 @@ void Analysis::PlantWorld(World& world) const {
 bool Analysis::Answer(World& world, std::span<const Machine::Call> calls, std::span<std::array<uint32_t, 4>> answers) const {
 	const auto first = world.header + ((static_cast<uint64_t>(world.root) >> 3u) << 6u);
 	const auto again = first + 64u;
-	std::vector<size_t> top;
+	std::vector<size_t>  top;
+	std::vector<uint8_t> is_top(calls.size(), 0u);
 	for (size_t index = 0; index < calls.size(); ++index) {
 		const auto& call    = calls[index];
 		const auto  address = call.base + ((call.node >> 3u) << 6u);
 		const auto  kind    = call.node & 7u;
-		if ((kind == 4u || kind == 5u) && (address == first || address == again)) top.push_back(index);
+		if ((kind == 4u || kind == 5u) && (address == first || address == again)) {
+			top.push_back(index);
+			is_top[index] = 1u;
+		}
 	}
 	const auto key_less = [&](uint32_t a, uint32_t b) {
 		const auto la = world.Leaf(a), lb = world.Leaf(b);
@@ -1879,7 +2751,7 @@ bool Analysis::Answer(World& world, std::span<const Machine::Call> calls, std::s
 		}
 	}
 	for (size_t index = 0; index < calls.size(); ++index) {
-		if (std::ranges::find(top, index) != top.end()) continue;
+		if (is_top[index] != 0) continue;
 		const auto& call = calls[index];
 		auto&       lane = world.lanes[call.lane];
 		if ((call.node & 7u) > 5u) {
@@ -1955,9 +2827,11 @@ const char* Analysis::Play(const Start& start, World world, std::vector<std::vec
 	for (const auto& triangle: world.triangles) lists.push_back(world.instances[triangle.instance].blas + (static_cast<uint64_t>(triangle.entry >> 3u) << 3u));
 	m_machine.SetRecords(std::move(records));
 	m_machine.SetLists(std::move(lists));
-	for (const auto& [address, value]: world.memory) {
-		if (m_machine.PreReads().contains(address)) return "the prologue reads the planted world";
-	}
+	bool pre_read = false;
+	world.memory.ForEach([&](uint64_t address, uint32_t) {
+		if (m_machine.PreReads().Contains(address)) pre_read = true;
+	});
+	if (pre_read) return "the prologue reads the planted world";
 	std::vector<std::pair<std::pair<uint32_t, uint32_t>, uint64_t>> saved;
 	for (const auto& [live, values]: overrides) {
 		for (uint32_t lane = 0; lane < values.size(); ++lane) {
@@ -2527,15 +3401,15 @@ const char* Analysis::Hoist(const Start& start) {
 	for (const auto& other: m_starts) {
 		if (other.path != start.path) return "the first round of the walk takes another path in another world";
 	}
-	std::unordered_set<const Block*> seen;
+	FlatSet<const Block*> seen;
 	for (const auto* block: start.path) {
-		if (!seen.insert(block).second) return "the first round of the walk loops before its first intersection";
+		if (!seen.Insert(block)) return "the first round of the walk loops before its first intersection";
 	}
-	std::unordered_set<const Inst*> visited;
-	std::function<bool(Value)>      peelable = [&](Value value) {
+	FlatSet<const Inst*>       visited;
+	std::function<bool(Value)> peelable = [&](Value value) {
 		value            = value.Resolve();
 		const auto* inst = value.TryInstruction();
-		if (inst == nullptr || !m_machine.Inside(inst->Parent()) || !visited.insert(inst).second) return true;
+		if (inst == nullptr || !m_machine.Inside(inst->Parent()) || !visited.Insert(inst)) return true;
 		const auto op = inst->GetOpcode();
 		if (op == Op::Phi) {
 			const auto where = std::ranges::find(start.path, inst->Parent());
@@ -2564,11 +3438,11 @@ const char* Analysis::Hoist(const Start& start) {
 	return nullptr;
 }
 
-Value Analysis::Peel(Value value, std::unordered_map<const Inst*, Value>& peeled, bool& failed) {
+Value Analysis::Peel(Value value, FlatMap<const Inst*, Value>& peeled, bool& failed) {
 	value = value.Resolve();
 	auto* inst = value.TryInstruction();
 	if (inst == nullptr || !m_machine.Inside(inst->Parent())) return value;
-	if (const auto at = peeled.find(inst); at != peeled.end()) return at->second;
+	if (const auto* at = peeled.FindPtr(inst); at != nullptr) return *at;
 	const auto& path = m_starts.front().path;
 	const auto  op   = inst->GetOpcode();
 	Value       result;
@@ -2609,14 +3483,14 @@ Value Analysis::Peel(Value value, std::unordered_map<const Inst*, Value>& peeled
 		}
 		result = Value(&copy);
 	}
-	peeled.emplace(inst, result);
+	peeled.Emplace(inst, result);
 	return result;
 }
 
 const char* Analysis::ForcedPath() {
 	const auto* merge = m_machine.Merge();
-	std::unordered_map<const Block*, const Block*> parent;
-	std::vector<const Block*> queue {m_header};
+	FlatMap<const Block*, const Block*> parent;
+	std::vector<const Block*>           queue {m_header};
 	parent[m_header] = nullptr;
 	const auto clean = [&](const Block* block) {
 		for (const auto& inst: *block) {
@@ -2634,16 +3508,20 @@ const char* Analysis::ForcedPath() {
 				last = block;
 				break;
 			}
-			if (!m_machine.Inside(next) || parent.contains(next) || next == m_header) continue;
+			if (!m_machine.Inside(next) || parent.Contains(next) || next == m_header) continue;
 			parent[next] = block;
 			queue.push_back(next);
 		}
 	}
 	if (last == nullptr) return "no path leaves the walk without an intersection";
 	std::vector<const Block*> path;
-	for (const auto* block = last; block != nullptr; block = parent[block]) path.push_back(block);
+	for (const auto* block = last; block != nullptr;) {
+		path.push_back(block);
+		const auto* p = parent.FindPtr(block);
+		block         = p != nullptr ? *p : nullptr;
+	}
 	std::ranges::reverse(path);
-	std::unordered_map<const Block*, const Block*> forced;
+	FlatMap<const Block*, const Block*> forced;
 	for (size_t at = 0; at < path.size(); ++at) {
 		const auto* block = path[at];
 		const auto* next  = at + 1 < path.size() ? path[at + 1] : merge;
@@ -2766,7 +3644,7 @@ void Analysis::Emit(uint32_t site) {
 		const uint32_t                         words      = start.inst->Flags<uint32_t>() & 0xffu;
 		const auto*                            ray        = start.inst->Arg(1).Resolve().TryInstruction();
 		const auto*                            descriptor = start.inst->Arg(0).Resolve().TryInstruction();
-		std::unordered_map<const Inst*, Value> peeled;
+		FlatMap<const Inst*, Value>            peeled;
 		bool                                   failed = false;
 		for (uint32_t index = 0; index < 6; ++index) m_ray[index] = Peel(ray->Arg(words + 1u + index), peeled, failed);
 		m_extent        = Peel(ray->Arg(words), peeled, failed);

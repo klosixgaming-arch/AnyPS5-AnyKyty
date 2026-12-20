@@ -208,9 +208,13 @@ bool SpecializationFail(std::string_view message) {
 		hash ^= static_cast<uint8_t>(ch);
 		hash *= 1099511628211ull;
 	}
-	static thread_local std::array<uint64_t, 64> recent {};
-	static thread_local uint32_t                 recent_next = 0;
-	for (const uint64_t seen: recent) {
+	struct RecentFailures {
+		std::array<uint64_t, 64> hashes {};
+		uint32_t                 next = 0;
+	};
+	static thread_local std::unique_ptr<RecentFailures> recent;
+	if (!recent) recent = std::make_unique<RecentFailures>();
+	for (const uint64_t seen: recent->hashes) {
 		if (seen == hash) return false;
 	}
 	static std::mutex                   mutex;
@@ -218,14 +222,14 @@ bool SpecializationFail(std::string_view message) {
 	{
 		std::lock_guard lock(mutex);
 		if (reported.contains(hash)) {
-			recent[recent_next++ & 63u] = hash;
+			recent->hashes[recent->next++ & 63u] = hash;
 			return false;
 		}
 		if (reported.size() < 4096u) {
 			reported.insert(hash);
 		}
 	}
-	recent[recent_next++ & 63u] = hash;
+	recent->hashes[recent->next++ & 63u] = hash;
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;
@@ -451,7 +455,12 @@ bool TableInGuestMemory(uint64_t base, uint64_t size, const SrtRuntime& runtime)
 }
 
 bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferResource& resource,
-                             bool selected_store, uint32_t read_components) {
+                             bool selected_store, uint32_t read_components, bool unproven_key) {
+	const auto unusable = [&](std::string_view message) {
+		if (!unproven_key) return SpecializationFail(message);
+		value.dwords.fill(0u);
+		return true;
+	};
 	ShaderBufferResource descriptor;
 	if (!DecodeBufferDescriptor(value, descriptor)) return false;
 	const bool formatted_read = resource.formatted && resource.read && !resource.written;
@@ -467,6 +476,7 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 	const bool byte_indexed = indexed && descriptor.Stride() == 1u && descriptor.OutOfBounds() == 3u;
 	if (descriptor.SwizzleEnabled() || descriptor.AddTid() ||
 	    (descriptor.OutOfBounds() != (indexed ? 0u : 3u) && !byte_indexed)) {
+		if (unproven_key) return unusable({});
 		return SpecializationFail(fmt::format(
 		    "indirect buffers require exact linear index or byte bounds: "
 		    "descriptor={:08x},{:08x},{:08x},{:08x} swizzle={} add_tid={} oob={} "
@@ -478,15 +488,17 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 	if (resource.formatted) {
 		const auto format = Format::GetFormatInfo(descriptor.Format());
 		if (!indexed || format.type == Format::ComponentType::Unknown)
-			return SpecializationFail("indirect formatted buffers require a supported indexed format");
+			return unusable("indirect formatted buffers require a supported indexed format");
 		for (uint32_t component = 0; formatted_read && component < 4u; component++) {
 			if ((read_components & (1u << component)) != 0u &&
 			    Format::ResolveFormattedSource(format, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
-			        Format::FormattedSourceKind::Invalid)
+			        Format::FormattedSourceKind::Invalid) {
+				if (unproven_key) return unusable({});
 				return SpecializationFail(fmt::format(
 				    "indirect formatted buffer descriptor has a reserved dst_sel: "
 				    "descriptor={:08x},{:08x},{:08x},{:08x} component={}",
 				    value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3], component));
+			}
 		}
 		if (!formatted_read) {
 			const bool scalar = resource.max_byte_extent == 4u &&
@@ -499,7 +511,7 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 			    : swizzle == DstSel(4, 0, 0, 0) || (selected_store && swizzle == DstSel(4, 0, 0, 1));
 			if ((!scalar && !rgba16) || descriptor.Stride() != format.byte_size ||
 			    !identity)
-				return SpecializationFail("indirect formatted stores require tight identity SInt8, UInt32 or RGBA16Float records");
+				return unusable("indirect formatted stores require tight identity SInt8, UInt32 or RGBA16Float records");
 		}
 		if (formatted_read &&
 		    (descriptor.Base48() == 0u || descriptor.Stride() == 0u || descriptor.NumRecords() == 0u)) {
@@ -511,10 +523,10 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		if ((!byte_indexed && (descriptor.Stride() < format.byte_size ||
 		                       (descriptor.Stride() & (alignment - 1u)) != 0u)) ||
 		    (descriptor.Base48() & (alignment - 1u)) != 0u)
-			return SpecializationFail("indirect formatted buffers require aligned full-format records");
+			return unusable("indirect formatted buffers require aligned full-format records");
 	} else if ((!indexed && descriptor.Stride() != 1u) ||
 	           (indexed && resource.max_byte_extent != 1u && descriptor.Stride() != 4u)) {
-		return SpecializationFail("indirect buffer stores require exact linear DWORD or byte bounds");
+		return unusable("indirect buffer stores require exact linear DWORD or byte bounds");
 	}
 	return true;
 }
@@ -962,7 +974,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				    !ReadScalarTable(element_base, element_size, offset, runtime,
 				                     std::span(candidate.dwords).first(read_dwords)))
 					return read_failed("record descriptor read", 0u, element, element_base, offset, descriptor_bytes);
-				if (!normalize(candidate)) return normalization_failed(offset, element, pointer.element_stride, "element");
+				if (!normalize(candidate, false)) return normalization_failed(offset, element, pointer.element_stride, "element");
 				if (heap_list) {
 					heap_blocks.push_back(blocks.size());
 					heap_values.push_back(candidate);
@@ -1215,7 +1227,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 							auto& candidate = values[word * child_count + child];
 							if (!ReadScalarTable(pointer_base, UINT64_MAX, uint64_t {child} * pointer->stride + pointer->offset,
 							                     runtime, std::span(candidate.dwords).first(read_dwords)) ||
-							    !normalize(candidate)) {
+							    !normalize(candidate, false)) {
 								read = false;
 								break;
 							}
@@ -1279,7 +1291,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						            std::min<size_t>(read_dwords, heap_words.size() - table_word),
 						            candidate.dwords.begin());
 					}
-					if (!normalize(candidate))
+					if (!normalize(candidate, !indirect.table_maximum && indirect.key_count.IsEmpty()))
 						return normalization_failed(table_offset, word, step,
 						                            indirect.table_maximum ? "key" : "probe");
 					const auto ordinal = intern_candidate(candidate);
@@ -1399,7 +1411,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		} else if (!WalkedDescriptor(program, sources[entry], candidate)) {
 			return false;
 		}
-		if (!normalize(candidate))
+		if (!normalize(candidate, false))
 			return normalization_failed(table_offset, key, indirect.table_stride, "key");
 		uint32_t ordinal = 0;
 		if (entry == 0 && !byte_keys) {
@@ -2828,11 +2840,13 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	FindBufferSpecializationUses(program, plan);
 
 	PtrMap<const Inst*, Inst*> cloned;
+	PtrMap<const Inst*, Value> forwarded;
 	struct ValueCloner {
 		const Program&              program;
 		ResourcePlan&               plan;
 		RuntimeValueValidator&      validator;
 		PtrMap<const Inst*, Inst*>& cloned;
+		PtrMap<const Inst*, Value>& forwarded;
 
 		Value operator()(Value value) const {
 			value              = value.Resolve();
@@ -2847,17 +2861,24 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 				        slot.U32() >= program.srt_reads.size());
 				return (*this)(program.srt_reads[slot.U32()].value);
 			}
+			if (const auto* found = cloned.Find(source); found != nullptr) {
+				return Value(*found);
+			}
+			if (const auto* found = forwarded.Find(source); found != nullptr) {
+				return *found;
+			}
 			if (op == ValueOpcode::ReadFirstLane && validator.Validate(source->Arg(0))) {
-				return (*this)(source->Arg(0));
+				const auto target = (*this)(source->Arg(0));
+				forwarded.Insert(source, target);
+				return target;
 			}
 			if (op == ValueOpcode::Phi) {
 				const auto invariant = ResolveInvariantPhi(program, value);
 				if (!invariant.IsEmpty() && invariant != value) {
-					return (*this)(invariant);
+					const auto target = (*this)(invariant);
+					forwarded.Insert(source, target);
+					return target;
 				}
-			}
-			if (const auto* found = cloned.Find(source); found != nullptr) {
-				return Value(*found);
 			}
 			if (op == ValueOpcode::LoadBufferU32) plan.capture_specialization_reads = true;
 			auto& target = plan.value_storage.emplace_back(op, source->Flags<uint64_t>());
@@ -2878,7 +2899,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			return Value(&target);
 		}
 	};
-	const ValueCloner Clone {program, plan, validator, cloned};
+	const ValueCloner Clone {program, plan, validator, cloned, forwarded};
 
 	bool capture_indirect_reads = false;
 	plan.descriptor_sources.reserve(program.descriptor_sources.size());
@@ -3347,7 +3368,7 @@ static bool FillComputeHeapImage(const ResourcePlan& program, uint32_t index, ui
 	const bool  bounded   = IsBoundedDescriptorTable(program, indirect);
 	const bool  done      = MaterializeIndirectDescriptor(
         program, image.source, index, 8u, 8u, runtime, snapshot, snapshot.images, specialization.images,
-        [&](DescriptorValue& value) {
+        [&](DescriptorValue& value, bool) {
             if (bounded ? BoundedTableDropsImage(image, value)
                         : NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128))
                 value.dwords.fill(0u);
@@ -4384,9 +4405,10 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 					if (!MaterializeIndirectDescriptor(
 					        program, base.source, i, 4u, 4u, observed, snapshot,
 					        snapshot.buffers, specialization.buffers,
-					        [&](DescriptorValue& value) {
+					        [&](DescriptorValue& value, bool unproven_key) {
 						        return NormalizeIndirectBuffer(
-						            value, indirect.indexed, base, selected_store, FormattedReadComponents(program, i));
+						            value, indirect.indexed, base, selected_store, FormattedReadComponents(program, i),
+						            unproven_key);
 					        }))
 						return resource_failed("buffer", i, base.source, snapshot.buffers.size());
 				}
@@ -4413,6 +4435,9 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 		}
 		if (stride != 0u && descriptor.OutOfBounds() == 0u) packed_stride |= StructuredBufferBounds;
 		if (descriptor.OutOfBounds() == 3u) packed_stride |= ExactBufferBounds;
+		if (descriptor.ChecksIndex() && descriptor.GetSize() <= BufferResource::MaxIndexCheckedSize) {
+			packed_stride |= BufferResource::IndexCheckBit;
+		}
 		auto& buffer         = specialization.buffers[i];
 		buffer.packed_stride = packed_stride;
 		buffer.descriptor_format =
@@ -4544,7 +4569,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			const auto mapping_words = snapshot.flattened_srt.size();
 			if (!MaterializeIndirectDescriptor(
 			        program, image.source, i, 8u, image.r128 ? 4u : 8u, observed, snapshot, snapshot.images,
-			        specialization.images, [&](DescriptorValue& value) {
+			        specialization.images, [&](DescriptorValue& value, bool) {
 				        if ((bounded_table ? BoundedTableDropsImage(image, value)
 				                           : NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128)) ||
 				            (image.sample_access_only && !image.depth_compare &&
@@ -4608,7 +4633,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				} else if (!MaterializeIndirectDescriptor(
 				        program, source, i, 4u, 4u, observed, snapshot, snapshot.samplers,
 				        specialization.samplers,
-				        [](DescriptorValue&) { return true; }, fixed.keys, fixed.children)) {
+				        [](DescriptorValue&, bool) { return true; }, fixed.keys, fixed.children)) {
 					tls.generic_sampler_failure = fixed_layout != nullptr && !tls.fixed_form_overflow;
 					if (fixed.keys != 0u) return false;
 					tls.indirect_sampler_failure = true;
@@ -4766,7 +4791,8 @@ static bool ReadFallbackBufferFormat(const ResourcePlan& plan, const ResourceSna
 #if defined(ANYPS5_KYTY)
 static bool RecordedPopulatedBuffer(const ResourcePlan& plan, uint32_t index, ResourceSpecialization::Buffer& form) {
 	constexpr uint32_t recorded =
-	    BufferStrideMask | (1u << 14u) | (3u << 16u) | (1u << 20u) | StructuredBufferBounds | ExactBufferBounds;
+	    BufferStrideMask | (1u << 14u) | (3u << 16u) | (1u << 20u) | StructuredBufferBounds | ExactBufferBounds |
+	    BufferResource::IndexCheckBit;
 	if (!DirectBufferSlot(plan, index, form) || form.zero_stride_oob || form.scalar_empty ||
 	    (form.packed_stride & ~recorded) != 0u) {
 		return false;
@@ -5415,6 +5441,9 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
 		}
 		if (stride != 0u && descriptor.OutOfBounds() == 0u) packed_stride |= StructuredBufferBounds;
 		if (descriptor.OutOfBounds() == 3u) packed_stride |= ExactBufferBounds;
+		if (descriptor.ChecksIndex() && descriptor.GetSize() <= BufferResource::MaxIndexCheckedSize) {
+			packed_stride |= BufferResource::IndexCheckBit;
+		}
 		auto& buffer              = specialization.buffers[i];
 		buffer.packed_stride      = packed_stride;
 		buffer.descriptor_format  = base.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid;
@@ -6283,7 +6312,8 @@ bool CompatibleComputeBuffer(const ResourcePlan& plan, uint32_t index, ResourceS
 		return snapshot && ReadFallbackBufferFormat(plan, *snapshot, index, live) && live == served;
 	}
 	if (HasRuntimeStride(served.packed_stride) && ReadsStrideAtRunTime(plan, index, live)) {
-		constexpr uint32_t runtime = BufferStrideMask | StructuredBufferBounds | ExactBufferBounds;
+		constexpr uint32_t runtime = BufferStrideMask | StructuredBufferBounds | ExactBufferBounds |
+		                             BufferResource::IndexCheckBit;
 		live.packed_stride = (live.packed_stride & ~runtime) | (served.packed_stride & runtime);
 	}
 	if (live == served) return true;

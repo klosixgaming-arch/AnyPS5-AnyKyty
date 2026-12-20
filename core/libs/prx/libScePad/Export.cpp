@@ -91,10 +91,6 @@ bool OpenHandle(int handle) {
     return (port >= 0 && g_opened[port]) || SpecialHandle(handle);
 }
 
-std::int32_t ControllerTypeOf(int handle) {
-    return SpecialHandle(handle) ? PAD_CONTROLLER_TYPE_UNKNOWN : PAD_CONTROLLER_TYPE_DUAL_SENSE;
-}
-
 constexpr std::size_t PAD_LEONARDO_UNIQUE_DATA_SIZE = 0x18;
 constexpr std::uint32_t PAD_HISTORY_BUFFER_SIZE = 0x960;
 constexpr std::int32_t PAD_OPEN_EXT2_PARAM_SIZE = 0x10;
@@ -315,8 +311,8 @@ int APS5_VABI scePadGetExtControllerInformation(int handle, void* info) {
 }
 
 int APS5_VABI scePadSetProcessPrivilege(int privilege) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ (void)privilege;
+ return PAD_OK;
 }
 
 int APS5_VABI scePadSetParticularMode(bool mode) {
@@ -628,11 +624,8 @@ int APS5_VABI scePadVrControllerRead(std::int32_t handle, PadVrControllerData* d
 }
 
 int APS5_VABI scePadVrControllerGetTriggerEffectState(std::int32_t leftHandle, std::int32_t rightHandle, PadTriggerEffectStateInformation* states) {
- (void)leftHandle;
- (void)rightHandle;
- (void)states;
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ if (states == nullptr) return PAD_ERROR_INVALID_ARG;
+ return VrControllerHandleStatus();
 }
 
 int APS5_VABI scePadVrControllerReadState(int handle, PadVrControllerData* state) {
@@ -685,11 +678,8 @@ int APS5_VABI scePadUnknown_n3kSX62fgNo() {
 }
 
 int APS5_VABI scePadVrControllerGetTriggerEffectStates(std::int32_t leftHandle, std::int32_t rightHandle, PadTriggerEffectStateInformation* states) {
-    (void)leftHandle;
-    (void)rightHandle;
-    (void)states;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (states == nullptr) return PAD_ERROR_INVALID_ARG;
+    return VrControllerHandleStatus();
 }
 
 int APS5_VABI scePadGetAccessibilityControllerState(int handle, std::uint32_t* state) {
@@ -931,7 +921,7 @@ int APS5_VABI scePadGetControllerType(std::int32_t handle, std::int32_t* type) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (type == nullptr) return PAD_ERROR_INVALID_ARG;
     if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
-    const std::int32_t controllerType = ControllerTypeOf(handle);
+    const std::int32_t controllerType = SpecialHandle(handle) ? PAD_CONTROLLER_TYPE_UNKNOWN : PAD_CONTROLLER_TYPE_DUAL_SENSE;
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(type, &controllerType, sizeof(controllerType));
     errno = savedErrno;
@@ -1338,7 +1328,8 @@ bool APS5_VABI scePadIsValidHandle(std::int32_t handle, std::int32_t portType) {
 }
 
 bool APS5_VABI scePadIsDS4Connected(std::int32_t handle) {
-    return KnownHandle(handle) && ControllerTypeOf(handle) == PAD_CONTROLLER_TYPE_DUAL_SHOCK_4;
+    (void)handle;
+    return false;
 }
 
 bool APS5_VABI scePadIsBlasterConnected(std::int32_t handle) {

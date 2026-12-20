@@ -110,8 +110,14 @@ private:
 
 enum class RuntimeValueType { Any, Integer, ImmutableInteger };
 
+struct HostLoad {
+	const Inst*        load = nullptr;
+	std::vector<Value> lane_masks;
+};
+
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value,
-                          RuntimeValueType type = RuntimeValueType::Any);
+                          RuntimeValueType       type       = RuntimeValueType::Any,
+                          std::vector<HostLoad>* host_loads = nullptr);
 class RuntimeValueValidator {
 public:
 	explicit RuntimeValueValidator(const ResourcePlan& program);

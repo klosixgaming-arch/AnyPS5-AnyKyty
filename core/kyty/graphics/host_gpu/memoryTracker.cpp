@@ -16,7 +16,6 @@ MemoryTracker::MemoryTracker(PageManager& page_manager): m_page_manager(page_man
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
 	TrackerTrace::Call trace(TrackerTrace::Op::TrackerCreate, reinterpret_cast<uintptr_t>(this));
 #endif
-	m_regions = std::make_unique<std::atomic<RegionManager*>[]>(REGION_COUNT);
 }
 
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
@@ -85,15 +84,24 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	auto  manager = std::make_unique<RegionManager>(m_page_manager, index * TRACKER_REGION_SIZE);
 	auto* ptr     = manager.get();
 	m_region_storage.push_back(std::move(manager));
-	m_regions[index].store(ptr, std::memory_order_release);
+	m_regions.Store(index, ptr, std::memory_order_release);
 	return ptr;
 }
 
 bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	TrackerTrace::Call trace(TrackerTrace::Op::IsRegionCpuModified, vaddr, size);
 	ValidateRange(vaddr, size);
-	const auto last = (vaddr + size - 1) / TRACKER_REGION_SIZE;
-	for (auto index = vaddr / TRACKER_REGION_SIZE; index <= last; index++) {
+	const auto first = vaddr / TRACKER_REGION_SIZE;
+	const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+	if (first == last) [[likely]] {
+		const auto* manager = m_regions[first].load(std::memory_order_acquire);
+		const bool  result =
+		    manager == nullptr ||
+		    manager->IsModifiedUnlocked<DirtySource::Cpu>(vaddr % TRACKER_REGION_SIZE, size);
+		trace.Result(result);
+		return result;
+	}
+	for (auto index = first; index <= last; index++) {
 		const auto* manager = m_regions[index].load(std::memory_order_acquire);
 		if (manager == nullptr) {
 			trace.Result(true);
@@ -112,16 +120,45 @@ bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 
 bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 	TrackerTrace::Call trace(TrackerTrace::Op::IsRegionGpuModified, vaddr, size);
-	if (!MayBeGpuModified(vaddr, size)) {
-		ValidateRange(vaddr, size);
-		trace.Result(false);
-		return false;
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+	if (trace.Active()) [[unlikely]] {
+		if (!MayBeGpuModified(vaddr, size)) {
+			ValidateRange(vaddr, size);
+			trace.Result(false);
+			return false;
+		}
+		const bool result = Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			return manager->IsModifiedUnlocked<DirtySource::Gpu>(offset, bytes);
+		});
+		trace.Result(result);
+		return result;
 	}
-	const bool result = Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-		return manager->IsModifiedUnlocked<DirtySource::Gpu>(offset, bytes);
-	});
-	trace.Result(result);
-	return result;
+#endif
+	ValidateRange(vaddr, size);
+	const auto first = vaddr / TRACKER_REGION_SIZE;
+	const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+	if (first == last) [[likely]] {
+		const auto* manager = m_regions[first].load(std::memory_order_acquire);
+		const bool  result =
+		    manager != nullptr &&
+		    manager->IsModifiedUnlocked<DirtySource::Gpu>(vaddr % TRACKER_REGION_SIZE, size);
+		trace.Result(result);
+		return result;
+	}
+	for (auto index = first; index <= last; index++) {
+		const auto* manager = m_regions[index].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			continue;
+		}
+		const auto begin = std::max(vaddr, index * TRACKER_REGION_SIZE);
+		const auto end   = std::min(vaddr + size, (index + 1) * TRACKER_REGION_SIZE);
+		if (manager->IsModifiedUnlocked<DirtySource::Gpu>(begin - index * TRACKER_REGION_SIZE, end - begin)) {
+			trace.Result(true);
+			return true;
+		}
+	}
+	trace.Result(false);
+	return false;
 }
 
 void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
