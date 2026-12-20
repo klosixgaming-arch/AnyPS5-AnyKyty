@@ -74,7 +74,7 @@ bool ThrowsRuntimeError(Fn&& fn) {
     return false;
 }
 
-}
+} // namespace
 
 int main() {
     std::uint32_t context = 0;

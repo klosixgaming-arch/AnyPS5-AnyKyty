@@ -318,8 +318,9 @@ void TestGuardPageBoundaries() {
     auto* partialTextWrite = reinterpret_cast<char*>(guard.Tail(8));
     std::memset(partialTextWrite, 'z', 8);
 
+    GuardBuffer textGuard;
     const char prefix[] = "2024-02-29T12:34";
-    auto* unterminatedText = reinterpret_cast<char*>(guard.Tail(sizeof(prefix) - 1));
+    auto* unterminatedText = reinterpret_cast<char*>(textGuard.Tail(sizeof(prefix) - 1));
     std::memcpy(unterminatedText, prefix, sizeof(prefix) - 1);
 
     RtcTick outTick{555};
@@ -384,10 +385,10 @@ void TestGuardPageBoundaries() {
 
     outTick.tick = 555;
     CHECK(sceRtcParseRFC3339(&outTick, unterminatedText) == kErrInvalidPointer);
-    CHECK(sceRtcParseRFC3339(&outTick, reinterpret_cast<const char*>(guard.GuardStart())) == kErrInvalidPointer);
+    CHECK(sceRtcParseRFC3339(&outTick, reinterpret_cast<const char*>(textGuard.GuardStart())) == kErrInvalidPointer);
     CHECK(sceRtcParseRFC3339(partialTickWrite, "2024-02-29T12:34:56Z") == kErrInvalidPointer);
     CHECK(sceRtcParseDateTime(&outTick, unterminatedText) == kErrInvalidPointer);
-    CHECK(sceRtcParseDateTime(&outTick, reinterpret_cast<const char*>(guard.GuardStart())) == kErrInvalidPointer);
+    CHECK(sceRtcParseDateTime(&outTick, reinterpret_cast<const char*>(textGuard.GuardStart())) == kErrInvalidPointer);
     CHECK(sceRtcParseDateTime(partialTickWrite, "Thu, 29 Feb 2024 12:34:56 +0000") == kErrInvalidPointer);
     CHECK(outTick.tick == 555);
 
