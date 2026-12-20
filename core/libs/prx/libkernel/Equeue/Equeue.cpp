@@ -97,7 +97,11 @@ KernelEqueuePrivate::~KernelEqueuePrivate() {
 }
 
 uint64_t KernelEqueuePrivate::MonotonicNs() {
-    return TimedWait::GuestNanos();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count()
+    );
 }
 
 void KernelEqueuePrivate::Close() {
@@ -260,7 +264,7 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
     WaitSet wait;
     GatherInterests(wait, waker, false);
     if (wait.repoll) {
-        const std::uint64_t soon = TimedWait::ClockNanos() + FileRepollNs;
+        const std::uint64_t soon = TimedWait::NowNanos() + FileRepollNs;
         if (deadlineNanos == 0 || deadlineNanos > soon) {
             deadlineNanos = soon;
         }
@@ -276,7 +280,7 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
         if (wait.nearestTimerNs != std::numeric_limits<uint64_t>::max()) {
             const uint64_t nowMonotonic = MonotonicNs();
             const uint64_t remainingNs = wait.nearestTimerNs > nowMonotonic ? wait.nearestTimerNs - nowMonotonic : 0;
-            const uint64_t timerDeadline = TimedWait::ClockNanos() + std::clamp<uint64_t>(remainingNs, 1000, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) * 1000ULL);
+            const uint64_t timerDeadline = TimedWait::NowNanos() + std::clamp<uint64_t>(remainingNs, 1000, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) * 1000ULL);
             deadlineNanos = deadlineNanos == 0 ? timerDeadline : std::min(deadlineNanos, timerDeadline);
         }
     }
@@ -476,7 +480,7 @@ int KernelEqueuePrivate::WaitForEventsUntil(KernelEvent* ev, int num, std::uint6
         if (deadline == 0) {
             uint32_t timerWait = 0;
             const bool hasTimer = NextTimerWaitMicros(MonotonicNs(), &timerWait);
-            const std::uint64_t wake = hasTimer ? TimedWait::ClockNanos() + static_cast<std::uint64_t>(timerWait) * 1000ULL : 0;
+            const std::uint64_t wake = hasTimer ? TimedWait::NowNanos() + static_cast<std::uint64_t>(timerWait) * 1000ULL : 0;
             if (polling) {
                 WaitForDescriptors(lock, wake);
             } else if (hasTimer) {
@@ -487,7 +491,7 @@ int KernelEqueuePrivate::WaitForEventsUntil(KernelEvent* ev, int num, std::uint6
         } else {
             uint32_t timerWait = 0;
             const bool hasTimer = NextTimerWaitMicros(MonotonicNs(), &timerWait);
-            const std::uint64_t now = TimedWait::ClockNanos();
+            const std::uint64_t now = TimedWait::NowNanos();
             if (now >= deadline) {
                 return 0;
             }
@@ -581,21 +585,19 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
     if (it == m_events.end()) {
         return SCE_KERNEL_ERROR_ENOENT;
     }
-    if (it->enabled) {
-        const bool was = it->triggered;
-        if (it->filter.triggerFunc != nullptr) {
-            it->filter.triggerFunc(&*it, triggerData);
-        } else {
-            it->triggered = true;
-        }
-        if (it->pendingEvents.size() > KernelEqueuePrivate::kMaxPendingEvents) {
-            NoteDroppedPendingEvents(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents, *it);
-            it->pendingEvents.erase(it->pendingEvents.begin(), it->pendingEvents.begin() + static_cast<std::deque<KernelEvent>::difference_type>(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents));
-        }
-        if (!was && it->triggered) {
-            ++m_activations;
-            if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
-        }
+    const bool was = it->triggered;
+    if (it->filter.triggerFunc != nullptr) {
+        it->filter.triggerFunc(&*it, triggerData);
+    } else {
+        it->triggered = true;
+    }
+    if (it->pendingEvents.size() > KernelEqueuePrivate::kMaxPendingEvents) {
+        NoteDroppedPendingEvents(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents, *it);
+        it->pendingEvents.erase(it->pendingEvents.begin(), it->pendingEvents.begin() + static_cast<std::deque<KernelEvent>::difference_type>(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents));
+    }
+    if (!was && it->triggered && it->enabled) {
+        ++m_activations;
+        if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
     }
     m_cond.NotifyAll();
     WakePollers();
@@ -627,12 +629,18 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
     }
     struct Activation {
         KernelEqueuePrivate& queue;
-        KernelEqueueEvent& event;
-        bool active;
+        std::list<KernelEqueueEvent>::iterator event;
+        bool wasEnabled;
+        bool wasTriggered;
         ~Activation() {
-            if (!active && event.enabled && event.triggered) ++queue.m_activations;
+            if (event->enabled && event->triggered && !(wasEnabled && wasTriggered)) {
+                ++queue.m_activations;
+                if (!wasEnabled && event->event.filter == EVFILT_USER) {
+                    queue.m_events.splice(queue.m_events.end(), queue.m_events, event);
+                }
+            }
         }
-    } activation{*this, *it, it->enabled && it->triggered};
+    } activation{*this, it, it->enabled, it->triggered};
     edit(*it);
     m_cond.NotifyAll();
     WakePollers();
@@ -793,8 +801,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
             return fail(SCE_KERNEL_ERROR_EFAULT);
         }
     }
-    const bool traceWait = (timo == nullptr || localTimo != 0) && KernelTraceWaitEnabled();
-    const auto waitStart = traceWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto waitStart = std::chrono::steady_clock::now();
     int result = 0;
     constexpr int STACK_EVENTS = 64;
     constexpr int MAX_WAIT_EVENTS = 1024;
@@ -817,7 +824,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
     } else {
         result = owner->WaitForEvents(target, capacity, localTimo);
     }
-    if (traceWait) {
+    if (timo == nullptr || localTimo != 0) {
         KernelTraceWait_nid_postfix("equeue", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), result == 0);
     }
     if (result == SCE_KERNEL_ERROR_EBADF) {
@@ -902,7 +909,11 @@ int APS5_VABI sceKernelAddHRTimerEvent(KernelEqueue eq, int id, const KernelTime
     const uint64_t delayNs =
         static_cast<uint64_t>(delay.tv_sec) * 1000000000ULL +
         static_cast<uint64_t>(delay.tv_nsec);
-    const uint64_t nowNs = KernelEqueuePrivate::MonotonicNs();
+    const uint64_t nowNs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count()
+    );
     KernelEqueueEvent event{};
     event.deadlineNs = (delayNs <= std::numeric_limits<uint64_t>::max() - nowNs)
         ? nowNs + delayNs : std::numeric_limits<uint64_t>::max();

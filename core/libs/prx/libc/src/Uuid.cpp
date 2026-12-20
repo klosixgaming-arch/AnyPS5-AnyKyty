@@ -53,8 +53,8 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+/* Adapted from FreeBSD release/11.4.0 lib/libc/uuid: https://github.com/freebsd/freebsd-src/tree/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libc/uuid */
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/GuestUuid.hpp"
 #include "prx/libc/include/General.hpp"
 #include <atomic>
 #include <cctype>

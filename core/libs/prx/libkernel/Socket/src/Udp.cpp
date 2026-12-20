@@ -39,7 +39,6 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
-#include "prx/libc/include/GuestPageTrack.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -590,7 +589,7 @@ std::uint64_t GuestPrefix(const void* pointer, std::uint64_t length, DWORD allow
     while (covered < length) {
         const auto address = start + covered;
         MEMORY_BASIC_INFORMATION memory{};
-        if (!GuestArena::GuestPageTrackQuery_nid_no_patch(reinterpret_cast<LPCVOID>(address), &memory)) break;
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory)) break;
         if (memory.State != MEM_COMMIT || (memory.Protect & PAGE_GUARD) != 0 || (memory.Protect & allowed) == 0) break;
         covered += reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize - address;
     }
@@ -767,9 +766,9 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
     entries.push_back({waker, ReadMask, 0});
     std::uint64_t remaining = 0;
     if (deadlineNanos != 0) {
-        const std::uint64_t now = TimedWait::ClockNanos();
+        const std::uint64_t now = TimedWait::NowNanos();
         if (now >= deadlineNanos) return true;
-        remaining = TimedWait::WaitNanos(deadlineNanos);
+        remaining = deadlineNanos - now;
     }
 #ifdef _WIN32
     INT timeout = -1;
@@ -1363,9 +1362,9 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1) {
         }
         if (milliseconds < 0 || milliseconds > SocketCloseCheckMilliseconds) milliseconds = SocketCloseCheckMilliseconds;
         const int ready = WSAPoll(entries, watched ? 2 : 1, milliseconds);
-        TimedWait::ReapDeliveryDrain();
         if (ready < 0 || entries[0].revents != 0) return 0;
         if (entries[1].revents != 0) DrainWaker(entries[1].fd);
+        TimedWait::ReapDeliveryDrain();
 #else
         entries[0].events = static_cast<short>(send ? POLLOUT : POLLIN);
         const int ready = ::poll(entries, 1, milliseconds);
@@ -2088,11 +2087,12 @@ int APS5_VABI sockatmark_nid_postfix(int descriptor) {
 #ifdef _WIN32
     unsigned long atmark = 0;
     if (::ioctlsocket(socket, SIOCATMARK, &atmark) != 0) return Fail(NativeError());
+    return atmark == 0;
 #else
     int atmark = 0;
     if (::ioctl(socket, SIOCATMARK, &atmark) != 0) return Fail(NativeError());
-#endif
     return atmark != 0;
+#endif
 }
 
 extern "C" bool KernelDescribeSocket_nid_no_patch(int descriptor, KernelSocketPoll::Description* description) {
@@ -2862,6 +2862,11 @@ int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* arg
         if (command == 0x20006601) closeOnExecDescriptors.insert(descriptor);
         else closeOnExecDescriptors.erase(descriptor);
         return 0;
+    }
+    if (command == 0x40047307 && (socket->family == 2 || socket->family == 28)) {
+        const int mark = sockatmark_nid_postfix(descriptor);
+        if (mark < 0) return -1;
+        return GuestCopyOut_nid_no_patch(argument, &mark, sizeof(mark)) ? 0 : Fail(14);
     }
     if (request != 0x8004667e && request != 0x4004667f) {
         const char group = static_cast<char>((request >> 8) & 0xff);

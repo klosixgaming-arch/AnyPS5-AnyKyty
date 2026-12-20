@@ -619,7 +619,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
     return b;
 }
 
-}
+} // namespace
 
 extern "C" char* APS5_VABI strptime_nid_postfix(const char* buf, const char* format, GuestTm* timeptr) {
     if (buf == nullptr || format == nullptr || timeptr == nullptr) {

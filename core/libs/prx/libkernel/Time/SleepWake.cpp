@@ -4,7 +4,6 @@
 
 #include <atomic>
 #include <cstdlib>
-#include <limits>
 #include <utility>
 
 namespace SleepWake {
@@ -35,18 +34,19 @@ bool Enabled() {
     return enabled;
 }
 
-bool SleepOnce(std::uint64_t nanos, bool wakeable) {
+}
+
+void Sleep(std::uint64_t nanos) {
     ThreadState& state = State();
     bool woken = false;
-    bool early = false;
-    if (wakeable && nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
+    if (nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
         const bool run = TimedWait::NowNanos() - state.lastSleepEndNanos < nanos;
         if (!run) state.earlyWakes = 0;
         const bool submitted = std::exchange(state.submitted, false);
         const std::uint64_t observed = run || submitted ? state.seenCompletions : completions.load(std::memory_order_seq_cst);
         if (state.earlyWakes < EARLY_WAKES_PER_RUN) {
             state.sleeping = true;
-            early = TimedWait::SleepNanosUnlessChanged(nanos, completions, observed);
+            const bool early = TimedWait::SleepNanosUnlessChanged(nanos, completions, observed);
             state.sleeping = false;
             if (early) ++state.earlyWakes;
             woken = true;
@@ -55,20 +55,6 @@ bool SleepOnce(std::uint64_t nanos, bool wakeable) {
     if (!woken) TimedWait::SleepNanos(nanos);
     state.lastSleepEndNanos = TimedWait::NowNanos();
     state.seenCompletions = completions.load(std::memory_order_seq_cst);
-    return early;
-}
-
-}
-
-void Sleep(std::uint64_t nanos) {
-    const bool guest = TimedWait::FollowsGuestClock();
-    const std::uint64_t start = guest ? TimedWait::ClockNanos() : 0;
-    const bool wakeable = nanos <= MAX_WAKEABLE_NANOS;
-    if (SleepOnce(nanos, wakeable) || !guest) return;
-    const std::uint64_t deadline = nanos > std::numeric_limits<std::uint64_t>::max() - start ? std::numeric_limits<std::uint64_t>::max() : start + nanos;
-    for (std::uint64_t wait = TimedWait::WaitNanos(deadline); wait != 0; wait = TimedWait::WaitNanos(deadline)) {
-        if (SleepOnce(wait, wakeable)) return;
-    }
 }
 
 }
