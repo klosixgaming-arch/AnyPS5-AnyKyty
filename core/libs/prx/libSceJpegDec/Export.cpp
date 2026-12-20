@@ -1,6 +1,7 @@
 #include "prx/libSceJpegDec/include/Api.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include "Decoder/Jpeg.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 static_assert(sizeof(JpegDecCreateParam) == 0xC);
 static_assert(sizeof(JpegDecParseParam) == 0x10);
@@ -582,22 +584,32 @@ int32_t APS5_VABI sceJpegDecCreate(const JpegDecCreateParam* param, void* memory
     if (memorySize < workMemorySize(localParam)) return SCE_JPEG_DEC_ERROR_INVALID_SIZE;
     if (!handle) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     const auto address = reinterpret_cast<std::uintptr_t>(memoryAddress);
+    if (address > UINTPTR_MAX - (HANDLE_ALIGNMENT - 1)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     const std::uintptr_t aligned = (address + HANDLE_ALIGNMENT - 1) & ~(HANDLE_ALIGNMENT - 1);
+    {
+        const int savedErrno = errno;
+        const GuestArena::HostWrite handleGuard(handle, sizeof(void*));
+        const bool handleWritable = handleGuard.Open() && GuestWritable_nid_no_patch(handle, sizeof(void*));
+        errno = savedErrno;
+        if (!handleWritable) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+    }
+    auto* context = reinterpret_cast<Context*>(aligned);
+    Context prevContext{};
+    const bool hadPrevContext = GuestCopyIn_nid_no_patch(&prevContext, reinterpret_cast<const void*>(aligned), sizeof(prevContext));
     Context localContext{};
-    localContext.self = reinterpret_cast<Context*>(aligned);
+    localContext.self = context;
     localContext.attribute = localParam.attribute;
     localContext.maxImageWidth = (localParam.max_image_width + 31) & ~std::uint32_t{31};
     localContext.rowBufferCapacity = (localContext.maxImageWidth + 16) * (localParam.attribute == ATTRIBUTE_CSC_ORDINARY ? 24 : 80);
     if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &localContext, sizeof(localContext))) {
         return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     }
-    auto* context = reinterpret_cast<Context*>(aligned);
-    forgetStream(context);
     if (!GuestCopyOut_nid_no_patch(handle, &context, sizeof(context))) {
-        Context cleared{};
-        GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &cleared, sizeof(cleared));
+        const Context& restore = hadPrevContext ? prevContext : Context{};
+        GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &restore, sizeof(restore));
         return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     }
+    forgetStream(context);
     return 0;
 }
 
@@ -616,16 +628,15 @@ int32_t APS5_VABI sceJpegDecDecode(void* handle, const JpegDecDecodeParam* param
     requireDecodeMode(__func__, localParam.decode_mode);
     if (localParam.pixel_format != PIXEL_FORMAT_R8G8B8A8 && localParam.pixel_format != PIXEL_FORMAT_B8G8R8A8 && localParam.pixel_format != PIXEL_FORMAT_Y8U8Y8V8 && localParam.pixel_format != PIXEL_FORMAT_Y8) throw std::runtime_error("sceJpegDecDecode: pixel format is not implemented");
 
-    const auto jpegBytes = std::make_unique_for_overwrite<std::uint8_t[]>(localParam.jpeg_mem_size);
-    if (!GuestCopyIn_nid_no_patch(jpegBytes.get(), localParam.jpeg_mem_addr, localParam.jpeg_mem_size)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
-    const std::span<const std::uint8_t> jpegSpan(jpegBytes.get(), localParam.jpeg_mem_size);
-    const std::optional<Decoder::Jpeg::Header> header = Decoder::Jpeg::ParseHeader(jpegSpan);
+    std::vector<std::uint8_t> jpegBytes(localParam.jpeg_mem_size);
+    if (!GuestCopyIn_nid_no_patch(jpegBytes.data(), localParam.jpeg_mem_addr, jpegBytes.size())) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+    const std::optional<Decoder::Jpeg::Header> header = Decoder::Jpeg::ParseHeader(jpegBytes);
     if (!header) return SCE_JPEG_DEC_ERROR_INVALID_DATA;
     const DecodeTarget target{localParam.image_mem_addr, localParam.image_mem_size, localParam.coefficient_mem_addr, localParam.coefficient_mem_size,
                               localParam.down_scale, localParam.pixel_format, localParam.alpha_value, localParam.image_pitch};
     const std::int32_t checked = checkTarget(localContext, *header, target);
     if (checked != 0) return checked;
-    return writeImage(*header, jpegSpan, target, imageInfo);
+    return writeImage(*header, jpegBytes, target, imageInfo);
 }
 
 int32_t APS5_VABI sceJpegDecDelete(void* handle) {
@@ -651,9 +662,9 @@ int32_t APS5_VABI JpegDecParseHeader_nid_no_patch(const JpegDecParseParam* param
     if (!imageInfo) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     requireDecodeMode("sceJpegDecParseHeader", localParam.decode_mode);
     const std::uint32_t downScale = localParam.down_scale;
-    const auto jpegBytes = std::make_unique_for_overwrite<std::uint8_t[]>(localParam.jpeg_mem_size);
-    if (!GuestCopyIn_nid_no_patch(jpegBytes.get(), localParam.jpeg_mem_addr, localParam.jpeg_mem_size)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
-    const std::optional<Decoder::Jpeg::Header> header = Decoder::Jpeg::ParseHeader({jpegBytes.get(), localParam.jpeg_mem_size});
+    std::vector<std::uint8_t> jpegBytes(localParam.jpeg_mem_size);
+    if (!GuestCopyIn_nid_no_patch(jpegBytes.data(), localParam.jpeg_mem_addr, jpegBytes.size())) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+    const std::optional<Decoder::Jpeg::Header> header = Decoder::Jpeg::ParseHeader(jpegBytes);
     if (!header) return SCE_JPEG_DEC_ERROR_INVALID_DATA;
     JpegDecImageInfo localInfo{};
     if (!fillImageInfo(*header, downScale, &localInfo)) return SCE_JPEG_DEC_ERROR_COEFFICIENT_MEMORY;
