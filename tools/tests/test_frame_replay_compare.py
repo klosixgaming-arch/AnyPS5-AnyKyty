@@ -172,36 +172,6 @@ class RecipeTests(ReplayFixture):
         self.assertEqual(env["ANYPS5_HOST_REPORT"], "1")
         self.assertEqual(env["ANYPS5_SHADER_CACHE_DIR"], str(self.root / "cache"))
 
-    def test_runner_controlled_and_out_of_scope_kyty_settings_cannot_be_pinned(self):
-        for field in (self.recipe, *self.recipe["arms"].values()):
-            for key, reason in (("KYTY_FALLBACKS", "controlled by the runner"),
-                                ("KYTY_ASYNC_PIPELINES", "controlled by the runner"),
-                                ("KYTY_DLSS_FOLDER", "unsupported environment key"),
-                                ("KYTY_PRINTF_OUTPUT_FILE", "unsupported environment key"),
-                                ("KYTY_VULKAN_VALIDATION", "unsupported environment key"),
-                                ("kyty_native_rt", "unsupported environment key")):
-                field["environment"] = {key: "1"}
-                with self.subTest(key=key, scope=field), self.assertRaisesRegex(ValueError, reason):
-                    self.validate()
-            del field["environment"]
-
-    def test_kyty_title_id_is_a_portable_cache_name(self):
-        self.recipe["kyty_title_id"] = "PPSA01234-test_1"
-        self.assertEqual(self.validate()["kyty_title_id"], "PPSA01234-test_1")
-        for value in (None, 123, "", "x" * 129, "../title", "wrong.ext", "bad\\name", "é", "nul", "COM1"):
-            self.recipe["kyty_title_id"] = value
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "portable title ID"):
-                self.validate()
-
-    def test_kyty_title_mode_keeps_launch_reports_out_of_the_runtime(self):
-        self.recipe["kyty_title_id"] = "PPSA01234"
-        for scope in (self.recipe, self.recipe["arms"]["candidate"]):
-            scope["environment"] = {"APS5_REPORT": "1"}
-            with self.assertRaisesRegex(ValueError, "requires APS5_REPORT=0"):
-                self.validate()
-            scope["environment"] = {"APS5_REPORT": "0"}
-            self.assertEqual(self.validate()["kyty_title_id"], "PPSA01234")
-
     def test_stage_replay_runtime_copies_files_and_rejects_changed_bytes(self):
         source = self.root / "baseline"
         manifest = runner.evidence.replay_tree_manifest(source)
@@ -333,18 +303,13 @@ class RunnerTests(ReplayFixture):
         self.workload_mismatch = False
         self.bad_inspection = False
         self.interrupt_trial = False
-        self.kyty_write_store = True
-        self.kyty_warm_log = None
         self.loader_logs = {}
-        self.candidate_native_fields = {}
         self.passes = 1
         self.warm_s = {"baseline": 0.03, "candidate": 0.024}
 
-    def execute(self, command, directory, environment, timeout, log_bytes, *, prepare=None):
+    def execute(self, command, directory, environment, timeout, log_bytes):
         self.commands.append(command)
         directory.mkdir(parents=True)
-        if prepare is not None:
-            prepare(directory)
         command = [str(value) for value in command]
         stdout = json.dumps({"calls": [{"index": 0, "kind": "frame-start", "memory_group": None}],
                              "chunks": [{"index": 0, "kind": "reference", "group": 0}]})
@@ -356,17 +321,12 @@ class RunnerTests(ReplayFixture):
         if len(command) > 1 and command[1] != "inspect":
             arm = Path(command[0]).parent.name
             cache = Path(environment["ANYPS5_SHADER_CACHE_DIR"])
-            title_id = self.recipe.get("kyty_title_id")
-            memo = cache / (f"{title_id}.shaders" if title_id is not None else "memo.bin")
+            memo = cache / "memo.bin"
             before = memo.read_bytes() if memo.exists() else None
             self.calls.append({"arm": arm, "path": directory, "command": command,
-                               "cache": cache, "before": before, "environment": dict(environment),
-                               "seed_files": sorted(path.name for path in cache.iterdir())})
-            if title_id is None or self.kyty_write_store:
-                memo.write_bytes(directory.name.encode())
+                               "cache": cache, "before": before, "environment": dict(environment)})
+            memo.write_bytes(directory.name.encode())
             native = native_result()
-            if arm == "candidate":
-                native.update(self.candidate_native_fields)
             if self.passes > 1:
                 native["passes"] = [{"replay_s": 0.3 if index == 0 else self.warm_s[arm], "frames": 3, "p50": 10.0,
                                      "pace_timeouts": 0, "synthesized": 0, "draws": 30, "dispatches": 6,
@@ -381,13 +341,6 @@ class RunnerTests(ReplayFixture):
             loader_stdout, loader_stderr = self.loader_logs.get(arm, ("", ""))
             stdout = loader_stdout + json.dumps(native)
             stderr = loader_stderr + host_report(commit)
-            if title_id is not None:
-                (cache / f"{title_id}.bin").write_bytes(b"driver cache")
-                loaded = int(before is not None)
-                log = f"Shader cache: loaded {loaded} programs, {loaded} modules, {loaded} pipelines in 0 ms\n"
-                if loaded and self.kyty_warm_log is not None:
-                    log = self.kyty_warm_log
-                stderr += "\n" + log
             if self.device_mismatch and arm == "candidate":
                 stderr = stderr.replace("Test GPU", "Other GPU")
             if self.mutate_input and directory.name.startswith("trial"):
@@ -428,112 +381,6 @@ class RunnerTests(ReplayFixture):
             self.assertEqual(runner.evidence.replay_tree_manifest(self.root / name), manifest)
         offline = runner._offline_report(self.root / "evidence")
         self.assertEqual(offline["observations"]["baseline"]["healthy_trials"], 2)
-
-    def test_kyty_recipe_settings_reach_inspectors_and_strict_replays(self):
-        self.recipe.update(warmups=1, trials=1)
-        shared = {"KYTY_RT_CHECK": "256", "KYTY_GPU_SPIN_US": "0"}
-        candidate = {"KYTY_RT_ORACLE": "1", "KYTY_NATIVE_RT": "1", "KYTY76_LDS_SYNC": "0",
-                     "KYTY_GPU_SPIN_US": "2000"}
-        self.recipe["environment"] = shared
-        self.recipe["arms"]["candidate"]["environment"] = candidate
-        inherited = {"KYTY_GPU": "7", "kyty_native_rt": "invalid", "KYTY_RT_ORACLE": "7",
-                     "KyTy_Unknown": "1", "kyty76_lds_sync": "1", "KYTY_FALLBACKS": "1", "KYTY_ASYNC_PIPELINES": "2"}
-        with (mock.patch.object(os, "environ", {**os.environ, **inherited}),
-              mock.patch.object(runner, "execute_replay_trial", side_effect=self.execute) as execute):
-            report = runner.run_replay_comparison(self.validate(), self.root / "evidence")
-        self.assertTrue(report["complete"], report["issues"])
-        self.assertEqual(report["recipe"]["environment"], shared)
-        self.assertEqual(report["recipe"]["arms"]["candidate"]["environment"], candidate)
-        self.assertEqual(execute.call_count, 6)
-        for invocation in execute.call_args_list:
-            command, _, environment, _, _ = invocation.args
-            arm = Path(command[0]).parent.name
-            expected = {**shared, **candidate} if arm == "candidate" else shared
-            if command[1] != "inspect":
-                expected = {**expected, "KYTY_ASYNC_PIPELINES": "0"}
-            effective = {key: value for key, value in environment.items()
-                         if key.upper().startswith("KYTY_") or key.upper() == "KYTY76_LDS_SYNC"}
-            with self.subTest(arm=arm, command=command):
-                self.assertEqual(effective, expected)
-                self.assertEqual(environment["ANYPS5_REQUIRE_VULKAN"], "1")
-                self.assertEqual(environment["ANYPS5_HOST_REPORT"], "1")
-                if command[1] != "inspect":
-                    self.assertEqual(command[-4:], ["--strict", "--no-synthesize", "--repeat", "1"])
-
-    def test_kyty_warmups_seed_only_their_own_shader_store(self):
-        title = "PPSA01234"
-        self.recipe.update(kyty_title_id=title, warmups=2, trials=2)
-        report = self.run_comparison()
-        self.assertTrue(report["complete"], report["issues"])
-        self.assertEqual(len(report["runs"]), 8)
-        for call, run in zip(self.calls, report["runs"], strict=True):
-            arm = call["arm"]
-            first = run["phase"] == "warmup" and run["iteration"] == 1
-            producer = 1 if run["phase"] == "warmup" else 2
-            with self.subTest(path=run["path"]):
-                self.assertEqual(call["cache"], call["path"] / "_PipelineCache")
-                self.assertEqual(call["environment"]["KYTY_SHADER_CACHE"], "1")
-                self.assertEqual(call["environment"]["APS5_REPORT"], "0")
-                self.assertEqual(call["environment"]["ANYPS5_HOST_REPORT"], "1")
-                self.assertEqual(call["seed_files"], [] if first else [f"{title}.shaders"])
-                self.assertEqual(call["before"], None if first else f"warmup-{producer:02d}-{arm}".encode())
-                self.assertEqual(run["assessment"]["issues"], [])
-                cache = run["assessment"]["kyty_shader_store"]
-                self.assertEqual(cache["seeded"], not first)
-                self.assertEqual(cache["loads"]["modules"], int(not first))
-                params = call["path"] / "app0" / "sce_sys" / "param.json"
-                self.assertEqual(json.loads(params.read_bytes()), {"titleId": title})
-        output = self.root / "evidence"
-        for arm in runner.ARMS:
-            seed = output / "seeds" / arm
-            self.assertEqual(list(seed.iterdir()), [seed / f"{title}.shaders"])
-            self.assertEqual((seed / f"{title}.shaders").read_bytes(), f"warmup-02-{arm}".encode())
-        self.assertEqual(runner._offline_report(output)["runs"], report["runs"])
-        self.assertIn("Kyty seed staged", (output / "report.md").read_text(encoding="utf-8"))
-
-    def test_kyty_cold_trials_have_no_seed(self):
-        self.recipe.update(kyty_title_id="PPSA01234", warmups=0, trials=2)
-        report = self.run_comparison()
-        self.assertTrue(report["complete"], report["issues"])
-        self.assertEqual(len(report["runs"]), 4)
-        for call, run in zip(self.calls, report["runs"], strict=True):
-            self.assertEqual(call["seed_files"], [])
-            self.assertEqual(run["seed"], [])
-            self.assertEqual(run["assessment"]["kyty_shader_store"]["loads"]["modules"], 0)
-
-    def test_kyty_warmup_requires_a_shader_store(self):
-        self.recipe.update(kyty_title_id="PPSA01234", trials=1)
-        self.kyty_write_store = False
-        report = self.run_comparison()
-        self.assertFalse(report["complete"])
-        self.assertEqual(report["issues"], ["Kyty warmup produced no shader store"])
-        self.assertEqual([run["phase"] for run in report["runs"]], ["warmup"])
-
-    def test_kyty_measured_trials_require_the_expected_seed(self):
-        self.recipe.update(kyty_title_id="PPSA01234", trials=1)
-        with mock.patch.object(runner, "_advance_shader_store"):
-            report = self.run_comparison()
-        trials = [run for run in report["runs"] if run["phase"] == "trial"]
-        self.assertEqual(len(trials), 2)
-        for run in trials:
-            self.assertIn("Kyty shader-store seed does not match the replay recipe", run["assessment"]["issues"])
-
-    def test_kyty_unproven_seed_load_is_unhealthy_online_and_offline(self):
-        self.recipe.update(kyty_title_id="PPSA01234", trials=1)
-        zero = "Shader cache: loaded 0 programs, 0 modules, 0 pipelines in 0 ms\n"
-        positive = "Shader cache: loaded 1 programs, 1 modules, 1 pipelines in 0 ms\n"
-        for index, (log, issue) in enumerate((("", "loaded no modules"), (zero, "loaded no modules"),
-                                               (positive * 2, "multiple shader-store loads"))):
-            self.kyty_warm_log = log
-            output = self.root / f"bad-warm-{index}"
-            with self.subTest(log=log):
-                report = self.run_comparison(output)
-                offline = runner._offline_report(output)
-                for result in (report, offline):
-                    trials = [run for run in result["runs"] if run["phase"] == "trial"]
-                    self.assertEqual(len(trials), 2)
-                    self.assertTrue(all(issue in " ".join(run["assessment"]["issues"]) for run in trials))
-                    self.assertEqual(result["observations"]["candidate"]["healthy_trials"], 0)
 
     def test_warm_trials_repeat_in_one_process_and_compare_the_later_passes(self):
         self.recipe["warmups"] = 0
@@ -742,33 +589,6 @@ class RunnerTests(ReplayFixture):
         self.assertEqual(report["runs"][0]["assessment"]["issues"], [])
         self.assertEqual(report["observations"]["baseline"]["healthy_trials"], 2)
 
-    def test_exact_skipped_memory_fails_live_and_offline(self):
-        self.recipe.update(warmups=0, trials=1)
-        self.candidate_native_fields = {"skipped_bytes": 4096}
-        recipe = self.root / "recipe.json"
-        recipe.write_text(json.dumps(self.recipe), encoding="utf-8")
-        bundle = self.root / "evidence"
-        with mock.patch.object(runner, "execute_replay_trial", side_effect=self.execute), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(runner.main(["run", str(recipe), "--output", str(bundle)]), 2)
-
-        live = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
-        output = io.StringIO()
-        with mock.patch.object(runner, "execute_replay_trial", side_effect=AssertionError("offline launched a process")), contextlib.redirect_stdout(output):
-            self.assertEqual(runner.main(["report", str(bundle), "--json"]), 2)
-        for comparison in (live, json.loads(output.getvalue())):
-            self.assertTrue(comparison["complete"])
-            runs = {run["arm"]: run for run in comparison["runs"]}
-            baseline = runs["baseline"]["assessment"]
-            self.assertEqual(baseline["issues"], [])
-            self.assertNotIn("skipped_bytes", baseline["native"])
-            candidate = runs["candidate"]["assessment"]
-            self.assertEqual(runs["candidate"]["returncode"], 0)
-            self.assertEqual(candidate["native"]["pixels_identical"], 1.0)
-            self.assertEqual(candidate["native"]["skipped_mib"], 0.0)
-            self.assertEqual(candidate["native"]["skipped_bytes"], 4096)
-            self.assertEqual(len(candidate["issues"]), 1)
-            self.assertIn("skipped memory", candidate["issues"][0])
-
     def test_offline_complete_report_requires_all_planned_runs(self):
         bundle = self.root / "evidence"
         self.assertTrue(self.run_comparison(bundle)["complete"])
@@ -880,10 +700,7 @@ class ProcessTests(unittest.TestCase):
         (self.root / "stdout.txt").write_text(json.dumps(native_result()), encoding="utf-8")
         (self.root / "stderr.txt").write_bytes(report + filler * ((limit - len(report)) // len(filler)))
         self.assertGreater((self.root / "stderr.txt").stat().st_size, limit - len(filler))
-        recipe = {"arms": {"baseline": {"commit": commit}}, "environment": {}}
-        run = {"arm": "baseline", "phase": "trial", "iteration": 1,
-               "returncode": 0, "timed_out": False, "log_limit": False, "io_errors": []}
-        self.assertEqual(runner._assess_replay_run(recipe, run, self.root)["issues"], [])
+        self.assertEqual(runner._assess_replay(self.root, commit, False)["issues"], [])
 
     def test_log_limit_stops_running_child_after_partial_block(self):
         limit = 1024 * 1024

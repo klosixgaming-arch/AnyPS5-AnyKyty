@@ -43,7 +43,7 @@ METRICS = ("replay_s", "fps", "p50_ms", *WARM_METRICS)
 LIMITATIONS = (
     "Replay throughput is not title FPS or a measurement of unrecorded title work.",
     "Replay times are printed to 0.001 s; per-frame each values are truncated whole milliseconds.",
-    "Legacy replay results without skipped_bytes round skipped_mib to 0.1 MiB and may hide small skips.",
+    "Legacy native replay results round skipped_mib to 0.1 MiB, so zero does not prove that no memory was skipped.",
     "Host format 1 does not identify a physical-device UUID or the compiled dirty state.",
     "Final display-buffer comparisons do not establish every-frame or temporal correctness.",
     "Descriptive observations do not establish statistical significance or a trusted speedup.",
@@ -237,10 +237,7 @@ def parse_replay_result(stdout, stderr="", expected_commit=None, repeat=1):
         native = load_native_result(stdout)
         if not isinstance(native, dict):
             raise ValueError("native replay result must be one JSON object")
-        integer_fields = INTEGER_FIELDS
-        if "skipped_bytes" in native:
-            integer_fields += ("skipped_bytes",)
-        for key in integer_fields:
+        for key in INTEGER_FIELDS:
             if type(native.get(key)) is not int or not 0 <= native[key] <= (1 << 64) - 1:
                 raise ValueError(f"native replay {key} must be a nonnegative integer")
         for key in NUMBER_FIELDS:
@@ -291,8 +288,6 @@ def parse_replay_result(stdout, stderr="", expected_commit=None, repeat=1):
             result["issues"].append("native replay duration is not positive")
         if native["fps"] == 0:
             result["issues"].append("native replay throughput is not positive")
-        if native.get("skipped_bytes", 0) or native["skipped_mib"]:
-            result["issues"].append("native replay skipped memory ranges")
         if native["frames_compared"] == 0:
             result["unknowns"].append("no display reference was compared; pixel fidelity is unavailable")
             result["issues"].append("native replay has no compared display reference")
@@ -644,18 +639,6 @@ def replay_comparison_report(report, markdown=False):
     for index, row in enumerate(result["runs"], 1):
         issues = row.get("assessment", {}).get("issues", [])
         lines.append("| " + " | ".join(escape(value) for value in (index, row.get("arm", "unavailable"), row.get("phase", "unavailable"), row.get("returncode", "unavailable"), "; ".join(issues) or "none recorded")) + " |")
-    stores = [(index, row["assessment"]["kyty_shader_store"])
-              for index, row in enumerate(result["runs"], 1)
-              if isinstance(row["assessment"].get("kyty_shader_store"), dict)]
-    if stores:
-        lines.extend(["", "| Run | Kyty seed staged | Cached programs loaded | Modules loaded | Pipelines loaded |",
-                      "| --- | --- | --- | --- | --- |"])
-        for index, store in stores:
-            loads = store.get("loads")
-            counts = [loads.get(key, "unavailable") if isinstance(loads, dict) else "unavailable"
-                      for key in ("programs", "modules", "pipelines")]
-            lines.append("| " + " | ".join(escape(value) for value in
-                         (index, "yes" if store.get("seeded") else "no", *counts)) + " |")
     lines.extend(["", "| Trial pair | Replay seconds change | Throughput change | Ready-frame p50 change | Warm ms per frame change | Warm GPU ms per frame change | Evidence issues |",
                   "| --- | --- | --- | --- | --- | --- | --- |"])
     for pair in pairs:

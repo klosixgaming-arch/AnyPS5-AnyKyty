@@ -65,6 +65,8 @@ static void* APS5_VABI Worker(void*) {
     return nullptr;
 }
 
+// A thread that never changes its mask holds SIGUSR1 only while a SIGUSR2 handler whose mask has it
+// runs: a raise in that window waits for the handler to return and then runs on that thread.
 static void APS5_VABI HoldingHandler(int) {
     step.store(10);
     WaitStep(11);
