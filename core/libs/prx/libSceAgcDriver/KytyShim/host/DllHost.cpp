@@ -486,6 +486,11 @@ extern "C" void AgcDriverUnregisterVideoOutput_nid_postfix(std::uint32_t handle,
     Check(Api().unregister_video_output(handle, reinterpret_cast<KytyDllVideoOutput*>(holder)));
 }
 
+extern "C" bool AgcDriverVideoOutputRegistered_nid_postfix(std::uint32_t handle) {
+    std::lock_guard lock(g_outputs_mutex);
+    return g_outputs.contains(handle);
+}
+
 extern "C" void* AgcDriverStaticTable_nid_postfix() {
     void* table = nullptr;
     Check(Api().static_table(&table));

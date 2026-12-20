@@ -808,6 +808,12 @@ extern "C" void AgcDriverUnregisterVideoOutput_nid_postfix(std::uint32_t handle,
     accept();
 }
 
+extern "C" bool AgcDriverVideoOutputRegistered_nid_postfix(std::uint32_t handle) {
+    auto& s = KytyShim::Entry::state();
+    std::lock_guard lock(s.outputsMutex);
+    return s.outputs.contains(handle);
+}
+
 extern "C" void* AgcDriverStaticTable_nid_postfix() {
     KytyShim::Entry::EnsureDriverMemory();
     return reinterpret_cast<void*>(KytyShim::Entry::FsTableAddress);

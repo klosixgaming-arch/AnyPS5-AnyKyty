@@ -101,7 +101,9 @@ void captureFrames() {
         lengths[index] = static_cast<std::uint32_t>(buffer.cursor_up - words);
     }
 
+    require(!AgcDriverVideoOutputRegistered_nid_postfix(OutputHandle), "video output handle was already registered");
     AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
+    require(AgcDriverVideoOutputRegistered_nid_postfix(OutputHandle), "video output handle did not register");
     AgcDriverSubmitFlip_nid_postfix({OutputHandle, -1, 1, 0});
     AgcDriverWaitIdle_nid_postfix();
     const auto draw = [&](std::size_t index) {
@@ -114,6 +116,7 @@ void captureFrames() {
     std::async(std::launch::async, draw, 1).get();
     require(!output->failed && output->ready == Colors.size() + 1, "the live GPU did not complete all fixture flips");
     AgcDriverUnregisterVideoOutput_nid_postfix(OutputHandle, output);
+    require(!AgcDriverVideoOutputRegistered_nid_postfix(OutputHandle), "video output handle remained registered");
     AgcDriverShutdown_nid_postfix();
 }
 
