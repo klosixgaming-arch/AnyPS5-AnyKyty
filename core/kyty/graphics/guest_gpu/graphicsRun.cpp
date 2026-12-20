@@ -348,7 +348,7 @@ uint64_t GuestGpu::OrderedSequence(uint64_t begin, uint64_t end) {
 			needed = std::max(needed, write.sequence);
 		}
 	}
-	return std::min(needed, m_emitted);
+	return std::min(needed, m_emitted.load(std::memory_order_acquire));
 }
 
 uint64_t GuestGpu::WaitForOrderedOperations(uint64_t begin, uint64_t end) {
@@ -356,7 +356,7 @@ uint64_t GuestGpu::WaitForOrderedOperations(uint64_t begin, uint64_t end) {
 	if (needed != 0) {
 		WaitForExecution(needed);
 	}
-	return m_emitted - std::max(needed, m_executed.Load());
+	return m_emitted.load(std::memory_order_acquire) - std::max(needed, m_executed.Load());
 }
 
 uint64_t GuestGpu::UnorderedForwardLimit(uint64_t begin, uint64_t limit) {
@@ -544,8 +544,12 @@ CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 }
 
 uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
-	const auto sequence = ++m_emitted;
+	const auto sequence = m_emitted.fetch_add(1, std::memory_order_acq_rel) + 1;
 	operation.sequence  = sequence;
+	if (operation.kind != GpuOperationKind::Callback ||
+	    operation.memory_effects == GuestMemoryEffects::Unknown) {
+		m_gpu_work_since_writeback = true;
+	}
 	if (operation.memory_effects == GuestMemoryEffects::Unknown) {
 		m_untracked_guest_write = sequence;
 	}
@@ -2405,6 +2409,10 @@ void GuestGpu::Enqueue(Submission submission) {
 }
 
 void GuestGpu::NotifyLabelProgress() {
+	m_label_progress_flag.exchange(true, std::memory_order_seq_cst);
+	if (!m_label_waiter.load(std::memory_order_seq_cst)) {
+		return;
+	}
 	Common::LockGuard lock(m_queue_mutex);
 	m_label_progress = true;
 	m_work_available.Signal();
@@ -2431,7 +2439,7 @@ bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) 
 				m_idle.WaitFor(&m_queue_mutex, static_cast<uint32_t>(std::min<int64_t>(remaining, 100000)));
 			}
 		}
-		target = m_emitted;
+		target = m_emitted.load(std::memory_order_acquire);
 	}
 	if (!m_pipelined) return true;
 	if (unlimited) {
@@ -2517,7 +2525,9 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				if (selected_queue < 0) {
 					gpu->m_processing = false;
-					if (!std::exchange(gpu->m_label_progress, false)) {
+					gpu->m_label_waiter.store(true, std::memory_order_seq_cst);
+					if (!gpu->m_label_progress_flag.exchange(false, std::memory_order_seq_cst) &&
+					    !std::exchange(gpu->m_label_progress, false)) {
 						const bool poll_external = std::ranges::any_of(gpu->m_queues, [](const auto& queue) {
 							if (queue.empty()) return false;
 							if (queue.front().execution.m_register_read) return false;
@@ -2532,6 +2542,7 @@ void GuestGpu::ThreadRun(void* data) {
 							gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 						}
 					}
+					gpu->m_label_waiter.store(false, std::memory_order_release);
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
 							queue.front().blocked = false;
@@ -2592,7 +2603,7 @@ void GuestGpu::ThreadRun(void* data) {
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 #if defined(ANYPS5_KYTY)
-		gpu->m_last_submission_sequence = gpu->m_emitted;
+		gpu->m_last_submission_sequence = gpu->m_emitted.load(std::memory_order_acquire);
 		gpu->m_in_submission = false;
 		if (gpu->m_hold.load(std::memory_order_acquire)) {
 			gpu->m_idle.SignalAll();
@@ -4602,12 +4613,25 @@ void CommandProcessor::WriteBackImages() {
 	if (!m_renderer.GetTextureCache().StorageReadbackEnabled()) {
 		return;
 	}
+	if (m_pipeline == nullptr) {
+		if (!m_renderer.GetTextureCache().HasDownloadImages()) {
+			NoteAcquireMem();
+			return;
+		}
+	} else if (!m_pipeline->ConsumeWritebackNeeded() &&
+	           !m_renderer.GetTextureCache().HasDownloadImages()) {
+		NoteAcquireMem();
+		return;
+	}
 	EmitCallback([this] {
 		KYTY_FRAME_STAGE(Writeback);
 		if (m_renderer.GetTextureCache().WriteBackImages()) {
 			GetScheduler().Flush();
 		}
 	});
+	if (m_pipeline != nullptr) {
+		m_pipeline->ClearWritebackNeeded();
+	}
 }
 
 void CommandProcessor::DeferEopInterrupt(uint32_t interrupt_context_id) {
@@ -4631,6 +4655,26 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 		     "\t address     = 0x%016" PRIx64 "\n",
 		     event_type, event_index, event_address);
 	}
+	const bool valid_cache_event_index = event_index == 0x00000000 || event_index == 0x00000007;
+	switch (event_type) {
+		case 0x00000007:
+		case 0x0000000f:
+		case 0x00000010:
+			NoteAcquireMem();
+			return;
+		case 0x00000016:
+		case 0x00000031:
+		case 0x0000002a:
+		case 0x0000002c:
+		case 0x0000002e:
+			if (!valid_cache_event_index) {
+				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
+				     event_index);
+			}
+			NoteAcquireMem();
+			return;
+		default: break;
+	}
 
 	const auto sequence = EmitCallback([this, event_type, event_index, event_address] {
 		ExecuteTriggerEvent(event_type, event_index, event_address);
@@ -4642,21 +4686,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 
 void CommandProcessor::ExecuteTriggerEvent(uint32_t event_type, uint32_t event_index,
                                            uint64_t event_address) {
-	const auto valid_cache_event_index = event_index == 0x00000000 || event_index == 0x00000007;
 	switch (event_type) {
-		case 0x00000007:
-		case 0x0000000f:
-		case 0x00000010: break;
-		case 0x00000016:
-		case 0x00000031:
-		case 0x0000002a:
-		case 0x0000002c:
-		case 0x0000002e:
-			if (!valid_cache_event_index) {
-				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
-				     event_index);
-			}
-			break;
 		case 0x0000000d:
 		case 0x0000000e:
 		case 0x00000012:

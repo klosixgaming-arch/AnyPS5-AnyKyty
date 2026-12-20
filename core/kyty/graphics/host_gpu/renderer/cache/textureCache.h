@@ -206,6 +206,9 @@ public:
 	}
 	void ProcessDownloadImages();
 	[[nodiscard]] bool StorageReadbackEnabled() const { return m_readback_storage_images; }
+	[[nodiscard]] bool HasDownloadImages() const noexcept {
+		return m_has_download_images.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] bool WriteBackImages();
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t ImageSetEpoch() const { return m_image_set_epoch; }
@@ -780,6 +783,7 @@ private:
 	AtomicPageCounts                                  m_lazy_readback_pages;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache KYTY_GUARDED_BY(m_lock);
 	std::unordered_set<ImageId>                       m_download_images KYTY_GUARDED_BY(m_lock);
+	std::atomic<bool>                                 m_has_download_images {false};
 	struct CompletionWrite {
 		uint64_t begin    = 0;
 		uint64_t end      = 0;

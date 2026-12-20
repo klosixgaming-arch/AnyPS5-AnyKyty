@@ -61,7 +61,9 @@ public:
 	[[nodiscard]] static bool IsCommandProcessorThread() noexcept;
 
 	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
-	[[nodiscard]] uint64_t NextSequence() const noexcept { return m_emitted + 1; }
+	[[nodiscard]] uint64_t NextSequence() const noexcept {
+		return m_emitted.load(std::memory_order_acquire) + 1;
+	}
 	[[nodiscard]] bool ShouldCoalesceFlush(uint64_t tick) noexcept;
 	void NoteFlushEmitted(uint64_t sequence) noexcept {
 		m_latest_flush_sequence.store(sequence, std::memory_order_release);
@@ -83,7 +85,7 @@ public:
 	                    std::shared_ptr<const std::vector<uint32_t>> owned);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
 	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
-	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
+	void WaitForExecution() { m_executed.WaitFor(m_emitted.load(std::memory_order_acquire)); }
 	[[nodiscard]] bool ExecutionWaiting() const noexcept { return m_executed.HasWaiter(); }
 	[[nodiscard]] uint32_t PendingCommands() const noexcept {
 		return m_pending_commands.load(std::memory_order_acquire);
@@ -111,6 +113,9 @@ public:
 	[[nodiscard]] bool   HoldSubmissions(uint32_t timeout_ms);
 	void                 ReleaseSubmissions();
 #endif
+	[[nodiscard]] uint64_t EmittedOperations() const noexcept {
+		return m_emitted.load(std::memory_order_acquire);
+	}
 
 private:
 	static constexpr uint32_t ComputePipeCount     = 7;
@@ -161,7 +166,16 @@ private:
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;
 	bool                                           m_processing        = false;
-	bool                                           m_label_progress    = false;
+	bool              m_label_progress    = false;
+	std::atomic<bool> m_label_waiter {false};
+	std::atomic<bool> m_label_progress_flag {false};
+	bool              m_gpu_work_since_writeback = true;
+	bool              ConsumeWritebackNeeded() noexcept {
+		return std::exchange(m_gpu_work_since_writeback, false);
+	}
+	void              ClearWritebackNeeded() noexcept {
+		m_gpu_work_since_writeback = false;
+	}
 	bool                                           m_accepting         = true;
 	bool                                           m_accepting_submissions = true;
 	bool                                           m_stopping          = false;
@@ -242,7 +256,7 @@ private:
 	uint64_t                         m_coalesce_tick      = 0;
 	uint32_t                         m_coalesced_flushes  = 0;
 	int64_t                          m_coalesce_start_ns  = 0;
-	uint64_t                        m_emitted = 0;
+	std::atomic<uint64_t>           m_emitted {0};
 	uint64_t                        m_untracked_guest_write = 0;
 	std::array<uint64_t, QueueCount> m_queue_ordered {};
 	void NoteQueueOrderedSequence(uint64_t sequence) noexcept {

@@ -1364,6 +1364,93 @@ const char* ProbeCleanPm4PacketOnGpuModifiedPageSkipsReadback(GraphicContext& gr
 	return failure;
 }
 
+const char* ProbeNoopEventsAndRedundantWritebacksSkipCallbacks(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 2 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for noop-event test");
+	const auto base       = reinterpret_cast<uint64_t>(guest);
+	const auto label_addr = base + Page;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 2 * Page); }};
+
+	const std::vector<uint8_t> zeros(2 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 2 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		const uint64_t emitted_before = gpu.EmittedOperations();
+		std::vector<uint32_t> cmd;
+		constexpr std::array<uint32_t, 4> NoopTypes {0x07u, 0x10u, 0x2cu, 0x2eu};
+		for (uint32_t i = 0; i < 32u; ++i) {
+			cmd.push_back(KYTY_PM4(2, EventWriteOpcode, 0));
+			cmd.push_back(NoopTypes[i % NoopTypes.size()]);
+		}
+		for (uint32_t i = 0; i < 16u; ++i) {
+			cmd.push_back(KYTY_PM4(8, ReleaseMemOpcode, 0));
+			cmd.push_back(1u << 21u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+		}
+		AppendReleaseMem32(cmd, label_addr, 1u);
+		AppendWaitRegMem32Equal(cmd, label_addr, 1u);
+		gpu.Submit(cmd);
+		gpu.WaitForIdle();
+		const uint64_t emitted_delta = gpu.EmittedOperations() - emitted_before;
+		if (emitted_delta > 6u) {
+			std::fprintf(stderr, "noop events and writebacks emitted=%llu expected<=6\n",
+			             static_cast<unsigned long long>(emitted_delta));
+			failure = "no-op EVENT_WRITE or redundant WriteBackImages emitted unnecessary callbacks";
+		} else if (FinishAndReadWord(renderer, label_addr) != 1u) {
+			failure = "RELEASE_MEM label did not write expected value after no-op events";
+		}
+
+		if (failure == nullptr) {
+			const uint64_t wakeup_label = label_addr + 0x100u;
+			Libs::LibKernel::Memory::WriteBacking(wakeup_label, zeros.data(), sizeof(uint32_t));
+			std::vector<uint32_t> wait_cmd;
+			AppendWaitRegMem32Equal(wait_cmd, wakeup_label, 0xCAFEBABEu);
+			AppendReleaseMem32(wait_cmd, wakeup_label + 0x40u, 0x12345678u);
+			gpu.Submit(wait_cmd);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			const uint32_t wake_value = 0xCAFEBABEu;
+			std::vector<uint32_t> wake_cmd;
+			AppendReleaseMem32(wake_cmd, wakeup_label, wake_value);
+			gpu.SubmitCompute(0x20u, wake_cmd);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, wakeup_label + 0x40u) != 0x12345678u) {
+				failure = "WAIT_REG_MEM did not wake and complete after NotifyLabelProgress";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> event_cmd;
+			event_cmd.push_back(KYTY_PM4(2, EventWriteOpcode, 0));
+			event_cmd.push_back(0x07u);
+			AppendReleaseMem32(event_cmd, label_addr + 0x200u, 0xDEADBEEFu);
+			AppendWaitRegMem32Equal(event_cmd, label_addr + 0x200u, 0xDEADBEEFu);
+			gpu.Submit(event_cmd);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, label_addr + 0x200u) != 0xDEADBEEFu) {
+				failure = "EVENT_WRITE(0x07) barrier path failed to complete subsequent label";
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -1402,6 +1489,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeCleanPm4PacketOnGpuModifiedPageSkipsReadback(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeNoopEventsAndRedundantWritebacksSkipCallbacks(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}
