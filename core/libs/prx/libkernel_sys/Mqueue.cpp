@@ -226,7 +226,7 @@ std::uint64_t MonotonicDeadline(const GuestTimespec* abstime) {
     KernelTimespec realtime{};
     clock_gettime_nid_postfix(GuestClockRealtime, &realtime);
     return MqueueWait::MonotonicDeadline(abstime->seconds, abstime->nanoseconds, realtime.tv_sec, realtime.tv_nsec,
-                                         TimedWait::NowNanos());
+                                         TimedWait::ClockNanos());
 }
 
 template <typename Ready>
@@ -238,9 +238,10 @@ int WaitFor(const Open& open, std::unique_lock<std::mutex>& lock, TimedWait::Con
         return 0;
     }
     if (abstime->nanoseconds < 0 || abstime->nanoseconds >= 1000000000) return GuestEinval;
+    const TimedWait::CivilClockWait civil(!KernelClockStandsStillInPauses(GuestClockRealtime));
     const std::uint64_t deadline = MonotonicDeadline(abstime);
     return MqueueWait::WaitUntilMonotonic(
-               deadline, ready, [] { return TimedWait::NowNanos(); },
+               deadline, ready, [] { return TimedWait::ClockNanos(); },
                [&](std::uint64_t waitDeadline, const auto& predicate) {
                    return signal.WaitUntil(lock, waitDeadline, predicate);
                })

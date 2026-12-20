@@ -606,6 +606,15 @@ public:
                 fn(idx);
             }
         };
+        struct JoinGuard {
+            std::mutex& doneMutex;
+            std::condition_variable& doneCv;
+            std::size_t& remainingWorkers;
+            ~JoinGuard() {
+                std::unique_lock doneLock(doneMutex);
+                doneCv.wait(doneLock, [&] { return remainingWorkers == 0; });
+            }
+        } joinGuard{doneMutex, doneCv, remainingWorkers};
         {
             std::lock_guard lock(mutex_);
             job_ = &job;
@@ -617,8 +626,6 @@ public:
         }
         cv_.notify_all();
         job();
-        std::unique_lock doneLock(doneMutex);
-        doneCv.wait(doneLock, [&] { return remainingWorkers == 0; });
     }
 
 private:
@@ -647,13 +654,16 @@ private:
                             }
                         }
                         if (!work) continue;
+                        struct WorkerDone {
+                            std::mutex* doneMutex;
+                            std::condition_variable* doneCv;
+                            std::size_t* remaining;
+                            ~WorkerDone() {
+                                std::lock_guard doneLock(*doneMutex);
+                                if (--(*remaining) == 0) doneCv->notify_one();
+                            }
+                        } workerDone{doneMutex, doneCv, remaining};
                         (*job)();
-                        bool last = false;
-                        {
-                            std::lock_guard doneLock(*doneMutex);
-                            last = (--(*remaining) == 0);
-                        }
-                        if (last) doneCv->notify_one();
                     }
                 }).detach();
             }
