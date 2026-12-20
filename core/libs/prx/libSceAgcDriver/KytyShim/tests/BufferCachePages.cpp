@@ -1064,6 +1064,88 @@ const char* CheckFormattedReadBufferUsesCacheWhenNoImageStarts(RenderContext& re
 	return nullptr;
 }
 
+const char* CheckPriorityNotifyElisionAndCleanGuards(RenderContext& renderer, CommandScheduler& scheduler,
+                                                     BufferCache& buffers, TextureCache& textures,
+                                                     uint64_t address, uint64_t unrelated) {
+	if (textures.OverlapsSurfaceMeta(address, 64)) return "OverlapsSurfaceMeta reported hit on clean address";
+	if (textures.WriteBackTick(address, 64) != 0) return "WriteBackTick reported pending writeback on clean address";
+	if (buffers.HasGpuDirtyBytes(address, 64)) return "HasGpuDirtyBytes reported dirty bytes on clean page";
+
+	const uint64_t depth_addr = address;
+	const uint64_t meta_addr  = address + Page;
+	if (!renderer.MapMemory(depth_addr, 4 * Page)) {
+		return "could not map depth target memory for HTILE metadata test";
+	}
+	TextureCache::ImageDesc desc {};
+	desc.type                   = TextureCache::BindingType::DepthTarget;
+	desc.info.data              = {depth_addr, 0};
+	desc.info.pixel_format      = vk::Format::eD32Sfloat;
+	desc.info.guest_format      = Prospero::BufferFormat::k32Float;
+	desc.info.type              = Prospero::ImageType::kColor2D;
+	desc.info.extent            = vk::Extent3D {16u, 16u, 1u};
+	desc.info.resources         = {.levels = 1u, .layers = 1u};
+	desc.info.pitch             = 16u;
+	desc.info.bytes_per_block   = 4u;
+	desc.info.samples           = 1u;
+	desc.info.tile_mode         = Prospero::TileMode::kLinear;
+	desc.info.metadata.range    = {meta_addr, Page};
+	desc.info.metadata.kind     = ImageMetadataKind::Htile;
+	desc.info.UpdateSize();
+	desc.view_info.format       = vk::Format::eD32Sfloat;
+	desc.view_info.type         = vk::ImageViewType::e2D;
+	desc.view_info.aspect       = vk::ImageAspectFlagBits::eDepth;
+	desc.view_info.level_count  = 1u;
+	desc.view_info.layer_count  = 1u;
+	desc.view_info.usage        = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+	ImageId depth_id = textures.FindImage(desc);
+	if (!depth_id) {
+		renderer.UnmapMemory(depth_addr, 4 * Page);
+		return "failed to create depth target for HTILE metadata test";
+	}
+	(void)textures.FindDepthTarget(depth_id, desc, nullptr, {1.0f, 0});
+	if (!textures.OverlapsSurfaceMeta(meta_addr, 64)) {
+		scheduler.Finish();
+		renderer.UnmapMemory(depth_addr, 4 * Page);
+		return "OverlapsSurfaceMeta missed registered HTILE range";
+	}
+	if (textures.OverlapsSurfaceMeta(unrelated, 64)) {
+		scheduler.Finish();
+		renderer.UnmapMemory(depth_addr, 4 * Page);
+		return "OverlapsSurfaceMeta falsely matched unrelated page";
+	}
+	desc.info.metadata.range = {meta_addr, 2 * Page};
+	(void)textures.FindDepthTarget(depth_id, desc, nullptr, {1.0f, 0});
+	if (!textures.OverlapsSurfaceMeta(meta_addr + Page, 64)) {
+		scheduler.Finish();
+		renderer.UnmapMemory(depth_addr, 4 * Page);
+		return "OverlapsSurfaceMeta missed expanded HTILE tail";
+	}
+	scheduler.Finish();
+	renderer.UnmapMemory(depth_addr, 4 * Page);
+	if (textures.OverlapsSurfaceMeta(meta_addr, 64)) {
+		return "OverlapsSurfaceMeta stayed true after unmap";
+	}
+
+	const auto notifies0 = scheduler.PriorityNotifies();
+	constexpr size_t Burst = 64;
+	std::vector<size_t> order;
+	order.reserve(Burst);
+	for (size_t i = 0; i < Burst; ++i) {
+		scheduler.DeferPriorityOperation([&order, i] { order.push_back(i); }, address, 4);
+	}
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Flush();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	const auto notifies_delta = scheduler.PriorityNotifies() - notifies0;
+	if (order.size() != Burst) return "not all burst priority operations ran";
+	for (size_t i = 0; i < Burst; ++i) {
+		if (order[i] != i) return "burst priority operations ran out of FIFO order";
+	}
+	if (notifies_delta >= 16) return "QueuePriorityOperation notified sleeping thread too many times during burst";
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1152,6 +1234,11 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 			scheduler.Finish();
 			renderer.UnmapMemory(fmt_page, 3 * Page);
 		}
+	}
+	if (failures == 0) {
+		failures += Report(CheckPriorityNotifyElisionAndCleanGuards(
+		    renderer, scheduler, buffers, renderer.GetTextureCache(),
+		    BlockAt(address, 2) + 12 * Page, BlockAt(address, 2) + 20 * Page));
 	}
 	if (failures == 0) {
 		failures += Report(CheckGuestHostViewSharedSlabCoalescing(scheduler, buffers));

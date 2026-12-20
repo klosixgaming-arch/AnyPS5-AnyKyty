@@ -648,6 +648,7 @@ private:
 		ReadbackPublication::Ticket publication;
 	};
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
+	std::atomic<bool>                                 m_has_inflight_readbacks {false};
 	struct PendingGpuLabel {
 		uint64_t address = 0;
 		uint64_t size    = 0;

@@ -102,12 +102,14 @@ struct BufferCacheTestAccess {
 		    : cache(cache_ref), batch_id(0xdeadbeefcafebabeull) {
 			std::lock_guard lock(cache.m_readback_state_mutex);
 			cache.m_inflight_readbacks.push_back({begin, end, tick, batch_id, {}});
+			cache.m_has_inflight_readbacks.store(true, std::memory_order_release);
 		}
 		~ScopedMainQueueInFlight() {
 			std::lock_guard lock(cache.m_readback_state_mutex);
 			std::erase_if(cache.m_inflight_readbacks, [this](const BufferCache::InFlightReadback& readback) {
 				return readback.batch_id == batch_id && !readback.publication;
 			});
+			cache.m_has_inflight_readbacks.store(!cache.m_inflight_readbacks.empty(), std::memory_order_release);
 		}
 		ScopedMainQueueInFlight(const ScopedMainQueueInFlight&)            = delete;
 		ScopedMainQueueInFlight& operator=(const ScopedMainQueueInFlight&) = delete;
@@ -121,12 +123,14 @@ struct BufferCacheTestAccess {
 		    : cache(cache_ref), publication(std::move(ticket)) {
 			std::lock_guard lock(cache.m_readback_state_mutex);
 			cache.m_inflight_readbacks.push_back({begin, end, tick, 0, publication});
+			cache.m_has_inflight_readbacks.store(true, std::memory_order_release);
 		}
 		~ScopedCopyQueueInFlight() {
 			std::lock_guard lock(cache.m_readback_state_mutex);
 			std::erase_if(cache.m_inflight_readbacks, [this](const BufferCache::InFlightReadback& readback) {
 				return readback.publication == publication;
 			});
+			cache.m_has_inflight_readbacks.store(!cache.m_inflight_readbacks.empty(), std::memory_order_release);
 		}
 		ScopedCopyQueueInFlight(const ScopedCopyQueueInFlight&)            = delete;
 		ScopedCopyQueueInFlight& operator=(const ScopedCopyQueueInFlight&) = delete;

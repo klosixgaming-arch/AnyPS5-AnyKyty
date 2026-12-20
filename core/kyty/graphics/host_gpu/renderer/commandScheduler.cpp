@@ -533,13 +533,20 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, 
 		bool notify = false;
 		{
 			Common::ScopedLock lock(m_guest_writes_mutex);
-			const auto it = std::find_if(m_guest_writes.begin(), m_guest_writes.end(),
-			                             [id](const GuestWrite& write) { return write.id == id; });
-			EXIT_IF(it == m_guest_writes.end());
-			if (it->gpu_ordered) {
-				m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+			if (!m_guest_writes.empty() && m_guest_writes.front().id == id) {
+				if (m_guest_writes.front().gpu_ordered) {
+					m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+				}
+				m_guest_writes.pop_front();
+			} else {
+				const auto it = std::find_if(m_guest_writes.begin(), m_guest_writes.end(),
+				                             [id](const GuestWrite& write) { return write.id == id; });
+				EXIT_IF(it == m_guest_writes.end());
+				if (it->gpu_ordered) {
+					m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+				}
+				m_guest_writes.erase(it);
 			}
-			m_guest_writes.erase(it);
 			m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
 			notify = m_guest_writes_waiters != 0;
 		}
@@ -712,8 +719,15 @@ uint64_t CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&&
 		m_priority_operations.push({std::move(operation), CurrentTick()});
 		const auto seq = m_priority_enqueued.fetch_add(1, std::memory_order_release) + 1u;
 		UpdateOldestPriorityTick();
+		const bool notify = m_priority_sleeping;
+		if (notify) {
+			m_priority_sleeping = false;
+		}
 		lock.unlock();
-		m_operation_available.notify_one();
+		if (notify) {
+			m_priority_notifies.fetch_add(1, std::memory_order_relaxed);
+			m_operation_available.notify_one();
+		}
 		return seq;
 	}
 	if (g_deferred_callback_scheduler == this) {
@@ -763,9 +777,11 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 		batch.clear();
 		{
 			Common::UniqueLock lock(m_operation_mutex);
+			m_priority_sleeping = true;
 			m_operation_available.wait(lock.Native(), [this, &stop]() KYTY_REQUIRES(m_operation_mutex) {
 				return stop.stop_requested() || !m_priority_operations.empty();
 			});
+			m_priority_sleeping = false;
 			if (stop.stop_requested()) {
 				return;
 			}

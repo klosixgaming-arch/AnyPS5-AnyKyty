@@ -645,6 +645,8 @@ private:
 	void                      DropPendingMetaClearsLocked(uint64_t address, uint64_t size)
 	    KYTY_REQUIRES(m_pending_meta_lock);
 	void                      UpdatePendingMetaBoundsLocked() KYTY_REQUIRES(m_pending_meta_lock);
+	void                      UpdateSurfaceMetaBoundsLocked() KYTY_REQUIRES(m_lock);
+	[[nodiscard]] bool        MaybeSurfaceMeta(uint64_t address, uint64_t end) const;
 	void                      ErasePendingMetaClearsLocked(PendingMetaClears::iterator first, PendingMetaClears::iterator last)
 	    KYTY_REQUIRES(m_pending_meta_lock);
 	void HoldPendingMetaPagesLocked(uint64_t address, uint64_t size, bool hold) KYTY_REQUIRES(m_pending_meta_lock);
@@ -791,6 +793,7 @@ private:
 	};
 	Common::AnnotatedMutex                            m_write_back_mutex;
 	std::vector<std::shared_ptr<WriteBack>>           m_write_backs KYTY_GUARDED_BY(m_write_back_mutex);
+	std::atomic<bool>                                 m_has_write_backs {false};
 	std::vector<CompletionWrite>                      m_completion_writes KYTY_GUARDED_BY(m_write_back_mutex);
 	std::unordered_set<uint64_t>                      m_readback_consumers;
 	std::atomic<uint32_t>                             m_lazy_images {0};
@@ -814,6 +817,10 @@ private:
 	std::vector<ParkedImage>                          m_parked_images;
 	uint64_t                                          m_parked_bytes = 0;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	std::atomic<uint64_t>                             m_surface_meta_count {0};
+	std::atomic<uint64_t>                             m_surface_meta_begin {UINT64_MAX};
+	std::atomic<uint64_t>                             m_surface_meta_end {0};
+	std::array<std::atomic<uint64_t>, 64>             m_surface_meta_granules {};
 	Common::AnnotatedMutex                            m_pending_meta_lock;
 	PendingMetaClears                                 m_pending_meta_clears KYTY_GUARDED_BY(m_pending_meta_lock);
 	std::map<uint64_t, uint32_t>                      m_pending_meta_pages KYTY_GUARDED_BY(m_pending_meta_lock);
