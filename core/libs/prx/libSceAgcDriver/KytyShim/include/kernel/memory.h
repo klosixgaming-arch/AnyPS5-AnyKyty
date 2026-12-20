@@ -154,6 +154,8 @@ struct PopulatedRunsCursor {
 bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs);
 bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs,
                          PopulatedRunsCursor& cursor_cache);
+bool TryGetPopulatedSpan(const uint8_t* host, uint64_t required_bytes, const uint8_t* window_begin, const uint8_t* window_end,
+                         const uint8_t*& span_begin, uint64_t& span_bytes);
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
 struct WindowsSparseDirectShadow {
 	uint64_t owner;
