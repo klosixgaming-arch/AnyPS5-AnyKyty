@@ -23,18 +23,8 @@ public:
         FileByteOffset codeSectionOffset,
         FileByteOffset codeSectionSize,
         std::string_view input = {},
-        const std::vector<CodeRange>& unwindRanges = {}) = 0;
-
-    virtual std::vector<std::size_t> ScanCodeSectionForSyscalls(
-        const std::vector<std::uint8_t>& codeSection,
-        FileByteOffset codeSectionOffset,
-        FileByteOffset codeSectionSize,
-        std::string_view input,
-        const std::vector<CodeRange>& unwindRanges,
-        std::vector<RoutedSyscallStub>* routedStubs) {
-        if (routedStubs) routedStubs->clear();
-        return ScanCodeSectionForSyscalls(codeSection, codeSectionOffset, codeSectionSize, input, unwindRanges);
-    }
+        const std::vector<CodeRange>& unwindRanges = {},
+        std::vector<RoutedSyscallStub>* routedStubs = nullptr) = 0;
 
     virtual bool TrapsSdkStubs() const { return false; }
 };

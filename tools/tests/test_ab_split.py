@@ -692,6 +692,20 @@ class AbRotationTests(unittest.TestCase):
         self.assertEqual(busy["noise"]["n"], 4)
         self.assertNotIn("arm", busy)
 
+    def test_unmarked_log_diagnostic_names_the_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cold run.log"
+            path.write_text("[present] ordinary run", encoding="utf-8")
+            for flags in ([], ["--json"]):
+                result = subprocess.run([sys.executable, ab_split.__file__, path, *flags],
+                                        capture_output=True, encoding="utf-8", timeout=10)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("FAIL: no [ab] phase lines", result.stderr)
+                self.assertIn(path.name, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+
     def test_cli_names_the_only_non_default_arm(self):
         rotated = plan_log(["A", "X"], True, 2, {"X": 10.0})
         partial = plan_log(["A", "B", "X"], False, 1, {"B": 10.0})
@@ -768,6 +782,24 @@ class AbRotationTests(unittest.TestCase):
         lines = [line for line in plan_log(["A", "B"], True, 2, {"B": 10.0}) if not line.startswith("[ab] in-run A/B:")]
         rows = {row["metric"]: row for row in ab_split.split(lines)["metrics"]}
         self.assertEqual(rows["GPU busy ms/frame"]["noise"]["n"], 2)
+
+class ClosedOutputPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.txt"
+            path.write_text("".join(log()), encoding="utf-8")
+            for flags in ([], ["--json"]):
+                with self.subTest(flags=flags):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        completed = subprocess.run([sys.executable, str(Path(ab_split.__file__)), str(path), *flags],
+                                                   stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    self.assertEqual(completed.stderr, b"")
+
 
 if __name__ == "__main__":
     unittest.main()

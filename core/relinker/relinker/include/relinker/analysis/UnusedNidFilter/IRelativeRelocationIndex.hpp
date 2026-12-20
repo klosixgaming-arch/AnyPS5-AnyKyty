@@ -15,7 +15,7 @@ public:
     virtual ~IRelativeRelocationIndex() = default;
     virtual std::optional<VirtualAddress> TargetOfSlot(VirtualAddress slotVaddr) const = 0;
     virtual std::vector<VirtualAddress> Targets() const = 0;
-    virtual std::map<VirtualAddress, VirtualAddress> SlotTargets() const { return {}; }
+    virtual std::map<VirtualAddress, VirtualAddress> SlotTargets() const = 0;
 };
 
 std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(

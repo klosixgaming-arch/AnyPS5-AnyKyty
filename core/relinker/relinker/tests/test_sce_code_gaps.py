@@ -14,7 +14,7 @@ SYSCALL = bytes.fromhex("0f 05 c3")
 SYSCALL_NUMBER = bytes.fromhex("b8 14 00 00 00")
 TABLE = bytes.fromhex("0c 05 00 00 0f 05 00 b0 0f 05 00 00 10 05 00 50")
 GAP = FUNCTION + FUNCTION_SIZE
-TARGETS = (("linux", []), ("windows", ["--windows", "--no-frame-red-zone"]), ("macos", ["--macos"]))
+TARGETS = (("linux", []), ("windows", ["--windows"]), ("macos", ["--macos"]))
 SKIPPED = "Skipped %d syscall byte pattern(s) without a syscall number outside the unwind functions, the first at code offset %#x"
 MOV_EAX_SYSCALL = bytes.fromhex("b8 3b 00 00 00 0f 05 c3")
 UNDECODABLE = bytes.fromhex("0f 78 11 22 33 44")
@@ -137,6 +137,9 @@ def main():
         for target, flags in TARGETS:
             run(relinker, work, "sce-gap-slot-" + target, executable(SLOT), flags)
             run_module(relinker, work, "sce-module-gap-slot-" + target, module(False), flags)
+            intel_flags = [*flags, "--to-rosetta"] if target == "macos" else [*flags, "--to-intel"]
+            run(relinker, work, "sce-gap-slot-" + target + "-to-intel", executable(SLOT), intel_flags)
+            run_module(relinker, work, "sce-module-gap-slot-" + target + "-to-intel", module(False), intel_flags)
             run(relinker, work, "sce-nested-function-syscall-" + target, nested_executable(), flags,
                 ["Forbidden syscall instruction at code offset 0x1c2"])
             run(relinker, work, "sce-gap-syscall-after-jump-table-" + target, jump_table_executable(), flags,
@@ -182,7 +185,11 @@ def main():
             ["Forbidden syscall instruction at code offset 0x220"])
         run(relinker, work, "sce-function-slot", executable(function=SLOT), [],
             ["Cannot decode instruction", "offset 0x200"])
+        run(relinker, work, "sce-function-slot-to-intel", executable(function=SLOT), ["--to-intel"],
+            ["Cannot decode instruction", "offset 0x200"])
         run(relinker, work, "sysv-gap-slot", executable(SLOT, sce_block=False), [],
+            ["Cannot decode instruction", "offset 0x210"])
+        run(relinker, work, "sysv-gap-slot-to-intel", executable(SLOT, sce_block=False), ["--to-intel"],
             ["Cannot decode instruction", "offset 0x210"])
         run(relinker, work, "sce-gap-instruction-into-function", executable(function=SYSCALL, before_function=b"\x90" * 15 + b"\xb8"), [],
             ["Forbidden syscall instruction at code offset 0x200"])

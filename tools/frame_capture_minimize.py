@@ -1,6 +1,6 @@
 import argparse
-import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -171,47 +171,6 @@ def drain_replay_group(process):
         raise ReplayCleanupError(f"cannot confirm replay process group cleanup: {error}") from error
 
 
-def contain_replay_process(pid, prepare):
-    params = inspect.signature(command_lifecycle.contain).parameters.values()
-    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params) or len(params) >= 2:
-        return command_lifecycle.contain(pid, prepare)
-    job = command_lifecycle.new_job()
-    try:
-        if prepare is not None:
-            prepare(job)
-        process = command_lifecycle.win32("OpenProcess", command_lifecycle.PROCESS_SET_QUOTA_AND_TERMINATE, False, pid)
-        try:
-            command_lifecycle.win32("AssignProcessToJobObject", job, process)
-        finally:
-            command_lifecycle.close(process)
-        snapshot = command_lifecycle.win32("CreateToolhelp32Snapshot", command_lifecycle.TH32CS_SNAPTHREAD, 0,
-                                           failed=(command_lifecycle.INVALID_HANDLE_VALUE,))
-        resumed = 0
-        try:
-            entry = command_lifecycle.ThreadEntry(ctypes.sizeof(command_lifecycle.ThreadEntry))
-            more = command_lifecycle.KERNEL32.Thread32First(snapshot, ctypes.byref(entry))
-            while more:
-                if entry.owner == pid:
-                    thread = command_lifecycle.win32("OpenThread", command_lifecycle.THREAD_SUSPEND_RESUME, False, entry.thread)
-                    try:
-                        count = command_lifecycle.win32("ResumeThread", thread, failed=(0xFFFFFFFF,))
-                        if count != 1:
-                            raise command_lifecycle.GateError(f"process {pid}: initial thread had unexpected suspend count {count}")
-                        resumed += 1
-                    finally:
-                        command_lifecycle.close(thread)
-                more = command_lifecycle.KERNEL32.Thread32Next(snapshot, ctypes.byref(entry))
-        finally:
-            command_lifecycle.close(snapshot)
-        if not resumed:
-            raise command_lifecycle.GateError(f"process {pid}: no thread to resume after joining the job")
-        return job
-    except BaseException:
-        command_lifecycle.KERNEL32.TerminateJobObject(job, 1)
-        command_lifecycle.close(job)
-        raise
-
-
 def run_replay(command, stdout, stderr, timeout):
     if sys.platform in ("cygwin", "msys") or os.name not in ("nt", "posix"):
         raise RuntimeError("use native Windows Python or a POSIX host to contain replay processes")
@@ -225,7 +184,7 @@ def run_replay(command, stdout, stderr, timeout):
                                    creationflags=command_lifecycle.CREATE_SUSPENDED)
         tracker = ReplayJob(process)
         try:
-            job = contain_replay_process(process.pid, tracker.prepare)
+            job = command_lifecycle.contain(process.pid, tracker.prepare)
         except BaseException as error:
             tracker.close()
             try:
@@ -495,8 +454,8 @@ def parse_args(argv=None):
         parser.error("--confirm-runs must be at least 2")
     if args.max_trials < 1:
         parser.error("--max-trials must be positive")
-    if args.replay_timeout <= 0:
-        parser.error("--replay-timeout must be positive")
+    if not math.isfinite(args.replay_timeout) or args.replay_timeout <= 0:
+        parser.error("--replay-timeout must be a positive, finite number of seconds")
     if args.temp_dir is not None and not args.temp_dir.is_dir():
         parser.error("--temp-dir must name an existing directory")
     return args

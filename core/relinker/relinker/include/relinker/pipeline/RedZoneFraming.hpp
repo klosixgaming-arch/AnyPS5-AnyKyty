@@ -42,7 +42,7 @@ inline constexpr std::size_t RedZoneTableRvaOffset = 0x30;
 inline constexpr std::size_t RedZoneTableCountOffset = 0x34;
 inline constexpr std::size_t RedZoneTableEntryBytes = 8;
 
-RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& relaData, std::vector<Codegen::TrampolineSite>& trampolines, const std::string& prefix, const std::function<void(std::string_view)>& message);
+RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& relaData, std::vector<Codegen::TrampolineSite>& trampolines, const std::string& prefix, const std::function<void(std::string_view)>& message, const std::vector<Domain::CodeRange>& data = {});
 bool RedZoneFramingComplete(const RedZoneFramingResult& result);
 std::vector<RedZoneAddressRange> RedZoneUnframedRanges(const std::vector<Codegen::RedZoneUnframed>& unframed);
 std::optional<std::vector<RedZoneRvaRange>> RedZoneRvaRanges(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const RedZoneFramingResult& result);

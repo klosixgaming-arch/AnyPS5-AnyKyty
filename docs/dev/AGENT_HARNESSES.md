@@ -44,12 +44,14 @@ An agent follows the same rules as a contributor. Items 2, 3 and 4 restate [CONT
 1. Read AGENTS.md and CONTRIBUTING.md before the first edit. *Recommendation.*
 2. Start a new branch from the current `AnyKyty`.
 3. Run `python3 tools/pr_overlap.py --names <function>` before implementing a function, `python3 tools/check_conventions.py --base origin/AnyKyty` before a push, and `python3 tools/pr_overlap.py --branch <branch>` before opening a pull request.
-4. Fill every line of the [pull request template](../../.github/pull_request_template.md).
+4. Fill every line of the [pull request template](../../.github/pull_request_template.md) and set `AI-assisted` to yes. *Recommendation:* name the harness and the model in the Tested section.
 5. Run GPU validation with the environment of AGENTS.md. *Recommendation:* run GPU tests one at a time on a machine.
 6. *Recommendation:* read the pull request for instructions about testing before a run on a platform, and report the run as `docs/dev/TEST_REPORTS.md` describes (added by #29972).
 7. *Recommendation:* open a pull request or an issue, or comment on a pull request, only when the contributor who runs the agent asks for it.
 8. *Recommendation:* run `git status` before every commit, and do not commit local tool files: settings, memory, local agent definitions or local instruction files.
 9. *Recommendation:* give each agent session that runs at the same time as another its own Git worktree and build directory, so one session does not switch the branch, submodules or build tree under another.
+
+The pull request keeps its `AI-assisted` line. A harness may also add a commit trailer that names the agent and the model; that trailer does not replace the field.
 
 ## Checking several branches
 

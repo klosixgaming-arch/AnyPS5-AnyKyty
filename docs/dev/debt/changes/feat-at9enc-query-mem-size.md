@@ -2,7 +2,7 @@
 
 ## change [libSceAt9Enc]
 
-- [libSceAt9Enc](../../../core/libs/prx/libSceAt9Enc/Export.cpp) (libSceAt9Enc, sysmodule id `0x000000d1`) has no encoder, so `sceAt9EncClearContext`, `sceAt9EncCreateEncoder`, `sceAt9EncEncode` and `sceAt9EncFlush` still throw. `sceAt9EncQueryMemSize` validates its 0x34-byte parameter block and computes the required size from the 13.42 module's lookup tables and allocation formula; this was read from disassembly, not run on a console. A title imports the exports and fails to load (`libSceAt9Enc.prx: cannot open shared object file`) when the library is absent. The names are from the aerolib NID list, and the name reads as the ATRAC9 encoder, unconfirmed
+- [libSceAt9Enc](../../../core/libs/prx/libSceAt9Enc/Export.cpp) (libSceAt9Enc, sysmodule id `0x000000d1`) has no encoder, so `sceAt9EncClearContext`, `sceAt9EncCreateEncoder`, `sceAt9EncEncode` and `sceAt9EncFlush` still throw. `sceAt9EncQueryMemSize` validates its 0x34-byte parameter block and computes the required size from the 13.42 module's lookup tables and allocation formula; this was read from disassembly, not run on a console. PPSA03332 imports the exports and fails to load (`libSceAt9Enc.prx: cannot open shared object file`) when the library is absent. The names are from the aerolib NID list, and the name reads as the ATRAC9 encoder, unconfirmed
 
 ## change [sceAt9Enc*]
 

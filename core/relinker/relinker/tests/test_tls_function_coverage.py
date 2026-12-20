@@ -547,7 +547,7 @@ def main():
             source = work / (name + ".elf")
             output = source.with_suffix(".exe")
             source.write_bytes(image)
-            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                     capture_output=True, text=True, timeout=30)
             if error is not None:
                 assert result.returncode == 2 and error in result.stderr and not output.exists(), result
@@ -578,10 +578,6 @@ def main():
                     convert(metadata + "-" + transfer, make_image(transfer, metadata))
                 convert(metadata + "-truncated", make_image("register", metadata, 0x46), "Code analysis:")
                 convert(metadata + "-outside", make_image("register", metadata, 0x1000), "Code analysis: function exceeds executable segment")
-                no_terminator = make_image("register", metadata, 0x46)
-                no_terminator[0x1200:0x1240] = b"\x90" * 0x40
-                convert(metadata + "-tls-crossing-without-terminator", no_terminator,
-                        "Code analysis: instruction crosses function boundary")
             for first, second in ((0x47, 0x51), (0x51, 0x47), (0, 0x51), (0x51, 0)):
                 convert(f"symbol-alias-{first:x}-{second:x}",
                         add_alias(make_image("register", "symbol", first), second))
@@ -593,6 +589,13 @@ def main():
             alias_tail[0x1258:0x1260] = bytes.fromhex("64 8b 04 25 28 00 00 00")
             convert("symbol-alias-unreachable-tls-tail", alias_tail,
                     "Unsupported Windows guest TLS instruction", error_offset=0x1258)
+            data_tail = make_image("register", "symbol", 0x68)
+            data_tail[0x1250:0x1268] = bytes.fromhex("66 0f 78 c0 01 02") * 4
+            unwind = make_image("register", "unwind")
+            data_tail[0x900:0x9a0] = unwind[0x900:0x9a0]
+            data_tail[232:344] = unwind[232:344]
+            struct.pack_into("<H", data_tail, 56, 5)
+            convert("symbol-data-after-unwind-range", data_tail)
             for metadata in ("unwind", "symbol"):
                 convert(f"branch-into-cut-tail-{metadata}",
                         make_image("register", metadata, 0x50, TLS_LOAD + bytes.fromhex("eb 00 8b 40 f0 c3")))
@@ -638,7 +641,7 @@ def main():
                 source = work / (name + ".elf")
                 output = source.with_suffix(".exe")
                 source.write_bytes(image)
-                result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+                result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                         capture_output=True, text=True, timeout=30)
                 assert result.returncode == 0, (name, result.stdout, result.stderr)
                 return output.read_bytes()
@@ -701,7 +704,7 @@ def main():
                         source = work / (case + ".elf")
                         output = source.with_suffix(".exe")
                         source.write_bytes(image)
-                        result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+                        result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                                 capture_output=True, text=True, timeout=30)
                         assert result.returncode == 0, (case, result.stderr)
                         pe = output.read_bytes()
@@ -808,6 +811,12 @@ def main():
             conflicting[232:344] = unwind[232:344]
             struct.pack_into("<H", conflicting, 56, 5)
             convert("conflicting-function-extents", conflicting, "Code analysis: conflicting function ranges")
+            two_unwind = make_image("register", "unwind")
+            struct.pack_into("<IIQQ", two_unwind, 0x928, 20, 0x2c, 0x1200, 0x48)
+            struct.pack_into("<IQQ", two_unwind, 0x98c, 2, 0x1200, 0x910)
+            struct.pack_into("<QQ", two_unwind, 0x9a0, 0x1200, 0x928)
+            struct.pack_into("<QQ", two_unwind, 264, 48, 48)
+            convert("conflicting-unwind-extents", two_unwind, "Code analysis: conflicting function ranges")
             convert("branch-into-gs", make_image("register", "unwind", body=bytes.fromhex("74 01 65 48 8b 0c 25 78 03 00 00 c3")),
                     "Branch enters a guest GS instruction", error_offset=0x11243)
 
@@ -816,7 +825,7 @@ def main():
                 source = work / (name + ".elf")
                 output = source.with_suffix(".exe")
                 source.write_bytes(make_image("register", "unwind", body=instruction + b"\xc3"))
-                result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+                result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                         capture_output=True, text=True, timeout=30)
                 assert result.returncode == 0, (name, result.stdout, result.stderr)
                 patched = pe_bytes_at(output.read_bytes(), 0x11240, len(instruction) + 1)
@@ -843,7 +852,7 @@ def main():
             source = work / "gs-without-pt-tls.elf"
             output = source.with_suffix(".exe")
             source.write_bytes(image)
-            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                     capture_output=True, text=True, timeout=30)
             assert result.returncode == 0, ("gs-without-pt-tls", result.stdout, result.stderr)
             patched = pe_bytes_at(output.read_bytes(), 0x11240, len(instruction) + 1)

@@ -579,6 +579,18 @@ class MainTests(unittest.TestCase):
         with patch("pr_ready.pr_labels.gh", return_value=json.dumps(page)), self.assertRaisesRegex(ValueError, "no cursor"):
             pr_ready.closed_with_label("o/r")
 
+    def test_base_scopes_closed_queue_cleanup(self):
+        seen = []
+
+        def fake(*args):
+            seen.append(args)
+            return json.dumps({"data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}})
+
+        with patch("pr_ready.pr_labels.gh", fake):
+            pr_ready.closed_with_label("o/r", "AnyKyty")
+        self.assertIn("base=AnyKyty", seen[0])
+
 
 class AuthorFetchTests(unittest.TestCase):
     def test_repeated_pull_number_in_author_pages_is_rejected(self):

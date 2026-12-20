@@ -32,9 +32,24 @@ static constexpr std::array<std::uint8_t, 23> SDK_GENERIC_SYSCALL_STUB{
     0x4D, 0x89, 0xC2, 0x4D, 0x89, 0xC8, 0x4C, 0x8B, 0x4C, 0x24, 0x08,
 };
 
-static bool IsSdkSyscallStub(const std::vector<std::uint8_t>& code, const std::size_t syscallOffset, const std::size_t limit) {
+static std::optional<std::uint32_t> SdkSyscallStubNumber(const std::vector<std::uint8_t>& code, const std::size_t syscallOffset, const std::size_t limit) {
     constexpr std::array<std::uint8_t, 3> numberLoad{0x48, 0xC7, 0xC0};
     constexpr std::array<std::uint8_t, 3> argumentShuffle{0x49, 0x89, 0xCA};
+    if (limit > code.size() || syscallOffset > limit || limit - syscallOffset < 3u)
+        return std::nullopt;
+    if (syscallOffset < 10u)
+        return std::nullopt;
+    const auto begin = code.begin() + static_cast<std::ptrdiff_t>(syscallOffset - 10u);
+    if (!std::equal(numberLoad.begin(), numberLoad.end(), begin)
+        || !std::equal(argumentShuffle.begin(), argumentShuffle.end(), begin + 7)
+        || code[syscallOffset] != 0x0F || code[syscallOffset + 1] != 0x05 || code[syscallOffset + 2] != 0xC3)
+        return std::nullopt;
+    std::uint32_t number = 0;
+    std::memcpy(&number, code.data() + syscallOffset - 7u, sizeof(number));
+    return number;
+}
+
+static bool IsSdkSyscallStub(const std::vector<std::uint8_t>& code, const std::size_t syscallOffset, const std::size_t limit) {
     if (limit > code.size() || syscallOffset > limit || limit - syscallOffset < 3u)
         return false;
     if (syscallOffset >= SDK_GENERIC_SYSCALL_STUB.size()) {
@@ -43,12 +58,7 @@ static bool IsSdkSyscallStub(const std::vector<std::uint8_t>& code, const std::s
             && code[syscallOffset] == 0x0F && code[syscallOffset + 1] == 0x05 && code[syscallOffset + 2] == 0xC3)
             return true;
     }
-    if (syscallOffset < 10u)
-        return false;
-    const auto begin = code.begin() + static_cast<std::ptrdiff_t>(syscallOffset - 10u);
-    return std::equal(numberLoad.begin(), numberLoad.end(), begin)
-        && std::equal(argumentShuffle.begin(), argumentShuffle.end(), begin + 7)
-        && code[syscallOffset] == 0x0F && code[syscallOffset + 1] == 0x05 && code[syscallOffset + 2] == 0xC3;
+    return SdkSyscallStubNumber(code, syscallOffset, limit).has_value();
 }
 
 enum class ForbiddenInstruction {
@@ -398,38 +408,12 @@ static std::size_t NextRangeBegin(const std::vector<CodeRange>& ranges, const st
     return static_cast<std::size_t>(after->Begin);
 }
 
-static bool TestBit(const std::vector<std::uint64_t>& bits, const std::size_t index) {
-    return (bits[index >> 6] & (std::uint64_t{1} << (index & 63))) != 0;
-}
-
-static bool SetBit(std::vector<std::uint64_t>& bits, const std::size_t index) {
-    auto& word = bits[index >> 6];
-    const auto bit = std::uint64_t{1} << (index & 63);
-    if ((word & bit) != 0) return false;
-    word |= bit;
-    return true;
-}
-
-static void MarkRangeBits(std::vector<std::uint64_t>& bits, const std::size_t begin, const std::size_t end) {
-    if (begin >= end) return;
-    const auto firstWord = begin >> 6;
-    const auto lastWord = (end - 1) >> 6;
-    if (firstWord == lastWord) {
-        bits[firstWord] |= (~std::uint64_t{0} << (begin & 63)) & (~std::uint64_t{0} >> ((64 - (end & 63)) & 63));
-        return;
-    }
-    bits[firstWord] |= ~std::uint64_t{0} << (begin & 63);
-    for (std::size_t w = firstWord + 1; w < lastWord; ++w)
-        bits[w] = ~std::uint64_t{0};
-    bits[lastWord] |= ~std::uint64_t{0} >> ((64 - (end & 63)) & 63);
-}
-
-static void QueueInstructionTargets(std::vector<std::size_t>& pending, const std::vector<std::uint64_t>& visitedBits, const std::vector<std::uint64_t>& unwindBits, const Codegen::DecodedInstructionInfo& info, const std::vector<std::uint8_t>& code, const std::size_t pos, const std::size_t limit) {
+static void QueueInstructionTargets(std::vector<std::size_t>& pending, const std::vector<bool>& visited, const std::vector<CodeRange>& unwind, const Codegen::DecodedInstructionInfo& info, const std::vector<std::uint8_t>& code, const std::size_t pos, const std::size_t limit) {
     if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
         const auto target = static_cast<std::int64_t>(pos + info.Length) + info.BranchDisp;
         if (target >= 0 && target < static_cast<std::int64_t>(limit)) {
             const auto targetPos = static_cast<std::size_t>(target);
-            if (!TestBit(unwindBits, targetPos) && !TestBit(visitedBits, targetPos))
+            if (!ContainsOffset(unwind, targetPos) && !visited[targetPos])
                 pending.push_back(targetPos);
         }
     }
@@ -441,26 +425,20 @@ static void QueueInstructionTargets(std::vector<std::size_t>& pending, const std
         const auto target = static_cast<std::int64_t>(pos + info.Length) + disp;
         if (target >= 0 && target < static_cast<std::int64_t>(limit)) {
             const auto targetPos = static_cast<std::size_t>(target);
-            if (!TestBit(unwindBits, targetPos) && !TestBit(visitedBits, targetPos))
+            if (!ContainsOffset(unwind, targetPos) && !visited[targetPos])
                 pending.push_back(targetPos);
         }
     }
 }
 
 static std::vector<CodeRange> DiscoverRoutines(const std::vector<std::uint8_t>& code, const std::size_t limit, const std::vector<CodeRange>& unwindRanges) {
-    if (unwindRanges.empty() || limit == 0)
+    if (unwindRanges.empty())
         return {};
     const auto unwind = Codegen::MergeCodeRanges(unwindRanges);
     std::vector<CodeRange> routines = unwind;
     const Codegen::X64InstructionDecoder decoder;
-    const std::size_t wordCount = (limit + 63) / 64;
-    std::vector<std::uint64_t> unwindBits(wordCount, 0);
-    for (const auto& range : unwind) {
-        if (range.Begin < limit)
-            MarkRangeBits(unwindBits, static_cast<std::size_t>(range.Begin), static_cast<std::size_t>(std::min<ByteCount>(range.End, limit)));
-    }
     std::vector<std::size_t> pending;
-    std::vector<std::uint64_t> visitedBits(wordCount, 0);
+    std::vector<bool> visited(limit, false);
     for (const auto& range : unwind) {
         if (range.Begin >= limit)
             continue;
@@ -475,21 +453,22 @@ static std::vector<CodeRange> DiscoverRoutines(const std::vector<std::uint8_t>& 
             }
             if (info.Length == 0 || info.Length > end - pos)
                 break;
-            QueueInstructionTargets(pending, visitedBits, unwindBits, info, code, pos, limit);
-            MarkRangeBits(visitedBits, pos, pos + info.Length);
+            QueueInstructionTargets(pending, visited, unwind, info, code, pos, limit);
+            for (std::size_t b = 0; b < info.Length; ++b)
+                visited[pos + b] = true;
             pos += info.Length;
         }
     }
 
-    std::vector<std::uint64_t> exploredBits(wordCount, 0);
+    std::set<std::size_t> explored;
     while (!pending.empty()) {
         const auto root = pending.back();
         pending.pop_back();
-        if (root >= limit || TestBit(unwindBits, root) || !SetBit(exploredBits, root))
+        if (root >= limit || ContainsOffset(unwind, root) || !explored.insert(root).second)
             continue;
         auto pos = root;
-        while (pos < limit && !TestBit(unwindBits, pos)) {
-            if (TestBit(visitedBits, pos) && pos != root)
+        while (pos < limit && !ContainsOffset(unwind, pos)) {
+            if (visited[pos] && pos != root)
                 break;
             const auto fence = NextRangeBegin(unwind, pos, limit);
             Codegen::DecodedInstructionInfo info;
@@ -500,8 +479,9 @@ static std::vector<CodeRange> DiscoverRoutines(const std::vector<std::uint8_t>& 
             }
             if (info.Length == 0 || info.Length > fence - pos)
                 break;
-            QueueInstructionTargets(pending, visitedBits, unwindBits, info, code, pos, limit);
-            MarkRangeBits(visitedBits, pos, pos + info.Length);
+            QueueInstructionTargets(pending, visited, unwind, info, code, pos, limit);
+            for (std::size_t b = 0; b < info.Length; ++b)
+                visited[pos + b] = true;
             pos += info.Length;
             if (EndsControlFlow(info.FlowKind))
                 break;
@@ -516,14 +496,16 @@ class SyscallScanner : public ISyscallScanner {
 public:
     SyscallScanner(Domain::IProgress& progress, const bool trapSdkStubs) : progress(progress), trapSdkStubs(trapSdkStubs) {}
 
-    std::vector<std::size_t> ScanCodeSectionForSyscalls(const std::vector<std::uint8_t>& codeSection, FileByteOffset codeSectionOffset, FileByteOffset codeSectionSize, std::string_view input, const std::vector<CodeRange>& unwindRanges) override;
+    std::vector<std::size_t> ScanCodeSectionForSyscalls(const std::vector<std::uint8_t>& codeSection, FileByteOffset codeSectionOffset, FileByteOffset codeSectionSize, std::string_view input, const std::vector<CodeRange>& unwindRanges, std::vector<RoutedSyscallStub>* routedStubs = nullptr) override;
+
+    bool TrapsSdkStubs() const override { return trapSdkStubs; }
 
 private:
     Domain::IProgress& progress;
     bool trapSdkStubs;
 };
 
-std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::vector<std::uint8_t>& codeSection, const FileByteOffset codeSectionOffset, const FileByteOffset codeSectionSize, std::string_view input, const std::vector<CodeRange>& unwindRanges) {
+std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::vector<std::uint8_t>& codeSection, const FileByteOffset codeSectionOffset, const FileByteOffset codeSectionSize, std::string_view input, const std::vector<CodeRange>& unwindRanges, std::vector<RoutedSyscallStub>* routedStubs) {
     if (codeSectionSize > codeSection.size()) throw RelinkerException("Code section exceeds the input buffer", codeSectionOffset);
     if (codeSectionSize > std::numeric_limits<FileByteOffset>::max() - codeSectionOffset) throw RelinkerException("Code section offset overflow", codeSectionOffset);
     const auto limit = static_cast<std::size_t>(codeSectionSize);
@@ -545,13 +527,17 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
         const std::size_t opcode = start + opcodeOffset;
         const std::size_t spanLimit = std::min(limit, start + static_cast<std::size_t>(match.Length));
 
-        if (opcode >= spanLimit || (codeSection[opcode] != SYSCALL_BYTE0 && codeSection[opcode] != INT80_BYTE0))
-            return;
-
         const auto kind = ClassifyForbiddenInstruction(codeSection, opcode, spanLimit);
 
         if (kind == ForbiddenInstruction::None)
             return;
+
+        if (routedStubs != nullptr && kind == ForbiddenInstruction::Invocation) {
+            if (const auto number = SdkSyscallStubNumber(codeSection, opcode, limit); number && *number == 191) {
+                routedStubs->push_back({opcode - 10u, 13u, 191});
+                return;
+            }
+        }
 
         const bool sdkStub = kind == ForbiddenInstruction::Invocation &&
             (IsSdkSyscallStub(codeSection, opcode, limit) || IsSdkMmanSyscallStub(codeSection, opcode, limit, recent, codeSectionOffset));
@@ -610,7 +596,7 @@ std::unique_ptr<ISyscallScanner> MakeSyscallScanner(Domain::IProgress& progress,
 
 class NullSyscallScanner : public ISyscallScanner {
 public:
-    std::vector<std::size_t> ScanCodeSectionForSyscalls(const std::vector<std::uint8_t>&, FileByteOffset, FileByteOffset, std::string_view, const std::vector<CodeRange>&) override { return {}; }
+    std::vector<std::size_t> ScanCodeSectionForSyscalls(const std::vector<std::uint8_t>&, FileByteOffset, FileByteOffset, std::string_view, const std::vector<CodeRange>&, std::vector<RoutedSyscallStub>* = nullptr) override { return {}; }
 };
 
 std::unique_ptr<ISyscallScanner> MakeNullSyscallScanner() {

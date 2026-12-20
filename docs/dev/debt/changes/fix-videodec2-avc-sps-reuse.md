@@ -6,4 +6,4 @@
 
 ## add Functional
 
-- [AVC SPS replacement](../../../core/libs/prx/libSceVideodec2/AvcMetadata.cpp) supports replacing a sequence parameter set at an IDR boundary, including reuse of the same ID. A non-IDR selecting another SPS ID or different contents still refuses picture-info queries. This follows [ITU-T H.264 (08/2024)](https://www.itu.int/rec/T-REC-H.264-202408-I/en), section 7.4.1.2.1. A title calls the AVC picture-info export and was observed replacing a PPS. Console picture-info values after SPS replacement are unmeasured.
+- [AVC SPS replacement](../../../core/libs/prx/libSceVideodec2/AvcMetadata.cpp) supports replacing a sequence parameter set at an IDR boundary, including reuse of the same ID. A non-IDR selecting another SPS ID or different contents still refuses picture-info queries. This follows [ITU-T H.264 (08/2024)](https://www.itu.int/rec/T-REC-H.264-202408-I/en), section 7.4.1.2.1. Daxter (PPSA09695) calls the AVC picture-info export and was observed replacing a PPS. Console picture-info values after SPS replacement are unmeasured.

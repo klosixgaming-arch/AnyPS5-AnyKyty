@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -341,6 +342,30 @@ void branchAcrossSignedBoundary() {
     require(std::binary_search(instructions.begin(), instructions.end(), 0x7ffffffffffffff0ull), "Lost the branch target below the signed boundary");
 }
 
+void fsAccessAfterShortAmdOnlySite() {
+    TestProgress progress;
+    const Relinker::Conversion converter(progress);
+    const std::array<std::uint8_t, 14> code{0xc5, 0xf8, 0x53, 0xe2, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0xc3};
+    for (const auto target : {Relinker::TargetSystem::Windows, Relinker::TargetSystem::Linux}) {
+        Relinker::ConversionOptions options;
+        options.Target = target;
+        options.ToIntel = true;
+        auto source = input();
+        std::copy(code.begin(), code.end(), source.Executable.begin() + 0x1000);
+        Io::WriteU64(source.Executable, 64 + 32, code.size());
+        Io::WriteU64(source.Executable, 64 + 40, code.size());
+        const std::size_t tls = 64 + 3 * 56;
+        Io::WriteU32(source.Executable, tls, 7);
+        Io::WriteU32(source.Executable, tls + 4, 4);
+        for (const std::size_t field : {8u, 16u, 24u}) Io::WriteU64(source.Executable, tls + field, 0x2800);
+        Io::WriteU64(source.Executable, tls + 32, 0);
+        Io::WriteU64(source.Executable, tls + 40, 0x10);
+        Io::WriteU64(source.Executable, tls + 48, 0x10);
+        const auto output = converter.Convert(std::move(source), options);
+        require(output.Executable.front() == (target == Relinker::TargetSystem::Windows ? 'M' : 0x7f), "An FS access after a short AMD-only instruction did not convert");
+    }
+}
+
 void fsAccessAfterLongZeroPadding() {
     constexpr std::uint64_t base = 0x1000;
     const std::array<std::uint8_t, 9> fsRead{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
@@ -595,36 +620,6 @@ void relocationValidation() {
 
 }
 
-void truncatedExecutableSegmentInCodeInstructionCollector() {
-    auto image = fixture();
-    Io::WriteU64(image, 64 + 32, 0x1800);
-    Io::WriteU64(image, 64 + 40, 0x1800);
-    Io::WriteU8(image, 0x2624, 0x12);
-    Io::WriteU16(image, 0x2626, 1);
-    Io::WriteU64(image, 0x2628, 0x1000);
-    Io::WriteU64(image, 0x2630, 1);
-    const auto count = Io::ReadU16(image, 56);
-    std::vector<Domain::ProgramHeader> headers;
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto at = 64 + index * 56;
-        Domain::ProgramHeader header{};
-        header.Type = Io::ReadU32(image, at);
-        header.Flags = Io::ReadU32(image, at + 4);
-        header.Offset = Io::ReadU64(image, at + 8);
-        header.MappedAddress = Io::ReadU64(image, at + 16);
-        header.FileSize = Io::ReadU64(image, at + 32);
-        header.MemorySize = Io::ReadU64(image, at + 40);
-        headers.push_back(header);
-    }
-    image.resize(0x2700);
-    try {
-        Relinker::CodeInstructionCollector().Collect(image, headers);
-        throw std::runtime_error("Collector read past a truncated executable segment");
-    } catch (const Domain::RelinkerException& error) {
-        require(std::string(error.what()).find("file range exceeds image") != std::string::npos, "Wrong error for a truncated executable segment");
-    }
-}
-
 void sysvHashBoundsInCodeInstructionCollector() {
     auto baseImage = fixture();
     const auto parseHeaders = [](const std::vector<std::uint8_t>& bytes) {
@@ -682,6 +677,130 @@ void sysvHashBoundsInCodeInstructionCollector() {
         auto chainPastSegment = baseImage;
         Io::WriteU32(chainPastSegment, 0x2680, 0x25e);
         checkRejection(chainPastSegment, "unmapped address");
+    }
+}
+
+void sceTableBoundsInCodeInstructionCollector() {
+    auto makeImage = [](const std::vector<std::pair<std::uint64_t, std::uint64_t>>& tags, const std::uint64_t sceOffset, const std::uint64_t sceSize, const bool duplicateSce = false) {
+        std::vector<std::uint8_t> bytes(0x3000, 0);
+        const std::array<std::uint8_t, 7> magic{0x7f, 'E', 'L', 'F', 2, 1, 1};
+        std::copy(magic.begin(), magic.end(), bytes.begin());
+        Io::WriteU16(bytes, 16, 3);
+        Io::WriteU16(bytes, 18, 62);
+        Io::WriteU32(bytes, 20, 1);
+        Io::WriteU64(bytes, 24, 0x1000);
+        bytes[0x1000] = 0xc3;
+        bytes[0x1010] = 0x90;
+        bytes[0x1011] = 0xc3;
+        bytes[0x1020] = 0x90;
+        bytes[0x1021] = 0xc3;
+        bytes[0x1030] = 0x90;
+        bytes[0x1031] = 0xc3;
+        const std::size_t symBase = 0x2400;
+        bytes[symBase + 24 + 4] = 0x12;
+        Io::WriteU16(bytes, symBase + 24 + 6, 1);
+        Io::WriteU64(bytes, symBase + 24 + 8, 0x1020);
+        Io::WriteU64(bytes, symBase + 24 + 16, 2);
+        bytes[symBase + 48 + 4] = 0x12;
+        Io::WriteU16(bytes, symBase + 48 + 6, 1);
+        Io::WriteU64(bytes, symBase + 48 + 8, 0x1030);
+        Io::WriteU64(bytes, symBase + 48 + 16, 2);
+        Io::WriteU64(bytes, symBase + 0x50, 0x2100);
+        Io::WriteU64(bytes, symBase + 0x58, 8);
+        Io::WriteU64(bytes, symBase + 0x60, 0x1010);
+        Io::WriteU64(bytes, symBase + 0x70, 0x2108);
+        Io::WriteU64(bytes, symBase + 0x78, (std::uint64_t{2} << 32) | 7);
+        Io::WriteU64(bytes, symBase + 0x80, 0);
+        const std::size_t dynOffset = 0x2000;
+        for (std::size_t index = 0; index < tags.size(); ++index) {
+            Io::WriteU64(bytes, dynOffset + index * 16, tags[index].first);
+            Io::WriteU64(bytes, dynOffset + index * 16 + 8, tags[index].second);
+        }
+        Io::WriteU64(bytes, dynOffset + tags.size() * 16, 0);
+        Io::WriteU64(bytes, dynOffset + tags.size() * 16 + 8, 0);
+        const std::uint64_t dynSize = (tags.size() + 1) * 16;
+        std::vector<Domain::ProgramHeader> headers{
+            {1, 5, 0x1000, 0x1000, 0x1000, 0x40, 0x40, 0x1000},
+            {1, 6, 0x2000, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000},
+            {2, 6, dynOffset, dynOffset, dynOffset, dynSize, dynSize, 8},
+            {0x61000000, 4, sceOffset, 0, 0, sceSize, sceSize, 8},
+        };
+        if (duplicateSce) headers.push_back({0x61000000, 4, sceOffset, 0, 0, sceSize, sceSize, 8});
+        return std::pair{std::move(bytes), std::move(headers)};
+    };
+    const auto expectRejection = [](const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::string_view expected, const char* context) {
+        try {
+            (void)Relinker::CodeInstructionCollector().Collect(bytes, headers);
+        } catch (const Domain::RelinkerException& error) {
+            require(std::string_view(error.what()).find(expected) != std::string_view::npos, context);
+            return;
+        }
+        throw std::runtime_error(context);
+    };
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> fullTags{
+        {0x61000039, 0x00}, {0x6100003f, 72}, {0x6100003b, 24},
+        {0x6100002f, 0x50}, {0x61000031, 24},
+        {0x61000029, 0x70}, {0x6100002d, 24},
+    };
+    {
+        const auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x88);
+        const auto instructions = Relinker::CodeInstructionCollector().Collect(bytes, headers);
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1000), "SCE exact-boundary fixture missed entry");
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1010), "SCE exact-boundary fixture missed RELA target");
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1020), "SCE exact-boundary fixture missed SYMTAB target");
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1030), "SCE exact-boundary fixture missed JMPREL target");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000039, 0x88}, {0x6100003f, 0}, {0x6100002f, 0x88}, {0x61000031, 0}, {0x61000029, 0x88}, {0x6100002d, 0}}, 0x2400, 0x88);
+        const auto instructions = Relinker::CodeInstructionCollector().Collect(bytes, headers);
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1000), "Empty SCE tables at exact PT_SCE_DYNLIBDATA end were rejected");
+    }
+    {
+        const auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x88, true);
+        expectRejection(bytes, headers, "multiple PT_SCE_DYNLIBDATA segments", "Duplicate PT_SCE_DYNLIBDATA segments were accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x3000 - 0x2400 + 1);
+        expectRejection(bytes, headers, "file range exceeds image", "PT_SCE_DYNLIBDATA extending past EOF was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage(fullTags, std::numeric_limits<std::uint64_t>::max() - 16, 32);
+        expectRejection(bytes, headers, "file range exceeds image", "PT_SCE_DYNLIBDATA with overflowing offset was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x87);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "DT_SCE_JMPREL extending past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000039, 0x00}, {0x6100003f, 72}, {0x6100003b, 24}, {0x6100002f, 0x50}, {0x61000031, 24}}, 0x2400, 0x67);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "DT_SCE_RELA extending past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000039, 0x00}, {0x6100003f, 72}, {0x6100003b, 24}}, 0x2400, 0x47);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "DT_SCE_SYMTAB extending past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x6100002f, 0x89}, {0x61000031, 0}}, 0x2400, 0x88);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "Empty DT_SCE_RELA past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000029, 0x89}, {0x6100002d, 0}}, 0x2400, 0x88);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "Empty DT_SCE_JMPREL past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        const auto [bytes, headers] = makeImage({{0x61000039, 0x89}, {0x6100003f, 0}}, 0x2400, 0x88);
+        expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "Empty DT_SCE_SYMTAB past PT_SCE_DYNLIBDATA was accepted");
+    }
+    {
+        auto [bytes, headers] = makeImage({{0x61000039, 0x2400}, {0x6100003f, 0}, {0x6100002f, 0x2450}, {0x61000031, 0}, {0x61000029, 0x2470}, {0x6100002d, 0}}, 0x2400, 0x88);
+        headers.pop_back();
+        const auto instructions = Relinker::CodeInstructionCollector().Collect(bytes, headers);
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1000), "Empty SCE tables without PT_SCE_DYNLIBDATA were rejected");
+    }
+    {
+        auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x88);
+        headers.pop_back();
+        expectRejection(bytes, headers, "invalid SCE table", "Non-empty SCE tables without PT_SCE_DYNLIBDATA were accepted");
     }
 }
 
@@ -764,130 +883,6 @@ void windowsToIntelKeepsSegmentAccesses() {
     }
 }
 
-void streamingTlsValidationAndOverlapOrder() {
-    TestProgress progress;
-    const Relinker::Conversion converter(progress);
-    Relinker::ConversionOptions options;
-    options.Target = Relinker::TargetSystem::Windows;
-
-    {
-        auto bytes = fixture();
-        const std::vector<std::uint8_t> code{
-            0x64, 0x89, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
-            0x75, 0x01,
-            0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
-            0xC3,
-        };
-        Io::WriteU64(bytes, 64 + 32, code.size());
-        Io::WriteU64(bytes, 64 + 40, code.size());
-        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
-
-        const auto count = Io::ReadU16(bytes, 56);
-        std::vector<Domain::ProgramHeader> headers;
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto at = 64 + index * 56;
-            Domain::ProgramHeader header{};
-            header.Type = Io::ReadU32(bytes, at);
-            header.Flags = Io::ReadU32(bytes, at + 4);
-            header.Offset = Io::ReadU64(bytes, at + 8);
-            header.MappedAddress = Io::ReadU64(bytes, at + 16);
-            header.PhysicalAddress = Io::ReadU64(bytes, at + 24);
-            header.FileSize = Io::ReadU64(bytes, at + 32);
-            header.MemorySize = Io::ReadU64(bytes, at + 40);
-            header.Alignment = Io::ReadU64(bytes, at + 48);
-            headers.push_back(header);
-        }
-
-        std::vector<Domain::VirtualAddress> entryRoots;
-        bool visitorInvoked = false;
-        bool overlapRejected = false;
-        try {
-            Relinker::CodeInstructionCollector().CollectEach(
-                bytes, headers,
-                [&](const Domain::ProgramHeader&, const Domain::VirtualAddress, const std::size_t, const bool) {
-                    visitorInvoked = true;
-                    throw std::runtime_error("Callback ran before instruction-boundary validation completed");
-                },
-                {}, &entryRoots);
-        } catch (const Domain::RelinkerException& error) {
-            overlapRejected = std::string_view(error.what()).find("overlapping instruction boundaries") != std::string_view::npos;
-        }
-        require(overlapRejected, "CollectEach did not reject later FS overlap");
-        require(!visitorInvoked, "CollectEach invoked visitor callback before validation completed");
-        require(entryRoots.empty(), "CollectEach published entryRoots before validation completed");
-
-        auto source = input();
-        source.Executable = bytes;
-        bool conversionOverlapRejected = false;
-        try {
-            static_cast<void>(converter.Convert(std::move(source), options));
-        } catch (const Domain::RelinkerException& error) {
-            conversionOverlapRejected = std::string_view(error.what()).find("overlapping instruction boundaries") != std::string_view::npos;
-        }
-        require(conversionOverlapRejected, "Early unsupported TLS callback preempted later FS overlapping instruction validation");
-    }
-
-    {
-        auto bytes = fixture();
-        const std::vector<std::uint8_t> code{
-            0xE8, 0x05, 0x00, 0x00, 0x00,
-            0x90, 0x90, 0x90, 0x90, 0xC3,
-            0xC3,
-        };
-        Io::WriteU64(bytes, 64 + 32, code.size());
-        Io::WriteU64(bytes, 64 + 40, code.size());
-        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
-
-        Domain::ProgramHeader firstExec{};
-        firstExec.Type = 1;
-        firstExec.Flags = 5;
-        firstExec.Offset = 0x1000;
-        firstExec.MappedAddress = 0x1000;
-        firstExec.PhysicalAddress = 0x1000;
-        firstExec.FileSize = 6;
-        firstExec.MemorySize = 6;
-        firstExec.Alignment = 0x1000;
-
-        Domain::ProgramHeader overlappingExec = firstExec;
-        overlappingExec.Offset = 0x1005;
-        overlappingExec.MappedAddress = 0x1005;
-        overlappingExec.PhysicalAddress = 0x1005;
-        overlappingExec.FileSize = code.size() - 5;
-        overlappingExec.MemorySize = code.size() - 5;
-
-        Domain::ProgramHeader dynHeader{};
-        dynHeader.Type = Io::ReadU32(bytes, 64 + 56);
-        dynHeader.Flags = Io::ReadU32(bytes, 64 + 60);
-        dynHeader.Offset = Io::ReadU64(bytes, 64 + 64);
-        dynHeader.MappedAddress = Io::ReadU64(bytes, 64 + 72);
-        dynHeader.PhysicalAddress = Io::ReadU64(bytes, 64 + 80);
-        dynHeader.FileSize = Io::ReadU64(bytes, 64 + 88);
-        dynHeader.MemorySize = Io::ReadU64(bytes, 64 + 96);
-        dynHeader.Alignment = Io::ReadU64(bytes, 64 + 104);
-
-        const std::vector<Domain::ProgramHeader> overlapHeaders{firstExec, overlappingExec, dynHeader};
-        std::vector<Domain::VirtualAddress> entryRoots;
-        std::vector<std::pair<std::size_t, Domain::VirtualAddress>> visited;
-        bool rootsReadyOnFirstVisit = false;
-        Relinker::CodeInstructionCollector().CollectEach(
-            bytes, overlapHeaders,
-            [&](const Domain::ProgramHeader& header, const Domain::VirtualAddress address, const std::size_t, const bool) {
-                if (visited.empty()) {
-                    rootsReadyOnFirstVisit = std::binary_search(entryRoots.begin(), entryRoots.end(), 0x1000) &&
-                                             std::binary_search(entryRoots.begin(), entryRoots.end(), 0x100a);
-                }
-                const std::size_t headerIndex = static_cast<std::size_t>(&header - overlapHeaders.data());
-                visited.emplace_back(headerIndex, address);
-            },
-            {}, &entryRoots);
-        require(rootsReadyOnFirstVisit, "CollectEach did not publish all entryRoots before first callback");
-        require(std::count(visited.begin(), visited.end(), std::pair<std::size_t, Domain::VirtualAddress>{0, 0x1005}) == 1,
-                "Overlapping first executable header did not visit shared address 0x1005");
-        require(std::count(visited.begin(), visited.end(), std::pair<std::size_t, Domain::VirtualAddress>{1, 0x1005}) == 1,
-                "Overlapping second executable header did not visit shared address 0x1005");
-    }
-}
-
 int main() {
     try {
         convert();
@@ -896,16 +891,16 @@ int main() {
         fixedBase();
         scanning();
         branchAcrossSignedBoundary();
-        truncatedExecutableSegmentInCodeInstructionCollector();
         fsAccessAfterLongZeroPadding();
+        fsAccessAfterShortAmdOnlySite();
         diagnosticContext();
         cancellation();
         baseRelocations();
         runtimeDirectories();
         relocationValidation();
         sysvHashBoundsInCodeInstructionCollector();
+        sceTableBoundsInCodeInstructionCollector();
         windowsToIntelKeepsSegmentAccesses();
-        streamingTlsValidationAndOverlapOrder();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

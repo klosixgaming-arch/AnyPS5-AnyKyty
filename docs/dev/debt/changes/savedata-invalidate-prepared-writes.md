@@ -4,7 +4,7 @@
 
 ## add Functional
 
-- [sceSaveDataPrepare, sceSaveDataCommit, sceSaveDataUmount2](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) - console behavior with open descriptors, combined unmount flags, empty resources and power loss remains unmeasured. Prepare redirects later opens. Existing descriptors keep their original files. Commit publishes prepared copies, and mode 2 discards later changes. Nonzero Prepare and Commit modes are unsupported. Interrupted publication restores the previous state. A directory-flush error after retirement leaves the new state live and preserves the record. Independent processes sharing a save root do not share mount ownership. [Gotyourdetailz's a title report](https://github.com/boykopovar/AnyPS5/discussions/27523#discussioncomment-20068872)
+- [sceSaveDataPrepare, sceSaveDataCommit, sceSaveDataUmount2](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) - console behavior with open descriptors, combined unmount flags, empty resources and power loss remains unmeasured. Prepare redirects later opens. Existing descriptors keep their original files. Commit publishes prepared copies, and mode 2 discards later changes. Nonzero Prepare and Commit modes are unsupported. Interrupted publication restores the previous state. A directory-flush error after retirement leaves the new state live and preserves the record. Independent processes sharing a save root do not share mount ownership. [Gotyourdetailz's PPSA38500 report](https://github.com/boykopovar/AnyPS5/discussions/27523#discussioncomment-20068872)
 
 ## change [sceSaveDataUmountWithBackup, sceSaveDataCheckBackupData, sceSaveDataRestoreBackupData]
 

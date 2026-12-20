@@ -478,6 +478,23 @@ void keepsTheWholeLeafWhenItsFlowIsUnknown() {
     require(range.Live && range.Live->size() == 1 && range.Live->front().Begin == range.Begin && range.Live->front().End == range.End, "code after an int3 that the scan did not reach was left out of the live spans");
 }
 
+void leavesSegmentStackDisplacementsInPlace() {
+    for (const std::uint8_t prefix : {0x64, 0x65}) {
+        auto body = StoreBelowRsp;
+        const std::vector<std::uint8_t> segmentLoad{prefix, 0x48, 0x8b, 0x44, 0x24, 0x08};
+        append(body, segmentLoad);
+        append(body, LoadBelowRsp);
+        const auto input = image({framelessLeaf(FramelessPrologue, body, FramelessExit)});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+        require(report.RedZoneFunctions == 1 && report.Framed == 0 && sites.empty() && displacements.empty(),
+                "segment-relative stack displacements must stay unchanged");
+        require(report.Unframed.size() == 1 && report.Unframed[0].FirstReason == "overlaps an FS/GS memory access",
+                "the in-place displacement guard did not report the segment access");
+    }
+}
+
 void skipsFragmentsThatPopWithoutPushing() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, LoadBelowRsp);
@@ -1616,6 +1633,7 @@ int main() {
         marksOnlyTheInstructionsThatReachAValueBelowRsp();
         keepsTheBranchesThatLeaveALeafLive();
         keepsTheWholeLeafWhenItsFlowIsUnknown();
+        leavesSegmentStackDisplacementsInPlace();
         skipsFragmentsThatPopWithoutPushing();
         framesLeavesEnteredByATailJump();
         framesLeavesReadingAh();

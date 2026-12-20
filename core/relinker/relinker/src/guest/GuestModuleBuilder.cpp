@@ -4,7 +4,6 @@
 #include <relinker/analysis/SceCodeExtent.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/pipeline/RedZoneFraming.hpp>
-#include <relinker/patching/GamePatch.hpp>
 #include <elfpatcher/general/GuestModuleWriter.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
@@ -495,6 +494,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     const auto deferred = [&](const std::size_t index) {
         return !required[index] && isRuntime(index);
     };
+    const auto deferredLinuxStart = [&](const std::size_t index) {
+        return isRuntime(index) && (!standardDirectory(index) || (executableLoadsModules && !required[index]));
+    };
     std::vector<std::string> deferredSweep;
     if (windows) {
         std::set<std::size_t> dependedOn;
@@ -646,12 +648,11 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (sceImage)
             for (const auto& function : unwindFunctions)
                 if (function.End > function.Begin) unwindRanges.push_back({function.Begin, function.End});
-        if (toIntel) {
-            auto converted = Codegen::MakeAmd64OnlyConverter(target, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos, rosettaReportHostFeatures)->Convert(std::move(image.Bytes), image.Headers, loweredData, unwindRanges);
-            image.Trampolines = std::move(converted.Trampolines);
-            image.Bytes = std::move(converted.Bytes);
-            if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Reports = converted.Reports, .Trampolines = image.Trampolines});
-        }
+        const auto loweringTarget = toIntel ? target : Codegen::Amd64OnlyTarget::FlushOnly;
+        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos, rosettaReportHostFeatures)->Convert(std::move(image.Bytes), image.Headers, loweredData, unwindRanges);
+        image.Trampolines = std::move(converted.Trampolines);
+        image.Bytes = std::move(converted.Bytes);
+        if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Reports = converted.Reports, .Trampolines = image.Trampolines});
         if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.RelaData = image.Dynamic.RelaData, .RelaPltData = image.Dynamic.RelaPltData});
         for (const auto& header : codeHeaders) {
             std::vector<std::uint8_t> code(image.Bytes.begin() + header.Offset, image.Bytes.begin() + header.Offset + header.FileSize);
@@ -745,7 +746,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         std::optional<std::vector<RedZoneRvaRange>> redZoneRanges;
         if (frameRedZone) {
             const auto prefix = "Red-zone framing (" + Io::Utf8Path(image.SourcePath.filename()) + ")";
-            auto framing = FrameRedZoneImage(image.Bytes, image.Headers, image.Dynamic.RelaData, image.Trampolines, prefix, [&](std::string_view text) { progress.Message(text); });
+            auto framing = FrameRedZoneImage(image.Bytes, image.Headers, image.Dynamic.RelaData, image.Trampolines, prefix, [&](std::string_view text) { progress.Message(text); }, dataTables);
             if (!framing.HasBounds) {
                 ++redZoneUnbounded;
                 progress.Message(prefix + ": no .eh_frame function bounds; all its functions come from splitting\n");
@@ -786,14 +787,17 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 guestRunPath.insert(position, "/" + relativeRoot);
                 position += relativeRoot.size() + 1;
             }
+            const bool deferLinuxStart = deferredLinuxStart(index);
             std::vector<std::string> needed;
+            std::vector<std::string> deferredNeeded;
             for (const auto dependency : dependencies[index]) {
                 const auto dependencyPath = images[dependency].SourcePath.parent_path() / images[dependency].OutputName;
-                needed.push_back("$ORIGIN/" + dependencyPath.lexically_relative(image.SourcePath.parent_path()).generic_string());
+                const auto relative = dependencyPath.lexically_relative(image.SourcePath.parent_path()).generic_string();
+                needed.push_back("$ORIGIN/" + relative);
+                if (deferLinuxStart && deferredLinuxStart(dependency)) deferredNeeded.push_back(relative);
             }
             needed.insert(needed.end(), moduleHostLibraries[index].begin(), moduleHostLibraries[index].end());
-            const bool deferLinuxStart = isRuntime(index) && (!standardDirectory(index) || (executableLoadsModules && !required[index]));
-            output = macos ? Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, message) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart);
+            output = macos ? Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, message) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart, deferredNeeded);
         }
         const bool redZoneFramed = windows && redZoneRanges && MarkRedZoneFramed(output, *redZoneRanges);
         if (redZoneFramed) ++redZoneMarked;
@@ -830,14 +834,12 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
 }
 
 
-std::vector<BackupCopy> RemoveBackupCopies(std::vector<GuestModuleInput>& modules, const bool functionSymbolRoots) {
+std::vector<BackupCopy> RemoveBackupCopies(std::vector<GuestModuleInput>& modules, const bool) {
     std::map<std::size_t, GuestModuleIdentity> identities;
     const auto identity = [&](std::size_t index) -> const GuestModuleIdentity& {
         const auto [found, inserted] = identities.try_emplace(index);
-        if (inserted) {
-            auto image = GuestImageReader().Read(modules[index].Path, modules[index].Bytes, true, functionSymbolRoots);
-            found->second = {std::move(image.Soname), std::move(image.ModuleNames)};
-        }
+        if (inserted)
+            found->second = GuestImageReader().ReadIdentity(modules[index].Path, modules[index].Bytes);
         return found->second;
     };
     const auto match = [&](std::size_t copy, std::size_t original) -> const char* {

@@ -89,7 +89,7 @@ def _sweep_markdown(cases):
             baseline_settings = _arm_settings(recipe, "baseline")
             candidate_settings = _arm_settings(recipe, "candidate")
             limits = tuple(recipe.get(key, default) for key, (_, _, default) in LIMITS.items())
-            case_baseline = (baseline_runtime, baseline_settings, limits, recipe.get("kyty_title_id"))
+            case_baseline = (baseline_runtime, baseline_settings, limits)
             if capture is None:
                 capture, baseline = case_capture, case_baseline
                 baseline_commit = baseline_settings["commit"]

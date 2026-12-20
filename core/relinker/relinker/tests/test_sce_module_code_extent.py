@@ -176,15 +176,15 @@ def run_module(relinker, work, name, module, flags, expected_error=None):
         name, result.returncode, result.stdout, result.stderr)
 
 
-def check_intel_module_cache_flushes(relinker, work):
+def check_plain_module_cache_flushes(relinker, work):
     flushes = bytes.fromhex("0f ae 3f 66 0f ae 3f 66 0f ae 37 0f ae f8 c3")
     lowered = bytes.fromhex("0f 1f 00 0f 1f 40 00 0f 1f 40 00 0f ae f8 c3")
     module = sce_module()
     module[0x400:0x400 + len(flushes)] = flushes
-    for system, flags in (("linux", ["--to-intel"]), ("windows", ["--windows", "--to-intel"]), ("macos", ["--macos", "--to-intel"])):
+    for system, flags in (("linux", []), ("windows", ["--windows"]), ("macos", ["--macos"])):
         guest = run_module(relinker, work, "sce-module-cache-flushes-" + system, module, flags)
         data = guest.read_bytes()
-        assert lowered in data and flushes not in data, (system, "--to-intel did not lower bundled module cache flushes while retaining SFENCE")
+        assert lowered in data and flushes not in data, (system, "plain relink did not lower bundled module cache flushes while retaining SFENCE")
 
 
 
@@ -205,8 +205,8 @@ def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-sce-module-code-extent-") as directory:
         work = Path(directory)
-        check_intel_module_cache_flushes(relinker, work)
-        for system, flags in (("linux", []), ("windows", ["--windows", "--no-frame-red-zone"]), ("macos", ["--macos"])):
+        check_plain_module_cache_flushes(relinker, work)
+        for system, flags in (("linux", []), ("windows", ["--windows"]), ("macos", ["--macos"])):
             run(relinker, work, "sce-loader-path-without-interp-header-" + system, fixture(rodata_address=False, interp_header=False), flags)
             run_module(relinker, work, "sce-module-data-after-code-" + system, sce_module(), flags)
             run_module(relinker, work, "sce-module-gap-embedded-data-" + system, sce_module(gap_embedded_data=True), flags)
@@ -214,7 +214,7 @@ def main():
             run_module(relinker, work, "sce-module-gap-callback-syscall-" + system, sce_module(gap_callback_syscall_undecodable=True), flags, "Forbidden syscall instruction")
             run_module(relinker, work, "sce-module-gap-decoded-padding-syscall-" + system, sce_module(gap_decoded_padding_syscall=True), flags, "Forbidden syscall instruction")
             run_module(relinker, work, "sce-module-gap-stub-then-data-" + system, sce_module(gap_stub_then_data=True), flags, "Forbidden syscall instruction")
-        for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel", "--no-frame-red-zone"]),
+        for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel"]),
                               ("macos-to-rosetta", ["--macos", "--to-rosetta"])):
             run_module(relinker, work, "sce-module-gap-embedded-data-" + system, sce_module(gap_embedded_data=True), flags)
             guest = work / ("sce-module-gap-embedded-data-" + system) / "app0" / "sce_module" / "libExample.prx.guest.prx"

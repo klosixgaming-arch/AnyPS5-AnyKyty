@@ -75,6 +75,13 @@ public:
             if (!input.ImportSlots.insert(reference.RelocationAddress).second)
                 throw RelinkerException("Strict filter: duplicate imported slot", reference.RelocationAddress);
         }
+        input.TlsModeled = true;
+        for (const auto& segment : headers) {
+            if (segment.Type != Elfpatcher::PT_TLS) continue;
+            if (segment.MemorySize > std::numeric_limits<VirtualAddress>::max() - segment.MappedAddress)
+                throw RelinkerException("Strict filter: PT_TLS segment address overflow", segment.MappedAddress);
+            input.TlsImages.push_back({segment.MappedAddress, segment.MappedAddress + segment.MemorySize});
+        }
 
         const auto relaAddress = value(7, 0x6100002F);
         const auto relaSize = value(8, 0x61000031);
@@ -324,7 +331,7 @@ public:
     std::vector<NidReference> Filter(const std::vector<NidReference>& nidRefs, const std::vector<std::uint8_t>& elfBytes, const std::vector<std::uint8_t>& textSection, VirtualAddress textVAddr, const std::vector<VirtualAddress>&, const std::map<VirtualAddress, VirtualAddress>& extraPointers) override {
         const StrictImage image(elfBytes);
         const auto input = image.Build(nidRefs, textSection, textVAddr, extraPointers);
-        const auto analysis = UnusedNidFilter::AnalyzeStrictReachability(input, false);
+        const auto analysis = UnusedNidFilter::AnalyzeStrictReachability(input);
         std::vector<NidReference> result;
         result.reserve(nidRefs.size());
         for (const auto& reference : nidRefs) {

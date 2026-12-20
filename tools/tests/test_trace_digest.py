@@ -66,6 +66,51 @@ def excessive_trace_json(opening, closing):
 
 
 class FrameDiagnosticTests(unittest.TestCase):
+    def test_hitch_runs(self):
+        frames = [(i, 0, length, i + 5) for i, length in enumerate([12000, 14000, 10000, 15000])]
+        result = trace_digest.hitch_runs(frames, 10, 1)
+        self.assertEqual((result["over_budget"], result["runs"]), (3, 2))
+        self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
+                                             "peak_ms": 14, "excess_ms": 6}])
+
+    def test_fractional_timestamps_at_the_frame_budget(self):
+        trace = trace_digest.Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
+                                    for i, t in enumerate([16101.014, 32768.014, 49435.015])] +
+                                   [complete(1, "draw", 20000, 500)])
+        result = trace_digest.frame_diagnostics(trace, None, 16.667, 10)
+        self.assertEqual(result["over_budget"], 1)
+        self.assertEqual(result["hitches"][0]["first"], 1)
+        self.assertEqual(result["phases"][0]["within_ms"], 0.5)
+        self.assertEqual(result["phases"][0]["over_ms"], 0)
+
+    def test_phase_deltas(self):
+        trace = trace_digest.Trace(EVENTS + [complete(3, "outer", -500, 32000), complete(3, "inner", 9000, 3000)])
+        result = trace_digest.frame_diagnostics(trace, None, 10, 20)
+        phases = {row["name"]: row for row in result["phases"] if row["tid"] == 3}
+        self.assertEqual(phases["outer"]["within_ms"], 9)
+        self.assertEqual(phases["outer"]["over_ms"], 18)
+        self.assertEqual(phases["outer"]["delta_ms"], 9)
+        self.assertEqual(phases["inner"]["delta_ms"], 1)
+        self.assertEqual(sum(row["ms"] for row in result["concurrency"]), 30)
+
+    def test_concurrency_times(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    complete(1, "outer", 0, 6000), complete(1, "inner", 1000, 2000),
+                                    complete(2, "other", 2000, 2000), complete(3, "batch", 3000, 5000),
+                                    complete(3, "draw", 4000, 2000)])
+        result = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10, 10)
+        self.assertEqual({(row["busy_threads"], row["gpu"]): row["ms"] for row in result["concurrency"]},
+                         {(0, False): 2, (1, False): 2, (2, False): 1, (2, True): 1, (1, True): 2, (0, True): 2})
+        self.assertTrue(all(row["delta_ms"] is None for row in result["phases"]))
+
+    def test_wait_context(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    complete(1, "wait", 0, 9000), complete(1, "child", 2000, 2000),
+                                    complete(2, "work", 3000, 4000), complete(3, "batch", 5000, 3000)])
+        rows = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10, 10)["waits"]
+        self.assertEqual([(r["name"], r["ms"], r["gpu_ms"], r["other_cpu_only_ms"], r["neither_ms"])
+                          for r in rows], [("wait", 7, 3, 1, 3), ("child", 2, 0, 1, 1)])
+
     def test_batch_delays(self):
         trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
                                     *EVENTS])
@@ -117,40 +162,16 @@ class FrameDiagnosticTests(unittest.TestCase):
         counts = trace_digest.batch_delays(trace, trace.frames(None), 0)
         self.assertEqual((counts["gaps"], counts["negative_gaps"], counts["negative"]), ([], [], 273))
 
-    def test_hitch_runs(self):
-        frames = [(i, 0, length, i + 5) for i, length in enumerate([12000, 14000, 10000, 15000])]
-        result = trace_digest.hitch_runs(frames, 10, 1)
-        self.assertEqual((result["over_budget"], result["runs"]), (3, 2))
-        self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
-                                             "peak_ms": 14, "excess_ms": 6}])
-
-    def test_phase_deltas(self):
-        trace = trace_digest.Trace(EVENTS + [complete(3, "outer", -500, 32000), complete(3, "inner", 9000, 3000)])
-        result = trace_digest.frame_diagnostics(trace, None, 10, 20)
-        phases = {row["name"]: row for row in result["phases"] if row["tid"] == 3}
-        self.assertEqual(phases["outer"]["within_ms"], 9)
-        self.assertEqual(phases["outer"]["over_ms"], 18)
-        self.assertEqual(phases["outer"]["delta_ms"], 9)
-        self.assertEqual(phases["inner"]["delta_ms"], 1)
-        self.assertEqual(sum(row["ms"] for row in result["concurrency"]), 30)
-
-    def test_concurrency_times(self):
-        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
-                                    complete(1, "outer", 0, 6000), complete(1, "inner", 1000, 2000),
-                                    complete(2, "other", 2000, 2000), complete(3, "batch", 3000, 5000),
-                                    complete(3, "draw", 4000, 2000)])
-        result = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10, 10)
-        self.assertEqual({(row["busy_threads"], row["gpu"]): row["ms"] for row in result["concurrency"]},
-                         {(0, False): 2, (1, False): 2, (2, False): 1, (2, True): 1, (1, True): 2, (0, True): 2})
-        self.assertTrue(all(row["delta_ms"] is None for row in result["phases"]))
-
-    def test_wait_context(self):
-        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
-                                    complete(1, "wait", 0, 9000), complete(1, "child", 2000, 2000),
-                                    complete(2, "work", 3000, 4000), complete(3, "batch", 5000, 3000)])
-        rows = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10, 10)["waits"]
-        self.assertEqual([(r["name"], r["ms"], r["gpu_ms"], r["other_cpu_only_ms"], r["neither_ms"])
-                          for r in rows], [("wait", 7, 3, 1, 3), ("child", 2, 0, 1, 1)])
+    def test_frame_shift_at_present_and_capture_end(self):
+        trace = trace_digest.Trace([*EVENTS, {"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}}])
+        trace.batched = [
+            (1, 8000, 1000, "record", 1), (3, 10000, 100, "batch", 1),
+            (1, 9000, 1000, "record", 2), (3, 11000, 100, "batch", 2),
+            (1, 28000, 1000, "record", 3), (3, 30000, 100, "batch", 3),
+        ]
+        result = trace_digest.batch_delays(trace, trace.frames(None), 3)
+        self.assertEqual({row["batch"]: (row["gap_ms"], row["frame_shift"]) for row in result["gaps"]},
+                         {1: (1, 1), 2: (1, 0), 3: (1, None)})
 
     def test_frame_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "positive frame"):
@@ -495,6 +516,15 @@ class TraceJsonNestingTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.trace = Path(self.directory.name) / "baseline.json"
         self.trace.write_text(json.dumps({"traceEvents": EVENTS}), encoding="utf-8")
+
+    def test_invalid_event_identifies_the_capture(self):
+        event = dict(ph="X", name="draw", tid=1, ts=0, dur=1, args={"batch": []})
+        path = Path(self.directory.name) / "candidate.json"
+        path.write_text(json.dumps([event]), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "args.batch") as error:
+            trace_digest.load_trace(path, include_batches=False)
+        self.assertIn(str(path), str(error.exception))
+
 
     def test_excessive_trace_json_nesting_has_a_path_qualified_error(self):
         for opening, closing in (("[", "]"), ('{"nested":', "}")):
@@ -1048,19 +1078,22 @@ class TraceDigestTests(unittest.TestCase):
         empty_events = trace_digest.Trace({"traceEvents": []})
         self.assertEqual(empty_events.presents, [])
 
-    def test_digest_rejects_a_run_report_as_an_event_trace(self):
+    def test_trace_tools_reject_a_run_report_as_an_event_trace(self):
         fixture = Path(__file__).resolve().parents[2] / "docs/run-report-fixtures/stop-none.json"
         data = fixture.read_bytes()
+        timeline = Path(trace_digest.__file__).with_name("trace_timeline.py")
+        output = Path(self.directory.name) / "timeline.html"
         for compressed in (False, True):
-            with self.subTest(compressed=compressed):
-                name = "anyps5-report.json.gz" if compressed else "anyps5-report.json"
-                path = Path(self.directory.name) / name
-                path.write_bytes(gzip.compress(data) if compressed else data)
-                result = subprocess.run([sys.executable, trace_digest.__file__, str(path), "--json"],
-                                        capture_output=True, text=True, encoding="utf-8", timeout=20)
-                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn("trace object must contain a traceEvents array", result.stderr)
-                self.assertEqual(result.stdout, "")
+            path = output.with_name("anyps5-report.json.gz" if compressed else "anyps5-report.json")
+            path.write_bytes(gzip.compress(data) if compressed else data)
+            for tool, options in ((trace_digest.__file__, ["--json"]), (timeline, ["--output", str(output)])):
+                with self.subTest(tool=tool, compressed=compressed):
+                    result = subprocess.run([sys.executable, str(tool), str(path), *options],
+                                            capture_output=True, text=True, encoding="utf-8", timeout=20)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("trace object must contain a traceEvents array", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertFalse(output.exists())
 
     def result(self):
         return trace_digest.digest(trace_digest.load_trace(self.trace), trace_digest.load_summary(None, self.trace),
@@ -1194,6 +1227,15 @@ class TraceDigestTests(unittest.TestCase):
         result = self.result()
         self.assertEqual(result["frames"], 3)
         self.assertAlmostEqual(result["window_ms"], 40.0)
+
+    def test_matching_summary_preserves_the_precise_window_end(self):
+        for marker, summary_ms in [(31667.25, 31.667), (31667.75, 31.668)]:
+            trace = trace_digest.Trace([EVENTS[-3], {"name": "present window end", "ph": "i", "ts": marker}])
+            result = trace_digest.digest(trace, {"window": {"ms": summary_ms}})
+            self.assertEqual(result["window_ms"], marker / 1000)
+            self.assertEqual(trace.frames(summary_ms * 1000)[0][2], summary_ms * 1000)
+            clipped = trace_digest.digest(trace, {"window": {"ms": 30}})
+            self.assertEqual(clipped["window_ms"], 30)
 
     def test_frames_clip_at_a_window_end_before_the_last_present(self):
         trace = trace_digest.Trace([])
@@ -2053,11 +2095,12 @@ class IntervalSchemaTests(unittest.TestCase):
         self.write(record)
         self.assertEqual(trace_digest.load_intervals(self.path), [record])
 
-    def test_digest_cli_rejects_boolean_core_counts_that_compare_equal_to_one(self):
+    def test_complete_csv_rejects_boolean_core_counts_that_compare_equal_to_one(self):
         first = interval_line(0, 1, 20, 1, cpu_threads=1)
         second = interval_line(1, 2, 20, 1, cpu_threads=True)
         self.path.write_text("\n".join(json.dumps(row) for row in (first, second)) + "\n", encoding="utf-8")
-        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.path)],
+        script = Path(trace_digest.__file__).with_name("trace_intervals_csv.py")
+        result = subprocess.run([sys.executable, str(script), str(self.path), "--require-complete"],
                                 capture_output=True, text=True, encoding="utf-8", timeout=10)
         self.assertEqual(result.returncode, 2)
         self.assertIn("summary.jsonl:2: cpu_threads", result.stderr)
@@ -2068,7 +2111,7 @@ class IntervalSchemaTests(unittest.TestCase):
             record = interval_line(0, 1, 20, 1)
             del record[field]
             self.write(record)
-            for script in (trace_digest.__file__,):
+            for script in (trace_digest.__file__, Path(trace_digest.__file__).with_name("trace_intervals_csv.py")):
                 with self.subTest(field=field, script=script):
                     result = subprocess.run([sys.executable, str(script), str(self.path)],
                                             capture_output=True, text=True, encoding="utf-8", timeout=10)
@@ -2080,7 +2123,7 @@ class IntervalSchemaTests(unittest.TestCase):
         for frames in (dict(p50=2, p90=1, p99=3, max=4), dict(p50=1, p90=3, p99=2, max=4),
                        dict(p50=1, p90=2, p99=4, max=3)):
             self.write(interval_line(0, 1, 20, 1, frame_ms=frames))
-            for script in (trace_digest.__file__,):
+            for script in (trace_digest.__file__, Path(trace_digest.__file__).with_name("trace_intervals_csv.py")):
                 with self.subTest(frames=frames, script=script):
                     result = subprocess.run([sys.executable, str(script), str(self.path)],
                                             capture_output=True, text=True, encoding="utf-8", timeout=10)

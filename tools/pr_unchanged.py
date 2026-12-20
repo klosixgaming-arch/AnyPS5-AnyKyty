@@ -194,8 +194,8 @@ def main(argv=None):
                 if args.dry_run:
                     print(f"would comment on #{pr['number']}")
                 else:
-                    text = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
-                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={text}")
+                    body = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
+                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={body}")
                     print(f"commented on #{pr['number']}")
                     time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:

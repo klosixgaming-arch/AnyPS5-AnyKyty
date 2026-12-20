@@ -1,21 +1,16 @@
 import argparse
 import csv
+import errno
 import io
+import os
 from pathlib import Path
-import re
 import sys
 
 import ab_split
+from performance_csv import safe_cell
 
 COLUMNS = ("config", "phases", "metric", "a", "b", "change", "change_pct",
            "noise_mean", "noise_se", "noise_sd", "noise_n")
-DANGEROUS_TRIGGER = re.compile(r"^\s*([\t\r\n]|[=+\-@\uff1d\uff0b\uff0d\uff20])")
-
-
-def safe_cell(value):
-    if isinstance(value, str) and DANGEROUS_TRIGGER.match(value):
-        return "\t" + value
-    return value
 
 
 def render(result, spreadsheet_safe=False):
@@ -53,7 +48,19 @@ def main(argv=None):
             text = render(result, args.spreadsheet_safe)
     except (OSError, ValueError, OverflowError) as error:
         parser.error(str(error))
-    sys.stdout.write(text)
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            parser.error(str(error))
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

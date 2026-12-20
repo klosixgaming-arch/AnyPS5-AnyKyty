@@ -89,7 +89,7 @@ cmd /c '.\app.exe > run.log 2>&1'
 
 A compositor or window capture can lag behind the title's rendered frames. An unchanged capture alone does not establish a hang, and an advancing present counter does not establish that the captured scene is current. Record the capture method and request/file times; compare visible animation or a scene transition before treating an image as evidence of progress or a stall.
 
-For a native frame, use the [screenshot key](../user/USAGE.md#screenshots). The PNG captures the display buffer before scaling.
+For a native frame, use the [screenshot key](../user/USAGE.md#screenshots) or set `APS5_SCREENSHOT_TRIGGER` before launch and create a regular file at that path to request the next presented frame. The process consumes the file; recreate it for another request and use a separate path per process. `ANYPS5_SCREENSHOTS` selects the PNG directory. The trigger works with `APS5_NO_PAD_INPUT=1`, so a capture need not change the input or focus the window. A native PNG records the game's display buffer, not physical monitor scan-out.
 
 Keep screenshot requests outside a timed comparison window: readback and PNG encoding add work. If a window capture and a native frame disagree, retain both with their times and report the uncertainty rather than using either alone to diagnose a freeze.
 
@@ -112,14 +112,20 @@ Keep screenshot requests outside a timed comparison window: readback and PNG enc
 - **Slowdown:** presents per 10 s far below earlier runs of the same scene. Record the scene (save file or level), since it changes the numbers, and check power and caches first.
 - **Crash on Linux:** take the `ip` from `dmesg` and its offset in the image. Repeat the run under `gdb` (launched by gdb, not attached) for registers, the faulting instructions and all thread stacks.
 - **Crash on Windows:** the `FATAL: unhandled exception ...` report in the log lists the faulting `rip` (for example `app.exe+0x...`), the registers and a stack scan. `APS5_CRASH_INDIRECT_MEMORY=1` adds up to 64 bytes from each pointer in the register dump. `APS5_HANG_DUMP_SECS=<n>` (Windows and Linux) prints the crash report with every thread n seconds after start-up and then aborts the title, so set it to a time after the title has stopped. On Linux a thread that blocks the dump signal is listed with its kernel state and wait channel instead of a stack. `APS5_TRACE_EXIT=1` reports the process exit point.
-- **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_diff.py A.json.gz B.json.gz` compares two captures per frame: the busy and wait time of each thread, and the largest slices, with B minus A as the delta. Traces slow the title and can move the crash, so mention the trace when reporting.
+- **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_timeline.py capture.json.gz -o timeline.html` writes one HTML page with nested slice bars on each thread's track and a track for presents. Without `-o`, `capture.json.gz` writes `capture.json.html` beside the input. Choose separate output paths to retain both timelines. An existing output at the chosen path is replaced. Use `--from-ms` and `--to-ms` to narrow the time window, `--thread` to select threads and `--max-slices` to cap slice bars. The cap keeps the longest visible slices, measured after clipping to the window. Present markers remain visible when filtering threads. Event-loss warnings cover the selected threads over the whole capture, including losses outside the window. `python tools/trace_diff.py A.json.gz B.json.gz` compares two captures per frame: the busy and wait time of each thread, and the largest slices, with B minus A as the delta. Traces slow the title and can move the crash, so mention the trace when reporting.
   Use `--a-frames START:COUNT` and `--b-frames START:COUNT` to select the same scene in each capture.
   The zero-based start indexes complete frames in that capture, so `0:1` needs at least two present markers.
   A comparison without frame selectors also needs at least one complete frame in each capture. If it reports that
   none were recorded, collect a longer window with at least two presents before retrying.
   Slices must overlap the window by a positive duration. A slice starting at the end of the window is omitted.
   Present markers at either boundary are included, including in a zero-width time window.
-  `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of a collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
+  If the page reports slices left out by `--max-slices`, the longest bars across all selected threads
+  get priority. The ranking uses the duration inside the window. A labeled row can lose all its bars.
+  To inspect short GPU work, narrow the window and select the exact thread name, for example
+  `python tools/trace_timeline.py capture.json.gz --thread gpu --from-ms 10 --to-ms 30 --max-slices 500 -o gpu.html`.
+  Raising the cap can reveal omitted bars. It cannot restore events lost to a full trace buffer.
+  `trace_timeline.py --width <pixels>` sets the width in pixels of the time axis of the HTML page; it defaults to 1000.
+  `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of the `APS5_SAMPLE_WORKER` collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
 
 ## Measuring performance
 
@@ -160,6 +166,21 @@ Include, in this order:
 8. The date of the test. Leave unknown fields empty rather than filling them from another report.
 
 Keep AI-generated analysis separate from measured data, and say which is which.
+
+## Grouping run reports
+
+To see whether several runs hit the same missing function, keep each `anyps5-report.json` in its own folder.
+Run this command from the repository root on Linux. On Windows, replace `python3` with `py -3`.
+
+```sh
+python3 tools/run_report_summary.py --triage first/anyps5-report.json second/anyps5-report.json
+```
+
+The JSON groups runs by title ID, content version and build identity (commit, release and modified flag).
+Copies with the same run ID and matching triage evidence count once. Conflicting evidence for the same ID
+stops the comparison. Within a group's `missing_functions`, `runs` counts the runs that observed the function
+and `observed_calls` counts calls across those runs. Check `missing_function_coverage` before interpreting an
+empty list. A run with no collection tells you nothing about which functions were missing.
 
 ## Comparing saved smoke runs
 
