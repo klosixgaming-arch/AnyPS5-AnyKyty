@@ -319,6 +319,49 @@ bool StackWritable(DWORD64 low, DWORD64 high) {
     return true;
 }
 
+bool RetainExceptionThread(Pthread thread) {
+    if (thread == nullptr) return false;
+    if (thread->_adopted) return true;
+    auto references = thread->references.load(std::memory_order_relaxed);
+    while (references != 0) {
+        if (thread->references.compare_exchange_weak(references, references + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ReleaseExceptionThread(Pthread thread) {
+    if (thread == nullptr || thread->_adopted) return;
+    if (thread->references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (thread->wakeEvent != nullptr) {
+        CloseHandle(static_cast<HANDLE>(thread->wakeEvent));
+        thread->wakeEvent = nullptr;
+    }
+    if (thread->nativeHandle != nullptr) {
+        CloseHandle(static_cast<HANDLE>(thread->nativeHandle));
+        thread->nativeHandle = nullptr;
+    }
+    delete thread;
+}
+
+class ScopedExceptionThread {
+public:
+    ScopedExceptionThread() = default;
+    ~ScopedExceptionThread() { ReleaseExceptionThread(thread); }
+    ScopedExceptionThread(const ScopedExceptionThread&) = delete;
+    ScopedExceptionThread& operator=(const ScopedExceptionThread&) = delete;
+
+    bool Retain(Pthread target) {
+        if (!RetainExceptionThread(target)) return false;
+        thread = target;
+        return true;
+    }
+
+private:
+    Pthread thread = nullptr;
+};
+
 struct QueuedDelivery {
     GuestExceptionHandler handler;
     int signum;
@@ -328,6 +371,15 @@ struct QueuedDelivery {
     std::atomic<bool> posted{false};
     std::atomic<bool> closed{false};
     std::atomic<int> references{1};
+
+    QueuedDelivery(GuestExceptionHandler handlerValue, int signumValue, Pthread threadValue)
+        : handler(handlerValue), signum(signumValue), thread(threadValue) {
+        RetainExceptionThread(thread);
+    }
+
+    ~QueuedDelivery() {
+        ReleaseExceptionThread(thread);
+    }
 };
 
 void ReleaseQueued(QueuedDelivery* queued) {
@@ -892,6 +944,7 @@ private:
                 SettleQueued(raise.queued);
                 ReleaseQueued(raise.queued);
                 CloseHandle(raise.native);
+                ReleaseExceptionThread(raise.thread);
             }
             sweep = std::move(kept);
             if (sweep.empty()) continue;
@@ -952,6 +1005,7 @@ bool RaiseOn(Pthread thread, GuestExceptionHandler handler, int signum) {
                 ReleaseQueued(queued);
                 throw std::runtime_error("sceKernelRaiseException: cannot keep the target thread for a later delivery");
             }
+            RetainExceptionThread(thread);
             Deliverer().Add({thread, owned, handler, signum, queued, arm});
             return true;
         }
@@ -1586,11 +1640,12 @@ void ChainFault(int hostSignal, siginfo_t* info, void* context) {
     for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
         if (FaultSignals[i] != hostSignal) continue;
         const auto& previous = previousFaultActions[i];
-        if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
+        const bool hasHandler = previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr;
+        if ((previous.sa_flags & SA_SIGINFO) != 0 && hasHandler && previous.sa_sigaction != nullptr) {
             previous.sa_sigaction(hostSignal, info, context);
             return;
         }
-        if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr) {
+        if (hasHandler) {
             previous.sa_handler(hostSignal);
             return;
         }
@@ -1639,15 +1694,36 @@ void InstallFaultDelivery() {
     (void)installed;
 }
 
+int HostFaultSignal(int guest) {
+    if (guest == SignalIllegal) return SIGILL;
+    if (guest == SignalFloatingPoint) return SIGFPE;
+    if (guest == SignalBus) return SIGBUS;
+    if (guest == SignalSegmentation) return SIGSEGV;
+    return 0;
+}
+
+int GuestFaultSignal(int hostSignal) {
+    if (hostSignal == SIGILL) return SignalIllegal;
+    if (hostSignal == SIGFPE) return SignalFloatingPoint;
+    if (hostSignal == SIGBUS) return SignalBus;
+    if (hostSignal == SIGSEGV) return SignalSegmentation;
+    return 0;
+}
+
 void RebindFaultDelivery(int hostSignal, void (*superseded)(int)) {
     for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
         auto& previous = previousFaultActions[i];
-        if (FaultSignals[i] == hostSignal && (previous.sa_flags & SA_SIGINFO) == 0 && previous.sa_handler == superseded) previous.sa_handler = SIG_DFL;
+        if (FaultSignals[i] == hostSignal && superseded != nullptr && (previous.sa_flags & SA_SIGINFO) == 0 && previous.sa_handler == superseded) previous.sa_handler = SIG_DFL;
     }
     struct sigaction current{};
     if (sigaction(hostSignal, nullptr, &current) != 0)
         throw std::system_error(errno, std::generic_category(), "sigaction: cannot read the host fault handler");
     if ((current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == DeliverFault) return;
+    if (superseded == nullptr) {
+        for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
+            if (FaultSignals[i] == hostSignal) previousFaultActions[i] = current;
+        }
+    }
     const auto action = FaultAction();
     if (sigaction(hostSignal, &action, nullptr) != 0)
         throw std::system_error(errno, std::generic_category(), "sigaction: cannot install the host fault handler");
@@ -2027,10 +2103,28 @@ void InstallSiginfoFaultDelivery(int guest, void (*dispatcher)(int)) {
     InstallFaultDelivery();
 #endif
 #ifdef __linux__
-    if (guest == SignalFloatingPoint) RebindFaultDelivery(SIGFPE, dispatcher);
+    if (const int hostSignal = HostFaultSignal(guest)) RebindFaultDelivery(hostSignal, dispatcher);
 #else
     static_cast<void>(guest);
     static_cast<void>(dispatcher);
+#endif
+}
+
+void RebindActiveFaultDelivery(int hostSignal) {
+#ifdef __linux__
+    const int guest = GuestFaultSignal(hostSignal);
+    if (guest == 0) return;
+    if (Handler(guest) == nullptr && !SiginfoFaultHandlerInstalled(guest)) return;
+    struct sigaction current{};
+    if (sigaction(hostSignal, nullptr, &current) != 0) return;
+    if ((current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == DeliverFault) return;
+    for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
+        if (FaultSignals[i] == hostSignal) previousFaultActions[i] = current;
+    }
+    const auto action = FaultAction();
+    sigaction(hostSignal, &action, nullptr);
+#else
+    static_cast<void>(hostSignal);
 #endif
 }
 
@@ -2051,7 +2145,12 @@ int APS5_VABI sceKernelInstallExceptionHandler(int signum, void* handler) {
  void* expected = nullptr;
  if (!handlers[signum].compare_exchange_strong(expected, handler, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_EAGAIN;
 #if defined(_WIN32) || defined(__linux__)
- if (FaultSignal(signum)) InstallFaultDelivery();
+ if (FaultSignal(signum)) {
+  InstallFaultDelivery();
+#ifdef __linux__
+  if (const int hostSignal = HostFaultSignal(signum)) RebindFaultDelivery(hostSignal, nullptr);
+#endif
+ }
 #endif
  return 0;
 }
@@ -2078,9 +2177,15 @@ int APS5_VABI sceKernelRaiseException(Pthread thread, int signum) {
  const auto handler = Handler(signum);
  if (handler == nullptr) throw std::runtime_error("sceKernelRaiseException: no handler installed for the signal");
  std::int64_t target = 0;
+#ifdef _WIN32
+ ScopedExceptionThread retained;
+#endif
  {
   const auto live = LockLiveGuestThread(thread);
   if (!live.owns_lock()) return SCE_KERNEL_ERROR_ESRCH;
+#ifdef _WIN32
+  if (!retained.Retain(thread)) return SCE_KERNEL_ERROR_ESRCH;
+#endif
   target = thread->tid;
  }
  if (HoldRaisedException(target, signum)) return 0;
