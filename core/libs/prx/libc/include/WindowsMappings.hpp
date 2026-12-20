@@ -42,6 +42,14 @@ public:
     static std::uint64_t MemoryQueries() {
         return queries.load(std::memory_order_relaxed);
     }
+
+    bool ResidentRunHasNoAccess(std::uintptr_t address) {
+        const SiteLock lock(mutex, MappingLockCaller::Other);
+        const auto next = residentRuns.upper_bound(address);
+        if (next == residentRuns.begin()) return false;
+        const auto run = std::prev(next);
+        return address < run->second.end && run->second.hasNoAccess;
+    }
 #endif
 
     std::uint64_t CollectWatchCalls() const {
@@ -145,6 +153,7 @@ public:
                 }
                 if (protection != PAGE_READWRITE) track.Bar(cursor, stop, PageTrackOrigin::Recommit);
                 else track.Open(cursor, stop);
+                updateResidentNoAccess(cursor & ~(pageBytes - 1), stop, protection);
                 DWORD previous;
                 if (!VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, protection, &previous)) fail("protect guest memory");
                 cursor = stop;
@@ -326,6 +335,7 @@ public:
                 }
                 const auto run = residentRuns.emplace(base, Run{base + runBytes, {}, static_cast<std::uint32_t>(runBytes >> 12), key, offset + done}).first;
                 run->second.watched = watchResident;
+                run->second.hasNoAccess = protection == PAGE_NOACCESS;
                 residentIndex.emplace(std::make_pair(key, offset + done), run);
                 for (std::size_t at = 0; at < runBytes; at += pageBytes) {
                     bool compared = false;
@@ -415,6 +425,7 @@ public:
             it->second.armed = 0;
             invalidate(it->first, it->second);
         }
+        updateResidentNoAccess(address, address + bytes, protection);
     }
 
     void Pin(std::uintptr_t address, std::size_t bytes) {
@@ -546,6 +557,22 @@ public:
         return true;
     }
 
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ResidentRunsOfSection(HANDLE section, std::uint64_t offset, std::size_t bytes) {
+        const SiteLock lock(mutex, MappingLockCaller::Other);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        const auto key = reinterpret_cast<std::uintptr_t>(section);
+        for (std::size_t done = 0; done < bytes;) {
+            const auto run = residentRun(key, offset + done);
+            if (run == residentRuns.end()) {
+                done += pageBytes;
+                continue;
+            }
+            runs.emplace_back(run->first, run->second.end);
+            done += run->second.end - run->first - (offset + done - run->second.offset);
+        }
+        return runs;
+    }
+
     bool ForgetSection(HANDLE section) {
         const SiteLock lock(mutex, MappingLockCaller::ForgetSection);
         const auto key = reinterpret_cast<std::uintptr_t>(section);
@@ -570,6 +597,13 @@ public:
         if (token == 0) return;
         if (token == unlockedWriteToken) leaveUnlockedWrite(address, bytes);
         else endHostWrite(address, bytes, true, (token >> 1) - 1);
+    }
+
+    std::uint64_t Replacements() const noexcept { return mutex.Replacements(); }
+
+    bool ReplacedSince(std::uint64_t replacements) {
+        const SiteLock lock(mutex, MappingLockCaller::Other);
+        return mutex.Replacements() != replacements;
     }
 
     bool BeginHostWrite(std::uintptr_t address, std::size_t bytes, bool store = true) {
@@ -729,6 +763,14 @@ public:
         GetSystemInfo(&system);
         const auto base = reinterpret_cast<std::uintptr_t>(alias) & ~(static_cast<std::uintptr_t>(system.dwAllocationGranularity) - 1);
         if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(base), 0)) fail("unmap shared guest alias");
+    }
+
+    bool ProtectsItself(std::uintptr_t address, std::size_t bytes) {
+        const SiteLock lock(mutex, MappingLockCaller::Other);
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
+            if (!it->second.resident || it->second.aliasDemoted) return true;
+        }
+        return false;
     }
 
     bool Protection(std::uintptr_t address, std::uint32_t* protection) {
@@ -2239,6 +2281,7 @@ private:
         bool watched = false;
         bool reset = false;
         bool imported = false;
+        bool hasNoAccess = false;
     };
     struct Window {
         void* view = nullptr;
@@ -2542,7 +2585,33 @@ private:
         return found != residentIndex.end() && found->second == run ? found : residentIndex.end();
     }
 
+    void updateResidentNoAccess(std::uintptr_t start, std::uintptr_t end, DWORD protection) {
+        if (end <= start) return;
+        auto run = residentRuns.upper_bound(start);
+        if (run != residentRuns.begin() && std::prev(run)->second.end > start) --run;
+        for (; run != residentRuns.end() && run->first < end; ++run) {
+            if (protection == PAGE_NOACCESS) {
+                run->second.hasNoAccess = true;
+            } else if (run->second.hasNoAccess) {
+                if (start <= run->first && end >= run->second.end) {
+                    run->second.hasNoAccess = false;
+                } else {
+                    bool anyNoAccess = false;
+                    for (auto page = run->first; page < run->second.end; page += pageBytes) {
+                        if (page >= start && page < end) continue;
+                        if (const auto view = views.find(page); view != views.end() && view->second.protection == PAGE_NOACCESS) {
+                            anyNoAccess = true;
+                            break;
+                        }
+                    }
+                    run->second.hasNoAccess = anyNoAccess;
+                }
+            }
+        }
+    }
+
     void demote(std::uintptr_t address, bool alias = false) {
+        mutex.Replace();
         const auto run = std::prev(residentRuns.upper_bound(address));
         const auto start = run->first;
         const auto stop = run->second.end;
@@ -3192,9 +3261,17 @@ private:
         }
 
         void unlock() {
+            if (replaced) {
+                replaced = false;
+                replacements.fetch_add(1, std::memory_order_release);
+            }
             settle();
             inner.unlock();
         }
+
+        void Replace() noexcept { replaced = true; }
+
+        std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
 
         void Publishing() {
             if (const auto serial = published.load(std::memory_order_relaxed); (serial & 1) == 0) published.store(serial + 1);
@@ -3368,6 +3445,8 @@ private:
         std::atomic<std::uint64_t> overlapped{0};
         WindowsMappings::Lock inner;
         std::atomic<std::uint64_t> published{0};
+        std::atomic<std::uint64_t> replacements{0};
+        bool replaced = false;
         std::atomic<std::uint8_t> holder{0};
         std::atomic<std::uint8_t> holderRole{0};
         std::atomic<std::uint8_t> holderCaller{0};
