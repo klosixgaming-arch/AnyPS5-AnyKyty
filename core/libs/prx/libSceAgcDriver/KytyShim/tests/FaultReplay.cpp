@@ -375,6 +375,29 @@ void Decoding() {
     Require(Width({0xD9, 0x02}) == Replay::Span && Width({0x48, 0x0F, 0xA3, 0x02}) == Replay::Span &&
                 Width({0xF2, 0xF3, 0x0F, 0x10, 0x02}) == Replay::Span,
             "unknown or conflicting encoding did not fall back to the cache line span");
+    {
+        const std::array<std::uint8_t, 4> movsx16 {0x66, 0x0F, 0xBF, 0x02};
+        Replay::Operand operand {};
+        Replay::EmulatedLoad load {};
+        Require(Replay::DecodeEmulatableLoad(movsx16.data(), operand, load) && load.size == 2 &&
+                    load.kind == Replay::EmulatedLoadKind::GprLow16 && load.dst == 0,
+                "66 0F BF decoded with wrong emulated load kind or width");
+        std::uint16_t source = 0x1280u;
+#ifdef _WIN32
+        CONTEXT ctx {};
+        ctx.Rax = 0xAABBCCDDEEFF0000ull;
+#else
+        ucontext_t ctx {};
+        ctx.uc_mcontext.gregs[REG_RAX] = static_cast<greg_t>(0xAABBCCDDEEFF0000ull);
+#endif
+        Require(Replay::ApplyEmulatedLoad(ctx, load, 0, &source), "66 0F BF ApplyEmulatedLoad failed");
+#ifdef _WIN32
+        Require(ctx.Rax == 0xAABBCCDDEEFF1280ull, "66 0F BF corrupted destination register");
+#else
+        Require(static_cast<std::uint64_t>(ctx.uc_mcontext.gregs[REG_RAX]) == 0xAABBCCDDEEFF1280ull,
+                "66 0F BF corrupted destination register");
+#endif
+    }
 }
 
 std::uint32_t StoreSize(std::initializer_list<std::uint8_t> bytes, int* shifted = nullptr) {

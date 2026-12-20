@@ -86,8 +86,8 @@ void Churn(int batches, int per_batch) {
 			});
 		}
 		for (auto& thread: threads) thread.join();
-		std::this_thread::sleep_for(std::chrono::milliseconds(15));
 		Profile::EndFrame(-1);
+		std::this_thread::sleep_for(std::chrono::milliseconds(25));
 	}
 }
 
@@ -119,7 +119,8 @@ int main(int argc, char** argv) {
 	Profile::SetGpuTimer(&gpu);
 	Profile::NameThread("Thread_GpuExecute");
 	std::atomic<bool> stop {false};
-	std::thread       record([&stop] {
+	std::atomic<bool> record_ready {false};
+	std::thread       record([&stop, &record_ready] {
         Profile::NameThread("Thread_GpuRecord");
         while (!stop.load(std::memory_order_relaxed)) {
             {
@@ -135,8 +136,12 @@ int main(int argc, char** argv) {
             }
             const Scope vk_submit(Stage::VkSubmit);
             Spin(std::chrono::microseconds(150));
+            record_ready.store(true, std::memory_order_release);
         }
     });
+	while (!record_ready.load(std::memory_order_acquire)) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
 	for (int frame = 0; frame < 10; ++frame) {
 		Profile::Count(Counter::GuestSubmits);
 		if (frame == 0) {

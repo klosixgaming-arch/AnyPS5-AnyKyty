@@ -1,3 +1,5 @@
+math(EXPR exeArg "${CMAKE_ARGC} - 1")
+set(TEST_EXECUTABLE "${CMAKE_ARGV${exeArg}}")
 execute_process(COMMAND "${TEST_EXECUTABLE}" RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
 if(NOT result STREQUAL "0" OR NOT stdout MATCHES "kyty_shim_shader_store_encode: ok" OR stderr MATCHES "terminate called")
     message(FATAL_ERROR "Shader-store encoding fixture failed (${result})\n${stdout}\n${stderr}")

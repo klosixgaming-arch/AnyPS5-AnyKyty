@@ -166,9 +166,9 @@ if(BUILD_TESTING)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/KytyShim/tests/CMakeLists.txt)
         add_subdirectory(KytyShim/tests)
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/KytyShim/src/MemoryTests.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/KytyShim/tests/MemoryTests.cpp)
         add_test_executable(kyty_shim_memory_tests
-                KytyShim/src/MemoryTests.cpp
+                KytyShim/tests/MemoryTests.cpp
                 KytyShim/src/MemoryView.cpp
                 KytyShim/src/Log.cpp)
         target_include_directories(kyty_shim_memory_tests PRIVATE ${LIBS_INCLUDE_DIR} ${LIBS_INCLUDE_DIR}/nid/include)

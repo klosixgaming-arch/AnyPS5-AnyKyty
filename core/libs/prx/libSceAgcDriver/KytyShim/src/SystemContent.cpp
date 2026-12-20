@@ -322,7 +322,7 @@ public:
 
 private:
     static void Report(const std::filesystem::path& path, const char* problem) {
-        std::fprintf(stderr, "[kyty] %s (%s) %s: the Kyty core sees no param.sfo values (no TITLE_ID: no Vulkan pipeline cache, no per-title shortcuts)\n", ParamJsonGuestPath, path.c_str(), problem);
+        std::fprintf(stderr, "[kyty] %s (%s) %s: the Kyty core sees no param.sfo values (no TITLE_ID: no Vulkan pipeline cache, no per-title shortcuts)\n", ParamJsonGuestPath, path.string().c_str(), problem);
         std::fflush(stderr);
     }
 

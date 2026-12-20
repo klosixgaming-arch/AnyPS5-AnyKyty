@@ -1021,7 +1021,9 @@ inline bool DecodeEmulatableLoad(const std::uint8_t* code, Operand& out, Emulate
             if (prefixes.rep || prefixes.repne) return false;
             load.size = op == 0xBE ? 1 : 2;
             load.kind = rex_w ? EmulatedLoadKind::GprSign64
-                              : (prefixes.operand16 ? EmulatedLoadKind::GprSign16 : EmulatedLoadKind::GprSign32);
+                              : (prefixes.operand16
+                                     ? (op == 0xBF ? EmulatedLoadKind::GprLow16 : EmulatedLoadKind::GprSign16)
+                                     : EmulatedLoadKind::GprSign32);
         } else if (op == 0x10) {
             if (pf3) {
                 load.kind = EmulatedLoadKind::SseLow;
