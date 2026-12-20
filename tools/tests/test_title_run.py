@@ -2,7 +2,6 @@ import contextlib
 import copy
 import ctypes
 import errno
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +15,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import unittest.mock
 from unittest.mock import patch
 
@@ -50,79 +50,84 @@ class TitlesTests(unittest.TestCase):
 
     def test_repository_file_is_valid(self):
         titles = title_run.load_titles(title_run.ROOT / "tools/titles.json")
-        smoke = sorted(key for key, entry in titles.items() if entry.get("smoke"))
-        self.assertEqual(len(smoke), 6)
-        self.assertEqual(hashlib.sha256("\n".join(smoke).encode()).hexdigest(),
-                         "9c5c431fb3a2ae5c2f2cf2d04fbb5bf934b849d894194ab0fb623d47981b0fa5")
-        self.assertEqual(titles[smoke[1]]["relink"], ["--registry"])
+        self.assertEqual(titles["PPSA85300"]["relink"], ["--registry"])
+        self.assertEqual(sorted(title_id for title_id, entry in titles.items() if entry.get("smoke")),
+                         ["PPSA17641", "PPSA85300", "PPSA98766", "PPSA99203", "PPSA99505", "PPSA99666"])
 
     def test_byte_order_mark_is_accepted(self):
         path = self.root / "titles.json"
-        path.write_text(json.dumps({"TEST99001": {"seconds": 30}}), encoding="utf-8-sig")
-        self.assertEqual(title_run.load_titles(path)["TEST99001"]["seconds"], 30)
+        path.write_text(json.dumps({"PPSA00001": {"seconds": 30}}), encoding="utf-8-sig")
+        self.assertEqual(title_run.load_titles(path)["PPSA00001"]["seconds"], 30)
 
     def test_catalog_must_be_an_object(self):
-        for value in (None, True, 1, 1.5, "TEST99001", [], ["TEST99001"]):
+        for value in (None, True, 1, 1.5, "PPSA00001", [], ["PPSA00001"]):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "title catalog must be an object"):
                 title_run.load_titles(self.write(value))
         self.assertEqual(title_run.load_titles(self.write({})), {})
 
     def test_title_entries_must_be_objects(self):
         for value in (None, True, 1, 1.5, "title", [], ["--registry"]):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "TEST99001: title entry must be an object"):
-                title_run.load_titles(self.write({"TEST99001": value}))
-        self.assertEqual(title_run.load_titles(self.write({"TEST99001": {}})), {"TEST99001": {}})
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "PPSA00001: title entry must be an object"):
+                title_run.load_titles(self.write({"PPSA00001": value}))
+        self.assertEqual(title_run.load_titles(self.write({"PPSA00001": {}})), {"PPSA00001": {}})
 
     def test_unknown_field_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "TEST99001: unknown field rlink"):
-            title_run.load_titles(self.write({"TEST99001": {"rlink": []}}))
+        with self.assertRaisesRegex(ValueError, "PPSA00001: unknown field rlink"):
+            title_run.load_titles(self.write({"PPSA00001": {"rlink": []}}))
 
     def test_wrong_type_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "TEST99001: seconds must be a positive integer"):
-            title_run.load_titles(self.write({"TEST99001": {"seconds": "60"}}))
-        with self.assertRaisesRegex(ValueError, "TEST99001: smoke must be bool"):
-            title_run.load_titles(self.write({"TEST99001": {"smoke": 1}}))
+        with self.assertRaisesRegex(ValueError, "PPSA00001: seconds must be a positive integer"):
+            title_run.load_titles(self.write({"PPSA00001": {"seconds": "60"}}))
+        with self.assertRaisesRegex(ValueError, "PPSA00001: smoke must be bool"):
+            title_run.load_titles(self.write({"PPSA00001": {"smoke": 1}}))
 
     def test_catalog_seconds_must_be_a_positive_integer(self):
         for value in (True, False, 0, -1):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "TEST99001: seconds must be a positive integer"):
-                title_run.load_titles(self.write({"TEST99001": {"seconds": value}}))
-        self.assertEqual(title_run.load_titles(self.write({"TEST99001": {"seconds": 30}}))["TEST99001"]["seconds"], 30)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "PPSA00001: seconds must be a positive integer"):
+                title_run.load_titles(self.write({"PPSA00001": {"seconds": value}}))
+        self.assertEqual(title_run.load_titles(self.write({"PPSA00001": {"seconds": 30}}))["PPSA00001"]["seconds"], 30)
 
     def test_non_string_items_are_refused(self):
-        with self.assertRaisesRegex(ValueError, "TEST99001: env must hold strings"):
-            title_run.load_titles(self.write({"TEST99001": {"env": {"APS5_X": 1}}}))
-        with self.assertRaisesRegex(ValueError, "TEST99001: relink must hold strings"):
-            title_run.load_titles(self.write({"TEST99001": {"relink": [1]}}))
+        with self.assertRaisesRegex(ValueError, "PPSA00001: env must hold strings"):
+            title_run.load_titles(self.write({"PPSA00001": {"env": {"APS5_X": 1}}}))
+        with self.assertRaisesRegex(ValueError, "PPSA00001: relink must hold strings"):
+            title_run.load_titles(self.write({"PPSA00001": {"relink": [1]}}))
 
     def test_pad_timeline_is_checked(self):
         events = [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}, {"at_ms": 400, "hold_ms": 300, "buttons": ["right", "cross"]}]
-        titles = title_run.load_titles(self.write({"TEST99001": {"pad": {"after_s": 3, "repeat": 2, "events": events}}}))
-        self.assertEqual(titles["TEST99001"]["pad"]["repeat"], 2)
+        titles = title_run.load_titles(self.write({"PPSA00001": {"pad": {"after_s": 3, "repeat": 2, "events": events}}}))
+        self.assertEqual(titles["PPSA00001"]["pad"]["repeat"], 2)
         for pad in ({"after_s": 3}, {"events": events, "delay": 3}, {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["jump"]}]},
                     {"events": events, "after_s": 3601}, {"events": events, "repeat": 0}):
             with self.assertRaises(ValueError):
-                title_run.load_titles(self.write({"TEST99001": {"pad": pad}}))
+                title_run.load_titles(self.write({"PPSA00001": {"pad": pad}}))
 
     def test_pad_timeline_size_accounts_for_full_command_header(self):
         events = [{"at_ms": 0, "hold_ms": 1, "buttons": ["cross"],
                    "left_stick": [255, 255], "right_stick": [255, 255]}]
         pad = {"events": events, "repeat": 2296, "gap_ms": 0}
-        catalog = {"TEST99001": {"pad": pad}}
+        catalog = {"PPSA00001": {"pad": pad}}
         self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
         pad["repeat"] = 2297
-        with self.assertRaisesRegex(ValueError, "TEST99001: timeline command file .*runtime reads at most 65536"):
+        with self.assertRaisesRegex(ValueError, "PPSA00001: timeline command file .*runtime reads at most 65536"):
             title_run.load_titles(self.write(catalog))
+
+    def test_hostapp_from_app0_requires_a_boolean(self):
+        for enabled in (True, False):
+            catalog = {"PPSA00001": {"hostapp_from_app0": enabled}}
+            self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
+        with self.assertRaisesRegex(ValueError, "hostapp_from_app0 must be bool"):
+            title_run.load_titles(self.write({"PPSA00001": {"hostapp_from_app0": "false"}}))
 
     def test_files_are_checked(self):
         files = {"app0/id1/autoexec.cfg": {"text": "r_rtshadows 0\n"}, "data/x/y.mp4": {"content": "media/y.mp4"}}
-        self.assertEqual(title_run.load_titles(self.write({"TEST99001": {"files": files}}))["TEST99001"]["files"], files)
+        self.assertEqual(title_run.load_titles(self.write({"PPSA00001": {"files": files}}))["PPSA00001"]["files"], files)
         for bad in ({"app0": {"text": ""}}, {"sce_sys/param.json": {"text": ""}}, {"/app0/x": {"text": ""}}, {"app0/../x": {"text": ""}},
                     {"app0\\x": {"text": ""}}, {"C:/app0/x": {"text": ""}}, {"app0/x": "text"}, {"app0/x": {"text": 1}},
                     {"app0/x": {"text": "", "content": "y"}}, {"app0/x": {"path": "y"}}, {"app0/x": {"content": "../y"}},
                     {"app0/x": {"content": "/y"}}):
-            with self.subTest(files=bad), self.assertRaisesRegex(ValueError, "TEST99001: files: "):
-                title_run.load_titles(self.write({"TEST99001": {"files": bad}}))
+            with self.subTest(files=bad), self.assertRaisesRegex(ValueError, "PPSA00001: files: "):
+                title_run.load_titles(self.write({"PPSA00001": {"files": bad}}))
 
     def test_bad_id_is_refused(self):
         with self.assertRaisesRegex(ValueError, "NOT-AN-ID is not a title ID"):
@@ -130,8 +135,8 @@ class TitlesTests(unittest.TestCase):
 
     def test_duplicate_titles_and_fields_are_refused(self):
         path = self.root / "titles.json"
-        for text, name in (('{"TEST99001": {"relink": ["--registry"]}, "TEST99001": {"seconds": 45}}', "TEST99001"),
-                           ('{"TEST99001": {"seconds": 30, "seconds": 90}}', "seconds")):
+        for text, name in (('{"PPSA00001": {"relink": ["--registry"]}, "PPSA00001": {"seconds": 45}}', "PPSA00001"),
+                           ('{"PPSA00001": {"seconds": 30, "seconds": 90}}', "seconds")):
             path.write_text(text, encoding="utf-8")
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"titles.json: duplicate field '{name}'"):
                 title_run.load_titles(path)
@@ -146,12 +151,12 @@ class TitlesTests(unittest.TestCase):
             {"app0/asset.bin": {"content": "nested/asset.bin:note:$DATA"}},
         ]
         for files in cases:
-            with self.subTest(files=files), self.assertRaisesRegex(ValueError, "TEST99001: files: "):
-                title_run.load_titles(self.write({"TEST99001": {"files": files}}))
+            with self.subTest(files=files), self.assertRaisesRegex(ValueError, "PPSA00001: files: "):
+                title_run.load_titles(self.write({"PPSA00001": {"files": files}}))
 
     def test_name_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "TEST99001: unknown field name"):
-            title_run.load_titles(self.write({"TEST99001": {"name": "Light"}}))
+        with self.assertRaisesRegex(ValueError, "PPSA00001: unknown field name"):
+            title_run.load_titles(self.write({"PPSA00001": {"name": "Light"}}))
 
     def test_default_entry(self):
         self.assertEqual(title_run.relink_args({}, "windows"), ["--windows"])
@@ -216,7 +221,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(title_run.first_error(text), "Failed to load module: libs/libSceSystemService.prx")
 
     def test_first_error_reports_a_needed_module_the_loader_did_not_find(self):
-        line = "work/TEST99001/TEST99001: error while loading shared libraries: libPlugin.prx: cannot open shared object file: No such file or directory"
+        line = "work/PPSA00001/PPSA00001: error while loading shared libraries: libPlugin.prx: cannot open shared object file: No such file or directory"
         self.assertEqual(title_run.first_error(line + "\n"), line)
 
     def test_input_audit_skips_invalid_telemetry_lines(self):
@@ -415,27 +420,27 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(title_run.cell([run("rendering")], "warm"), "-")
 
     def test_worst_and_compare(self):
-        now = summary({"TEST99006": {"name": "Light", "version": "0.4", "runs": [run("crashed"), run("crashed", "warm")]},
-                       "TEST99007": {"name": "XPSemu", "version": "A2.1", "runs": [run("rendering"), run("rendering", "warm")]}})
-        before = summary({"TEST99006": {"name": "Light", "version": "0.4", "runs": [run("rendering"), run("rendering", "warm")]},
-                          "TEST99007": {"name": "XPSemu", "version": "A2.1", "runs": [run("stalled"), run("stalled", "warm")]}})
-        self.assertEqual(title_run.worst(now["titles"]["TEST99006"]["runs"]), "crashed")
+        now = summary({"PPSA85300": {"name": "Light", "version": "0.4", "runs": [run("crashed"), run("crashed", "warm")]},
+                       "PPSA97358": {"name": "XPSemu", "version": "A2.1", "runs": [run("rendering"), run("rendering", "warm")]}})
+        before = summary({"PPSA85300": {"name": "Light", "version": "0.4", "runs": [run("rendering"), run("rendering", "warm")]},
+                          "PPSA97358": {"name": "XPSemu", "version": "A2.1", "runs": [run("stalled"), run("stalled", "warm")]}})
+        self.assertEqual(title_run.worst(now["titles"]["PPSA85300"]["runs"]), "crashed")
         self.assertEqual(title_run.compare(now, before),
-                         ([("TEST99006", "rendering", "crashed")], [("TEST99007", "stalled", "rendering")]))
+                         ([("PPSA85300", "rendering", "crashed")], [("PPSA97358", "stalled", "rendering")]))
 
     def test_render_markdown(self):
-        now = summary({"TEST99006": {"name": "Light", "version": "0.4",
+        now = summary({"PPSA85300": {"name": "Light", "version": "0.4",
                                      "runs": [run("crashed", error="what(): unsupported MIB 1.1 | x"), run("rendering", "warm", 31.0)]}})
-        before = summary({"TEST99006": {"name": "Light", "version": "0.4", "runs": [run("rendering"), run("rendering", "warm")]}})
+        before = summary({"PPSA85300": {"name": "Light", "version": "0.4", "runs": [run("rendering"), run("rendering", "warm")]}})
         report = title_run.render_markdown(now, before)
         self.assertTrue(report.startswith("\n".join([
             "AnyPS5 `abc1234`, main + #6814. Windows 11, Radeon 860M, driver 32.0.13058.8001, CPU Ryzen AI 7 350. 2 runs per title, 60 s each.",
             "",
-            "Regressions: Light (TEST99006) rendering -> crashed",
+            "Regressions: Light (PPSA85300) rendering -> crashed",
             "",
             "| Title | ID | Version | Cold | Warm | FPS | First error | Before |",
             "|---|---|---|---|---|---|---|---|",
-            "| Light | TEST99006 | 0.4 | crashed | rendering | 31.0 | what(): unsupported MIB 1.1 \\| x | rendering |",
+            "| Light | PPSA85300 | 0.4 | crashed | rendering | 31.0 | what(): unsupported MIB 1.1 \\| x | rendering |",
             "",
         ])))
         self.assertIn("| Title | ID | Measure | Before | Now |", report)
@@ -444,12 +449,12 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(title_run.render_markdown(now).startswith("AnyPS5 `abc1234`, main + #6814. CPU Ryzen AI 7 350. 2 runs"))
 
     def test_render_markdown_keeps_literal_pipes_in_table_cells(self):
-        now = summary({"TEST99006": {"name": "Game | Deluxe", "version": "1 | preview",
+        now = summary({"PPSA85300": {"name": "Game | Deluxe", "version": "1 | preview",
                                      "runs": [run("crashed", error="shader | unavailable")]}})
         report = title_run.render_markdown(now, now)
-        self.assertIn(r"| Game \| Deluxe | TEST99006 | 1 \| preview |", report)
+        self.assertIn(r"| Game \| Deluxe | PPSA85300 | 1 \| preview |", report)
         self.assertIn(r"| shader \| unavailable | crashed |", report)
-        self.assertIn(r"| Game \| Deluxe | TEST99006 | FPS |", report)
+        self.assertIn(r"| Game \| Deluxe | PPSA85300 | FPS |", report)
 
     def test_render_markdown_states_the_run_length_of_the_titles(self):
         for lengths, stated in (((90, 90), "90 s each."), ((30, 120, 45), "30 to 120 s each.")):
@@ -459,21 +464,21 @@ class ReportTests(unittest.TestCase):
                 self.assertIn(f" 2 runs per title, {stated}\n", title_run.render_markdown(now))
 
     def test_render_markdown_skips_runs_without_an_error(self):
-        now = summary({"TEST99004": {"name": "Playroom", "version": "01.905.000",
+        now = summary({"PPSA01325": {"name": "Playroom", "version": "01.905.000",
                                      "runs": [run("stalled"), run("crashed", "warm", error="vkQueueSubmit recorder: Vulkan result -4")]}})
         self.assertIn("| stalled | crashed | 0.0 | vkQueueSubmit recorder: Vulkan result -4 |", title_run.render_markdown(now))
 
     def test_render_markdown_lists_missing_titles(self):
-        now = summary({"TEST99006": {"name": "Light", "version": "0.4", "runs": [run("rendering"), run("rendering", "warm")]}})
-        before = summary({"TEST99006": {"name": "Light", "version": "0.4", "runs": [run("rendering"), run("rendering", "warm")]},
-                          "TEST99007": {"name": "XPSemu", "version": "A2.1", "runs": [run("stalled"), run("stalled", "warm")]}})
-        self.assertIn("Missing: XPSemu (TEST99007)", title_run.render_markdown(now, before))
+        now = summary({"PPSA85300": {"name": "Light", "version": "0.4", "runs": [run("rendering"), run("rendering", "warm")]}})
+        before = summary({"PPSA85300": {"name": "Light", "version": "0.4", "runs": [run("rendering"), run("rendering", "warm")]},
+                          "PPSA97358": {"name": "XPSemu", "version": "A2.1", "runs": [run("stalled"), run("stalled", "warm")]}})
+        self.assertIn("Missing: XPSemu (PPSA97358)", title_run.render_markdown(now, before))
 
     def test_render_markdown_lists_titles_run_without_content(self):
-        now = summary({"TEST99009": {"name": "vkQuake", "version": "01.000.000", "missing_content": ["quake/pak0.pak"],
+        now = summary({"PPSA99010": {"name": "vkQuake", "version": "01.000.000", "missing_content": ["quake/pak0.pak"],
                                      "runs": [run("exited"), run("exited", "warm")]}})
-        self.assertIn("\nRan without content: vkQuake (TEST99009) quake/pak0.pak\n", title_run.render_markdown(now))
-        self.assertNotIn("Ran without", title_run.render_markdown(summary({"TEST99009": {"name": "vkQuake", "version": "1", "missing_content": [],
+        self.assertIn("\nRan without content: vkQuake (PPSA99010) quake/pak0.pak\n", title_run.render_markdown(now))
+        self.assertNotIn("Ran without", title_run.render_markdown(summary({"PPSA99010": {"name": "vkQuake", "version": "1", "missing_content": [],
                                                                                          "runs": [run("exited")]}})))
 
 
@@ -565,7 +570,7 @@ class AssetCopyTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "FICLONE is Linux-specific")
     def test_prepare_clones_assets_and_preserves_module_staging(self):
         self.require_reflink()
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         (source / "nested").mkdir()
         asset = source / "nested/config.bin"
         asset.write_bytes(self.content)
@@ -583,7 +588,7 @@ class AssetCopyTests(unittest.TestCase):
 
         with unittest.mock.patch.object(title_run.subprocess, "run", side_effect=convert), \
                 unittest.mock.patch.object(title_run.shutil, "copy2", side_effect=AssertionError("ordinary copy was used")):
-            title_run.prepare("TEST99001", {"package": source}, {}, "linux", build, work)
+            title_run.prepare("PPSA00001", {"package": source}, {}, "linux", build, work)
         self.assertEqual((work / "input/sce_module/libc.prx").read_bytes(), b"\x7fELF" + bytes(60))
         self.assertEqual((work / "libs/libkernel.prx").read_bytes(), b"runtime")
         self.assertFalse((work / "app0/sce_module").exists())
@@ -737,24 +742,24 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(list(work.iterdir()), [])
 
     def test_a_running_title_is_left_alone(self):
-        package(self.root / "games/TEST99001", "TEST99001")
+        package(self.root / "games/PPSA00001", "PPSA00001")
         out = self.root / "out"
-        marker = out / "work/TEST99001/app0/eboot.bin"
+        marker = out / "work/PPSA00001/app0/eboot.bin"
         marker.parent.mkdir(parents=True)
         marker.write_bytes(b"running")
-        held = title_run.lock_work(out / "work/TEST99001.lock")
+        held = title_run.lock_work(out / "work/PPSA00001.lock")
         self.addCleanup(held.close)
         self.assertIsNotNone(held)
-        with self.assertRaisesRegex(SystemExit, "already running in .*: TEST99001"):
-            title_run.main(["--games", str(self.root / "games"), "--out", str(out), "TEST99001"])
+        with self.assertRaisesRegex(SystemExit, "already running in .*: PPSA00001"):
+            title_run.main(["--games", str(self.root / "games"), "--out", str(out), "PPSA00001"])
         self.assertEqual(marker.read_bytes(), b"running")
         held.close()
-        again = title_run.lock_work(out / "work/TEST99001.lock")
+        again = title_run.lock_work(out / "work/PPSA00001.lock")
         self.assertIsNotNone(again)
         again.close()
 
     def test_work_lock_failure_reports_the_path_and_error(self):
-        title_id = "TEST99001"
+        title_id = "PPSA00001"
         games = self.root / "games"
         package(games / title_id, title_id)
         out = self.root / "out"
@@ -770,7 +775,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(list(out.iterdir()), [out / "work"])
 
     def test_work_lock_is_released_with_a_retained_failure_traceback(self):
-        title_id = "TEST99001"
+        title_id = "PPSA00001"
         package(self.root / "games" / title_id, title_id)
         out = self.root / "out"
         lock = out / "work" / f"{title_id}.lock"
@@ -797,7 +802,7 @@ class PreparationTests(unittest.TestCase):
             failure.__traceback__ = None
 
     def test_busy_title_releases_the_other_work_locks(self):
-        first, second = "TEST99001", "TEST99002"
+        first, second = "PPSA00001", "PPSA00002"
         for title_id in (first, second):
             package(self.root / "games" / title_id, title_id)
         out = self.root / "out"
@@ -826,13 +831,13 @@ class PreparationTests(unittest.TestCase):
                 for active in (patch.object(title_run, "lock_work", side_effect=stopped), *patches):
                     stack.enter_context(active)
                 with self.assertRaises(RuntimeError) as raised:
-                    title_run.main(["--games", str(self.root / "games"), "--out", str(self.root / "out"), "--build", str(build), "TEST99001"])
+                    title_run.main(["--games", str(self.root / "games"), "--out", str(self.root / "out"), "--build", str(build), "PPSA00001"])
             self.assertIs(raised.exception, stopped)
         finally:
             stopped.__traceback__ = None
 
     def test_a_build_directory_removed_during_the_layout_check_is_skipped(self):
-        package(self.root / "games/TEST99001", "TEST99001")
+        package(self.root / "games/PPSA00001", "PPSA00001")
         build = self.root / "build"
         gone = build / "core/relinker/test-temp/gone"
         gone.mkdir(parents=True)
@@ -849,7 +854,7 @@ class PreparationTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "reparse point attributes are read on Windows only")
     def test_a_build_file_removed_during_the_layout_check_is_skipped(self):
-        package(self.root / "games/TEST99001", "TEST99001")
+        package(self.root / "games/PPSA00001", "PPSA00001")
         build = self.root / "build"
         gone = build / "core/relinker/test-temp/gone.tmp"
         gone.parent.mkdir(parents=True)
@@ -867,7 +872,7 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse(exists(gone))
 
     def test_lock_acquisition_error_releases_the_earlier_work_lock(self):
-        first, second = "TEST99001", "TEST99002"
+        first, second = "PPSA00001", "PPSA00002"
         for title_id in (first, second):
             package(self.root / "games" / title_id, title_id)
         out = self.root / "out"
@@ -897,19 +902,19 @@ class PreparationTests(unittest.TestCase):
     def test_unreadable_catalog_and_comparison_files_are_reported_without_a_traceback(self):
         import contextlib
         import io
-        package(self.root / "games/TEST99001", "TEST99001")
+        package(self.root / "games/PPSA00001", "PPSA00001")
         unknown = self.root / "unknown.json"
-        unknown.write_text(json.dumps({"TEST99001": {"rlink": []}}), encoding="utf-8")
+        unknown.write_text(json.dumps({"PPSA00001": {"rlink": []}}), encoding="utf-8")
         invalid = self.root / "invalid.json"
         invalid.write_text("not json", encoding="utf-8")
         array_catalog = self.root / "array.json"
         array_catalog.write_text("[]", encoding="utf-8")
         null_entry = self.root / "null-entry.json"
-        null_entry.write_text('{"TEST99001": null}', encoding="utf-8")
+        null_entry.write_text('{"PPSA00001": null}', encoding="utf-8")
         for option, path, message in (("--titles", self.root / "missing.json", "No such file"), ("--titles", self.root / "games", ""),
                                       ("--titles", unknown, "unknown field rlink"), ("--titles", invalid, "Expecting value"),
                                       ("--titles", array_catalog, "title catalog must be an object"),
-                                      ("--titles", null_entry, "TEST99001: title entry must be an object"),
+                                      ("--titles", null_entry, "PPSA00001: title entry must be an object"),
                                       ("--compare", self.root / "missing.json", "No such file"), ("--compare", invalid, "Expecting value")):
             with self.subTest(option=option, path=path.name):
                 errors = io.StringIO()
@@ -921,24 +926,24 @@ class PreparationTests(unittest.TestCase):
                 self.assertFalse((self.root / "out").exists())
 
     def test_smoke_runs_the_marked_titles(self):
-        for title_id in ("TEST99001", "TEST99002", "TEST99003"):
+        for title_id in ("PPSA00001", "PPSA00002", "PPSA00003"):
             package(self.root / "games" / title_id, title_id)
         titles = self.root / "titles.json"
-        titles.write_text(json.dumps({"TEST99001": {"smoke": True}, "TEST99002": {}, "TEST99003": {"smoke": True}}), encoding="utf-8")
+        titles.write_text(json.dumps({"PPSA00001": {"smoke": True}, "PPSA00002": {}, "PPSA00003": {"smoke": True}}), encoding="utf-8")
         out = self.root / "out"
-        held = [title_run.lock_work(out / f"work/{title_id}.lock") for title_id in ("TEST99001", "TEST99002", "TEST99003")]
+        held = [title_run.lock_work(out / f"work/{title_id}.lock") for title_id in ("PPSA00001", "PPSA00002", "PPSA00003")]
         for handle in held:
             self.addCleanup(handle.close)
-        with self.assertRaisesRegex(SystemExit, r"already running in .*: TEST99001, TEST99003$"):
+        with self.assertRaisesRegex(SystemExit, r"already running in .*: PPSA00001, PPSA00003$"):
             title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--titles", str(titles), "--smoke"])
 
     def test_smoke_refuses_title_ids_and_an_empty_set(self):
-        package(self.root / "games/TEST99001", "TEST99001")
+        package(self.root / "games/PPSA00001", "PPSA00001")
         titles = self.root / "titles.json"
-        titles.write_text(json.dumps({"TEST99001": {}}), encoding="utf-8")
+        titles.write_text(json.dumps({"PPSA00001": {}}), encoding="utf-8")
         common = ["--games", str(self.root / "games"), "--out", str(self.root / "out"), "--titles", str(titles), "--smoke"]
         with unittest.mock.patch("sys.stderr"), self.assertRaises(SystemExit) as raised:
-            title_run.main(common + ["TEST99001"])
+            title_run.main(common + ["PPSA00001"])
         self.assertEqual(raised.exception.code, 2)
         with self.assertRaisesRegex(SystemExit, "no title in .* is marked smoke"):
             title_run.main(common)
@@ -958,13 +963,13 @@ class PreparationTests(unittest.TestCase):
         cases = (
             ("[]", "must be an object with a titles object"),
             ('{"titles":[]}', "must be an object with a titles object"),
-            ('{"titles":{"TEST99001":false}}', "comparison title TEST99001 must be an object with a name"),
-            ('{"titles":{"TEST99001":{"name":"Test","runs":[]}}}', "comparison title TEST99001 needs recorded runs"),
-            ('{"titles":{"TEST99001":{"name":"Test","runs":[{"outcome":"unknown"}]}}}', "unrecognized outcome"),
-            ('{"titles":{"TEST99001":{"name":"Test","runs":[{"outcome":"rendering","fps":NaN}]}}}', "JSON numbers must be finite"),
-            ('{"titles":{"TEST99001":{"name":"Test","runs":[{"outcome":"rendering","report":[1]}]}}}', "report must be an object"),
-            ('{"titles":{"TEST99001":{"name":"Test","runs":[{"outcome":"rendering","report":{"shaders":[1]}}]}}}', "shaders must be an object"),
-            ('{"titles":{"TEST99001":{"name":"Test","runs":[{"outcome":"rendering","report":{"missing":[1]}}]}}}', "missing must be a list of objects"),
+            ('{"titles":{"PPSA00001":false}}', "comparison title PPSA00001 must be an object with a name"),
+            ('{"titles":{"PPSA00001":{"name":"Test","runs":[]}}}', "comparison title PPSA00001 needs recorded runs"),
+            ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"unknown"}]}}}', "unrecognized outcome"),
+            ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","fps":NaN}]}}}', "JSON numbers must be finite"),
+            ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":[1]}]}}}', "report must be an object"),
+            ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"shaders":[1]}}]}}}', "shaders must be an object"),
+            ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"missing":[1]}}]}}}', "missing must be a list of objects"),
         )
         for text, message in cases:
             with self.subTest(message=message):
@@ -981,7 +986,7 @@ class PreparationTests(unittest.TestCase):
         path = self.root / "titles.json"
         for text, message in (
             ("[]", "title catalog must be an object"),
-            ('{"TEST99001":null}', "TEST99001: title entry must be an object"),
+            ('{"PPSA00001":null}', "PPSA00001: title entry must be an object"),
             ("[" * 20000 + "0" + "]" * 20000, "nested too deeply|title catalog must be an object"),
         ):
             with self.subTest(message=message):
@@ -991,15 +996,15 @@ class PreparationTests(unittest.TestCase):
 
     def test_input_audit_discovery_rejects_malformed_package_metadata(self):
         base = self.root / "pkg"
-        package(base, "TEST99001")
+        package(base, "PPSA00001")
         param = base / "sce_sys/param.json"
         cases = (
             ("[]", "package metadata must be an object"),
-            ('{"titleId":"TEST99001","titleId":"TEST99002"}', "duplicate field"),
-            ('{"titleId":"TEST99001","localizedParameters":[]}', "localizedParameters must be an object"),
-            ('{"titleId":"TEST99001","localizedParameters":{"defaultLanguage":[]}}', "defaultLanguage must be a string"),
-            ('{"titleId":"TEST99001","localizedParameters":{"en-US":null}}', "localized entry must be an object"),
-            ('{"titleId":"TEST99001","contentVersion":4}', "contentVersion must be a string"),
+            ('{"titleId":"PPSA00001","titleId":"PPSA00002"}', "duplicate field"),
+            ('{"titleId":"PPSA00001","localizedParameters":[]}', "localizedParameters must be an object"),
+            ('{"titleId":"PPSA00001","localizedParameters":{"defaultLanguage":[]}}', "defaultLanguage must be a string"),
+            ('{"titleId":"PPSA00001","localizedParameters":{"en-US":null}}', "localized entry must be an object"),
+            ('{"titleId":"PPSA00001","contentVersion":4}', "contentVersion must be a string"),
         )
         for text, message in cases:
             with self.subTest(message=message):
@@ -1009,7 +1014,7 @@ class PreparationTests(unittest.TestCase):
 
     def test_input_audit_cli_reports_malformed_game_metadata_without_a_traceback(self):
         base = self.root / "games" / "pkg"
-        package(base, "TEST99001")
+        package(base, "PPSA00001")
         (base / "sce_sys/param.json").write_text("[]", encoding="utf-8")
         result = subprocess.run([sys.executable, title_run.__file__, "--games", str(self.root / "games")],
                                 capture_output=True, text=True, timeout=15)
@@ -1020,37 +1025,37 @@ class PreparationTests(unittest.TestCase):
 
     def test_input_audit_discovery_uses_title_id_for_empty_name(self):
         base = self.root / "pkg"
-        package(base, "TEST99001")
+        package(base, "PPSA00001")
         param = base / "sce_sys/param.json"
-        param.write_text('{"titleId":"TEST99001","localizedParameters":{"en-US":{"titleName":null}}}',
+        param.write_text('{"titleId":"PPSA00001","localizedParameters":{"en-US":{"titleName":null}}}',
                          encoding="utf-8")
-        self.assertEqual(title_run.discover([self.root])["TEST99001"]["name"], "TEST99001")
+        self.assertEqual(title_run.discover([self.root])["PPSA00001"]["name"], "PPSA00001")
 
     def test_discover(self):
-        package(self.root / "a/src/TEST99001", "TEST99001", "01.000.110", "Light")
-        package(self.root / "b/TEST99002", "TEST99002")
+        package(self.root / "a/src/PPSA00001", "PPSA00001", "01.000.110", "Light")
+        package(self.root / "b/PPSA00002", "PPSA00002")
         found = title_run.discover([self.root])
-        self.assertEqual(sorted(found), ["TEST99001", "TEST99002"])
-        self.assertEqual(found["TEST99001"]["version"], "01.000.110")
-        self.assertEqual(found["TEST99001"]["name"], "Light")
+        self.assertEqual(sorted(found), ["PPSA00001", "PPSA00002"])
+        self.assertEqual(found["PPSA00001"]["version"], "01.000.110")
+        self.assertEqual(found["PPSA00001"]["name"], "Light")
 
     def test_overlapping_game_directories_find_each_package_once(self):
         games = self.root / "games"
         homebrew = games / "homebrew"
-        package(homebrew / "TEST99001", "TEST99001")
-        package(games / "TEST99002", "TEST99002")
+        package(homebrew / "PPSA00001", "PPSA00001")
+        package(games / "PPSA00002", "PPSA00002")
         expected = title_run.discover([games])
         for directories in ([games, homebrew], [homebrew, games], [games, games]):
             with self.subTest(directories=directories):
                 self.assertEqual(title_run.discover(directories), expected)
 
     def test_discover_ignores_duplicates_of_titles_not_asked_for(self):
-        package(self.root / "a/TEST99001", "TEST99001")
-        package(self.root / "b/TEST99001", "TEST99001")
-        package(self.root / "c/TEST99002", "TEST99002")
-        self.assertEqual(sorted(title_run.discover([self.root], ["TEST99002"])), ["TEST99002"])
-        with self.assertRaisesRegex(ValueError, "TEST99001 found more than once"):
-            title_run.discover([self.root], ["TEST99001"])
+        package(self.root / "a/PPSA00001", "PPSA00001")
+        package(self.root / "b/PPSA00001", "PPSA00001")
+        package(self.root / "c/PPSA00002", "PPSA00002")
+        self.assertEqual(sorted(title_run.discover([self.root], ["PPSA00002"])), ["PPSA00002"])
+        with self.assertRaisesRegex(ValueError, "PPSA00001 found more than once"):
+            title_run.discover([self.root], ["PPSA00001"])
 
     def test_source_root_follows_the_build(self):
         build = self.root / "build"
@@ -1070,9 +1075,9 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual(title_run.source_root(build), Path(source))
 
     def test_discover_refuses_duplicates(self):
-        package(self.root / "a/TEST99001", "TEST99001")
-        package(self.root / "b/TEST99001", "TEST99001")
-        with self.assertRaisesRegex(ValueError, "TEST99001 found more than once"):
+        package(self.root / "a/PPSA00001", "PPSA00001")
+        package(self.root / "b/PPSA00001", "PPSA00001")
+        with self.assertRaisesRegex(ValueError, "PPSA00001 found more than once"):
             title_run.discover([self.root])
 
     def test_git_refuses_a_failed_call(self):
@@ -1085,15 +1090,15 @@ class PreparationTests(unittest.TestCase):
                 title_run.git(self.root, "status", "--porcelain")
 
     def test_discover_refuses_a_package_without_title_id(self):
-        package(self.root / "a/TEST99001", "TEST99001")
-        param = self.root / "a/TEST99001/sce_sys/param.json"
+        package(self.root / "a/PPSA00001", "PPSA00001")
+        param = self.root / "a/PPSA00001/sce_sys/param.json"
         param.write_text(json.dumps({"contentVersion": "01.000.000"}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "param.json: no titleId"):
             title_run.discover([self.root])
 
     def test_discover_refuses_a_title_id_that_is_not_one(self):
         for index, title_id in enumerate(("../../outside", str(self.root / "elsewhere"), "PPSA0001")):
-            package(self.root / str(index) / "TEST99001", title_id)
+            package(self.root / str(index) / "PPSA00001", title_id)
             with self.assertRaisesRegex(ValueError, "is not a title ID"):
                 title_run.discover([self.root / str(index)])
 
@@ -1104,7 +1109,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((self.root / "out/eboot.elf").read_bytes(), source.read_bytes())
 
     def test_module_dirs_are_staged_for_the_relinker(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)
         for name in ("eboot.bin", "sce_module/libc.prx", "Media/Modules/Il2CppUserAssemblies.prx", "Media/Plugins/lib_burst_generated.prx", "Media/Other/skip.prx"):
             (source / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1117,7 +1122,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(title_run.module_dirs({"relink": ["--module-dir"]}), [])
 
     def test_standard_module_dirs_are_staged_without_a_module_dir(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)
         for name in ("eboot.bin", "sce_module/libc.prx", "sce_modules/libfoo.prx", "prx/akcompressor.prx", "prx/readme.txt"):
             (source / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1130,7 +1135,7 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(sorted(path.relative_to(target).as_posix() for path in target.rglob("*.*")), expected)
 
     def test_skip_sce_module_stages_only_the_main_executable(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)
         (source / "eboot.bin").write_bytes(elf)
         (source / "sce_module").mkdir()
@@ -1144,7 +1149,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(list(staged.iterdir()), [staged / "eboot.elf"])
 
     def test_plural_module_dir_is_staged_without_singular_fallback(self):
-        package_root = package(self.root / "pkg", "TEST99001")
+        package_root = package(self.root / "pkg", "PPSA00001")
         modules = package_root / "sce_modules"
         modules.mkdir()
         elf = b"\x7fELF" + bytes(60)
@@ -1158,7 +1163,7 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse((staged / "sce_module").exists())
 
     def test_module_dirs_keep_every_module_and_empty_directories(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)
         for name, data in (("eboot.bin", elf), ("Media/Plugins/anchor.prx", elf), ("Media/Plugins/plugin.sprx", elf), ("Media/Plugins/readme.txt", b"text")):
             (source / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1172,7 +1177,7 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse((staged / "Missing").exists())
 
     def test_module_dirs_leave_out_the_executables_and_their_aliases(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)
         for name in ("eboot.bin", "tool.elf", "plugin.prx"):
             (source / name).write_bytes(elf)
@@ -1183,7 +1188,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(staged, ["eboot.elf", "plugin.prx", "tool.elf"])
 
     def test_link_tree_skips(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         (source / "sce_module").mkdir()
         (source / "sce_module/libc.prx").write_bytes(b"x")
         title_run.link_tree(source, self.root / "app0", {"sce_module"})
@@ -1282,19 +1287,19 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse((staged / "sce_module").exists())
 
     def test_staging_rejects_an_asset_directory_cycle(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         (source / "assets").mkdir()
         self.make_directory_link(source / "assets/back", source)
 
         packages = []
         found = title_run.discover([self.root], packages=packages)
-        self.assertEqual(found["TEST99001"]["package"], source)
+        self.assertEqual(found["PPSA00001"]["package"], source)
         self.assertEqual(packages, [source])
         with self.assertRaisesRegex(ValueError, "asset directory cycle"):
             title_run.link_tree(source, self.root / "app0", set())
 
     def test_prepare_isolates_assets_and_keeps_module_inputs(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)
         for name in ("sce_module/libc.prx", "sce_modules/helper.prx", "Media/Plugins/plugin.sprx"):
             module = source / name
@@ -1305,17 +1310,19 @@ class PreparationTests(unittest.TestCase):
         build = self.root / "build"
         (build / "core/libs/libs").mkdir(parents=True)
         (build / "core/libs/libs/libkernel.prx").write_bytes(b"host runtime")
+        (build / "core/libs/libs/libkernel_sys.prx").write_bytes(b"split kernel")
         (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
         work = self.root / "work"
         work.mkdir()
         entry = {"relink": ["--module-dir", "Media/Plugins"]}
 
         def convert(command, **kwargs):
+            self.assertEqual((work / "libs/libkernel_sys.prx").read_bytes(), b"split kernel")
             Path(command[-1]).write_bytes(b"converted executable")
             return subprocess.CompletedProcess(command, 0)
 
         with patch.object(title_run, "host_is_intel", return_value=False), patch.object(title_run.subprocess, "run", side_effect=convert):
-            executable = title_run.prepare("TEST99001", {"package": source}, entry, "linux", build, work)
+            executable = title_run.prepare("PPSA00001", {"package": source}, entry, "linux", build, work)
         self.assertEqual(executable.read_bytes(), b"converted executable")
         self.assertEqual((work / "input/sce_module/libc.prx").read_bytes(), elf)
         self.assertEqual((work / "input/sce_modules/helper.prx").read_bytes(), elf)
@@ -1329,7 +1336,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((work / "input/Media/Plugins/plugin.sprx").read_bytes(), elf)
 
     def other_modules_package(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)
         files = {"eboot.bin": elf, "sce_module/libc.prx": elf, "sce_module/nested/libNested.prx": elf, "modules/libPlugin.prx": elf,
                  "modules/readme.txt": b"text", "modules/tool.elf": elf, "data/notes.prx": b"text", "data/locked.prx": b"\x4f\x15\x3d\x1d" + bytes(60),
@@ -1387,17 +1394,39 @@ class PreparationTests(unittest.TestCase):
 
         with unittest.mock.patch.object(title_run.subprocess, "run", side_effect=convert), \
                 unittest.mock.patch.object(title_run, "host_is_intel", return_value=False):
-            executable = title_run.prepare("TEST99001", {"package": source}, entry or {}, "linux", build, work)
+            executable = title_run.prepare("PPSA00001", {"package": source}, entry or {}, "linux", build, work)
         staged = sorted(path.relative_to(work / "input").as_posix() for path in (work / "input").rglob("*") if path.is_file())
         return executable, commands, staged, work
 
     def staged_package(self, files):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)
         for name in files:
             (source / name).parent.mkdir(parents=True, exist_ok=True)
             (source / name).write_bytes(elf)
         return source
+
+    def test_prepare_leaves_hostapp_absent_by_default(self):
+        _, _, _, work = self.prepare_with_relinker_report("")
+        self.assertFalse((work / "hostapp").exists())
+
+    def test_hostapp_shares_only_the_staged_assets_when_requested(self):
+        source = self.other_modules_package()
+        try:
+            _, _, _, work = self.prepare_with_relinker_report("", {"hostapp_from_app0": True}, source)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("directory symlinks require Windows Developer Mode or permission")
+            raise
+        self.assertTrue((work / "hostapp").samefile(work / "app0"))
+        self.assertFalse((work / "hostapp/sce_module").exists())
+        title_run.stage_files({"app0/modules/readme.txt": {"text": "override"}}, work, None)
+        asset = work / "hostapp/modules/readme.txt"
+        self.assertEqual(asset.read_bytes(), b"override")
+        asset.write_bytes(b"changed")
+        self.assertEqual((work / "app0/modules/readme.txt").read_bytes(), b"changed")
+        title_run.reset_work(work)
+        self.assertEqual((source / "modules/readme.txt").read_bytes(), b"text")
 
     def test_prepare_converts_a_needed_module_the_relinker_reports(self):
         report = "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n"
@@ -1423,6 +1452,30 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(commands[1][1:-2], ["--module-dir", "modules"])
         self.assertEqual(staged, ["eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
         self.assertEqual((work / "libs/libShipped.prx").read_bytes(), b"shipped library")
+
+    def test_prepare_discovers_before_omitting_unavailable_dependencies(self):
+        def report(command, work, number):
+            if (work / "libs").exists():
+                return 0, "", b"final"
+            return 0, "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n", b"scan"
+
+        entry = {"relink": ["--omit-unavailable-dependencies"]}
+        executable, commands, staged, work = self.prepare_with_relinker_report(report, entry)
+        self.assertEqual(executable.read_bytes(), b"final")
+        self.assertEqual(commands[-1][1:-2], ["--module-dir", "modules", "--omit-unavailable-dependencies"])
+        self.assertIn("modules/libPlugin.prx", staged)
+        self.assertEqual(len(commands), 3)
+
+    def test_prepare_only_autoruns_with_staged_libraries(self):
+        flags = ["--exclude-sce-module", "--autorun", "--omit-unavailable-dependencies"]
+        entry = {"relink": [*flags, "--autorun"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual([command[1:-2] for command in commands], [flags, [*flags, "--autorun"]])
+
+    def test_prepare_does_not_defer_for_an_option_value(self):
+        entry = {"relink": ["--exclude-sce-module", "--omit-unavailable-dependencies"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual(len(commands), 1)
 
     def test_prepare_relinks_once_when_no_other_module_is_needed(self):
         report = "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"
@@ -1536,12 +1589,12 @@ class PreparationTests(unittest.TestCase):
         with unittest.mock.patch.object(title_run.subprocess, "run", side_effect=convert), \
                 unittest.mock.patch.object(title_run, "host_is_intel", return_value=False), \
                 unittest.mock.patch.object(title_run.time, "sleep"):
-            executable = title_run.prepare("TEST99001", {"package": source}, {}, "linux", build, work)
+            executable = title_run.prepare("PPSA00001", {"package": source}, {}, "linux", build, work)
         self.assertEqual(attempts, 3)
         self.assertEqual(executable.read_bytes(), b"second conversion")
 
     def test_clean_up_keeps_the_directories_staged_before_the_scan(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)
         files = {"eboot.bin": elf, "sce_module/nested/optional.prx": elf, "Media/Empty/nested/optional.prx": elf,
                  "Media/Empty/locked/locked.prx": b"\x4f\x15\x3d\x1d" + bytes(60)}
@@ -1555,7 +1608,7 @@ class PreparationTests(unittest.TestCase):
                          ["Media", "Media/Empty", "eboot.elf", "sce_module"])
 
     def test_files_are_staged_without_touching_the_package(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         (source / "id1").mkdir()
         (source / "id1/autoexec.cfg").write_text("old\n", encoding="utf-8")
         (source / "id1/pak0.pak").write_bytes(b"bundled data")
@@ -1574,7 +1627,7 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse((work / "data/media/clip.mp4").exists())
 
     def test_files_override_read_only_bundled_assets(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         content = self.root / "content"
         content.mkdir()
         (content / "replacement.bin").write_bytes(b"external")
@@ -1596,7 +1649,7 @@ class PreparationTests(unittest.TestCase):
             self.assertFalse(original.stat().st_mode & stat.S_IWRITE)
 
     def test_missing_external_content_preserves_the_staged_package_file(self):
-        source = package(self.root / "pkg", "TEST99001")
+        source = package(self.root / "pkg", "PPSA00001")
         (source / "id1").mkdir()
         (source / "id1/pak0.pak").write_bytes(b"bundled data")
         content = self.root / "content"
@@ -1614,7 +1667,7 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual(missing, ["media/clip.mp4"])
 
     def test_a_non_ascii_title_name_is_reported_as_utf8(self):
-        package(self.root / "games/TEST99001", "TEST99001", name="テスト")
+        package(self.root / "games/PPSA00001", "PPSA00001", name="テスト")
         out = self.root / "out"
         build = self.root / "build"
         build.mkdir()
@@ -1624,15 +1677,15 @@ class PreparationTests(unittest.TestCase):
                         "commit", "-q", "--allow-empty", "-m", "source"], check=True)
         (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n", encoding="utf-8")
         done = subprocess.run([sys.executable, str(Path(title_run.__file__)), "--games", str(self.root / "games"), "--out", str(out),
-                               "--build", str(build), "--runs", "1", "TEST99001"],
+                               "--build", str(build), "--runs", "1", "PPSA00001"],
                               capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1252"}, timeout=120)
         self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
         stdout = done.stdout.decode("utf-8")
-        self.assertIn("| テスト | TEST99001 |", stdout)
+        self.assertIn("| テスト | PPSA00001 |", stdout)
         self.assertIn(f"written to {out.resolve()}", stdout)
 
     def test_repeated_title_ids_run_once_in_request_order(self):
-        first, second = "TEST99002", "TEST99001"
+        first, second = "PPSA00002", "PPSA00001"
         games = self.root / "games"
         out = self.root / "out"
         for title_id in (first, second):
@@ -1659,11 +1712,11 @@ class PreparationTests(unittest.TestCase):
                          {first: ["cold", "warm"], second: ["cold", "warm"]})
 
     def test_json_comparison_is_the_only_output_on_stdout(self):
-        package(self.root / "games/TEST99001", "TEST99001")
+        package(self.root / "games/PPSA00001", "PPSA00001")
         titles = self.root / "titles.json"
-        titles.write_text(json.dumps({"TEST99001": {"files": {"app0/pak0.pak": {"content": "pak0.pak"}}}}), encoding="utf-8")
+        titles.write_text(json.dumps({"PPSA00001": {"files": {"app0/pak0.pak": {"content": "pak0.pak"}}}}), encoding="utf-8")
         previous = self.root / "previous.json"
-        previous.write_text(json.dumps(summary({"TEST99001": {"name": "Game", "version": "01.000.000", "runs": [run("rendering", fps=30.0)]}})),
+        previous.write_text(json.dumps(summary({"PPSA00001": {"name": "Game", "version": "01.000.000", "runs": [run("rendering", fps=30.0)]}})),
                             encoding="utf-8")
 
         def prepare(title_id, found, entry, platform, build, work):
@@ -1682,28 +1735,28 @@ class PreparationTests(unittest.TestCase):
                     unittest.mock.patch.object(title_run, "git", side_effect=lambda root, *args: "abc1234" if args[0] == "rev-parse" else ""), \
                     unittest.mock.patch("sys.stdout", stdout), unittest.mock.patch("sys.stderr", stderr):
                 title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--build", str(self.root / "build"), "--titles", str(titles),
-                                "--runs", "2", "--compare", str(previous), "--json", "TEST99001"])
+                                "--runs", "2", "--compare", str(previous), "--json", "PPSA00001"])
             stdout.seek(0)
             stderr.seek(0)
             printed, progress = stdout.read(), stderr.read()
-        self.assertEqual(json.loads(printed)["titles"]["TEST99001"]["fps"], {"before": 30.0, "now": 0.0})
-        self.assertIn("TEST99001: --content lacks pak0.pak; running without\n", progress)
-        self.assertIn("TEST99001 run1: exited\nTEST99001 run2: exited\n", progress)
+        self.assertEqual(json.loads(printed)["titles"]["PPSA00001"]["fps"], {"before": 30.0, "now": 0.0})
+        self.assertIn("PPSA00001: --content lacks pak0.pak; running without\n", progress)
+        self.assertIn("PPSA00001 run1: exited\nPPSA00001 run2: exited\n", progress)
         self.assertIn(f"written to {out.resolve()}", progress)
 
     def cancelled_main(self, prepare, run_title):
-        package(self.root / "games/TEST99001", "TEST99001")
+        package(self.root / "games/PPSA00001", "PPSA00001")
         out = self.root / "out"
         with tempfile.TemporaryFile("w+", encoding="utf-8") as stdout:
             with unittest.mock.patch.object(title_run, "prepare", side_effect=prepare), \
                     unittest.mock.patch.object(title_run, "run_title", side_effect=run_title), \
                     unittest.mock.patch("sys.stdout", stdout):
                 result = title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--build", str(self.root / "build"),
-                                         "--runs", "2", "TEST99001"])
+                                         "--runs", "2", "PPSA00001"])
             stdout.seek(0)
             printed = stdout.read()
         [report] = out.glob("*/summary.json")
-        lock = title_run.lock_work(out / "work/TEST99001.lock")
+        lock = title_run.lock_work(out / "work/PPSA00001.lock")
         self.assertIsNotNone(lock)
         lock.close()
         return result, printed, json.loads(report.read_text(encoding="utf-8")), report.with_suffix(".md").read_text(encoding="utf-8")
@@ -1725,10 +1778,10 @@ class PreparationTests(unittest.TestCase):
 
         result, printed, summary, markdown = self.cancelled_main(prepare, run_title)
         self.assertEqual(result, title_run.CANCELLED_EXIT)
-        self.assertEqual(summary["cancelled"], {"title": "TEST99001", "name": "Game", "run": 2})
-        self.assertEqual([run["outcome"] for run in summary["titles"]["TEST99001"]["runs"]], ["exited"])
-        self.assertIn("Cancelled: Game (TEST99001) during run 2", markdown)
-        self.assertIn("TEST99001 run1: exited\nTEST99001 run2: cancelled\n", printed)
+        self.assertEqual(summary["cancelled"], {"title": "PPSA00001", "name": "Game", "run": 2})
+        self.assertEqual([run["outcome"] for run in summary["titles"]["PPSA00001"]["runs"]], ["exited"])
+        self.assertIn("Cancelled: Game (PPSA00001) during run 2", markdown)
+        self.assertIn("PPSA00001 run1: exited\nPPSA00001 run2: cancelled\n", printed)
 
     def test_cancelling_the_preparation_records_no_run(self):
         def prepare(*args):
@@ -1736,10 +1789,10 @@ class PreparationTests(unittest.TestCase):
 
         result, printed, summary, markdown = self.cancelled_main(prepare, None)
         self.assertEqual(result, title_run.CANCELLED_EXIT)
-        self.assertEqual(summary["cancelled"], {"title": "TEST99001", "name": "Game", "run": None})
+        self.assertEqual(summary["cancelled"], {"title": "PPSA00001", "name": "Game", "run": None})
         self.assertEqual(summary["titles"], {})
-        self.assertIn("Cancelled: Game (TEST99001) during preparation", markdown)
-        self.assertIn("TEST99001 preparation: cancelled\n", printed)
+        self.assertIn("Cancelled: Game (PPSA00001) during preparation", markdown)
+        self.assertIn("PPSA00001 preparation: cancelled\n", printed)
 
     def test_a_cancelled_run_kills_its_session(self):
         work = self.root / "work"
@@ -1747,7 +1800,7 @@ class PreparationTests(unittest.TestCase):
         with patch.object(title_run, "Session") as session, patch.object(title_run.time, "sleep", side_effect=KeyboardInterrupt), \
                 self.assertRaises(KeyboardInterrupt):
             session.return_value.alive.return_value = True
-            title_run.run_title(work / "TEST99001.exe", work, self.root / "run1", 60, {})
+            title_run.run_title(work / "PPSA00001.exe", work, self.root / "run1", 60, {})
         session.return_value.kill.assert_called_once_with()
 
     def test_a_stop_signal_while_the_title_starts_kills_it(self):
@@ -1782,14 +1835,14 @@ class PreparationTests(unittest.TestCase):
                         stack.enter_context(patch.object(*target, interrupting(getattr(*target))))
                     stack.enter_context(title_run.cancel_on_stop_signals())
                     with self.assertRaises(KeyboardInterrupt):
-                        title_run.run_title(work / "TEST99001.exe", work, self.root / f"run-{stage}", 60, {})
+                        title_run.run_title(work / "PPSA00001.exe", work, self.root / f"run-{stage}", 60, {})
                 self.assertEqual(len(children), 1)
                 self.assertTrue(wait_until(lambda: children[0].poll() is not None, 5), f"the title outlived a stop signal during {stage}")
 
     def held_work(self):
         work = self.root / "work"
         work.mkdir()
-        held = (work / "TEST99001.exe").open("wb")
+        held = (work / "PPSA00001.exe").open("wb")
         self.addCleanup(held.close)
         return work, held
 
@@ -1893,7 +1946,7 @@ class NativeRuntimePreparationTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.package = package(self.root / "package", "TEST99001")
+        self.package = package(self.root / "package", "PPSA00001")
         self.build = self.root / "build"
         self.libraries = self.build / "core/libs/libs"
         self.libraries.mkdir(parents=True)
@@ -1918,7 +1971,7 @@ class NativeRuntimePreparationTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0)
 
         with patch.object(title_run, "host_is_intel", return_value=False), patch.object(title_run.subprocess, "run", side_effect=convert) as relink:
-            executable = title_run.prepare("TEST99001", {"package": self.package}, {}, platform, self.build, work)
+            executable = title_run.prepare("PPSA00001", {"package": self.package}, {}, platform, self.build, work)
         self.assertEqual(executable.read_bytes(), b"converted fixture")
         if platform == "macos":
             self.assertEqual(relink.call_args.args[0][1:-2], ["--macos", "--to-rosetta"])
@@ -2282,40 +2335,40 @@ class CompareTests(unittest.TestCase):
         return {"titles": {title_id: {"name": f"Game {title_id}", "runs": runs} for title_id, runs in titles.items()}}
 
     def test_fps_is_compared_on_the_last_run(self):
-        previous = self.summary(TEST99001=[{"outcome": "rendering", "fps": 20.0}, {"outcome": "rendering", "fps": 30.0}])
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 25.0}, {"outcome": "rendering", "fps": 45.5}])
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0}, {"outcome": "rendering", "fps": 30.0}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 25.0}, {"outcome": "rendering", "fps": 45.5}])
         compared = feature("compare_runs")(summary, previous)
-        self.assertEqual(compared["TEST99001"]["fps"], {"before": 30.0, "now": 45.5})
-        self.assertEqual(compared["TEST99001"]["name"], "Game TEST99001")
+        self.assertEqual(compared["PPSA00001"]["fps"], {"before": 30.0, "now": 45.5})
+        self.assertEqual(compared["PPSA00001"]["name"], "Game PPSA00001")
 
     def test_a_run_that_did_not_start_has_no_fps(self):
-        previous = self.summary(TEST99001=[{"outcome": "relink-failed", "fps": 0.0}])
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 12.0}])
-        self.assertEqual(feature("compare_runs")(summary, previous)["TEST99001"]["fps"], {"before": None, "now": 12.0})
+        previous = self.summary(PPSA00001=[{"outcome": "relink-failed", "fps": 0.0}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 12.0}])
+        self.assertEqual(feature("compare_runs")(summary, previous)["PPSA00001"]["fps"], {"before": None, "now": 12.0})
 
     def test_average_fps_comes_from_the_report(self):
-        previous = self.summary(TEST99001=[{"outcome": "rendering", "fps": 20.0, "report": {"averageFps": 58.0}}])
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 25.0, "report": {"averageFps": 61.5}}])
-        self.assertEqual(feature("compare_runs")(summary, previous)["TEST99001"]["averageFps"], {"before": 58.0, "now": 61.5})
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0, "report": {"averageFps": 58.0}}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 25.0, "report": {"averageFps": 61.5}}])
+        self.assertEqual(feature("compare_runs")(summary, previous)["PPSA00001"]["averageFps"], {"before": 58.0, "now": 61.5})
 
     def test_average_fps_without_a_report_is_not_recorded(self):
-        previous = self.summary(TEST99001=[{"outcome": "rendering", "fps": 20.0}])
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 25.0, "report": None}])
-        self.assertEqual(feature("compare_runs")(summary, previous)["TEST99001"]["averageFps"], {"before": None, "now": None})
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 25.0, "report": None}])
+        self.assertEqual(feature("compare_runs")(summary, previous)["PPSA00001"]["averageFps"], {"before": None, "now": None})
 
     def test_shader_counts_are_paired(self):
         report = {"shaders": {"compiled": 12, "failed": 1, "cacheHits": 40}}
-        previous = self.summary(TEST99001=[{"outcome": "rendering", "fps": 20.0, "report": report}])
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0, "report": report}])
         changed = {"shaders": {"compiled": 3, "failed": 0, "cacheHits": 50}}
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 25.0, "report": changed}])
-        self.assertEqual(feature("compare_runs")(summary, previous)["TEST99001"]["shaders"],
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 25.0, "report": changed}])
+        self.assertEqual(feature("compare_runs")(summary, previous)["PPSA00001"]["shaders"],
                          {"compiled": {"before": 12, "now": 3}, "failed": {"before": 1, "now": 0}, "cacheHits": {"before": 40, "now": 50}})
 
     def test_shader_counts_missing_on_one_side_are_not_recorded(self):
         report = {"shaders": {"compiled": 12, "failed": 1, "cacheHits": None}}
-        previous = self.summary(TEST99001=[{"outcome": "rendering", "fps": 20.0}])
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 25.0, "report": report}])
-        shaders = feature("compare_runs")(summary, previous)["TEST99001"]["shaders"]
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 25.0, "report": report}])
+        shaders = feature("compare_runs")(summary, previous)["PPSA00001"]["shaders"]
         self.assertEqual(shaders["compiled"], {"before": None, "now": 12})
         self.assertEqual(shaders["cacheHits"], {"before": None, "now": None})
 
@@ -2323,17 +2376,17 @@ class CompareTests(unittest.TestCase):
         before = {"missing": [{"library": "libSceNet", "name": "a", "calls": 3}, {"library": None, "name": "b", "calls": 1},
                               {"library": "libSceNet", "name": "c", "calls": 2}]}
         now = {"missing": [{"library": "libSceNet", "name": "c", "calls": 5}, {"library": "libSceAudioOut", "name": "d", "calls": 1}]}
-        previous = self.summary(TEST99001=[{"outcome": "rendering", "fps": 1.0, "report": before}])
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 1.0, "report": now}])
-        diff = feature("compare_runs")(summary, previous)["TEST99001"]["missingFunctions"]
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0, "report": before}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0, "report": now}])
+        diff = feature("compare_runs")(summary, previous)["PPSA00001"]["missingFunctions"]
         self.assertEqual(diff["onlyBefore"], [{"library": "libSceNet", "name": "a", "calls": 3}, {"library": None, "name": "b", "calls": 1}])
         self.assertEqual(diff["onlyNow"], [{"library": "libSceAudioOut", "name": "d", "calls": 1}])
         self.assertEqual(diff["both"], [{"library": "libSceNet", "name": "c", "before": 2, "now": 5}])
 
     def test_missing_functions_on_one_side_are_not_recorded(self):
-        previous = self.summary(TEST99001=[{"outcome": "rendering", "fps": 1.0}])
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 1.0, "report": {"missing": []}}])
-        compared = feature("compare_runs")(summary, previous)["TEST99001"]
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0, "report": {"missing": []}}])
+        compared = feature("compare_runs")(summary, previous)["PPSA00001"]
         self.assertIsNone(compared["missingFunctions"])
         self.assertEqual(compared["missingFunctionsTruncated"], {"before": None, "now": None})
 
@@ -2342,9 +2395,9 @@ class CompareTests(unittest.TestCase):
                                   {"encoding": None, "opcode": None, "opcodeValue": 9, "modifiers": None, "count": 1}]}
         now = {"unsupported": [{"encoding": "VOP3", "opcode": "V_FOO", "opcodeValue": 4, "modifiers": ["clamp"], "count": 7},
                                {"encoding": "VOP3", "opcode": "V_FOO", "opcodeValue": 4, "modifiers": None, "count": 1}]}
-        previous = self.summary(TEST99001=[{"outcome": "rendering", "fps": 1.0, "report": before}])
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 1.0, "report": now}])
-        diff = feature("compare_runs")(summary, previous)["TEST99001"]["unsupportedInstructions"]
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0, "report": before}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0, "report": now}])
+        diff = feature("compare_runs")(summary, previous)["PPSA00001"]["unsupportedInstructions"]
         self.assertEqual(diff["onlyBefore"], [{"encoding": None, "opcode": None, "opcodeValue": 9, "modifiers": None, "count": 1}])
         self.assertEqual(diff["onlyNow"], [{"encoding": "VOP3", "opcode": "V_FOO", "opcodeValue": 4, "modifiers": None, "count": 1}])
         self.assertEqual(diff["both"], [{"encoding": "VOP3", "opcode": "V_FOO", "opcodeValue": 4, "modifiers": ["clamp"], "before": 2, "now": 7}])
@@ -2354,24 +2407,24 @@ class CompareTests(unittest.TestCase):
                              "missing": [{"library": "libSceNet", "name": "a", "calls": 3}], "unsupported": []}, "fps": 20.0}
         now = {"report": {"averageFps": None, "shaders": {"compiled": 3, "failed": 0, "cacheHits": 50},
                           "missing": [{"library": "libSceNet", "name": "b", "calls": 1}], "unsupported": None}, "fps": 25.5, "outcome": "rendering"}
-        compared = feature("compare_runs")(self.summary(TEST99001=[now]), self.summary(TEST99001=[before]))
+        compared = feature("compare_runs")(self.summary(PPSA00001=[now]), self.summary(PPSA00001=[before]))
         lines = feature("render_compare")(compared)
         self.assertEqual(lines[0], "| Title | ID | Measure | Before | Now |")
-        self.assertIn("| Game TEST99001 | TEST99001 | FPS | 20.0 | 25.5 |", lines)
-        self.assertIn("| Game TEST99001 | TEST99001 | Average FPS (report) | 58.0 | not recorded |", lines)
-        self.assertIn("| Game TEST99001 | TEST99001 | Shader cache hits | not recorded | 50 |", lines)
-        self.assertIn("| Game TEST99001 | TEST99001 | Missing functions | 1 | 1 |", lines)
-        self.assertIn("| Game TEST99001 | TEST99001 | Unsupported instructions | 0 | not recorded |", lines)
-        self.assertIn("Game TEST99001 (TEST99001), missing functions: only before: libSceNet/a; only now: libSceNet/b; in both: 0", lines)
+        self.assertIn("| Game PPSA00001 | PPSA00001 | FPS | 20.0 | 25.5 |", lines)
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Average FPS (report) | 58.0 | not recorded |", lines)
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Shader cache hits | not recorded | 50 |", lines)
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Missing functions | 1 | 1 |", lines)
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Unsupported instructions | 0 | not recorded |", lines)
+        self.assertIn("Game PPSA00001 (PPSA00001), missing functions: only before: libSceNet/a; only now: libSceNet/b; in both: 0", lines)
 
     def test_json_holds_the_comparison_and_null_for_not_recorded(self):
         before = {"report": {"averageFps": None, "shaders": None, "missing": [{"library": None, "name": "a", "calls": 2}], "unsupported": None,
                              "truncated": {"functions": 0, "unsupported": 0}}, "fps": 20.0, "outcome": "rendering"}
         now = {"report": {"averageFps": 60.0, "shaders": {"compiled": 1, "failed": 0, "cacheHits": None}, "missing": [], "unsupported": [],
                           "truncated": {"functions": 0, "unsupported": 0}}, "fps": 21.0, "outcome": "rendering"}
-        document = json.loads(feature("compare_json")(self.summary(TEST99001=[now]), self.summary(TEST99001=[before])))
+        document = json.loads(feature("compare_json")(self.summary(PPSA00001=[now]), self.summary(PPSA00001=[before])))
         self.assertEqual(document["format"], "title-run-compare")
-        title = document["titles"]["TEST99001"]
+        title = document["titles"]["PPSA00001"]
         self.assertEqual(title["fps"], {"before": 20.0, "now": 21.0})
         self.assertEqual(title["averageFps"], {"before": None, "now": 60.0})
         self.assertEqual(title["shaders"]["compiled"], {"before": None, "now": 1})
@@ -2382,20 +2435,20 @@ class CompareTests(unittest.TestCase):
 
     def test_summaries_from_before_the_report_are_not_recorded_everywhere(self):
         old = {"outcome": "rendering", "fps": 20.0}
-        document = json.loads(feature("compare_json")(self.summary(TEST99001=[old]), self.summary(TEST99001=[old])))
-        title = document["titles"]["TEST99001"]
+        document = json.loads(feature("compare_json")(self.summary(PPSA00001=[old]), self.summary(PPSA00001=[old])))
+        title = document["titles"]["PPSA00001"]
         self.assertEqual(title["averageFps"], {"before": None, "now": None})
         self.assertEqual(title["missingFunctionsCount"], {"before": None, "now": None})
         self.assertIsNone(title["missingFunctions"])
         self.assertIsNone(title["unsupportedInstructions"])
-        lines = feature("render_compare")(feature("compare_runs")(self.summary(TEST99001=[old]), self.summary(TEST99001=[old])))
-        self.assertIn("| Game TEST99001 | TEST99001 | Shaders compiled | not recorded | not recorded |", lines)
+        lines = feature("render_compare")(feature("compare_runs")(self.summary(PPSA00001=[old]), self.summary(PPSA00001=[old])))
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Shaders compiled | not recorded | not recorded |", lines)
 
     def test_a_run_that_never_started_records_nothing(self):
         failed = {"outcome": "relink-failed", "fps": 0.0, "report": None}
-        compared = feature("compare_runs")(self.summary(TEST99001=[failed]), self.summary(TEST99001=[{"outcome": "rendering", "fps": 9.0, "report": None}]))
-        self.assertEqual(compared["TEST99001"]["fps"], {"before": 9.0, "now": None})
-        self.assertEqual(compared["TEST99001"]["shaders"]["compiled"], {"before": None, "now": None})
+        compared = feature("compare_runs")(self.summary(PPSA00001=[failed]), self.summary(PPSA00001=[{"outcome": "rendering", "fps": 9.0, "report": None}]))
+        self.assertEqual(compared["PPSA00001"]["fps"], {"before": 9.0, "now": None})
+        self.assertEqual(compared["PPSA00001"]["shaders"]["compiled"], {"before": None, "now": None})
 
     def test_json_needs_a_comparison(self):
         result = subprocess.run([sys.executable, str(title_run.ROOT / "tools/title_run.py"), "--games", str(title_run.ROOT), "--json"],
@@ -2404,12 +2457,12 @@ class CompareTests(unittest.TestCase):
         self.assertIn("--json needs --compare", result.stderr, "--json without --compare must say it needs --compare")
 
     def test_table_has_no_rows_without_common_titles(self):
-        self.assertEqual(feature("compare_runs")(self.summary(TEST99002=[{"outcome": "rendering", "fps": 1.0}]), self.summary()), {})
+        self.assertEqual(feature("compare_runs")(self.summary(PPSA00002=[{"outcome": "rendering", "fps": 1.0}]), self.summary()), {})
 
     def test_only_titles_in_both_runs_are_compared(self):
-        previous = self.summary(TEST99001=[{"outcome": "rendering", "fps": 1.0}], TEST99002=[{"outcome": "rendering", "fps": 1.0}])
-        summary = self.summary(TEST99001=[{"outcome": "rendering", "fps": 2.0}], TEST99003=[{"outcome": "rendering", "fps": 2.0}])
-        self.assertEqual(list(feature("compare_runs")(summary, previous)), ["TEST99001"])
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0}], PPSA00002=[{"outcome": "rendering", "fps": 1.0}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 2.0}], PPSA00003=[{"outcome": "rendering", "fps": 2.0}])
+        self.assertEqual(list(feature("compare_runs")(summary, previous)), ["PPSA00001"])
 
 
 class SavedSmokeComparisonTests(unittest.TestCase):
@@ -2426,20 +2479,20 @@ class SavedSmokeComparisonTests(unittest.TestCase):
             return result
 
     def test_all_outcomes_are_counted_and_only_rendering_fps_is_sampled(self):
-        baseline = {"titles": {"TEST99001": {"name": "Game", "version": "01.000.000", "runs": [
+        baseline = {"titles": {"PPSA00001": {"name": "Game", "version": "01.000.000", "runs": [
             {"cache": "cold", "outcome": "rendering", "fps": 8.0},
             {"cache": "warm", "outcome": "rendering", "fps": 10.0},
             {"cache": "warm", "outcome": "stalled", "fps": 0.0},
             {"cache": "warm", "outcome": "rendering", "fps": 30.0},
             {"cache": "warm", "outcome": "rendering"},
         ]}}}
-        candidate = {"titles": {"TEST99001": {"name": "Game", "runs": [
+        candidate = {"titles": {"PPSA00001": {"name": "Game", "runs": [
             {"cache": "cold", "outcome": "relink-failed", "fps": 0.0},
             {"outcome": "rendering", "fps": 21.0},
         ]}}}
         result = self.compare(baseline, candidate, "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
-        title = json.loads(result.stdout)["titles"]["TEST99001"]
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
         warm = title["baseline"]["groups"]["warm"]
         self.assertEqual(warm["outcomes"], ["rendering", "stalled", "rendering", "rendering"])
         self.assertEqual(warm["fps"], {"count": 2, "min": 10.0, "median": 20.0, "max": 30.0})
@@ -2449,18 +2502,18 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         self.assertEqual(title["candidate"]["groups"]["unknown"]["fps"]["median"], 21.0)
 
     def test_markdown_displays_titles_missing_from_one_side(self):
-        baseline = {"titles": {"TEST99001": {"name": "Old | Title", "version": "01.000.000", "runs": [
+        baseline = {"titles": {"PPSA00001": {"name": "Old | Title", "version": "01.000.000", "runs": [
             {"cache": "cold", "outcome": "rendering", "fps": 7.5},
         ]}}}
-        candidate = {"titles": {"TEST99002": {"name": "Nouveau cinéma", "runs": [
+        candidate = {"titles": {"PPSA00002": {"name": "Nouveau cinéma", "runs": [
             {"cache": "warm", "outcome": "crashed", "fps": 0.0},
         ]}}}
         result = self.compare(baseline, candidate)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Old \\| Title | TEST99001 | Baseline | 01.000.000 | cold", result.stdout)
-        self.assertIn("Old \\| Title | TEST99001 | Candidate | - | - | not recorded", result.stdout)
-        self.assertIn("Nouveau cinéma | TEST99002 | Baseline | - | - | not recorded", result.stdout)
-        self.assertIn("Nouveau cinéma | TEST99002 | Candidate | - | warm | crashed 1 | 0/1", result.stdout)
+        self.assertIn("Old \\| Title | PPSA00001 | Baseline | 01.000.000 | cold", result.stdout)
+        self.assertIn("Old \\| Title | PPSA00001 | Candidate | - | - | not recorded", result.stdout)
+        self.assertIn("Nouveau cinéma | PPSA00002 | Baseline | - | - | not recorded", result.stdout)
+        self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1", result.stdout)
 
     def test_performance_capture_is_rejected_as_a_smoke_summary(self):
         result = self.compare({"titles": {}}, {"format": "anyps5-performance-capture/1", "titles": {}}, "--json")
@@ -2474,7 +2527,7 @@ class DiagnosticComparisonTests(unittest.TestCase):
     def run_summary(self, functions=(), instructions=(), functions_omitted=0, instructions_omitted=0):
         report = {"missing": list(functions), "unsupported": list(instructions),
                   "truncated": {"functions": functions_omitted, "unsupported": instructions_omitted}}
-        return {"titles": {"TEST99001": {"name": "Example", "runs": [
+        return {"titles": {"PPSA00001": {"name": "Example", "runs": [
             {"outcome": "rendering", "fps": 60.0, "report": report}]}}}
 
     def missing(self, name, calls, library="libSceExample"):
@@ -2511,30 +2564,37 @@ class DiagnosticComparisonTests(unittest.TestCase):
         self.assertIn("unsupported instructions occurrences:", text)
         self.assertIn("V_EXAMPLE (VOP3, opcode value 4): 7 -> 1000", text)
 
+    def test_instruction_comparison_keeps_modifiers_visible(self):
+        before = self.run_summary(instructions=[dict(self.instruction(2), modifiers=["clamp"])])
+        now = self.run_summary(instructions=[dict(self.instruction(2), modifiers=[])])
+        text = self.render(before, now)
+        self.assertIn('only before: V_EXAMPLE (VOP3, opcode value 4, modifiers ["clamp"]): 2', text)
+        self.assertIn("only now: V_EXAMPLE (VOP3, opcode value 4, modifiers []): 2", text)
+
     def test_partial_function_lists_show_retained_and_omitted_counts(self):
         before = self.run_summary([self.missing("old", 1)], functions_omitted=3)
         now = self.run_summary([self.missing("new", 1)], functions_omitted=7)
         text = self.render(before, now)
-        self.assertIn("| Example | TEST99001 | Missing functions (retained) | 1 | 1 |", text)
-        self.assertIn("| Example | TEST99001 | Missing functions omitted | 3 | 7 |", text)
+        self.assertIn("| Example | PPSA00001 | Missing functions (retained) | 1 | 1 |", text)
+        self.assertIn("| Example | PPSA00001 | Missing functions omitted | 3 | 7 |", text)
         self.assertIn("missing functions: lists are partial", text)
         self.assertIn("not proof of absence from the other run", text)
 
     def test_one_sided_instruction_truncation_preserves_unknown(self):
         before = self.run_summary(instructions=[self.instruction(1)])
-        before["titles"]["TEST99001"]["runs"][0]["report"].pop("truncated")
+        before["titles"]["PPSA00001"]["runs"][0]["report"].pop("truncated")
         now = self.run_summary(instructions=[self.instruction(1)], instructions_omitted=2)
         text = self.render(before, now)
-        self.assertIn("| Example | TEST99001 | Unsupported instructions omitted | not recorded | 2 |", text)
+        self.assertIn("| Example | PPSA00001 | Unsupported instructions omitted | not recorded | 2 |", text)
         self.assertIn("unsupported instructions: lists are partial", text)
 
     def test_complete_and_legacy_empty_lists_keep_the_existing_output(self):
         complete = self.run_summary()
         legacy = copy.deepcopy(complete)
-        legacy["titles"]["TEST99001"]["runs"][0]["report"].pop("truncated")
+        legacy["titles"]["PPSA00001"]["runs"][0]["report"].pop("truncated")
         for summary in (complete, legacy):
             text = self.render(summary, summary)
-            self.assertIn("| Example | TEST99001 | Missing functions | 0 | 0 |", text)
+            self.assertIn("| Example | PPSA00001 | Missing functions | 0 | 0 |", text)
             self.assertNotIn("omitted", text)
             self.assertNotIn("partial", text)
             self.assertNotIn("missing functions calls:", text)
@@ -2548,8 +2608,8 @@ class DiagnosticComparisonTests(unittest.TestCase):
         self.assertEqual(compared, saved)
         document = json.loads(title_run.compare_json(now, before))
         self.assertEqual(document["titles"], saved)
-        self.assertEqual(saved["TEST99001"]["missingFunctions"]["both"][0]["before"], 3)
-        self.assertEqual(saved["TEST99001"]["missingFunctionsTruncated"], {"before": 2, "now": 0})
+        self.assertEqual(saved["PPSA00001"]["missingFunctions"]["both"][0]["before"], 3)
+        self.assertEqual(saved["PPSA00001"]["missingFunctionsTruncated"], {"before": 2, "now": 0})
 
 
 class RunReportTests(unittest.TestCase):
@@ -2614,23 +2674,23 @@ class RunReportTests(unittest.TestCase):
     def test_frame_percentiles_reach_both_comparison_outputs(self):
         def summary(run):
             report = self.read(self.report(run=run))
-            return {"titles": {"TEST99001": {"name": "Game", "runs": [{"outcome": "rendering", "report": report}]}}}
+            return {"titles": {"PPSA00001": {"name": "Game", "runs": [{"outcome": "rendering", "report": report}]}}}
 
         before = summary({"frameMs": {"p50": 12.0, "p90": 16.5, "p99": 41.7}})
         now = summary({"frameMs": {"p50": 11.0, "p90": 16.0, "p99": 29.5}})
         lines = title_run.render_compare(title_run.compare_runs(now, before))
         expected = {"p50": {"before": 12.0, "now": 11.0}, "p90": {"before": 16.5, "now": 16.0},
                     "p99": {"before": 41.7, "now": 29.5}}
-        self.assertEqual(json.loads(title_run.compare_json(now, before))["titles"]["TEST99001"]["frameMs"], expected)
+        self.assertEqual(json.loads(title_run.compare_json(now, before))["titles"]["PPSA00001"]["frameMs"], expected)
         for percentile, values in expected.items():
-            self.assertIn(f"| Game | TEST99001 | Frame time {percentile} (ms) | {values['before']} | {values['now']} |",
+            self.assertIn(f"| Game | PPSA00001 | Frame time {percentile} (ms) | {values['before']} | {values['now']} |",
                           lines)
         for run in ({}, {"frameMs": None}):
             with self.subTest(run=run):
                 unrecorded = summary(run)
-                missing = json.loads(title_run.compare_json(now, unrecorded))["titles"]["TEST99001"]["frameMs"]
+                missing = json.loads(title_run.compare_json(now, unrecorded))["titles"]["PPSA00001"]["frameMs"]
                 self.assertEqual(missing["p99"], {"before": None, "now": 29.5})
-                self.assertIn("| Game | TEST99001 | Frame time p99 (ms) | not recorded | 29.5 |",
+                self.assertIn("| Game | PPSA00001 | Frame time p99 (ms) | not recorded | 29.5 |",
                               title_run.render_compare(title_run.compare_runs(now, unrecorded)))
 
     def test_unreadable_reports_are_not_recorded(self):
@@ -2852,6 +2912,10 @@ class DiffEntriesTests(unittest.TestCase):
         diff = title_run.diff_entries([{"a": 1, "n": "x"}], [{"a": 1, "n": 2.5}], ["a"], "n")
         self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
 
+    def test_boolean_counts_add_nothing(self):
+        diff = title_run.diff_entries([{"a": 1, "n": True}], [{"a": 1, "n": False}], ["a"], "n")
+        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+
     def test_empty_inputs_give_empty_lists(self):
         self.assertEqual(title_run.diff_entries([], [], ["a"], "n"), {"onlyBefore": [], "onlyNow": [], "both": []})
 
@@ -2975,7 +3039,7 @@ class RetryCancellationAndRunTimerTests(unittest.TestCase):
             work = root / "work"
             work.mkdir()
             run_dir = root / "run1"
-            exe = work / "TEST99001"
+            exe = work / "PPSA00001"
             exe.write_bytes(b"")
 
             class FakeSession:
