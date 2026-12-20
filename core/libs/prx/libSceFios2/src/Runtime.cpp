@@ -1,4 +1,5 @@
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "prx/libSceFios2/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -10,7 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
-#include <unordered_map>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -52,12 +53,12 @@ struct State {
     std::mutex mutex;
     TimedWait::Condition finished;
     std::condition_variable workAvailable;
-    std::unordered_map<SceFiosHandle, std::shared_ptr<Op>> ops;
-    std::unordered_map<SceFiosHandle, std::shared_ptr<Op>> inlineCompletions;
-    std::unordered_map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
-    std::unordered_map<SceFiosHandle, std::shared_ptr<DirectoryHandle>> directories;
+    std::map<SceFiosHandle, std::shared_ptr<Op>> ops;
+    std::map<SceFiosHandle, std::shared_ptr<Op>> inlineCompletions;
+    std::map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
+    std::map<SceFiosHandle, std::shared_ptr<DirectoryHandle>> directories;
     std::deque<SceFiosOp> pending;
-    std::unordered_map<std::thread::id, std::vector<SceFiosOp>> callbackStackByThread;
+    std::map<std::thread::id, std::vector<SceFiosOp>> callbackStackByThread;
     SceFiosHandle lastHandle = 0;
     bool initialized = false;
     bool terminating = false;
@@ -743,7 +744,7 @@ std::uint32_t ListFiles(SceFiosFH* out, std::uint32_t capacity) {
 }
 
 void CloseAllFiles() {
-    std::unordered_map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
+    std::map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
     {
         const std::lock_guard lock(Global().mutex);
         files.swap(Global().files);
@@ -871,6 +872,7 @@ void Terminate() {
         }
     }
 
+    ArchiveUnmountAll();
     CloseAllFiles();
 
     {
@@ -1021,6 +1023,7 @@ void FillStat(const FileStat& native, SceFiosStat& stat) {
 } // namespace
 
 std::int32_t StatPath(const std::string& path, SceFiosStat& stat) {
+    if (ArchiveStatPath(path, stat)) return SCE_FIOS_OK;
     FileStat native{};
     if (const int result = sceKernelStat(path.c_str(), &native); result < 0) return FromKernelError(result);
     FillStat(native, stat);

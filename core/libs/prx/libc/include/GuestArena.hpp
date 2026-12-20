@@ -1,6 +1,8 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
@@ -11,6 +13,20 @@ struct _EXCEPTION_POINTERS;
 // Guest virtual memory is placed inside one reserved arena below the PS5 application map limit
 // absolute address and breaks on host addresses outside that range.
 namespace GuestArena {
+
+namespace Hooks {
+
+inline std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
+
+inline void PrepareHostWrite(const void* pointer, std::size_t bytes) {
+    const auto hook = hostWriteHook.load(std::memory_order_acquire);
+    if (hook == nullptr || bytes == 0) return;
+    const int saved = errno;
+    hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    errno = saved;
+}
+
+}
 
 #if defined(ANYPS5_ENABLE_ASAN) && defined(__x86_64__)
 inline constexpr std::uintptr_t GuestAddressOffset = 320ull << 30;

@@ -1172,6 +1172,8 @@ int APS5_VABI _ZN3sce2Np9CppWebApi17TitleCloudStorage2V17DataApi23ParameterToDow
     return 0;
 }
 
+// The module keeps the mspace behind a LibContext, which is a single pointer to a
+// per-context arena. Objects allocated by the library are released through that arena.
 struct LibContextState {
     std::uint64_t magic;
     void* mspace;

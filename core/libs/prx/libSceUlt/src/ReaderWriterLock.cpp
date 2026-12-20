@@ -10,7 +10,6 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -81,11 +80,6 @@ int Wait(UltReaderWriterLockState& state, std::unique_lock<std::mutex>& lock, bo
 
 }
 
-std::shared_mutex& UltFinalizeMutex() {
-    static std::shared_mutex mutex;
-    return mutex;
-}
-
 bool UltReaderWriterLocksWaitOn(void* pool) {
     for (auto& shard : gLockShards) {
         std::lock_guard<std::mutex> lock(shard.mutex);
@@ -123,12 +117,11 @@ int APS5_VABI sceUltReaderWriterLockCreate(void* rwlock, const char* name, void*
     if (rwlock == nullptr) {
         return ULT_ERROR_NULL;
     }
-    auto state = std::make_shared<UltReaderWriterLockState>();
-    state->_waitingPool = waitingQueueResourcePool;
-    std::shared_lock<std::shared_mutex> finalizeLock(UltFinalizeMutex());
     if (waitingQueueResourcePool != nullptr && !UltWaitingPoolExists(waitingQueueResourcePool)) {
         return ULT_ERROR_INVALID;
     }
+    auto state = std::make_shared<UltReaderWriterLockState>();
+    state->_waitingPool = waitingQueueResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
     auto& shard = gLockShards[RwShardIndex(rwlock)];
     std::lock_guard<std::mutex> lock(shard.mutex);

@@ -11,7 +11,7 @@
 
 namespace Relinker {
 
-RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& relaData, std::vector<Codegen::TrampolineSite>& trampolines, const std::string& prefix, const std::function<void(std::string_view)>& message) {
+RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& relaData, std::vector<Codegen::TrampolineSite>& trampolines, const std::string& prefix, const std::function<void(std::string_view)>& message, const std::vector<Domain::CodeRange>& data) {
     RedZoneFramingResult result;
     result.FirstSite = trampolines.size();
     std::vector<Domain::ProgramHeader> codeSegments;
@@ -21,10 +21,12 @@ RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const s
     std::vector<Codegen::RedZoneFunction> functions;
     for (const auto& region : UnusedNidFilter::ReadExceptionFunctions(bytes, headers, {}, {})) functions.push_back({region.Begin, region.End});
     result.HasBounds = !functions.empty();
-    const auto pieces = Codegen::SplitUncoveredCode(bytes, codeSegments, functions);
-    result.SplitFunctions = pieces.size();
-    if (!pieces.empty()) message(prefix + ": " + std::to_string(pieces.size()) + " functions taken from code outside .eh_frame bounds, split at int3 padding and call targets\n");
-    functions.insert(functions.end(), pieces.begin(), pieces.end());
+    if (!result.HasBounds) {
+        const auto pieces = Codegen::SplitUncoveredCode(bytes, codeSegments, functions);
+        result.SplitFunctions = pieces.size();
+        if (!pieces.empty()) message(prefix + ": " + std::to_string(pieces.size()) + " functions taken from code outside .eh_frame bounds, split at int3 padding and call targets\n");
+        functions.insert(functions.end(), pieces.begin(), pieces.end());
+    }
     if (functions.empty()) return result;
     std::map<std::uint64_t, std::uint64_t> relativeAddends;
     for (std::size_t at = 0; at + 24 <= relaData.size(); at += 24) {
@@ -37,7 +39,7 @@ RedZoneFramingResult FrameRedZoneImage(std::vector<std::uint8_t>& bytes, const s
         if ((info & 0xffffffffu) == 8) relativeAddends.emplace(offset, addend);
     }
     Codegen::RedZoneFrameReport report;
-    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, result.Displacements, loadSegments, relativeAddends);
+    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, result.Displacements, loadSegments, relativeAddends, data);
     Codegen::ApplyRedZoneSiteEdits(trampolines, report.SiteEdits);
     for (const auto& moved : result.Displacements) {
         if (moved.Offset > bytes.size() || moved.Bytes.size() > bytes.size() - moved.Offset)

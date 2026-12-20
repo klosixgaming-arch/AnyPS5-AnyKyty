@@ -174,8 +174,7 @@ def run(relinker, work, name, built, expected_error=None, target="windows", expe
     source = work / (name + ".elf")
     output = work / (name + ".out")
     source.write_bytes(image)
-    red_zone_flag = ["--no-frame-red-zone"] if target == "windows" and (flags is None or ("--windows" in flags and "--frame-red-zone" not in flags)) else []
-    result = subprocess.run([str(relinker), "--skip-sce-module", *(["--" + target] if flags is None else flags), *red_zone_flag,
+    result = subprocess.run([str(relinker), "--skip-sce-module", *(["--" + target] if flags is None else flags),
                              "--registry", str(source), str(output)], capture_output=True, text=True, timeout=20)
     if expected_error is None:
         assert result.returncode == 0 and output.exists(), (name, result.stdout, result.stderr)
@@ -309,7 +308,7 @@ def main():
             "Cannot decode instruction")
         for system, flags in (("linux", []), ("windows", ["--windows"])):
             run(relinker, work, "sce-trailing-flush-" + system, trailing_flush_fixture(), flags=flags)
-            assert CLWB_TRAILING in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
+            assert CLWB_TRAILING not in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
         for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel"]),
                               ("macos-to-rosetta", ["--macos", "--to-rosetta"])):
             run(relinker, work, "sce-trailing-data-" + system, trailing_data_fixture(), flags=flags)
@@ -395,6 +394,12 @@ def main():
                 fixture(sce_block=False, gap_data_then_syscall=True), "Forbidden syscall instruction", target=target)
             run(relinker, work, "gap-callback-syscall-" + target,
                 fixture(sce_block=False, gap_callback_syscall_undecodable=True), "Forbidden syscall instruction", target=target)
+        for name, switch, gap_data in (("data-after-plt", False, False), ("gap-data", False, True), ("jump-table", True, False)):
+            run(relinker, work, "sce-red-zone-" + name, red_zone_fixture(switch, gap_data), flags=["--windows", "--frame-red-zone"],
+                expected_output=red_zone_framed(2 if switch or gap_data else 1))
+        run(relinker, work, "sce-red-zone-jump-table-to-intel", red_zone_fixture(switch=True, decodable_tail=True),
+            flags=["--windows", "--to-intel", "--frame-red-zone"],
+            expected_output=red_zone_framed(2))
         run(relinker, work, "sce-tls-rewrite-over-lea-target", entry_overlap_fixture(),
             "TLS rewrite would overwrite an executable entry point (offset 0x304)")
     print("SCE code extent tests passed")
