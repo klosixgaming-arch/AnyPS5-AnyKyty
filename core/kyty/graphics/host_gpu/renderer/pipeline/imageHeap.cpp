@@ -4105,6 +4105,7 @@ void ImageHeap::ParkLeastRead(uint64_t wanted, uint32_t cutoff_override, uint64_
 	std::vector<uint32_t> aliases;
 	for (const auto& cold: m_cold) {
 		if (bytes >= wanted || bytes >= byte_budget || parks >= park_budget) break;
+		if (max_bytes != UINT64_MAX && cold.bytes > byte_budget - bytes) continue;
 		const auto& element = m_elements[cold.index];
 		const auto  id      = element.image;
 		const auto  serial  = element.serial;
