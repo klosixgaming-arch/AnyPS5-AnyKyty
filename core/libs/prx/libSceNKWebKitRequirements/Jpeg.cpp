@@ -607,7 +607,6 @@ int APS5_VABI jpeg_finish_decompress_nid_postfix(NKWebKit::GuestJpegDecompress* 
     auto* b = FindBinding(cinfo);
     if (!b) throw std::invalid_argument("libjpeg: the decompression object was not created by jpeg_CreateDecompress");
     int ret = 0;
-    InvalidateSyncedMarkers(b);
     SyncGuestToHost(b);
     if (!RunGuarded(b, [&] { ret = jpeg_finish_decompress(&b->host_cinfo); })) {
         HandleException(b);
