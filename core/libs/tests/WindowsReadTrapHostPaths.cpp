@@ -92,6 +92,16 @@ struct Backing {
         Require(base != nullptr, "cannot reserve guest memory");
         mapped.emplace_back(base, length);
         if (mapping == Mapping::Direct) GuestArena::GuestArenaMapDirect_nid_postfix(base, length, section, offset, PAGE_READWRITE);
+#if defined(ANYPS5_KYTY)
+        if (mapping == Mapping::Direct) {
+            std::uintptr_t spanStart = 0;
+            std::uintptr_t spanEnd = 0;
+            if (!GuestArena::GuestArenaResidentSpan_nid_postfix(reinterpret_cast<std::uintptr_t>(base), length, &spanStart, &spanEnd)) {
+                std::puts("Kyty builds do not map direct memory as resident private runs");
+                std::exit(77);
+            }
+        }
+#endif
         else if (mapping == Mapping::Shared) GuestArena::GuestArenaMap_nid_postfix(base, length, section, offset, PAGE_READWRITE);
         else GuestArena::GuestArenaMapFile_nid_postfix(base, length, section, offset, PAGE_READWRITE, PAGE_EXECUTE_READWRITE, static_cast<std::size_t>(bytes - offset));
         return base;
@@ -324,6 +334,16 @@ void CheckImportRefused() {
     auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
     Require(base != nullptr, "cannot reserve guest memory");
     GuestArena::GuestArenaMapDirect_nid_postfix(base, Block, writable.section, 0, PAGE_READWRITE);
+#if defined(ANYPS5_KYTY)
+    {
+        std::uintptr_t spanStart = 0;
+        std::uintptr_t spanEnd = 0;
+        if (!GuestArena::GuestArenaResidentSpan_nid_postfix(reinterpret_cast<std::uintptr_t>(base), Block, &spanStart, &spanEnd)) {
+            std::puts("Kyty builds do not map direct memory as resident private runs");
+            std::exit(77);
+        }
+    }
+#endif
     GuestArena::GuestArenaMap_nid_postfix(base + Block, Block, readOnly.section, 0, PAGE_READONLY);
     std::memset(base, Fresh, Block);
     const auto address = reinterpret_cast<std::uintptr_t>(base);

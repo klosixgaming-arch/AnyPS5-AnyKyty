@@ -41,7 +41,6 @@
 namespace GuestArena {
 namespace {
 
-std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostReadHook{nullptr};
 
@@ -895,6 +894,28 @@ bool OwnedByGuest(std::uintptr_t address, std::size_t bytes) {
 
 }
 
+namespace {
+thread_local bool resolveGuardedReadTraps = false;
+
+struct ResolveGuardedReadTrapsGuard {
+    bool previous = resolveGuardedReadTraps;
+    ResolveGuardedReadTrapsGuard() { resolveGuardedReadTraps = true; }
+    ~ResolveGuardedReadTrapsGuard() { resolveGuardedReadTraps = previous; }
+};
+}
+
+bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
+    if (bytes == 0) return true;
+    static const std::uintptr_t maxAddress = [] {
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return reinterpret_cast<std::uintptr_t>(info.lpMaximumApplicationAddress);
+    }();
+    if (source == 0 || destination == nullptr || source > maxAddress || bytes - 1 > maxAddress - source) return false;
+    const ResolveGuardedReadTrapsGuard trapGuard;
+    return (HasAvx2() ? GuardedCopyAvx2 : GuardedCopy)(source, destination, bytes) == 0;
+}
+
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
     return OwnedByGuest(source, bytes) && (HasAvx2() ? GuardedCopyAvx2 : GuardedCopy)(source, destination, bytes) == 0;
 }
@@ -934,12 +955,31 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
     if (!avx2 && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
     const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
     if (address < context->Rcx || address >= context->R9) return false;
+    if (resolveGuardedReadTraps && code == EXCEPTION_ACCESS_VIOLATION &&
+        (GuestArenaHandleRead_nid_postfix(address) || GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address))) {
+        return true;
+    }
     context->Rip = reinterpret_cast<DWORD64>(avx2 ? GuardedReadFailedAvx2 : GuardedReadFailed);
     return true;
 }
 
 void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint32_t protection) {
     WindowsMappings::Get().SetProtection(address, bytes, protection);
+    const auto& arena = Arena::Get();
+    const auto arenaEnd = arena.Base() + arena.Size();
+    const auto requestEnd = bytes > std::numeric_limits<std::uintptr_t>::max() - address ? std::numeric_limits<std::uintptr_t>::max() : address + bytes;
+    const auto begin = arena.Available() ? std::max(address, arena.Base()) : requestEnd;
+    const auto end = arena.Available() ? std::min(requestEnd, arenaEnd) : requestEnd;
+    for (auto cursor = begin; cursor < end;) {
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory))
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "guest arena protection query failed");
+        const auto stop = std::min(end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+        DWORD previous = 0;
+        if (memory.State == MEM_COMMIT && memory.Type == MEM_PRIVATE && !VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, protection, &previous))
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "guest arena protection failed");
+        cursor = stop;
+    }
     noteAccess(reinterpret_cast<const void*>(address), bytes);
 }
 
@@ -1131,8 +1171,82 @@ void GuestArenaSetPrivateMappingObserver_nid_postfix(void (*callback)(std::uintp
     privateMappingObserver.store(callback, std::memory_order_release);
 }
 
+namespace {
+
+std::pair<std::uintptr_t, std::uintptr_t> WithResidentRuns(std::uintptr_t begin, std::size_t bytes) {
+    auto end = begin + bytes;
+    std::uintptr_t start = 0;
+    std::uintptr_t stop = 0;
+    if (WindowsMappings::Get().ResidentSpan(begin, bytes, &start, &stop)) {
+        begin = std::min(begin, start);
+        end = std::max(end, stop);
+    }
+    return {begin, end};
+}
+
+void ForgetTrapsOverResidentRuns(std::uintptr_t address, std::size_t bytes) {
+    const auto [begin, end] = WithResidentRuns(address, bytes);
+    static_cast<void>(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin)));
+}
+
+class TrapFence {
+public:
+    TrapFence(const void* pointer, std::size_t bytes) {
+        const auto [begin, end] = WithResidentRuns(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+        _pointer = reinterpret_cast<const void*>(begin);
+        _bytes = static_cast<std::size_t>(end - begin);
+        GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(_pointer, _bytes);
+    }
+
+    ~TrapFence() {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(_pointer, _bytes);
+    }
+
+    TrapFence(const TrapFence&) = delete;
+    TrapFence& operator=(const TrapFence&) = delete;
+
+private:
+    const void* _pointer = nullptr;
+    std::size_t _bytes = 0;
+};
+
+class SectionTrapFence {
+public:
+    SectionTrapFence(void* section, std::uint64_t offset, std::size_t bytes) {
+        const auto runs = WindowsMappings::Get().ResidentRunsOfSection(section, offset, bytes);
+        _runs.reserve(runs.size());
+        try {
+            for (const auto& run : runs) {
+                GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(reinterpret_cast<const void*>(run.first), static_cast<std::size_t>(run.second - run.first));
+                _runs.push_back(run);
+            }
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    ~SectionTrapFence() {
+        release();
+    }
+
+    SectionTrapFence(const SectionTrapFence&) = delete;
+    SectionTrapFence& operator=(const SectionTrapFence&) = delete;
+
+private:
+    void release() {
+        for (const auto& [begin, end] : _runs) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin));
+        _runs.clear();
+    }
+
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _runs;
+};
+
+}
+
 void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("commit", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     const auto created = WindowsMappings::Get().Commit(pointer, bytes, protection, granule, Arena::Get().WriteWatched());
     if (const auto callback = privateMappingObserver.load(std::memory_order_acquire)) {
@@ -1143,17 +1257,21 @@ void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_
 
 void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("reset", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
     WindowsMappings::Get().Reset(pointer, bytes);
 }
 
 void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("shared mapping", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
+    const SectionTrapFence sectionFence(section, offset, bytes);
     WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), false);
     noteAccess(pointer, bytes);
 }
 
 void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("zero page mapping", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     WindowsMappings::Get().MapZero(pointer, bytes);
     if (const auto callback = privateMappingObserver.load(std::memory_order_acquire)) callback(reinterpret_cast<std::uintptr_t>(pointer), bytes, generation);
@@ -1162,6 +1280,8 @@ void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes) {
 
 void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("direct memory mapping", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
+    const SectionTrapFence sectionFence(section, offset, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::vector<std::pair<std::uintptr_t, std::size_t>> created;
     std::exception_ptr failure;
@@ -1188,14 +1308,18 @@ void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* sec
 
 void GuestArenaMapFile_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, std::uint32_t viewProtection, std::size_t sectionBytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("file mapping", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
+    const SectionTrapFence sectionFence(section, offset, bytes);
     WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), false, viewProtection, sectionBytes);
 }
 
 void* GuestArenaMapAlias_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    ForgetTrapsOverResidentRuns(address, bytes);
     return WindowsMappings::Get().MapAlias(address, bytes);
 }
 
 void* GuestArenaMapAliasForImport_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool* boundsRefused) {
+    ForgetTrapsOverResidentRuns(address, bytes);
     return WindowsMappings::Get().MapAlias(address, bytes, boundsRefused);
 }
 
@@ -1349,7 +1473,7 @@ bool GuestArenaWriteWatched_nid_postfix() {
 }
 
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t, std::size_t)) {
-    hostWriteHook.store(hook, std::memory_order_release);
+    Hooks::hostWriteHook.store(hook, std::memory_order_release);
 }
 
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {
@@ -1451,16 +1575,22 @@ void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t byt
 }
 
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
-    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    Hooks::PrepareHostWrite(pointer, bytes);
 #ifdef _WIN32
+    GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
 #if defined(ANYPS5_KYTY)
     holdHostWrite(pointer, bytes);
     prepareHostWrite(pointer, bytes);
     const bool open = WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
-    if (!open) releaseHostWrite(pointer, bytes);
+    if (!open) {
+        releaseHostWrite(pointer, bytes);
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    }
     return open;
 #else
-    return WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    if (WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes)) return true;
+    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    return false;
 #endif
 #elif defined(ANYPS5_KYTY)
     holdHostWrite(pointer, bytes);
@@ -1474,11 +1604,30 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 
 #ifdef _WIN32
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
-    return WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
+    GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
+    bool open = false;
+    try {
+        open = WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
+    } catch (...) {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        throw;
+    }
+    if (open) return true;
+    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    return false;
 }
 
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
+    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+}
+
+std::uint64_t GuestArenaReplacements_nid_no_patch() {
+    return WindowsMappings::Get().Replacements();
+}
+
+bool GuestArenaReplacedSince_nid_no_patch(std::uint64_t replacements) {
+    return WindowsMappings::Get().ReplacedSince(replacements);
 }
 #endif
 
@@ -1488,6 +1637,7 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #if defined(ANYPS5_KYTY)
     releaseHostWrite(pointer, bytes);
 #endif
+    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 #elif defined(ANYPS5_KYTY)
     releaseHostWrite(pointer, bytes);
 #else
@@ -1496,16 +1646,22 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 }
 
 std::uint64_t GuestArenaOpenHostWrite_nid_no_patch(void* pointer, std::size_t bytes) {
-    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    Hooks::PrepareHostWrite(pointer, bytes);
 #ifdef _WIN32
+    GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
 #if defined(ANYPS5_KYTY)
     holdHostWrite(pointer, bytes);
     prepareHostWrite(pointer, bytes);
     const auto token = WindowsMappings::Get().OpenHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
-    if (token == 0) releaseHostWrite(pointer, bytes);
+    if (token == 0) {
+        releaseHostWrite(pointer, bytes);
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    }
     return token;
 #else
-    return WindowsMappings::Get().OpenHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    const auto token = WindowsMappings::Get().OpenHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    if (token == 0) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    return token;
 #endif
 #elif defined(ANYPS5_KYTY)
     holdHostWrite(pointer, bytes);
@@ -1524,6 +1680,7 @@ void GuestArenaCloseHostWrite_nid_no_patch(void* pointer, std::size_t bytes, std
 #if defined(ANYPS5_KYTY)
     releaseHostWrite(pointer, bytes);
 #endif
+    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 #elif defined(ANYPS5_KYTY)
     releaseHostWrite(pointer, bytes);
 #else

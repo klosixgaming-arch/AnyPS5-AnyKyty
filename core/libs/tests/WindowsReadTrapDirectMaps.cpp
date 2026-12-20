@@ -140,6 +140,12 @@ void CheckPinned() {
 }
 
 int main(int argc, char** argv) {
+#if defined(ANYPS5_KYTY)
+    static_cast<void>(argc);
+    static_cast<void>(argv);
+    std::puts("Kyty builds do not map direct memory as resident private runs");
+    return 77;
+#endif
     try {
         Require(argc == 2, "expected alias, concurrent or pinned");
         const std::string mode = argv[1];

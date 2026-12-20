@@ -415,6 +415,11 @@ int CheckWatched() {
         return 77;
 #endif
     }
+#elif defined(ANYPS5_KYTY)
+    if (!GuestArenaWriteWatched_nid_postfix()) {
+        std::puts("Kyty builds do not watch guest arena writes");
+        return 77;
+    }
 #else
     Require(GuestArenaWriteWatched_nid_postfix(), "guest arena supports write watch");
 #endif
