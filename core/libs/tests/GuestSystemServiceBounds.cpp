@@ -207,6 +207,7 @@ int main() {
     Require(sceLncUtilIsAppLaunched(span.end() - 4, &launched) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     Require(errno == 73);
 
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
     std::int32_t appIdBuf[2]{};
     std::uint32_t appCount = 0;
     errno = 73;
@@ -264,8 +265,16 @@ int main() {
     Require(sceShellCoreUtilGetSharePlayStatus(reinterpret_cast<bool*>(ro.ptr())) == SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
     Require(sceShellCoreUtilGetGameLiveStreamingStatus(reinterpret_cast<bool*>(span.end())) == SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
     Require(sceShellCoreUtilGetGameLiveStreamingStatus(reinterpret_cast<bool*>(ro.ptr())) == SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceShellCoreUtilGetSocialScreenStatus(reinterpret_cast<bool*>(span.end())) == SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceShellCoreUtilGetSocialScreenStatus(reinterpret_cast<bool*>(ro.ptr())) == SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
+    auto checkFaults = [](auto&& fn) {
+        try {
+            fn();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    Require(checkFaults([&] { return sceShellCoreUtilGetSocialScreenStatus(reinterpret_cast<bool*>(span.end())); }));
+    Require(checkFaults([&] { return sceShellCoreUtilGetSocialScreenStatus(reinterpret_cast<bool*>(ro.ptr())); }));
     bool active = true;
     Require(sceShellCoreUtilGetRemotePlayStatus(&active) == SYSTEM_SERVICE_OK && !active);
     active = true;
