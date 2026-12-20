@@ -1063,7 +1063,7 @@ void CheckSettimeofday() {
     KernelTimezone zone{-1, -1};
     const KernelTimezone west{60, 1};
     const KernelTimeval valid{1000000000, 0};
-    Require(settimeofday_nid_postfix(nullptr, nullptr) == -1 && Error() == Permission);
+    Require(settimeofday_nid_postfix(nullptr, nullptr) == 0);
     for (const std::uintptr_t bad : {std::uintptr_t{1}, std::uintptr_t{0x10}}) {
         const auto unreadableTime = reinterpret_cast<const KernelTimeval*>(bad);
         const auto unreadableZone = reinterpret_cast<const KernelTimezone*>(bad);
@@ -1076,7 +1076,7 @@ void CheckSettimeofday() {
     }
     for (const KernelTimeval invalid : {KernelTimeval{0, 1000000}, KernelTimeval{0, -1}, KernelTimeval{-1, 0}}) {
         Require(settimeofday_nid_postfix(&invalid, &west) == -1 && Error() == Permission);
-        Require(settimeofday_nid_postfix(&invalid, nullptr) == -1 && Error() == Permission);
+        Require(settimeofday_nid_postfix(&invalid, nullptr) == -1 && Error() == 22);
     }
     Require(settimeofday_nid_postfix(&valid, &west) == -1 && Error() == Permission);
     Require(settimeofday_nid_postfix(&valid, nullptr) == -1 && Error() == Permission);
@@ -1091,7 +1091,7 @@ void CheckSceKernelSettimeofday() {
     KernelTimezone zone{-1, -1};
     const KernelTimezone west{60, 1};
     const KernelTimeval valid{1000000000, 0};
-    Require(sceKernelSettimeofday(nullptr, nullptr) == KernelPermission);
+    Require(sceKernelSettimeofday(nullptr, nullptr) == 0);
     Require(sceKernelSettimeofday(reinterpret_cast<const KernelTimeval*>(1), &west) == KernelFault);
     Require(sceKernelSettimeofday(nullptr, reinterpret_cast<const KernelTimezone*>(1)) == KernelFault);
     for (const KernelTimeval invalid : {KernelTimeval{0, 1000000}, KernelTimeval{0, -1}, KernelTimeval{-1, 0}})
@@ -1237,9 +1237,9 @@ static void CheckKqueueFromEqueue() {
     const KernelEvent change{9, -11, 0x0001, 0, 0, nullptr};
     Require(kevent_nid_postfix(kq, &change, 1, nullptr, 0, nullptr) == 0);
     Require(sceKernelGetKqueueFromEqueue(eq, nullptr) == static_cast<int>(0x80020016));
-    errno = 71;
-    Require(sceKernelGetKqueueFromEqueue(eq, reinterpret_cast<int*>(0x10)) == static_cast<int>(0x80020016));
-    Require(errno == 71);
+    bool unwritableFaulted = false;
+    try { sceKernelGetKqueueFromEqueue(eq, reinterpret_cast<int*>(0x10)); } catch (const std::runtime_error& error) { unwritableFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(unwritableFaulted);
     Require(sceKernelDeleteEqueue(eq) == 0);
 }
 
