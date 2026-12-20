@@ -216,7 +216,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     std::optional<AgcDriver::DisplayBuffer> Source() override;
 #endif
     void Cancel() noexcept;
-    void ReleaseLocked() noexcept;
+    bool ReleaseLocked() noexcept;
 };
 
 struct FlipQueue {
