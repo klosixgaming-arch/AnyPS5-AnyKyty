@@ -45,12 +45,3 @@ bool ExportsResolveByName(const std::filesystem::path& path, const Export (&expo
     }
     return true;
 }
-
-template <typename Export, std::size_t Count>
-bool ExportsResolveByName(const char* path, const Export (&exports)[Count], const char* absentName) {
-    if (path == nullptr) {
-        std::fprintf(stderr, "no library path was given\n");
-        return false;
-    }
-    return ExportsResolveByName(std::filesystem::path(path), exports, absentName);
-}

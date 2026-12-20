@@ -11,6 +11,10 @@
 
 namespace Uds {
 
+namespace {
+thread_local int eventPropertyMutexDepth = 0;
+}
+
 Owned<NpUniversalDataSystemEventPropertyArray>& PublicEventPropertyArrays() {
     static Owned<NpUniversalDataSystemEventPropertyArray> registry;
     return registry;
@@ -23,23 +27,22 @@ EventPropertyMutex& PublicEventPropertyMutex() {
 
 void EventPropertyMutex::lock() {
     mutex.lock();
-    if (++depth == 1) owner.store(std::this_thread::get_id(), std::memory_order_release);
+    ++eventPropertyMutexDepth;
 }
 
 void EventPropertyMutex::unlock() {
-    if (--depth == 0) owner.store(std::thread::id{}, std::memory_order_release);
+    --eventPropertyMutexDepth;
     mutex.unlock();
 }
 
 bool EventPropertyMutex::try_lock() {
     if (!mutex.try_lock()) return false;
-    if (++depth == 1) owner.store(std::this_thread::get_id(), std::memory_order_release);
+    ++eventPropertyMutexDepth;
     return true;
 }
 
 std::thread::id EventPropertyMutex::Owner() const {
-    const auto id = owner.load(std::memory_order_acquire);
-    return id == std::this_thread::get_id() ? id : std::thread::id{};
+    return eventPropertyMutexDepth > 0 ? std::this_thread::get_id() : std::thread::id{};
 }
 
 std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot() {

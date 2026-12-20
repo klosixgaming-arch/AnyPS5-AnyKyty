@@ -279,6 +279,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
+| `ANYPS5_FIRMWARE_VERSION` | string | `core/libs/prx/libkernel/System/src/SoftwareVersion.cpp` | `01.000.000` | guest firmware version for Prospero software version and allowed SDK queries; captured at library load in `MM.mmm.ppp` decimal form; unset or empty uses the default; a query that needs a malformed setting returns `SCE_KERNEL_ERROR_EINVAL` without writing the output or changing errno |
 | `ANYPS5_LOADEXEC_ARGV_SKIP` | string | `core/libs/prx/libkernel/System/src/Process.cpp` |  | on Windows, set to `1` to drop the first process argument and clear the variable |
 | `APS5_APR_DIRECT_READ_ERROR` | integer | `core/libs/prx/libkernel/Apr/src/Apr.cpp` | 0 | on Windows, a Win32 error code that every APR read chunk going straight into guest memory reports instead of reading, so the chunk takes the staging buffer; the `guest_apr_read_direct_error` test sets 1784 (`ERROR_INVALID_USER_BUFFER`); unset or `0` reads normally |
 | `APS5_COARSE_TIMED_WAITS` | presence | `core/libs/prx/libkernel/Time/TimedWait.cpp` |  | on Windows, rounds timed waits up to the scheduler tick |

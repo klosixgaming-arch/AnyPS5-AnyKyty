@@ -110,7 +110,6 @@ Derived from Source/WTF/wtf/text/StringView.cpp@c55364d53f971f63a709976f168d932d
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
-#include <type_traits>
 
 namespace {
 
@@ -159,14 +158,10 @@ template<typename Character> unsigned ToASCIILower(Character character) {
 }
 
 template<typename A, typename B> bool EqualUnits(const A* a, const B* b, unsigned length) {
-    if constexpr (std::is_same_v<A, B>) {
-        return length == 0 || std::memcmp(a, b, static_cast<std::size_t>(length) * sizeof(A)) == 0;
-    } else {
-        for (unsigned i = 0; i < length; ++i) {
-            if (static_cast<unsigned>(a[i]) != static_cast<unsigned>(b[i])) return false;
-        }
-        return true;
+    for (unsigned i = 0; i < length; ++i) {
+        if (static_cast<unsigned>(a[i]) != static_cast<unsigned>(b[i])) return false;
     }
+    return true;
 }
 
 template<typename A, typename B> bool EqualUnitsIgnoringASCIICase(const A* a, const B* b, unsigned length) {
@@ -196,34 +191,18 @@ bool HasInfixAt(const Text& text, unsigned startOffset, const Text& match) {
 }
 
 std::size_t FindCharacter(const Text& text, char16_t character, unsigned index) {
-    if (text.is8Bit) {
-        if (character > 0xFF || index >= text.length) return NotFound;
-        const auto* base = static_cast<const std::uint8_t*>(text.data);
-        const void* hit = std::memchr(base + index, static_cast<std::uint8_t>(character), text.length - index);
-        return hit ? static_cast<std::size_t>(static_cast<const std::uint8_t*>(hit) - base) : NotFound;
-    }
-    const auto* base = static_cast<const char16_t*>(text.data);
+    if (text.is8Bit && character > 0xFF) return NotFound;
     for (; index < text.length; ++index) {
-        if (base[index] == character) return index;
+        if (text[index] == character) return index;
     }
     return NotFound;
 }
 
 std::size_t ReverseFindCharacter(const Text& text, char16_t character, unsigned index) {
-    if (text.is8Bit) {
-        if (character > 0xFF || !text.length) return NotFound;
-        if (index >= text.length) index = text.length - 1;
-        const auto* base = static_cast<const std::uint8_t*>(text.data);
-        const auto target = static_cast<std::uint8_t>(character);
-        while (base[index] != target) {
-            if (!index--) return NotFound;
-        }
-        return index;
-    }
+    if (text.is8Bit && character > 0xFF) return NotFound;
     if (!text.length) return NotFound;
     if (index >= text.length) index = text.length - 1;
-    const auto* base = static_cast<const char16_t*>(text.data);
-    while (base[index] != character) {
+    while (text[index] != character) {
         if (!index--) return NotFound;
     }
     return index;
@@ -236,34 +215,10 @@ std::size_t FindCommon(const Text& haystack, const Text& needle, unsigned start)
     const unsigned searchLength = haystack.length - start;
     if (needle.length > searchLength) return NotFound;
     const unsigned delta = searchLength - needle.length;
-    const unsigned restLength = needle.length - 1;
-    return Visit(haystack, needle, [&](const auto* h, const auto* n) -> std::size_t {
-        using HayUnit = std::remove_const_t<std::remove_pointer_t<decltype(h)>>;
-        using NeedleUnit = std::remove_const_t<std::remove_pointer_t<decltype(n)>>;
-        const unsigned first = static_cast<unsigned>(n[0]);
-        if constexpr (std::is_same_v<HayUnit, std::uint8_t> && std::is_same_v<NeedleUnit, std::uint8_t>) {
-            const std::uint8_t firstByte = n[0];
-            unsigned pos = start;
-            const unsigned endPos = start + delta;
-            while (pos <= endPos) {
-                const void* hit = std::memchr(h + pos, firstByte, endPos - pos + 1);
-                if (!hit) return NotFound;
-                pos = static_cast<unsigned>(static_cast<const std::uint8_t*>(hit) - h);
-                if (std::memcmp(h + pos + 1, n + 1, restLength) == 0) return pos;
-                ++pos;
-            }
-            return NotFound;
-        } else {
-            if constexpr (std::is_same_v<HayUnit, std::uint8_t>) {
-                if (first > 0xFF) return NotFound;
-            }
-            for (unsigned i = 0; i <= delta; ++i) {
-                const unsigned pos = start + i;
-                if (static_cast<unsigned>(h[pos]) == first && EqualUnits(h + pos + 1, n + 1, restLength)) return pos;
-            }
-            return NotFound;
-        }
-    });
+    for (unsigned i = 0; i <= delta; ++i) {
+        if (EqualAt(haystack, start + i, needle, false)) return start + i;
+    }
+    return NotFound;
 }
 
 std::size_t FindIgnoringASCIICase(const Text& source, const Text& match, unsigned startOffset) {
@@ -272,30 +227,20 @@ std::size_t FindIgnoringASCIICase(const Text& source, const Text& match, unsigne
     const unsigned searchLength = source.length - startOffset;
     if (match.length > searchLength) return NotFound;
     const unsigned delta = searchLength - match.length;
-    const unsigned restLength = match.length - 1;
-    return Visit(source, match, [&](const auto* s, const auto* m) -> std::size_t {
-        const unsigned firstLower = ToASCIILower(m[0]);
-        for (unsigned i = 0; i <= delta; ++i) {
-            const unsigned pos = startOffset + i;
-            if (ToASCIILower(s[pos]) == firstLower && EqualUnitsIgnoringASCIICase(s + pos + 1, m + 1, restLength)) return pos;
-        }
-        return NotFound;
-    });
+    for (unsigned i = 0; i <= delta; ++i) {
+        if (EqualAt(source, startOffset + i, match, true)) return startOffset + i;
+    }
+    return NotFound;
 }
 
 std::size_t ReverseFind(const Text& text, const Text& match, unsigned index) {
     if (!match.length) return std::min(index, text.length);
     if (match.length == 1) return ReverseFindCharacter(text, match[0], index);
     if (match.length > text.length) return NotFound;
-    const unsigned startDelta = std::min(index, text.length - match.length);
-    const unsigned restLength = match.length - 1;
-    return Visit(text, match, [&](const auto* t, const auto* m) -> std::size_t {
-        const unsigned first = static_cast<unsigned>(m[0]);
-        for (unsigned delta = startDelta;; --delta) {
-            if (static_cast<unsigned>(t[delta]) == first && EqualUnits(t + delta + 1, m + 1, restLength)) return delta;
-            if (!delta) return NotFound;
-        }
-    });
+    for (unsigned delta = std::min(index, text.length - match.length);; --delta) {
+        if (EqualAt(text, delta, match, false)) return delta;
+        if (!delta) return NotFound;
+    }
 }
 
 Text CString(const char* string, const char* function) {

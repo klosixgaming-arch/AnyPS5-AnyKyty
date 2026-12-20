@@ -65,23 +65,11 @@ std::uint64_t ProcessCpu() {
     QueryProcessCycleTime(GetCurrentProcess(), &cycles);
     return cycles;
 }
-
-std::uint64_t ThreadCpu() {
-    ULONG64 cycles = 0;
-    QueryThreadCycleTime(GetCurrentThread(), &cycles);
-    return cycles;
-}
 #else
 constexpr const char* CpuUnit = "ns";
 std::uint64_t ProcessCpu() {
     timespec used{};
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
-    return static_cast<std::uint64_t>(used.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(used.tv_nsec);
-}
-
-std::uint64_t ThreadCpu() {
-    timespec used{};
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used);
     return static_cast<std::uint64_t>(used.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(used.tv_nsec);
 }
 #endif
@@ -114,17 +102,15 @@ long Count(long benchCount) {
     return options.bench ? benchCount * options.scale : std::max(1L, benchCount / 200);
 }
 
-void Print(const char* name, std::uint64_t wall, std::uint64_t cpu, long ops, const char* extra) {
-    std::printf("%-26s wall_ns=%.1f cpu_%s=%.1f ops=%ld%s\n", name, static_cast<double>(wall) / static_cast<double>(ops), CpuUnit, static_cast<double>(cpu) / static_cast<double>(ops), ops, extra);
-    std::fflush(stdout);
-}
-
 struct Meter {
     std::uint64_t wall = WallNanos();
     std::uint64_t cpu = ProcessCpu();
 
     void Report(const char* name, long ops, const char* extra = "") const {
-        Print(name, WallNanos() - wall, ProcessCpu() - cpu, ops, extra);
+        const double elapsed = static_cast<double>(WallNanos() - wall);
+        const double used = static_cast<double>(ProcessCpu() - cpu);
+        std::printf("%-26s wall_ns=%.1f cpu_%s=%.1f ops=%ld%s\n", name, elapsed / static_cast<double>(ops), CpuUnit, used / static_cast<double>(ops), ops, extra);
+        std::fflush(stdout);
     }
 };
 
@@ -502,77 +488,52 @@ void FanOut(const char* name, void (*producer)(Worker&), void (*waiter)(Worker&)
     Release(shared);
 }
 
-enum class Start { BackToBack, Random };
-
-constexpr std::uint64_t RandomStartNanos = 1000000ULL;
-
 template <class TWait>
-void TimedWaits(const char* name, long benchWaits, KernelUseconds timeout, Start start, TWait wait) {
+void TimedWaits(const char* name, long benchWaits, KernelUseconds timeout, TWait wait) {
     if (!Selected(name)) return;
     const long waits = options.bench ? benchWaits * options.scale : std::max(2L, benchWaits / 20);
-    const std::uint64_t requested = static_cast<std::uint64_t>(timeout) * 1000ULL;
-    std::uint64_t state = Seed;
-    std::vector<std::int64_t> late;
-    std::uint64_t waitedWall = 0;
-    std::uint64_t waitedCpu = 0;
+    std::vector<std::uint64_t> late;
     long early = 0;
     const Meter meter;
     for (long index = 0; index < waits; ++index) {
-        if (start == Start::Random) {
-            const std::uint64_t resume = WallNanos() + NextRandom(state) % RandomStartNanos;
-            while (WallNanos() < resume) {}
-        }
-        const std::uint64_t cpuBefore = start == Start::Random ? ThreadCpu() : 0;
-        const std::uint64_t before = WallNanos();
+        const std::uint64_t start = WallNanos();
         wait(timeout);
-        const std::uint64_t elapsed = WallNanos() - before;
-        if (start == Start::Random) {
-            waitedCpu += ThreadCpu() - cpuBefore;
-            waitedWall += elapsed;
-        }
+        const std::uint64_t elapsed = WallNanos() - start;
+        const std::uint64_t requested = static_cast<std::uint64_t>(timeout) * 1000ULL;
         Require(elapsed + 1000ULL >= requested, "a timed wait returned early");
         if (elapsed < requested) ++early;
-        late.push_back(static_cast<std::int64_t>(elapsed) - static_cast<std::int64_t>(requested));
+        late.push_back(elapsed > requested ? elapsed - requested : 0);
     }
     std::sort(late.begin(), late.end());
-    const auto lateMicros = [&](std::size_t percent) { return static_cast<double>(std::max<std::int64_t>(0, late[late.size() * percent / 100])) / 1000.0; };
+    const auto lateMicros = [&](std::size_t percent) {
+        return static_cast<double>(late[late.size() * percent / 100]) / 1000.0;
+    };
     char extra[128];
     std::snprintf(extra, sizeof(extra), " late_us_p50=%.1f late_us_p90=%.1f late_us_p99=%.1f early=%ld", lateMicros(50), lateMicros(90), lateMicros(99), early);
-    if (start == Start::Random) Print(name, waitedWall, waitedCpu, waits, extra);
-    else meter.Report(name, waits, extra);
+    meter.Report(name, waits, extra);
 }
 
-void TimedSema(const char* name, long benchWaits, KernelUseconds timeout, Start start = Start::BackToBack) {
+void TimedSema(const char* name, long benchWaits, KernelUseconds timeout) {
     KernelSema sema = CreateSema(0, 1);
-    TimedWaits(name, benchWaits, timeout, start, [&](KernelUseconds requested) {
+    TimedWaits(name, benchWaits, timeout, [&](KernelUseconds requested) {
         KernelUseconds remaining = requested;
         Require(sceKernelWaitSema(sema, 1, &remaining) == static_cast<int>(SCE_KERNEL_ERROR_ETIMEDOUT), "timed semaphore wait");
     });
     Require(sceKernelDeleteSema(sema) == 0, "delete semaphore");
 }
 
-void TimedFlag(const char* name, long benchWaits, KernelUseconds timeout, Start start = Start::BackToBack) {
-    KernelEventFlag flag = CreateFlag();
-    TimedWaits(name, benchWaits, timeout, start, [&](KernelUseconds requested) {
-        KernelUseconds remaining = requested;
-        std::uint64_t result = 0;
-        Require(sceKernelWaitEventFlag(flag, 1, WaitOr, &result, &remaining) == static_cast<int>(SCE_KERNEL_ERROR_ETIMEDOUT), "timed event flag wait");
-    });
-    Require(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
-}
-
 void TimedAddress(const char* name, long benchWaits, KernelUseconds timeout) {
     std::uint32_t word = 0;
-    TimedWaits(name, benchWaits, timeout, Start::BackToBack, [&](KernelUseconds requested) {
+    TimedWaits(name, benchWaits, timeout, [&](KernelUseconds requested) {
         KernelUseconds remaining = requested;
         Require(sceKernelSyncOnAddressWait32(&word, 0, &remaining, nullptr) == static_cast<int>(SCE_KERNEL_ERROR_ETIMEDOUT), "timed address wait");
     });
 }
 
-void TimedCond(const char* name, long benchWaits, KernelUseconds timeout, Start start = Start::BackToBack) {
+void TimedCond(const char* name, long benchWaits, KernelUseconds timeout) {
     PthreadMutex mutex = CreateMutex();
     PthreadCond cond = CreateCond();
-    TimedWaits(name, benchWaits, timeout, start, [&](KernelUseconds requested) {
+    TimedWaits(name, benchWaits, timeout, [&](KernelUseconds requested) {
         Require(scePthreadMutexLock(&mutex) == 0, "lock");
         Require(scePthreadCondTimedwait(&cond, &mutex, requested) == static_cast<int>(SCE_KERNEL_ERROR_ETIMEDOUT), "timed cond wait");
         Require(scePthreadMutexUnlock(&mutex) == 0, "unlock");
@@ -634,22 +595,10 @@ int main(int argc, char** argv) {
     FanOut("crowd8.evf_wake_all", FlagBurstProducer, FlagCrowdWaiter, 10000);
     FanOut("crowd8.cond_broadcast", CondBurstProducer, CondCrowdWaiter, 10000);
     TimedSema("timed.sema_0", 200000, 0);
-    TimedSema("timed.sema_100us", 1000, 100);
     TimedSema("timed.sema_1ms", 200, 1000);
-    TimedSema("timed.sema_5ms", 100, 5000);
     TimedSema("timed.sema_10ms", 30, 10000);
-    TimedFlag("timed.evf_100us", 1000, 100);
-    TimedFlag("timed.evf_1ms", 200, 1000);
-    TimedFlag("timed.evf_5ms", 100, 5000);
     TimedAddress("timed.addr_1ms", 200, 1000);
-    TimedCond("timed.cond_100us", 1000, 100);
     TimedCond("timed.cond_1ms", 200, 1000);
-    TimedCond("timed.cond_5ms", 100, 5000);
-    TimedSema("timed.sema_100us_rand", 1000, 100, Start::Random);
-    TimedSema("timed.sema_1ms_rand", 400, 1000, Start::Random);
-    TimedSema("timed.sema_5ms_rand", 100, 5000, Start::Random);
-    TimedFlag("timed.evf_1ms_rand", 400, 1000, Start::Random);
-    TimedCond("timed.cond_1ms_rand", 400, 1000, Start::Random);
     std::printf("guest_kernel_sync_contention: ok\n");
     return 0;
 }

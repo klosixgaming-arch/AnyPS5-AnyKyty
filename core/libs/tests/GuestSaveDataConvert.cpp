@@ -100,7 +100,7 @@ int main() {
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(work);
     std::filesystem::create_directories("app0/sce_sys");
-    std::ofstream("app0/sce_sys/param.json") << "{\"titleId\":\"TESTAPP00\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
+    std::ofstream("app0/sce_sys/param.json") << "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
 
     float progress = 0.0f;
     Check(sceSaveDataGetConvertProgress(&progress) == SaveDataErrorNotInitialized, "query before initialize fails with not initialized");
