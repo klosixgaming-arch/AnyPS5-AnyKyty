@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/KytyShim/src/Settings.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,7 +78,12 @@ void Environment() {
         mixedUnknown = mixedUnknown || entry == "kyty_settingS_warning=1";
     }
     Expect(unknown && known && mixedKnown && mixedUnknown, "the environment of the test holds all variables");
-    std::FILE* file = std::tmpfile();
+    std::error_code tempError;
+    const auto tempPath = std::filesystem::temp_directory_path(tempError) /
+        ("kyty_settings_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp");
+    Expect(!tempError, "a temporary directory is available");
+    if (tempError) return;
+    std::FILE* file = std::fopen(tempPath.string().c_str(), "w+b");
     Expect(file != nullptr, "a temporary file opens");
     if (file == nullptr) return;
     ReportUnread(file);
@@ -85,6 +92,7 @@ void Environment() {
     std::string text;
     for (int c = std::fgetc(file); c != EOF; c = std::fgetc(file)) text.push_back(static_cast<char>(c));
     std::fclose(file);
+    std::filesystem::remove(tempPath, tempError);
     Expect(Count(text, "[kyty] KYTY_SETTINGS_TEST_UNREAD is set but not read by this build\n") == 1, "the unread variable is reported once");
     Expect(Count(text, "KYTY_HDR") == 0, "the read variable is not reported");
 #ifdef _WIN32

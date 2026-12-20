@@ -62,7 +62,7 @@ bool PackArchive(const std::filesystem::path& directory, const std::filesystem::
 			writer.AppendData(buffer.data(), read);
 			done += read;
 			left -= read;
-			output.ok = output.ok && read != 0 && progress(done, total);
+			output.ok = output.ok && read != 0 && (!progress || progress(done, total));
 		}
 	}
 	if (output.ok) {

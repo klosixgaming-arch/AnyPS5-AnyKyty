@@ -197,6 +197,9 @@ public:
 		if (m_consumer_tail == head) {
 			m_consumer_tail = m_tail.load(std::memory_order_acquire);
 			if (m_consumer_tail == head) {
+				if (m_unchecked_pops != 0) {
+					WakeProducer();
+				}
 				return std::nullopt;
 			}
 		}
@@ -258,7 +261,8 @@ private:
 		std::optional<T> value(std::move(*element));
 		element->~T();
 		m_head.store(head + 1, std::memory_order_release);
-		if (++m_unchecked_pops >= CheckInterval) {
+		const auto wake_interval = std::min<uint64_t>(CheckInterval, m_capacity);
+		if (++m_unchecked_pops >= wake_interval) {
 			WakeProducer();
 		}
 		return value;
@@ -316,15 +320,12 @@ private:
 				break;
 			}
 			if (m_stopped.load(std::memory_order_seq_cst) ||
-			    m_interrupted.load(std::memory_order_seq_cst)) {
+			    m_interrupted.exchange(false, std::memory_order_seq_cst)) {
 				break;
 			}
 			m_consumer_signal.wait(signal, std::memory_order_seq_cst);
 		}
 		m_consumer_sleeping.store(false, std::memory_order_relaxed);
-		if (!available) {
-			m_interrupted.store(false, std::memory_order_relaxed);
-		}
 		return available;
 	}
 

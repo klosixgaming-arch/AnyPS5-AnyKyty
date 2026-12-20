@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <ctime>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -85,11 +86,17 @@ static void SleepHighResolution100ns(uint64_t units_100ns) {
 	    CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
 		                       TIMER_ALL_ACCESS),
 	    &CloseHandle};
+	const auto max_units = static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)());
+	const auto clamped   = std::min(units_100ns, max_units);
 	LARGE_INTEGER due_time {};
-	due_time.QuadPart = -static_cast<LONGLONG>(units_100ns);
-	if (SetWaitableTimerEx(timer.get(), &due_time, 0, nullptr, nullptr, nullptr, 0) != 0) {
+	due_time.QuadPart = -static_cast<LONGLONG>(clamped);
+	if (timer != nullptr &&
+	    SetWaitableTimerEx(timer.get(), &due_time, 0, nullptr, nullptr, nullptr, 0) != 0) {
 		WaitForSingleObject(timer.get(), INFINITE);
+		return;
 	}
+	const uint64_t millis = clamped / 10000u + (clamped % 10000u != 0 ? 1u : 0u);
+	::Sleep(static_cast<DWORD>(std::min<uint64_t>(millis, INFINITE - 1)));
 }
 
 static CRITICAL_SECTION* ToCs(unsigned char* storage) {
@@ -312,6 +319,9 @@ void Thread::ReserveCores(std::span<const int> logical_cpus) {
 		for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= length;) {
 			const auto* info =
 			    reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+			if (info->Size == 0 || offset + info->Size > length) {
+				break;
+			}
 			if (info->Type == CpuSetInformation) {
 				func(info->CpuSet);
 			}
@@ -380,7 +390,7 @@ void Thread::SleepMicro(uint32_t micros) {
 
 void Thread::SleepNano(uint64_t nanos) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	SleepHighResolution100ns((nanos + 99) / 100);
+	SleepHighResolution100ns(nanos / 100u + (nanos % 100u != 0 ? 1u : 0u));
 #elif defined(__APPLE__)
 	std::this_thread::sleep_for(std::chrono::nanoseconds(nanos));
 #else
