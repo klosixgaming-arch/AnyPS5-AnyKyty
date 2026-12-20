@@ -291,49 +291,56 @@ inline bool ClassifyVex(std::uint32_t map, std::uint8_t op, std::uint32_t reg, R
 }
 
 inline bool DecodeMemoryWithLength(const std::uint8_t* code, std::size_t i, std::uint32_t mod, std::uint32_t rm, bool rex_x, bool rex_b,
-                                   Operand& out, bool allow_rip_relative, bool* rip_relative, std::size_t* end_offset) {
+                                   Operand& out, bool allow_rip_relative, bool* rip_relative, std::size_t* end_offset,
+                                   std::size_t len = 15) {
+    const std::size_t limit = len < 15 ? len : 15;
     if (rip_relative != nullptr) *rip_relative = false;
     if (rm == 4) {
+        if (i >= limit) return false;
         const auto sib   = code[i++];
         const int  index = static_cast<int>(((sib >> 3u) & 7u) | (rex_x ? 8u : 0u));
         out.scale        = sib >> 6u;
         out.index        = index == 4 ? -1 : index;
         if ((sib & 7u) == 5 && mod == 0) {
+            if (limit - i < sizeof(std::int32_t)) return false;
             std::int32_t disp = 0;
             std::memcpy(&disp, code + i, sizeof(disp));
             out.disp = disp;
             i += 4;
             if (end_offset != nullptr) *end_offset = i;
-            return i <= 15;
+            return i <= limit;
         }
         out.base = static_cast<int>((sib & 7u) | (rex_b ? 8u : 0u));
     } else if (rm == 5 && mod == 0) {
-        if (!allow_rip_relative) return false;
+        if (!allow_rip_relative || limit - i < sizeof(std::int32_t)) return false;
         std::int32_t disp = 0;
         std::memcpy(&disp, code + i, sizeof(disp));
         out.disp = disp;
         i += 4;
         if (rip_relative != nullptr) *rip_relative = true;
         if (end_offset != nullptr) *end_offset = i;
-        return i <= 15;
+        return i <= limit;
     } else {
         out.base = static_cast<int>(rm | (rex_b ? 8u : 0u));
     }
     if (mod == 1) {
+        if (i >= limit) return false;
         out.disp = static_cast<std::int8_t>(code[i]);
         i += 1;
     } else if (mod == 2) {
+        if (limit - i < sizeof(std::int32_t)) return false;
         std::int32_t disp = 0;
         std::memcpy(&disp, code + i, sizeof(disp));
         out.disp = disp;
         i += 4;
     }
     if (end_offset != nullptr) *end_offset = i;
-    return i <= 15;
+    return i <= limit;
 }
 
-inline bool DecodeMemory(const std::uint8_t* code, std::size_t i, std::uint32_t mod, std::uint32_t rm, bool rex_x, bool rex_b, Operand& out) {
-    return DecodeMemoryWithLength(code, i, mod, rm, rex_x, rex_b, out, false, nullptr, nullptr);
+inline bool DecodeMemory(const std::uint8_t* code, std::size_t i, std::uint32_t mod, std::uint32_t rm, bool rex_x, bool rex_b, Operand& out,
+                         std::size_t len = 15) {
+    return DecodeMemoryWithLength(code, i, mod, rm, rex_x, rex_b, out, false, nullptr, nullptr, len);
 }
 
 inline std::uint8_t GpWidth(bool rex_w, const Prefixes& prefixes) {
@@ -458,10 +465,11 @@ inline std::uint8_t WidthVex(std::uint32_t map, std::uint8_t op, std::uint32_t r
     return static_cast<std::uint8_t>(Span);
 }
 
-inline bool Decode(const std::uint8_t* code, Operand& out) {
+inline bool Decode(const std::uint8_t* code, Operand& out, std::size_t len = 15) {
+    const std::size_t limit = len < 15 ? len : 15;
     std::size_t i = 0;
     Prefixes    prefixes;
-    for (; i < 14; i++) {
+    for (; i < limit && i < 14; i++) {
         const auto b = code[i];
         if (b == 0x66) {
             prefixes.operand16 = true;
@@ -479,7 +487,7 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
         if (b == 0x64 || b == 0x65 || b == 0x67) return false;
         break;
     }
-    if (i >= 14) return false;
+    if (i >= limit || i >= 14) return false;
     bool rex   = false;
     bool rex_w = false;
     bool rex_r = false;
@@ -493,6 +501,7 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
         rex_b = (code[i] & 1u) != 0;
         i++;
     }
+    if (i >= limit) return false;
     const auto    b      = code[i];
     bool          vex    = false;
     bool          vex_w  = false;
@@ -502,7 +511,7 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
     std::uint8_t  opcode = 0;
     std::uint32_t vvvv   = 0;
     if (b == 0xC5) {
-        if (rex) return false;
+        if (rex || limit - i < 3) return false;
         vex    = true;
         map    = 1;
         rex_r  = (code[i + 1] & 0x80u) == 0;
@@ -512,7 +521,7 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
         opcode = code[i + 2];
         i += 3;
     } else if (b == 0xC4) {
-        if (rex) return false;
+        if (rex || limit - i < 4) return false;
         vex    = true;
         rex_r  = (code[i + 1] & 0x80u) == 0;
         rex_x  = (code[i + 1] & 0x40u) == 0;
@@ -527,8 +536,10 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
     } else if (b == 0x62 || b == 0x8D) {
         return false;
     } else if (b == 0x0F) {
+        if (limit - i < 2) return false;
         const auto next = code[i + 1];
         if (next == 0x38 || next == 0x3A) {
+            if (limit - i < 3) return false;
             map    = next == 0x38 ? 2u : 3u;
             opcode = code[i + 2];
             i += 3;
@@ -544,6 +555,7 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
         i += 1;
     }
     if (vex && map == 1 && opcode == 0x77) return false;
+    if (i >= limit) return false;
     const auto  byte      = code[i++];
     const auto  mod       = byte >> 6u;
     const auto  rm        = byte & 7u;
@@ -577,13 +589,14 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
         out.reg = byte_reg && !rex && reg_field >= 4 ? static_cast<int>(reg_field - 4) : static_cast<int>(reg_field | (rex_r ? 8u : 0u));
     }
     if (vvvv_read) out.vvvv = static_cast<int>(vvvv);
-    return DecodeMemory(code, i, mod, rm, rex_x, rex_b, out);
+    return DecodeMemory(code, i, mod, rm, rex_x, rex_b, out, limit);
 }
 
-inline std::uint32_t DecodeStore(const std::uint8_t* code, Operand& out) {
+inline std::uint32_t DecodeStore(const std::uint8_t* code, Operand& out, std::size_t len = 15) {
+    const std::size_t limit = len < 15 ? len : 15;
     std::size_t i = 0;
     Prefixes    prefixes;
-    for (; i < 14; i++) {
+    for (; i < limit && i < 14; i++) {
         const auto b = code[i];
         if (b == 0x66) {
             prefixes.operand16 = true;
@@ -601,7 +614,7 @@ inline std::uint32_t DecodeStore(const std::uint8_t* code, Operand& out) {
         if (b == 0xF0 || b == 0x64 || b == 0x65 || b == 0x67) return 0;
         break;
     }
-    if (i >= 14) return 0;
+    if (i >= limit || i >= 14) return 0;
     bool rex   = false;
     bool rex_w = false;
     bool rex_r = false;
@@ -615,6 +628,7 @@ inline std::uint32_t DecodeStore(const std::uint8_t* code, Operand& out) {
         rex_b = (code[i] & 1u) != 0;
         i++;
     }
+    if (i >= limit) return 0;
     const bool    none        = !prefixes.operand16 && !prefixes.rep && !prefixes.repne;
     const bool    p66         = prefixes.operand16 && !prefixes.rep && !prefixes.repne;
     const bool    pf3         = prefixes.rep && !prefixes.repne && !prefixes.operand16;
@@ -632,6 +646,7 @@ inline std::uint32_t DecodeStore(const std::uint8_t* code, Operand& out) {
         bool          wide = false;
         bool          w    = false;
         if (first == 0xC5) {
+            if (limit - i < 3) return 0;
             const auto payload = code[i + 1];
             rex_r              = (payload & 0x80u) == 0;
             vvvv               = (~payload >> 3u) & 0xFu;
@@ -639,6 +654,7 @@ inline std::uint32_t DecodeStore(const std::uint8_t* code, Operand& out) {
             pp                 = payload & 3u;
             i += 2;
         } else {
+            if (limit - i < 4) return 0;
             const auto selector = code[i + 1];
             const auto payload  = code[i + 2];
             rex_r               = (selector & 0x80u) == 0;
@@ -666,6 +682,7 @@ inline std::uint32_t DecodeStore(const std::uint8_t* code, Operand& out) {
             default: return 0;
         }
     } else if (first == 0x0F) {
+        if (limit - i < 2) return 0;
         const auto opcode = code[i + 1];
         i += 2;
         switch (opcode) {
@@ -708,7 +725,7 @@ inline std::uint32_t DecodeStore(const std::uint8_t* code, Operand& out) {
             default: return 0;
         }
     }
-    if (size == 0) return 0;
+    if (size == 0 || i >= limit) return 0;
     const auto byte      = code[i++];
     const auto mod       = byte >> 6u;
     const auto rm        = byte & 7u;
@@ -718,7 +735,7 @@ inline std::uint32_t DecodeStore(const std::uint8_t* code, Operand& out) {
     if (gpr_source) {
         out.reg = byte_source && !rex && reg_field >= 4 ? static_cast<int>(reg_field - 4) : static_cast<int>(reg_field | (rex_r ? 8u : 0u));
     }
-    return DecodeMemory(code, i, mod, rm, rex_x, rex_b, out) ? size : 0;
+    return DecodeMemory(code, i, mod, rm, rex_x, rex_b, out, limit) ? size : 0;
 }
 
 inline int ShiftedRegister(const Operand& operand) {
