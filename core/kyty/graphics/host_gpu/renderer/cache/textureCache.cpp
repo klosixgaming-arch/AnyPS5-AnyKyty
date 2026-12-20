@@ -72,6 +72,8 @@ constexpr uint64_t PartialUploadChunk = uint64_t {64} << 20;
 constexpr uint64_t GcDownloadAge = 80;
 constexpr uint64_t GcCriticalAge = 2;
 constexpr uint64_t GcPressuredAge = 8;
+constexpr uint64_t GcIdleAge      = 150;
+constexpr uint64_t SoftIdleFloorBytes = uint64_t {768} << 20u;
 
 [[nodiscard]] bool BaseTrimEnabled() {
 	static const bool enabled = [] {
@@ -6515,14 +6517,30 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 		const bool         low_headroom     = headroom < PressureHeadroom;
 		m_critical_pressure                 = m_critical_pressure ? (used > m_pressure_gc_memory || low_headroom)
 		                                                          : (used >= m_critical_gc_memory || low_headroom);
-		if (!m_collecting) {
-			m_unread_images.clear();
-			return;
-		}
 	} else {
 		m_critical_pressure = used >= m_critical_gc_memory;
 	}
 	EvictUnreadImages(used);
+	if (local.budget != 0 && !m_collecting) {
+		if (used > SoftIdleFloorBytes && (tick % 60u) == 0u) {
+			if (const auto cutoff = m_gc_history.Cutoff<GcIdleAge>(tick)) {
+				size_t               deletions = 8;
+				std::vector<ImageId> candidates;
+				m_lru_cache.ForEachItemBelow(*cutoff, [&](ImageId id) { candidates.push_back(id); });
+				for (const auto id: candidates) {
+					if (deletions == 0) break;
+					auto owner = m_slot_images.try_get(id);
+					if (owner == nullptr || owner->usage.render_target || !CanRetireCleanTexture(*owner)) continue;
+					--deletions;
+					used -= std::min(used, owner->AccountedSize());
+					FreeImage(id);
+					Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+				}
+				if (deletions < 8) m_graphics.TrimRecycledImages();
+			}
+		}
+		return;
+	}
 	const auto collect = [&](bool allow_aggressive) KYTY_REQUIRES(m_lock) {
 		const bool critical   = used >= m_critical_gc_memory;
 		bool       pressured  = used >= m_pressure_gc_memory;

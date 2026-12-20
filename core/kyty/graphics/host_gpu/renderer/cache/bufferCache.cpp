@@ -5196,9 +5196,24 @@ void BufferCache::EvictOldBlocks() {
 	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
+	const auto evict_victims = [this](GuestMirror::Runs& victims) -> uint64_t {
+		if (victims.empty()) return 0;
+		DrainHostCopies();
+		if (m_tracks_bda_uses) {
+			if (!ProcessUseBuffer(true)) return 0;
+			m_guest_mirror->FilterAgeVictims(victims);
+			if (victims.empty()) return 0;
+		}
+		KeepRefaultedBlocks(victims);
+		if (victims.empty()) return 0;
+		EvictBlocks(victims, true);
+		m_guest_mirror_evictions++;
+		return victims.size();
+	};
+	const auto                   now = SteadyNs();
 	GuestMirror::EvictionContext context {};
 	(void)m_mirror_pacer.Run(
-	    SteadyNs(),
+	    now,
 	    [this, &context] {
 		    const auto local = m_graphics.GetLocalMemoryUsage();
 		    context = {Frame(), local.usage, local.target};
@@ -5208,20 +5223,18 @@ void BufferCache::EvictOldBlocks() {
 		    m_guest_mirror->PickVictims(over, older_than, m_victims, &context);
 		    return m_victims;
 	    },
-	    [this](GuestMirror::Runs& victims) -> uint64_t {
-		    if (victims.empty()) return 0;
-		    DrainHostCopies();
-		    if (m_tracks_bda_uses) {
-			    if (!ProcessUseBuffer(true)) return 0;
-			    m_guest_mirror->FilterAgeVictims(victims);
-			    if (victims.empty()) return 0;
-		    }
-		    KeepRefaultedBlocks(victims);
-		    if (victims.empty()) return 0;
-		    EvictBlocks(victims, true);
-		    m_guest_mirror_evictions++;
-		    return victims.size();
-	    });
+	    evict_victims);
+	if (!m_mirror_pacer.Pressured() && now - m_last_idle_evict_ns >= MirrorEviction::IdleCheckNs) {
+		m_last_idle_evict_ns = now;
+		if (m_guest_mirror->BoundBytes() > (uint64_t {128} << 20u)) {
+			const auto stamp  = m_mirror_pacer.StampAt(now);
+			const auto cutoff = stamp > MirrorEviction::IdleLocalMs ? stamp - MirrorEviction::IdleLocalMs : 0u;
+			if (cutoff != 0u) {
+				m_guest_mirror->PickIdleLocal(cutoff, MirrorEviction::IdleMaxBytes, m_victims);
+				(void)evict_victims(m_victims);
+			}
+		}
+	}
 }
 
 void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {

@@ -743,6 +743,7 @@ private:
 	int64_t                      m_last_admit_log_ns         = 0;
 	int64_t                      m_last_spoiled_log_ns       = 0;
 	int64_t                      m_last_relief_ns            = 0;
+	int64_t                      m_last_idle_evict_ns        = 0;
 	bool                         m_reclaim_exhausted         = false;
 	bool                         m_spoiled_reclaim_exhausted = false;
 	static constexpr int64_t     ReliefPeriodNs              = 5'000'000;

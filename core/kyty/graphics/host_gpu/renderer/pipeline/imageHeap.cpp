@@ -65,6 +65,11 @@ constexpr uint64_t MaxParkBytes             = uint64_t {512} << 20u;
 constexpr size_t   MaxParks                 = 1024;
 constexpr uint32_t CrowdedUnreadMs          = 2'000;
 constexpr uint32_t CrowdedCheckMs           = 250;
+constexpr uint32_t IdleUnreadMs             = 15'000;
+constexpr uint32_t IdleParkCheckMs          = 2'000;
+constexpr uint64_t SoftParkFloorBytes       = uint64_t {512} << 20u;
+constexpr uint64_t MaxIdleParkBytes         = uint64_t {64} << 20u;
+constexpr size_t   MaxIdleParks             = 256;
 constexpr uint64_t MaxCrowdedParkBytes      = uint64_t {1} << 30u;
 constexpr size_t   MaxCrowdedParks          = 4096;
 constexpr uint32_t ReleaseFrames            = 2;
@@ -3773,7 +3778,14 @@ void ImageHeap::ParkUnread(uint32_t stamp) {
 	const auto usage = local.usage - std::min(local.usage, releasing + m_context.GetGraphics().LocalBlockSpace());
 	m_pressure = usage * 100u >= local.target * (m_pressure ? ParkStopPercent : ParkPercent);
 	m_crowded  = usage >= GraphicContext::HeapImageThreshold(local.target, m_crowded);
-	if (!m_pressure) return;
+	if (!m_pressure) {
+		if (usage > SoftParkFloorBytes && stamp - m_idle_park_check >= IdleParkCheckMs &&
+		    m_read_seen > IdleUnreadMs) {
+			m_idle_park_check = stamp;
+			ParkLeastRead(MaxIdleParkBytes, m_read_seen - IdleUnreadMs, MaxIdleParkBytes, MaxIdleParks);
+		}
+		return;
+	}
 	if (m_crowded) {
 		ParkLeastRead(usage - std::min(usage, GraphicContext::HeapImageThreshold(local.target, true)));
 		return;
@@ -3795,9 +3807,11 @@ void ImageHeap::ParkUnread(uint32_t stamp) {
 	Repoint();
 }
 
-void ImageHeap::ParkLeastRead(uint64_t wanted) {
-	auto&      textures = m_context.GetTextureCache();
-	const auto cutoff   = CrowdedCutoff();
+void ImageHeap::ParkLeastRead(uint64_t wanted, uint32_t cutoff_override, uint64_t max_bytes, size_t max_parks) {
+	auto&      textures    = m_context.GetTextureCache();
+	const auto cutoff      = cutoff_override != 0u ? cutoff_override : CrowdedCutoff();
+	const auto byte_budget = std::min(max_bytes, MaxCrowdedParkBytes);
+	const auto park_budget = std::min(max_parks, MaxCrowdedParks);
 	m_cold.clear();
 	m_read_stats.live       = 0;
 	m_read_stats.live_bytes = 0;
@@ -3831,12 +3845,12 @@ void ImageHeap::ParkLeastRead(uint64_t wanted) {
 	size_t   parks = 0;
 	std::vector<uint32_t> aliases;
 	for (const auto& cold: m_cold) {
-		if (bytes >= wanted || bytes >= MaxCrowdedParkBytes || parks >= MaxCrowdedParks) break;
+		if (bytes >= wanted || bytes >= byte_budget || parks >= park_budget) break;
 		const auto& element = m_elements[cold.index];
 		const auto  id      = element.image;
 		const auto  serial  = element.serial;
 		const auto& slots   = m_by_serial.at(serial);
-		if (slots.size() > MaxCrowdedParks - parks) continue;
+		if (slots.size() > park_budget - parks) continue;
 		aliases.assign(slots.begin(), slots.end());
 		for (const auto index: aliases) {
 			m_parking.insert(m_elements[index].key);

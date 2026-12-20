@@ -542,7 +542,8 @@ private:
 	void     TakeReads();
 	void     RecordReads(uint32_t stamp);
 	void     ParkUnread(uint32_t stamp);
-	void     ParkLeastRead(uint64_t wanted);
+	void     ParkLeastRead(uint64_t wanted, uint32_t cutoff_override = 0, uint64_t max_bytes = UINT64_MAX,
+	                       size_t max_parks = SIZE_MAX);
 	void     FlushRepends();
 	[[nodiscard]] uint32_t CrowdedCutoff() const;
 	const Image* Parkable(const Element& element, uint32_t index, uint32_t cutoff) const;
@@ -699,6 +700,7 @@ private:
 	size_t                                                              m_recent_count = 0;
 	uint32_t                                                            m_read_seen   = 0;
 	uint32_t                                                            m_park_check  = 0;
+	uint32_t                                                            m_idle_park_check = 0;
 	bool                                                                m_pressure    = false;
 	bool                                                                m_crowded     = false;
 	ReadStats                                                           m_read_stats;
