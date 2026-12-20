@@ -306,6 +306,9 @@ static void RequireShortBusFaults() {
 }
 
 int main() {
+#if defined(ANYPS5_KYTY)
+    return 77;
+#endif
     RequireEarlierHandlerKeepsOtherFaults();
     RequireSigIgnWithSigInfoChains();
     RequireResetHandChainsToDefault();

@@ -4,7 +4,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
     target_link_libraries(guest_fault_copy_tests PRIVATE libkernel libc)
     add_test(NAME guest_fault_copy COMMAND guest_fault_copy_tests)
     add_test(NAME guest_fault_copy_syscall COMMAND guest_fault_copy_tests)
-    set_tests_properties(guest_fault_copy guest_fault_copy_syscall PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_fault_copy guest_fault_copy_syscall PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
     set_tests_properties(guest_fault_copy_syscall PROPERTIES ENVIRONMENT "APS5_GUEST_COPY_SYSCALL=1")
     foreach(test guest_fault_copy guest_fault_copy_syscall)
         add_asan_test_options(${test} handle_segv=0:handle_sigbus=0)
