@@ -245,6 +245,13 @@ void GuestHostView::HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair
 	}
 }
 
+void GuestHostView::UpdateHoleFlagsLocked() {
+	m_has_holes.store(!m_holes.empty(), std::memory_order_release);
+	m_has_refreshable_holes.store(
+	    std::ranges::any_of(m_holes, [](const auto& entry) { return entry.second.deferred || entry.second.host != nullptr; }),
+	    std::memory_order_release);
+}
+
 void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
                                     uint64_t epoch) {
 	const auto stamp = [](Hole& into, const Hole& other) {
@@ -285,17 +292,14 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 		}
 		m_holes.emplace(guest, hole);
 	}
-	m_has_holes.store(!m_holes.empty(), std::memory_order_release);
-	m_has_refreshable_holes.store(
-	    std::ranges::any_of(m_holes, [](const auto& entry) { return entry.second.deferred || entry.second.host != nullptr; }),
-	    std::memory_order_release);
+	UpdateHoleFlagsLocked();
 	if (!holes.empty()) {
 		m_holes_version++;
 		m_generation.fetch_add(1, std::memory_order_release);
 	}
 }
 
-void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
+void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end, bool update_flags) {
 	auto at = m_holes.upper_bound(begin);
 	if (at != m_holes.begin() && std::prev(at)->second.end > begin) --at;
 	std::vector<std::pair<uint64_t, Hole>> kept;
@@ -322,10 +326,7 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 		at = m_holes.erase(at);
 	}
 	for (const auto& [guest, hole]: kept) m_holes.emplace(guest, hole);
-	m_has_holes.store(!m_holes.empty(), std::memory_order_release);
-	m_has_refreshable_holes.store(
-	    std::ranges::any_of(m_holes, [](const auto& entry) { return entry.second.deferred || entry.second.host != nullptr; }),
-	    std::memory_order_release);
+	if (update_flags) UpdateHoleFlagsLocked();
 	if (changed) {
 		m_holes_version++;
 		m_generation.fetch_add(1, std::memory_order_release);
@@ -764,7 +765,9 @@ bool GuestHostView::ImportWindowsDirect(uint8_t* host, uint64_t guest, uint64_t 
 
 void GuestHostView::ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
                                     std::vector<HoleRun>& holes,
-                                    LibKernel::Memory::PopulatedRunsCursor* cursor_cache) {
+                                    LibKernel::Memory::PopulatedRunsCursor* cursor_cache,
+                                    std::vector<std::pair<uint64_t, uint64_t>>* runs_scratch,
+                                    bool skip_share) {
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
 	if (ImportWindowsDirect(host, guest, bytes, made, holes)) return;
 #endif
@@ -773,7 +776,7 @@ void GuestHostView::ImportPopulated(uint8_t* host, uint64_t guest, uint64_t byte
 	const uint64_t total_bytes  = bytes;
 	uint64_t       shared_bytes = 0;
 	uint64_t       shared_runs  = 0;
-	if (!WindowsViewImports() && UsingSharedHostImports()) {
+	if (!skip_share && !WindowsViewImports() && UsingSharedHostImports()) {
 		std::lock_guard lock(m_hosted_mutex);
 		while (bytes != 0) {
 			const auto piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
@@ -799,7 +802,9 @@ void GuestHostView::ImportPopulated(uint8_t* host, uint64_t guest, uint64_t byte
 		}
 		return;
 	}
-	std::vector<std::pair<uint64_t, uint64_t>> runs;
+	std::vector<std::pair<uint64_t, uint64_t>> local_runs;
+	auto&                                      runs = runs_scratch != nullptr ? *runs_scratch : local_runs;
+	runs.clear();
 	const bool available = cursor_cache != nullptr
 	                           ? LibKernel::Memory::TryGetPopulatedRuns(host, bytes, JoinBytes, runs, *cursor_cache)
 	                           : LibKernel::Memory::TryGetPopulatedRuns(host, bytes, JoinBytes, runs);
@@ -958,7 +963,8 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 			}
 			stale.emplace_back(*at);
 		}
-		for (const auto& [from, to]: deferred) DropHolesLocked(from, to);
+		for (const auto& [from, to]: deferred) DropHolesLocked(from, to, false);
+		if (!deferred.empty()) UpdateHoleFlagsLocked();
 		holes_version_before = m_holes_version;
 		m_hole_checks.checked += stale.size();
 		if (counted && stale.empty()) {
@@ -974,16 +980,41 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 	if (counted) {
 		std::ranges::sort(stale, {}, [](const auto& entry) { return entry.second.host; });
 	}
-	LibKernel::Memory::PopulatedRunsCursor cursor_cache;
-	std::vector<Imported>                  made;
-	std::vector<HoleRun>                   holes;
-	std::vector<std::pair<uint64_t, Hole>> written;
-	std::vector<std::pair<uint64_t, Hole>> unchanged;
-	for (const auto& entry: stale) {
+	std::vector<uint8_t> skip_share;
+	if (counted && !WindowsViewImports() && UsingSharedHostImports()) {
+		skip_share.resize(stale.size(), 0);
+		std::lock_guard lock(m_hosted_mutex);
+		auto            it = m_shareable.begin();
+		for (std::size_t i = 0; i < stale.size(); ++i) {
+			const auto& [guest, hole] = stale[i];
+			const auto* host          = hole.host;
+			const auto  hole_end      = host + (hole.end - guest);
+			while (it != m_shareable.end() && it->first <= host) ++it;
+			bool overlaps = false;
+			if (it != m_shareable.begin()) {
+				const auto& prev_alloc = m_hosted.at(std::prev(it)->second).allocation;
+				overlaps               = host < prev_alloc.host + prev_alloc.bytes;
+			}
+			if (!overlaps && it != m_shareable.end()) overlaps = it->first < hole_end;
+			if (!overlaps) skip_share[i] = 1;
+		}
+	}
+	LibKernel::Memory::PopulatedRunsCursor     cursor_cache;
+	std::vector<std::pair<uint64_t, uint64_t>> runs_scratch;
+	std::vector<Imported>                      made;
+	std::vector<HoleRun>                       holes;
+	std::vector<std::pair<uint64_t, Hole>>     written;
+	std::vector<std::pair<uint64_t, Hole>>     unchanged;
+	bool                                       share_dirty = false;
+	for (std::size_t i = 0; i < stale.size(); ++i) {
+		const auto& entry         = stale[i];
 		const auto& [guest, hole] = entry;
 		const auto made_before    = made.size();
 		const auto holes_before   = holes.size();
-		ImportPopulated(hole.host, guest, hole.end - guest, made, holes, counted ? &cursor_cache : nullptr);
+		const bool can_skip_share = !share_dirty && !skip_share.empty() && skip_share[i] != 0;
+		ImportPopulated(hole.host, guest, hole.end - guest, made, holes, counted ? &cursor_cache : nullptr, &runs_scratch,
+		                can_skip_share);
+		if (made.size() != made_before) share_dirty = true;
 		if (made.size() == made_before && holes.size() == holes_before + 1 && holes.back().guest == guest && holes.back().end == hole.end) {
 			holes.pop_back();
 			unchanged.push_back(entry);
@@ -1001,7 +1032,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 				found->second.epoch         = epoch;
 			}
 		}
-		for (const auto& [guest, hole]: written) DropHolesLocked(guest, hole.end);
+		for (const auto& [guest, hole]: written) DropHolesLocked(guest, hole.end, false);
 		KeepHolesLocked(holes, guest_blocks, direct_blocks, epoch);
 		if (counted && written.empty() && made.empty() && m_holes_version == holes_version_before) {
 			m_quiet = {.begin   = vaddr,
@@ -1061,7 +1092,7 @@ void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
 	}
 	{
 		std::lock_guard lock(m_mutex);
-		for (const auto& [guest, hole]: claimed) DropHolesLocked(guest, hole.end);
+		for (const auto& [guest, hole]: claimed) DropHolesLocked(guest, hole.end, false);
 		KeepHolesLocked(holes, UINT64_MAX, UINT64_MAX, UINT64_MAX);
 		if (!made.empty()) {
 			for (const auto& item: made) m_arrival_ranges.Add(item.guest, item.bytes);

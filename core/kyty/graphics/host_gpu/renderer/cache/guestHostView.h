@@ -200,11 +200,14 @@ private:
 #endif
 	void               ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
 	                                   std::vector<HoleRun>& holes,
-	                                   LibKernel::Memory::PopulatedRunsCursor* cursor_cache = nullptr);
+	                                   LibKernel::Memory::PopulatedRunsCursor* cursor_cache = nullptr,
+	                                   std::vector<std::pair<uint64_t, uint64_t>>* runs_scratch = nullptr,
+	                                   bool skip_share = false);
 	void               ReportImportAudit(bool final = false);
+	void               UpdateHoleFlagsLocked();
 	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
 	                                   uint64_t epoch);
-	void               DropHolesLocked(uint64_t begin, uint64_t end);
+	void               DropHolesLocked(uint64_t begin, uint64_t end, bool update_flags = true);
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
 	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit);
 	[[nodiscard]] bool FitsHeap(uint32_t type, uint64_t bytes);
