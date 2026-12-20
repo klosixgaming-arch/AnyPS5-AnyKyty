@@ -410,7 +410,8 @@ void FrameRecorder::finish() {
         auto call = make(FrameCallKind::DisplayBuffer);
         call.address = address;
         call.values = {index++, buffer.pixelFormat, buffer.width, buffer.height, buffer.tilingMode,
-                       buffer.pitchInPixel, buffer.dccAddress, buffer.dccClearColor, buffer.alignment};
+                       buffer.pitchInPixel, buffer.dccAddress, buffer.dccClearColor, buffer.alignment,
+                       buffer.dccControl};
         write(std::move(call));
     }
     if (allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {

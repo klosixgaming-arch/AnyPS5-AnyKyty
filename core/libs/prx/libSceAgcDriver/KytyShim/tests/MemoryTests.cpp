@@ -1,7 +1,7 @@
 #include "kernel/memory.h"
 
-#include "MemoryShim.hpp"
-#include "PopulatedRuns.hpp"
+#include "../src/MemoryShim.hpp"
+#include "../src/PopulatedRuns.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"

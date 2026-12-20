@@ -1181,6 +1181,7 @@ FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& option
         buffer.dccAddress = call.values[6];
         buffer.dccClearColor = call.values[7];
         buffer.alignment = static_cast<std::uint32_t>(call.values[8]);
+        if (call.values.size() >= 10) buffer.dccControl = call.values[9];
         const auto chunk = std::find_if(reader.Chunks().begin(), reader.Chunks().end(), [&](const FrameMemoryChunk& candidate) { return candidate.kind == FrameMemoryKind::Reference && candidate.group == call.values[0]; });
         if (chunk == reader.Chunks().end()) {
             if (options.frames.empty()) continue;

@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define KYTY_DLL_ABI_VERSION 9u
+#define KYTY_DLL_ABI_VERSION 10u
 #define KYTY_DLL_CREATE_SYMBOL "KytyDllCreate"
 #define KYTY_DLL_FILE_NAME L"kyty_gpu.prx"
 
@@ -68,6 +68,7 @@ typedef struct KytyDllWindow {
     KytyDllPresentationIdle* idle;
     void (*pump_events)(void);
     bool (*recent_flip)(void);
+    uint64_t frame_number;
 } KytyDllWindow;
 
 typedef struct KytyDllAwaitedWait {

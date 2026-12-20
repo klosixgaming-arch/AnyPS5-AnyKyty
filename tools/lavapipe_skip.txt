@@ -71,3 +71,4 @@ kyty_shim_call_program_replay	same RenderContext/GuestMirror 64 GiB sparse buffe
 kyty_shim_known_pipeline_first_use	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback
 kyty_shim_graphics_pipeline_binaries	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_table_generic_specialization	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback
+kyty_shim_cp_targeted_waits	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback

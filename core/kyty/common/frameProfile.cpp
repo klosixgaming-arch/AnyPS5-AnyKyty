@@ -131,6 +131,7 @@ uint64_t SteadyNs() noexcept {
 }
 
 struct CpuClock {
+	mutable std::mutex mutex;
 #ifdef _WIN32
 	HANDLE handle = nullptr;
 #else
@@ -138,7 +139,18 @@ struct CpuClock {
 	bool      valid = false;
 #endif
 
+	~CpuClock() noexcept {
+#ifdef _WIN32
+		std::scoped_lock lock(mutex);
+		if (handle != nullptr) {
+			CloseHandle(handle);
+			handle = nullptr;
+		}
+#endif
+	}
+
 	void Bind() noexcept {
+		std::scoped_lock lock(mutex);
 #ifdef _WIN32
 		if (handle != nullptr) CloseHandle(handle);
 		handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
@@ -148,6 +160,7 @@ struct CpuClock {
 	}
 
 	bool Read(uint64_t& ns) const noexcept {
+		std::scoped_lock lock(mutex);
 #ifdef _WIN32
 		FILETIME created {}, exited {}, kernel {}, user {};
 		if (handle == nullptr || !GetThreadTimes(handle, &created, &exited, &kernel, &user)) return false;
@@ -199,9 +212,9 @@ struct ThreadState {
 	uint16_t              next_sibling[MaxNodes] {};
 	uint64_t              op_base[OpCounterCount] {};
 	TopOp                 top[TopOps] {};
-	uint32_t              top_count  = 0;
-	uint64_t              cpu_attach = 0;
-	uint64_t              attach_tsc = 0;
+	uint32_t              top_count = 0;
+	std::atomic<uint64_t> cpu_attach {0};
+	std::atomic<uint64_t> attach_tsc {0};
 	std::atomic<bool>     freed {false};
 	CpuClock              clock;
 };
@@ -334,10 +347,8 @@ void Settle(ThreadState& state, uint64_t now) noexcept {
 }
 
 void Retire(ThreadState* state) noexcept {
-#ifndef _WIN32
-	t_dead = true;
+	t_dead  = true;
 	t_state = nullptr;
-#endif
 	if (state == nullptr) return;
 	Settle(*state, Tsc());
 	ReadCpu(*state);
@@ -400,9 +411,10 @@ ThreadState* Attach() noexcept {
 	state.parent[0] = NoNode;
 	state.clock.Bind();
 	ReadCpu(state);
-	state.cpu_attach = state.cpu_ns.load(std::memory_order_relaxed);
-	state.attach_tsc = Tsc();
-	state.mark.store(state.attach_tsc, std::memory_order_relaxed);
+	const auto attach_tsc = Tsc();
+	state.cpu_attach.store(state.cpu_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	state.attach_tsc.store(attach_tsc, std::memory_order_relaxed);
+	state.mark.store(attach_tsc, std::memory_order_relaxed);
 	state.current.store(0, std::memory_order_relaxed);
 	state.nodes.store(1, std::memory_order_relaxed);
 	state.gen.fetch_add(1, std::memory_order_release);
@@ -472,8 +484,8 @@ void Capture(State& global, Snapshot& snapshot, uint64_t now, bool precise) noex
 		if (current < nodes) samples[current].self += out.since;
 		if (precise && !retired && PreciseKind(static_cast<ThreadKind>(out.kind))) ReadCpu(state);
 		out.cpu_ns     = state.cpu_ns.load(std::memory_order_relaxed);
-		out.cpu_attach = state.cpu_attach;
-		out.attach_tsc = state.attach_tsc;
+		out.cpu_attach = state.cpu_attach.load(std::memory_order_relaxed);
+		out.attach_tsc = state.attach_tsc.load(std::memory_order_relaxed);
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (state.gen.load(std::memory_order_relaxed) != gen) continue;
 		snapshot.samples += nodes;

@@ -790,7 +790,7 @@ if(NOT ANYPS5_KYTY_DLL)
         target_link_libraries(kyty_shim_shader_store_encode_tests PRIVATE Kyty::gpu libkernel libc)
     endif()
     add_test(NAME kyty_shim_shader_store_encode COMMAND "${CMAKE_COMMAND}"
-            "-DTEST_EXECUTABLE=$<TARGET_FILE:kyty_shim_shader_store_encode_tests>" -P "${CMAKE_CURRENT_SOURCE_DIR}/ShaderStoreEncode.cmake")
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/ShaderStoreEncode.cmake" "$<TARGET_FILE:kyty_shim_shader_store_encode_tests>")
     set_tests_properties(kyty_shim_shader_store_encode PROPERTIES TIMEOUT 20)
     if(NOT WIN32)
         add_test_executable(kyty_graphics_bench ${CMAKE_CURRENT_SOURCE_DIR}/../tools/GraphicsBench.cpp
