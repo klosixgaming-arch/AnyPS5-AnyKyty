@@ -44,8 +44,7 @@ static void CheckPendingExports(const std::filesystem::path& path) {
         {reinterpret_cast<int (APS5_VABI*)(void)>(&sceNgs2SystemQueryInfo), "sceNgs2SystemQueryInfo"},
         {reinterpret_cast<int (APS5_VABI*)(void)>(&sceNgs2SystemRunCommands), "sceNgs2SystemRunCommands"},
     };
-    const std::string pathUtf8 = path.string();
-    if (!ExportsResolveByName(pathUtf8.empty() ? nullptr : pathUtf8.c_str(), exports, "sceNgs2NotExported")) {
+    if (!ExportsResolveByName(path, exports, "sceNgs2NotExported")) {
         throw std::runtime_error("the pending libSceNgs2.native exports do not all resolve by name");
     }
 }
@@ -59,8 +58,7 @@ static void CheckCorePendingExports(const std::filesystem::path& path) {
         {reinterpret_cast<void (*)(void)>(&sceNgs2FftInit), "sceNgs2FftInit"},
         {reinterpret_cast<void (*)(void)>(&sceNgs2FftProcess), "sceNgs2FftProcess"},
     };
-    const std::string pathUtf8 = path.string();
-    if (!ExportsResolveByName(pathUtf8.empty() ? nullptr : pathUtf8.c_str(), exports, "sceNgs2NotExported")) {
+    if (!ExportsResolveByName(path, exports, "sceNgs2NotExported")) {
         throw std::runtime_error("the pending libSceNgs2 exports do not all resolve by name");
     }
 }

@@ -23,23 +23,26 @@ EventPropertyMutex& PublicEventPropertyMutex() {
 
 void EventPropertyMutex::lock() {
     mutex.lock();
-    if (++depth == 1) owner.store(std::this_thread::get_id(), std::memory_order_release);
+    if (depth == 0) owner.store(std::this_thread::get_id(), std::memory_order_release);
+    ++depth;
 }
 
 void EventPropertyMutex::unlock() {
-    if (--depth == 0) owner.store(std::thread::id{}, std::memory_order_release);
+    --depth;
+    if (depth == 0) owner.store(std::thread::id{}, std::memory_order_release);
     mutex.unlock();
 }
 
 bool EventPropertyMutex::try_lock() {
     if (!mutex.try_lock()) return false;
-    if (++depth == 1) owner.store(std::this_thread::get_id(), std::memory_order_release);
+    if (depth == 0) owner.store(std::this_thread::get_id(), std::memory_order_release);
+    ++depth;
     return true;
 }
 
 std::thread::id EventPropertyMutex::Owner() const {
-    const auto id = owner.load(std::memory_order_acquire);
-    return id == std::this_thread::get_id() ? id : std::thread::id{};
+    const auto current = std::this_thread::get_id();
+    return owner.load(std::memory_order_acquire) == current ? current : std::thread::id{};
 }
 
 std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot() {

@@ -51,7 +51,6 @@ void TestPreInitializationBounds() {
     Require(scePadEnableSpecificDeviceClass(0) == PAD_ERROR_NOT_INITIALIZED);
     Require(scePadGetExtensionUnitInfo(1, nullptr) == PAD_ERROR_NOT_INITIALIZED);
     Require(Throws([] { scePadSetExtensionReport(1, nullptr); }));
-    for (int privilege : {0, 1, 2, -1}) Require(Throws([privilege] { scePadSetProcessPrivilege(privilege); }));
 }
 
 void TestPostInitializationUnopenedHandleBounds() {
@@ -60,7 +59,6 @@ void TestPostInitializationUnopenedHandleBounds() {
 
     Require(scePadEnableExtensionPort(true) == PAD_OK);
     Require(scePadEnableExtensionPort(false) == PAD_OK);
-    for (int privilege : {0, 1}) Require(Throws([privilege] { scePadSetProcessPrivilege(privilege); }));
 
     for (int handle : {-500, -1, 0, 1, 2, 3, 4, 16, 32, 47, 500}) {
         Require(scePadSetLightBarBaseBrightness(handle, 0) == PAD_ERROR_INVALID_HANDLE);

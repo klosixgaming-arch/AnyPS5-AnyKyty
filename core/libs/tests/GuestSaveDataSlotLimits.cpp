@@ -44,7 +44,7 @@ bool ThrowsOnNonEmptyTitleId() {
     std::memcpy(dir.data, "titledir", sizeof("titledir"));
     mount.dir_name = &dir;
     mount.mount_mode = MountModeRdWr | MountModeCreate2;
-    char titleId[] = "TESTAPP01";
+    char titleId[] = "CUSA00001";
     mount.title_id = titleId;
     try {
         static_cast<void>(sceSaveDataMount(&mount, &result));

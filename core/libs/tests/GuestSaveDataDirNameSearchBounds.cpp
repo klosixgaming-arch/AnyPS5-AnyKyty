@@ -94,7 +94,7 @@ void TestSearchCriteriaValidation() {
     cond.dir_name = nullptr;
 
     SceSaveDataTitleId foreignTitle{};
-    std::memcpy(foreignTitle.data, "TEST99999", sizeof("TEST99999"));
+    std::memcpy(foreignTitle.data, "CUSA99999", sizeof("CUSA99999"));
     cond.title_id = &foreignTitle;
     Require(sceSaveDataDirNameSearch(&cond, &result) == SaveDataOk);
     Require(result.hit_num == 0u);
@@ -281,7 +281,7 @@ int main() {
     std::filesystem::create_directories("app0/sce_sys");
     {
         std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
-        param << "{\"titleId\":\"TEST00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
+        param << "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
     }
 
     TestPreInitializationAndNullBounds();

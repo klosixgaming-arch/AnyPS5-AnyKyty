@@ -224,7 +224,7 @@ void ExportFileWithContentIdList(std::int32_t expId) {
 
 int ExportFileWithTitleIdList(std::int32_t expId) {
     ContentExportParam param{};
-    return sceContentExportFromFileWithTitleIdList(expId, &param, "source", "thumb", "TEST00001", path, sizeof(path));
+    return sceContentExportFromFileWithTitleIdList(expId, &param, "source", "thumb", "CUSA00001", path, sizeof(path));
 }
 
 ContentExportParam ExportParam(const char* contentType) {
@@ -466,7 +466,7 @@ int main() {
     plainChunks = DataChunks{};
     Require(sceContentExportFromData(1, &png, 11, ProvideChunks, &plainChunks, afterDeep, sizeof(afterDeep)) == 0);
     Require(std::strcmp(afterDeep, outerPath) == 0);
-    Require(ExportTitleIds(9, &plain, "/x", "/y", "[\"TEST00002\"]") == InvalidContentType);
+    Require(ExportTitleIds(9, &plain, "/x", "/y", "[\"CUSA04934\"]") == InvalidContentType);
     Require(sceContentExportGetProgress(9) == 100);
     Require(ExportTitleIds(3, &plain, "/x", longestThumbnail.c_str(), longestList.c_str()) == InvalidContentType);
     Require(ExportTitleIds(2, &unterminated, "/x", "/y", nullptr) == InvalidContentType);
@@ -477,7 +477,7 @@ int main() {
     }
     const ContentExportParam mp4 = ExportParam("video/mp4");
     std::string manyIds = "[";
-    for (int index = 0; index < 1001; ++index) manyIds += index == 0 ? "\"TEST00002\"" : ",\"TEST00002\"";
+    for (int index = 0; index < 1001; ++index) manyIds += index == 0 ? "\"CUSA04934\"" : ",\"CUSA04934\"";
     manyIds += "]";
     Require(ExportTitleIds(9, &mp4, "/missing.mp4", "/thumb.jpg", nullptr) == NoFile);
     Require(sceContentExportGetProgress(9) == 100);
@@ -489,9 +489,9 @@ int main() {
     Require(ExportTitleIds(9, &mp4, "", "/sce_thumb.jpg", nullptr) == ReservedName);
     Require(ExportTitleIds(9, &mp4, "", "/thumb.jpg", "{}") == InvalidArgument);
     Require(ExportTitleIds(9, &mp4, "/clip.mp4", "/thumb.jpg", "{}") == InvalidArgument);
-    Require(ExportTitleIds(9, &mp4, "/clip.mp4", "/thumb.jpg", " \"TEST00002\" ") == InvalidArgument);
+    Require(ExportTitleIds(9, &mp4, "/clip.mp4", "/thumb.jpg", " \"CUSA04934\" ") == InvalidArgument);
     Require(ExportTitleIds(9, &mp4, "/clip.mp4", "/thumb.jpg", "[\"ABC\"]") == InvalidArgument);
-    Require(ExportTitleIds(9, &mp4, "/clip.mp4", "/thumb.jpg", "[\"TEST00002\", \"ABC\"]") == InvalidArgument);
+    Require(ExportTitleIds(9, &mp4, "/clip.mp4", "/thumb.jpg", "[\"CUSA04934\", \"ABC\"]") == InvalidArgument);
     Require(ExportTitleIds(9, &mp4, "/clip.mp4", "/thumb.jpg", manyIds.c_str()) == InvalidArgument);
     setSdk(0x05000000);
     Require(ExportTitleIds(9, &mp4, "/missing.mp4", "/missing.jpg", "{}") == InvalidArgument);

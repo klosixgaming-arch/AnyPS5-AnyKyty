@@ -570,10 +570,10 @@ void CheckTransferFillers() {
             && Throws([&] { sceUsbdSetIsoPacketLengths(other, 8); })
             && Throws([&] { sceUsbdGetIsoPacketBuffer(other, 0); });
     };
-    UsbdTransfer untracked{};
-    untracked.numIsoPackets = 1;
-    Require(refused(&untracked), "a transfer sceUsbdAllocTransfer did not return was accepted");
-    Require(untracked.deviceHandle == nullptr && untracked.buffer == nullptr && untracked.length == 0 && untracked.type == 0 && untracked.isoPacketDescriptors[0].length == 0,
+    UsbdTransfer stray{};
+    stray.numIsoPackets = 1;
+    Require(refused(&stray), "a transfer sceUsbdAllocTransfer did not return was accepted");
+    Require(stray.deviceHandle == nullptr && stray.buffer == nullptr && stray.length == 0 && stray.type == 0 && stray.isoPacketDescriptors[0].length == 0,
         "a transfer sceUsbdAllocTransfer did not return was written");
     auto* freed = sceUsbdAllocTransfer(1);
     Require(freed != nullptr, "transfer allocation failed");

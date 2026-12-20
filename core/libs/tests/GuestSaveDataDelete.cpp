@@ -91,7 +91,7 @@ void Write(const std::filesystem::path& path) {
 void WriteParamJson(const std::filesystem::path& work) {
     const auto paramPath = work / "app0" / "sce_sys" / "param.json";
     std::filesystem::create_directories(paramPath.parent_path());
-    std::ofstream(paramPath) << R"({"titleId":"TEST00000","localizedParameters":{"en-US":{"titleName":"SaveDataDeleteTest"}}})";
+    std::ofstream(paramPath) << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"SaveDataDeleteTest"}}})";
 }
 
 std::vector<char> Read(const std::filesystem::path& path) {
@@ -183,7 +183,7 @@ int main() {
         Check(Read(kept) == std::vector<char>(updatedPayload, updatedPayload + sizeof(updatedPayload)), "writes through /savedata0 remain attached to the save");
 
         SceSaveDataTitleId foreignMountedTitle{};
-        std::memcpy(foreignMountedTitle.data, "TEST99999", sizeof("TEST99999"));
+        std::memcpy(foreignMountedTitle.data, "CUSA99999", sizeof("CUSA99999"));
         SaveDataDelete foreignMountedDel{};
         foreignMountedDel.dir_name = &dirName;
         foreignMountedDel.title_id = &foreignMountedTitle;
@@ -210,7 +210,7 @@ int main() {
     Check(std::filesystem::exists(kept) && Read(kept) == keptBeforeTitleChecks, "unreadable title_id leaves _sd/kept/data.bin intact");
 
     SceSaveDataTitleId foreignTitle{};
-    std::memcpy(foreignTitle.data, "TEST99999", sizeof("TEST99999"));
+    std::memcpy(foreignTitle.data, "CUSA99999", sizeof("CUSA99999"));
     SaveDataDelete foreignDel{};
     foreignDel.dir_name = &dirName;
     foreignDel.title_id = &foreignTitle;
@@ -226,7 +226,7 @@ int main() {
     SceSaveDataDirName dedicatedDir{};
     std::memcpy(dedicatedDir.data, "running_title_save", sizeof("running_title_save"));
     SceSaveDataTitleId runningTitle{};
-    std::memcpy(runningTitle.data, "TEST00000", sizeof("TEST00000"));
+    std::memcpy(runningTitle.data, "PPSA00000", sizeof("PPSA00000"));
     SaveDataDelete matchingDel{};
     matchingDel.dir_name = &dedicatedDir;
     matchingDel.title_id = &runningTitle;
