@@ -2,10 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEULT_SRC_READERWRITERLOCK_HPP
 
 #include <cerrno>
-#include <shared_mutex>
 #include "prx/libSceUlt/SceUltTypes.hpp"
-
-std::shared_mutex& UltFinalizeMutex();
 
 struct UltRestoreErrno {
     int value = errno;
@@ -26,6 +23,7 @@ int WriteUltInfoWithTrailing(TInfo* info, const TInfo& localInfo, bool hasTraili
     }
     return ULT_OK;
 }
+
 UltThreadIdentity UltCurrentThreadIdentity_nid_no_patch();
 UltThreadIdentity UltCurrentOwnerIdentity_nid_no_patch();
 bool CurrentWaitRecord(UltWaitRecord& record, std::int32_t waitValue);

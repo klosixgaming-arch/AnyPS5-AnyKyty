@@ -1,5 +1,4 @@
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/GuestUuid.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cerrno>

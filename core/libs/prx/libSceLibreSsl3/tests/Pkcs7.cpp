@@ -86,6 +86,7 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
 }
 
 void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) {
+    // Growing from four to eight entries allocates a new array before freeing the old one.
     if (throwOnRecipientStackGrowth && !pointer && size == 8 * sizeof(char*)) {
         throwOnRecipientStackGrowth = false;
         throw std::runtime_error("injected recipient stack growth failure");

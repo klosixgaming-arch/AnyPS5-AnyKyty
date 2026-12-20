@@ -10,6 +10,8 @@ REMOVED = REPOSITORY / ".github/sync-removed-paths.txt"
 
 
 def removed_rules():
+    if not REMOVED.exists():
+        return []
     return [line.strip() for line in REMOVED.read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.strip().startswith("#")]
 

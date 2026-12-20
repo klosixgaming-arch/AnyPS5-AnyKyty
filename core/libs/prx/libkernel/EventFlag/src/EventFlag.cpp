@@ -5,11 +5,11 @@
 #include <atomic>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PrimedSharedMutex.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
-#include <array>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -17,8 +17,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
-#include <utility>
-#include <vector>
+#include <unordered_map>
 #include <cstdio>
 #include <cstdlib>
 
@@ -114,74 +113,38 @@ struct EventFlagHandle {
     bool opened = false;
 };
 
-constexpr std::size_t EventFlagShardCount = 64;
-
-struct alignas(64) EventFlagShard {
-    PrimedSharedMutex mutex;
-    std::vector<std::pair<KernelEventFlag, std::shared_ptr<EventFlagHandle>>> entries;
-};
-
-std::array<EventFlagShard, EventFlagShardCount> eventFlagShards;
-std::mutex sharedEventFlagMutex;
-std::vector<std::shared_ptr<KernelEventFlagPrivate>> sharedEventFlags;
-
-EventFlagShard& ShardFor(KernelEventFlag handle) {
-    const auto bits = reinterpret_cast<std::uintptr_t>(handle) >> 4;
-    const auto index = (bits * 11400714819323198485ull) >> 58;
-    return eventFlagShards[index];
-}
+PrimedSharedMutex eventFlagRegistryMutex;
+std::unordered_map<KernelEventFlag, std::shared_ptr<EventFlagHandle>> eventFlagRegistry;
 
 std::shared_ptr<EventFlagHandle> ResolveEventFlag(KernelEventFlag handle) {
     if (!handle) return {};
-    auto& shard = ShardFor(handle);
-    std::shared_lock lock(shard.mutex);
-    for (const auto& entry : shard.entries) {
-        if (entry.first == handle) return entry.second;
-    }
-    return {};
+    std::shared_lock lock(eventFlagRegistryMutex);
+    const auto it = eventFlagRegistry.find(handle);
+    return it == eventFlagRegistry.end() ? std::shared_ptr<EventFlagHandle>{} : it->second;
 }
 
 KernelEventFlag RegisterEventFlag(const std::shared_ptr<EventFlagHandle>& entry, KernelEventFlag* output) {
     const auto handle = reinterpret_cast<KernelEventFlag>(entry.get());
-    auto& shard = ShardFor(handle);
-    std::unique_lock lock(shard.mutex);
-    shard.entries.emplace_back(handle, entry);
+    eventFlagRegistry.emplace(handle, entry);
     if (!GuestCopyOut_nid_no_patch(output, &handle, sizeof(handle))) {
-        shard.entries.pop_back();
+        eventFlagRegistry.erase(handle);
         return nullptr;
     }
     return handle;
 }
 
 bool RetireEventFlag(KernelEventFlag handle, const std::shared_ptr<EventFlagHandle>& owner) {
-    auto& shard = ShardFor(handle);
-    std::unique_lock lock(shard.mutex);
-    for (std::size_t i = 0; i < shard.entries.size(); ++i) {
-        if (shard.entries[i].first == handle && shard.entries[i].second == owner) {
-            shard.entries[i] = std::move(shard.entries.back());
-            shard.entries.pop_back();
-            return true;
-        }
-    }
-    return false;
-}
-
-void RetireSharedEventFlag(const std::shared_ptr<KernelEventFlagPrivate>& flag) {
-    std::lock_guard lock(sharedEventFlagMutex);
-    for (std::size_t i = 0; i < sharedEventFlags.size();) {
-        if (sharedEventFlags[i] == flag) {
-            sharedEventFlags[i] = std::move(sharedEventFlags.back());
-            sharedEventFlags.pop_back();
-            continue;
-        }
-        ++i;
-    }
+    std::unique_lock lock(eventFlagRegistryMutex);
+    const auto it = eventFlagRegistry.find(handle);
+    if (it == eventFlagRegistry.end() || it->second != owner) return false;
+    eventFlagRegistry.erase(it);
+    return true;
 }
 
 }
 
 static bool TraceSync() {
-    static const bool enabled = std::getenv("APS5_TRACE_SYNC") != nullptr;
+    static const bool enabled = std::getenv("APS5_TRACE_SYNC") != nullptr && SyncTraceRingMode_nid_no_patch() == 0;
     return enabled;
 }
 
@@ -260,24 +223,15 @@ int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, ui
         flag->_multipleWaiters = (attr & EVF_ATTR_MULTI) != 0;
         flag->_shared = (attr & EVF_ATTR_SHARED) != 0;
         auto entry = std::make_shared<EventFlagHandle>(EventFlagHandle{flag, false});
+        std::unique_lock lock(eventFlagRegistryMutex);
         if (flag->_shared) {
-            std::lock_guard sharedLock(sharedEventFlagMutex);
-            for (std::size_t i = 0; i < sharedEventFlags.size();) {
-                auto& candidate = sharedEventFlags[i];
-                std::lock_guard flagLock(candidate->_mutex);
-                if (candidate->_deleted) {
-                    sharedEventFlags[i] = std::move(sharedEventFlags.back());
-                    sharedEventFlags.pop_back();
-                    continue;
-                }
-                if (candidate->_name == flag->_name) return SCE_KERNEL_ERROR_EPERM;
-                ++i;
+            for (const auto& [other, otherEntry] : eventFlagRegistry) {
+                if (otherEntry->opened || !otherEntry->flag->_shared) continue;
+                std::lock_guard flagLock(otherEntry->flag->_mutex);
+                if (!otherEntry->flag->_deleted && otherEntry->flag->_name == flag->_name) return SCE_KERNEL_ERROR_EPERM;
             }
-            handle = RegisterEventFlag(entry, ef);
-            if (handle) sharedEventFlags.push_back(flag);
-        } else {
-            handle = RegisterEventFlag(entry, ef);
         }
+        handle = RegisterEventFlag(entry, ef);
     } catch (const std::bad_alloc&) {
         return SCE_KERNEL_ERROR_ENOMEM;
     }
@@ -291,21 +245,14 @@ int APS5_VABI sceKernelOpenEventFlag(KernelEventFlag* ef, const char* name) {
     std::string nameCopy;
     if (const int error = CopyEventFlagName(name, nameCopy)) return error;
     try {
+        std::unique_lock lock(eventFlagRegistryMutex);
         std::shared_ptr<KernelEventFlagPrivate> target;
-        std::lock_guard sharedLock(sharedEventFlagMutex);
-        for (std::size_t i = 0; i < sharedEventFlags.size();) {
-            auto& candidate = sharedEventFlags[i];
-            std::lock_guard flagLock(candidate->_mutex);
-            if (candidate->_deleted) {
-                sharedEventFlags[i] = std::move(sharedEventFlags.back());
-                sharedEventFlags.pop_back();
-                continue;
-            }
-            if (candidate->_name == nameCopy) {
-                target = candidate;
-                break;
-            }
-            ++i;
+        for (const auto& [handle, entry] : eventFlagRegistry) {
+            if (entry->opened || !entry->flag->_shared) continue;
+            std::lock_guard flagLock(entry->flag->_mutex);
+            if (entry->flag->_deleted || entry->flag->_name != nameCopy) continue;
+            target = entry->flag;
+            break;
         }
         if (!target) return SCE_KERNEL_ERROR_ESRCH;
         if (!ef) return SCE_KERNEL_ERROR_EFAULT;
@@ -335,7 +282,6 @@ int APS5_VABI sceKernelDeleteEventFlag(KernelEventFlag ef) {
     while (flag->_waiterHead) flag->releaseWaiter(flag->_waiterHead, WaiterNode::Outcome::Deleted);
     flag->_changed.Wait(lock, [&] { return flag->_waiters == 0; });
     lock.unlock();
-    if (flag->_shared) RetireSharedEventFlag(entry->flag);
     RetireEventFlag(ef, entry);
     return SCE_OK;
 }

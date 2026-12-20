@@ -29,7 +29,6 @@
 #include <map>
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
-#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -60,6 +59,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (options.WindowsDiagnostics && options.Target != TargetSystem::Windows) throw Domain::RelinkerException("Windows diagnostics require the Windows target");
     if (options.LinuxFixedBase && options.Target != TargetSystem::Linux) throw Domain::RelinkerException("A fixed Linux base requires the Linux target");
     if (options.MacosFixedBase && options.Target != TargetSystem::MacOs) throw Domain::RelinkerException("A fixed macOS base requires the macOS target");
+    if (options.LinuxPageZeroAlias && options.Target != TargetSystem::Linux) throw Domain::RelinkerException("The page-zero alias requires the Linux target");
     const bool windows = options.Target == TargetSystem::Windows;
     const bool macos = options.Target == TargetSystem::MacOs;
     for (const auto& [copy, kept, match] : RemoveBackupCopies(input.Modules, options.FunctionSymbolRoots))
@@ -80,7 +80,8 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::vector<Codegen::TrampolineSite> trampolines;
     std::optional<std::vector<Domain::CodeRange>> dataTables;
     std::vector<Domain::CodeRange> tables;
-    if (options.ToIntel) {
+    std::vector<Domain::CodeRange> trailingData;
+    {
         Relinker::ElfReader reader(std::move(sourceBytes));
         const auto segments = reader.ReadProgramHeaders();
         std::vector<Relinker::UnusedNidFilter::StrictCodeRegion> functions;
@@ -97,14 +98,17 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             functions = Relinker::UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), segments, {}, {});
         }
         tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
-        dataTables = tables;
+        if (options.ToIntel) dataTables = tables;
+        trailingData = Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
         auto loweredData = tables;
-        for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
+        if (options.ToIntel)
+            for (const auto& range : trailingData) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;
         if (sceImage)
             for (const auto& function : functions)
                 if (function.End > function.Begin) unwindRanges.push_back({function.Begin, function.End});
-        auto converted = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos, options.ToRosettaReportHostFeatures)->Convert(reader.TakeBytes(), segments, loweredData, unwindRanges);
+        const auto loweringTarget = options.ToIntel ? Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx) : Codegen::Amd64OnlyTarget::FlushOnly;
+        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos, options.ToRosettaReportHostFeatures)->Convert(reader.TakeBytes(), segments, loweredData, unwindRanges);
         sourceBytes = std::move(converted.Bytes);
         trampolines = std::move(converted.Trampolines);
         GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.Reports = converted.Reports, .Trampolines = trampolines});
@@ -151,7 +155,9 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::size_t redZoneLeft = 0;
     if (options.FrameRedZone) {
         const auto headers = Relinker::ElfReader(sourceBytes).ReadProgramHeaders();
-        auto framing = Relinker::FrameRedZoneImage(sourceBytes, headers, result.DynamicSection.RelaData, trampolines, "Red-zone framing", [&](std::string_view text) { inputProgress.Message(text); });
+        auto framingData = tables;
+        for (const auto& range : trailingData) framingData.push_back(range);
+        auto framing = Relinker::FrameRedZoneImage(sourceBytes, headers, result.DynamicSection.RelaData, trampolines, "Red-zone framing", [&](std::string_view text) { inputProgress.Message(text); }, framingData);
         if (!framing.HasBounds) inputProgress.Message("Red-zone framing: the executable has no .eh_frame function bounds; all its functions come from splitting\n");
         redZoneRanges = Relinker::RedZoneRvaRanges(sourceBytes, headers, framing);
         redZoneLeft = framing.Skipped + framing.Unexamined;
@@ -205,7 +211,8 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             std::make_shared<Elfpatcher::SectionHeaderTableBuilder>(byteWriter),
             byteWriter,
             linuxBase,
-            options.TraceImports
+            options.TraceImports,
+            options.LinuxPageZeroAlias
         );
     }
 
@@ -234,6 +241,14 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (!windows) inputProgress.Report({Domain::ProgressStage::Image, Io::Utf8Path(input.InputPath), 1, 1});
     std::string diagnostics;
     if (windows) diagnostics = std::static_pointer_cast<Elfpatcher::Windows::WindowsPePatcher>(patcher)->GetDiagnostics();
+    if (options.Target == TargetSystem::Linux) {
+        const auto& names = std::static_pointer_cast<Elfpatcher::Linux::LinuxElfPatcher>(patcher)->ImportNames();
+        for (auto& entry : result.RegistryEntries) {
+            if (!entry.Library.empty() || entry.Nid.find('#') != std::string::npos) continue;
+            const auto name = names.find({entry.TargetOffset, entry.Nid});
+            if (name != names.end()) entry.LinuxLookup = name->second;
+        }
+    }
     inputProgress.Report({Domain::ProgressStage::Executable, Io::Utf8Path(input.InputPath), 1, 1});
     return {std::move(executableBytes), std::move(guestArtifacts), std::move(result), std::move(diagnostics), std::move(appliedPatches), linuxBase};
 } catch (Domain::RelinkerException& error) {

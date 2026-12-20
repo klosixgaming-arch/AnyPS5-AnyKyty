@@ -311,10 +311,11 @@ int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
-    void* current = handle ? __atomic_load_n(handle, __ATOMIC_ACQUIRE) : nullptr;
+    if (!handle) GuestFault_nid_no_patch(__func__);
+    void* current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
     if (current == &destroyedMutexMarker)
         return threadError;
-    if (handle && !current) {
+    if (!current) {
         const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
         if (slotWrite.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
             auto* created = new (std::nothrow) DinkumwareMutex();
@@ -1222,7 +1223,7 @@ int APS5_VABI _ZNSt8__sce_v228_Timespec64_diff_to_usecondsEPK8timespec_nid_postf
 
 void APS5_VABI _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(Xtime* now) {
     if (!now)
-        APS5_INVALID_ARG_EX;
+        GuestFault_nid_no_patch(__func__);
     const auto ticks = static_cast<std::uint64_t>(_Xtime_get_ticks_nid_postfix());
     Xtime value{};
     value.sec = static_cast<std::int64_t>(ticks / 1000000);
@@ -1232,7 +1233,7 @@ void APS5_VABI _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(Xtime*
 
 Xtime APS5_VABI _ZNSt8__sce_v222_Timespec64_diff_to_tsEPK8timespec_nid_postfix(const Xtime* target) {
     if (!target)
-        APS5_INVALID_ARG_EX;
+        GuestFault_nid_no_patch(__func__);
     constexpr std::uint64_t billion = nanosPerSecond;
     const auto ticks = static_cast<std::uint64_t>(_Xtime_get_ticks_nid_postfix());
     const std::uint64_t nowSeconds = ticks / 1000000;

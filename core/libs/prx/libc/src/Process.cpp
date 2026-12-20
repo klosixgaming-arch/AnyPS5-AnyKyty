@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include <csignal>
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <condition_variable>
 #include <exception>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -144,20 +146,44 @@ namespace {
 
 std::atomic<void (*)()> endFlush{nullptr};
 std::atomic<void (*)()> exitDrain{nullptr};
+#ifdef _WIN32
 void (*previousAbortHandler)(int) = SIG_DFL;
 
 void FlushOnAbort(int number) {
+    const int savedErrno = errno;
+    SyncTraceReportRing_nid_no_patch();
     LibcRunEndFlush_nid_no_patch();
+    errno = savedErrno;
     if (previousAbortHandler == SIG_IGN) return;
     if (previousAbortHandler != SIG_DFL && previousAbortHandler != SIG_ERR) {
         previousAbortHandler(number);
         return;
     }
-#ifndef _WIN32
-    std::signal(number, SIG_DFL);
-    std::raise(number);
-#endif
 }
+#else
+struct sigaction previousAbortAction{};
+
+void FlushOnAbort(int number, siginfo_t* info, void* context) {
+    const int savedErrno = errno;
+    SyncTraceReportRing_nid_no_patch();
+    LibcRunEndFlush_nid_no_patch();
+    errno = savedErrno;
+    if ((previousAbortAction.sa_flags & SA_SIGINFO) != 0) {
+        if (previousAbortAction.sa_sigaction != nullptr) previousAbortAction.sa_sigaction(number, info, context);
+        return;
+    }
+    if (previousAbortAction.sa_handler == SIG_IGN) return;
+    if (previousAbortAction.sa_handler != SIG_DFL && previousAbortAction.sa_handler != SIG_ERR) {
+        previousAbortAction.sa_handler(number);
+        return;
+    }
+    struct sigaction fallback{};
+    fallback.sa_handler = SIG_DFL;
+    sigemptyset(&fallback.sa_mask);
+    sigaction(number, &fallback, nullptr);
+    raise(number);
+}
+#endif
 
 }
 
@@ -166,7 +192,17 @@ extern "C" void LibcSetEndFlush_nid_no_patch(void (*flush)()) {
     void (*registered)() = nullptr;
     if (!endFlush.compare_exchange_strong(registered, flush) && registered != flush) throw std::runtime_error("libc: end flush already registered");
     static std::once_flag installed;
-    std::call_once(installed, [] { previousAbortHandler = std::signal(SIGABRT, FlushOnAbort); });
+    std::call_once(installed, [] {
+#ifdef _WIN32
+        previousAbortHandler = std::signal(SIGABRT, FlushOnAbort);
+#else
+        struct sigaction action{};
+        action.sa_sigaction = FlushOnAbort;
+        action.sa_flags = SA_SIGINFO;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGABRT, &action, &previousAbortAction);
+#endif
+    });
 }
 
 namespace {
@@ -283,7 +319,7 @@ void APS5_VABI exit_nid_postfix(int code) {
     LibcExit_nid_no_patch(status);
 }
 
-[[noreturn]] void abort_nid_postfix(
+[[noreturn]] void APS5_VABI abort_nid_postfix(
     uint64_t arg0, uint64_t arg1, uint64_t arg2,
     uint64_t arg3, uint64_t arg4, uint64_t arg5
 ) {
@@ -304,7 +340,7 @@ int* APS5_VABI __error_nid_postfix() {
     return &errno;
 }
 
-[[noreturn]] void __stack_chk_fail_nid_postfix() {
+[[noreturn]] void APS5_VABI __stack_chk_fail_nid_postfix() {
     std::abort();
 }
 
@@ -346,9 +382,19 @@ int APS5_VABI daemon_nid_postfix(int noChdir, int noClose) {
 
 #ifdef _WIN32
 namespace {
+struct OwnedProcessHandle {
+    HANDLE handle = nullptr;
+    explicit OwnedProcessHandle(HANDLE value) : handle(value) {}
+    ~OwnedProcessHandle() {
+        if (handle != nullptr && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+    OwnedProcessHandle(const OwnedProcessHandle&) = delete;
+    OwnedProcessHandle& operator=(const OwnedProcessHandle&) = delete;
+};
+
 struct ChildProcess {
     std::int32_t processId;
-    std::int64_t processHandle;
+    std::shared_ptr<OwnedProcessHandle> processHandle;
 };
 
 std::mutex childProcessMutex;
@@ -372,8 +418,9 @@ int ChildProcessWaitStatus(DWORD code) {
 }
 
 extern "C" void RegisterChildProcess_nid_no_patch(std::int32_t processId, std::int64_t processHandle) {
+    auto owned = std::make_shared<OwnedProcessHandle>(reinterpret_cast<HANDLE>(processHandle));
     std::lock_guard lock(childProcessMutex);
-    childProcesses.push_back({processId, processHandle});
+    childProcesses.push_back({processId, std::move(owned)});
 }
 
 extern "C" ChildProcessTimes GetReapedChildProcessTimes_nid_no_patch() {
@@ -396,7 +443,7 @@ extern "C" std::int64_t WaitChildProcess_nid_no_patch(std::int32_t processId, un
             for (std::size_t index = 0; index < childProcesses.size(); ++index) {
                 auto& child = childProcesses[index];
                 if (!matches(child)) continue;
-                const HANDLE handle = reinterpret_cast<HANDLE>(child.processHandle);
+                const HANDLE handle = child.processHandle->handle;
                 if (WaitForSingleObject(handle, 0) != WAIT_OBJECT_0) continue;
                 DWORD code = 0;
                 if (!GetExitCodeProcess(handle, &code)) {
@@ -419,7 +466,6 @@ extern "C" std::int64_t WaitChildProcess_nid_no_patch(std::int32_t processId, un
                     throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "wait4: GetProcessTimes failed");
                 }
                 encoded = ChildProcessWaitStatus(code);
-                CloseHandle(handle);
                 reaped = child.processId;
                 childProcesses.erase(childProcesses.begin() + static_cast<std::ptrdiff_t>(index));
                 break;
@@ -429,12 +475,14 @@ extern "C" std::int64_t WaitChildProcess_nid_no_patch(std::int32_t processId, un
             if (status != nullptr) *status = encoded;
             return reaped;
         }
+        std::vector<std::shared_ptr<OwnedProcessHandle>> held;
         std::vector<HANDLE> handles;
         {
             const std::lock_guard lock(childProcessMutex);
             for (const auto& child : childProcesses) {
                 if (!matches(child)) continue;
-                handles.push_back(reinterpret_cast<HANDLE>(child.processHandle));
+                held.push_back(child.processHandle);
+                handles.push_back(child.processHandle->handle);
             }
         }
         if (handles.empty()) return -2;

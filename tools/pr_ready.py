@@ -76,9 +76,9 @@ query($login: String!, $base: String!, $after: String, $size: Int!) {
 """ + PULL_FIELDS
 
 CLOSED_QUERY = """
-query($owner: String!, $name: String!, $label: String!, $after: String) {
+query($owner: String!, $name: String!, $label: String!, $base: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: [CLOSED, MERGED], labels: [$label], first: 100, after: $after) {
+    pullRequests(states: [CLOSED, MERGED], labels: [$label], baseRefName: $base, first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes { number }
     }
@@ -305,13 +305,13 @@ def fetch_author(repo, login, base="main"):
         after = pagination_cursor(connection, seen, "author pull request")
 
 
-def closed_with_label(repo):
+def closed_with_label(repo, base="main"):
     owner, name = repo.split("/", 1)
     closed, after = [], None
     seen = set()
     while True:
         args = ["api", "graphql", "-f", f"query={CLOSED_QUERY}", "-F", f"owner={owner}",
-                "-F", f"name={name}", "-f", f"label={QUEUE_LABEL}"]
+                "-F", f"name={name}", "-f", f"label={QUEUE_LABEL}", "-F", f"base={base}"]
         if after:
             args += ["-f", f"after={after}"]
         page = json.loads(pr_labels.gh(*args))
@@ -366,7 +366,7 @@ def main(argv=None):
             return 0
         prs = (fetch(repo) if args.base == "main" else fetch(repo, args.base)) if args.author is None else (
             fetch_author(repo, args.author) if args.base == "main" else fetch_author(repo, args.author, args.base))
-        closed = closed_with_label(repo) if args.author is None else []
+        closed = closed_with_label(repo, args.base) if args.author is None else []
     except subprocess.CalledProcessError as error:
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, KeyError, TypeError, RecursionError) as error:

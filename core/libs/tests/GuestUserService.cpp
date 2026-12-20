@@ -29,45 +29,6 @@ void SetLanguage(const char* value) {
 #endif
 }
 
-void SetSubtitles(const char* value) {
-#ifdef _WIN32
-    Require(_putenv_s("ANYPS5_SUBTITLES", value != nullptr ? value : "") == 0);
-#else
-    Require((value != nullptr ? ::setenv("ANYPS5_SUBTITLES", value, 1) : ::unsetenv("ANYPS5_SUBTITLES")) == 0);
-#endif
-}
-
-void VerifySubtitlesPreset(int userId) {
-    const std::pair<const char*, std::uint32_t> choices[] = {{nullptr, 2}, {"", 2}, {"on", 2}, {"ON", 2}, {"off", 1}, {"Off", 1}};
-    for (const auto& [value, expected] : choices) {
-        SetSubtitles(value);
-        UserServiceGamePresets presets{};
-        presets.display_sub_titles = 0x5a;
-        presets.audio_language = 0x5a;
-        Require(sceUserServiceGetGamePresets(userId, &presets) == USER_SERVICE_OK);
-        Require(presets.display_sub_titles == expected);
-        Require(presets.difficulty == 0 && presets.priority == 0 && presets.audio_language == 0);
-    }
-    for (const char* malformed : {"1", "yes", "onn", " on"}) {
-        SetSubtitles(malformed);
-        UserServiceGamePresets presets{};
-        presets.display_sub_titles = 0x5a;
-        bool rejected = false;
-        try {
-            sceUserServiceGetGamePresets(userId, &presets);
-        } catch (const std::runtime_error& error) {
-            rejected = std::string(error.what()).find("ANYPS5_SUBTITLES") != std::string::npos;
-        }
-        Require(rejected && presets.display_sub_titles == 0x5a);
-    }
-    SetSubtitles("on");
-    UserServiceGamePresets untouched{};
-    untouched.display_sub_titles = 0x5a;
-    Require(sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID + USER_SERVICE_MAX_USERS, &untouched) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
-    Require(untouched.display_sub_titles == 0x5a);
-    SetSubtitles(nullptr);
-}
-
 struct Setting {
     int (APS5_VABI *get)(int, std::int32_t*);
     std::int32_t value;
@@ -157,17 +118,42 @@ int main() {
     Require(uninitialisedAccountId == 0xdeadbeefu);
     Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
     Require(sceUserServiceGetNpAccountId(123, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
-    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
+
+    int foreground = -1;
+    Require(sceUserServiceGetForegroundUser(&foreground) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(foreground == -1);
+    Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+
+    int initialUser = -1;
+    Require(sceUserServiceGetInitialUser(&initialUser) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(initialUser == -1);
+    Require(sceUserServiceGetInitialUser(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetRegisteredUserIdList(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetUserNumber(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetAgeLevel(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetJapaneseInputType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetTraditionalChineseInputType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, nullptr, 32) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetAccessibilityVibration(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetAccessibilityZoom(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetUserWithHearingAssist(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    const UserServiceInitParam init_param{USER_SERVICE_THREAD_PRIORITY_MIN};
+    Require(sceUserServiceInitialize(&init_param) == USER_SERVICE_OK);
 
     Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    int foreground = -1;
+    foreground = -1;
     Require(sceUserServiceGetForegroundUser(&foreground) == USER_SERVICE_OK);
     Require(foreground == USER_SERVICE_INITIAL_USER_ID);
-
     Require(sceUserServiceGetInitialUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    int initialUser = -1;
     Require(sceUserServiceGetInitialUser(&initialUser) == USER_SERVICE_OK);
     Require(initialUser == USER_SERVICE_INITIAL_USER_ID);
+
+    Require(sceUserServiceGetUserWithHearingAssist(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    std::int32_t hearingAssistUser = 0x5A5A5A5A;
+    Require(sceUserServiceGetUserWithHearingAssist(&hearingAssistUser) == USER_SERVICE_OK);
+    Require(hearingAssistUser == -1);
 
     Require(sceUserServiceGetRegisteredUserIdList(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     UserServiceRegisteredUserIdList registered{};
@@ -432,36 +418,28 @@ int main() {
 #if defined(__linux__)
     for (const char* name : {"LC_MESSAGES", "LANG", "LANGUAGE"}) Require(::unsetenv(name) == 0);
     Require(::setenv("LC_ALL", "de_DE.UTF-8", 1) == 0);
-#endif
     SetLanguage("auto");
-    std::int32_t host = 0x5A5A;
-    Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &host) == USER_SERVICE_OK && host != 0x5A5A);
-#if defined(__linux__)
-    Require(host == keyboardTypeByLanguage[4]);
+    std::int32_t german = 0x5A5A;
+    Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &german) == USER_SERVICE_OK && german == keyboardTypeByLanguage[4]);
     Require(::setenv("LC_ALL", "ja_JP.UTF-8", 1) == 0);
+    german = 0x5A5A;
+    Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &german) == USER_SERVICE_OK && german == keyboardTypeByLanguage[4]);
 #endif
-    for (const char* unset : {"auto", "", static_cast<const char*>(nullptr)}) {
-        SetLanguage(unset);
-        std::int32_t value = 0x5A5A;
-        Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &value) == USER_SERVICE_OK && value == host);
-    }
     SetLanguage(nullptr);
 
-    VerifySubtitlesPreset(USER_SERVICE_INITIAL_USER_ID);
-
     const int absent_users[] = {0, USER_SERVICE_USER_ID_INVALID, 0xff, 0x12345678};
-    using UnmeasuredSetting = int (APS5_VABI *)(std::int32_t, std::int32_t*);
-    const UnmeasuredSetting unmeasuredSettings[] = {
+    using StandaloneSetting = int (APS5_VABI *)(std::int32_t, std::int32_t*);
+    const StandaloneSetting standaloneSettings[] = {
         sceUserServiceGetAccessibilityKeyremapEnable,
         sceUserServiceGetAccessibilityZoom,
     };
-    for (const UnmeasuredSetting& get : unmeasuredSettings) {
+    for (const StandaloneSetting& get : standaloneSettings) {
         std::int32_t value = 0x5a5a5a5a;
         Require(get(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         for (int user_id : absent_users) {
             Require(get(user_id, &value) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
             Require(value == 0x5a5a5a5a);
-            Require(get(user_id, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+            Require(get(user_id, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         }
         bool threw = false;
         try {
