@@ -2,8 +2,8 @@
 #include <codegen/x86/X64InstructionDecoder.hpp>
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
-#include <bit>
 #include <unordered_map>
+#include <queue>
 #include <cstring>
 #include <limits>
 
@@ -34,7 +34,7 @@ namespace {
 constexpr std::uint8_t Reached = 1;
 constexpr std::uint8_t Queued = 2;
 
-void walkGraph(std::span<const std::uint8_t> text, VirtualAddress textVaddr, VirtualAddress entryVaddr, const std::vector<VirtualAddress>& extraEntries, const IRelativeRelocationIndex& relativeRelocations, const std::vector<StrictDataRegion>* data, bool followCodeAddresses, std::vector<std::uint8_t>& state, const std::unordered_set<VirtualAddress>* outside, std::size_t reachedCount, std::vector<VirtualAddress>& added, const std::function<void(std::uint64_t)>& progress, const std::function<bool(VirtualAddress)>& isData, bool strictFallThrough = false, std::vector<std::uint64_t>* addedBits = nullptr, std::size_t* addedCount = nullptr) {
+void walkGraph(std::span<const std::uint8_t> text, VirtualAddress textVaddr, VirtualAddress entryVaddr, const std::vector<VirtualAddress>& extraEntries, const IRelativeRelocationIndex& relativeRelocations, const std::vector<StrictDataRegion>* data, bool followCodeAddresses, std::vector<std::uint8_t>& state, const std::unordered_set<VirtualAddress>* outside, std::size_t reachedCount, std::vector<VirtualAddress>& added, const std::function<void(std::uint64_t)>& progress, const std::function<bool(VirtualAddress)>& isData, bool strictFallThrough = false) {
     if (text.size() > std::numeric_limits<VirtualAddress>::max() - textVaddr)
         throw RelinkerException("Text section range exceeds the address space");
     std::size_t codeSize = text.size();
@@ -49,23 +49,20 @@ void walkGraph(std::span<const std::uint8_t> text, VirtualAddress textVaddr, Vir
                 if (state[offset] == Queued) state[offset] = 0;
         }
     } clearQueued{state, queued};
-    std::vector<VirtualAddress> worklist;
-    std::size_t worklistHead = 0;
+    std::queue<VirtualAddress> worklist;
     std::vector<VirtualAddress> addressTaken;
     bool speculative = false;
-    const bool hasIsData = static_cast<bool>(isData);
-    const bool hasProgress = static_cast<bool>(progress);
 
     auto enqueue = [&](VirtualAddress va) {
         const bool inText = va >= textVaddr && va - textVaddr < text.size();
         if (inText ? state[static_cast<std::size_t>(va - textVaddr)] == Reached : outside != nullptr && outside->count(va) > 0) return;
-        if (hasIsData && isData(va)) return;
+        if (isData && isData(va)) return;
         if (!inText) return;
         const auto offset = static_cast<std::size_t>(va - textVaddr);
         if (state[offset] == Queued) return;
         state[offset] = Queued;
         queued.push_back(offset);
-        worklist.push_back(va);
+        worklist.push(va);
     };
 
     auto zeroPaddingFollows = [&](VirtualAddress va) {
@@ -86,19 +83,18 @@ void walkGraph(std::span<const std::uint8_t> text, VirtualAddress textVaddr, Vir
     for (VirtualAddress va : extraEntries) enqueue(va);
     for (VirtualAddress va : relativeRelocations.Targets()) takeAddress(va);
 
-    while (worklistHead < worklist.size() || !speculative) {
-        if (worklistHead == worklist.size()) {
-            worklist.clear();
-            worklistHead = 0;
+    while (!worklist.empty() || !speculative) {
+        if (worklist.empty()) {
             speculative = true;
             for (VirtualAddress va : addressTaken) enqueue(va);
             continue;
         }
 
-        VirtualAddress va = worklist[worklistHead++];
+        VirtualAddress va = worklist.front();
+        worklist.pop();
         const VirtualAddress blockEntry = va;
 
-        while (va >= textVaddr && va - textVaddr < text.size() && (va == blockEntry || va - textVaddr < codeSize) && state[static_cast<std::size_t>(va - textVaddr)] != Reached && !(hasIsData && isData(va))) {
+        while (va >= textVaddr && va - textVaddr < text.size() && (va == blockEntry || va - textVaddr < codeSize) && state[static_cast<std::size_t>(va - textVaddr)] != Reached && !(isData && isData(va))) {
             std::size_t bufOff = static_cast<std::size_t>(va - textVaddr);
             std::size_t available = text.size() - bufOff;
             if (available == 0) throw RelinkerException("CFG: zero available bytes at target", va);
@@ -114,14 +110,9 @@ void walkGraph(std::span<const std::uint8_t> text, VirtualAddress textVaddr, Vir
                 info = decoder.DecodeInstruction(text.data() + bufOff, available);
             }
             state[bufOff] = Reached;
-            if (addedBits != nullptr) {
-                (*addedBits)[bufOff >> 6] |= std::uint64_t{1} << (bufOff & 63);
-                ++(*addedCount);
-            } else {
-                added.push_back(va);
-            }
+            added.push_back(va);
             ++reachedCount;
-            if (hasProgress && reachedCount % 4096 == 0) progress(reachedCount);
+            if (progress && reachedCount % 4096 == 0) progress(reachedCount);
 
             VirtualAddress nextVaddr = va + static_cast<VirtualAddress>(info.Length);
 
@@ -223,20 +214,35 @@ std::vector<VirtualAddress> ExtendControlFlowGraph(std::span<const std::uint8_t>
     if (text.size() > std::numeric_limits<VirtualAddress>::max() - textVaddr)
         throw RelinkerException("Text section range exceeds the address space");
     if (reached.size() != text.size()) throw RelinkerException("CFG: the reached map does not cover the text", textVaddr);
-    const std::size_t initialReached = progress ? static_cast<std::size_t>(std::count(reached.begin(), reached.end(), Reached)) : 0;
-    std::vector<std::uint64_t> addedBits((text.size() + 63) / 64, 0);
-    std::size_t addedCount = 0;
     std::vector<VirtualAddress> added;
-    walkGraph(text, textVaddr, entryVaddr, extraEntries, relativeRelocations, nullptr, followCodeAddresses, reached, nullptr, initialReached, added, progress, isData, strictFallThrough, &addedBits, &addedCount);
-    added.reserve(addedCount);
-    for (std::size_t wordIndex = 0; wordIndex < addedBits.size(); ++wordIndex) {
-        std::uint64_t word = addedBits[wordIndex];
-        const VirtualAddress base = textVaddr + static_cast<VirtualAddress>(wordIndex) * 64;
-        while (word != 0) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
-            added.push_back(base + bit);
-            word &= word - 1;
+    walkGraph(text, textVaddr, entryVaddr, extraEntries, relativeRelocations, nullptr, followCodeAddresses, reached, nullptr, static_cast<std::size_t>(std::count(reached.begin(), reached.end(), Reached)), added, progress, isData, strictFallThrough);
+
+    bool usedBitmap = false;
+    if (added.size() >= 1'000'000 && added.size() >= text.size() / 8) {
+        std::vector<bool> present(text.size());
+        usedBitmap = true;
+
+        for (const auto address : added) {
+            const auto offset = address - textVaddr;
+            if (offset >= present.size() || present[offset]) {
+                usedBitmap = false;
+                break;
+            }
+            present[offset] = true;
         }
+
+        if (usedBitmap) {
+            auto destination = added.begin();
+            for (std::size_t offset = 0; offset < present.size(); ++offset) {
+                if (present[offset]) {
+                    *destination++ = textVaddr + offset;
+                }
+            }
+        }
+    }
+
+    if (!usedBitmap) {
+        std::sort(added.begin(), added.end());
     }
     return added;
 }

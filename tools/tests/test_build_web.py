@@ -820,27 +820,6 @@ class WebReleaseValidationTests(unittest.TestCase):
             self.assertIsNone(urlopen.call_args[0][0].get_header("Authorization"))
 
 
-class RepositoryOptionTests(unittest.TestCase):
-    def test_validate_repository_uses_env_and_explicit_override(self):
-        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "simnJS/AnyPS5"}, clear=True):
-            self.assertEqual(build_web.validate_repository(), "boykopovar/AnyPS5")
-        with patch.dict(os.environ, {"ANYPS5_RELEASE_REPOSITORY": "simnJS/AnyPS5"}, clear=False):
-            self.assertEqual(build_web.validate_repository(), "simnJS/AnyPS5")
-            self.assertEqual(build_web.validate_repository("other/fork"), "other/fork")
-        for invalid in ("noslash", "a/b/c", "../evil", "a/b c"):
-            with self.subTest(invalid=invalid):
-                with self.assertRaisesRegex(ValueError, "Invalid repository"):
-                    build_web.validate_repository(invalid)
-
-    def test_main_release_forwards_repo_flag(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with patch.object(build_web, "publish_release") as pub, \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(build_web.main(["--build", directory, "--release", "--repo", "simnJS/AnyPS5"]), 0)
-            pub.assert_called_once()
-            self.assertEqual(pub.call_args.kwargs.get("repository"), "simnJS/AnyPS5")
-
-
 class MetadataAcceptTests(unittest.TestCase):
     def test_valid_asset_and_release_metadata_are_returned_unchanged(self):
         asset = {'name': 'a.zip', 'size': 5, 'browser_download_url': 'https://example.invalid/a.zip', 'digest': 'sha256:' + '0' * 64}

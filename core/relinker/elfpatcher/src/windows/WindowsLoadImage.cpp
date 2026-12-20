@@ -2,7 +2,6 @@
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <limits>
-#include <type_traits>
 
 namespace Elfpatcher::Windows {
 
@@ -166,21 +165,12 @@ void WindowsLoadImage::RequireWritable(const std::uint64_t address, const std::u
     }
 }
 
-namespace {
-
-template <typename BlockVec>
-std::vector<PeSection> extractSections(const std::vector<std::uint32_t>& pageFlags, BlockVec& blocks, const bool consume) {
+std::vector<PeSection> WindowsLoadImage::BuildSections() const {
     std::vector<PeSection> sections;
     auto block = blocks.begin();
     for (std::size_t first = 0; first < pageFlags.size();) {
-        while (block != blocks.end() && block->Offset + block->Bytes.size() <= first * SectionAlignment) {
-            if constexpr (!std::is_const_v<BlockVec>) {
-                if (consume) {
-                    std::vector<std::uint8_t>{}.swap(block->Bytes);
-                }
-            }
+        while (block != blocks.end() && block->Offset + block->Bytes.size() <= first * SectionAlignment)
             ++block;
-        }
         const auto backed = block != blocks.end() && block->Offset <= first * SectionAlignment;
         const auto dataEnd = backed ? static_cast<std::size_t>((block->Offset + block->Bytes.size()) / SectionAlignment) : first;
         const auto following = backed ? std::next(block) : block;
@@ -191,39 +181,12 @@ std::vector<PeSection> extractSections(const std::vector<std::uint32_t>& pageFla
         const auto characteristics = pageFlags[first] | ((pageFlags[first] & SectionExecute) != 0 ? 0x20u : 0x40u);
         PeSection section{".elf" + std::to_string(sections.size()), CheckedRva(LoadRva + first * SectionAlignment), characteristics, {}, CheckedRva((last - first) * SectionAlignment)};
         if (backed) {
-            const auto startOffset = first * SectionAlignment - block->Offset;
-            const auto byteCount = (std::min(last, dataEnd) - first) * SectionAlignment;
-            if constexpr (!std::is_const_v<BlockVec>) {
-                if (consume && startOffset == 0 && byteCount == block->Bytes.size()) {
-                    section.Data = std::move(block->Bytes);
-                } else {
-                    const auto begin = block->Bytes.begin() + static_cast<std::ptrdiff_t>(startOffset);
-                    section.Data.assign(begin, begin + static_cast<std::ptrdiff_t>(byteCount));
-                    if (consume && last >= dataEnd) {
-                        std::vector<std::uint8_t>{}.swap(block->Bytes);
-                    }
-                }
-            } else {
-                const auto begin = block->Bytes.begin() + static_cast<std::ptrdiff_t>(startOffset);
-                section.Data.assign(begin, begin + static_cast<std::ptrdiff_t>(byteCount));
-            }
+            const auto begin = block->Bytes.begin() + static_cast<std::ptrdiff_t>(first * SectionAlignment - block->Offset);
+            section.Data.assign(begin, begin + static_cast<std::ptrdiff_t>((std::min(last, dataEnd) - first) * SectionAlignment));
         }
         sections.push_back(std::move(section));
         first = last;
     }
-    return sections;
-}
-
-}
-
-std::vector<PeSection> WindowsLoadImage::BuildSections() const {
-    return extractSections(pageFlags, blocks, false);
-}
-
-std::vector<PeSection> WindowsLoadImage::TakeSections() {
-    auto sections = extractSections(pageFlags, blocks, true);
-    blocks.clear();
-    blocks.shrink_to_fit();
     return sections;
 }
 }

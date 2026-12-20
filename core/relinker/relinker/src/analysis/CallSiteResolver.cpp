@@ -97,7 +97,11 @@ void CallSiteResolver::ensureIndex(const std::vector<std::uint8_t>& textSection,
     auto scanner = Codegen::MakeInstructionScanner({}, unwindRanges);
     _cachedTextPtr = nullptr;
     _cachedTargetToInstr.clear();
-    _cachedTargetToInstr.reserve(std::min<std::size_t>(textSection.size() / 64, 65536));
+    const auto candidateCount = std::count_if(textSection.begin(), textSection.end(), [](std::uint8_t b) {
+        return b == OneByteGrp5Rm || b == OneByteModRmRangeJMax;
+    });
+    constexpr std::size_t MinRipRelativeInstructionBytes = 6;
+    _cachedTargetToInstr.reserve(std::min(static_cast<std::size_t>(candidateCount), textSection.size() / MinRipRelativeInstructionBytes));
     scanner->VisitCodeSection(textSection, 0, textSection.size(), [&](const Codegen::InstructionMatch& m) {
         const auto operand = relativeOperand(textSection, m);
         if (!operand || operand->DisplacementOffset + 4 > textSection.size()) return;
