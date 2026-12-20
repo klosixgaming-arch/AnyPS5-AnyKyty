@@ -242,8 +242,9 @@ void CheckBudgetPlanner() {
 void CheckHighSlotAddressing(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	Access::ClearMemoryOverride(graphics);
 	Access::SetCapacityCap(graphics, 0u);
-	RenderContext renderer(graphics);
-	auto&         heap = renderer.GetImageHeap();
+	auto          renderer_owner = std::make_unique<RenderContext>(graphics);
+	auto&         renderer       = *renderer_owner;
+	auto&         heap           = renderer.GetImageHeap();
 	const auto    cap  = heap.Capacity();
 	std::printf("%s: hardware effective_capacity=%u target=%u buckets=%u est_bytes=%llu\n", g_name, cap,
 	            heap.GetBudget().target_capacity, heap.GetBudget().directory_buckets,
@@ -258,7 +259,8 @@ void CheckHighSlotAddressing(GraphicContext& graphics, uint64_t address, uint64_
 	      "memory budget, with twice as many directory buckets");
 
 	renderer.MapMemory(address, bytes);
-	CommandProcessor processor(renderer, 0);
+	auto  processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
+	auto& processor       = *processor_owner;
 	processor.Reset();
 	auto& scheduler = renderer.GetCommandScheduler();
 	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
@@ -307,13 +309,15 @@ void CheckBudgetFallbackAndPressureEviction(GraphicContext& graphics, uint64_t a
 	Access::OverrideMemory(graphics, 128ull * MiB, 0u);
 	Access::SetCapacityCap(graphics, IR::MinImageHeapCapacity);
 	{
-		RenderContext renderer(graphics);
-		auto&         heap = renderer.GetImageHeap();
+		auto          renderer_owner = std::make_unique<RenderContext>(graphics);
+		auto&         renderer       = *renderer_owner;
+		auto&         heap           = renderer.GetImageHeap();
 		Check(heap.Capacity() == IR::MinImageHeapCapacity && graphics.image_heap_capacity == IR::MinImageHeapCapacity,
 		      "a capacity cap of 4096 gives a heap of 4096 whatever the memory budget in use");
 
 		renderer.MapMemory(address, bytes);
-		CommandProcessor processor(renderer, 0);
+		auto  processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
+		auto& processor       = *processor_owner;
 		processor.Reset();
 		auto& scheduler = renderer.GetCommandScheduler();
 		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
@@ -421,10 +425,12 @@ void CheckLifetimeSynchronizationAndOutOfOrder(GraphicContext& graphics, uint64_
 	Access::OverrideMemory(graphics, 128ull * MiB, 0u);
 	Access::SetCapacityCap(graphics, 0u);
 	{
-		RenderContext renderer(graphics);
-		auto&         heap = renderer.GetImageHeap();
+		auto          renderer_owner = std::make_unique<RenderContext>(graphics);
+		auto&         renderer       = *renderer_owner;
+		auto&         heap           = renderer.GetImageHeap();
 		renderer.MapMemory(address, bytes);
-		CommandProcessor processor(renderer, 0);
+		auto  processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
+		auto& processor       = *processor_owner;
 		processor.Reset();
 		auto& scheduler = renderer.GetCommandScheduler();
 		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
@@ -503,8 +509,9 @@ void CheckForcedOomFallbackAndAdversarialSweep(GraphicContext& graphics, uint64_
 	graphics.image_heap_descriptor_indexing = true;
 
 	{
-		RenderContext renderer(graphics);
-		const auto    saved_layout   = graphics.image_heap_layout;
+		auto       renderer_owner = std::make_unique<RenderContext>(graphics);
+		auto&      renderer       = *renderer_owner;
+		const auto saved_layout   = graphics.image_heap_layout;
 		const auto    saved_capacity = graphics.image_heap_capacity;
 
 		for (const auto stage: {Access::FailureStage::Layout, Access::FailureStage::Pool, Access::FailureStage::Set}) {
@@ -541,9 +548,10 @@ void CheckForcedOomFallbackAndAdversarialSweep(GraphicContext& graphics, uint64_
 	Access::OverrideMemory(graphics, 128ull << 20u, 0u);
 	Access::SetCapacityCap(graphics, 4096u);
 	{
-		RenderContext renderer(graphics);
-		auto&         heap      = renderer.GetImageHeap();
-		auto&         scheduler = renderer.GetCommandScheduler();
+		auto  renderer_owner = std::make_unique<RenderContext>(graphics);
+		auto& renderer       = *renderer_owner;
+		auto& heap           = renderer.GetImageHeap();
+		auto& scheduler      = renderer.GetCommandScheduler();
 		HW::Context    registers {};
 		HW::UserConfig user_config {};
 		HW::Shader     shader {};
@@ -628,8 +636,10 @@ void CheckSentinelNullAndReadsInit(GraphicContext& graphics, uint64_t address, u
 	};
 
 	{
-		RenderContext    renderer(graphics);
-		CommandProcessor processor(renderer, 0);
+		auto  renderer_owner  = std::make_unique<RenderContext>(graphics);
+		auto& renderer        = *renderer_owner;
+		auto  processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
+		auto& processor       = *processor_owner;
 		processor.Reset();
 		auto& scheduler = renderer.GetCommandScheduler();
 		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
@@ -721,8 +731,10 @@ void CheckSentinelNullAndReadsInit(GraphicContext& graphics, uint64_t address, u
 	}
 
 	{
-		RenderContext    renderer(graphics);
-		CommandProcessor processor(renderer, 0);
+		auto  renderer_owner  = std::make_unique<RenderContext>(graphics);
+		auto& renderer        = *renderer_owner;
+		auto  processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
+		auto& processor       = *processor_owner;
 		processor.Reset();
 		auto& scheduler = renderer.GetCommandScheduler();
 		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
@@ -739,8 +751,10 @@ void CheckSentinelNullAndReadsInit(GraphicContext& graphics, uint64_t address, u
 	}
 
 	{
-		RenderContext    renderer(graphics);
-		CommandProcessor processor(renderer, 0);
+		auto  renderer_owner  = std::make_unique<RenderContext>(graphics);
+		auto& renderer        = *renderer_owner;
+		auto  processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
+		auto& processor       = *processor_owner;
 		processor.Reset();
 		auto& scheduler = renderer.GetCommandScheduler();
 		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
