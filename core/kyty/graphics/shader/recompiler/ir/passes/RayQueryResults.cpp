@@ -819,7 +819,6 @@ public:
 			}
 		}
 		for (size_t bidx = 0; bidx < program.blocks.size(); ++bidx) {
-			if (bidx >= m_first && bidx <= m_last) continue;
 			const auto& cb = m_blocks[bidx];
 			for (uint32_t slot = cb.slot_begin; slot < cb.slot_end; ++slot) {
 				const auto& inst = *m_insts[slot];
