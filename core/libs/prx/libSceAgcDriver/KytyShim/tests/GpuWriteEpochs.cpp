@@ -173,6 +173,17 @@ int main() {
 	GlobalNonGuestAndEdges();
 	ForEachWriteSinceChecks();
 	SuperChunkColdSkipAndEdges();
+	{
+		constexpr size_t FullRegions = 4'194'304;
+		constexpr uint64_t RegionSize = 4ull << 20u;
+		GpuWriteEpochTracker full(FullRegions, RegionSize);
+		const uint64_t epoch0 = full.Generation();
+		full.NoteWrite(16ull * RegionSize + 0x100, 0x80);
+		Check(full.UnwrittenSince(epoch0, 32ull * RegionSize, 0x1000),
+		      "sparse full-range tracker resolves untouched regions cleanly");
+		Check(!full.UnwrittenSince(epoch0, 16ull * RegionSize, 0x1000),
+		      "sparse full-range tracker detects dirty region");
+	}
 	if (g_failures != 0) {
 		return 1;
 	}

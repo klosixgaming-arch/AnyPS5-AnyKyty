@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_GPUWRITEEPOCHS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_GPUWRITEEPOCHS_H_
 
+#include "graphics/host_gpu/sparseArray.h"
+
 #include <algorithm>
 #include <bit>
 #include <cstddef>
@@ -25,8 +27,8 @@ public:
 	      m_region_shift(m_region_pow2 ? static_cast<unsigned>(std::countr_zero(region_size)) : 0u),
 	      m_journal_mask(journal_capacity - 1),
 	      m_chunk_count(region_count == 0 ? 0 : ((region_count - 1) >> ChunkShift) + 1),
-	      m_region_epochs(std::make_unique<uint64_t[]>(region_count)),
-	      m_chunk_epochs(std::make_unique<uint64_t[]>(m_chunk_count)),
+	      m_region_epochs(region_count),
+	      m_chunk_epochs(m_chunk_count),
 	      m_journal(journal_capacity) {
 		if (region_size == 0 || journal_capacity == 0 || !std::has_single_bit(journal_capacity)) {
 			std::abort();
@@ -65,12 +67,12 @@ public:
 		const uint64_t gen              = ++m_generation;
 		m_journal[gen & m_journal_mask] = {.generation = gen, .begin = vaddr, .end = end, .global = false};
 		for (uint64_t r = first; r <= last; ++r) {
-			m_region_epochs[r] = gen;
+			m_region_epochs.Store(r, gen);
 		}
 		const uint64_t first_chunk = first >> ChunkShift;
 		const uint64_t last_chunk  = last >> ChunkShift;
 		for (uint64_t c = first_chunk; c <= last_chunk; ++c) {
-			m_chunk_epochs[c] = gen;
+			m_chunk_epochs.Store(c, gen);
 		}
 	}
 
@@ -91,12 +93,12 @@ public:
 		bool region_dirty = false;
 		if (first == last) {
 			const uint64_t c = first >> ChunkShift;
-			region_dirty     = m_chunk_epochs[c] > epoch && m_region_epochs[first] > epoch;
+			region_dirty     = m_chunk_epochs.Load(c) > epoch && m_region_epochs.Load(first) > epoch;
 		} else {
 			const uint64_t first_chunk = first >> ChunkShift;
 			const uint64_t last_chunk  = last >> ChunkShift;
 			for (uint64_t c = first_chunk; c <= last_chunk; ++c) {
-				if (m_chunk_epochs[c] <= epoch) {
+				if (m_chunk_epochs.Load(c) <= epoch) {
 					continue;
 				}
 				const uint64_t chunk_begin = c << ChunkShift;
@@ -109,7 +111,7 @@ public:
 				const uint64_t scan_begin = std::max(first, chunk_begin);
 				const uint64_t scan_end   = std::min(last, chunk_end);
 				for (uint64_t r = scan_begin; r <= scan_end; ++r) {
-					if (m_region_epochs[r] > epoch) {
+					if (m_region_epochs.Load(r) > epoch) {
 						region_dirty = true;
 						break;
 					}
@@ -171,13 +173,13 @@ private:
 
 	size_t                      m_region_count = 0;
 	uint64_t                    m_region_size  = 0;
-	bool                        m_region_pow2  = false;
-	unsigned                    m_region_shift = 0;
-	size_t                      m_journal_mask = 0;
-	size_t                      m_chunk_count  = 0;
-	std::unique_ptr<uint64_t[]> m_region_epochs;
-	std::unique_ptr<uint64_t[]> m_chunk_epochs;
-	std::vector<Record>         m_journal;
+	bool                         m_region_pow2  = false;
+	unsigned                     m_region_shift = 0;
+	size_t                       m_journal_mask = 0;
+	size_t                       m_chunk_count  = 0;
+	SparseDynamicArray<uint64_t> m_region_epochs;
+	SparseDynamicArray<uint64_t> m_chunk_epochs;
+	std::vector<Record>          m_journal;
 	uint64_t                    m_generation   = 0;
 	uint64_t                    m_global_epoch = 0;
 };

@@ -505,11 +505,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_null_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, 16),
       m_memory_tracker(page_manager),
-      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 256 * MiB, MemoryTelemetry::Kind::Staging),
+      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 64 * MiB, MemoryTelemetry::Kind::Staging),
       m_stream_buffer(graphics, scheduler,
                       graphics.IsLowVramDiscreteGpu() ? MemoryUsage::Upload : MemoryUsage::Stream, 16 * MiB,
                       graphics.IsLowVramDiscreteGpu() ? MemoryTelemetry::Kind::Stream : MemoryTelemetry::Kind::Buffer),
-      m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
+      m_download_buffer(graphics, scheduler, MemoryUsage::Download, 16 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 32 * MiB),
       m_texture_cache(texture_cache) {
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
@@ -2789,16 +2789,14 @@ void BufferCache::NoteStreamCopy(uint64_t vaddr, uint64_t size, uint64_t offset)
 
 StreamBuffer& BufferCache::GetTableUploadBuffer() {
 	if (!m_table_upload) {
-		m_table_upload = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, 32 * MiB, MemoryTelemetry::Kind::Upload);
+		m_table_upload = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, 8 * MiB, MemoryTelemetry::Kind::Upload);
 	}
 	return *m_table_upload;
 }
 
 vk::DeviceAddress BufferCache::TableUpload(const void* data, uint64_t size) {
-	if (!m_table_upload) {
-		m_table_upload = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, 32 * MiB, MemoryTelemetry::Kind::Upload);
-	}
-	return m_table_upload->BufferDeviceAddress() + m_table_upload->Copy(data, size, 16);
+	auto& upload = GetTableUploadBuffer();
+	return upload.BufferDeviceAddress() + upload.Copy(data, size, 16);
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::UploadHeapData(
@@ -5282,7 +5280,7 @@ void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction)
 	const auto epoch = m_registration_epoch.load(std::memory_order_relaxed) + 1;
 	for (const auto& [begin, end]: runs) {
 		for (auto region = begin / TRACKER_REGION_SIZE; region * TRACKER_REGION_SIZE < end; ++region) {
-			m_region_registrations[region].store(epoch, std::memory_order_release);
+			m_region_registrations.Store(region, epoch, std::memory_order_release);
 		}
 	}
 	m_registration_epoch.store(epoch, std::memory_order_release);
