@@ -352,20 +352,23 @@ bool GuestHostView::UsingSharedHostImports() const noexcept {
 #endif
 }
 
-uint64_t GuestHostView::ShareLocked(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import) {
+uint64_t GuestHostView::ShareLocked(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import,
+                                    bool require_full) {
 	const auto next = m_shareable.upper_bound(host);
 	if (next != m_shareable.begin()) {
 		auto&       hosted     = m_hosted.at(std::prev(next)->second);
 		const auto& allocation = hosted.allocation;
 		if (host < allocation.host + allocation.bytes) {
 			const auto offset = static_cast<uint64_t>(host - allocation.host);
-			import.buffer     = allocation.buffer;
-			import.memory     = allocation.memory;
-			import.address    = allocation.address + offset;
-			import.offset     = offset;
-			import.guest      = guest;
-			import.host       = host;
-			import.bytes      = std::min(bytes, allocation.bytes - offset);
+			const auto shared = std::min(bytes, allocation.bytes - offset);
+			if (require_full && shared < bytes) return 0;
+			import.buffer  = allocation.buffer;
+			import.memory  = allocation.memory;
+			import.address = allocation.address + offset;
+			import.offset  = offset;
+			import.guest   = guest;
+			import.host    = host;
+			import.bytes   = shared;
 			hosted.users++;
 			return import.bytes;
 		}
@@ -389,7 +392,7 @@ void GuestHostView::Seal(const Imported& import) {
 
 bool GuestHostView::Unshare(Imported& import) {
 	if (!import.memory) return true;
-	if (WindowsViewImports()) Seal(import);
+	Seal(import);
 	std::lock_guard lock(m_hosted_mutex);
 	const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
 	if (found == m_hosted.end()) return true;
@@ -598,11 +601,8 @@ bool GuestHostView::ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t byt
 	auto win_end   = std::min(sub_end, win_begin + PieceBytes);
 	{
 		std::lock_guard lock(m_hosted_mutex);
-		const uint64_t  hit = ShareLocked(host, guest, bytes, import);
-		if (import.memory) {
-			if (hit == bytes) return true;
-			import = {};
-		}
+		const uint64_t  hit = ShareLocked(host, guest, bytes, import, true);
+		if (import.memory && hit == bytes) return true;
 		const auto next = m_shareable.upper_bound(host);
 		if (next != m_shareable.end()) {
 			win_end = std::min(win_end, Common::AlignDown(reinterpret_cast<uintptr_t>(next->first), step));
@@ -630,11 +630,10 @@ bool GuestHostView::ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t byt
 	bool conflict = false;
 	{
 		std::lock_guard lock(m_hosted_mutex);
-		const uint64_t  hit = ShareLocked(host, guest, bytes, import);
+		const uint64_t  hit = ShareLocked(host, guest, bytes, import, true);
 		if (import.memory && hit == bytes) {
 			conflict = true;
 		} else {
-			import = {};
 			const auto next = m_shareable.upper_bound(slab.host);
 			const bool overlaps_next =
 			    next != m_shareable.end() && reinterpret_cast<uintptr_t>(next->first) < aligned_end;
@@ -1189,7 +1188,7 @@ void GuestHostView::Publish() {
 }
 
 void GuestHostView::Retire(Imported& import, uint64_t tick) {
-	if (WindowsViewImports()) Seal(import);
+	Seal(import);
 	if (!m_reached) {
 		Destroy(import);
 		return;

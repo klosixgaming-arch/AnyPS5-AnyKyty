@@ -209,7 +209,8 @@ private:
 	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit);
 	[[nodiscard]] bool FitsHeap(uint32_t type, uint64_t bytes);
 	[[nodiscard]] bool UsingSharedHostImports() const noexcept;
-	[[nodiscard]] uint64_t ShareLocked(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
+	[[nodiscard]] uint64_t ShareLocked(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import,
+	                                   bool require_full = false);
 	[[nodiscard]] uint64_t Share(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
 	[[nodiscard]] bool ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import,
 	                                    ImportAudit* audit);

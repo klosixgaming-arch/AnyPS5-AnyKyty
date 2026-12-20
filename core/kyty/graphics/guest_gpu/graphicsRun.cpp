@@ -100,24 +100,24 @@ static void CopyFromGuest(void* destination, const volatile void* source, size_t
 	auto*      out     = static_cast<uint8_t*>(destination);
 	const auto address = reinterpret_cast<uint64_t>(source);
 	if ((address & 7u) == 0 && (size & 7u) == 0) {
-		const auto* words = static_cast<const volatile uint64_t*>(source);
+		auto* words = const_cast<uint64_t*>(reinterpret_cast<const volatile uint64_t*>(source));
 		for (size_t i = 0; i < size / 8u; i++) {
-			const uint64_t word = words[i];
+			const uint64_t word = std::atomic_ref<uint64_t>(words[i]).load(std::memory_order_acquire);
 			std::memcpy(out + i * 8u, &word, 8u);
 		}
 		return;
 	}
 	if ((address & 3u) == 0 && (size & 3u) == 0) {
-		const auto* words = static_cast<const volatile uint32_t*>(source);
+		auto* words = const_cast<uint32_t*>(reinterpret_cast<const volatile uint32_t*>(source));
 		for (size_t i = 0; i < size / 4u; i++) {
-			const uint32_t word = words[i];
+			const uint32_t word = std::atomic_ref<uint32_t>(words[i]).load(std::memory_order_acquire);
 			std::memcpy(out + i * 4u, &word, 4u);
 		}
 		return;
 	}
-	const auto* bytes = static_cast<const volatile uint8_t*>(source);
+	auto* bytes = const_cast<uint8_t*>(reinterpret_cast<const volatile uint8_t*>(source));
 	for (size_t i = 0; i < size; i++) {
-		out[i] = bytes[i];
+		out[i] = std::atomic_ref<uint8_t>(bytes[i]).load(std::memory_order_acquire);
 	}
 }
 

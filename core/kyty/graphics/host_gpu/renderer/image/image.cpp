@@ -435,9 +435,9 @@ std::pair<uint32_t, uint32_t> Image::SanitizeCopyLayers(const Image& source,
 	if (source_type == destination_type) {
 		source_layers = destination_layers = std::min(source_layers, destination_layers);
 	} else if (source_type == vk::ImageType::e2D) {
-		source_layers = depth;
+		source_layers = std::min(source.backing.layers, depth);
 	} else {
-		destination_layers = depth;
+		destination_layers = std::min(destination.backing.layers, depth);
 	}
 	return {source_layers, destination_layers};
 }
@@ -686,8 +686,20 @@ void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
 	const auto height = std::max(backing.extent.height >> mip, 1u);
 	const auto depth  = std::max(backing.extent.depth >> mip, 1u);
 	EXIT_IF(width != source.backing.extent.width || height != source.backing.extent.height);
-	const auto [source_layers, destination_layers] = SanitizeCopyLayers(source, *this, depth);
-	const auto aspects                             = FullAspectMask(source.backing.format);
+	auto [source_layers, destination_layers] = SanitizeCopyLayers(source, *this, depth);
+	uint32_t copy_depth                      = depth;
+	if (backing.image_type != vk::ImageType::e3D) {
+		destination_layers = std::min(destination_layers, backing.layers - layer);
+		if (source.backing.image_type == vk::ImageType::e3D) {
+			copy_depth = destination_layers;
+		} else {
+			source_layers = std::min(source_layers, destination_layers);
+			copy_depth    = 1u;
+		}
+	} else if (source.backing.image_type == vk::ImageType::e2D) {
+		copy_depth = source_layers;
+	}
+	const auto aspects = FullAspectMask(source.backing.format);
 	EXIT_IF(aspects != FullAspectMask(backing.format));
 	std::array<vk::ImageCopy, 2> copies {};
 	uint32_t                     copy_count = 0;
@@ -699,7 +711,7 @@ void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
 		auto& copy          = copies[copy_count++];
 		copy.srcSubresource = {aspect, 0, 0, source_layers};
 		copy.dstSubresource = {aspect, mip, layer, destination_layers};
-		copy.extent         = {width, height, depth};
+		copy.extent         = {width, height, copy_depth};
 	}
 	auto command = m_scheduler.Current().Handle();
 	PrepareTransfer(command, source, {0, 1, 0, source_layers}, {mip, 1, layer, destination_layers},

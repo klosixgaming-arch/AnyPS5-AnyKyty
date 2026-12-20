@@ -928,6 +928,7 @@ bool Swapchain::Recreate(CommandScheduler& scheduler, bool surface_lost, bool re
 	if (surface_lost) {
 		if (m_old_handle) {
 			m_retired.back().surface = std::exchange(m_window.surface, nullptr);
+			m_old_handle             = nullptr;
 		}
 #if defined(__APPLE__)
 		EXIT_IF(!SDL_RunOnMainThread(

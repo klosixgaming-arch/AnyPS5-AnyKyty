@@ -634,6 +634,7 @@ struct PageManager::Impl {
 	    MakeDemandZero<std::atomic<uint64_t>>(ADDRESS_SIZE / HOT_GRANULE_SIZE / 64);
 	std::atomic<uint64_t>                       hot_scoped_scans {0};
 	std::atomic<uint32_t>                       hot_count {0};
+	std::atomic<uint32_t>                       hot_promoting {0};
 	std::atomic<uint64_t>                       hot_promoted {0};
 	std::atomic<uint64_t>                       hot_refused {0};
 };
@@ -860,7 +861,12 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 		state->write_faults = 0;
 		if (impl.hot_count.load(std::memory_order_relaxed) >= HOT_PAGE_CAP) return;
 		state->hot = HOT_PROMOTING;
+		impl.hot_promoting.fetch_add(1, std::memory_order_acq_rel);
 	}
+	struct PromotingGuard {
+		std::atomic<uint32_t>& count;
+		~PromotingGuard() { count.fetch_sub(1, std::memory_order_acq_rel); }
+	} promoting_guard {impl.hot_promoting};
 	const bool watched = HotWriteWatch::Get().Watch(page, page + PAGE_SIZE);
 	TrackerTrace::Event(TrackerTrace::Ev::HotWatch, page, page + PAGE_SIZE, watched);
 	if (!watched) {
@@ -869,19 +875,28 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 		impl.hot_refused.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	impl.hot_count.fetch_add(1, std::memory_order_relaxed);
-	impl.MarkHotGranule(page);
+	bool cancelled = false;
 	{
-		std::lock_guard lock(impl.hot_pending_mutex);
-		impl.hot_pending.push_back(page);
+		SpinGuard lock(region->lock);
+		if (state->hot != HOT_PROMOTING) {
+			cancelled = true;
+		} else {
+			impl.hot_count.fetch_add(1, std::memory_order_relaxed);
+			impl.MarkHotGranule(page);
+			{
+				std::lock_guard pending_lock(impl.hot_pending_mutex);
+				impl.hot_pending.push_back(page);
+			}
+			impl.hot_promoted.fetch_add(1, std::memory_order_relaxed);
+			impl.hot_any.store(true, std::memory_order_release);
+			state->hot = HOT_ON;
+			if (state->write_watchers != 0 && state->access_watchers == 0) {
+				impl.Protect(page, PAGE_SIZE, Common::VirtualMemory::Mode::ReadWrite);
+			}
+		}
 	}
-	impl.hot_promoted.fetch_add(1, std::memory_order_relaxed);
-	impl.hot_any.store(true, std::memory_order_release);
-	SpinGuard lock(region->lock);
-	if (state->hot != HOT_PROMOTING) return;
-	state->hot = HOT_ON;
-	if (state->write_watchers != 0 && state->access_watchers == 0) {
-		impl.Protect(page, PAGE_SIZE, Common::VirtualMemory::Mode::ReadWrite);
+	if (cancelled) {
+		HotWriteWatch::Get().Unwatch(page, page + PAGE_SIZE);
 	}
 }
 
@@ -1018,7 +1033,26 @@ uint64_t PageManager::HotPromotionCount() const noexcept {
 void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 	TrackerTrace::Call trace(TrackerTrace::Op::ForgetHotPages, vaddr, size);
 	auto& impl = *m_impl;
-	if (!impl.hot_any.load(std::memory_order_acquire) || size == 0 || vaddr > UINT64_MAX - size) return;
+	if (size == 0 || vaddr > UINT64_MAX - size) return;
+	if (impl.hot_promoting.load(std::memory_order_acquire) != 0) {
+		const uint64_t begin = Common::AlignDown(vaddr, PAGE_SIZE);
+		const uint64_t end   = std::min<uint64_t>(Common::AlignUp(vaddr + size, PAGE_SIZE), ADDRESS_SIZE);
+		for (uint64_t cur = begin; cur < end;) {
+			const uint64_t region_end = std::min<uint64_t>(Common::AlignDown(cur, REGION_SIZE) + REGION_SIZE, end);
+			if (auto* region = impl.FindRegion(cur); region != nullptr) {
+				SpinGuard lock(region->lock);
+				const size_t first_idx = (cur % REGION_SIZE) / PAGE_SIZE;
+				const size_t last_idx  = first_idx + (region_end - cur) / PAGE_SIZE;
+				for (size_t idx = first_idx; idx < last_idx; ++idx) {
+					if (region->pages[idx].hot == HOT_PROMOTING) {
+						region->pages[idx].hot = HOT_COLD;
+					}
+				}
+			}
+			cur = region_end;
+		}
+	}
+	if (!impl.hot_any.load(std::memory_order_acquire)) return;
 	std::vector<uint64_t> pages;
 	{
 		std::lock_guard lock(impl.hot_mutex);

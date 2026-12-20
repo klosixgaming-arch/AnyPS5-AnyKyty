@@ -1060,6 +1060,15 @@ void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vect
 	const auto      tick          = texture_cache.m_gc_tick;
 	const bool      touch         = touched_tick != tick;
 	Image::Barriers pending_barriers;
+	const auto flush_barriers = [&] {
+		if (!pending_barriers.empty()) {
+			buffer.EndRendering();
+			vk::DependencyInfo dependency {};
+			dependency.setImageMemoryBarriers(pending_barriers);
+			buffer.Handle().pipelineBarrier2(dependency);
+			pending_barriers.clear();
+		}
+	};
 	for (size_t i = 0; i < images.size(); ++i) {
 		const auto& img = images[i];
 		if (!img.image_id) {
@@ -1067,7 +1076,7 @@ void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vect
 		}
 		bool seen = false;
 		for (size_t j = 0; j < i; ++j) {
-			if (images[j].image_id == img.image_id) {
+			if (images[j].image_id == img.image_id && images[j].range == img.range) {
 				seen = true;
 				break;
 			}
@@ -1080,6 +1089,12 @@ void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vect
 			                        ? (vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite)
 			                        : vk::AccessFlagBits2::eShaderRead;
 			if (img.storage || !image->Settled(img.expected_layout, access)) {
+				const bool already_queued = std::ranges::any_of(pending_barriers, [&](const auto& barrier) {
+					return barrier.image == image->backing.image;
+				});
+				if (already_queued) {
+					flush_barriers();
+				}
 				auto barriers = image->GetBarriers(img.expected_layout, access, stages, img.range);
 				pending_barriers.insert(pending_barriers.end(), barriers.begin(), barriers.end());
 			}
@@ -1089,12 +1104,7 @@ void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vect
 			texture_cache.TouchImage(*image);
 		}
 	}
-	if (!pending_barriers.empty()) {
-		buffer.EndRendering();
-		vk::DependencyInfo dependency {};
-		dependency.setImageMemoryBarriers(pending_barriers);
-		buffer.Handle().pipelineBarrier2(dependency);
-	}
+	flush_barriers();
 	touched_tick = tick;
 }
 
