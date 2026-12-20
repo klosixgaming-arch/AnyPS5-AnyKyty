@@ -117,18 +117,19 @@ const GuestLocale::Facet* ReadFacetSlot(const GuestLocale::Implementation& imple
     return facet;
 }
 
-const GuestLocale::Facet* FindFacet(const GuestLocale::Implementation& locale, std::uint64_t id) {
+const GuestLocale::Facet* FindFacet(const GuestLocale::Implementation& locale, std::uint64_t id, GuestLocale::GlobalLocaleHold& hold) {
     if (id == 0) return nullptr;
     if (const GuestLocale::Facet* facet = ReadFacetSlot(locale, id)) return facet;
-    const GuestLocale::Implementation* globalPtr = _ZNSt6locale16_GetgloballocaleEv_nid_postfix();
-    if (globalPtr == nullptr) return nullptr;
+    if (!locale.transparent) return nullptr;
+    if (hold.locale == nullptr) hold.locale = LibcAcquireGlobalLocale_nid_no_patch();
+    if (hold.locale == nullptr) return nullptr;
     GuestLocale::Implementation global{};
-    if (!CopyIn(global, globalPtr)) throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable global locale");
+    if (!CopyIn(global, hold.locale)) throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable global locale");
     return ReadFacetSlot(global, id);
 }
 
-const GuestLocale::Facet* StreamWideNumpunct(const GuestLocale::Implementation& locale) {
-    if (const GuestLocale::Facet* facet = FindFacet(locale, _ZNSt8numpunctIwE2idE_nid_postfix)) return facet;
+const GuestLocale::Facet* StreamWideNumpunct(const GuestLocale::Implementation& locale, GuestLocale::GlobalLocaleHold& hold) {
+    if (const GuestLocale::Facet* facet = FindFacet(locale, _ZNSt8numpunctIwE2idE_nid_postfix, hold)) return facet;
     static GuestLocale::Facet* const fallback = [] {
         GuestLocale::Facet* created = nullptr;
         _ZNSt8numpunctIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&created, nullptr);
@@ -206,10 +207,10 @@ std::string TakeGrouping(const GuestLocale::WideNumpunctFacet* punct, const Gues
     return text;
 }
 
-std::vector<std::uint16_t> WidenDigits(const GuestLocale::Implementation& locale, const char* digits, std::size_t count) {
+std::vector<std::uint16_t> WidenDigits(const GuestLocale::Implementation& locale, const char* digits, std::size_t count, GuestLocale::GlobalLocaleHold& hold) {
     std::vector<std::uint16_t> result(count);
     if (count == 0) return result;
-    if (const GuestLocale::Facet* ctype = FindFacet(locale, _ZNSt5ctypeIwE2idE_nid_postfix)) {
+    if (const GuestLocale::Facet* ctype = FindFacet(locale, _ZNSt5ctypeIwE2idE_nid_postfix, hold)) {
         GuestLocale::Facet facet{};
         if (!CopyIn(facet, ctype) || facet.vtable == nullptr)
             throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable ctype facet");
@@ -278,8 +279,9 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
     const std::size_t exponent = foundExp == std::string::npos ? count : foundExp;
     const char hostPoint = localeconv_nid_postfix()->decimal_point[0];
     const std::size_t pointOffset = raw.find(hostPoint);
-    std::vector<std::uint16_t> text = WidenDigits(localeImpl, raw.data(), count);
-    const GuestLocale::Facet* punct = StreamWideNumpunct(localeImpl);
+    GuestLocale::GlobalLocaleHold globalHold;
+    std::vector<std::uint16_t> text = WidenDigits(localeImpl, raw.data(), count, globalHold);
+    const GuestLocale::Facet* punct = StreamWideNumpunct(localeImpl, globalHold);
     const auto* widePunct = reinterpret_cast<const GuestLocale::WideNumpunctFacet*>(punct);
     GuestLocale::WideNumpunctFacet punctFacet{};
     if (!CopyIn(punctFacet, widePunct) || punctFacet.base.vtable == nullptr)
