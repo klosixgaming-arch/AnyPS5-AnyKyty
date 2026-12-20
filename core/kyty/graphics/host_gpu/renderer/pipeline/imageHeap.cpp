@@ -3459,7 +3459,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		uint64_t   pre_img_cpu       = 0;
 		bool       have_pre_img      = false;
 		const bool can_stamp_aliased = !m_verify_discovery && !loop_epochs.has_hot;
-		if (!entry.last.sole_image && can_stamp_aliased && element.image) {
+		if (can_stamp_aliased && element.image) {
 			if (const auto* pre_img = textures.m_slot_images.try_get(element.image);
 			    pre_img != nullptr && pre_img->serial == element.serial) {
 				have_pre_img = true;
