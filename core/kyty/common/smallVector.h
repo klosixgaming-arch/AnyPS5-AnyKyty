@@ -33,11 +33,13 @@ public:
 	[[nodiscard]] size_type      size() const noexcept { return m_size; }
 
 	void push_back(const T& v) {
-		const T copy = v;
 		if (m_size == m_capacity) [[unlikely]] {
+			const T copy = v;
 			grow_to(m_capacity + m_capacity / 2 + 1);
+			std::construct_at(m_data + m_size, copy);
+		} else {
+			std::construct_at(m_data + m_size, v);
 		}
-		std::construct_at(m_data + m_size, copy);
 		++m_size;
 	}
 
