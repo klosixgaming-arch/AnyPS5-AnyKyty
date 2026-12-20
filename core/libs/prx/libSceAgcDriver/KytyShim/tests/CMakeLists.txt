@@ -2537,6 +2537,18 @@ target_link_libraries(kyty_shim_render_area_clamp_tests PRIVATE Kyty::gpu libker
 add_test(NAME kyty_shim_render_area_clamp COMMAND kyty_shim_render_area_clamp_tests)
 set_tests_properties(kyty_shim_render_area_clamp PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_render_area_clamp: ok"
+add_test_executable(kyty_shim_srt_walker_page_cache_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/SrtWalkerPageCache.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_srt_walker_page_cache_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_srt_walker_page_cache_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_srt_walker_page_cache_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_srt_walker_page_cache_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_srt_walker_page_cache COMMAND kyty_shim_srt_walker_page_cache_tests)
+set_tests_properties(kyty_shim_srt_walker_page_cache PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_srt_walker_page_cache: ok"
         FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 

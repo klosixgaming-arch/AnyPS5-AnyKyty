@@ -320,10 +320,9 @@ void LoadGuest(Xbyak::CodeGenerator& code, size_t cache, [[maybe_unused]] uint32
 	code.mov(code.r11d, code.eax);
 	code.and_(code.r11d, WalkerPageCacheSlots - 1u);
 	code.shl(code.r11d, 4);
-	code.add(code.r11, code.rdx);
-	code.cmp(code.rax, code.qword[code.r11 + cache]);
+	code.cmp(code.rax, code.qword[code.rdx + code.r11 + cache]);
 	code.jne(slow, Xbyak::CodeGenerator::T_NEAR);
-	code.mov(code.rcx, code.qword[code.r11 + cache + 8]);
+	code.mov(code.rcx, code.qword[code.rdx + code.r11 + cache + 8]);
 	code.test(code.rcx, code.rcx);
 	code.jz(direct, Xbyak::CodeGenerator::T_NEAR);
 	code.mov(code.r9d, code.r10d);
@@ -1953,7 +1952,6 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	if (m_has_guest_load) {
 		for (uint32_t slot = 0; slot < WalkerPageCacheSlots; ++slot) {
 			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)))], -1);
-			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)) + 8u)], 0);
 		}
 	}
 	Zero(m_reach, m_states_end - m_reach);
