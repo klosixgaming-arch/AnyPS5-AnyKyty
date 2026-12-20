@@ -1068,7 +1068,7 @@ int Decide(Session& session, std::unique_lock<std::mutex>& sessionLock, SslVerif
         int decision;
         try {
             decision = callback(session.contextHandle, detail, session.peerHandles.data(), static_cast<int>(session.peerHandles.size()), argument);
-        } catch (const std::bad_alloc&) {
+        } catch (...) {
             sessionLock.lock();
             session.verifying = false;
             throw;
