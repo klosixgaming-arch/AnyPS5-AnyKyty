@@ -188,7 +188,8 @@ def measure(root, commit):
 def estimate(repo, root, base="main"):
     namespace = f"{REFS}/{uuid4().hex}"
     try:
-        pull_requests, base_sha = collect_open_prs(repo, root, namespace) if base == "main" else collect_open_prs(repo, root, namespace, base=base)
+        pull_requests, base_sha = (collect_open_prs(repo, root, namespace) if base == "main"
+                                   else collect_open_prs(repo, root, namespace, base))
         baseline = measure(root, base_sha)
         combined_sha, included, excluded = integrate_pull_requests(root, pull_requests, base_sha, repo)
         potential = measure(root, combined_sha)
