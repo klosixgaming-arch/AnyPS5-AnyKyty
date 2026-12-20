@@ -1778,11 +1778,12 @@ private:
         auto& traps = Get();
         if (info->si_code > 0 && traps.HandleFault(reinterpret_cast<std::uintptr_t>(info->si_addr))) return;
         const auto& previous = signal == SIGBUS ? traps._previousBus : traps._previousSegv;
-        if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
+        const bool hasHandler = previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr;
+        if ((previous.sa_flags & SA_SIGINFO) != 0 && hasHandler && previous.sa_sigaction != nullptr) {
             previous.sa_sigaction(signal, info, context);
             return;
         }
-        if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr) {
+        if (hasHandler) {
             previous.sa_handler(signal);
             return;
         }
@@ -2325,11 +2326,12 @@ private:
         if (info->si_code > 0 && info->si_code < SI_USER && watch.resolveTrap(reinterpret_cast<std::uintptr_t>(info->si_addr), write)) return;
         if (write && watch.record(reinterpret_cast<std::uintptr_t>(info->si_addr))) return;
         const auto& previous = signal == SIGBUS ? watch._previousBus : watch._previousSegv;
-        if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
+        const bool hasHandler = previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr;
+        if ((previous.sa_flags & SA_SIGINFO) != 0 && hasHandler && previous.sa_sigaction != nullptr) {
             previous.sa_sigaction(signal, info, context);
             return;
         }
-        if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr) {
+        if (hasHandler) {
             previous.sa_handler(signal);
             return;
         }
