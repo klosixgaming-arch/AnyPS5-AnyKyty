@@ -439,6 +439,14 @@ struct FakeMirror {
 		    [this](uint64_t block) { return chunk_of[block]; },
 		    [this](std::vector<MirrorEviction::ChunkState>& out) { out = chunks; });
 	}
+
+	const std::vector<uint64_t>& PickIdle(uint32_t older_than, uint64_t max_bytes = 32 * MiB) {
+		return picker.PickIdleLocal(
+		    bound.size(), [this](uint64_t word) { return bound[word]; }, [this](uint64_t word) { return device[word]; },
+		    [this](uint64_t word) { return host[word]; }, used, older_than, Block, max_bytes, [this] { ++settles; },
+		    [this](uint64_t block) { return chunk_of[block]; },
+		    [this](std::vector<MirrorEviction::ChunkState>& out) { out = chunks; });
+	}
 };
 
 void CheckPick() {
@@ -548,6 +556,23 @@ int main() {
 	CheckReclaimCadence();
 	CheckAdmission();
 	CheckExploration();
+	{
+		FakeMirror idle;
+		idle.chunks = {{0, true}, {0, true}, {0, false}};
+		for (uint64_t b = 0; b < 4; b++) idle.Place(b, 0);
+		for (uint64_t b = 4; b < 8; b++) idle.Place(b, 1);
+		for (uint64_t b = 8; b < 12; b++) idle.Place(b, 2);
+		idle.used.Fold(50);
+		idle.used.Mark(6);
+		idle.used.Fold(200);
+		idle.device[0] |= uint64_t {1} << 0;
+		const auto& picked = idle.PickIdle(100);
+		Check(picked.empty() && idle.settles == 1, "idle local skips addressed, partially busy, and host chunks");
+		idle.device[0] = 0;
+		const auto& picked2 = idle.PickIdle(100);
+		Check(picked2.size() == 4 && picked2.front() == 0 && picked2.back() == 3,
+		      "idle local picks whole unaddressed idle local chunks");
+	}
 	std::printf("kyty_shim_mirror_eviction: ok (%u checks)\n", checks);
 	return 0;
 }
