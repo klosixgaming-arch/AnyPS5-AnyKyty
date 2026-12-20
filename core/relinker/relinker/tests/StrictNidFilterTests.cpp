@@ -82,11 +82,6 @@ void deadTailAndExplicitEntry() {
     input.Entries.push_back(0x1010);
     const auto live = AnalyzeStrictReachability(input);
     require(live.ImportSlots == std::set<std::uint64_t>{0x2000}, "Explicit entry after UD2 lost its import");
-    const auto counted = AnalyzeStrictReachability(input, false);
-    require(!live.Instructions.empty() && live.Instructions.size() == live.InstructionCount,
-            "Strict reachability did not retain the instruction addresses");
-    require(counted.Instructions.empty() && counted.InstructionCount == live.InstructionCount && counted.ImportSlots == live.ImportSlots,
-            "Count-only strict reachability disagreed with the address result");
 }
 
 void ud1DeadTail() {

@@ -92,21 +92,21 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         sections.push_back({".ehmeta", nextRva, SectionRead | 0x40u, std::move(metadata)});
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
-    std::uint32_t tlsIndex = 0;
-    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsIndex, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots);
+    WindowsTlsLayout tlsLayout;
+    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots);
     for (const auto rva : relocations.TlsModuleRelocations) {
-        if (tlsIndex == 0) throw Domain::RelinkerException("Executable TLS relocation has no TLS block", rva);
+        if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Executable TLS relocation has no TLS block", rva);
         bool written = false;
         for (auto& section : sections) {
             if (!section.Writable(rva, 8)) continue;
-            Io::WriteU64(section.Data, rva - section.Rva, image.GetImageBase() + tlsIndex);
+            Io::WriteU64(section.Data, rva - section.Rva, image.GetImageBase() + tlsLayout.IndexRva);
             written = true;
             break;
         }
         if (!written) throw Domain::RelinkerException("Executable TLS target is unmapped", rva);
         relocations.BaseRelocations.push_back(rva);
     }
-    directories[0] = WindowsExportBuilder().BuildExecutable(dynamicSection, image, originalHeaders, tlsIndex, relocations.BaseRelocations, outputName, sections, nextRva, functionSymbolRoots);
+    directories[0] = WindowsExportBuilder().BuildExecutable(dynamicSection, image, originalHeaders, tlsLayout.IndexRva, relocations.BaseRelocations, outputName, sections, nextRva, functionSymbolRoots);
     report(8000);
     WindowsTrampolineBuilder().Build(trampolines, image, sections, nextRva);
     const WindowsImportBuilder importBuilder;
@@ -138,14 +138,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     if (dependencyDiagnostics)
         for (const auto& import : relocations.Imports) diagnostics += import.Name + '\n';
     report(8500);
-    std::uint32_t templateRva = 0;
-    if (directories[9].Rva != 0)
-        for (const auto& section : sections)
-            if (section.Rva == directories[9].Rva && section.Data.size() >= 8) {
-                templateRva = CheckedRva(Io::ReadU64(section.Data, 0) - image.GetImageBase());
-                break;
-            }
-    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, WindowsTlsLayout{templateRva, tlsIndex});
+    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout);
     report(9000);
     directories[3] = entry.ExceptionDirectory;
     const auto entryRva = entry.Code.Rva;

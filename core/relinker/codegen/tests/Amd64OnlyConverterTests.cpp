@@ -1639,6 +1639,7 @@ void flushOnlySubstitutions() {
     require(!match(matcher, {0x48, 0x0F, 0xAE, 0x37}).has_value(), "XSAVEOPT was lowered in the flush-only lowering");
     require(!match(matcher, {0x0F, 0xC7, 0xF8}).has_value(), "RDSEED was lowered in the flush-only lowering");
 }
+
 void cacheFlushTrampolineNeighbours() {
     const auto convert = [](Codegen::Amd64OnlyTarget target, const Bytes& text) {
         Bytes file(0x200, 0xCC);
