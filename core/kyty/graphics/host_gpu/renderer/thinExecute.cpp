@@ -71,11 +71,34 @@ uint32_t PackPsRsrc2(const HW::PsShaderResource2& rsrc2) {
 	       (uint32_t {rsrc2.scratch_en} << 30u) | (uint32_t {rsrc2.wave_cnt_en} << 31u);
 }
 
-constexpr uint64_t Mix(uint64_t hash, uint64_t value) {
-	hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+constexpr uint64_t Accumulate(uint64_t hash, uint64_t value) {
+	return (hash ^ value) * 0x9e3779b97f4a7c15ull;
+}
+
+constexpr size_t FinalizeHash(uint64_t hash) {
 	hash ^= hash >> 31u;
 	hash *= 0xbf58476d1ce4e5b9ull;
-	return hash ^ (hash >> 29u);
+	return static_cast<size_t>(hash ^ (hash >> 29u));
+}
+
+uint64_t AccumulateDispatchKey(const DispatchKey& key) noexcept {
+	uint64_t hash = Accumulate(0, key.data_addr);
+	hash          = Accumulate(hash, key.map_generation);
+	hash          = Accumulate(hash, (uint64_t {key.threads[0]} << 32u) | key.threads[1]);
+	hash          = Accumulate(hash, (uint64_t {key.threads[2]} << 32u) | key.mode);
+	hash          = Accumulate(hash, (uint64_t {key.words0} << 32u) | key.words1);
+	return Accumulate(hash, key.words2);
+}
+
+uint64_t AccumulateSgprs(uint64_t hash, const std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX>& values,
+                         uint32_t count) noexcept {
+	for (uint32_t i = 0; i + 1u < count; i += 2u) {
+		hash = Accumulate(hash, uint64_t {values[i]} | (uint64_t {values[i + 1u]} << 32u));
+	}
+	if ((count & 1u) != 0u) {
+		hash = Accumulate(hash, values[count - 1u]);
+	}
+	return hash;
 }
 
 constexpr std::array<std::string_view, RefusalCount> RefusalNames {
@@ -108,27 +131,19 @@ DispatchKey MakeDispatchKey(const HW::CsStageRegisters& regs, uint64_t map_gener
 	key.words0 = uint32_t {regs.vgprs} | (uint32_t {regs.priority} << 8u) | (uint32_t {regs.float_mode} << 16u) |
 	             (uint32_t {regs.wave_size} << 24u);
 	key.words1 = uint32_t {regs.user_sgpr} | (uint32_t {regs.tidig_comp_cnt} << 8u) | (uint32_t {regs.lds_size} << 16u);
-	const bool flags[] = {regs.dx10_clamp,    regs.debug_mode,  regs.ieee_mode,
-	                      regs.require_forward_progress,       regs.fp16_overflow,
-	                      regs.threadgroup_configuration,      regs.scratch_en,
-	                      regs.tgid_x_en,     regs.tgid_y_en,   regs.tgid_z_en,
-	                      regs.tg_size_en,    async_compute};
-	uint32_t packed = 0;
-	for (uint32_t index = 0; index < std::size(flags); ++index) {
-		packed |= uint32_t {flags[index]} << index;
-	}
+	const uint32_t packed =
+	    uint32_t {regs.dx10_clamp} | (uint32_t {regs.debug_mode} << 1u) | (uint32_t {regs.ieee_mode} << 2u) |
+	    (uint32_t {regs.require_forward_progress} << 3u) | (uint32_t {regs.fp16_overflow} << 4u) |
+	    (uint32_t {regs.threadgroup_configuration} << 5u) | (uint32_t {regs.scratch_en} << 6u) |
+	    (uint32_t {regs.tgid_x_en} << 7u) | (uint32_t {regs.tgid_y_en} << 8u) |
+	    (uint32_t {regs.tgid_z_en} << 9u) | (uint32_t {regs.tg_size_en} << 10u) |
+	    (uint32_t {async_compute} << 11u);
 	key.words2 = uint32_t {regs.shared_vgprs} | (packed << 8u) | (static_cast<uint32_t>(kind) << 24u);
 	return key;
 }
 
 size_t DispatchKeyHash::operator()(const DispatchKey& key) const noexcept {
-	uint64_t hash = Mix(0, key.data_addr);
-	hash          = Mix(hash, key.map_generation);
-	hash          = Mix(hash, (uint64_t {key.threads[0]} << 32u) | key.threads[1]);
-	hash          = Mix(hash, (uint64_t {key.threads[2]} << 32u) | key.mode);
-	hash          = Mix(hash, (uint64_t {key.words0} << 32u) | key.words1);
-	hash          = Mix(hash, key.words2);
-	return static_cast<size_t>(hash);
+	return FinalizeHash(AccumulateDispatchKey(key));
 }
 
 BoundDispatchKey MakeBoundDispatchKey(const DispatchKey& dispatch, std::span<const uint32_t> user_sgpr) {
@@ -140,14 +155,8 @@ BoundDispatchKey MakeBoundDispatchKey(const DispatchKey& dispatch, std::span<con
 }
 
 size_t BoundDispatchKeyHash::operator()(const BoundDispatchKey& key) const noexcept {
-	uint64_t hash = Mix(DispatchKeyHash {}(key.dispatch), key.user_sgpr_count);
-	for (uint32_t i = 0; i + 1u < key.user_sgpr_count; i += 2u) {
-		hash = Mix(hash, uint64_t {key.user_sgpr[i]} | (uint64_t {key.user_sgpr[i + 1u]} << 32u));
-	}
-	if ((key.user_sgpr_count & 1u) != 0u) {
-		hash = Mix(hash, key.user_sgpr[key.user_sgpr_count - 1u]);
-	}
-	return static_cast<size_t>(hash);
+	uint64_t hash = Accumulate(AccumulateDispatchKey(key.dispatch), key.user_sgpr_count);
+	return FinalizeHash(AccumulateSgprs(hash, key.user_sgpr, key.user_sgpr_count));
 }
 
 ResolvedDispatchKey MakeResolvedDispatchKey(uint64_t resource_key, uint32_t mode, bool async_compute, bool indirect) {
@@ -159,9 +168,9 @@ ResolvedDispatchKey MakeResolvedDispatchKey(uint64_t resource_key, uint32_t mode
 }
 
 size_t ResolvedDispatchKeyHash::operator()(const ResolvedDispatchKey& key) const noexcept {
-	uint64_t hash = Mix(0, key.resource_key);
-	hash          = Mix(hash, uint64_t {key.mode} | (uint64_t {key.flags} << 32u));
-	return static_cast<size_t>(hash);
+	uint64_t hash = Accumulate(0, key.resource_key);
+	hash          = Accumulate(hash, uint64_t {key.mode} | (uint64_t {key.flags} << 32u));
+	return FinalizeHash(hash);
 }
 
 BoundDrawKey MakeBoundDrawKey(const HW::Shader& shaders, uint64_t map_generation, uint64_t context_key,
@@ -199,30 +208,21 @@ BoundDrawKey MakeBoundDrawKey(const HW::Shader& shaders, uint64_t map_generation
 }
 
 size_t BoundDrawKeyHash::operator()(const BoundDrawKey& key) const noexcept {
-	uint64_t hash = Mix(0, key.map_generation);
-	hash          = Mix(hash, key.context_key);
-	hash          = Mix(hash, key.user_config_key);
-	hash          = Mix(hash, key.es_data_addr);
-	hash          = Mix(hash, key.gs_data_addr);
-	hash          = Mix(hash, key.gs_user_data_addr);
-	hash          = Mix(hash, key.ps_data_addr);
-	hash          = Mix(hash, uint64_t {key.gs_rsrc1} | (uint64_t {key.gs_rsrc2} << 32u));
-	hash          = Mix(hash, uint64_t {key.ps_rsrc1} | (uint64_t {key.ps_rsrc2} << 32u));
-	hash          = Mix(hash, uint64_t {key.flags} |
-	                          (uint64_t {key.indirect_offsets.vertex} << 32u) |
-	                          (uint64_t {key.indirect_offsets.instance} << 40u));
-	hash          = Mix(hash, uint64_t {key.gs_user_sgpr_count} | (uint64_t {key.ps_user_sgpr_count} << 32u));
-	const auto mix_sgprs = [&](const auto& values, uint32_t count) {
-		for (uint32_t i = 0; i + 1u < count; i += 2u) {
-			hash = Mix(hash, uint64_t {values[i]} | (uint64_t {values[i + 1u]} << 32u));
-		}
-		if ((count & 1u) != 0u) {
-			hash = Mix(hash, values[count - 1u]);
-		}
-	};
-	mix_sgprs(key.gs_user_sgpr, key.gs_user_sgpr_count);
-	mix_sgprs(key.ps_user_sgpr, key.ps_user_sgpr_count);
-	return static_cast<size_t>(hash);
+	uint64_t hash = Accumulate(0, key.map_generation);
+	hash          = Accumulate(hash, key.context_key);
+	hash          = Accumulate(hash, key.user_config_key);
+	hash          = Accumulate(hash, key.es_data_addr);
+	hash          = Accumulate(hash, key.gs_data_addr);
+	hash          = Accumulate(hash, key.gs_user_data_addr);
+	hash          = Accumulate(hash, key.ps_data_addr);
+	hash          = Accumulate(hash, uint64_t {key.gs_rsrc1} | (uint64_t {key.gs_rsrc2} << 32u));
+	hash          = Accumulate(hash, uint64_t {key.ps_rsrc1} | (uint64_t {key.ps_rsrc2} << 32u));
+	hash          = Accumulate(hash, uint64_t {key.flags} |
+	                                     (uint64_t {key.indirect_offsets.vertex} << 32u) |
+	                                     (uint64_t {key.indirect_offsets.instance} << 40u));
+	hash          = Accumulate(hash, uint64_t {key.gs_user_sgpr_count} | (uint64_t {key.ps_user_sgpr_count} << 32u));
+	hash          = AccumulateSgprs(hash, key.gs_user_sgpr, key.gs_user_sgpr_count);
+	return FinalizeHash(AccumulateSgprs(hash, key.ps_user_sgpr, key.ps_user_sgpr_count));
 }
 
 ResolvedDrawKey MakeResolvedDrawKey(uint64_t resource_key, uint64_t context_key, uint64_t user_config_key,
@@ -243,14 +243,14 @@ ResolvedDrawKey MakeResolvedDrawKey(uint64_t resource_key, uint64_t context_key,
 }
 
 size_t ResolvedDrawKeyHash::operator()(const ResolvedDrawKey& key) const noexcept {
-	uint64_t hash = Mix(0, key.resource_key);
-	hash          = Mix(hash, key.context_key);
-	hash          = Mix(hash, key.user_config_key);
-	hash          = Mix(hash, key.vertex_layout_hash);
-	hash          = Mix(hash, uint64_t {key.flags} |
-	                          (uint64_t {key.indirect_offsets.vertex} << 32u) |
-	                          (uint64_t {key.indirect_offsets.instance} << 40u));
-	return static_cast<size_t>(hash);
+	uint64_t hash = Accumulate(0, key.resource_key);
+	hash          = Accumulate(hash, key.context_key);
+	hash          = Accumulate(hash, key.user_config_key);
+	hash          = Accumulate(hash, key.vertex_layout_hash);
+	hash          = Accumulate(hash, uint64_t {key.flags} |
+	                                     (uint64_t {key.indirect_offsets.vertex} << 32u) |
+	                                     (uint64_t {key.indirect_offsets.instance} << 40u));
+	return FinalizeHash(hash);
 }
 
 bool SpecializedOnDescriptors(const ShaderRecompiler::IR::ResourceSpecialization& specialization) {

@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string>
 #include <string_view>
@@ -111,11 +112,16 @@ struct DispatchKeyHash {
 };
 
 struct BoundDispatchKey {
-	DispatchKey                                            dispatch;
-	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> user_sgpr {};
-	uint32_t                                               user_sgpr_count = 0;
+	DispatchKey                                       dispatch;
+	uint32_t                                          user_sgpr_count = 0;
+	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> user_sgpr;
 
-	bool operator==(const BoundDispatchKey& other) const = default;
+	bool operator==(const BoundDispatchKey& other) const noexcept {
+		return dispatch == other.dispatch && user_sgpr_count == other.user_sgpr_count &&
+		       (user_sgpr_count == 0u ||
+		        std::memcmp(user_sgpr.data(), other.user_sgpr.data(),
+		                    user_sgpr_count * sizeof(uint32_t)) == 0);
+	}
 };
 
 [[nodiscard]] BoundDispatchKey MakeBoundDispatchKey(const DispatchKey& dispatch, std::span<const uint32_t> user_sgpr);
@@ -155,10 +161,26 @@ struct BoundDrawKey {
 	ShaderIndirectOffsets                             indirect_offsets {};
 	uint32_t                                          gs_user_sgpr_count       = 0;
 	uint32_t                                          ps_user_sgpr_count       = 0;
-	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> gs_user_sgpr {};
-	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> ps_user_sgpr {};
+	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> gs_user_sgpr;
+	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> ps_user_sgpr;
 
-	bool operator==(const BoundDrawKey& other) const = default;
+	bool operator==(const BoundDrawKey& other) const noexcept {
+		return map_generation == other.map_generation && context_key == other.context_key &&
+		       user_config_key == other.user_config_key && es_data_addr == other.es_data_addr &&
+		       gs_data_addr == other.gs_data_addr && gs_user_data_addr == other.gs_user_data_addr &&
+		       ps_data_addr == other.ps_data_addr && gs_rsrc1 == other.gs_rsrc1 &&
+		       gs_rsrc2 == other.gs_rsrc2 && ps_rsrc1 == other.ps_rsrc1 &&
+		       ps_rsrc2 == other.ps_rsrc2 && flags == other.flags &&
+		       indirect_offsets == other.indirect_offsets &&
+		       gs_user_sgpr_count == other.gs_user_sgpr_count &&
+		       ps_user_sgpr_count == other.ps_user_sgpr_count &&
+		       (gs_user_sgpr_count == 0u ||
+		        std::memcmp(gs_user_sgpr.data(), other.gs_user_sgpr.data(),
+		                    gs_user_sgpr_count * sizeof(uint32_t)) == 0) &&
+		       (ps_user_sgpr_count == 0u ||
+		        std::memcmp(ps_user_sgpr.data(), other.ps_user_sgpr.data(),
+		                    ps_user_sgpr_count * sizeof(uint32_t)) == 0);
+	}
 };
 
 [[nodiscard]] BoundDrawKey MakeBoundDrawKey(const HW::Shader& shaders, uint64_t map_generation, uint64_t context_key,
