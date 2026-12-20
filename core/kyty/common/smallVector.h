@@ -34,9 +34,12 @@ public:
 
 	void push_back(const T& v) {
 		if (m_size == m_capacity) [[unlikely]] {
+			const T copy = v;
 			grow_to(m_capacity + m_capacity / 2 + 1);
+			std::construct_at(m_data + m_size, copy);
+		} else {
+			std::construct_at(m_data + m_size, v);
 		}
-		std::construct_at(m_data + m_size, v);
 		++m_size;
 	}
 

@@ -72,8 +72,10 @@ void SamplePlatform(PlatformState& , HostStats& stats, Counters& now) {
 	}
 	FILETIME idle {};
 	if (GetSystemTimes(&idle, &kernel, &user) != 0) {
-		now.system_total = FileTimeTo100Ns(kernel) + FileTimeTo100Ns(user);
-		now.system_busy  = *now.system_total - FileTimeTo100Ns(idle);
+		const auto total = FileTimeTo100Ns(kernel) + FileTimeTo100Ns(user);
+		const auto idle_time = FileTimeTo100Ns(idle);
+		now.system_total = total;
+		now.system_busy  = total > idle_time ? total - idle_time : 0;
 	}
 
 	PROCESS_MEMORY_COUNTERS memory {};
@@ -451,7 +453,7 @@ void SampleThreads(HostStats& stats, Counters& now) {
 		}
 		std::getline(stat_file, stat);
 		const auto close = stat.rfind(')');
-		if (close == std::string::npos) {
+		if (close == std::string::npos || close + 2 >= stat.size()) {
 			continue;
 		}
 		std::istringstream fields(stat.substr(close + 2));

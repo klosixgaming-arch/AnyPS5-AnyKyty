@@ -3587,8 +3587,10 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 			       read_file(*partitions[partition], offset, size, out);
 		};
 		const auto named = [](std::string_view method, std::string_view name) {
-			return std::ranges::equal(
-			    method, name, [](char a, char b) { return std::tolower(a) == std::tolower(b); });
+			return std::ranges::equal(method, name, [](char a, char b) {
+				return std::tolower(static_cast<unsigned char>(a)) ==
+				       std::tolower(static_cast<unsigned char>(b));
+			});
 		};
 		const auto decode = [&](std::string_view method, std::span<const uint8_t> stored,
 		                            std::span<uint8_t> out) {
