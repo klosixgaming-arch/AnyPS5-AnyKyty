@@ -753,7 +753,6 @@ void CheckTrailingJumpTableReachability() {
     Require(Relinker::FindRelativeJumpTables(embeddedNopSled, TextAddress, {{TextAddress, TextAddress + 10}, {TextAddress + 48, TextAddress + 56}}).empty(), "NOP sled into embedded data table was accepted");
 }
 
-
 void CheckRelativeJumpTablesAtHighBases() {
     constexpr std::size_t tableOffset = 16;
     Bytes text(32, 0x90);
@@ -1115,7 +1114,6 @@ int main() {
         CheckAddressOverflow();
         CheckHighVirtualAddress();
         CheckRelativeJumpTables();
-        CheckTrailingJumpTableReachability();
         CheckRelativeJumpTablesAtHighBases();
         CheckEmbeddedDataTables();
         CheckSyscallsBeforeLaterPadding();
@@ -1125,6 +1123,7 @@ int main() {
         CheckLargeZeroGaps();
         CheckGapWalkBranchTargets();
         CheckRelativeJumpTableDisplacementBounds();
+        CheckTrailingJumpTableReachability();
         std::cout << "Control-flow graph tests passed\n";
         return 0;
     } catch (const std::exception& error) {

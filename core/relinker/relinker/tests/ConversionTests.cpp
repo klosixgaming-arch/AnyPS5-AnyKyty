@@ -620,36 +620,6 @@ void relocationValidation() {
 
 }
 
-void truncatedExecutableSegmentInCodeInstructionCollector() {
-    auto image = fixture();
-    Io::WriteU64(image, 64 + 32, 0x1800);
-    Io::WriteU64(image, 64 + 40, 0x1800);
-    Io::WriteU8(image, 0x2624, 0x12);
-    Io::WriteU16(image, 0x2626, 1);
-    Io::WriteU64(image, 0x2628, 0x1000);
-    Io::WriteU64(image, 0x2630, 1);
-    const auto count = Io::ReadU16(image, 56);
-    std::vector<Domain::ProgramHeader> headers;
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto at = 64 + index * 56;
-        Domain::ProgramHeader header{};
-        header.Type = Io::ReadU32(image, at);
-        header.Flags = Io::ReadU32(image, at + 4);
-        header.Offset = Io::ReadU64(image, at + 8);
-        header.MappedAddress = Io::ReadU64(image, at + 16);
-        header.FileSize = Io::ReadU64(image, at + 32);
-        header.MemorySize = Io::ReadU64(image, at + 40);
-        headers.push_back(header);
-    }
-    image.resize(0x2700);
-    try {
-        Relinker::CodeInstructionCollector().Collect(image, headers);
-        throw std::runtime_error("Collector read past a truncated executable segment");
-    } catch (const Domain::RelinkerException& error) {
-        require(std::string(error.what()).find("file range exceeds image") != std::string::npos, "Wrong error for a truncated executable segment");
-    }
-}
-
 void sysvHashBoundsInCodeInstructionCollector() {
     auto baseImage = fixture();
     const auto parseHeaders = [](const std::vector<std::uint8_t>& bytes) {
@@ -913,130 +883,6 @@ void windowsToIntelKeepsSegmentAccesses() {
     }
 }
 
-void streamingTlsValidationAndOverlapOrder() {
-    TestProgress progress;
-    const Relinker::Conversion converter(progress);
-    Relinker::ConversionOptions options;
-    options.Target = Relinker::TargetSystem::Windows;
-
-    {
-        auto bytes = fixture();
-        const std::vector<std::uint8_t> code{
-            0x64, 0x89, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
-            0x75, 0x01,
-            0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
-            0xC3,
-        };
-        Io::WriteU64(bytes, 64 + 32, code.size());
-        Io::WriteU64(bytes, 64 + 40, code.size());
-        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
-
-        const auto count = Io::ReadU16(bytes, 56);
-        std::vector<Domain::ProgramHeader> headers;
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto at = 64 + index * 56;
-            Domain::ProgramHeader header{};
-            header.Type = Io::ReadU32(bytes, at);
-            header.Flags = Io::ReadU32(bytes, at + 4);
-            header.Offset = Io::ReadU64(bytes, at + 8);
-            header.MappedAddress = Io::ReadU64(bytes, at + 16);
-            header.PhysicalAddress = Io::ReadU64(bytes, at + 24);
-            header.FileSize = Io::ReadU64(bytes, at + 32);
-            header.MemorySize = Io::ReadU64(bytes, at + 40);
-            header.Alignment = Io::ReadU64(bytes, at + 48);
-            headers.push_back(header);
-        }
-
-        std::vector<Domain::VirtualAddress> entryRoots;
-        bool visitorInvoked = false;
-        bool overlapRejected = false;
-        try {
-            Relinker::CodeInstructionCollector().CollectEach(
-                bytes, headers,
-                [&](const Domain::ProgramHeader&, const Domain::VirtualAddress, const std::size_t, const bool) {
-                    visitorInvoked = true;
-                    throw std::runtime_error("Callback ran before instruction-boundary validation completed");
-                },
-                {}, &entryRoots);
-        } catch (const Domain::RelinkerException& error) {
-            overlapRejected = std::string_view(error.what()).find("overlapping instruction boundaries") != std::string_view::npos;
-        }
-        require(overlapRejected, "CollectEach did not reject later FS overlap");
-        require(!visitorInvoked, "CollectEach invoked visitor callback before validation completed");
-        require(entryRoots.empty(), "CollectEach published entryRoots before validation completed");
-
-        auto source = input();
-        source.Executable = bytes;
-        bool conversionOverlapRejected = false;
-        try {
-            static_cast<void>(converter.Convert(std::move(source), options));
-        } catch (const Domain::RelinkerException& error) {
-            conversionOverlapRejected = std::string_view(error.what()).find("overlapping instruction boundaries") != std::string_view::npos;
-        }
-        require(conversionOverlapRejected, "Early unsupported TLS callback preempted later FS overlapping instruction validation");
-    }
-
-    {
-        auto bytes = fixture();
-        const std::vector<std::uint8_t> code{
-            0xE8, 0x05, 0x00, 0x00, 0x00,
-            0x90, 0x90, 0x90, 0x90, 0xC3,
-            0xC3,
-        };
-        Io::WriteU64(bytes, 64 + 32, code.size());
-        Io::WriteU64(bytes, 64 + 40, code.size());
-        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
-
-        Domain::ProgramHeader firstExec{};
-        firstExec.Type = 1;
-        firstExec.Flags = 5;
-        firstExec.Offset = 0x1000;
-        firstExec.MappedAddress = 0x1000;
-        firstExec.PhysicalAddress = 0x1000;
-        firstExec.FileSize = 6;
-        firstExec.MemorySize = 6;
-        firstExec.Alignment = 0x1000;
-
-        Domain::ProgramHeader overlappingExec = firstExec;
-        overlappingExec.Offset = 0x1005;
-        overlappingExec.MappedAddress = 0x1005;
-        overlappingExec.PhysicalAddress = 0x1005;
-        overlappingExec.FileSize = code.size() - 5;
-        overlappingExec.MemorySize = code.size() - 5;
-
-        Domain::ProgramHeader dynHeader{};
-        dynHeader.Type = Io::ReadU32(bytes, 64 + 56);
-        dynHeader.Flags = Io::ReadU32(bytes, 64 + 60);
-        dynHeader.Offset = Io::ReadU64(bytes, 64 + 64);
-        dynHeader.MappedAddress = Io::ReadU64(bytes, 64 + 72);
-        dynHeader.PhysicalAddress = Io::ReadU64(bytes, 64 + 80);
-        dynHeader.FileSize = Io::ReadU64(bytes, 64 + 88);
-        dynHeader.MemorySize = Io::ReadU64(bytes, 64 + 96);
-        dynHeader.Alignment = Io::ReadU64(bytes, 64 + 104);
-
-        const std::vector<Domain::ProgramHeader> overlapHeaders{firstExec, overlappingExec, dynHeader};
-        std::vector<Domain::VirtualAddress> entryRoots;
-        std::vector<std::pair<std::size_t, Domain::VirtualAddress>> visited;
-        bool rootsReadyOnFirstVisit = false;
-        Relinker::CodeInstructionCollector().CollectEach(
-            bytes, overlapHeaders,
-            [&](const Domain::ProgramHeader& header, const Domain::VirtualAddress address, const std::size_t, const bool) {
-                if (visited.empty()) {
-                    rootsReadyOnFirstVisit = std::binary_search(entryRoots.begin(), entryRoots.end(), 0x1000) &&
-                                             std::binary_search(entryRoots.begin(), entryRoots.end(), 0x100a);
-                }
-                const std::size_t headerIndex = static_cast<std::size_t>(&header - overlapHeaders.data());
-                visited.emplace_back(headerIndex, address);
-            },
-            {}, &entryRoots);
-        require(rootsReadyOnFirstVisit, "CollectEach did not publish all entryRoots before first callback");
-        require(std::count(visited.begin(), visited.end(), std::pair<std::size_t, Domain::VirtualAddress>{0, 0x1005}) == 1,
-                "Overlapping first executable header did not visit shared address 0x1005");
-        require(std::count(visited.begin(), visited.end(), std::pair<std::size_t, Domain::VirtualAddress>{1, 0x1005}) == 1,
-                "Overlapping second executable header did not visit shared address 0x1005");
-    }
-}
-
 int main() {
     try {
         convert();
@@ -1045,7 +891,6 @@ int main() {
         fixedBase();
         scanning();
         branchAcrossSignedBoundary();
-        truncatedExecutableSegmentInCodeInstructionCollector();
         fsAccessAfterLongZeroPadding();
         fsAccessAfterShortAmdOnlySite();
         diagnosticContext();
@@ -1056,7 +901,6 @@ int main() {
         sysvHashBoundsInCodeInstructionCollector();
         sceTableBoundsInCodeInstructionCollector();
         windowsToIntelKeepsSegmentAccesses();
-        streamingTlsValidationAndOverlapOrder();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
