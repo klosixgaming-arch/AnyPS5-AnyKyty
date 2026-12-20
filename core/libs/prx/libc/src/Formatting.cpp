@@ -608,6 +608,13 @@ public:
             return 0;
         }
 
+        std::size_t span = 0;
+        if (const std::size_t mantissa = LibcDetail::DanglingExponentMantissa(token.c_str(), width, span); mantissa != 0) {
+            const std::string field(token, 0, mantissa);
+            const int matched = ReadHost([&] { return suppress ? HostSscanf(field.c_str(), directive, count) : HostSscanf(field.c_str(), directive, target, count); });
+            if (*count >= 0) *count = static_cast<int>(span);
+            return matched;
+        }
         return ReadHost([&] { return suppress ? HostSscanf(token.c_str(), directive, count) : HostSscanf(token.c_str(), directive, target, count); });
     }
 

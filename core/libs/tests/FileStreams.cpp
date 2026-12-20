@@ -3061,5 +3061,24 @@ int main(int argc, char** argv) {
             Require(std::fclose(native) == 0 && std::remove(argv[1]) == 0);
         }
     }
+    {
+        auto* writer = std::fopen(argv[1], "wb");
+        Require(writer != nullptr);
+        constexpr char payload[] = "1e+x 0x1p-y";
+        Require(std::fwrite(payload, 1, sizeof(payload) - 1, writer) == sizeof(payload) - 1);
+        Require(std::fclose(writer) == 0);
+        auto* native = std::fopen(argv[1], "rb");
+        Require(native != nullptr);
+        Require(std::setvbuf(native, nullptr, _IONBF, 0) == 0);
+        FileStream unbuffered(native);
+        float a = 0.0f;
+        float b = 0.0f;
+        char c1 = '?';
+        char c2 = '?';
+        const int scanned = fscanf_nid_postfix(&unbuffered, "%f%c %f%c", &a, &c1, &b, &c2);
+        Require(scanned == 4 && a == 1.0f && c1 == 'x' && b == 1.0f && c2 == 'y',
+                "unbuffered stream dangling exponent scan failed");
+        Require(std::fclose(native) == 0 && std::remove(argv[1]) == 0);
+    }
     std::cout << "PASS: stream objects, file operations, EOF and error handling\n";
 }
