@@ -55,7 +55,7 @@ if(BUILD_TESTING)
     set_tests_properties(guest_jemspace_default_heap PROPERTIES TIMEOUT 25)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME guest_jemspace_allocator_syscall COMMAND guest_jemspace_allocator_tests)
-        set_tests_properties(guest_jemspace_allocator_syscall PROPERTIES TIMEOUT 25 ENVIRONMENT "APS5_GUEST_COPY_SYSCALL=1")
+        set_tests_properties(guest_jemspace_allocator_syscall PROPERTIES TIMEOUT 25 ENVIRONMENT "APS5_GUEST_COPY_SYSCALL=1;APS5_NO_DIRECT_GUEST_COPY=1")
     endif()
     add_test_executable(guest_jemspace_fault_tests
         ${LIBS_INCLUDE_DIR}/tests/GuestJemspaceAllocator.cpp Export.cpp GuestPages.cpp)

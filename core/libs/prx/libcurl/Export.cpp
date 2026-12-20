@@ -4,6 +4,7 @@
 #include "prx/libcurl/include/InventoryExports.hpp"
 #include "prx/libcurl/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 
@@ -496,10 +497,14 @@ struct EasyCache {
     EasyContext* context = nullptr;
 };
 
-thread_local EasyCache easyCache;
+struct EasyCacheTag {};
+
+EasyCache& ThreadEasyCache() {
+    return HostThreadLocal<EasyCache, EasyCacheTag>();
+}
 
 void CacheEasy(CURL* easy, EasyContext* context, std::uint64_t epoch) {
-    easyCache = {epoch, easy, context};
+    ThreadEasyCache() = {epoch, easy, context};
 }
 
 struct EasyOptionTable {
@@ -634,7 +639,8 @@ std::shared_ptr<EasyContext> FindEasy(CURL* easy) {
 
 EasyContext* FindEasyRaw(CURL* easy) {
     const auto epoch = easyEpoch.load(std::memory_order_acquire);
-    if (easyCache.handle == easy && easyCache.epoch == epoch) return easyCache.context;
+    const auto& cache = ThreadEasyCache();
+    if (cache.handle == easy && cache.epoch == epoch) return cache.context;
     std::lock_guard lock(contextMutex);
     const auto lockedEpoch = easyEpoch.load(std::memory_order_relaxed);
     const auto found = easies.find(easy);
@@ -1381,7 +1387,7 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
         std::lock_guard lock(contextMutex);
         easies.erase(easy);
         easyEpoch.fetch_add(1, std::memory_order_release);
-        if (easyCache.handle == easy) easyCache = {};
+        if (auto& cache = ThreadEasyCache(); cache.handle == easy) cache = {};
         return CURL_PUSH_DENY;
     }
     using Function = int (APS5_VABI*)(CURL*, CURL*, size_t, struct curl_pushheaders*, void*);
@@ -1391,7 +1397,7 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
         std::lock_guard lock(contextMutex);
         easies.erase(easy);
         easyEpoch.fetch_add(1, std::memory_order_release);
-        if (easyCache.handle == easy) easyCache = {};
+        if (auto& cache = ThreadEasyCache(); cache.handle == easy) cache = {};
     }
     return result;
 }
@@ -1781,7 +1787,7 @@ void APS5_VABI curl_easy_cleanup_nid_postfix(CURL* handle) {
     std::lock_guard lock(contextMutex);
     easies.erase(handle);
     easyEpoch.fetch_add(1, std::memory_order_release);
-    if (easyCache.handle == handle) easyCache = {};
+    if (auto& cache = ThreadEasyCache(); cache.handle == handle) cache = {};
 }
 
 std::int32_t APS5_VABI curl_mime_name_nid_postfix(curl_mimepart* part, const char* name) {
