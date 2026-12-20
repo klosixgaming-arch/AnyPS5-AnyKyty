@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/pipeline/strictWatch.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
@@ -931,6 +932,196 @@ const char* ProbeStaleCpuDirtyImageAllowsLabelCoalescing(GraphicContext& graphic
 	return failure;
 }
 
+const char* ProbeDeferredWriteAroundGpuSiblingSkipsReadback(GraphicContext& graphics) {
+	constexpr uint64_t Page         = 0x4000;
+	constexpr uint64_t MapSize      = StrictWatch::MinSize + 2 * Page;
+	constexpr uint32_t SiblingVal   = 0xA1B2C3D4u;
+	constexpr uint32_t WriteVal     = 0x55667788u;
+	constexpr uint32_t DmaVal       = 0x11223344u;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, MapSize, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for deferred-write sibling test");
+	const auto base       = reinterpret_cast<uint64_t>(guest);
+	const auto page       = base + Page;
+	const auto sibling    = page + 0x000u;
+	const auto label_addr = page + 0x080u;
+	const auto write_addr = page + 0x100u;
+	const auto dma_addr   = page + 0x140u;
+	const auto clock_addr = page + 0x180u;
+	const auto copy_dst   = base + 2 * Page;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, MapSize); }};
+
+	const std::vector<uint8_t> zeros(MapSize, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu          = renderer.GetGpu();
+		auto& buffers      = renderer.GetBufferCache();
+		auto& scheduler    = renderer.GetCommandScheduler();
+		auto& strict_watch = renderer.GetStrictWatch();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			renderer.GetTextureCache().UnmapMemory(base, MapSize);
+			strict_watch.UnmapMemory(base, MapSize);
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, base, MapSize);
+			renderer.ShutdownGpu();
+		}};
+
+		gpu.SendCommandSync([&] {
+			(void)buffers.ObtainRange(sibling, sizeof(uint32_t), true, true);
+			buffers.FillBuffer(sibling, sizeof(uint32_t), SiblingVal, false);
+			scheduler.Flush();
+		});
+		const uint64_t watch_version = strict_watch.Watch(page, StrictWatch::MinSize);
+
+		std::vector<uint32_t> cmd;
+		AppendReleaseMem32(cmd, label_addr, 1u);
+		AppendWaitRegMem32Equal(cmd, label_addr, 1u);
+		AppendWriteData32(cmd, write_addr, WriteVal);
+		cmd.push_back(KYTY_PM4(7, Pm4::IT_DMA_DATA, 0));
+		cmd.push_back(2u << 29u);
+		cmd.push_back(DmaVal);
+		cmd.push_back(0u);
+		cmd.push_back(Low32(dma_addr));
+		cmd.push_back(High32(dma_addr));
+		cmd.push_back(sizeof(uint32_t));
+		cmd.push_back(KYTY_PM4(6, Pm4::IT_COPY_DATA, 0));
+		cmd.push_back(0x4u | (1u << 8u) | (1u << 16u) | (1u << 30u));
+		cmd.push_back(0u);
+		cmd.push_back(0u);
+		cmd.push_back(Low32(clock_addr));
+		cmd.push_back(High32(clock_addr));
+		gpu.Submit(cmd);
+		gpu.WaitForIdle();
+
+		bool sibling_still_gpu = false;
+		gpu.SendCommandSync([&] {
+			scheduler.Finish();
+			scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+			sibling_still_gpu = buffers.IsRegionGpuModified(sibling, sizeof(uint32_t));
+		});
+		if (!sibling_still_gpu) {
+			failure = "deferred write triggered a readback that evicted GPU-modified sibling bytes";
+		}
+
+		if (failure == nullptr) {
+			std::vector<std::pair<uint64_t, uint64_t>> changed_runs;
+			strict_watch.Changed(write_addr, sizeof(uint32_t), watch_version, changed_runs);
+			if (changed_runs.empty()) {
+				failure = "deferred write did not invalidate StrictWatch for GPU-modified sibling page";
+			}
+		}
+
+		uint64_t clock_backing = 0;
+		if (failure == nullptr) {
+			const auto w = ReadBackingWord(write_addr, "could not read deferred write_addr backing");
+			const auto d = ReadBackingWord(dma_addr, "could not read deferred dma_addr backing");
+			Require(Libs::LibKernel::Memory::TryReadBacking(clock_addr, &clock_backing, sizeof(clock_backing)),
+			        "could not read deferred clock_addr backing");
+			if (w != WriteVal) {
+				failure = "deferred WRITE_DATA value mismatch in backing";
+			} else if (d != DmaVal) {
+				failure = "deferred DMA_DATA value mismatch in backing";
+			} else if (clock_backing == 0u) {
+				failure = "deferred reference-clock copy wrote zero to backing";
+			}
+		}
+
+		if (failure == nullptr) {
+			gpu.SendCommandSync([&] {
+				buffers.MaterializeWaitLabels(write_addr, sizeof(uint32_t));
+				buffers.CopyBuffer(copy_dst, page, 0x200u, false, false);
+				scheduler.Flush();
+				scheduler.Finish();
+				buffers.ReadMemory(copy_dst, 0x200u);
+			});
+			const auto c_sib   = ReadBackingWord(copy_dst + 0x000u, "could not read copied sibling");
+			const auto c_write = ReadBackingWord(copy_dst + 0x100u, "could not read copied write_addr");
+			const auto c_dma   = ReadBackingWord(copy_dst + 0x140u, "could not read copied dma_addr");
+			uint64_t   c_clock = 0;
+			Require(Libs::LibKernel::Memory::TryReadBacking(copy_dst + 0x180u, &c_clock, sizeof(c_clock)),
+			        "could not read copied clock_addr");
+			if (c_sib != SiblingVal) {
+				failure = "GPU buffer sibling value was lost after deferred writes";
+			} else if (c_write != WriteVal) {
+				failure = "GPU buffer did not observe deferred WRITE_DATA value";
+			} else if (c_dma != DmaVal) {
+				failure = "GPU buffer did not observe deferred DMA_DATA value";
+			} else if (c_clock == 0u || c_clock != clock_backing) {
+				failure = "GPU buffer did not observe deferred reference-clock value";
+			}
+		}
+
+		if (failure == nullptr) {
+			const auto part_addr = page + 0x200u;
+			const auto line_gpu  = page + 0x400u;
+			const auto line_def  = page + 0x410u;
+			constexpr uint32_t PartGpuVal  = 0xaaaa1111u;
+			constexpr uint32_t LineGpuVal  = 0x12345678u;
+			constexpr uint32_t LineDefVal  = 0x778899aau;
+			const std::array<uint32_t, 4> part_words {0x0000deadu, 0xbbbb2222u, 0xcccc3333u, 0xdddd4444u};
+			auto& textures = renderer.GetTextureCache();
+			ImageId img_id {};
+			gpu.SendCommandSync([&] {
+				(void)buffers.ObtainRange(part_addr, sizeof(uint32_t), true, true);
+				buffers.FillBuffer(part_addr, sizeof(uint32_t), PartGpuVal, false);
+				(void)buffers.ObtainRange(line_gpu, sizeof(uint32_t), true, true);
+				buffers.FillBuffer(line_gpu, sizeof(uint32_t), LineGpuVal, false);
+				scheduler.Flush();
+				scheduler.Finish();
+				TextureCache::ImageDesc desc {};
+				desc.type                 = TextureCache::BindingType::Texture;
+				desc.info.data            = {line_gpu, 0};
+				desc.info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+				desc.info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+				desc.info.type            = Prospero::ImageType::kColor2D;
+				desc.info.extent          = vk::Extent3D {16u, 16u, 1u};
+				desc.info.resources       = {.levels = 1u, .layers = 1u};
+				desc.info.pitch           = 16u;
+				desc.info.bytes_per_block = 4u;
+				desc.info.samples         = 1u;
+				desc.info.tile_mode       = Prospero::TileMode::kLinear;
+				desc.info.UpdateSize();
+				desc.view_info.format      = vk::Format::eR8G8B8A8Unorm;
+				desc.view_info.type        = vk::ImageViewType::e2D;
+				desc.view_info.aspect      = vk::ImageAspectFlagBits::eColor;
+				desc.view_info.level_count = 1u;
+				desc.view_info.layer_count = 1u;
+				img_id = textures.FindImage(desc);
+			});
+			Require(static_cast<bool>(img_id), "could not register same-page linear image");
+			renderer.WriteFromCompletion(reinterpret_cast<void*>(part_addr), part_words.data(),
+			                             sizeof(part_words));
+			renderer.WriteFromCompletion(reinterpret_cast<void*>(line_def), &LineDefVal, sizeof(LineDefVal));
+			gpu.SendCommandSync([&] {
+				textures.UpdateImage(img_id);
+				buffers.CopyBuffer(copy_dst, part_addr, sizeof(part_words), false, false);
+				buffers.CopyBuffer(copy_dst + 0x40u, line_gpu, 0x20u, false, false);
+				scheduler.Flush();
+				scheduler.Finish();
+				buffers.ReadMemory(copy_dst, 0x60u);
+			});
+			const auto p0 = ReadBackingWord(copy_dst + 0x00u, "could not read partial overlap word 0");
+			const auto p1 = ReadBackingWord(copy_dst + 0x04u, "could not read partial overlap word 1");
+			const auto p2 = ReadBackingWord(copy_dst + 0x08u, "could not read partial overlap word 2");
+			const auto p3 = ReadBackingWord(copy_dst + 0x0cu, "could not read partial overlap word 3");
+			const auto l0 = ReadBackingWord(copy_dst + 0x40u, "could not read same-line gpu word");
+			const auto l1 = ReadBackingWord(copy_dst + 0x50u, "could not read same-line deferred word");
+			if (p0 != PartGpuVal) {
+				failure = "partial-overlap deferred write clobbered GPU-dirty prefix";
+			} else if (p1 != part_words[1] || p2 != part_words[2] || p3 != part_words[3]) {
+				failure = "partial-overlap deferred write dropped clean tail subrange";
+			} else if (l0 != LineGpuVal || l1 != LineDefVal) {
+				failure = "same-line completion replay failed during locked image update";
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -961,6 +1152,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeStaleCpuDirtyImageAllowsLabelCoalescing(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeDeferredWriteAroundGpuSiblingSkipsReadback(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}

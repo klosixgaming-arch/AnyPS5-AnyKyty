@@ -253,7 +253,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		return true;
 	}
 	if (access == PageFaultAccess::Write && GuestGpu::IsGpuThread()) {
-		m_bda_generation++;
+		m_bda_generation.fetch_add(1, std::memory_order_release);
 	}
 	if (access == PageFaultAccess::Write) {
 		const auto owner   = m_buffer_cache.InvalidateFaultedPage(fault_vaddr);
@@ -303,7 +303,25 @@ void RenderContext::QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
 		m_replayed_writes.emplace_back(vaddr, size);
-		m_replayed_writes_queued.store(m_replayed_writes.size(), std::memory_order_release);
+		m_replayed_writes_queued.store(m_replayed_writes.size() + m_completion_replays.size(), std::memory_order_release);
+		post = urgent && !std::exchange(m_replayed_writes_posted, true);
+	}
+	if (post) {
+		m_gpu->PostUrgentCommand([this] { ApplyReplayedWrites(); }, false);
+	}
+}
+
+void RenderContext::QueueCompletionReplay(uint64_t vaddr, uint64_t size) noexcept {
+	std::shared_lock teardown(m_fault_mutex);
+	if (m_faults_closed.load(std::memory_order_acquire)) {
+		return;
+	}
+	const bool urgent = m_gpu != nullptr && m_gpu->Pipelined();
+	bool       post   = false;
+	{
+		std::lock_guard lock(m_replayed_writes_mutex);
+		m_completion_replays.emplace_back(vaddr, size);
+		m_replayed_writes_queued.store(m_replayed_writes.size() + m_completion_replays.size(), std::memory_order_release);
 		post = urgent && !std::exchange(m_replayed_writes_posted, true);
 	}
 	if (post) {
@@ -313,13 +331,27 @@ void RenderContext::QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
 
 void RenderContext::ApplyReplayedWrites() {
 	std::vector<std::pair<uint64_t, uint64_t>> writes;
+	std::vector<std::pair<uint64_t, uint64_t>> completions;
 	std::vector<std::pair<uint64_t, uint64_t>> invalidations;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
 		writes.swap(m_replayed_writes);
+		completions.swap(m_completion_replays);
 		invalidations.swap(m_replayed_invalidations);
 		m_replayed_writes_posted = false;
 		m_replayed_writes_queued.store(0, std::memory_order_release);
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> clean_subranges;
+	for (const auto& [begin, range_size]: completions) {
+		clean_subranges.clear();
+		m_buffer_cache.CollectNonGpuDirtySubranges(begin, range_size, clean_subranges);
+		for (const auto& [sub_begin, sub_size]: clean_subranges) {
+			if (!m_texture_cache.IsRegionGpuModifiedAllowLocked(sub_begin, sub_size) &&
+			    m_texture_cache.WriteBackTick(sub_begin, sub_size) == 0) {
+				BufferCache::NoteReplayedCompletion();
+				writes.emplace_back(sub_begin, sub_size);
+			}
+		}
 	}
 	ApplyTakenReplayedWrites(writes, false);
 	bool rt_invalidated = false;
@@ -333,6 +365,7 @@ void RenderContext::ApplyReplayedWrites() {
 void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 	const auto end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
 	std::vector<std::pair<uint64_t, uint64_t>> writes;
+	std::vector<std::pair<uint64_t, uint64_t>> completions;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
 		const auto taken = std::ranges::partition(m_replayed_writes, [&](const std::pair<uint64_t, uint64_t>& write) {
@@ -340,7 +373,24 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 		});
 		writes.assign(taken.begin(), taken.end());
 		m_replayed_writes.erase(taken.begin(), taken.end());
-		m_replayed_writes_queued.store(m_replayed_writes.size(), std::memory_order_release);
+		const auto taken_comp = std::ranges::partition(m_completion_replays, [&](const std::pair<uint64_t, uint64_t>& write) {
+			return write.first >= end || vaddr >= write.first + write.second;
+		});
+		completions.assign(taken_comp.begin(), taken_comp.end());
+		m_completion_replays.erase(taken_comp.begin(), taken_comp.end());
+		m_replayed_writes_queued.store(m_replayed_writes.size() + m_completion_replays.size(), std::memory_order_release);
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> clean_subranges;
+	for (const auto& [begin, range_size]: completions) {
+		clean_subranges.clear();
+		m_buffer_cache.CollectNonGpuDirtySubranges(begin, range_size, clean_subranges);
+		for (const auto& [sub_begin, sub_size]: clean_subranges) {
+			if (!m_texture_cache.IsRegionGpuModifiedAllowLocked(sub_begin, sub_size) &&
+			    m_texture_cache.WriteBackTick(sub_begin, sub_size) == 0) {
+				BufferCache::NoteReplayedCompletion();
+				writes.emplace_back(sub_begin, sub_size);
+			}
+		}
 	}
 	if (!writes.empty()) {
 		BufferCache::NoteReplayedEarly(writes.size());
@@ -484,34 +534,34 @@ void RenderContext::NoteCompletionWrite(uint64_t vaddr, uint64_t size, bool note
 	}
 	m_buffer_cache.InvalidateUnlessGpuModified(vaddr, size, gpu_pages);
 	m_texture_cache.InvalidateMemory(vaddr, size);
+	m_strict_watch.InvalidateMemory(vaddr, size);
+	m_bda_generation.fetch_add(1, std::memory_order_release);
 	const bool avoid_blocking = CommandScheduler::InDeferredOperation() && !GuestGpu::IsGpuThread() &&
 	                            m_gpu != nullptr && !m_gpu->IsStopping();
+	const auto handle_clean = [&](uint64_t sub_begin, uint64_t sub_size) {
+		const auto modified = avoid_blocking
+		                          ? m_texture_cache.TryIsRegionGpuModified(sub_begin, sub_size)
+		                          : std::optional<bool> {m_texture_cache.IsRegionGpuModified(sub_begin, sub_size)};
+		if (!modified.has_value()) {
+			QueueCompletionReplay(sub_begin, sub_size);
+		} else if (!*modified && m_texture_cache.WriteBackTick(sub_begin, sub_size) == 0) {
+			BufferCache::NoteReplayedCompletion();
+			QueueReplayedWrite(sub_begin, sub_size);
+		}
+	};
+	std::vector<std::pair<uint64_t, uint64_t>> clean_subranges;
 	for (const auto& [address, bytes]: gpu_pages) {
 		for (auto begin = address; begin < address + bytes;) {
 			const auto end        = std::min((begin | (TRACKER_PAGE_SIZE - 1)) + 1, address + bytes);
 			const auto range_size = end - begin;
-			if (m_buffer_cache.NoGpuBytesNow(begin, range_size)) {
-				const auto modified = avoid_blocking
-				                          ? m_texture_cache.TryIsRegionGpuModified(begin, range_size)
-				                          : std::optional<bool> {m_texture_cache.IsRegionGpuModified(begin, range_size)};
-				if (!modified.has_value()) {
-					const auto finish = [this, begin, range_size] {
-						if (m_buffer_cache.NoGpuBytesNow(begin, range_size) &&
-						    !m_texture_cache.IsRegionGpuModified(begin, range_size) &&
-						    m_texture_cache.WriteBackTick(begin, range_size) == 0) {
-							m_strict_watch.InvalidateMemory(begin, range_size);
-							BufferCache::NoteReplayedCompletion();
-							QueueReplayedWrite(begin, range_size);
-						}
-					};
-					if (!(m_gpu->Pipelined() && m_gpu->PostReadbackCommand(finish))) {
-						m_gpu->SendCommand(finish);
-					}
-				} else if (!*modified && m_texture_cache.WriteBackTick(begin, range_size) == 0) {
-					m_strict_watch.InvalidateMemory(begin, range_size);
-					BufferCache::NoteReplayedCompletion();
-					QueueReplayedWrite(begin, range_size);
+			if (!m_buffer_cache.NoGpuBytesNow(begin, range_size)) {
+				clean_subranges.clear();
+				m_buffer_cache.CollectNonGpuDirtySubranges(begin, range_size, clean_subranges);
+				for (const auto& [sub_begin, sub_size]: clean_subranges) {
+					handle_clean(sub_begin, sub_size);
 				}
+			} else {
+				handle_clean(begin, range_size);
 			}
 			begin = end;
 		}
@@ -1707,8 +1757,9 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 		const auto mapping_epoch = m_mapping_epoch.load(std::memory_order_acquire);
 		const auto reg_epoch     = m_buffer_cache.RegisterEpoch();
 		const bool same_layout   = reg_epoch == m_bda_sync_epochs[1] && mapping_epoch == m_bda_sync_epochs[2];
+		const auto bda_generation = m_bda_generation.load(std::memory_order_acquire);
 		const bool needs_sync =
-		    (!same_layout || m_bda_synced_generation != m_bda_generation) &&
+		    (!same_layout || m_bda_synced_generation != bda_generation) &&
 		    (RegionManager::CpuDirtyEpoch() != m_bda_sync_epochs[0] || !same_layout || m_buffer_cache.HasKeptPages());
 		if (needs_sync || !m_buffer_cache.HasUnimportedLayout(mapping_epoch)) {
 			std::shared_lock lock(m_mapped_ranges_mutex);
@@ -1736,9 +1787,10 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 			const std::array<uint64_t, 3> epochs {RegionManager::CpuDirtyEpoch(),
 			                                      m_buffer_cache.RegisterEpoch(), m_mapped_ranges_version};
 			const bool locked_same_layout = epochs[1] == m_bda_sync_epochs[1] && epochs[2] == m_bda_sync_epochs[2];
+			const auto locked_bda_generation = m_bda_generation.load(std::memory_order_acquire);
 			if ((epochs != m_bda_sync_epochs || m_buffer_cache.HasKeptPages()) &&
-			    (!locked_same_layout || m_bda_synced_generation != m_bda_generation)) {
-				m_bda_synced_generation = m_bda_generation;
+			    (!locked_same_layout || m_bda_synced_generation != locked_bda_generation)) {
+				m_bda_synced_generation = locked_bda_generation;
 				for (const auto& [vaddr, size]: m_bda_mapped_since_sync) {
 					m_buffer_cache.ForceSynchronization(vaddr, size);
 				}

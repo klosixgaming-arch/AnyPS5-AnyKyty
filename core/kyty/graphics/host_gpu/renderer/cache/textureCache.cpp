@@ -5855,6 +5855,25 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool inc
 	return modified;
 }
 
+bool TextureCache::IsRegionGpuModifiedAllowLocked(uint64_t address, uint64_t size,
+                                                  bool include_depth_aliases) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size)) {
+		return false;
+	}
+	const bool       held = m_lock.OwnedByCurrentThread();
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!held) {
+		lock.lock();
+	}
+	bool modified = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		const bool aliases_modified_depth = include_depth_aliases && image.depth_id && m_slot_images[image.depth_id].IsGpuModified();
+		modified = !image.IsDefinitelyCpuDirty() && (image.depth_id ? aliases_modified_depth : image.IsGpuModified());
+		return modified;
+	});
+	return modified;
+}
+
 std::optional<bool> TextureCache::TryIsRegionGpuModified(uint64_t address, uint64_t size,
                                                          bool include_depth_aliases) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size)) {
@@ -5894,8 +5913,7 @@ bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 }
 
 bool TextureCache::InvalidateFromCompletion(uint64_t address, uint64_t size) {
-	auto& gpu = m_scheduler.Context().GetGpu();
-	if (gpu.IsStopping()) {
+	if (!m_scheduler.Context().HasGpu() || m_scheduler.Context().GetGpu().IsStopping()) {
 		FlushLazyReadback(address, size, false);
 		Common::ScopedLock lock {m_lock};
 		return InvalidateLocked(address, size);

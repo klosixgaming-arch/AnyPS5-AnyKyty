@@ -180,6 +180,8 @@ public:
 	[[nodiscard]] bool HasGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases = false);
+	[[nodiscard]] bool IsRegionGpuModifiedAllowLocked(uint64_t address, uint64_t size,
+	                                                  bool include_depth_aliases = false);
 	[[nodiscard]] std::optional<bool> TryIsRegionGpuModified(uint64_t address, uint64_t size,
 	                                                         bool include_depth_aliases = false);
 	[[nodiscard]] bool MayHoldImages(uint64_t address, uint64_t size) const noexcept;

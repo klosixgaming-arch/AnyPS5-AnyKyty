@@ -88,6 +88,7 @@ public:
 	bool                                    ShutdownGpu(bool closing_process = false);
 	void                                    ReleaseDeviceMemory();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
+	[[nodiscard]] bool                      HasGpu() const noexcept { return m_gpu != nullptr; }
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
 
 	Common::Mutex&      GetMutex() { return m_mutex; }
@@ -121,7 +122,7 @@ public:
 	void NoteOperation(uint64_t submit_id, bool after_wait) noexcept {
 		if (submit_id != m_bda_submit || after_wait) {
 			m_bda_submit = submit_id;
-			m_bda_generation++;
+			m_bda_generation.fetch_add(1, std::memory_order_release);
 		}
 	}
 	[[nodiscard]] bool WriteAroundGpuWrites(void* destination, const void* data, uint64_t size);
@@ -196,6 +197,7 @@ private:
 	friend struct BufferCacheTestAccess;
 	void ProfileFlip() noexcept;
 	void QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
+	void QueueCompletionReplay(uint64_t vaddr, uint64_t size) noexcept;
 	void ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uint64_t>>& writes, bool early);
 	void NoteCompletionWrite(uint64_t vaddr, uint64_t size, bool note_texture = true) noexcept;
 	bool ReserveMirrorRange(uint64_t address, uint64_t size);
@@ -246,6 +248,7 @@ private:
 	std::atomic<bool>         m_device_released {false};
 	std::mutex                m_replayed_writes_mutex;
 	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_writes;
+	std::vector<std::pair<uint64_t, uint64_t>> m_completion_replays;
 	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_invalidations;
 	std::atomic<size_t>       m_replayed_writes_queued {0};
 	bool                      m_replayed_writes_posted = false;
@@ -283,13 +286,13 @@ private:
 		std::vector<std::pair<uint64_t, uint64_t>> written;
 	};
 	[[nodiscard]] std::array<uint64_t, 3> ReachLayout() const {
-		return {m_bda_generation, m_buffer_cache.RegisterEpoch(), m_mapped_ranges_version};
+		return {m_bda_generation.load(std::memory_order_acquire), m_buffer_cache.RegisterEpoch(), m_mapped_ranges_version};
 	}
 	std::vector<std::unique_ptr<BufferTable>> m_buffer_tables;
 	std::vector<BufferTable*> m_dma_sets;
 	std::vector<uint64_t>     m_walk_blases;
 	std::array<uint64_t, 3> m_bda_sync_epochs {UINT64_MAX, UINT64_MAX, UINT64_MAX};
-	uint64_t m_bda_generation        = 1;
+	std::atomic<uint64_t> m_bda_generation {1};
 	uint64_t m_bda_synced_generation = 0;
 	uint64_t m_bda_unbounded_ops = 0;
 	bool m_first_bda_expansion_reported = false;

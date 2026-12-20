@@ -2197,7 +2197,6 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 			}
 			publication->store(true, std::memory_order_release);
 		} else {
-			m_renderer.PrepareGpuWrite(dst, bytes);
 			tick = scheduler.CurrentTick();
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 			using Producer = CommandScheduler::LabelProducer;
@@ -2270,7 +2269,6 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 		if (valid && !buffers.HasGpuDirtyBytes(dst_address, num_bytes) &&
 		    !HasWaitImage(m_renderer.GetTextureCache(), dst_address, num_bytes) &&
 		    LibKernel::Memory::FindBackingPointer(dst_address, num_bytes) != nullptr) {
-			m_renderer.PrepareGpuWrite(address, num_bytes);
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 			scheduler.DeferPriorityOperation([this, address, num_bytes, done] {
 				const auto value = Sync::ReadReferenceClock();

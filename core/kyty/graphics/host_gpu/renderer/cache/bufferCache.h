@@ -198,6 +198,8 @@ public:
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasTrackedGpuDirtyBytes(uint64_t vaddr, uint64_t size);
+	void               CollectNonGpuDirtySubranges(uint64_t vaddr, uint64_t size,
+	                                               std::vector<std::pair<uint64_t, uint64_t>>& out);
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
@@ -386,7 +388,7 @@ public:
 	}
 
 private:
-	void MaterializePendingLabels(uint64_t address, uint64_t bytes);
+	bool MaterializePendingLabels(uint64_t address, uint64_t bytes);
 	friend struct BufferCacheTestAccess;
 	friend struct UploadBatchFlushTestAccess;
 	friend struct MirrorWindowsTestAccess;
