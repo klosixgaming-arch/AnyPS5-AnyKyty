@@ -614,6 +614,7 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 					}
 				}
 #endif
+				LibKernel::Memory::TrimViewPages();
 			}
 		}
 		if (m_libraries != nullptr) {

@@ -604,13 +604,48 @@ bool SparseReadsEnabled() {
 }
 #endif
 
+#ifndef _WIN32
+bool PreadExact(int file, uint8_t* destination, uint64_t bytes, uint64_t file_offset) {
+	uint64_t done = 0;
+	while (done < bytes) {
+		const auto chunk = static_cast<size_t>(std::min<uint64_t>(bytes - done, uint64_t {1} << 30u));
+		const auto read = ::pread(file, destination + done, chunk, static_cast<off_t>(file_offset + done));
+		if (read > 0) {
+			done += static_cast<uint64_t>(read);
+			continue;
+		}
+		if (read < 0 && errno == EINTR) continue;
+		return false;
+	}
+	return true;
+}
+
+void ReadViewSlice(const ViewState& state, uint8_t* destination, uint64_t offset, uint64_t bytes) {
+	for (uint64_t cursor = offset; cursor < offset + bytes;) {
+		const bool guest = cursor < state.guest_bytes;
+		const int file = guest ? state.guest_file : state.direct_file;
+		const uint64_t file_start = guest ? 0 : state.guest_bytes;
+		const uint64_t stop = guest ? std::min(offset + bytes, state.guest_bytes) : offset + bytes;
+		auto* out = destination + (cursor - offset);
+		if (file < 0 || !PreadExact(file, out, stop - cursor, cursor - file_start)) {
+			std::memcpy(out, state.base + cursor, stop - cursor);
+		}
+		cursor = stop;
+	}
+}
+#endif
+
 void CopyFromView(uint8_t* destination, uint64_t offset, uint64_t bytes) {
 	const auto& state = State();
 #ifdef _WIN32
 	std::memcpy(destination, state.base + offset, bytes);
 #else
-	if (bytes < SeekMinBytes || state.guest_file < 0) {
+	if (state.guest_file < 0) {
 		std::memcpy(destination, state.base + offset, bytes);
+		return;
+	}
+	if (bytes < SeekMinBytes) {
+		ReadViewSlice(state, destination, offset, bytes);
 		return;
 	}
 	const auto end = offset + bytes;
@@ -623,7 +658,9 @@ void CopyFromView(uint8_t* destination, uint64_t offset, uint64_t bytes) {
 		auto* out = destination + (cursor - offset);
 		const auto data = ::lseek(file, static_cast<off_t>(cursor - file_start), SEEK_DATA);
 		if (data < 0 && errno != ENXIO) {
-			std::memcpy(out, state.base + cursor, file_stop - cursor);
+			if (!PreadExact(file, out, file_stop - cursor, cursor - file_start)) {
+				std::memcpy(out, state.base + cursor, file_stop - cursor);
+			}
 			cursor = file_stop;
 			continue;
 		}
@@ -635,7 +672,9 @@ void CopyFromView(uint8_t* destination, uint64_t offset, uint64_t bytes) {
 			continue;
 		}
 		const auto copy_end = std::min(file_stop, (cursor & ~(chunk - 1u)) + chunk);
-		std::memcpy(out, state.base + cursor, copy_end - cursor);
+		if (!PreadExact(file, out, copy_end - cursor, cursor - file_start)) {
+			std::memcpy(out, state.base + cursor, copy_end - cursor);
+		}
 		cursor = copy_end;
 		chunk = std::min(chunk * 2u, SeekLastChunk);
 	}
@@ -1176,6 +1215,15 @@ bool GuestViewRange(const uint8_t** base, uint64_t* guest_bytes, uint64_t* view_
 	*guest_bytes = state.guest_bytes;
 	*view_bytes = state.view_bytes;
 	return true;
+}
+
+void TrimViewPages() noexcept {
+#ifdef __linux__
+	if (!Shim::ViewEnabled()) return;
+	const auto& state = State();
+	if (state.base == nullptr || state.guest_file < 0 || state.view_bytes == 0) return;
+	::madvise(state.base, state.view_bytes, MADV_DONTNEED);
+#endif
 }
 
 #ifdef __linux__
