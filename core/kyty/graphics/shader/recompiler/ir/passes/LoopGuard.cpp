@@ -7,8 +7,28 @@
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
 
+struct BlockIndexGuard {
+	const BlockList& blocks;
+	explicit BlockIndexGuard(const BlockList& list): blocks(list) {
+		for (uint32_t i = 0; i < blocks.size(); ++i) {
+			blocks[i]->SetDefinition(i);
+		}
+	}
+	~BlockIndexGuard() {
+		for (auto* block: blocks) {
+			block->SetDefinition(0u);
+		}
+	}
+};
+
 size_t BlockAt(const Program& program, const Block* block) {
-	return static_cast<size_t>(std::ranges::find(program.blocks, block) - program.blocks.begin());
+	if (block == nullptr) {
+		return program.blocks.size();
+	}
+	const auto index = static_cast<size_t>(block->Definition());
+	return index < program.blocks.size() && program.blocks[index] == block
+	           ? index
+	           : program.blocks.size();
 }
 
 bool LeaveAfter(Block& exit, Block& stay, Value done, uint32_t limit, bool mark) {
@@ -125,18 +145,19 @@ bool BodyValuesLeave(const Program& program, size_t first, size_t last, const Bl
 bool DominatesLatch(const Program& program, const Block* block, const Block& header, const Block* latch, size_t first,
                     size_t last) {
 	if (block == &header || block == latch) return true;
-	std::vector<bool>         seen(program.blocks.size());
+	std::vector<uint8_t>      seen(last - first + 1u, 0u);
 	std::vector<const Block*> stack {&header};
-	seen[first] = true;
+	seen[0u] = 1u;
 	while (!stack.empty()) {
 		const auto* at = stack.back();
 		stack.pop_back();
 		for (const auto* next: at->ImmSuccessors()) {
-			if (next == block || !InsideLoop(program, next, first, last)) continue;
-			if (next == latch) return false;
+			if (next == block) continue;
 			const auto index = BlockAt(program, next);
-			if (seen[index]) continue;
-			seen[index] = true;
+			if (index < first || index > last) continue;
+			if (next == latch) return false;
+			if (seen[index - first] != 0u) continue;
+			seen[index - first] = 1u;
 			stack.push_back(next);
 		}
 	}
@@ -448,17 +469,25 @@ static const char* GuardLoopImpl(Program& program, Block& header, uint32_t limit
 	if (!conditional && !plain) return "back edge is neither conditional nor plain";
 	const bool mark      = mode == LoopExit::Guard;
 	const auto zero_exit = [&](const Inst& phi) { return mode == LoopExit::EmptyWalk || !phi.HasUses(); };
-	Block*     exit      = nullptr;
-	Block*     stay      = nullptr;
+	Block*             exit      = nullptr;
+	Block*             stay      = nullptr;
+	std::vector<Value> cached_exits;
 	if (plain) {
 		exit = EveryIterationExit(program, header, latch, first, last, stay);
 		if (exit == nullptr) {
 			if (BodyValuesLeave(program, first, last, merge)) return "a value of the loop body is used after the loop";
 			for (const auto& inst: *merge) {
 				if (inst.GetOpcode() != ValueOpcode::Phi) break;
-				if (zero_exit(inst) ? !ZeroAvailable(inst.GetType())
-				                    : ExitValue(program, inst, header, latch, first, last).IsEmpty()) {
-					return "a merge value has no known value on a new exit edge";
+				if (zero_exit(inst)) {
+					if (!ZeroAvailable(inst.GetType())) {
+						return "a merge value has no known value on a new exit edge";
+					}
+				} else {
+					const auto value = ExitValue(program, inst, header, latch, first, last);
+					if (value.IsEmpty()) {
+						return "a merge value has no known value on a new exit edge";
+					}
+					cached_exits.push_back(value);
 				}
 			}
 		}
@@ -482,10 +511,11 @@ static const char* GuardLoopImpl(Program& program, Block& header, uint32_t limit
 		LeaveAfter(*exit, *stay, Value(&count), limit, mark);
 		return nullptr;
 	}
+	size_t exit_index = 0;
 	for (auto& inst: *merge) {
 		if (inst.GetOpcode() != ValueOpcode::Phi) break;
 		inst.AddPhiOperand(latch, zero_exit(inst) ? ZeroOf(*latch, inst.GetType())
-		                                          : ExitValue(program, inst, header, latch, first, last));
+		                                          : cached_exits[exit_index++]);
 	}
 	auto& under = *latch->PrependNewInst(latch->end(), ValueOpcode::ULessThan32, {Value(&next), Value(limit)});
 	if (mark) {
@@ -501,6 +531,7 @@ static const char* GuardLoopImpl(Program& program, Block& header, uint32_t limit
 }
 
 const char* GuardLoop(Program& program, Block& header, uint32_t limit, LoopExit mode) {
+	const BlockIndexGuard index_guard {program.blocks};
 	return GuardLoopImpl(program, header, limit, mode, false);
 }
 
@@ -510,6 +541,7 @@ LoopGuards GuardComputeLoops(Program& program, uint32_t limit, bool several_wave
 		guards.unguarded = 1;
 		return guards;
 	}
+	const BlockIndexGuard index_guard {program.blocks};
 	const bool rendezvous =
 	    several_waves && std::ranges::any_of(program.blocks, [](const Block* block) { return HasBarrier(*block); });
 	std::vector<Block*> headers;
