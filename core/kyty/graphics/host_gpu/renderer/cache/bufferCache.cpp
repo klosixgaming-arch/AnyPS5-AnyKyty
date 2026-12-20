@@ -507,10 +507,10 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 256 * MiB, MemoryTelemetry::Kind::Staging),
       m_stream_buffer(graphics, scheduler,
-                      graphics.IsLowVramDiscreteGpu() ? MemoryUsage::Upload : MemoryUsage::Stream, 64 * MiB,
+                      graphics.IsLowVramDiscreteGpu() ? MemoryUsage::Upload : MemoryUsage::Stream, 16 * MiB,
                       graphics.IsLowVramDiscreteGpu() ? MemoryTelemetry::Kind::Stream : MemoryTelemetry::Kind::Buffer),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
-      m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
+      m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 32 * MiB),
       m_texture_cache(texture_cache) {
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
