@@ -97,6 +97,22 @@ input. Keep the output path separate from both sample snapshots and the runtime 
 new stacks produces no output file and can report `--out needs a collapsed-stack file` even with valid input.
 Omit `--out` to inspect the sample count for that interval.
 
+## Windows sampling windows
+
+To isolate a period of a run, save two snapshots of the cumulative sample file from the same running process.
+Use the later snapshot as input and supply the earlier one with `--since`.
+
+```sh
+python tools/symbolize_samples.py later.collapsed.txt --libs path/to/runtime --since earlier.collapsed.txt --require-matching-window
+```
+
+`--require-matching-window` requires matching module records in both snapshots and rejects decreasing sample counters.
+Take both snapshots from the same process because these checks cannot establish that the snapshots came from one run.
+Add `--out window.stacks.txt` to write the symbolized stack counts for that interval. This needs collapsed-stack
+input. Keep the output path separate from both sample snapshots and the runtime modules. An interval with no
+new stacks produces no output file and can report `--out needs a collapsed-stack file` even with valid input.
+Omit `--out` to inspect the sample count for that interval.
+
 ## Performance captures
 
 See [Build](BUILD.md#performance-trace) for the trace format, summary fields and capture limits.

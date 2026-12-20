@@ -2,7 +2,7 @@
 
 ## add Unknown function info
 
-- [sceAmprAprCommandBufferReadFile](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - inaccessible command-buffer fields or packet memory fault through `GuestFault_nid_no_patch`; native memory-fault delivery and partial writes on faults are unverified. Recording and the four-argument `sceAmprMeasureCommandSizeReadFile` follow the supplied `libSceAmpr.sprx` entries 0x2e6d0 and 0x2f750, checked locally against the library instructions, not on a console.
+- [sceAmprAprCommandBufferReadFile](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - inaccessible command-buffer fields or packet memory fault through `GuestFault_nid_no_patch`; native memory-fault delivery and partial writes on faults are unverified. Recording and the four-argument `sceAmprMeasureCommandSizeReadFile` follow the supplied PPSA02530 01.300.000 `libSceAmpr.sprx` entries 0x2e6d0 and 0x2f750, checked locally against the library instructions, not on a console.
 
 ## change [AMPR command buffer offsets]
 
@@ -22,4 +22,4 @@
 
 ## add Unknown function info
 
-- [APR native read packets](../../../core/libs/prx/libkernel/Apr/src/Apr.cpp) (libkernel) - console handling of malformed packets and native kernel completion and fault semantics are unverified. The decoder accepts the 20/24-byte opcode 0x28 records emitted by the supplied `libSceAmpr.sprx` encoder at 0x28d29; unsupported header bits, truncated packets and invalid destination ranges throw. Reads use the existing host file-transfer and queue paths, with their end-of-file and scheduling limitations below.
+- [APR native read packets](../../../core/libs/prx/libkernel/Apr/src/Apr.cpp) (libkernel) - console handling of malformed packets and native kernel completion and fault semantics are unverified. The decoder accepts the 20/24-byte opcode 0x28 records emitted by the supplied PPSA02530 01.300.000 `libSceAmpr.sprx` encoder at 0x28d29; unsupported header bits, truncated packets and invalid destination ranges throw. Reads use the existing host file-transfer and queue paths, with their end-of-file and scheduling limitations below.
