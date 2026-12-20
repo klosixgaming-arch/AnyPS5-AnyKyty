@@ -135,6 +135,15 @@ bool listable(const Range& range) {
     return range.HostReadable() && range.bytes != 0 && !isRetiring(range);
 }
 
+[[maybe_unused]] std::shared_ptr<const RangeList> walkReadable() {
+    RangeList::Block ranges;
+    ranges.reserve(registry().ranges.size());
+    for (const auto& [address, range] : registry().ranges) {
+        if (listable(*range)) ranges.push_back(range);
+    }
+    return std::make_shared<const RangeList>(std::move(ranges));
+}
+
 std::shared_ptr<const RangeList> assembleReadable() {
     auto& listed = registry().listed;
     const auto& ranges = registry().ranges;
@@ -177,6 +186,18 @@ std::shared_ptr<const RangeList> assembleReadable() {
     for (const auto& block : listed) parts.push_back(block.ranges);
     if (listed.size() > 16 + total / (ListedBlockRanges / 4)) listed.clear();
     return std::make_shared<const RangeList>(std::move(parts));
+}
+
+[[maybe_unused]] void verifyListed(const RangeList& list) {
+    static std::uint64_t matched = 0;
+    auto at = list.begin();
+    for (const auto& [address, range] : registry().ranges) {
+        if (!listable(*range)) continue;
+        if (at == list.end() || *at != range) throw std::runtime_error("the readable range blocks differ from the registry");
+        ++at;
+    }
+    if (at != list.end()) throw std::runtime_error("the readable range blocks hold more than the registry");
+    if (matched++ % 1000 == 0) std::fprintf(stderr, "[leases] %llu block lists matched the registry, %zu ranges in %zu blocks\n", static_cast<unsigned long long>(matched), list.size(), registry().listed.size());
 }
 
 std::shared_ptr<const RangeList> listReadable() {

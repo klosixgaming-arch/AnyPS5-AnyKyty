@@ -138,9 +138,16 @@ void WriteShiftPending(void* state, std::int8_t pending, const char* message) {
 }
 
 template<typename TValue>
-void Publish(void* state, std::int8_t pending, TValue* destination, TValue value, const char* stateMessage, const char* destinationMessage) {
-    if (destination) GuestCopyOutOrThrow(destination, &value, sizeof(value), destinationMessage);
+void Publish(void* state, std::int8_t previousPending, std::int8_t pending, TValue* destination, TValue value,
+    const char* stateMessage, const char* destinationMessage) {
     WriteShiftPending(state, pending, stateMessage);
+    if (!destination) return;
+    try {
+        GuestCopyOutOrThrow(destination, &value, sizeof(value), destinationMessage);
+    } catch (...) {
+        WriteShiftPending(state, previousPending, stateMessage);
+        throw;
+    }
 }
 
 }
@@ -245,6 +252,7 @@ std::size_t APS5_VABI mbrtoc32_nid_postfix(std::uint32_t* destination, const cha
         count = 1;
     }
     auto [value, pending] = ReadShiftState(state, "mbrtoc32: unreadable conversion state");
+    const std::int8_t initialPending = pending;
     GuestSourceWindow<char, 8> input(source, count, "mbrtoc32: unreadable source");
     for (std::size_t consumed = 0; consumed < count;) {
         const auto byte = static_cast<unsigned char>(input[consumed++]);
@@ -253,7 +261,7 @@ std::size_t APS5_VABI mbrtoc32_nid_postfix(std::uint32_t* destination, const cha
             return static_cast<std::size_t>(-1);
         }
         if (pending == 0) {
-            Publish(state, 0, destination, static_cast<std::uint32_t>(value), "mbrtoc32: unwritable conversion state", "mbrtoc32: unwritable destination");
+            Publish(state, initialPending, 0, destination, static_cast<std::uint32_t>(value), "mbrtoc32: unwritable conversion state", "mbrtoc32: unwritable destination");
             return value == 0 ? 0 : consumed;
         }
     }
@@ -270,8 +278,9 @@ std::size_t APS5_VABI mbrtoc16_nid_postfix(std::uint16_t* destination, const cha
         count = 1;
     }
     auto [value, pending] = ReadShiftState(state, "mbrtoc16: unreadable conversion state");
+    const std::int8_t initialPending = pending;
     if (pending == LowSurrogatePending) {
-        Publish(state, 0, destination, static_cast<std::uint16_t>((value & 0x3ff) | 0xdc00), "mbrtoc16: unwritable conversion state", "mbrtoc16: unwritable destination");
+        Publish(state, initialPending, 0, destination, static_cast<std::uint16_t>((value & 0x3ff) | 0xdc00), "mbrtoc16: unwritable conversion state", "mbrtoc16: unwritable destination");
         return static_cast<std::size_t>(-3);
     }
     GuestSourceWindow<char, 8> input(source, count, "mbrtoc16: unreadable source");
@@ -287,10 +296,10 @@ std::size_t APS5_VABI mbrtoc16_nid_postfix(std::uint16_t* destination, const cha
             return static_cast<std::size_t>(-1);
         }
         if (value >= 0x10000) {
-            Publish(state, LowSurrogatePending, destination, static_cast<std::uint16_t>(((value >> 10) + 0x3fc0) | 0xd800), "mbrtoc16: unwritable conversion state", "mbrtoc16: unwritable destination");
+            Publish(state, initialPending, LowSurrogatePending, destination, static_cast<std::uint16_t>(((value >> 10) + 0x3fc0) | 0xd800), "mbrtoc16: unwritable conversion state", "mbrtoc16: unwritable destination");
             return consumed;
         }
-        Publish(state, 0, destination, static_cast<std::uint16_t>(value), "mbrtoc16: unwritable conversion state", "mbrtoc16: unwritable destination");
+        Publish(state, initialPending, 0, destination, static_cast<std::uint16_t>(value), "mbrtoc16: unwritable conversion state", "mbrtoc16: unwritable destination");
         return value == 0 ? 0 : consumed;
     }
     WriteShiftValue(state, value, "mbrtoc16: unwritable conversion state");
