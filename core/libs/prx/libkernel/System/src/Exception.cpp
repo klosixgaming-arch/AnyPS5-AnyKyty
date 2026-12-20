@@ -319,6 +319,49 @@ bool StackWritable(DWORD64 low, DWORD64 high) {
     return true;
 }
 
+bool RetainExceptionThread(Pthread thread) {
+    if (thread == nullptr) return false;
+    if (thread->_adopted) return true;
+    auto references = thread->references.load(std::memory_order_relaxed);
+    while (references != 0) {
+        if (thread->references.compare_exchange_weak(references, references + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ReleaseExceptionThread(Pthread thread) {
+    if (thread == nullptr || thread->_adopted) return;
+    if (thread->references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (thread->wakeEvent != nullptr) {
+        CloseHandle(static_cast<HANDLE>(thread->wakeEvent));
+        thread->wakeEvent = nullptr;
+    }
+    if (thread->nativeHandle != nullptr) {
+        CloseHandle(static_cast<HANDLE>(thread->nativeHandle));
+        thread->nativeHandle = nullptr;
+    }
+    delete thread;
+}
+
+class ScopedExceptionThread {
+public:
+    ScopedExceptionThread() = default;
+    ~ScopedExceptionThread() { ReleaseExceptionThread(thread); }
+    ScopedExceptionThread(const ScopedExceptionThread&) = delete;
+    ScopedExceptionThread& operator=(const ScopedExceptionThread&) = delete;
+
+    bool Retain(Pthread target) {
+        if (!RetainExceptionThread(target)) return false;
+        thread = target;
+        return true;
+    }
+
+private:
+    Pthread thread = nullptr;
+};
+
 struct QueuedDelivery {
     GuestExceptionHandler handler;
     int signum;
@@ -328,6 +371,15 @@ struct QueuedDelivery {
     std::atomic<bool> posted{false};
     std::atomic<bool> closed{false};
     std::atomic<int> references{1};
+
+    QueuedDelivery(GuestExceptionHandler handlerValue, int signumValue, Pthread threadValue)
+        : handler(handlerValue), signum(signumValue), thread(threadValue) {
+        RetainExceptionThread(thread);
+    }
+
+    ~QueuedDelivery() {
+        ReleaseExceptionThread(thread);
+    }
 };
 
 void ReleaseQueued(QueuedDelivery* queued) {
@@ -892,6 +944,7 @@ private:
                 SettleQueued(raise.queued);
                 ReleaseQueued(raise.queued);
                 CloseHandle(raise.native);
+                ReleaseExceptionThread(raise.thread);
             }
             sweep = std::move(kept);
             if (sweep.empty()) continue;
@@ -952,6 +1005,7 @@ bool RaiseOn(Pthread thread, GuestExceptionHandler handler, int signum) {
                 ReleaseQueued(queued);
                 throw std::runtime_error("sceKernelRaiseException: cannot keep the target thread for a later delivery");
             }
+            RetainExceptionThread(thread);
             Deliverer().Add({thread, owned, handler, signum, queued, arm});
             return true;
         }
@@ -2123,9 +2177,15 @@ int APS5_VABI sceKernelRaiseException(Pthread thread, int signum) {
  const auto handler = Handler(signum);
  if (handler == nullptr) throw std::runtime_error("sceKernelRaiseException: no handler installed for the signal");
  std::int64_t target = 0;
+#ifdef _WIN32
+ ScopedExceptionThread retained;
+#endif
  {
   const auto live = LockLiveGuestThread(thread);
   if (!live.owns_lock()) return SCE_KERNEL_ERROR_ESRCH;
+#ifdef _WIN32
+  if (!retained.Retain(thread)) return SCE_KERNEL_ERROR_ESRCH;
+#endif
   target = thread->tid;
  }
  if (HoldRaisedException(target, signum)) return 0;
