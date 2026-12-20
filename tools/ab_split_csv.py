@@ -4,20 +4,13 @@ import errno
 import io
 import os
 from pathlib import Path
-import re
 import sys
 
 import ab_split
+from performance_csv import safe_cell
 
 COLUMNS = ("config", "phases", "metric", "a", "b", "change", "change_pct",
            "noise_mean", "noise_se", "noise_sd", "noise_n")
-DANGEROUS_TRIGGER = re.compile(r"^\s*([\t\r\n]|[=+\-@\uff1d\uff0b\uff0d\uff20])")
-
-
-def safe_cell(value):
-    if isinstance(value, str) and DANGEROUS_TRIGGER.match(value):
-        return "\t" + value
-    return value
 
 
 def render(result, spreadsheet_safe=False):

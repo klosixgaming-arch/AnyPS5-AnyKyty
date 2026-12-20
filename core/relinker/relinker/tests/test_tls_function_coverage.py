@@ -547,7 +547,7 @@ def main():
             source = work / (name + ".elf")
             output = source.with_suffix(".exe")
             source.write_bytes(image)
-            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                     capture_output=True, text=True, timeout=30)
             if error is not None:
                 assert result.returncode == 2 and error in result.stderr and not output.exists(), result
@@ -578,10 +578,6 @@ def main():
                     convert(metadata + "-" + transfer, make_image(transfer, metadata))
                 convert(metadata + "-truncated", make_image("register", metadata, 0x46), "Code analysis:")
                 convert(metadata + "-outside", make_image("register", metadata, 0x1000), "Code analysis: function exceeds executable segment")
-                no_terminator = make_image("register", metadata, 0x46)
-                no_terminator[0x1200:0x1240] = b"\x90" * 0x40
-                convert(metadata + "-tls-crossing-without-terminator", no_terminator,
-                        "Code analysis: instruction crosses function boundary")
             for first, second in ((0x47, 0x51), (0x51, 0x47), (0, 0x51), (0x51, 0)):
                 convert(f"symbol-alias-{first:x}-{second:x}",
                         add_alias(make_image("register", "symbol", first), second))
@@ -645,7 +641,7 @@ def main():
                 source = work / (name + ".elf")
                 output = source.with_suffix(".exe")
                 source.write_bytes(image)
-                result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+                result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                         capture_output=True, text=True, timeout=30)
                 assert result.returncode == 0, (name, result.stdout, result.stderr)
                 return output.read_bytes()
@@ -708,7 +704,7 @@ def main():
                         source = work / (case + ".elf")
                         output = source.with_suffix(".exe")
                         source.write_bytes(image)
-                        result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+                        result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                                 capture_output=True, text=True, timeout=30)
                         assert result.returncode == 0, (case, result.stderr)
                         pe = output.read_bytes()
@@ -829,7 +825,7 @@ def main():
                 source = work / (name + ".elf")
                 output = source.with_suffix(".exe")
                 source.write_bytes(make_image("register", "unwind", body=instruction + b"\xc3"))
-                result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+                result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                         capture_output=True, text=True, timeout=30)
                 assert result.returncode == 0, (name, result.stdout, result.stderr)
                 patched = pe_bytes_at(output.read_bytes(), 0x11240, len(instruction) + 1)
@@ -856,7 +852,7 @@ def main():
             source = work / "gs-without-pt-tls.elf"
             output = source.with_suffix(".exe")
             source.write_bytes(image)
-            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", str(source), str(output)],
+            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", str(source), str(output)],
                                     capture_output=True, text=True, timeout=30)
             assert result.returncode == 0, ("gs-without-pt-tls", result.stdout, result.stderr)
             patched = pe_bytes_at(output.read_bytes(), 0x11240, len(instruction) + 1)

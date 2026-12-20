@@ -62,7 +62,7 @@ test('Simplified Chinese labels and status messages identify the binding, filena
     const binding = translate('zh-Hans', 'bindingLabel', {action: 'Cross', number: 2});
     assert.equal(translate('zh-Hans', 'captureLabel', {binding}), 'Cross 的第 2 个绑定：录入按键');
     assert.equal(translate('zh-Hans', 'captured', {value: 'Return', action: 'Cross'}), '已为 Cross 录入 Return。');
-    assert.equal(translate('zh-Hans', 'imported', {name: 'anyps5-input.TEST99001.ini'}), '已导入 anyps5-input.TEST99001.ini。');
+    assert.equal(translate('zh-Hans', 'imported', {name: 'anyps5-input.PPSA01234.ini'}), '已导入 anyps5-input.PPSA01234.ini。');
     const {errors} = parseIni('MouseStickTarget = Right\nMouseSensitivity = 0\n');
     const {line, message} = errors[0];
     assert.equal(translate('zh-Hans', 'line', {line, message: diagnostic('zh-Hans', message)}),
