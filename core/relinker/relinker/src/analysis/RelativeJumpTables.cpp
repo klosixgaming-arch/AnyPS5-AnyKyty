@@ -629,7 +629,7 @@ std::vector<RelativeJumpTable> FindRelativeJumpTables(std::span<const std::uint8
                         pendingTargets.push_back(*target);
                 }
             }
-            if (info.FlowKind == Codegen::ControlFlowKind::Return || info.FlowKind == Codegen::ControlFlowKind::IndirectJump || info.FlowKind == Codegen::ControlFlowKind::Trap) break;
+            if (info.FlowKind == Codegen::ControlFlowKind::Return || info.FlowKind == Codegen::ControlFlowKind::UnconditionalJump || info.FlowKind == Codegen::ControlFlowKind::IndirectJump || info.FlowKind == Codegen::ControlFlowKind::Trap) break;
             pos += info.Length;
         }
     }
