@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <algorithm>
 #include <cstring>
 #include <numeric>
 #include <vk_mem_alloc.h>
@@ -46,15 +47,28 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 }
 
 [[nodiscard]] bool AlignUp(uint64_t value, uint64_t alignment, uint64_t& result) {
-	if (alignment == 0) {
+	if (alignment <= 1u) {
 		result = value;
 		return true;
 	}
-	const auto aligned = Common::AlignUp(value, alignment);
-	if (aligned < value) {
+	if ((alignment & (alignment - 1u)) == 0u) [[likely]] {
+		const uint64_t mask = alignment - 1u;
+		if (value > UINT64_MAX - mask) [[unlikely]] {
+			return false;
+		}
+		result = (value + mask) & ~mask;
+		return true;
+	}
+	const uint64_t rem = value % alignment;
+	if (rem == 0u) {
+		result = value;
+		return true;
+	}
+	const uint64_t add = alignment - rem;
+	if (value > UINT64_MAX - add) {
 		return false;
 	}
-	result = aligned;
+	result = value + add;
 	return true;
 }
 
@@ -482,36 +496,53 @@ bool StreamBuffer::NormalizeReservation(bool coherent, uint64_t atom, uint64_t& 
 	if (!AlignUp(size, atom, size)) {
 		return false;
 	}
+	if (alignment == 0u) {
+		alignment = atom;
+		return true;
+	}
+	if (atom != 0u && (atom & (atom - 1u)) == 0u && (alignment & (alignment - 1u)) == 0u) [[likely]] {
+		alignment = std::max(alignment, atom);
+		return true;
+	}
 	const auto divisor = std::gcd(alignment, atom);
-	if (alignment != 0 && alignment / divisor > UINT64_MAX / atom) {
+	if (alignment / divisor > UINT64_MAX / atom) {
 		return false;
 	}
-	alignment = alignment == 0 ? atom : alignment / divisor * atom;
+	alignment = alignment / divisor * atom;
 	return true;
 }
 
 std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignment,
                                                 bool allow_wait) {
-	if (Mapped().empty()) {
+	if (Mapped().empty()) [[unlikely]] {
 		return {nullptr, 0};
 	}
-	uint64_t   mapped_size = size;
-	const auto atom        = Graphics().physical_device_properties.limits.nonCoherentAtomSize;
-	if (!NormalizeReservation(IsCoherent(), atom, mapped_size, alignment)) {
-		return {nullptr, 0};
+	uint64_t mapped_size = size;
+	if (!IsCoherent()) [[unlikely]] {
+		const auto atom = Graphics().physical_device_properties.limits.nonCoherentAtomSize;
+		if (!NormalizeReservation(false, atom, mapped_size, alignment)) {
+			return {nullptr, 0};
+		}
 	}
-	if (mapped_size > Size()) {
+	if (mapped_size > Size()) [[unlikely]] {
 		return {nullptr, 0};
 	}
 
 	uint64_t aligned_offset = 0;
-	if (!AlignUp(m_offset, alignment, aligned_offset)) {
+	if (!AlignUp(m_offset, alignment, aligned_offset)) [[unlikely]] {
 		return {nullptr, 0};
 	}
 
 	const bool wrap = aligned_offset > Size() - mapped_size;
 	if (wrap) {
 		aligned_offset = 0;
+	}
+
+	if (!wrap && (!m_invalidation_mark.has_value() || aligned_offset + mapped_size <= m_wait_bound))
+	    [[likely]] {
+		m_offset      = aligned_offset;
+		m_mapped_size = mapped_size;
+		return {Mapped().data() + m_offset, m_offset};
 	}
 
 	auto wait_cursor = wrap ? size_t {0} : m_wait_cursor;
@@ -542,7 +573,7 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 }
 
 void StreamBuffer::Commit() {
-	if (Usage() != MemoryUsage::Download && m_mapped_size != 0) {
+	if (!IsCoherent() && Usage() != MemoryUsage::Download && m_mapped_size != 0) [[unlikely]] {
 		Flush(m_offset, m_mapped_size);
 	}
 
@@ -564,9 +595,14 @@ bool StreamBuffer::WouldWrap(uint64_t size, uint64_t alignment) const {
 	if (Mapped().empty()) {
 		return false;
 	}
-	uint64_t   mapped_size = size;
-	const auto atom        = Graphics().physical_device_properties.limits.nonCoherentAtomSize;
-	if (!NormalizeReservation(IsCoherent(), atom, mapped_size, alignment) || mapped_size > Size()) {
+	uint64_t mapped_size = size;
+	if (!IsCoherent()) [[unlikely]] {
+		const auto atom = Graphics().physical_device_properties.limits.nonCoherentAtomSize;
+		if (!NormalizeReservation(false, atom, mapped_size, alignment)) {
+			return false;
+		}
+	}
+	if (mapped_size > Size()) {
 		return false;
 	}
 	uint64_t aligned_offset = 0;
@@ -582,10 +618,21 @@ void StreamBuffer::ExtendWatch(uint64_t lap, uint64_t offset, uint64_t size, uin
 	}
 	const uint64_t end    = offset > UINT64_MAX - size ? UINT64_MAX : offset + size;
 	const auto     extend = [&](std::vector<Watch>& watches, size_t count) {
+		size_t   i        = 0;
 		uint64_t previous = 0;
-		for (size_t i = 0; i < count; ++i) {
+		if (count > 16u) {
+			const auto it = std::upper_bound(
+			    watches.begin(), watches.begin() + static_cast<std::ptrdiff_t>(count), offset,
+			    [](uint64_t off, const Watch& w) { return off < w.upper_bound; });
+			i        = static_cast<size_t>(it - watches.begin());
+			previous = i > 0u ? watches[i - 1u].upper_bound : 0u;
+		}
+		for (; i < count; ++i) {
+			if (previous >= end) {
+				break;
+			}
 			const uint64_t upper = watches[i].upper_bound;
-			if (upper > offset && previous < end && watches[i].tick < tick) {
+			if (upper > offset && watches[i].tick < tick) {
 				watches[i].tick = tick;
 			}
 			previous = upper;
