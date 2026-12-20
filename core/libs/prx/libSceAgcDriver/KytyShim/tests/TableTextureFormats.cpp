@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -418,9 +419,11 @@ void CheckNonAttachmentViewUsage(Fixture& fixture, const IR::ImageResource& colo
 
 void CheckMultiOverlapHeld(GraphicContext& graphics, uint64_t address, uint64_t bytes,
                            const IR::ImageResource& color, bool bc) {
-	RenderContext renderer(graphics);
+	auto  renderer_owner  = std::make_unique<RenderContext>(graphics);
+	auto& renderer        = *renderer_owner;
 	renderer.MapMemory(address, bytes);
-	CommandProcessor processor(renderer, 0);
+	auto  processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
+	auto& processor       = *processor_owner;
 	processor.Reset();
 	auto& scheduler = renderer.GetCommandScheduler();
 	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
@@ -498,9 +501,11 @@ void CheckMultiOverlapHeld(GraphicContext& graphics, uint64_t address, uint64_t 
 
 void CheckSpeculativeDccClearDoesNotHoldExtent(GraphicContext& graphics, uint64_t address, uint64_t bytes,
                                               const IR::ImageResource& color) {
-	RenderContext renderer(graphics);
+	auto  renderer_owner  = std::make_unique<RenderContext>(graphics);
+	auto& renderer        = *renderer_owner;
 	renderer.MapMemory(address, bytes);
-	CommandProcessor processor(renderer, 0);
+	auto  processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
+	auto& processor       = *processor_owner;
 	processor.Reset();
 	auto& scheduler = renderer.GetCommandScheduler();
 	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
@@ -692,7 +697,8 @@ int Replay() {
 		std::printf("%s: no BC texture support, BC cases skipped\n", g_name);
 	}
 	{
-		Fixture fixture(gpu.graphics, base, bytes - (base - mapped));
+		auto  fixture_owner = std::make_unique<Fixture>(gpu.graphics, base, bytes - (base - mapped));
+		auto& fixture       = *fixture_owner;
 		for (const auto& scenario: scenarios) Run(fixture, scenario);
 		CheckHeldExtents(fixture, color);
 		CheckNonAttachmentViewUsage(fixture, color);

@@ -2,6 +2,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "SceTypes.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
@@ -15,11 +16,14 @@
 
 static constexpr int SCE_OK = 0;
 
+static constexpr int POSIX_EPERM = 1;
 static constexpr int POSIX_EDEADLK = 11;
 static constexpr int POSIX_EINVAL = 22;
 static constexpr int POSIX_ETIMEDOUT = 60;
 static const PthreadMutex AdaptiveInitializer = reinterpret_cast<PthreadMutex>(std::uintptr_t{1});
 static const PthreadMutex DestroyedMutex = reinterpret_cast<PthreadMutex>(std::uintptr_t{2});
+static PthreadMutex g_globalDataMutex = AdaptiveInitializer;
+static PthreadMutex g_globalBssMutex = nullptr;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -67,6 +71,19 @@ public:
 
     void* Unreadable() const { return memory + page; }
 
+    PthreadMutex* ReadOnlyNullSlot() {
+        auto* slots = reinterpret_cast<PthreadMutex*>(memory);
+        slots[0] = nullptr;
+        slots[1] = AdaptiveInitializer;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(memory, page, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(memory, page, PROT_READ) == 0);
+#endif
+        return slots;
+    }
+
 private:
     char* memory = nullptr;
     std::size_t page = 0;
@@ -85,7 +102,15 @@ static void CheckBadPointers(PthreadMutex* valid) {
         Require(scePthreadMutexSetyieldloops(static_cast<PthreadMutex*>(pointer), 5) == SCE_KERNEL_ERROR_EFAULT);
         Require(pthread_mutex_setspinloops_np_nid_postfix(static_cast<PthreadMutex*>(pointer), 5) == 14);
         Require(pthread_mutex_setyieldloops_np_nid_postfix(static_cast<PthreadMutex*>(pointer), 5) == 14);
+        PthreadMutex fresh = nullptr;
+        Require(scePthreadMutexInit(&fresh, static_cast<const PthreadMutexattr*>(pointer), "unreadable attr") == SCE_KERNEL_ERROR_EFAULT && fresh == nullptr);
+        Require(scePthreadMutexInit(static_cast<PthreadMutex*>(pointer), nullptr, "unwritable slot") == SCE_KERNEL_ERROR_EFAULT);
+        const PthreadMutexattr unreadableAttributes = static_cast<PthreadMutexattr>(pointer);
+        Require(scePthreadMutexInit(&fresh, &unreadableAttributes, "unreadable attribute object") == SCE_KERNEL_ERROR_EFAULT && fresh == nullptr);
+        Require(pthread_mutex_init_nid_postfix(&fresh, &unreadableAttributes) == 14 && fresh == nullptr);
     }
+    PthreadMutex* const readOnly = guard.ReadOnlyNullSlot();
+    Require(scePthreadMutexInit(readOnly, nullptr, "read-only slot") == SCE_KERNEL_ERROR_EFAULT && *readOnly == nullptr);
 }
 
 struct OtherThread {
@@ -196,6 +221,20 @@ int main() {
 
     Require(Throws([] { pthread_mutex_destroy_nid_postfix(nullptr); }));
     Require(Throws([] { scePthreadMutexDestroy(nullptr); }));
+    Require(Throws([] { pthread_mutex_unlock_nid_postfix(nullptr); }));
+    Require(Throws([] { scePthreadMutexUnlock(nullptr); }));
+
+    PthreadMutex unownedStatic = AdaptiveInitializer;
+    Require(pthread_mutex_unlock_nid_postfix(&unownedStatic) == POSIX_EPERM && unownedStatic != AdaptiveInitializer);
+    Require(pthread_mutex_destroy_nid_postfix(&unownedStatic) == 0);
+
+    Require(pthread_mutex_lock_nid_postfix(&g_globalDataMutex) == 0);
+    Require(pthread_mutex_unlock_nid_postfix(&g_globalDataMutex) == 0);
+    Require(pthread_mutex_destroy_nid_postfix(&g_globalDataMutex) == 0);
+    Require(scePthreadMutexInit(&g_globalBssMutex, nullptr, "bss") == SCE_OK);
+    Require(scePthreadMutexLock(&g_globalBssMutex) == SCE_OK);
+    Require(scePthreadMutexUnlock(&g_globalBssMutex) == SCE_OK);
+    Require(scePthreadMutexDestroy(&g_globalBssMutex) == SCE_OK);
 
     PthreadMutex mutex = nullptr;
     Require(scePthreadMutexInit(&mutex, &unset, "unset") == SCE_OK);

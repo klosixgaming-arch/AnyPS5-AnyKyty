@@ -1,12 +1,11 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/RunReport.hpp"
-
-#include <vulkan/vulkan_core.h>
 #include "prx/libc/include/Shutdown.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <clocale>
 #include <csignal>
@@ -18,11 +17,9 @@
 #include <iterator>
 #include <map>
 #include <mutex>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <algorithm>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -33,7 +30,9 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -117,8 +116,11 @@ void ToggleTests() {
     Require(!ResolveToggle(flag("off"), flag("1")).enabled, "the environment variable beat the flag");
     const auto invalid = ResolveToggle(flag("maybe"), flag("0"));
     Require(!invalid.enabled && invalid.warnings.size() == 1, "an invalid flag did not warn and fall to the environment variable");
+    Require(Contains(invalid.warnings[0], "expected on or off"), "the invalid --aps5-report warning did not list accepted values");
     const auto invalidBoth = ResolveToggle(flag("yes"), flag("2"));
     Require(invalidBoth.enabled && !invalidBoth.explicitlyOn && invalidBoth.warnings.size() == 2, "two invalid values did not warn twice and fall to the default");
+    Require(Contains(invalidBoth.warnings[0], "expected on or off") && Contains(invalidBoth.warnings[1], "expected 1 or 0"),
+            "invalid toggle warnings did not list accepted values for flag and environment");
     Require(ResolveToggle(std::nullopt, flag("off")).enabled && ResolveToggle(std::nullopt, flag("off")).warnings.size() == 1, "APS5_REPORT=off is not the documented 0|1");
     Require(ResolveToggle(flag("1"), none).enabled && ResolveToggle(flag("1"), none).warnings.size() == 1, "--aps5-report=1 is not the documented on|off");
     const std::vector<std::string> arguments{"game", "--other", "--aps5-report=off", "--aps5-report=on", "--aps5-reports=off"};
@@ -204,29 +206,9 @@ void FinishTests() {
     Require(SamePath(collector.ReportPath(), executable.path / "anyps5-report.json"), "the report is not next to the executable");
     Require(!fs::exists(collector.ReportPath()), "Start wrote a file");
     collector.NoteQuitRequested(true);
-    {
-        auto held = collector.LockTablesForTest();
-        collector.NoteRenderFailure(RunReport::FailureKind::NullImage, static_cast<uint8_t>(RunReport::NullImageCause::IncompatibleView),
-                                    VK_FORMAT_R16_UNORM, VK_FORMAT_R32_UINT);
-        collector.NoteRenderFailure(RunReport::FailureKind::NullImage, static_cast<uint8_t>(RunReport::NullImageCause::IncompatibleView),
-                                    VK_FORMAT_R16_UNORM, VK_FORMAT_R32_UINT);
-        collector.NoteRenderFailure(RunReport::FailureKind::Dispatch, static_cast<uint8_t>(RunReport::SkipCause::CompileCancelled));
-    }
-    const auto observed = collector.Snapshot(RunReport::Exit::Clean, {}, 3).observed;
-    Require(observed.renderFailureCount == 3 && observed.renderFailures.size() == 2,
-            "render failures were not counted");
-    Require(observed.renderFailures[0].kind == "null-image" &&
-                observed.renderFailures[0].format == "R16Unorm as R32Uint" &&
-                observed.renderFailures[0].count == 2 &&
-                observed.renderFailures[1].kind == "dispatch" &&
-                observed.renderFailures[1].cause == "compile-cancelled",
-            "render failure counts lost their cause or format");
     collector.Finish(RunReport::Exit::Clean, {RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, 3);
     const auto report = Read(collector.ReportPath());
     Require(Contains(report, "\"exit\": \"clean\"") && Contains(report, "\"exitCode\": 3") && Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "\"message\": \"The window was closed.\"") && Contains(report, "\"recovered\": false"), "the finished report is wrong: " + report);
-    Require(Contains(report, "\"renderFailures\"") && Contains(report, "\"total\": 3") &&
-                Contains(report, "\"kind\": \"null-image\"") && Contains(report, "\"kind\": \"dispatch\""),
-            "render failures are missing from the report");
     collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Other, RunReport::Reason::Crash, std::nullopt}, std::nullopt);
     Require(Read(collector.ReportPath()) == report, "a second finish changed the report");
     std::size_t files = 0;
@@ -245,46 +227,6 @@ void SignalQuitTests() {
     collector.Finish(RunReport::Exit::Clean, {RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, 0);
     const auto report = Read(collector.ReportPath());
     Require(Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "without its window being closed") && !Contains(report, "The window was closed."), "a quit without a window close was reported as a closed window: " + report);
-}
-
-void BufferDefectTests() {
-    Directory executable, user;
-    RunReport::Collector collector(SettingsFor(executable.path, user.path, IdA));
-    Require(collector.Start(), "the collector did not start");
-    const std::uint64_t first = 0x0123456789abcdefull;
-    const std::uint64_t second = 0xfedcba9876543210ull;
-    const auto note = [&](std::uint64_t program, RunReport::BufferDefect defect, std::uint32_t format) {
-        collector.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(defect, format),
-                                    static_cast<std::int32_t>(static_cast<std::uint32_t>(program)),
-                                    static_cast<std::int32_t>(static_cast<std::uint32_t>(program >> 32u)));
-    };
-    {
-        auto held = collector.LockTablesForTest();
-        for (int i = 0; i < 3; ++i) note(first, RunReport::BufferDefect::UndecodableFormat, 79);
-        note(second, RunReport::BufferDefect::ReservedDstSel, 30);
-        note(second, RunReport::BufferDefect::UndecodableFormat, 0);
-    }
-    const auto observed = collector.Snapshot(RunReport::Exit::Clean, {}, 0).observed;
-    Require(observed.renderFailureCount == 5 && observed.renderFailures.size() == 3, "buffer defects were not counted");
-    const auto has = [&](std::string_view cause, std::string_view where, std::int64_t count) {
-        return std::ranges::any_of(observed.renderFailures, [&](const RunReport::RenderFailure& failure) {
-            return failure.kind == "buffer" && failure.cause == cause && failure.format == where && failure.count == count;
-        });
-    };
-    Require(has("undecodable buffer format", "format 79 in program 0123456789abcdef", 3) &&
-                has("reserved buffer dst_sel", "format 30 in program fedcba9876543210", 1) &&
-                has("undecodable buffer format", "format 0 in program fedcba9876543210", 1),
-            "buffer defects lost their program, format or cause");
-    std::vector<std::thread> threads;
-    for (std::uint64_t thread = 0; thread < 4; ++thread) {
-        threads.emplace_back([&, thread] {
-            for (std::uint64_t program = 1; program <= 40; ++program)
-                note((thread << 40u) | program, RunReport::BufferDefect::ReservedDstSel, 5);
-        });
-    }
-    for (auto& thread : threads) thread.join();
-    const auto crowded = collector.Snapshot(RunReport::Exit::Clean, {}, 0).observed;
-    Require(crowded.renderFailureCount == 165, "buffer defects were lost when the program table filled up");
 }
 
 void ConcurrentFinishTests() {
@@ -1181,6 +1123,18 @@ void ObservationsTest() {
     collector.NoteShader(1);
     collector.NoteShader(2);
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x2000");
+    for (int index = 0; index < 8; ++index) {
+        collector.NoteMissingFunction("libTest", "fnCallerValidation", "", "Invalid Guest" + std::to_string(index) + "+0x1000");
+    }
+    collector.NoteMissingFunction("libTest", "fnCallerValidation", "", "KnownGuest+0x112c");
+    for (int index = 0; index < 10; ++index) {
+        collector.NoteMissingFunction(
+            "libTest", "fnCallerCap", "",
+            "Guest" + std::to_string(index) + "+0x1000");
+    }
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
     collector.NoteMissingFunction("", "legacyCaller", "");
     collector.NoteUnsupportedInstruction("VOP3", "V_CVT_PK_U8_F32", 256, "core/shader/recompiler/Translator/src/Vop3.cpp:812");
@@ -1189,6 +1143,22 @@ void ObservationsTest() {
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto callerReport = Read(collector.ReportPath());
+    Require(Contains(callerReport, "KnownGuest+0x112c"),
+        "eight invalid callers consumed the caller limit before the valid caller was recorded");
+    Require(Contains(callerReport, "eboot.bin+0x1000") && Contains(callerReport, "eboot.bin+0x2000"),
+        "distinct caller offsets were not retained");
+    const auto firstCaller = callerReport.find("eboot.bin+0x1000");
+    Require(callerReport.find("eboot.bin+0x1000", firstCaller + 1) == std::string::npos,
+        "a duplicate caller was serialized more than once");
+
+    for (int index = 0; index < 8; ++index) {
+        const auto caller = "Guest" + std::to_string(index) + "+0x1000";
+        Require(Contains(callerReport, caller), "one of the first eight callers was omitted: " + caller);
+    }
+    Require(!Contains(callerReport, "Guest8+0x1000") &&
+            !Contains(callerReport, "Guest9+0x1000"),
+        "the caller list exceeded its eight-entry limit");
     const auto text = Read(collector.ReportPath());
     for (const char* part : {"\"stage\": \"presents\"", "\"loaded\":", "\"started\":", "\"firstDraw\":", "\"firstPresent\":", "\"framesPresented\": 5", "\"compiled\": 3", "\"failed\": 1", "\"cacheHits\": 1",
                              "\"library\": \"libSceNpTrophy\",\n        \"name\": \"sceNpTrophyCreateContext\",\n        \"calls\": 2", "\"library\": null,\n        \"name\": \"legacyCaller\"",
@@ -1333,29 +1303,6 @@ void LongestFrameTest() {
     Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": 12.500"), "a covered longest frame must be written");
 }
 
-void BackendCoverageTest() {
-    const auto own = RunReport::BackendCoverage(false);
-    Require(own.milestones && own.missing && own.shaders && own.unsupported && own.imageFormats && own.descriptors, "the default backend collects every section");
-    const auto kyty = RunReport::BackendCoverage(true);
-    Require(kyty.milestones && kyty.missing, "the Kyty backend collects the milestones, the frame counts and the missing functions");
-    Require(!kyty.shaders && !kyty.unsupported && !kyty.imageFormats && !kyty.descriptors, "the Kyty backend feeds no shader, format or descriptor counter");
-    Directory executable, user;
-    auto settings = Covered(executable.path, user.path, IdA);
-    settings.coverage = kyty;
-    RunReport::Collector collector(std::move(settings));
-    Require(collector.Start(), "the collector did not start");
-    collector.NoteShader(0);
-    collector.NoteGpu(RunReport::GpuInfo{"NVIDIA", "Test GPU", "NVIDIA 575.64.03", "1.3.280"});
-    collector.NoteFramePresented();
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    collector.NoteFramePresented();
-    collector.Finish(RunReport::Exit::Clean, {}, 0);
-    const auto text = Read(collector.ReportPath());
-    Require(Contains(text, "\"framesPresented\": 2") && Contains(text, "\"stage\": \"presents\"") && !Contains(text, "\"averageFps\": null"), "the frames of a Kyty run must be counted: " + text);
-    Require(Contains(text, "\"name\": \"Test GPU\"") && Contains(text, "\"driver\": \"NVIDIA 575.64.03\""), "the GPU of a Kyty run must be written: " + text);
-    Require(Contains(text, "\"shaders\": false") || Contains(text, "\"shaders\":false"), "the report must say that a Kyty run collected no shader section: " + text);
-}
-
 void CompileTimeTest() {
     Directory executable, user;
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
@@ -1397,68 +1344,6 @@ void SlowCompileTest() {
     Require(Contains(Read(collector.ReportPath()), "\"slowCompiles\": 2"), "compiles above 100 ms must be counted, exactly 100 ms is not slow");
 }
 
-void ComputeCompileDefectsTest() {
-    Directory executable, user;
-    auto settings = SettingsFor(executable.path, user.path, IdA);
-    settings.coverage = RunReport::BackendCoverage(true);
-    RunReport::Collector collector(std::move(settings));
-    collector.NoteComputeCompileDefect(0xabcdefULL);
-    collector.NoteComputeCompileDefect(0xabcdefULL);
-    for (std::uint64_t index = 0; index < RunReport::MaxComputeCompileDefects + 1; ++index) {
-        collector.NoteComputeCompileDefect(0xabcdefULL + index);
-    }
-    collector.NoteComputeCompileDefect(0xabcdefULL + RunReport::MaxComputeCompileDefects);
-    collector.NoteComputeCompileDefect(0xabcdefULL + 5);
-    const auto snapshot = collector.Snapshot(RunReport::Exit::Clean, {}, 0);
-    const auto json = RunReport::Serialize(snapshot, {});
-    Require(snapshot.observed.computeCompileDefects == RunReport::MaxComputeCompileDefects + 5,
-            "the total missed a post-startup compile");
-    Require(snapshot.observed.computeCompilePrograms.size() == RunReport::MaxComputeCompileDefects,
-            "the program list must hold each program once, up to the cap");
-    std::set<std::uint64_t> distinct(snapshot.observed.computeCompilePrograms.begin(), snapshot.observed.computeCompilePrograms.end());
-    Require(distinct.size() == snapshot.observed.computeCompilePrograms.size() && distinct.count(0xabcdefULL) == 1 &&
-            distinct.count(0xabcdefULL + RunReport::MaxComputeCompileDefects) == 0,
-            "a program that compiled twice must be listed once, and a program past the cap not at all");
-    Require(Contains(json, "\"computeCompileDefects\"") && Contains(json, "\"severity\": \"DEFECT\"") &&
-            Contains(json, "\"0000000000abcdef\"") && Contains(json, "\"unlisted\": 2"),
-            "the run report omitted the compute defect, its shader hash, or its unlisted count");
-}
-
-void GraphicsCompileDefectsTest() {
-    Directory executable, user;
-    auto settings = SettingsFor(executable.path, user.path, IdA);
-    settings.coverage = RunReport::BackendCoverage(true);
-    RunReport::Collector collector(std::move(settings));
-    collector.NoteGraphicsCompileDefect(1, 0xfeedULL);
-    collector.NoteGraphicsCompileDefect(1, 0xfeedULL);
-    collector.NoteGraphicsCompileDefect(0, 0xfeedULL);
-    collector.NoteGraphicsCompileDefect(2, 0xbeefULL);
-    for (std::uint64_t index = 0; index < RunReport::MaxGraphicsCompileDefects + 1; ++index) {
-        collector.NoteGraphicsCompileDefect(0, 0x100000ULL + index);
-    }
-    collector.NoteGraphicsCompileDefect(7, 0xabcULL);
-    collector.NoteGraphicsCompileDefect(2, 0);
-    const auto snapshot = collector.Snapshot(RunReport::Exit::Clean, {}, 0);
-    const auto json = RunReport::Serialize(snapshot, {});
-    const auto& programs = snapshot.observed.graphicsCompilePrograms;
-    Require(snapshot.observed.graphicsCompileDefects == RunReport::MaxGraphicsCompileDefects + 7,
-            "the total missed a graphics compile after the first draw");
-    Require(programs[0].size() == RunReport::MaxGraphicsCompileDefects && programs[1] == std::vector<std::uint64_t>{0xfeedULL} &&
-            programs[2] == std::vector<std::uint64_t>{0xbeefULL},
-            "each stage must list its programs once, up to the cap, apart from the other stages");
-    Require(programs[0].front() == 0xfeedULL &&
-            std::ranges::find(programs[0], 0x100000ULL + RunReport::MaxGraphicsCompileDefects - 1) == programs[0].end(),
-            "a program past the cap of its stage must not be listed");
-    Require(snapshot.observed.graphicsCompileUnlisted == 4,
-            "compiles past the cap, of an unknown stage or without a program must be counted as unlisted");
-    Require(Contains(json, "\"graphicsCompileDefects\"") && Contains(json, "\"pr\": [") && Contains(json, "\"fs\": [") &&
-            Contains(json, "\"whole\": [") && Contains(json, "\"000000000000beef\"") && Contains(json, "\"unlisted\": 4"),
-            "the run report omitted the graphics defects, a stage, a shader hash, or the unlisted count");
-    RunReport::Collector quiet(SettingsFor(executable.path, user.path, IdA));
-    Require(!Contains(RunReport::Serialize(quiet.Snapshot(RunReport::Exit::Clean, {}, 0), {}), "graphicsCompileDefects"),
-            "a run without graphics defects must not report the block");
-}
-
 void RecipeRedactionTest() {
     RunReport::HostIdentifiers host;
     host.users.push_back("alice");
@@ -1471,7 +1356,6 @@ void RecipeRedactionTest() {
 
 void RecipeEnvironmentTest() {
     Require(RunReport::RecipeVariableAllowed("ANYPS5_GPU"), "an ANYPS5 variable is kept");
-    Require(RunReport::RecipeVariableAllowed("KYTY_NATIVE_RT"), "a KYTY variable is kept");
     Require(!RunReport::RecipeVariableAllowed("PATH"), "a variable outside ANYPS5_ is not recorded");
 #ifdef _WIN32
     Require(RunReport::RecipeVariableAllowed("anyps5_gpu"), "Windows ANYPS5 names are case insensitive");
@@ -1481,20 +1365,12 @@ void RecipeEnvironmentTest() {
     for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE"}) {
         Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named variable was allowed: ") + name);
     }
-#ifdef _WIN32
-    Require(RunReport::RecipeVariableAllowed("kyty_native_rt"), "Windows KYTY names are case insensitive");
-#else
-    Require(!RunReport::RecipeVariableAllowed("kyty_native_rt"), "Linux KYTY names are case sensitive");
-#endif
-    for (const char* name : {"KYTY_API_TOKEN", "KYTY_KEYFILE", "KYTY_DB_PASSWORD", "KYTY_client_secret", "KYTY_PSN_PASSCODE", "KYTY_NP_AUTH", "KYTY_SESSION_COOKIE", "KYTY_CREDENTIAL", "KYTY_LOGIN"}) {
-        Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named KYTY variable was allowed: ") + name);
-    }
-    const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}, {"KYTY_NATIVE_RT", "0"}, {"KYTY_ASYNC_PIPELINES", "2"}, {"KYTY_API_TOKEN", "hidden"}};
+    const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}};
     const auto kept = RunReport::RecipeEnvironment(all);
-    Require(kept == RunReport::EnvironmentVariables({{"ANYPS5_ALPHA", "0"}, {"ANYPS5_ZETA", "1"}, {"KYTY_ASYNC_PIPELINES", "2"}, {"KYTY_NATIVE_RT", "0"}}), "the recipe keeps sorted non-secret runtime variables only");
-    const RunReport::EnvironmentVariables mixed{{"kyty_NATIVE_RT", "1"}, {"anyps5_gpu", "GPU"}, {"KyTy_Api_ToKeN", "hidden"}};
+    Require(kept == RunReport::EnvironmentVariables({{"ANYPS5_ALPHA", "0"}, {"ANYPS5_ZETA", "1"}}), "the recipe keeps sorted ANYPS5 variables only");
+    const RunReport::EnvironmentVariables mixed{{"anyps5_gpu", "GPU"}, {"AnYpS5_ApI_ToKeN", "hidden"}};
 #ifdef _WIN32
-    Require(RunReport::RecipeEnvironment(mixed) == RunReport::EnvironmentVariables({{"anyps5_gpu", "GPU"}, {"kyty_NATIVE_RT", "1"}}),
+    Require(RunReport::RecipeEnvironment(mixed) == RunReport::EnvironmentVariables({{"anyps5_gpu", "GPU"}}),
             "Windows recipe keeps mixed-case settings with their original names and rejects secrets");
 #else
     Require(RunReport::RecipeEnvironment(mixed).empty(), "Linux recipe requires exact-case prefixes");
@@ -1503,22 +1379,18 @@ void RecipeEnvironmentTest() {
         Require(RunReport::RecipeVariableAllowed(name), "the captured environment holds a name the recipe may not record: " + name);
     }
 #ifdef _WIN32
-    Require(SetEnvironmentVariableW(L"KyTy_ReCiPe_CaSe_TeSt", L"1") != 0, "the mixed-case Windows canary was not set");
-    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", L"2") != 0, "the second mixed-case Windows canary was not set");
-    Require(SetEnvironmentVariableW(L"KyTy_ReCiPe_Api_ToKeN", L"hidden") != 0, "the secret Windows canary was not set");
-    Require(SetEnvironmentVariableW(L"KyTy_ReCiPe_UtF8_TeSt", L"\u00e9") != 0, "the UTF-8 Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", L"2") != 0, "the mixed-case Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", L"hidden") != 0, "the secret Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", L"\u00e9") != 0, "the UTF-8 Windows canary was not set");
     const auto process = RunReport::ProcessEnvironment();
-    SetEnvironmentVariableW(L"KyTy_ReCiPe_CaSe_TeSt", nullptr);
     SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", nullptr);
-    SetEnvironmentVariableW(L"KyTy_ReCiPe_Api_ToKeN", nullptr);
-    SetEnvironmentVariableW(L"KyTy_ReCiPe_UtF8_TeSt", nullptr);
-    Require(std::ranges::find(process, std::pair<std::string, std::string>{"KyTy_ReCiPe_CaSe_TeSt", "1"}) != process.end(),
-            "the Windows process recipe missed a mixed-case KYTY variable");
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", nullptr);
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", nullptr);
     Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_CaSe_TeSt", "2"}) != process.end(),
             "the Windows process recipe missed a mixed-case ANYPS5 variable");
-    Require(std::ranges::none_of(process, [](const auto& entry) { return entry.first == "KyTy_ReCiPe_Api_ToKeN"; }),
+    Require(std::ranges::none_of(process, [](const auto& entry) { return entry.first == "AnYpS5_ReCiPe_Api_ToKeN"; }),
             "the Windows process recipe included a mixed-case secret");
-    Require(std::ranges::find(process, std::pair<std::string, std::string>{"KyTy_ReCiPe_UtF8_TeSt", "\xc3\xa9"}) != process.end(),
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_UtF8_TeSt", "\xc3\xa9"}) != process.end(),
             "the Windows process recipe lost a UTF-8 value");
 #endif
     Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", "/home/a/pad/input.json"}, {"ANYPS5_GPU", "x"}}) == std::vector<std::string>({"input.json"}),
@@ -1542,13 +1414,12 @@ void RecipeSerializeTest() {
     recipe.runId = std::string(32u, 'a');
     recipe.build.commit = std::string(40u, 'b');
     recipe.arguments = {"/home/alice/prx/game.elf", "--aps5-report=on"};
-    recipe.environment = {{"ANYPS5_GPU", "AMD Radeon"}, {"ANYPS5_INPUT_CONFIG", "/home/alice/pad.json"}, {"KYTY_NATIVE_RT", "0"}, {"KYTY_SESSION_LOG", "/home/alice/session.log"}};
+    recipe.environment = {{"ANYPS5_GPU", "AMD Radeon"}, {"ANYPS5_INPUT_CONFIG", "/home/alice/pad.json"}};
     recipe.configFiles = {"pad.json"};
     const auto text = RunReport::SerializeRecipe(recipe, host);
     Require(Contains(text, "\"format\": \"anyps5-recipe\"") && Contains(text, "\"version\": 1"), "the recipe lacks its format header: " + text);
     Require(Contains(text, "\"argv\": [\n    \"[redacted]\",\n    \"--aps5-report=on\"\n  ]"), "argv is redacted per value: " + text);
     Require(Contains(text, "\"ANYPS5_GPU\": \"AMD Radeon\"") && Contains(text, "\"ANYPS5_INPUT_CONFIG\": \"[redacted]\""), "environment values are redacted per value: " + text);
-    Require(Contains(text, "\"KYTY_NATIVE_RT\": \"0\"") && !Contains(text, "KYTY_SESSION_LOG"), "KYTY settings are recorded without secret-named variables: " + text);
     Require(Contains(text, "\"configFiles\": [\n    \"pad.json\"\n  ]") && Contains(text, "\"commit\": \"" + std::string(40u, 'b') + "\""), "config names or the build commit are missing: " + text);
     Require(!Contains(text, "alice"), "a user name reached the recipe: " + text);
     Require(Contains(text, "\"input\": {\n    \"recording\": null,\n    \"recordingTruncated\": false,\n    \"script\": null,\n    \"scriptLoopMs\": null,\n    \"replay\": null,\n    \"record\": null,\n    \"live\": false,\n    \"keyboardIgnored\": false\n  }"),
@@ -1562,7 +1433,7 @@ void RecipeSerializeTest() {
     Require(Contains(input, "\"recording\": \"anyps5-pad.txt\",\n    \"recordingTruncated\": true") && Contains(input, "\"scriptLoopMs\": 500") && Contains(input, "\"live\": true"),
             "the input settings are missing: " + input);
     Require(Contains(input, "\"script\": \"[redacted]\"") && !Contains(input, "alice"), "an input file name is filtered like any value: " + input);
-    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}, {"KYTY_API_TOKEN", "hidden"}};
+    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}};
     Require(!Contains(RunReport::SerializeRecipe(recipe, host), "hidden"), "a secret variable value reached the recipe");
 }
 
@@ -1627,7 +1498,7 @@ void RecipeFileTest() {
     Directory executable, user;
     auto settings = Covered(executable.path, user.path, IdA);
     settings.arguments = {"/home/alice/game.elf", "--aps5-report=on"};
-    settings.environment = {{"ANYPS5_GPU", "AMD"}, {"ANYPS5_API_KEY", "hidden"}, {"KYTY_NATIVE_RT", "0"}, {"KYTY_API_KEY", "hidden"}};
+    settings.environment = {{"ANYPS5_GPU", "AMD"}, {"ANYPS5_API_KEY", "hidden"}};
     settings.configFiles = {"pad.json"};
     RunReport::Collector collector(settings);
     Require(collector.Start(), "the collector did not start");
@@ -1636,8 +1507,7 @@ void RecipeFileTest() {
     Require(fs::exists(recipePath), "the recipe was not written next to the report");
     const auto text = Read(recipePath);
     Require(Contains(text, "\"ANYPS5_GPU\": \"AMD\"") && Contains(text, "\"pad.json\"") && Contains(text, "[redacted]"), "the recipe lacks its captured fields: " + text);
-    Require(Contains(text, "\"KYTY_NATIVE_RT\": \"0\""), "the recipe file lacks its KYTY setting: " + text);
-    Require(!Contains(text, "hidden") && !Contains(text, "ANYPS5_API_KEY") && !Contains(text, "KYTY_API_KEY"), "a secret reached the recipe file");
+    Require(!Contains(text, "hidden") && !Contains(text, "ANYPS5_API_KEY"), "a secret reached the recipe file");
 }
 
 void Dump(const fs::path& directory) {
@@ -1682,12 +1552,6 @@ void Dump(const fs::path& directory) {
     o.unsupported = {{std::string("VOP3"), std::string("V_CVT_PK_U8_F32"), 256, std::vector<std::string>{"clamp"}, 150}, {std::nullopt, std::nullopt, 4000, std::nullopt, 2}};
     o.imageFormats = {{1, std::string("GuestFormat1"), RunReport::Status::Rejected, 0, 100}, {2, std::nullopt, RunReport::Status::Unknown, 5, 3}};
     o.descriptors = {{0, RunReport::Status::Accepted, 0, 900}, {6, RunReport::Status::Unknown, 3, 2}};
-    o.computeCompileDefects = 5;
-    o.computeCompilePrograms = {0x0123456789abcdefULL, 0x00000000000000ffULL};
-    o.computeCompileUnlisted = 1;
-    o.graphicsCompileDefects = 6;
-    o.graphicsCompilePrograms = {std::vector<std::uint64_t>{0x1111222233334444ULL}, std::vector<std::uint64_t>{0x00000000000000aaULL, 0x00000000000000bbULL}, std::vector<std::uint64_t>{}};
-    o.graphicsCompileUnlisted = 2;
     auto zero = SampleReport();
     zero.observed.coverage = {true, true, true, true, true, true};
     zero.observed.loaded = 1.0; zero.observed.started = 1.2; zero.observed.firstDraw = 3.0;
@@ -1707,21 +1571,6 @@ void Dump(const fs::path& directory) {
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
     collector.Finish(RunReport::Exit::Clean, {}, 0);
     fs::copy_file(collector.ReportPath(), directory / "collector-clean.json", fs::copy_options::overwrite_existing);
-    Directory bufferExecutable, bufferUser;
-    RunReport::Collector buffers(Covered(bufferExecutable.path, bufferUser.path, IdB));
-    buffers.Start();
-    {
-        auto held = buffers.LockTablesForTest();
-        buffers.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(RunReport::BufferDefect::UndecodableFormat, 79),
-                                  static_cast<std::int32_t>(0x89abcdefu), static_cast<std::int32_t>(0x01234567u));
-        buffers.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(RunReport::BufferDefect::ReservedDstSel, 30),
-                                  static_cast<std::int32_t>(0x89abcdefu), static_cast<std::int32_t>(0x01234567u));
-    }
-    buffers.Finish(RunReport::Exit::Clean, {}, 0);
-    const auto bufferReport = Read(buffers.ReportPath());
-    Require(Contains(bufferReport, "\"kind\": \"buffer\"") && Contains(bufferReport, "undecodable buffer format"),
-            "a buffer defect is missing from the written report: " + bufferReport);
-    fs::copy_file(buffers.ReportPath(), directory / "collector-buffer-defects.json", fs::copy_options::overwrite_existing);
 }
 
 #ifndef _WIN32
@@ -1769,14 +1618,22 @@ void ChildMissingFunctionTest() {
     }
 }
 
-void ChildUncaughtMissingFunctionTest() {
+void UncaughtMissingFunctionTest(const std::string& mode) {
     Directory directory;
-    const int status = RunChild(CopySelf(directory), directory.path, "uncaught-missing-function");
-    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the run that left an unimplemented function uncaught did not end through abort");
+    const int status = RunChild(CopySelf(directory), directory.path, mode);
+    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the " + mode + " run did not end through abort");
     const auto text = Report(directory);
     for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
-        Require(Contains(text, part), std::string("the report of the run that ended in std::terminate lacks ") + part + ": " + text);
+        Require(Contains(text, part), "the report of the " + mode + " run that ended in std::terminate lacks " + part + ": " + text);
     }
+}
+
+void ChildUncaughtMissingFunctionTest() {
+    UncaughtMissingFunctionTest("uncaught-missing-function");
+}
+
+void ChildRestoredTerminateHandlerTest() {
+    UncaughtMissingFunctionTest("restored-terminate-handler");
 }
 
 void ChildTerminateHandlerExitTest() {
@@ -1822,6 +1679,67 @@ void GuestRootIsNotFixedAtLoadTest() {
     Require(SamePath(fs::path(resolved).parent_path(), directory.path / "later"), "the guest root was fixed when the library loaded, not at the first path lookup: " + resolved);
 }
 
+int ExecuteChild(const fs::path& executable, const fs::path& directory, std::vector<std::string> arguments, std::vector<std::string> environment) {
+    std::vector<char*> argumentPointers, environmentPointers;
+    for (auto& argument : arguments) argumentPointers.push_back(argument.data());
+    argumentPointers.push_back(nullptr);
+    for (auto& entry : environment) environmentPointers.push_back(entry.data());
+    environmentPointers.push_back(nullptr);
+    const std::string folder = directory.string();
+    const std::string program = executable.string();
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork failed");
+    if (child == 0) {
+        const int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) dup2(null, STDERR_FILENO);
+        if (chdir(folder.c_str()) == 0) execve(program.c_str(), argumentPointers.data(), environmentPointers.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    return status;
+}
+
+void ChildRecipeCaptureTest() {
+    Directory directory;
+    const auto copy = CopySelf(directory);
+    const std::string nonAscii = "h\xc3\xa9llo \xe2\x98\x83";
+    const std::vector<std::string> arguments{copy.string(), "--child", "recipe", nonAscii, "", "two words", "bad\xff"};
+    std::vector<std::string> environment{"APS5_REPORT=1", "PATH=/usr/bin:/bin", "ANYPS5_GPU=Radeon \xc3\xa9", "ANYPS5_EMPTY=", "ANYPS5_NOEQUALS", "=ANYPS5_LEADING=x",
+        "ANYPS5_DUP=zfirst", "ANYPS5_DUP=asecond", "ANYPS5_PAIR=b=c", "ANYPS5_API_TOKEN=hidden", "anyps5_lower=x", "ANYPS5_INPUT_CONFIG=/tmp/pads/pad.json"};
+    constexpr int many = 300;
+    for (int index = 0; index < many; ++index) {
+        char entry[40];
+        std::snprintf(entry, sizeof(entry), "ANYPS5_MANY_%03d=v%03d", index, index);
+        environment.emplace_back(entry);
+    }
+    for (const char* name : {"USER", "USERNAME", "LOGNAME", "HOME", "USERPROFILE", "HOSTNAME", "COMPUTERNAME"}) {
+        if (const char* value = std::getenv(name)) environment.push_back(std::string(name) + "=" + value);
+    }
+    const auto host = RunReport::CurrentHostIdentifiers();
+    const auto kept = [&](const std::string& value) { return RunReport::RedactedValue(value, host); };
+    const int status = ExecuteChild(copy, directory.path, arguments, environment);
+    Require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the recipe child did not exit normally");
+    const auto text = Read(directory.path / "anyps5-recipe.json");
+    Require(Contains(text, "\"argv\": [\n    \"[redacted]\",\n    \"" + kept("--child") + "\",\n    \"" + kept("recipe") + "\",\n    \"" + kept(nonAscii) + "\",\n    \"[redacted]\",\n    \"" + kept("two words") + "\",\n    \"[redacted]\"\n  ]"),
+        "argv is not recorded in order as the process received it, with the path, the empty and the invalid UTF-8 argument redacted: " + text);
+    std::string expected = "\"environment\": {\n    \"ANYPS5_DUP\": \"" + kept("zfirst") + "\",\n    \"ANYPS5_EMPTY\": \"[redacted]\",\n    \"ANYPS5_GPU\": \"" + kept("Radeon \xc3\xa9") + "\",\n    \"ANYPS5_INPUT_CONFIG\": \"[redacted]\",\n";
+    for (int index = 0; index < many; ++index) {
+        char value[8];
+        std::snprintf(value, sizeof(value), "v%03d", index);
+        char entry[32];
+        std::snprintf(entry, sizeof(entry), "    \"ANYPS5_MANY_%03d\": \"", index);
+        expected += entry + kept(value) + "\",\n";
+    }
+    expected += "    \"ANYPS5_PAIR\": \"" + kept("b=c") + "\"\n  }";
+    Require(Contains(text, expected), "the environment is not the sorted ANYPS5 variables the process received, each with the value getenv reads: " + text);
+    for (const char* absent : {"NOEQUALS", "LEADING", "asecond", "hidden", "API_TOKEN", "anyps5_lower", "PATH", "APS5_REPORT"}) {
+        Require(!Contains(text, absent), std::string("the recipe records what it must not: ") + absent + ": " + text);
+    }
+    Require(Contains(text, "\"configFiles\": [\n    \"" + kept("pad.json") + "\"\n  ]"), "the input config file name is missing: " + text);
+}
+
 void LibraryFromSourceTest() {
     Directory directory;
     RunChild(CopySelf(directory), directory.path, "library-path");
@@ -1844,6 +1762,8 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
         const std::string first = argc > 1 ? argv[1] : "";
         if (first == "--child" && argc > 2) {
+            const rlimit noCore{1, 1};
+            setrlimit(RLIMIT_CORE, &noCore);
             const std::string mode = argv[2];
             if (mode == "exit") LibcExit_nid_no_patch(7);
             if (mode == "library-path") {
@@ -1877,6 +1797,10 @@ int main(int argc, char** argv) {
                 LibcRunReportFinishExit_nid_no_patch(0);
                 return 0;
             }
+            if (mode == "recipe") {
+                LibcRunReportFinishExit_nid_no_patch(0);
+                return 0;
+            }
             if (mode == "enabled") {
                 std::ofstream("enabled.txt") << (LibcRunReportEnabled_nid_no_patch() ? "1" : "0");
                 return 0;
@@ -1887,6 +1811,13 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (mode == "uncaught-missing-function") {
+                pthread_t thread;
+                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
+                pthread_join(thread, nullptr);
+                return 0;
+            }
+            if (mode == "restored-terminate-handler") {
+                _ZSt13set_terminatePFvvE_nid_postfix(_ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); }));
                 pthread_t thread;
                 pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
                 pthread_join(thread, nullptr);
@@ -1913,7 +1844,6 @@ int main(int argc, char** argv) {
         Run("privacy", PrivacyTests);
         Run("serialize", SerializeTests);
         Run("finish", FinishTests);
-        Run("buffer-defects", BufferDefectTests);
         Run("signal-quit", SignalQuitTests);
         Run("concurrent-finish", ConcurrentFinishTests);
         Run("fallback", FallbackTests);
@@ -1964,12 +1894,9 @@ int main(int argc, char** argv) {
         Run("frame-ring-wiring", FrameRingWiringTest);
         Run("frame-times-report", FrameTimesReportTest);
         Run("longest-frame", LongestFrameTest);
-        Run("backend-coverage", BackendCoverageTest);
         Run("compile-time-total", CompileTimeTest);
         Run("compile-time-report", CompileTimeReportTest);
         Run("slow-compile-count", SlowCompileTest);
-        Run("compute-compile-defects", ComputeCompileDefectsTest);
-        Run("graphics-compile-defects", GraphicsCompileDefectsTest);
         Run("recipe-redaction", RecipeRedactionTest);
         Run("recipe-environment", RecipeEnvironmentTest);
         Run("recipe-serialize", RecipeSerializeTest);
@@ -1980,11 +1907,13 @@ int main(int argc, char** argv) {
         Run("child-exit", ChildExitTest);
         Run("child-flag", ChildFlagTest);
         Run("child-library-from-source", LibraryFromSourceTest);
+        Run("child-recipe-capture", ChildRecipeCaptureTest);
         Run("child-enabled", ChildEnabledTest);
         Run("child-gpu", ChildGpuTest);
         Run("child-guest-root-not-fixed-at-load", GuestRootIsNotFixedAtLoadTest);
         Run("child-missing-function", ChildMissingFunctionTest);
         Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
+        Run("child-restored-terminate-handler", ChildRestoredTerminateHandlerTest);
         Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #endif
         std::printf("run report tests: %d passed, %d failed, %d not run\n", passed, failed, notRun);

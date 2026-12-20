@@ -230,6 +230,74 @@ int main(int argc, char** argv) {
 	Check(!again.empty() && again != path, "a second stall gets its own file");
 	Check(Read(again).find("== test section") == std::string::npos, "an unregistered section is not written");
 
+	Check(std::string(Snapshot::WaitKindName(Snapshot::WaitKind::QueueWait)) == "queue_wait", "wait kind names QueueWait");
+	Check(std::string(Snapshot::WaitKindName(Snapshot::WaitKind::FenceWait)) == "fence_wait", "wait kind names FenceWait");
+	Check(std::string(Snapshot::WaitKindName(Snapshot::WaitKind::CompileWait)) == "compile_wait", "wait kind names CompileWait");
+	Check(std::string(Snapshot::WaitKindName(Snapshot::WaitKind::ResourceLock)) == "resource_lock", "wait kind names ResourceLock");
+	Check(std::string(Snapshot::WaitKindName(Snapshot::WaitKind::SemaphoreWait)) == "semaphore_wait", "wait kind names SemaphoreWait");
+	Check(std::string(Snapshot::WaitKindName(Snapshot::WaitKind::PresentWait)) == "present_wait", "wait kind names PresentWait");
+	Check(std::string(Snapshot::WaitKindName(Snapshot::WaitKind::Custom)) == "custom", "wait kind names Custom");
+	Check(Snapshot::ActiveThreadWaits().empty(), "no thread waits are active before entering a WaitScope");
+
+	Snapshot::SetThreadWaitName("main-worker");
+	{
+		const Snapshot::WaitScope outer(Snapshot::WaitKind::QueueWait, "vkQueueSubmit", 0xabc1);
+		auto                      waits = Snapshot::ActiveThreadWaits();
+		Check(waits.size() == 1 && waits[0].kind == Snapshot::WaitKind::QueueWait &&
+		          std::string(waits[0].detail) == "vkQueueSubmit" && waits[0].key == 0xabc1 &&
+		          waits[0].thread_name == "main-worker" && waits[0].depth == 1,
+		      "outer WaitScope records kind, detail, key, thread name, and depth 1");
+		{
+			const Snapshot::WaitScope inner(Snapshot::WaitKind::FenceWait, "vkWaitForFences", 0xdef2);
+			waits = Snapshot::ActiveThreadWaits();
+			Check(waits.size() == 1 && waits[0].kind == Snapshot::WaitKind::FenceWait &&
+			          std::string(waits[0].detail) == "vkWaitForFences" && waits[0].key == 0xdef2 &&
+			          waits[0].depth == 2,
+			      "nested WaitScope overrides wait state and bumps depth to 2");
+		}
+		waits = Snapshot::ActiveThreadWaits();
+		Check(waits.size() == 1 && waits[0].kind == Snapshot::WaitKind::QueueWait &&
+		          std::string(waits[0].detail) == "vkQueueSubmit" && waits[0].key == 0xabc1 &&
+		          waits[0].depth == 1,
+		      "leaving nested WaitScope restores outer wait state cleanly");
+	}
+	Check(Snapshot::ActiveThreadWaits().empty(), "leaving outer WaitScope clears active wait");
+
+	{
+		std::atomic<bool> waiting {false};
+		std::atomic<bool> release {false};
+		std::thread       worker([&] {
+            Snapshot::SetThreadWaitName("wait-worker");
+            const Snapshot::WaitScope scope(Snapshot::WaitKind::SemaphoreWait, "semWait", 0x99);
+            waiting.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+		});
+		while (!waiting.load(std::memory_order_acquire)) std::this_thread::yield();
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		const auto wait_report = Snapshot::Write(graphics, 44, 43, "[kyty] wait verdict");
+		const auto wait_text   = Read(wait_report);
+		Check(wait_text.find("== thread waits: 1\n") != std::string::npos &&
+		          wait_text.find("(wait-worker) semaphore_wait semWait 0x0000000000000099 depth 1 for ") != std::string::npos,
+		      "snapshot Write reports active thread waits");
+		release.store(true, std::memory_order_release);
+		worker.join();
+	}
+	Check(Snapshot::ActiveThreadWaits().empty(), "thread exit reclaims wait slot");
+
+	for (int batch = 0; batch < 10; ++batch) {
+		std::vector<std::thread> workers;
+		workers.reserve(16);
+		for (int t = 0; t < 16; ++t) {
+			workers.emplace_back([t, batch] {
+				Snapshot::SetThreadWaitName("reclaim");
+				const Snapshot::WaitScope outer(Snapshot::WaitKind::ResourceLock, "resLock", static_cast<uint64_t>(batch * 16 + t));
+				const Snapshot::WaitScope inner(Snapshot::WaitKind::Custom, "inner", static_cast<uint64_t>(t));
+			});
+		}
+		for (auto& w: workers) w.join();
+	}
+	Check(Snapshot::ActiveThreadWaits().empty(), "160 short-lived worker threads cleanly reclaim slots");
+
 	std::filesystem::remove_all(directory);
 	if (g_failures != 0) return 1;
 	std::printf("kyty_shim_stall_snapshot: ok\n");

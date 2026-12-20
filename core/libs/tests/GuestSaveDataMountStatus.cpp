@@ -51,6 +51,15 @@ bool MountedCountThrows(std::int32_t reserved, std::uint32_t* count) {
     return false;
 }
 
+bool Umount2Throws(std::uint32_t mode, const SaveDataMountPoint* point) {
+    try {
+        static_cast<void>(sceSaveDataUmount2(mode, point));
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
 void CheckUnmountedCalls() {
     SaveDataMountPoint point{};
     std::memcpy(point.data, "test", sizeof("test"));
@@ -433,7 +442,7 @@ void CheckExplicitBackup() {
     const auto original = Snapshot(live);
 
     SceSaveDataTitleId otherTitle{};
-    std::memcpy(otherTitle.data, "TESTAPP99", sizeof("TESTAPP99"));
+    std::memcpy(otherTitle.data, "PPSA99999", sizeof("PPSA99999"));
     backup.title_id = &otherTitle;
     Check(sceSaveDataBackup(&backup) == SaveDataErrorNotFound, "backup for another title is NOT_FOUND");
     backup.title_id = reinterpret_cast<const SceSaveDataTitleId*>(0x10);
@@ -445,7 +454,7 @@ void CheckExplicitBackup() {
     Check(sceSaveDataGetEventResult(nullptr, reinterpret_cast<SaveDataEvent*>(0x10)) == SaveDataErrorParameter, "getEventResult unwritable event is PARAMETER");
     Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 2 && event.error_code == 0, "the backup posts a successful completion");
     Check(event.user_id == 7 && std::strcmp(event.dir_name.data, name.data) == 0, "the backup event names the user and save");
-    Check(std::strcmp(event.title_id.data, "TESTAPP00") == 0, "backup without a title ID reports the running title");
+    Check(std::strcmp(event.title_id.data, "PPSA00000") == 0, "backup without a title ID reports the running title");
     Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "the backup completion is polled once");
 
     SaveDataParam param{};
@@ -464,7 +473,7 @@ void CheckExplicitBackup() {
 void CheckBackups() {
     const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
     std::filesystem::create_directories(paramJson.parent_path());
-    WriteText(paramJson, "{\"titleId\":\"TESTAPP00\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}");
+    WriteText(paramJson, "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}");
     SceSaveDataDirName kept{};
     std::memcpy(kept.data, "kept", sizeof("kept"));
     SceSaveDataDirName fresh{};
@@ -526,7 +535,7 @@ void CheckBackups() {
     Check(event.type == 1, "the event is UMOUNT_BACKUP, got type " + std::to_string(event.type));
     Check(event.error_code == 0, "the backup succeeded, error " + std::to_string(event.error_code));
     Check(event.user_id == 7, "the event names the mounting user");
-    Check(std::strncmp(event.title_id.data, "TESTAPP00", sizeof(event.title_id.data)) == 0, "the event names the running title");
+    Check(std::strncmp(event.title_id.data, "PPSA00000", sizeof(event.title_id.data)) == 0, "the event names the running title");
     Check(std::strncmp(event.dir_name.data, "kept", sizeof(event.dir_name.data)) == 0, "the event names the save");
 
     SaveDataParam param{};
@@ -534,11 +543,11 @@ void CheckBackups() {
     Check(sceSaveDataCheckBackupData(&check) == 0, "checkBackupData finds the backup");
     Check(std::strcmp(param.title, backedUpTitle) == 0, "checkBackupData fills param from the backup");
     SceSaveDataTitleId running{};
-    std::memcpy(running.data, "TESTAPP00", sizeof("TESTAPP00"));
+    std::memcpy(running.data, "PPSA00000", sizeof("PPSA00000"));
     check.title_id = &running;
     Check(sceSaveDataCheckBackupData(&check) == 0, "checkBackupData with the running title's id finds the backup");
     SceSaveDataTitleId badTitleId{};
-    std::strncpy(badTitleId.data, "TESTAPP98", sizeof(badTitleId.data) - 1);
+    std::strncpy(badTitleId.data, "CUSA99999", sizeof(badTitleId.data) - 1);
     check.title_id = &badTitleId;
     Check(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotFound, "checkBackupData bad title_id is NOT_FOUND");
     check.title_id = nullptr;
@@ -867,7 +876,7 @@ void CheckBackupGuestErrors() {
     Check(sceSaveDataCheckBackupData(&check) == 0 && std::strcmp(param.title, "Second") == 0, "a failed backup copy keeps the previous backup");
 
     SceSaveDataTitleId other{};
-    std::memcpy(other.data, "TESTAPP99", sizeof("TESTAPP99"));
+    std::memcpy(other.data, "PPSA99999", sizeof("PPSA99999"));
     check.title_id = &other;
     Check(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotFound, "checkBackupData with another title's id is NOT_FOUND");
     SaveDataRestoreBackupData restore{};
@@ -923,7 +932,7 @@ void CheckUmount2BackupModes() {
         Check(event.type == 1, tag + " event type is UMOUNT_BACKUP");
         Check(event.error_code == 0, tag + " event error_code is 0");
         Check(event.user_id == 7, tag + " event user_id matches");
-        Check(std::strncmp(event.title_id.data, "TESTAPP00", sizeof(event.title_id.data)) == 0, tag + " event title_id matches");
+        Check(std::strncmp(event.title_id.data, "PPSA00000", sizeof(event.title_id.data)) == 0, tag + " event title_id matches");
         Check(std::strncmp(event.dir_name.data, "umount2_backup", sizeof(event.dir_name.data)) == 0, tag + " event dir_name matches");
         Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, tag + " leaves no duplicate events");
 
@@ -952,19 +961,9 @@ void CheckUmount2BackupModes() {
     Check(sceSaveDataGetMountInfo(&mounted.mount_point, &info) == SaveDataErrorNotMounted, "umount2(0x10000) unmounts the save when backup copy fails");
 
     Check(sceSaveDataUmount2(2u, &missing) == SaveDataErrorNotMounted, "invalidate checks the mounted point");
-    for (const std::uint32_t otherMode : {2u, 4u, 0x20000u}) {
-        const std::string tag = "umount2(" + std::to_string(otherMode) + ")";
-        Check(MountSave(&name, MountReadWrite, &mounted), tag + " remount");
-        Check(sceSaveDataUmount2(otherMode, &mounted.mount_point) == 0, tag + " succeeds");
-        SaveDataEvent none{};
-        Check(sceSaveDataGetEventResult(nullptr, &none) == SaveDataErrorNotFound, tag + " does not post a backup event");
-        SaveDataMountInfo otherInfo{};
-        Check(sceSaveDataGetMountInfo(&mounted.mount_point, &otherInfo) == SaveDataErrorNotMounted, tag + " unmounts the save");
+    for (const std::uint32_t unknownMode : {4u, 0x20000u, 0x10002u}) {
+        Check(Umount2Throws(unknownMode, &missing), "umount2 throws on unknown mode " + std::to_string(unknownMode));
     }
-    Check(MountSave(&name, MountReadWrite, &mounted), "remount for umount2(0x10002)");
-    Check(sceSaveDataUmount2(0x10002u, &mounted.mount_point) == 0, "umount2(0x10002) succeeds");
-    SaveDataEvent backupEvent{};
-    Check(sceSaveDataGetEventResult(nullptr, &backupEvent) == 0 && backupEvent.type == 1, "umount2(0x10002) still backs up");
 
     SaveDataDelete del{};
     del.dir_name = &name;

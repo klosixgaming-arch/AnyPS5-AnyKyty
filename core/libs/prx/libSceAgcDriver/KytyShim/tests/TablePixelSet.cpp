@@ -34,6 +34,7 @@ constexpr std::uint64_t Depth = GuestBase + Block;
 constexpr std::uint64_t Color = GuestBase + 6 * Block;
 constexpr std::uint64_t Records = GuestBase + 12 * Block;
 constexpr std::uint64_t Textures = GuestBase + 13 * Block;
+constexpr std::uint64_t SamplerTable = Textures + 0x4000;
 constexpr std::uint64_t Indices = Textures + 0x8000;
 constexpr std::uint64_t GuestBytes = 14 * Block;
 constexpr std::uint32_t Width = 64;
@@ -173,26 +174,123 @@ void writeShader(std::span<std::byte> memory, std::uint64_t address, std::uint64
     write(memory, code, words);
 }
 
-void makeCapture(const std::filesystem::path& path, std::uint32_t draws) {
+constexpr std::uint32_t sop2(std::uint32_t op, std::uint32_t sdst, std::uint32_t ssrc1, std::uint32_t ssrc0) {
+    return 0x80000000u | (op << 23u) | (sdst << 16u) | (ssrc1 << 8u) | ssrc0;
+}
+
+constexpr std::uint32_t smemW0(std::uint32_t op, std::uint32_t sdst, std::uint32_t sbase) {
+    return 0xf4000000u | (op << 18u) | (sdst << 6u) | (sbase >> 1u);
+}
+
+constexpr std::uint32_t smemW1(std::uint32_t soffset, std::uint32_t offset) {
+    return (soffset << 25u) | (offset & 0x1fffffu);
+}
+
+constexpr std::array<std::uint32_t, 16> SamplerPixelWords{
+    sop2(0x1eu, 13u, 0x80u + 4u, 12u),
+    smemW0(0x0au, 12u, 0u),
+    smemW1(13u, 0u),
+    0xbf8c0000u,
+    0x7e0402ffu,
+    0x3fa00000u,
+    0x7e0602f0u,
+    0xf0800f08u,
+    0x00610402u,
+    0xbf8c3f70u,
+    0xf800180fu,
+    0x07060504u,
+    EndProgram,
+    EndProgram,
+    EndProgram,
+    EndProgram,
+};
+
+constexpr std::uint32_t SamplerDrawsPerFrame = 32;
+
+std::array<std::uint32_t, 8> samplerTsharp(std::uint64_t address) {
+    const auto base = address >> 8u;
+    return {
+        static_cast<std::uint32_t>(base),
+        static_cast<std::uint32_t>((base >> 32u) & 0xffu) | (Format8888 << 20u) | (((TextureTexels - 1u) & 3u) << 30u),
+        (TextureTexels - 1u) >> 2u,
+        SwizzleXyzw | (9u << 28u),
+        0u,
+        0u,
+        0u,
+        0u,
+    };
+}
+
+std::vector<std::uint32_t> samplerDrawWords(std::uint32_t right_sampler_index) {
+    std::vector<std::uint32_t> words;
+    const std::pair<std::uint32_t, std::uint32_t> context[]{
+        {0x2d5, 0x2000},
+        {0x1b3, 0x2}, {0x1b4, 0x2}, {0x1b6, 0}, {0x207, 0}, {0x200, 0x72}, {0x203, 0},
+        {0x2dc, 0xaa00}, {0x2f8, 0}, {0x293, 0},
+        {0x80, 0}, {0x8d, 0}, {0x83, 0xffff},
+        {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
+        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
+        {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28628},
+        {0x31b, 0}, {0x31d, 0}, {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)},
+        {0x3b8, 0x906c000}, {0x1e0, 0},
+        {0xc, 0}, {0xd, (Height << 16u) | Width},
+        {0x81, 0x80000000}, {0x82, (Height << 16u) | Width},
+        {0x90, 0x80000000}, {0x91, (Height << 16u) | Width},
+        {0x94, 0x80000000}, {0x95, (Height << 16u) | Width},
+        {0x10f, bits(Width / 2.0f)}, {0x110, bits(Width / 2.0f)},
+        {0x111, bits(-(Height / 2.0f))}, {0x112, bits(Height / 2.0f)},
+        {0x113, bits(0.5f)}, {0x114, bits(0.25f)},
+        {0xb4, 0}, {0xb5, bits(1.0f)},
+        {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
+        {0x318, low(Color)}, {0x390, high(Color)}, {0x292, 2},
+        {0x000, 0}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
+        {0x008, 0}, {0x009, bits(1.0f)}, {0x00a, 0}, {0x00b, 0},
+        {0x010, 3}, {0x011, 0},
+        {0x012, low(Depth)}, {0x014, low(Depth)}, {0x01a, high(Depth)}, {0x01c, high(Depth)},
+        {0x013, 0}, {0x015, 0}, {0x01b, 0}, {0x01d, 0},
+    };
+    const std::pair<std::uint32_t, std::uint32_t> shader[]{
+        {0xc8, low(VertexCode)}, {0xc9, high(VertexCode)}, {0x8b, 1u << 1u}, {0x8c, 0},
+        {0x008, low(PixelCode)}, {0x009, high(PixelCode)}, {0x00a, 0}, {0x00b, 16u << 1u},
+    };
+    const auto table_vsharp = std::array<std::uint32_t, 4>{
+        static_cast<std::uint32_t>(SamplerTable),
+        static_cast<std::uint32_t>((SamplerTable >> 32u) & 0xffffu) | (16u << 16u),
+        2u,
+        0x0facu,
+    };
+    const auto image = samplerTsharp(Textures);
+    append(words, 0x79, {0x242, 4u});
+    for (const auto& [offset, value] : context) append(words, 0x69, {offset, value});
+    for (const auto& [offset, value] : shader) append(words, 0x76, {offset, value});
+    for (std::uint32_t i = 0; i < table_vsharp.size(); ++i) append(words, 0x76, {0x00c + i, table_vsharp[i]});
+    for (std::uint32_t i = 0; i < image.size(); ++i) append(words, 0x76, {0x00c + 4 + i, image[i]});
+    append(words, 0x2a, {0});
+    for (std::uint32_t pair = 0; pair < SamplerDrawsPerFrame / 2u; ++pair) {
+        append(words, 0x76, {0x00c + 12, 0u});
+        append(words, 0x69, {0x90, 0x80000000u});
+        append(words, 0x69, {0x91, (Height << 16u) | (Width / 2u)});
+        append(words, 0x27, {IndexCount, static_cast<std::uint32_t>(Indices), static_cast<std::uint32_t>(Indices >> 32u),
+                             IndexCount, 0});
+
+        append(words, 0x76, {0x00c + 12, right_sampler_index});
+        append(words, 0x69, {0x90, 0x80000000u | (Width / 2u)});
+        append(words, 0x69, {0x91, (Height << 16u) | Width});
+        append(words, 0x27, {IndexCount, static_cast<std::uint32_t>(Indices), static_cast<std::uint32_t>(Indices >> 32u),
+                             IndexCount, 0});
+    }
+    return words;
+}
+
+void writeCaptureFixture(const std::filesystem::path& path, std::vector<std::byte>& memory,
+                         std::span<const std::uint32_t> pixel_words, const std::vector<std::uint32_t>& commands) {
     using AgcDriver::FrameCallKind;
-    auto memory = std::vector<std::byte>(GuestBytes);
-    const auto commands = drawWords(draws);
     writeShader(memory, VertexHeader, VertexCode, 2, VertexWords);
-    writeShader(memory, PixelHeader, PixelCode, 1, PixelWords);
+    writeShader(memory, PixelHeader, PixelCode, 1, pixel_words);
     write(memory, Commands, std::span(commands));
     std::vector<std::uint32_t> depth((5 * Block) / sizeof(std::uint32_t), bits(0.75f));
     write(memory, Depth, std::span<const std::uint32_t>(depth));
-    std::array<std::uint32_t, RecordCount * RecordBytes / sizeof(std::uint32_t)> records{};
-    records[0] = bits(0.25f);
-    records[RecordBytes / sizeof(std::uint32_t)] = bits(1.0f);
-    write(memory, Records, std::span<const std::uint32_t>(records));
-    for (std::uint32_t i = 0; i < 2u; ++i) {
-        std::vector<std::uint32_t> texels(TextureTexels);
-        for (std::uint32_t texel = 0; texel < TextureTexels; ++texel) {
-            texels[texel] = 0xff000000u | ((0x9e3779b9u * (texel + 1u + i * 97u)) & 0x00ffffffu);
-        }
-        write(memory, Textures + i * 0x100u, std::span<const std::uint32_t>(texels));
-    }
     const std::array<std::uint16_t, IndexCount> indices{0, 1, 2};
     write(memory, Indices, std::span<const std::uint16_t>(indices));
 
@@ -222,6 +320,39 @@ void makeCapture(const std::filesystem::path& path, std::uint32_t draws) {
                   ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
 }
 
+void makeSamplerCapture(const std::filesystem::path& path, std::uint32_t right_sampler_index) {
+    auto memory = std::vector<std::byte>(GuestBytes);
+    const auto commands = samplerDrawWords(right_sampler_index);
+    const std::array<std::uint32_t, 8> samplers{
+        0x10u, 0x1000u, 0u, 0u,
+        0x12u, 0x1000u, 0u, 0u,
+    };
+    write(memory, SamplerTable, std::span<const std::uint32_t>(samplers));
+    std::vector<std::uint32_t> texels(TextureTexels);
+    for (std::uint32_t texel = 0; texel < TextureTexels; ++texel) {
+        texels[texel] = texel < TextureTexels / 2u ? 0xff00ff00u : 0xffff00ffu;
+    }
+    write(memory, Textures, std::span<const std::uint32_t>(texels));
+    writeCaptureFixture(path, memory, SamplerPixelWords, commands);
+}
+
+void makeCapture(const std::filesystem::path& path, std::uint32_t draws) {
+    auto memory = std::vector<std::byte>(GuestBytes);
+    const auto commands = drawWords(draws);
+    std::array<std::uint32_t, RecordCount * RecordBytes / sizeof(std::uint32_t)> records{};
+    records[0] = bits(0.25f);
+    records[RecordBytes / sizeof(std::uint32_t)] = bits(1.0f);
+    write(memory, Records, std::span<const std::uint32_t>(records));
+    for (std::uint32_t i = 0; i < 2u; ++i) {
+        std::vector<std::uint32_t> texels(TextureTexels);
+        for (std::uint32_t texel = 0; texel < TextureTexels; ++texel) {
+            texels[texel] = 0xff000000u | ((0x9e3779b9u * (texel + 1u + i * 97u)) & 0x00ffffffu);
+        }
+        write(memory, Textures + i * 0x100u, std::span<const std::uint32_t>(texels));
+    }
+    writeCaptureFixture(path, memory, PixelWords, commands);
+}
+
 std::string readFile(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
@@ -245,8 +376,9 @@ struct Replay {
     std::string frame;
 };
 
-Replay replay(const std::filesystem::path& tool, const std::filesystem::path& root, const char* phase, const char* mode,
-              std::uint32_t frames) {
+template <typename CaptureFn>
+Replay runReplay(const std::filesystem::path& tool, const std::filesystem::path& root, const char* phase,
+                 const char* mode, std::uint32_t frames, CaptureFn&& capture_fn) {
     const auto run = root / phase;
     std::filesystem::create_directories(run / "app0" / "sce_sys");
     {
@@ -254,7 +386,7 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
         param << "{\"titleId\":\"GTBL00001\",\"appVersion\":\"01.00\"}\n";
         if (!param) throw std::runtime_error("could not write synthetic title metadata");
     }
-    makeCapture(run / "capture", DrawsPerFrame);
+    capture_fn(run / "capture");
     setVariable("KYTY_TABLE_XPR", mode);
     const auto log = run / "replay.log";
     const auto images = run / "frames";
@@ -287,6 +419,53 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
     if (!last.empty()) result.frame = readFile(last);
     result.completed = status == 0 && !result.frame.empty();
     return result;
+}
+
+Replay replay(const std::filesystem::path& tool, const std::filesystem::path& root, const char* phase, const char* mode,
+              std::uint32_t frames) {
+    return runReplay(tool, root, phase, mode, frames, [](const std::filesystem::path& capture) {
+        makeCapture(capture, DrawsPerFrame);
+    });
+}
+
+Replay replaySampler(const std::filesystem::path& tool, const std::filesystem::path& root, const char* phase,
+                     const char* mode, std::uint32_t frames, std::uint32_t right_sampler_index) {
+    return runReplay(tool, root, phase, mode, frames, [right_sampler_index](const std::filesystem::path& capture) {
+        makeSamplerCapture(capture, right_sampler_index);
+    });
+}
+
+template <typename T>
+T readAt(const std::string& bytes, std::size_t offset) {
+    T value{};
+    if (offset + sizeof(T) <= bytes.size()) std::memcpy(&value, bytes.data() + offset, sizeof(T));
+    return value;
+}
+
+bool halfUniformAndDistinct(const std::string& bmp) {
+    if (bmp.size() < 54 || bmp[0] != 'B' || bmp[1] != 'M') return false;
+    const auto offset = readAt<std::uint32_t>(bmp, 10);
+    const auto width = readAt<std::int32_t>(bmp, 18);
+    const auto height = readAt<std::int32_t>(bmp, 22);
+    const auto depth = readAt<std::uint16_t>(bmp, 28);
+    const auto rows = static_cast<std::uint32_t>(height < 0 ? -height : height);
+    if (depth != 32 || width != static_cast<std::int32_t>(Width) || rows != Height ||
+        offset + Width * Height * 4u > bmp.size())
+        return false;
+    const auto* data = bmp.data() + offset;
+    const std::string_view black("\x00\x00\x00\xff", 4);
+    std::string_view left;
+    std::string_view right;
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto texel = std::string_view(data + (y * Width + x) * 4u, 4u);
+            if (texel == black) continue;
+            auto& expected = x < Width / 2u ? left : right;
+            if (expected.empty()) expected = texel;
+            if (texel != expected) return false;
+        }
+    }
+    return !left.empty() && !right.empty() && left != right;
 }
 
 void printTail(const std::string& log) {
@@ -334,6 +513,29 @@ int main(int argc, char** argv) {
         require(table.log.find("image set refused") == std::string::npos,
                 "the table must bind the pixel set of its draws", table);
         std::cout << "table draws " << drawn << '\n';
+
+        const auto sampler_control = replaySampler(tool, root, "sampler-control", "0", ControlFrames, 1u);
+        require(sampler_control.completed && tableDraws(sampler_control.log) == 0,
+                "the dynamic sampler control replay must complete without the table", sampler_control);
+        require(halfUniformAndDistinct(sampler_control.frame),
+                "the dynamic sampler control replay must distinguish wrap and clamp halves", sampler_control);
+        const auto sampler_table = replaySampler(tool, root, "sampler-table", "2", TableFrames, 1u);
+        require(sampler_table.completed && sampler_table.frame == sampler_control.frame,
+                "dynamic sampler table draws must match normal path pixels", sampler_table);
+        const auto sampler_drawn = tableDraws(sampler_table.log);
+        require(sampler_drawn != 0, "dynamic sampler draws must be served by the table", sampler_table);
+        require(sampler_table.log.find("a sampler descriptor table mode cannot evaluate") == std::string::npos,
+                "dynamic sampler descriptor must not fail table evaluation", sampler_table);
+        require(sampler_table.log.find("image set refused") == std::string::npos,
+                "dynamic sampler table must not refuse its image set", sampler_table);
+
+        const auto oob_control = replaySampler(tool, root, "sampler-oob-control", "0", ControlFrames, 2u);
+        require(oob_control.completed, "out-of-bounds dynamic sampler control must complete", oob_control);
+        const auto oob_table = replaySampler(tool, root, "sampler-oob-table", "2", 120u, 2u);
+        require(oob_table.completed && oob_table.frame == oob_control.frame,
+                "out-of-bounds dynamic sampler table fallback must preserve normal pixels", oob_table);
+        std::cout << "sampler table draws " << sampler_drawn << '\n';
+
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
             std::filesystem::remove_all(root);
         } else {

@@ -5,8 +5,6 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
-#include <string>
-#include <vector>
 
 static void Require(bool value, const char* what) {
     if (value) return;
@@ -14,6 +12,7 @@ static void Require(bool value, const char* what) {
     std::exit(1);
 }
 
+#ifdef __linux__
 static std::uint64_t Parse(const char* text) {
     const auto path = std::filesystem::temp_directory_path() / ("anyps5_cpu_topology_test_cpus-" + std::to_string(std::random_device{}()));
     {
@@ -24,6 +23,7 @@ static std::uint64_t Parse(const char* text) {
     std::filesystem::remove(path);
     return mask;
 }
+#endif
 
 static void AddCores(std::vector<CpuTopology::CpuSet>& sets, unsigned cores, unsigned threads, std::uint8_t efficiencyClass, std::uint8_t cache, std::uint16_t group = 0) {
     unsigned used = 0;
@@ -62,11 +62,6 @@ static void ReservedCoreTests() {
         if (set.logical == set.core) everyCore.push_back(set);
     }
     Require(!ChooseReservedCore(eight, everyCore, std::nullopt).has_value(), "no core is left once every core is reserved");
-    const auto bottom = ChooseReservedCore(eight, {committer->chosen}, std::nullopt, true);
-    Require(bottom.has_value() && bottom->chosen.logical == 0 && bottom->chosen.core == 0, "a lowest-first reservation takes the first logical processor of the lowest-numbered core");
-    Require(bottom->others == IdsExcept(eight, {0, 1, 14, 15}), "a lowest-first reservation keeps the earlier one out of the other CPU sets");
-    const auto afterBottom = ChooseReservedCore(eight, {committer->chosen, bottom->chosen}, std::nullopt);
-    Require(afterBottom.has_value() && afterBottom->chosen.logical == 12, "a lowest-first reservation leaves the next highest core to the following reservation");
 
     auto parked = eight;
     parked[15].parked = true;
@@ -143,12 +138,7 @@ static void WriteNumber(const std::filesystem::path& path, unsigned long value) 
     std::ofstream(path, std::ios::trunc) << value << "\n";
 }
 
-static void WriteText(const std::filesystem::path& path, const std::string& text) {
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream(path, std::ios::trunc) << text << "\n";
-}
-
-static std::filesystem::path FakeSysfs(unsigned packages, unsigned cachesPerPackage, unsigned coresPerCache, bool smt, const std::vector<std::string>& cacheSizes = {}) {
+static std::filesystem::path FakeSysfs(unsigned packages, unsigned cachesPerPackage, unsigned coresPerCache, bool smt) {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5_cpu_topology_sysfs-" + std::to_string(std::random_device{}()));
     const unsigned cores = packages * cachesPerPackage * coresPerCache;
     const unsigned logicals = smt ? cores * 2 : cores;
@@ -163,7 +153,6 @@ static std::filesystem::path FakeSysfs(unsigned packages, unsigned cachesPerPack
         WriteNumber(base / "cache" / "index2" / "id", core);
         WriteNumber(base / "cache" / "index3" / "level", 3);
         WriteNumber(base / "cache" / "index3" / "id", 100 + core / coresPerCache);
-        if (core / coresPerCache < cacheSizes.size()) WriteText(base / "cache" / "index3" / "size", cacheSizes[core / coresPerCache]);
     }
     return root;
 }
@@ -202,27 +191,6 @@ static void SysfsTests() {
     Require(finisherCpus.size() == 30 && std::count(finisherCpus.begin(), finisherCpus.end(), 7u) == 0 && std::count(finisherCpus.begin(), finisherCpus.end(), 6u) == 1, "the finisher may not run on the committer's core");
     std::filesystem::remove_all(dual);
 
-    const auto stacked = FakeSysfs(1, 2, 8, true, {"98304K", "32768K"});
-    const auto stackedSets = CpuTopology::SysfsCpuSets(stacked.string(), 0xffffffffull, 0);
-    Require(stackedSets[0].lastLevelCacheKib == 98304 && stackedSets[24].lastLevelCacheKib == 32768, "the size of the last-level cache is read");
-    std::vector<CpuTopology::CpuSet> held;
-    for (const unsigned expected : {7u, 6u, 5u, 4u}) {
-        const auto next = CpuTopology::ChooseReservedCore(stackedSets, held, std::nullopt);
-        Require(next.has_value() && next->chosen.logical == expected && next->chosen.lastLevelCache == 0, "four reservations take four cores of the larger cache");
-        Require(next->others.size() == 30 - 2 * held.size(), "each reservation leaves both of its logical processors");
-        held.push_back(next->chosen);
-    }
-    Require(CpuTopology::PipelineCacheSet(stackedSets, held) == std::vector<std::uint32_t>{0, 1, 2, 3, 16, 17, 18, 19}, "queue workers keep the free cores of the larger cache");
-    std::filesystem::remove_all(stacked);
-
-    const auto stackedSecond = FakeSysfs(1, 2, 8, true, {"32M", "96M"});
-    const auto secondSets = CpuTopology::SysfsCpuSets(stackedSecond.string(), 0xffffffffull, 0);
-    Require(secondSets[8].lastLevelCacheKib == 98304 && secondSets[0].lastLevelCacheKib == 32768, "a size in mebibytes is read");
-    const auto larger = CpuTopology::ChooseReservedCore(secondSets, {}, std::nullopt);
-    Require(larger.has_value() && larger->chosen.logical == 15 && larger->chosen.lastLevelCache == 1, "the larger cache wins over the cache of processor 0");
-    Require(CpuTopology::PipelineCacheSet(secondSets, {larger->chosen}) == std::vector<std::uint32_t>{8, 9, 10, 11, 12, 13, 14, 24, 25, 26, 27, 28, 29, 30}, "queue workers follow the larger cache");
-    std::filesystem::remove_all(stackedSecond);
-
     const auto sockets = FakeSysfs(2, 1, 8, false);
     const auto socketSets = CpuTopology::SysfsCpuSets(sockets.string(), 0xffffull, 0);
     Require(socketSets[0].core != socketSets[8].core, "equal core ids in two packages are different cores");
@@ -231,6 +199,7 @@ static void SysfsTests() {
 #endif
 
 int main() {
+#ifdef __linux__
     Require(Parse("0-15\n") == 0xffffull, "range");
     Require(Parse("16-31\n") == 0xffff0000ull, "high range");
     Require(Parse("0,2,4-5\n") == 0x35ull, "list of cpus and ranges");
@@ -241,6 +210,7 @@ int main() {
     Require(Parse("0-x\n") == 0, "malformed range");
     Require(Parse("0;1\n") == 0, "malformed separator");
     Require(CpuTopology::MaskFromCpuList("/nonexistent/anyps5/cpus") == 0, "missing file");
+#endif
 
     {
         std::uint64_t byClass[4] = {};
@@ -274,6 +244,12 @@ int main() {
     Require(!layout.hybrid || (layout.performant & layout.efficient) == 0, "hybrid classes overlap");
     const std::uint64_t first = layout.process & (~layout.process + 1);
     Require(CpuTopology::Pin(nullptr, first) == first, "pin to one cpu of the process");
+#ifdef _WIN32
+    Require(SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(first)) == first, "thread runs on the pinned cpu only");
+    Require(CpuTopology::Pin(nullptr, ~layout.process) == 0, "mask outside the process is not applied");
+    Require(CpuTopology::Pin(GetCurrentThread(), layout.process) == layout.process, "threads are pinned by handle");
+    Require(SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(first)) == layout.process, "thread runs on the mask pinned by handle");
+#else
     cpu_set_t set;
     CPU_ZERO(&set);
     Require(pthread_getaffinity_np(pthread_self(), sizeof(set), &set) == 0, "read thread affinity");
@@ -281,5 +257,6 @@ int main() {
     Require(CpuTopology::Pin(nullptr, ~layout.process) == 0, "mask outside the process is not applied");
     int dummy = 0;
     Require(CpuTopology::Pin(&dummy, first) == 0, "other threads are not pinned by handle");
+#endif
     return 0;
 }

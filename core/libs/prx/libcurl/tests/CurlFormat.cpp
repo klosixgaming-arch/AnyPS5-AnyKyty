@@ -124,8 +124,8 @@ static void TestIntegers() {
     Require(Equals(buffer, "-5000000000 5000000000 -9000000000 6000000000 123456789 7000000000"));
     Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%d %u %x %X %#x %#o %o", std::int64_t{0x100000005}, -1, -1, 255, 255, 8, 8) == 36);
     Require(Equals(buffer, "5 4294967295 ffffffff FF 0xff 010 10"));
-    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%.4d|%8.3d|%-+6d|%d", 5, -5, 5, std::int64_t{-2147483648}) == 32);
-    Require(Equals(buffer, "0005|    -005|+5    |-2147483648"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%.4d|%8.3d|%-+6d|%d", 7, -7, 7, std::int64_t{-2147483648}) == 32);
+    Require(Equals(buffer, "0007|    -007|+7    |-2147483648"));
     Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%c|%3c|%-3c|", 'A', 'B', 'C') == 10);
     Require(Equals(buffer, "A|  B|C  |"));
 }
@@ -144,8 +144,8 @@ static void TestParameters() {
     char buffer[128];
     Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%2$s %1$s", "a", "b") == 3);
     Require(Equals(buffer, "b a"));
-    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*d|%-*d|%.*d|%*d|", 4, 5, 4, 5, 3, 5, -4, 5) == 19);
-    Require(Equals(buffer, "   5|5   |005|5   |"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*d|%-*d|%.*d|%*d|", 4, 7, 4, 7, 3, 7, -4, 7) == 19);
+    Require(Equals(buffer, "   7|7   |007|7   |"));
     Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%2$*1$d|", 5, 9) == 6);
     Require(Equals(buffer, "    9|"));
 }
@@ -262,8 +262,8 @@ static void TestGuestAllocators() {
 
 static void TestCurlQuirks() {
     char buffer[64];
-    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%06.3d", 5) == 6);
-    Require(Equals(buffer, "000005"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%06.3d", 7) == 6);
+    Require(Equals(buffer, "000007"));
     Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%#x|%#.0x|%.0d", 0, 0, 0) == 7);
     Require(Equals(buffer, "0x0|0x|"));
     Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%1$*2$d", 9, 5) == 9);

@@ -3,6 +3,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -15,7 +16,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <set>
 #include <span>
 #include <thread>
 
@@ -935,6 +938,77 @@ const char* CheckReadViewKeepsMirrorInUse(RenderContext& renderer, uint64_t addr
 	return nullptr;
 }
 
+const char* CheckGuestHostViewSharedSlabCoalescing(CommandScheduler& scheduler, BufferCache& buffers) {
+	const auto* view = buffers.GetGuestHostView();
+	if (view == nullptr || !view->Enabled()) return nullptr;
+	constexpr uint64_t Slice = Block;
+	constexpr uint64_t Count = 64;
+	constexpr uint64_t Total = Count * 2 * Slice;
+	int64_t            phys  = -1;
+	if (sceKernelAllocateDirectMemory(0, static_cast<int64_t>(sceKernelGetDirectMemorySize()), Total, Slice, 0, &phys) != 0) {
+		return "could not allocate direct memory for the shared slab coalescing check";
+	}
+	void* mapped = nullptr;
+	if (sceKernelMapDirectMemory(&mapped, Total, CpuReadWrite, 0, phys, 0) != 0 || mapped == nullptr) {
+		sceKernelReleaseDirectMemory(phys, Total);
+		return "could not map direct memory for the shared slab coalescing check";
+	}
+	const auto base = reinterpret_cast<uint64_t>(mapped);
+	struct Guard {
+		BufferCache& buffers;
+		CommandScheduler& scheduler;
+		uint64_t base;
+		int64_t phys;
+		uint64_t bytes;
+		~Guard() {
+			buffers.ForgetGuestMemory(base, bytes);
+			const auto tick = scheduler.CurrentTick();
+			scheduler.Wait(tick);
+			scheduler.WaitPriorityOperations(tick);
+			(void)buffers.ImportGeneration();
+			(void)sceKernelMunmap(base, bytes);
+			(void)sceKernelReleaseDirectMemory(phys, bytes);
+		}
+	} guard {buffers, scheduler, base, phys, Total};
+	auto* const host = static_cast<uint8_t*>(mapped);
+	for (uint64_t off = 0; off < Total; off += 4096) {
+		const uint32_t value = 0x5a000000u + static_cast<uint32_t>(off);
+		std::memcpy(host + off, &value, sizeof(value));
+	}
+	for (uint64_t i = 0; i < Count; ++i) {
+		buffers.ImportGuestMemory(base + (i * 2) * Slice, Slice);
+	}
+	if (!view->Overlaps(base + 2 * Slice, Slice)) {
+		return "queued guest imports did not register overlap before publish";
+	}
+	(void)buffers.ImportGeneration();
+	for (uint64_t i = 0; i < Count; ++i) {
+		const auto slice_addr = base + (i * 2) * Slice;
+		const auto gpu_addr   = view->Lookup(slice_addr);
+		if (gpu_addr == 0) {
+			return "published shared slab slice did not populate page table entry";
+		}
+		if (view->Lookup(slice_addr + Page) != gpu_addr + Page) {
+			return "published shared slab slice page table entry was not contiguous";
+		}
+	}
+	std::set<VkBuffer> unique_buffers;
+	view->ForEachSource(base, Total, [&](uint64_t, uint64_t, vk::Buffer buffer, uint64_t) {
+		unique_buffers.insert(static_cast<VkBuffer>(buffer));
+	});
+#ifndef _WIN32
+	if (unique_buffers.empty() || unique_buffers.size() > 2) {
+		return "strided populated slices did not coalesce into shared host-view slabs";
+	}
+#endif
+	buffers.ForgetGuestMemory(base, Total);
+	(void)buffers.ImportGeneration();
+	if (view->Lookup(base) != 0) {
+		return "forgotten shared slab slice left a non-zero page table entry";
+	}
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1013,6 +1087,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 			failures += Report(CheckWaitLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, label_pages + Page));
 			renderer.UnmapMemory(label_pages, 2 * Page);
 		}
+	}
+	if (failures == 0) {
+		failures += Report(CheckGuestHostViewSharedSlabCoalescing(scheduler, buffers));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

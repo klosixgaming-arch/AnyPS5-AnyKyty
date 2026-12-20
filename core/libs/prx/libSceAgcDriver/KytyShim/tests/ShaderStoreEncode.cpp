@@ -339,6 +339,16 @@ void TableGraphicsModuleRoundTrips() {
         table.eval_ops.push_back({.opcode = TablePlan::EvalOp::Opcode::BitwiseOr32,
                                   .a      = {TablePlan::Operand::Kind::Eval, 0},
                                   .b      = {TablePlan::Operand::Kind::Immediate, 0x1000u}});
+        table.eval_ops.push_back({.opcode = TablePlan::EvalOp::Opcode::ShiftLeftLogical32,
+                                  .a      = {TablePlan::Operand::Kind::UserData, 6},
+                                  .b      = {TablePlan::Operand::Kind::Immediate, 4u}});
+        table.eval_ops.push_back({.opcode    = TablePlan::EvalOp::Opcode::ReadConstBuffer,
+                                  .a         = {TablePlan::Operand::Kind::UserData, 7},
+                                  .b         = {TablePlan::Operand::Kind::UserData, 8},
+                                  .c         = {TablePlan::Operand::Kind::UserData, 9},
+                                  .d         = {TablePlan::Operand::Kind::Eval, 2},
+                                  .immediate = 4,
+                                  .bounded   = true});
         table.buffers.push_back({{{TablePlan::Operand::Kind::Eval, 1},
                                   {TablePlan::Operand::Kind::Immediate, 0u},
                                   {TablePlan::Operand::Kind::Immediate, 4u},

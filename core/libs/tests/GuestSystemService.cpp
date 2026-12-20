@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <string_view>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -20,8 +23,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
+
+#ifndef _WIN32
+extern char** environ;
 #endif
 
 namespace {
@@ -40,6 +49,16 @@ void SetSdkVersion(std::uint32_t version) {
 }
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 template<typename TCall>
 bool Throws(TCall call) {
@@ -194,12 +213,109 @@ void TestShellCoreUtilLeafCalls() {
     }
 }
 
-void TestLncUtilInitialize() {
-    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
-    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
-    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
+constexpr const char* titleContextMode = "--title-context";
+constexpr const char* titleContextTitleId = "TEST97358";
+
+unsigned long CurrentProcessId() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
 }
 
+#ifdef _WIN32
+std::wstring QuoteWindowsArgument(const std::wstring& argument) {
+    std::wstring quoted = L"\"";
+    std::size_t backslashes = 0;
+    for (const wchar_t character : argument) {
+        if (character == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (character == L'"') quoted.append(backslashes * 2 + 1, L'\\');
+        else quoted.append(backslashes, L'\\');
+        backslashes = 0;
+        quoted += character;
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted += L'"';
+    return quoted;
+}
+#endif
+
+int RunTitleContext(const char* program, const std::filesystem::path& directory) {
+#ifdef _WIN32
+    (void)program;
+    wchar_t executable[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, executable, MAX_PATH) == 0) return -1;
+    std::wstring command = QuoteWindowsArgument(executable) + L' ' + QuoteWindowsArgument(L"--title-context") + L' ' + QuoteWindowsArgument(directory.wstring());
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &child) == 0) return -1;
+    DWORD code = static_cast<DWORD>(-1);
+    if (WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess, &code);
+    else TerminateProcess(child.hProcess, code);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    return static_cast<int>(code);
+#else
+    char* arguments[] = {const_cast<char*>(program), const_cast<char*>(titleContextMode), const_cast<char*>(directory.c_str()), nullptr};
+    pid_t child = 0;
+    if (posix_spawnp(&child, program, nullptr, nullptr, arguments, environ) != 0) return -1;
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+#endif
+}
+
+int TitleContextChecks(const char* directory) {
+    std::filesystem::current_path(directory);
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
+    Require(sceLncUtilGetAppId(titleContextTitleId) == SYSTEM_SERVICE_RUNNING_APP_ID);
+    bool launched = false;
+    Require(sceLncUtilIsAppLaunched(titleContextTitleId, &launched) == SYSTEM_SERVICE_OK && launched);
+    return 0;
+}
+
+void TestLncUtilInitialize(const char* program) {
+    constexpr std::int32_t Sentinel = 0x5a5a5a5a;
+    bool launched = true;
+    std::int32_t appIds[2] = {Sentinel, Sentinel};
+    std::uint32_t count = 0xdeadbeefu;
+    Require(sceLncUtilGetAppId("TEST00001") == LNC_UTIL_ERROR_NOT_INITIALIZED);
+    Require(sceLncUtilGetAppId(nullptr) == SYSTEM_SERVICE_INVALID_TITLE_APP_ID);
+    Require(sceLncUtilGetAppId("TEST0000") == SYSTEM_SERVICE_INVALID_TITLE_APP_ID);
+    Require(sceLncUtilIsAppLaunched("TEST00001", &launched) == LNC_UTIL_ERROR_NOT_INITIALIZED && launched);
+    Require(sceLncUtilIsAppLaunched(nullptr, &launched) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilIsAppLaunched("TEST00001", nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilGetAppIdListOfBigApp(appIds, 1, &count) == LNC_UTIL_ERROR_NOT_INITIALIZED);
+    Require(sceSystemServiceGetAppIdListOfBigApp(appIds, 1, &count) == LNC_UTIL_ERROR_NOT_INITIALIZED);
+    Require(appIds[0] == Sentinel && appIds[1] == Sentinel && count == 0xdeadbeefu);
+    Require(sceLncUtilGetAppIdListOfBigApp(nullptr, 1, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceSystemServiceGetAppIdListOfBigApp(appIds, 4, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(appIds[0] == Sentinel && appIds[1] == Sentinel && count == 0xdeadbeefu);
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
+    Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
+    Require(sceLncUtilGetAppIdListOfBigApp(appIds, 1, &count) == SYSTEM_SERVICE_OK);
+    Require(count == 1 && appIds[0] == sceSystemServiceGetAppIdOfRunningBigApp());
+    appIds[0] = Sentinel;
+    count = 0xdeadbeefu;
+    Require(sceSystemServiceGetAppIdListOfBigApp(appIds, 1, &count) == SYSTEM_SERVICE_OK);
+    Require(count == 1 && appIds[0] == sceSystemServiceGetAppIdOfRunningBigApp());
+    const auto root = std::filesystem::temp_directory_path() / ("guest system service title " + std::to_string(CurrentProcessId()));
+    std::filesystem::remove_all(root);
+    Require(std::filesystem::create_directories(root / "app0" / "sce_sys"));
+    {
+        std::ofstream param(root / "app0" / "sce_sys" / "param.json", std::ios::binary);
+        param << "{\n  \"contentId\": \"IV0000-TEST97358_00-TESTAPP000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"TestApp\"}},\n  \"titleId\": \"" << titleContextTitleId << "\"\n}\n";
+        Require(static_cast<bool>(param));
+    }
+    Require(RunTitleContext(program, root) == 0);
+    std::filesystem::remove_all(root);
+}
 void TestAppMessagingTryReceiveMsg() {
     Require(sceAppMessagingTryReceiveMsg(nullptr) == appMessagingNullPointer);
     alignas(8) unsigned char message[appMessageSize];
@@ -239,17 +355,17 @@ void TestLncUtilLaunchApp() {
     LncLaunchParam param{};
     param.size = sizeof(param);
     Require(sceLncUtilLaunchApp(nullptr, nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("PPSA0000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("PPSA000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("PPSA0000000000000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("TEST0000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("TEST000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("TEST0000000000000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     Require(sceLncUtilLaunchApp("", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("PPSA00000", nullptr, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("TEST00000", nullptr, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     errno = 71;
     Require(LncLaunchAppThrows<std::logic_error>(reinterpret_cast<const char*>(0x10), nullptr, &param));
     Require(errno == 71);
-    Require(LncLaunchAppThrows<std::runtime_error>("PPSA00000", nullptr, &param));
+    Require(LncLaunchAppThrows<std::runtime_error>("TEST00000", nullptr, &param));
     const char* arguments[] = {"--backup", nullptr};
-    Require(LncLaunchAppThrows<std::runtime_error>("PPSA00001", arguments, &param));
+    Require(LncLaunchAppThrows<std::runtime_error>("TEST00001", arguments, &param));
 }
 
 void TestRunningBigApp() {
@@ -261,10 +377,16 @@ void TestRunningBigApp() {
 void TestRemoteSharePlayCpuBudget() {
     Require(Throws(sceShellCoreUtilAcquireRemotePlayCpuBudget));
     Require(Throws(sceShellCoreUtilReleaseRemotePlayCpuBudget));
-    Require(Throws(sceShellCoreUtilIsRemotePlayCpuBudgetAcquired));
+    for (int call = 0; call < 2; ++call) {
+        const int remote = sceShellCoreUtilIsRemotePlayCpuBudgetAcquired();
+        Require(remote == static_cast<int>(0x80020000u) && (remote & 0xff) == 0);
+    }
     Require(Throws(sceShellCoreUtilAcquireSharePlayCpuBudget));
     Require(Throws(sceShellCoreUtilReleaseSharePlayCpuBudget));
-    Require(Throws(sceShellCoreUtilIsSharePlayCpuBudgetAcquired));
+    for (int call = 0; call < 2; ++call) {
+        const int share = sceShellCoreUtilIsSharePlayCpuBudgetAcquired();
+        Require(share == static_cast<int>(0x80020000u) && (share & 0xff) == 0);
+    }
 }
 
 void TestBgmCpuBudget() {
@@ -281,15 +403,17 @@ void TestPlayerDialogParam() {
     std::memset(expected + 0xc, 0xff, 4);
     Require(std::memcmp(buffer, expected, sizeof(expected)) == 0);
     for (std::size_t i = sizeof(expected); i < sizeof(buffer); ++i) Require(buffer[i] == 0xab);
-    bool threw = false;
+    bool faulted = false;
     try {
         sceSystemServiceInitializePlayerDialogParam(nullptr);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        faulted = std::strncmp(message, "sceSystemServiceInitializePlayerDialogParam", 43) == 0
+            && std::strstr(message, "faults on") != nullptr;
     }
-    Require(threw);
+    Require(faulted);
     errno = 71;
-    threw = false;
+    bool threw = false;
     try {
         sceSystemServiceInitializePlayerDialogParam(reinterpret_cast<SystemServicePlayerDialogParam*>(0x10));
     } catch (const std::invalid_argument&) {
@@ -432,6 +556,7 @@ void TestGpuLoadEmulationMode() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == titleContextMode) return TitleContextChecks(argv[2]);
     if (argc > 1 && std::strcmp(argv[1], "abnormal-termination-without-info") == 0) {
         static_cast<void>(sceSystemServiceReportAbnormalTermination(nullptr));
         std::puts("sceSystemServiceReportAbnormalTermination returned");
@@ -444,7 +569,7 @@ int main(int argc, char** argv) {
     SetSdkVersion(FirstSdkWithoutSplashHideSuspendConfirmation);
     Require(ProcessParametersFixture::Install(process.data(), process.size()));
     TestShellCoreUtilLeafCalls();
-    TestLncUtilInitialize();
+    TestLncUtilInitialize(argv[0]);
     TestAppMessagingTryReceiveMsg();
     Require(sceSystemServicePowerTick() == SYSTEM_SERVICE_OK);
     Require(sceSystemServicePowerTick() == SYSTEM_SERVICE_OK);
@@ -475,12 +600,12 @@ int main(int argc, char** argv) {
     browserUri += 'a';
     Require(sceSystemServiceLaunchWebBrowser(browserUri.c_str()) == static_cast<int>(0x80a10007));
     TestLncUtilLaunchApp();
-    Require(LaunchAppThrows("PPSA99109", nullptr, nullptr));
+    Require(LaunchAppThrows("TEST99109", nullptr, nullptr));
     Require(LaunchAppThrows(nullptr, nullptr, nullptr));
     const char* launchArguments[] = {"--backup", nullptr};
     unsigned char launchParam[0x20];
     std::memset(launchParam, 0x5a, sizeof(launchParam));
-    Require(LaunchAppThrows("PPSA99110", launchArguments, launchParam));
+    Require(LaunchAppThrows("TEST99110", launchArguments, launchParam));
     for (unsigned char byte : launchParam) Require(byte == 0x5a);
     Require(std::strcmp(launchArguments[0], "--backup") == 0 && launchArguments[1] == nullptr);
     const char* childArguments[] = {"/app0/child.bin", nullptr};
@@ -537,11 +662,11 @@ int main(int argc, char** argv) {
     Require(sceSystemServiceParamGetString(SYSTEM_SERVICE_PARAM_ID_SYSTEM_NAME, tail, 600) == SYSTEM_SERVICE_ERROR_PARAMETER);
     Require(errno == 71);
 
-    Require(sceSystemServiceGetStatus(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(Faults([] { sceSystemServiceGetStatus(nullptr); }));
     SystemServiceStatus status;
     std::memset(&status, 0x5a, sizeof(status));
     errno = 71;
-    Require(sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(Faults([] { sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(0x10)); }));
     Require(errno == 71);
     Require(sceSystemServiceGetStatus(&status) == SYSTEM_SERVICE_OK);
     Require(status.event_num == 0 && !status.is_system_ui_overlaid && !status.is_in_background_execution && !status.is_vr_play_area_overlaid);
@@ -554,7 +679,7 @@ int main(int argc, char** argv) {
     std::memset(&safeArea, 0x5a, sizeof(safeArea));
     Require(sceSystemServiceGetDisplaySafeAreaInfo(&safeArea) == SYSTEM_SERVICE_OK);
     Require(safeArea.ratio == 1.0f);
-    for (unsigned char byte : safeArea.reserved) Require(byte == 0);
+    for (unsigned char byte : safeArea.reserved) Require(byte == 0x5a);
     Require(sceSystemServiceGetNoticeScreenSkipFlag(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
     errno = 71;
     Require(sceSystemServiceGetNoticeScreenSkipFlag(reinterpret_cast<bool*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);

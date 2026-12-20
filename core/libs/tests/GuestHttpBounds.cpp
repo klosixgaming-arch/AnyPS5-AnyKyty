@@ -192,17 +192,19 @@ void CheckUriBounds(GuardedPage& guard) {
     Require(sceHttpUriEscape(buf, &req, sizeof(buf), guard.UnmappedPtr<const char>()) == InvalidValue, "UriEscape unmapped in");
     Require(sceHttpUriEscape(buf, &req, sizeof(buf), guard.StraddlingCStr()) == InvalidValue, "UriEscape straddling in");
 
-    req = 99;
+    req = 0;
     Require(sceHttpUriEscape(nullptr, &req, 0, "") == 0 && req == 1, "UriEscape empty measure");
-    req = 99;
-    Require(sceHttpUriEscape(buf, &req, 0, "") == OutOfMemory && req == 99, "UriEscape empty zero cap");
+    Require(sceHttpUriEscape(buf, &req, 0, "") == OutOfMemory && req == 1, "UriEscape empty zero cap");
     buf[0] = 'x';
     Require(sceHttpUriEscape(buf, &req, 1, "") == 0 && req == 1 && buf[0] == '\0', "UriEscape empty exact");
 
     req = 99;
+    Require(sceHttpUriEscape(nullptr, &req, 0, "a b") == 0 && req == 6, "UriEscape measure");
+    req = 99;
     std::memset(buf, 'x', sizeof(buf));
     Require(sceHttpUriEscape(buf, &req, 0, "a b") == OutOfMemory && req == 99 && buf[0] == 'x', "UriEscape zero cap");
-    Require(sceHttpUriEscape(buf, &req, 5, "a b") == OutOfMemory && req == 99 && std::memcmp(buf, "a%20b", 5) == 0 && buf[5] == 'x', "UriEscape short cap");
+    Require(sceHttpUriEscape(buf, &req, 2, "a b") == OutOfMemory && req == 99 && buf[0] == 'a' && buf[1] == 'x', "UriEscape whole unit short cap");
+    Require(sceHttpUriEscape(buf, &req, 5, "a b") == OutOfMemory && req == 99, "UriEscape short cap");
     Require(sceHttpUriEscape(buf, &req, 6, "a b") == 0 && req == 6 && std::strcmp(buf, "a%20b") == 0, "UriEscape exact");
 
     Require(sceHttpUriUnescape(nullptr, nullptr, 0, "a") == InvalidValue, "UriUnescape no outputs");

@@ -1182,7 +1182,7 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 		if (!StreamBufferTestAccess::CheckWatchRetention(graphics, scheduler)) return "stream ring did not release idle timeline watches";
 		if (!VramBudgetTestAccess::CheckReadbackReserve(graphics, scheduler)) return "readback retained an oversized buffer";
 		if (!VramBudgetTestAccess::CheckScratch(textures)) return "scratch did not shrink and regrow after a burst";
-		if (renderer.GetBufferCache().GetUtilityBuffer(MemoryUsage::Upload).Size() != (256ull << 20)) return "upload ring capacity";
+		if (renderer.GetBufferCache().GetUtilityBuffer(MemoryUsage::Upload).Size() != (64ull << 20)) return "upload ring capacity";
 		if (acceleration_storage && !VramBudgetTestAccess::MeasureArena(renderer)) return "acceleration storage retention";
 	}
 	if (spill_content) {

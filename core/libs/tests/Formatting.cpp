@@ -164,6 +164,33 @@ static void CheckPlainScanResults() {
 #endif
 }
 
+static void CheckPercentAndLiteralAtEnd() {
+    using Scanner = int (APS5_VABI*)(const char*, const char*, ...);
+    for (const Scanner scan : {Scanner{sscanf_nid_postfix}, Scanner{ScanList}}) {
+        int value = -7;
+        int count = -7;
+        Require(scan("", "x%d", &value) == 0 && value == -7);
+        Require(scan("", "x") == 0);
+        Require(scan("%", "%%%d", &value) == 0 && value == -7);
+        Require(scan(" %", "%%%d", &value) == 0 && value == -7);
+        Require(scan("", "%5%%d", &value) == EOF);
+        Require(scan(" ", "%3%") == EOF);
+        for (const char* format : {"%5%%d", "%*%%d", "%l%%d", "%*5%%d"}) {
+            value = -7;
+            Require(scan("%5", format, &value) == 1 && value == 5);
+        }
+        value = -7;
+        Require(scan("", "%n%d", &count, &value) == 0 && count == 0 && value == -7);
+        count = -7;
+        Require(scan("%", "%%%n%d", &count, &value) == 0 && count == 1);
+        count = -7;
+        Require(scan("x", "x%n%d", &count, &value) == 0 && count == 1);
+        count = -7;
+        Require(scan("", "x%n%d", &count, &value) == 0 && count == -7);
+        Require(scan("", "%d", &value) == EOF && scan("  ", "%d", &value) == EOF);
+    }
+}
+
 static void CheckFloatingScanRange() {
     const auto scan = [](const std::string& input) {
         double value = 0.0;
@@ -194,6 +221,59 @@ static void CheckDanglingExponentMantissa() {
     for (const Case test : {Case{"1e5", 0, 0, 0}, Case{"1e+5", 0, 0, 0}, Case{"e5", 0, 0, 0}, Case{".e1", 0, 0, 0}, Case{".", 0, 0, 0}, Case{"15", 0, 0, 0}, Case{"0x1p3", 0, 0, 0}, Case{"1e", 1, 0, 0}}) {
         std::size_t span = 77;
         Require(LibcDetail::DanglingExponentMantissa(test.field, test.width, span) == 0 && span == 77);
+    }
+}
+
+static void CheckNanSequenceScan() {
+    struct Case {
+        const char* input;
+        const char* format;
+        int result;
+        int consumed;
+        char next;
+    };
+    const Case cases[]{{"nan(12)", "%lf%n%c", 1, 7, '?'}, {"-nan(1)", "%lf%n%c", 1, 7, '?'}, {"+nan()", "%lf%n%c", 1, 6, '?'}, {"nAn(Z9)z", "%lf%n%c", 2, 7, 'z'},
+        {"  nan(1)", "%lf%n%c", 1, 8, '?'}, {"nan(12)", "%7lf%n%c", 1, 7, '?'}, {"nan(12)", "%3lf%n%c", 2, 3, '('}, {"-nan(1)", "%4lf%n%c", 2, 4, '('},
+        {"nan(12)", "%6lf%n%c", 0, -7, '?'}, {"nan(a.b)", "%lf%n%c", 0, -7, '?'}, {"nan(", "%lf%n%c", 0, -7, '?'}, {"nan(12", "%lf%n%c", 0, -7, '?'},
+        {"nan(1 2)", "%lf%n%c", 0, -7, '?'}};
+    using Scanner = int (APS5_VABI*)(const char*, const char*, ...);
+    for (const Scanner scan : {Scanner{sscanf_nid_postfix}, Scanner{ScanList}}) {
+        for (const Case& test : cases) {
+            double value = 1.0;
+            int consumed = -7;
+            char next = '?';
+            const int result = scan(test.input, test.format, &value, &consumed, &next);
+            const bool stored = test.result > 0 ? std::bit_cast<std::uint64_t>(value) == 0x7ff8000000000000ull : value == 1.0;
+            if (result != test.result || consumed != test.consumed || next != test.next || !stored) {
+                std::fprintf(stderr, "sscanf(\"%s\", \"%s\"): result %d, count %d, next %c; expected %d, %d, %c\n", test.input, test.format, result, consumed, next, test.result, test.consumed, test.next);
+                Require(false);
+            }
+        }
+        float single = 0;
+        int consumed = -7;
+        char next = '?';
+        Require(scan("nan(12)x", "%f%n%c", &single, &consumed, &next) == 2 && std::bit_cast<std::uint32_t>(single) == 0x7fc00000u && consumed == 7 && next == 'x');
+        consumed = -7;
+        Require(scan("nan(12)", "%*lf%n", &consumed) == 0 && consumed == 7);
+        consumed = -7;
+        Require(scan("nan(", "%*lf%n", &consumed) == 0 && consumed == -7);
+        double value = 0;
+        int number = 0;
+        consumed = -7;
+        Require(scan("nan(12) 5", "%lf%d%n", &value, &number, &consumed) == 2 && number == 5 && consumed == 9);
+    }
+    for (const Scanner scan : {Scanner{sscanf_s_nid_postfix}, Scanner{ScanListS}}) {
+        unsigned char extended[16];
+        std::memset(extended, 0x55, sizeof(extended));
+        int consumed = -7;
+        Require(scan("-nan(ab)", "%Lf%n", extended, &consumed) == 1 && consumed == 8);
+        constexpr unsigned char quiet[10]{0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x7f};
+        Require(std::memcmp(extended, quiet, sizeof(quiet)) == 0 && std::all_of(extended + 10, extended + 16, [](unsigned char byte) { return byte == 0x55; }));
+        float single = 1.0f;
+        consumed = -7;
+        Require(scan("nan(a.b)", "%f%n", &single, &consumed) == 0 && single == 1.0f && consumed == -7);
+        double value = 1.0;
+        Require(scan("nan(12)", "%6lf%n", &value, &consumed) == 0 && value == 1.0 && consumed == -7);
     }
 }
 
@@ -887,6 +967,121 @@ __attribute__((noinline)) static void APS5_VABI RunChecks() {
         }
     }
 #ifdef _WIN32
+    {
+        const struct {
+            const char* input;
+            const char* format;
+            int result;
+        } prefixes[] = {
+            {"0x", "%x", EOF}, {" 0X", "%X", EOF}, {"0x1", "%2x", EOF}, {"0x", "%i", EOF}, {"0x", "%p", EOF},
+            {"0xg", "%x", 0}, {"-0x", "%x", 0}, {"+0xz", "%x", 0}, {"-0x1", "%3x", 0}, {"0xg", "%i", 0}, {"0xg", "%p", 0},
+            {"0x", "%lx", EOF}, {"0x1", "%2llX", EOF}, {"0x", "%lli", EOF},
+            {"0xg", "%lx", 0}, {"-0x1", "%3llX", 0}, {"0xg", "%lli", 0},
+        };
+        for (const auto scan : {sscanf_nid_postfix, ScanList}) {
+            for (const auto& item : prefixes) {
+                alignas(std::uint64_t) std::array<unsigned char, 16> stored;
+                stored.fill(0x55);
+                int count = -7;
+                const std::string format = std::string(item.format) + "%n";
+                const int result = scan(item.input, format.c_str(), stored.data(), &count);
+                if (result != item.result || count != -7 || !std::all_of(stored.begin(), stored.end(), [](unsigned char value) { return value == 0x55; })) {
+                    std::fprintf(stderr, "Plain scan of \"%s\" with \"%s\": result %d, expected %d, count %d\n", item.input, format.c_str(), result, item.result, count);
+                    Require(false);
+                }
+            }
+            for (const char* format : {"%x%n", "%X%n"}) {
+                unsigned int hex = 0x55555555u;
+                int count = -7;
+                Require(scan("0X1f", format, &hex, &count) == 1 && hex == 0x1f && count == 4);
+            }
+            for (const char* format : {"%lx%n", "%llX%n"}) {
+                std::uint64_t hex = 0x5555555555555555ull;
+                int count = -7;
+                Require(scan("0x123456789abcdef0", format, &hex, &count) == 1 && hex == 0x123456789abcdef0ull && count == 18);
+            }
+            unsigned int hex = 0x55555555u;
+            int count = -7;
+            Require(scan("0x1", "%1x%n", &hex, &count) == 1 && hex == 0 && count == 1);
+            int integer = -7;
+            count = -7;
+            Require(scan("0x1f", "%i%n", &integer, &count) == 1 && integer == 31 && count == 4);
+            void* pointer = reinterpret_cast<void*>(0x55);
+            count = -7;
+            Require(scan("0x1f", "%p%n", &pointer, &count) == 1 && reinterpret_cast<std::uintptr_t>(pointer) == 0x1f && count == 4);
+            integer = -7;
+            hex = 0x55555555u;
+            count = -7;
+            Require(scan("5 0x", "%d %x%n", &integer, &hex, &count) == 1 && integer == 5 && hex == 0x55555555u && count == -7);
+            integer = -7;
+            Require(scan("0x 7", "%*x %d%n", &integer, &count) == 0 && integer == -7 && count == -7);
+            Require(scan("0x1f 7", "%*x %d%n", &integer, &count) == 1 && integer == 7 && count == 6);
+        }
+    }
+    {
+        const struct {
+            const char* input;
+            const char* format;
+            std::size_t bytes;
+            int classification;
+            int error;
+        } ranges[] = {
+            {"1e39", "%f", sizeof(float), FP_INFINITE, 7},
+            {"1e-50", "%e", sizeof(float), FP_ZERO, 7},
+            {"1e5000", "%e", sizeof(float), FP_INFINITE, 34},
+            {"1e-5000", "%f", sizeof(float), FP_ZERO, 34},
+            {"1e400", "%lf", sizeof(double), FP_INFINITE, 7},
+            {"1e-400", "%le", sizeof(double), FP_ZERO, 7},
+            {"1e5000", "%Lf", 10, FP_INFINITE, 34},
+            {"1e-5000", "%Le", 10, FP_ZERO, 34},
+            {"0x1p200", "%a", sizeof(float), FP_INFINITE, 7},
+            {"1.25", "%g", sizeof(float), FP_NORMAL, 7},
+            {"1.25", "%lG", sizeof(double), FP_NORMAL, 7},
+            {"1.25", "%Lf", 10, FP_NORMAL, 7},
+            {"1e-4950", "%Lf", 10, FP_SUBNORMAL, 7},
+        };
+        const int previousError = *__error_nid_postfix();
+        for (const auto scan : {sscanf_nid_postfix, ScanList}) {
+            for (const auto& item : ranges) {
+                alignas(long double) std::array<unsigned char, 16> stored;
+                stored.fill(0x55);
+                int count = -7;
+                const std::string format = std::string(item.format) + "%n";
+                *__error_nid_postfix() = 7;
+                const int result = scan(item.input, format.c_str(), stored.data(), &count);
+                const int error = *__error_nid_postfix();
+                long double value = 0;
+                if (result == 1) {
+                    if (item.bytes == sizeof(float)) {
+                        float single = 0;
+                        std::memcpy(&single, stored.data(), sizeof(single));
+                        value = single;
+                    } else if (item.bytes == sizeof(double)) {
+                        double wide = 0;
+                        std::memcpy(&wide, stored.data(), sizeof(wide));
+                        value = wide;
+                    } else {
+                        std::memcpy(&value, stored.data(), item.bytes);
+                    }
+                }
+                const bool correctValue = std::fpclassify(value) == item.classification && !std::signbit(value) &&
+                    (item.classification != FP_NORMAL || value == 1.25L);
+                const bool guard = std::all_of(stored.begin() + item.bytes, stored.end(), [](unsigned char byte) { return byte == 0x55; });
+                if (result != 1 || error != item.error || count != static_cast<int>(std::strlen(item.input)) || !correctValue || !guard) {
+                    std::fprintf(stderr, "Plain float scan of \"%s\" with \"%s\": result %d, errno %d expected %d, count %d\n", item.input, format.c_str(), result, error, item.error, count);
+                    Require(false);
+                }
+            }
+            long long integer = 0;
+            float value = -1;
+            int count = -7;
+            *__error_nid_postfix() = 7;
+            Require(scan("9223372036854775808 1.0", "%lld %f%n", &integer, &value, &count) == 2 && integer == LLONG_MAX &&
+                value == 1.0f && count == 23 && *__error_nid_postfix() == 34);
+        }
+        *__error_nid_postfix() = previousError;
+    }
+#endif
     int scanned = -1;
     int position = -1;
     {
@@ -902,6 +1097,8 @@ __attribute__((noinline)) static void APS5_VABI RunChecks() {
             {"ab", "%hhs", 1, "ab"}, {"ab", "%ll[a-z]", 1, "ab"}, {"ab", "%y", 0, ""}, {"", "%y", 0, ""},
             {"ab", "%5y", 0, ""}, {"ab", "%k", 0, ""}, {"ab", "%hls", 0, ""}, {"ab", "%llls", 0, ""},
             {"ab", "%l", 0, ""}, {"", "%l", 0, ""}, {"ab", "%ll", 0, ""}, {"ab", "%h", 0, ""}, {"ab", "%hl", 0, ""},
+            {"]^-a", "%[]^-]", 1, "]^-"}, {"]^-a", "%[^a-z]", 1, "]^-"}, {"\x80\xff" "a", "%[\x80-\xff]", 1, "\x80\xff"},
+            {"a\xc3", "%[^\x80-\xff]", 1, "a"}, {"d-", "%[^a-c-e]", 1, "d"},
         };
         for (const auto& item : sets) {
             char bytes[8] = {'!', '!', '!', '!', '!', '!', '!', '!'};
@@ -911,6 +1108,10 @@ __attribute__((noinline)) static void APS5_VABI RunChecks() {
             Require(ScanListS(item.input, item.format, bytes, std::size_t{8}) == item.result);
             Require(item.result == 0 ? bytes[0] == '!' : std::strcmp(bytes, item.stored) == 0);
         }
+        char capped[4] = {'!', '!', '!', '!'};
+        Require(ScanListS("ab-", "%[a-c-e]", capped, std::size_t{3}) == 0 && std::memcmp(capped, "ab-!", 4) == 0);
+        std::fill(capped, capped + 4, '!');
+        Require(ScanListS("abd", "%[a-c-e]", capped, std::size_t{3}) == 1 && std::memcmp(capped, "ab\0!", 4) == 0);
         char pair[4] = {'!', '!', '!', '!'};
         Require(sscanf_nid_postfix("abc", "%2llc", pair) == 1 && pair[0] == 'a' && pair[1] == 'b' && pair[2] == '!');
         Require(sscanf_nid_postfix("ab", "%s%y", pair) == 1 && std::strcmp(pair, "ab") == 0);
@@ -931,7 +1132,6 @@ __attribute__((noinline)) static void APS5_VABI RunChecks() {
     Require(sscanf_nid_postfix("", "%*d", &scanned) == EOF);
     Require(sscanf_nid_postfix("  ", "%*d%d", &scanned) == EOF);
     Require(sscanf_nid_postfix("", "%d", &scanned) == EOF);
-#endif
     {
         char16_t first[8] = {};
         char16_t letter = u'!';
@@ -1249,8 +1449,10 @@ int main(int argc, char** argv) {
     CheckPositionalUnknownConversion();
     CheckDanglingExponentMantissa();
     CheckDanglingExponentScan();
+    CheckNanSequenceScan();
     CheckSecureCountBeforeInputFailure();
     CheckFloatingScanRange();
+    CheckPercentAndLiteralAtEnd();
     CheckScanIgnoredLengths();
     CheckPlainScanResults();
     CheckSizeLimits();

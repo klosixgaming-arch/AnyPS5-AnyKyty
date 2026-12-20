@@ -1941,8 +1941,7 @@ void CheckHeapDccAliasedAndNarrowScans(GraphicContext& graphics, uint64_t addres
 		}
 		const auto                data     = base;
 		const auto                metadata = base + 0x10000u;
-		std::array<uint8_t, 4096> codes {};
-		codes.fill(0xc0);
+		std::vector<uint8_t> codes(4096, 0xc0);
 		Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
 		buffers.InvalidateMemory(metadata, codes.size());
 		std::vector<IR::DescriptorValue> values(1);
@@ -2541,6 +2540,331 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 	finish(layout.value);
 }
 
+[[gnu::noinline]] void CheckHeapDccActiveStamping(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	const auto base      = (address + 0xfffffu) & ~uint64_t {0xfffffu};
+	const auto gap       = base + 0x200000u;
+	const auto gap_bytes = uint64_t {0x10000u};
+	const auto right     = base + 0x400000u;
+	if (right + 0x100000u > address + bytes) {
+		Check(false, "dcc active stamping: guest mapping holds all test layouts");
+		return;
+	}
+	auto renderer   = std::make_unique<RenderContext>(graphics);
+	const auto left_bytes  = gap - address;
+	const auto right_bytes = address + bytes - right;
+	renderer->MapMemory(address, left_bytes);
+	renderer->MapMemory(right, right_bytes);
+	auto processor = std::make_unique<CommandProcessor>(*renderer, 0);
+	processor->Reset();
+	auto& scheduler = renderer->GetCommandScheduler();
+	scheduler.Begin(processor->GetCtx(), processor->GetUcfg(), processor->GetShCtx());
+	auto&      heap     = renderer->GetImageHeap();
+	auto&      executor = renderer->GetRenderExecutor();
+	auto&      textures = renderer->GetTextureCache();
+	auto&      buffers  = renderer->GetBufferCache();
+	const auto finish   = [&](vk::PipelineLayout layout) {
+		scheduler.Finish();
+		if (layout) graphics.device.destroyPipelineLayout(layout);
+		renderer->UnmapMemory(address, left_bytes);
+		renderer->UnmapMemory(right, right_bytes);
+	};
+	const auto set_dcc = [](IR::DescriptorValue& value, uint64_t metadata) {
+		value.dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+		value.dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+	};
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "dcc active stamping: empty descriptor set layout");
+		finish(nullptr);
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "dcc active stamping: pipeline layout");
+		finish(nullptr);
+		return;
+	}
+
+	{
+		const auto                 sub_data      = base;
+		const auto                 sub_meta      = base + 0x20000u;
+		const auto                 disjoint_meta = base + 0x30000u;
+		std::vector<uint8_t> codes(8192, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(sub_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(sub_meta, codes.size());
+		Libs::LibKernel::Memory::WriteBacking(disjoint_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(disjoint_meta, codes.size());
+		auto full_val      = DedupTexture(sub_data, Prospero::BufferFormat::k8_8_8_8UNorm,
+		                                  Prospero::TileMode::kRenderTarget, Prospero::ImageType::kColor2DArray);
+		full_val.dwords[4] = 1u;
+		set_dcc(full_val, sub_meta);
+		IR::ImageResource root;
+		root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
+		std::vector<IR::DescriptorValue> values {full_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc active stamping: admit 2-layer DCC array");
+		const auto id0 = ImageHeapTestAccess::BoundImage(heap, full_val);
+		Check(static_cast<bool>(id0), "dcc active stamping: 2-layer DCC array binds");
+		if (!id0) {
+			finish(layout.value);
+			return;
+		}
+		auto&      shared_image = textures.GetImage(id0);
+		const auto slice_stride = shared_image.info.tiled_slice_stride != 0
+		                              ? shared_image.info.tiled_slice_stride
+		                              : shared_image.info.data.size / 2u;
+		const auto meta_slice   = shared_image.info.metadata.range.size / 2u;
+		auto       sub_slice0   = full_val;
+		sub_slice0.dwords[4]    = 0u;
+		auto sub_slice1         = DedupTexture(sub_data + slice_stride, Prospero::BufferFormat::k8_8_8_8UNorm,
+		                                       Prospero::TileMode::kRenderTarget, Prospero::ImageType::kColor2DArray);
+		sub_slice1.dwords[4]    = 0u;
+		set_dcc(sub_slice1, sub_meta + meta_slice);
+		shared_image.MarkGpuModified();
+		(void)shared_image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+		                               vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+		values = {sub_slice0, sub_slice1};
+		Check(dispatch(), "dcc active stamping: admit covering sub-views");
+		Check(dispatch(), "dcc active stamping: stamp covering sub-views");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		for (uint32_t i = 0; i < 6u; ++i) {
+			Check(dispatch(), "dcc active stamping: steady covering sub-view dispatch");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before,
+		      "dcc active stamping: covering sub-views skip active checks across steady dispatches");
+		Check(ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc active stamping: covering sub-views skip resolves across steady dispatches");
+
+		auto sampled_res           = root;
+		sampled_res.resource_class = IR::ImageResourceClass::Sampled;
+		sampled_res.numeric_class  = Prospero::TextureNumericClass::Float;
+		sampled_res.read           = true;
+		auto disjoint_val          = full_val;
+		set_dcc(disjoint_val, disjoint_meta);
+		(void)executor.ResolveTexture(sampled_res, disjoint_val, true);
+		const auto inv_checks   = ImageHeapTestAccess::DccChecks(heap);
+		const auto inv_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc active stamping: dispatch after disjoint metadata update");
+		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks &&
+		          ImageHeapTestAccess::Resolves(heap) > inv_resolves,
+		      "dcc active stamping: disjoint metadata update invalidates sub-view stamp");
+	}
+
+	{
+		const auto                aliased_data = base + 0x80000u;
+		const auto                aliased_meta = base + 0x90000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(aliased_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(aliased_meta, codes.size());
+		auto dcc_val      = HeapTexture(aliased_data);
+		dcc_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(dcc_val, aliased_meta);
+		IR::ImageResource root;
+		root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		std::vector<IR::DescriptorValue> values {dcc_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc active stamping: admit aliased target image");
+		auto alias_desc     = HeapTexture(aliased_data);
+		alias_desc.dwords[1] = static_cast<uint32_t>((aliased_data >> 40u) & 0xffu) |
+		                       (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) | (3u << 30u);
+		const auto alias_bind =
+		    executor.ResolveTexture(IR::ImageHeapResource(root, IR::ImageHeapKind(root, alias_desc)), alias_desc);
+		Check(static_cast<bool>(alias_bind.image_id), "dcc active stamping: register alias after initial bind");
+		Check(dispatch(), "dcc active stamping: resolve with stale pre-resolve image_epoch installs stamp");
+		const auto post_resolve_checks   = ImageHeapTestAccess::DccChecks(heap);
+		const auto post_resolve_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc active stamping: next dispatch reuses post-resolve stamp");
+		Check(ImageHeapTestAccess::DccChecks(heap) == post_resolve_checks &&
+		          ImageHeapTestAccess::Resolves(heap) == post_resolve_resolves,
+		      "dcc active stamping: post-resolve aliased stamp holds without second check");
+
+		auto unrelated_desc = HeapTexture(right);
+		(void)executor.ResolveTexture(IR::ImageHeapResource(root, IR::ImageHeapKind(root, unrelated_desc)),
+		                              unrelated_desc);
+		renderer->MapMemory(gap, gap_bytes);
+		renderer->UnmapMemory(gap, gap_bytes);
+		void* extra = nullptr;
+		if (sceKernelMapFlexibleMemory(&extra, 0x10000u, 3, 0) != 0 || extra == nullptr) {
+			Check(false, "dcc active stamping: map unrelated flexible backing");
+			finish(layout.value);
+			return;
+		}
+		Check(sceKernelMunmap(reinterpret_cast<uint64_t>(extra), 0x10000u) == 0,
+		      "dcc active stamping: unmap unrelated flexible backing");
+		const auto epoch_checks   = ImageHeapTestAccess::DccChecks(heap);
+		const auto epoch_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc active stamping: dispatch after unrelated image/mapping/backing epochs");
+		Check(ImageHeapTestAccess::DccChecks(heap) == epoch_checks &&
+		          ImageHeapTestAccess::Resolves(heap) == epoch_resolves,
+		      "dcc active stamping: unrelated epochs do not invalidate aliased DCC stamp");
+	}
+
+	{
+		const auto                settled_data = base + 0x100000u;
+		const auto                settled_meta = base + 0x110000u;
+		std::vector<uint8_t> codes(4096, 0xff);
+		Libs::LibKernel::Memory::WriteBacking(settled_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(settled_meta, codes.size());
+		auto dcc_val = HeapTexture(settled_data);
+		dcc_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(dcc_val, settled_meta);
+		IR::ImageResource root;
+		root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto alias_desc     = HeapTexture(settled_data);
+		alias_desc.dwords[1] = static_cast<uint32_t>((settled_data >> 40u) & 0xffu) |
+		                       (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) | (3u << 30u);
+		const auto alias_bind =
+		    executor.ResolveTexture(IR::ImageHeapResource(root, IR::ImageHeapKind(root, alias_desc)), alias_desc);
+		if (!alias_bind.image_id) {
+			Check(false, "dcc active stamping: settled alias registers");
+			finish(layout.value);
+			return;
+		}
+		std::vector<IR::DescriptorValue> values {dcc_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc active stamping: admit settled aliased DCC image");
+		const auto dcc_id = ImageHeapTestAccess::BoundImage(heap, dcc_val);
+		if (!dcc_id) {
+			Check(false, "dcc active stamping: settled aliased DCC image bound");
+			finish(layout.value);
+			return;
+		}
+		auto& dcc_image = textures.GetImage(dcc_id);
+		dcc_image.MarkGpuModified();
+		(void)dcc_image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eColorAttachmentWrite,
+		                            vk::PipelineStageFlagBits2::eColorAttachmentOutput, std::nullopt);
+		Check(dispatch(), "dcc active stamping: settle aliased 0xff DCC stamp");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		for (uint32_t i = 0; i < 8u; ++i) {
+			dcc_image.ContentChanged();
+			Check(dispatch(), "dcc active stamping: settled aliased dispatch with ContentChanged");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc active stamping: settled aliased DCC stamp skips ContentVersion churn");
+
+		std::ranges::fill(codes, uint8_t {0xc0});
+		Libs::LibKernel::Memory::WriteBacking(settled_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(settled_meta, codes.size());
+		const auto meta_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc active stamping: dispatch after settled metadata becomes 0xc0");
+		Check(ImageHeapTestAccess::Resolves(heap) > meta_resolves,
+		      "dcc active stamping: 0xc0 metadata write invalidates settled aliased stamp");
+
+		Check(dispatch(), "dcc active stamping: restamp after 0xc0 transition");
+		auto& alias_image = textures.GetImage(alias_bind.image_id);
+		alias_image.ContentChanged();
+		const auto alias_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc active stamping: dispatch after settled alias ContentChanged");
+		Check(ImageHeapTestAccess::Resolves(heap) > alias_resolves,
+		      "dcc active stamping: alias ContentChanged still invalidates settled aliased stamp");
+	}
+
+	{
+		const auto                depth_data = right + 0x40000u;
+		const auto                depth_meta = right + 0x50000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(depth_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(depth_meta, codes.size());
+		auto dcc_val = HeapTexture(depth_data);
+		dcc_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(dcc_val, depth_meta);
+		IR::ImageResource root;
+		root.dimension             = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto depth_res             = root;
+		depth_res.resource_class   = IR::ImageResourceClass::Sampled;
+		depth_res.numeric_class    = Prospero::TextureNumericClass::Float;
+		depth_res.read             = true;
+		depth_res.depth_compare    = true;
+		const auto depth_desc      = DedupTexture(depth_data, Prospero::BufferFormat::k32Float, Prospero::TileMode::kDepth);
+		const auto depth_bind      = executor.ResolveTexture(depth_res, depth_desc);
+		if (!depth_bind.image_id) {
+			Check(false, "dcc active stamping: overlapping depth alias registers");
+			finish(layout.value);
+			return;
+		}
+		auto& depth_image = textures.GetImage(depth_bind.image_id);
+		Check(depth_image.info.IsDepth(), "dcc active stamping: overlapping depth alias is a depth image");
+		std::vector<IR::DescriptorValue> values {dcc_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc active stamping: admit color DCC image with depth alias");
+		Check(dispatch(), "dcc active stamping: stamp color DCC image with depth alias");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		for (uint32_t i = 0; i < 4u; ++i) {
+			Check(dispatch(), "dcc active stamping: steady dispatch with depth alias");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc active stamping: depth-aliased color DCC image skips steady checks");
+
+		depth_image.ContentChanged();
+		const auto content_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc active stamping: dispatch after depth alias ContentChanged");
+		Check(ImageHeapTestAccess::DccChecks(heap) > content_checks,
+		      "dcc active stamping: depth alias ContentChanged invalidates stamp");
+		const auto restamp_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc active stamping: steady dispatch after depth alias restamp");
+		Check(ImageHeapTestAccess::DccChecks(heap) == restamp_checks,
+		      "dcc active stamping: depth-aliased stamp holds after restamp");
+
+		depth_image.binding.is_target = true;
+		const auto tgt_checks         = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc active stamping: dispatch after depth alias becomes target");
+		Check(ImageHeapTestAccess::DccChecks(heap) > tgt_checks,
+		      "dcc active stamping: depth alias binding.is_target toggle invalidates stamp");
+		depth_image.binding.is_target = false;
+		Check(dispatch(), "dcc active stamping: restamp after depth alias target cleared");
+
+		depth_image.pending_htile_clear.store(true, std::memory_order_release);
+		Check(dispatch(), "dcc active stamping: dispatch with pending HTILE clear on depth alias");
+		const auto htile_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc active stamping: second dispatch with pending HTILE clear");
+		Check(ImageHeapTestAccess::DccChecks(heap) > htile_checks,
+		      "dcc active stamping: pending HTILE clear on depth alias prevents stamping");
+		depth_image.pending_htile_clear.store(false, std::memory_order_release);
+		Check(dispatch(), "dcc active stamping: dispatch after HTILE clear completes");
+		const auto cleared_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc active stamping: steady dispatch after HTILE clear");
+		Check(ImageHeapTestAccess::DccChecks(heap) == cleared_checks,
+		      "dcc active stamping: clearing pending HTILE clear restores stamping");
+	}
+
+	finish(layout.value);
+}
+
 void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	{
 		auto  renderer_owner = std::make_unique<RenderContext>(graphics);
@@ -2869,11 +3193,12 @@ void CheckHeapGlobalTable(GraphicContext& graphics, uint64_t address, uint64_t b
 	renderer.UnmapMemory(address, bytes);
 }
 
-enum class HeapCase { DispatchBarriers, GlobalTable, DccEpoch, SlotBarriers };
+enum class HeapCase { DispatchBarriers, GlobalTable, DccEpoch, DccActiveStamping, SlotBarriers };
 
 int HeapCost(HeapCase which) {
-	constexpr std::array<const char*, 4> Names {"kyty_shim_image_heap_dispatch_barriers", "kyty_shim_image_heap_global_table",
-	                                            "kyty_shim_image_heap_dcc_epoch", "kyty_shim_image_heap_slot_barriers"};
+	constexpr std::array<const char*, 5> Names {"kyty_shim_image_heap_dispatch_barriers", "kyty_shim_image_heap_global_table",
+	                                            "kyty_shim_image_heap_dcc_epoch",
+	                                            "kyty_shim_image_heap_dcc_active_stamping", "kyty_shim_image_heap_slot_barriers"};
 	g_name = Names[static_cast<size_t>(which)];
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -2905,6 +3230,7 @@ int HeapCost(HeapCase which) {
 		case HeapCase::DispatchBarriers: CheckHeapDispatchBarriers(gpu.graphics, address, bytes); break;
 		case HeapCase::GlobalTable: CheckHeapGlobalTable(gpu.graphics, address, bytes); break;
 		case HeapCase::DccEpoch: CheckHeapDccEpoch(gpu.graphics, address, bytes); break;
+		case HeapCase::DccActiveStamping: CheckHeapDccActiveStamping(gpu.graphics, address, bytes); break;
 		case HeapCase::SlotBarriers: CheckHeapSlotBarriers(gpu.graphics, address, bytes); break;
 	}
 	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");
@@ -5565,6 +5891,8 @@ extern "C" int RunKytyDescriptorTablesTest(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "heap-dispatch-barriers") == 0) return HeapCost(HeapCase::DispatchBarriers);
 	if (argc > 1 && std::strcmp(argv[1], "heap-global-table") == 0) return HeapCost(HeapCase::GlobalTable);
 	if (argc > 1 && std::strcmp(argv[1], "heap-dcc-epoch") == 0) return HeapCost(HeapCase::DccEpoch);
+	if (argc > 1 && std::strcmp(argv[1], "heap-dcc-active-stamping") == 0)
+		return HeapCost(HeapCase::DccActiveStamping);
 	if (argc > 1 && std::strcmp(argv[1], "heap-slot-barriers") == 0) return HeapCost(HeapCase::SlotBarriers);
 	if (argc > 1 && std::strcmp(argv[1], "draw") == 0) return DrawTables();
 	if (argc > 1 && std::strcmp(argv[1], "copies") == 0) return CopiesSwitch();

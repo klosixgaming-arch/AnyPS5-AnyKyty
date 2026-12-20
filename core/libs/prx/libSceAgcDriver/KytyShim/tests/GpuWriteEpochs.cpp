@@ -122,6 +122,49 @@ void ForEachWriteSinceChecks() {
 	Check(tracker.ForEachWriteSince(epoch3, collect) && seen.empty(), "post-global epoch succeeds");
 }
 
+void SuperChunkColdSkipAndEdges() {
+	constexpr uint64_t RegionSize = 0x10000;
+	GpuWriteEpochTracker tracker(300, RegionSize, 8);
+	const uint64_t epoch0 = tracker.Generation();
+
+	tracker.NoteWrite(70 * RegionSize + 0x100, 0x80);
+	Check(tracker.UnwrittenSince(epoch0, 0, 64 * RegionSize), "clean super-chunks skip");
+	Check(tracker.UnwrittenSince(epoch0, 64 * RegionSize, 6 * RegionSize),
+	      "partial head chunk clean before dirty region");
+	Check(tracker.UnwrittenSince(epoch0, 71 * RegionSize, 220 * RegionSize),
+	      "trailing partial and full super-chunks stay clean");
+	Check(!tracker.UnwrittenSince(epoch0, 65 * RegionSize, 6 * RegionSize),
+	      "partial chunk containing dirty region overlapping query returns false");
+	Check(tracker.UnwrittenSince(epoch0, 65 * RegionSize, 5 * RegionSize + 0x10),
+	      "partial chunk write outside query resolves disjoint via journal");
+
+	for (uint32_t i = 0; i < 10; ++i) {
+		tracker.NoteWrite((160 + i) * RegionSize, 0x40);
+	}
+	Check(!tracker.UnwrittenSince(epoch0, 128 * RegionSize, 64 * RegionSize),
+	      "full-chunk dirty short-circuit returns false when journal evicted");
+	Check(tracker.UnwrittenSince(epoch0, 192 * RegionSize, 64 * RegionSize),
+	      "adjacent full clean chunks remain true after journal eviction");
+
+	const uint64_t epoch1 = tracker.Generation();
+	tracker.NoteWrite(290 * RegionSize + 0x400, 0x200);
+	Check(!tracker.UnwrittenSince(epoch1, 256 * RegionSize, 44 * RegionSize),
+	      "short tail chunk detects write near non-chunk-multiple end");
+	Check(tracker.UnwrittenSince(epoch1, 256 * RegionSize, 32 * RegionSize),
+	      "prefix before short tail chunk stays clean");
+
+	constexpr uint64_t NonPow2Region = 0x30000;
+	GpuWriteEpochTracker non_pow2(50, NonPow2Region, 8);
+	const uint64_t np_epoch = non_pow2.Generation();
+	for (uint32_t i = 0; i < 9; ++i) {
+		non_pow2.NoteWrite(40 * NonPow2Region + i * 0x100, 0x40);
+	}
+	Check(non_pow2.UnwrittenSince(np_epoch, 0, 39 * NonPow2Region),
+	      "non-pow2 region size clean across chunk boundary");
+	Check(!non_pow2.UnwrittenSince(np_epoch, 32 * NonPow2Region, 18 * NonPow2Region),
+	      "non-pow2 partial tail chunk detects evicted write");
+}
+
 }
 
 int main() {
@@ -129,6 +172,18 @@ int main() {
 	SameRegionJournalAndOverlap();
 	GlobalNonGuestAndEdges();
 	ForEachWriteSinceChecks();
+	SuperChunkColdSkipAndEdges();
+	{
+		constexpr size_t FullRegions = 4'194'304;
+		constexpr uint64_t RegionSize = 4ull << 20u;
+		GpuWriteEpochTracker full(FullRegions, RegionSize);
+		const uint64_t epoch0 = full.Generation();
+		full.NoteWrite(16ull * RegionSize + 0x100, 0x80);
+		Check(full.UnwrittenSince(epoch0, 32ull * RegionSize, 0x1000),
+		      "sparse full-range tracker resolves untouched regions cleanly");
+		Check(!full.UnwrittenSince(epoch0, 16ull * RegionSize, 0x1000),
+		      "sparse full-range tracker detects dirty region");
+	}
 	if (g_failures != 0) {
 		return 1;
 	}

@@ -1449,6 +1449,10 @@ if(NOT ANYPS5_KYTY_DLL)
     set_tests_properties(kyty_shim_image_heap_dcc_epoch PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_dcc_epoch: ok"
             FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_dcc_active_stamping COMMAND kyty_shim_descriptor_tables_tests heap-dcc-active-stamping)
+    set_tests_properties(kyty_shim_image_heap_dcc_active_stamping PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_dcc_active_stamping: ok"
+            FAIL_REGULAR_EXPRESSION "FAILED")
     add_test(NAME kyty_shim_image_heap_slot_barriers COMMAND kyty_shim_descriptor_tables_tests heap-slot-barriers)
     set_tests_properties(kyty_shim_image_heap_slot_barriers PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_slot_barriers: ok"
@@ -2469,6 +2473,91 @@ target_link_libraries(kyty_shim_wqm_exec_active_lanes_tests PRIVATE Kyty::gpu li
 add_test(NAME kyty_shim_wqm_exec_active_lanes COMMAND kyty_shim_wqm_exec_active_lanes_tests)
 set_tests_properties(kyty_shim_wqm_exec_active_lanes PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_wqm_exec_active_lanes: ok"
+        FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+add_test_executable(kyty_shim_rdna2_alu_parity_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/Rdna2AluParity.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_rdna2_alu_parity_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_rdna2_alu_parity_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_rdna2_alu_parity_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_rdna2_alu_parity_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_rdna2_alu_parity_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_rdna2_alu_parity COMMAND kyty_shim_rdna2_alu_parity_tests)
+set_tests_properties(kyty_shim_rdna2_alu_parity PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_rdna2_alu_parity: ok"
+        FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_stage_position_interp_tess_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/StagePositionInterpTess.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_stage_position_interp_tess_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_stage_position_interp_tess_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_stage_position_interp_tess_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_stage_position_interp_tess_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_stage_position_interp_tess_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_stage_position_interp_tess COMMAND kyty_shim_stage_position_interp_tess_tests)
+set_tests_properties(kyty_shim_stage_position_interp_tess PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_stage_position_interp_tess: ok"
+        FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_buffer_oob_and_srt_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/BufferOobAndSrt.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_buffer_oob_and_srt_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_buffer_oob_and_srt_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_buffer_oob_and_srt_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_buffer_oob_and_srt_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_buffer_oob_and_srt_tests PRIVATE
+        "$<TARGET_GENEX_EVAL:kyty_shim_buffer_oob_and_srt_tests,$<TARGET_PROPERTY:Kyty::gpu,INTERFACE_LINK_LIBRARIES>>"
+        Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_buffer_oob_and_srt COMMAND kyty_shim_buffer_oob_and_srt_tests)
+set_tests_properties(kyty_shim_buffer_oob_and_srt PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_buffer_oob_and_srt: ok"
+        FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_const_prop_and_movreld_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/ConstPropAndMovreld.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_const_prop_and_movreld_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_const_prop_and_movreld_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_const_prop_and_movreld_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_const_prop_and_movreld_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_const_prop_and_movreld_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_const_prop_and_movreld COMMAND kyty_shim_const_prop_and_movreld_tests)
+set_tests_properties(kyty_shim_const_prop_and_movreld PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_const_prop_and_movreld: ok"
+        FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_render_area_clamp_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/RenderAreaClamp.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_render_area_clamp_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_render_area_clamp_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_render_area_clamp_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_render_area_clamp_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_render_area_clamp COMMAND kyty_shim_render_area_clamp_tests)
+set_tests_properties(kyty_shim_render_area_clamp PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_render_area_clamp: ok"
+        FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_srt_walker_page_cache_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/SrtWalkerPageCache.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_srt_walker_page_cache_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_srt_walker_page_cache_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_srt_walker_page_cache_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_srt_walker_page_cache_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_srt_walker_page_cache COMMAND kyty_shim_srt_walker_page_cache_tests)
+set_tests_properties(kyty_shim_srt_walker_page_cache PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_srt_walker_page_cache: ok"
         FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 
