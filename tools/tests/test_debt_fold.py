@@ -470,6 +470,7 @@ class OutputTests(unittest.TestCase):
     def test_show_into_a_closed_pipe_exits_cleanly_without_traceback(self):
         import os
         import subprocess
+        # A temporary root, so pending fragments in the real checkout cannot change the exit code.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "docs/dev/debt/changes").mkdir(parents=True)

@@ -7,7 +7,6 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>

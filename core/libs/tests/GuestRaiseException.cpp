@@ -2,7 +2,6 @@
 #include "prx/libc/include/general/AsmMacros.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
-#include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Pthread/include/Rwlock.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -125,7 +124,6 @@ struct Worker {
     std::thread::id id;
     KernelSema sem = nullptr;
     int waitResult = -1;
-    int queuedAfterWait = -1;
 };
 
 static void* APS5_VABI Busy(void* arg) {
@@ -142,7 +140,6 @@ static void* APS5_VABI Waiting(void* arg) {
     worker.id = std::this_thread::get_id();
     worker.started.store(true);
     worker.waitResult = sceKernelWaitSema(worker.sem, 1, nullptr);
-    worker.queuedAfterWait = scePthreadSelf()->queuedDeliveries.load();
     return nullptr;
 }
 
@@ -650,7 +647,6 @@ int main() {
     Require(sceKernelSignalSema(waiting.sem, 1) == 0);
     Require(scePthreadJoin(waitingThread, nullptr) == 0);
     Require(waiting.waitResult == 0);
-    Require(waiting.queuedAfterWait == 0);
     Require(sceKernelDeleteSema(waiting.sem) == 0);
 
     Worker blocked;

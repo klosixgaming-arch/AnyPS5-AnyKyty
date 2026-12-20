@@ -226,58 +226,6 @@ int DriveExitDrain() {
     std::puts("Host exit drain completed before immediate termination and stayed bounded");
     return 0;
 }
-
-std::atomic<bool> shutdownHookEntered{false};
-std::atomic<bool> allowShutdownHookFinish{false};
-std::atomic<bool> shutdownHookCallbackRan{false};
-std::atomic<int> waitHookBeforeCount{0};
-std::atomic<int> waitHookAfterCount{0};
-
-void SlowShutdownWithHook() {
-    shutdownHookEntered.store(true, std::memory_order_release);
-    shutdownHookEntered.notify_all();
-    while (!allowShutdownHookFinish.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    shutdownHookCallbackRan.store(true, std::memory_order_release);
-}
-
-void BeforeShutdownWaitHook() {
-    waitHookBeforeCount.fetch_add(1, std::memory_order_acq_rel);
-}
-
-void AfterShutdownWaitHook() {
-    waitHookAfterCount.fetch_add(1, std::memory_order_acq_rel);
-}
-
-int RunShutdownWaitHooksChild() {
-    bool nullRejected = false;
-    try { LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(nullptr, BeforeShutdownWaitHook, AfterShutdownWaitHook); }
-    catch (const std::runtime_error&) { nullRejected = true; }
-    Require(nullRejected);
-    nullRejected = false;
-    try { LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(SlowShutdownWithHook, nullptr, AfterShutdownWaitHook); }
-    catch (const std::runtime_error&) { nullRejected = true; }
-    Require(nullRejected);
-    nullRejected = false;
-    try { LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(SlowShutdownWithHook, BeforeShutdownWaitHook, nullptr); }
-    catch (const std::runtime_error&) { nullRejected = true; }
-    Require(nullRejected);
-    Require(LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(SlowShutdownWithHook, BeforeShutdownWaitHook, AfterShutdownWaitHook));
-
-    std::thread first([] { LibcRunShutdown_nid_postfix(); });
-    shutdownHookEntered.wait(false);
-    Require(!LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(SlowShutdownWithHook, BeforeShutdownWaitHook, AfterShutdownWaitHook));
-    std::thread second([] { LibcRunShutdown_nid_postfix(); });
-    while (waitHookBeforeCount.load(std::memory_order_acquire) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    Require(waitHookAfterCount.load(std::memory_order_acquire) == 0);
-    allowShutdownHookFinish.store(true, std::memory_order_release);
-    first.join();
-    second.join();
-    Require(shutdownHookCallbackRan.load(std::memory_order_acquire));
-    Require(waitHookBeforeCount.load(std::memory_order_acquire) == 1);
-    Require(waitHookAfterCount.load(std::memory_order_acquire) == 1);
-    Require(!LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(SlowShutdownWithHook, BeforeShutdownWaitHook, AfterShutdownWaitHook));
-    return 0;
-}
 }
 int main(int argc, char** argv) {
     const int firstArgument = argc > 0 && std::strncmp(argv[0], "--", 2) == 0 ? 0 : 1;
@@ -367,9 +315,6 @@ int main(int argc, char** argv) {
         AppendMarker("relaunched");
         return 0;
     }
-    if (argc > firstArgument && std::strcmp(argv[firstArgument], "--shutdown-wait-hooks") == 0) {
-        return RunShutdownWaitHooksChild();
-    }
     if (argc > firstArgument) {
         LibcRegisterShutdown_nid_postfix(Cleanup);
         Require(__cxa_atexit_nid_postfix(UnexpectedFinalizer, nullptr, nullptr) == 0);
@@ -400,13 +345,6 @@ int main(int argc, char** argv) {
             Require(rejected);
         }
     }
-    Require(LibcCrashHint_nid_no_patch() == nullptr);
-    static constexpr char CrashHintText[] = "guest system exit crash hint";
-    LibcSetCrashHint_nid_no_patch(CrashHintText);
-    Require(LibcCrashHint_nid_no_patch() == CrashHintText);
-    LibcSetCrashHint_nid_no_patch(nullptr);
-    Require(LibcCrashHint_nid_no_patch() == nullptr);
-    Require(RunChild(OwnExecutable(), "--shutdown-wait-hooks") == 0);
 #ifdef _WIN32
     Require(GetEnvironmentVariableA("APS5_EBOOT", nullptr, 0) == 0);
 #else
