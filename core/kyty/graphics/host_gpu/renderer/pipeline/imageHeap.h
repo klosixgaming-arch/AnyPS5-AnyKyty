@@ -195,27 +195,39 @@ private:
 
 	struct DccStampAlias {
 		ImageId  id;
-		uint64_t serial  = 0;
-		uint64_t content = 0;
-		uint64_t uploads = 0;
+		uint64_t serial    = 0;
+		uint64_t content   = 0;
+		uint64_t uploads   = 0;
+		bool     is_target = false;
 	};
 
 	struct DccStamp {
 		ImageId                                    image;
-		uint64_t                                   content   = 0;
-		uint64_t                                   uploads   = 0;
-		uint64_t                                   gpu       = 0;
-		uint64_t                                   clears    = 0;
-		uint64_t                                   metas     = 0;
-		uint64_t                                   hot       = 0;
-		uint64_t                                   cpu       = 0;
-		uint64_t                                   gc        = 0;
-		uint32_t                                   frame     = 0;
+		uint64_t                                   content               = 0;
+		uint64_t                                   uploads               = 0;
+		uint64_t                                   gpu                   = 0;
+		uint64_t                                   clears                = 0;
+		uint64_t                                   metas                 = 0;
+		uint64_t                                   hot                   = 0;
+		uint64_t                                   cpu                   = 0;
+		uint64_t                                   global_cpu            = 0;
+		uint64_t                                   gc                    = 0;
+		uint64_t                                   image_epoch           = 0;
+		uint64_t                                   mapping_epoch         = 0;
+		uint64_t                                   backing_epoch         = 0;
+		uint64_t                                   color_metadata_base   = 0;
+		uint32_t                                   frame                 = 0;
+		GuestRange                                 image_data {};
+		ImageMetadataInfo                          image_meta {};
 		std::array<DccStampAlias, MaxStampAliases> aliases {};
-		uint8_t                                    alias_count = 0;
-		bool                                       aliased     = false;
-		bool                                       hot_pages   = false;
-		bool                                       valid       = false;
+		uint8_t                                    alias_count             = 0;
+		bool                                       aliased                 = false;
+		bool                                       hot_pages               = false;
+		bool                                       has_color_metadata_base = false;
+		bool                                       settled                 = false;
+		bool                                       has_gpu                 = false;
+		bool                                       is_gpu_modified         = false;
+		bool                                       valid                   = false;
 	};
 
 	struct DccEntry {
@@ -484,7 +496,8 @@ private:
 	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
 	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr);
 	[[nodiscard]] uint64_t CpuEpochOf(const Discovery& last);
-	DccStamp StampDcc(const DccEntry& entry);
+	[[nodiscard]] bool     HasSoleBackingCached(GuestRange range);
+	DccStamp StampDcc(DccEntry& entry);
 	bool     DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache);
 	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
 	static void        ExpandWatchedBounds(GuestPageFilter& filter, const Discovery& last,
@@ -601,6 +614,14 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_image_set_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_cached_backing_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
+	static constexpr size_t SoleBackingCacheSize = 256;
+	struct SoleBackingCacheEntry {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+		uint64_t epoch   = 0;
+	};
+	uint64_t                                                            m_sole_backing_epoch = 0;
+	std::vector<SoleBackingCacheEntry>                                  m_sole_backing_cache;
 	bool                                                                m_dcc_settled_dirty         = false;
 	uint64_t                                                            m_dcc_settled_image_epoch   = 0;
 	uint64_t                                                            m_dcc_settled_mapping_epoch = 0;
