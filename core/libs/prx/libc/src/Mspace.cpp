@@ -19,9 +19,6 @@
 namespace {
 
 constexpr unsigned MspaceThreadUnsafe = 1;
-// Failure diagnostics: the console sets a mode bit and dumps the arena chunk
-// statistics when an allocation fails. The arena here is our own, so the bit is
-// accepted and has no effect; only the mask matters.
 constexpr unsigned MspaceFailureDiagnostics = 4;
 constexpr unsigned MspaceAcceptedFlags = MspaceThreadUnsafe | MspaceFailureDiagnostics;
 constexpr std::uintptr_t Granule = 16;
