@@ -1038,10 +1038,13 @@ private:
 	}
 
 	std::optional<std::vector<uint32_t>> ConstantWord(uint32_t pointer) const {
+		if (pointer >= m_def.size() || m_def[pointer] == None) return std::nullopt;
 		const auto& chain = m_insts[m_def[pointer]];
 		if (chain.op != spv::OpAccessChain && chain.op != spv::OpInBoundsAccessChain) return std::nullopt;
-		if (m_insts[m_def[Word(chain, 0)]].op != spv::OpVariable) return std::nullopt;
-		std::vector<uint32_t> word {Word(chain, 0)};
+		const uint32_t base = Word(chain, 0);
+		if (base >= m_def.size() || m_def[base] == None) return std::nullopt;
+		if (m_insts[m_def[base]].op != spv::OpVariable) return std::nullopt;
+		std::vector<uint32_t> word {base};
 		for (uint32_t k = 1; k < Operands(chain); k++) {
 			const auto value = Fold(Word(chain, k), 0);
 			if (!value) return std::nullopt;
@@ -1053,9 +1056,21 @@ private:
 	std::optional<uint32_t> Fold(uint32_t id, uint32_t depth) const {
 		uint32_t val = 0;
 		if (TryConst(id, val)) return val;
-		if (depth > 16 || id >= m_def.size() || m_def[id] == 0) return std::nullopt;
+		if (depth > 16 || id >= m_def.size() || m_def[id] == None) return std::nullopt;
 		const auto& inst = m_insts[m_def[id]];
 		if (Operands(inst) != 2) return std::nullopt;
+		switch (inst.op) {
+			case spv::OpIAdd:
+			case spv::OpISub:
+			case spv::OpIMul:
+			case spv::OpBitwiseAnd:
+			case spv::OpBitwiseOr:
+			case spv::OpBitwiseXor:
+			case spv::OpShiftRightLogical:
+			case spv::OpShiftLeftLogical:
+				break;
+			default: return std::nullopt;
+		}
 		const auto a = Fold(Word(inst, 0), depth + 1), b = Fold(Word(inst, 1), depth + 1);
 		if (!a || !b) return std::nullopt;
 		switch (inst.op) {

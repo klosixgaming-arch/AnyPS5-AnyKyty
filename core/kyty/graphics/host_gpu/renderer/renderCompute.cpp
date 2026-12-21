@@ -1149,14 +1149,14 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	auto&                         stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 	const std::array<uint32_t, 8> scratch_init {};
 	constexpr uint32_t            LimitIndex = 4;
+	RebindBuffers(bindings);
+	m_context.GetOcclusionQueries().WriteForReaders();
 	const auto                    scratch_offset =
 	    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
 	if (const auto dword = program.bindings.dispatch_thread_dword; dword != ShaderRecompiler::IR::PushData::NoStart) {
 		ShaderRecompiler::IR::WriteDispatchExtentAddress(
 		    &bindings.shader_data[dword], stream.BufferDeviceAddress() + scratch_offset + LimitIndex * sizeof(uint32_t));
 	}
-	RebindBuffers(bindings);
-	m_context.GetOcclusionQueries().WriteForReaders();
 	PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings);
 
 	auto&      pass      = ThreadPass(m_indirect_thread_pass, m_context);

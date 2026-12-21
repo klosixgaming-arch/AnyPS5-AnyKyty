@@ -955,11 +955,12 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 			worker();
 		}
 		bool all_ok = std::ranges::all_of(chunk_ok, [](uint8_t v) { return v != 0; });
+		size_t added = 0;
 		if (all_ok) {
 			m_program_cache.reserve(m_program_cache.size() + approx_programs.load(std::memory_order_relaxed));
 			m_graphics_pipelines.reserve(m_graphics_pipelines.size() + approx_pipelines.load(std::memory_order_relaxed));
-			for (size_t i = 0; i < loaded.size(); ++i) {
-				if (ok[i] == 0 || !AddRecord(loaded[i])) {
+			for (; added < loaded.size(); ++added) {
+				if (ok[added] == 0 || !AddRecord(loaded[added])) {
 					all_ok = false;
 					break;
 				}
@@ -986,6 +987,16 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 				AppendStoreIndexEntries(path, *m_store_file, kept, header, parsed_index, delta_entries);
 			}
 			return kept;
+		}
+		for (size_t i = added; i < loaded.size(); ++i) {
+			if (ok[i] != 0 && loaded[i].type == StoreRecordKind::TableModule && !loaded[i].incompatible) {
+				DestroyModule(loaded[i].module);
+			}
+		}
+		for (auto& variants: m_table_programs | std::views::values) {
+			for (auto& variant: variants) {
+				if (variant.module) DestroyModule(*variant.module);
+			}
 		}
 		m_program_cache.clear();
 		m_generic_graphics_stages.clear();
@@ -1104,6 +1115,11 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 	}
 	file.Close();
 	if (stream_read_failed) {
+		for (auto& variants: m_table_programs | std::views::values) {
+			for (auto& variant: variants) {
+				if (variant.module) DestroyModule(*variant.module);
+			}
+		}
 		m_program_cache.clear();
 		m_generic_graphics_stages.clear();
 		m_has_generic_graphics.store(false, std::memory_order_relaxed);

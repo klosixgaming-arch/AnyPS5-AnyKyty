@@ -638,12 +638,30 @@ void OcclusionQueries::WriteForReaders() {
 	if (!m_counter_pipeline) {
 		CreateCounterPipeline();
 	}
-	auto& command = scheduler.Current();
-	command.EndRendering();
-	const auto native = command.Handle();
 	const bool gpu_totals = std::ranges::any_of(writes, [](const CounterWrite& write) {
 		return write.dump != UINT32_MAX;
 	});
+	auto&        cache        = m_context.GetBufferCache();
+	auto&        stream       = cache.GetUtilityBuffer(MemoryUsage::Stream);
+	const size_t dumps_bytes  = gpu_totals ? dumps.size() * sizeof(CounterDump) : 0u;
+	const size_t writes_rel   = (dumps_bytes + 15u) & ~size_t {15u};
+	const size_t writes_bytes = writes.size() * sizeof(CounterWrite);
+	std::vector<uint8_t> upload(writes_rel + writes_bytes);
+	if (dumps_bytes != 0u) {
+		std::memcpy(upload.data(), dumps.data(), dumps_bytes);
+	}
+	std::memcpy(upload.data() + writes_rel, writes.data(), writes_bytes);
+	const auto upload_offset = cache.StreamUpload(upload.data(), upload.size(), 16);
+	if (gpu_totals && end_slot > first_slot) {
+		std::lock_guard lock(m_mutex);
+		const auto      tick = scheduler.CurrentTick();
+		if (m_holds.empty() || m_holds.back().tick != tick) {
+			m_holds.push_back({.tick = tick, .slot = first_slot});
+		}
+	}
+	auto&      command = scheduler.Current();
+	command.EndRendering();
+	const auto native = command.Handle();
 	if (gpu_totals && end_slot > first_slot) {
 		vk::MemoryBarrier before {};
 		before.srcAccessMask = vk::AccessFlagBits::eShaderRead;
@@ -662,14 +680,8 @@ void OcclusionQueries::WriteForReaders() {
 			                            sizeof(uint64_t), flags);
 		}
 	}
-	auto&      cache  = m_context.GetBufferCache();
-	auto&      stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
-	const auto dumps_offset =
-	    dumps.empty() ? 0 : cache.StreamUpload(dumps.data(), dumps.size() * sizeof(CounterDump), 16);
-	const auto writes_offset =
-	    cache.StreamUpload(writes.data(), writes.size() * sizeof(CounterWrite), 16);
-	const CounterPush push {.dumps       = stream.BufferDeviceAddress() + dumps_offset,
-	                        .writes      = stream.BufferDeviceAddress() + writes_offset,
+	const CounterPush push {.dumps       = stream.BufferDeviceAddress() + upload_offset,
+	                        .writes      = stream.BufferDeviceAddress() + upload_offset + writes_rel,
 	                        .results     = m_slot_results->BufferDeviceAddress(),
 	                        .totals      = m_totals->BufferDeviceAddress(),
 	                        .base        = base,
