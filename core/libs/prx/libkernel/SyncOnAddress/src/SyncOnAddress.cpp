@@ -459,11 +459,22 @@ int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::option
         if (!KernelClockStandsStillInPauses(static_cast<int>(time.clockId))) civil.Engage();
         KernelTimespec now{};
         clock_gettime_nid_postfix(static_cast<int>(time.clockId), &now);
-
-        remaining = SaturatingNanos(time.timeout.tv_sec - now.tv_sec, time.timeout.tv_nsec - now.tv_nsec);
+        if (time.timeout.tv_sec < now.tv_sec) {
+            remaining = 0;
+        } else {
+            const std::uint64_t secDiff = static_cast<std::uint64_t>(time.timeout.tv_sec) - static_cast<std::uint64_t>(now.tv_sec);
+            if (secDiff >= UNBOUNDED_WAIT_NANOS / NANOS_PER_SECOND) {
+                remaining = UNBOUNDED_WAIT_NANOS;
+            } else {
+                remaining = SaturatingNanos(static_cast<std::int64_t>(secDiff), time.timeout.tv_nsec - now.tv_nsec);
+            }
+        }
     }
     if (remaining < UNBOUNDED_WAIT_NANOS) {
-        deadlineNanos = TimedWait::ClockNanos() + remaining;
+        const std::uint64_t clockNow = TimedWait::ClockNanos();
+        deadlineNanos = remaining > std::numeric_limits<std::uint64_t>::max() - clockNow
+            ? std::numeric_limits<std::uint64_t>::max()
+            : clockNow + remaining;
     }
     return 0;
 }
@@ -1069,7 +1080,9 @@ int RwlockUnlock(UserRwlock* rwlock) {
     if (writers && (!preferReader || !readers)) {
         WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->blockedWriters), 1, false);
     } else if (readers) {
-        WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
+        if (WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false) == 0 && writers) {
+            WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->blockedWriters), 1, false);
+        }
     }
     return 0;
 }

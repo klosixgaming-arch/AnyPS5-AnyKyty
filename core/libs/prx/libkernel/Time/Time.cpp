@@ -535,13 +535,15 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
     for (auto now = TimedWait::NowNanos(); now < limit && StallChainContinues(stall, now); now = TimedWait::NowNanos()) {
         waited = true;
         const HoldingSleep chaining(stall.chaining);
-        const auto until = stall.open.empty() ? std::min(limit, stall.lastChainEnd + STALL_CHAIN_GAP_NANOS) : limit;
+        const auto until = stall.open.empty() ? std::min(limit, SleepDeadline(stall.lastChainEnd, STALL_CHAIN_GAP_NANOS)) : limit;
+        if (until <= now) continue;
+        const auto waitUntil = SleepDeadline(TimedWait::ClockNanos(), until - now);
         if (!cancellable) {
-            stall.ended.WaitUntil(lock, until);
+            stall.ended.WaitUntil(lock, waitUntil);
             continue;
         }
         if (ThreadCancel::Requested()) return;
-        ThreadCancel::Wait(stall.ended, lock, until);
+        ThreadCancel::Wait(stall.ended, lock, waitUntil);
     }
     if (waited) ++stall.held;
 }
