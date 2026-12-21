@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "kernel/memory.h"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
@@ -861,14 +862,15 @@ void TestConcurrentOffThreadReadbackQueue(RenderContext& renderer, GraphicContex
 	const uint64_t join_single = base_addr + 0x28000u;
 	const uint64_t gpu_direct  = base_addr + 0x30000u;
 	auto&          scheduler   = renderer.GetCommandScheduler();
+	const std::vector<uint8_t> zeros(0x2000u, 0u);
 	for (uint32_t round = 0; round < 8u; ++round) {
 		const uint32_t pair_lo    = 0x30000000u + (round << 8u) + 1u;
 		const uint32_t pair_hi    = 0x30000000u + (round << 8u) + 2u;
 		const uint32_t single     = 0x30000000u + (round << 8u) + 3u;
 		const uint32_t direct_val = 0x30000000u + (round << 8u) + 4u;
-		std::memset(reinterpret_cast<void*>(join_pair), 0, 0x2000u);
-		std::memset(reinterpret_cast<void*>(join_single), 0, 0x1000u);
-		std::memset(reinterpret_cast<void*>(gpu_direct), 0, 0x1000u);
+		Libs::LibKernel::Memory::WriteBacking(join_pair, zeros.data(), 0x2000u);
+		Libs::LibKernel::Memory::WriteBacking(join_single, zeros.data(), 0x1000u);
+		Libs::LibKernel::Memory::WriteBacking(gpu_direct, zeros.data(), 0x1000u);
 		gpu.SendCommandSync([&] {
 			auto [buf0, off0] = buffers.ObtainRange(join_pair, 64u, true);
 			buf0->Fill(off0, 64u, pair_lo);

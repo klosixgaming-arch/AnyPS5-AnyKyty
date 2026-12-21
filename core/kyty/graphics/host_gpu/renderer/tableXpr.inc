@@ -2333,8 +2333,13 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 					    result.buffers[i].indirect_root != BufferResource::NoIndirectBuffer) continue;
 					ShaderBufferResource descriptor;
 					std::copy_n(stage.resources->buffers[i].dwords.begin(), 4, descriptor.fields);
-					stride = (stride & ~(BufferStrideMask | StructuredBufferBounds | ExactBufferBounds)) |
+					if (descriptor.Type() != 0) descriptor = {};
+					stride = (stride & ~(BufferStrideMask | StructuredBufferBounds | ExactBufferBounds |
+					                     BufferResource::IndexCheckBit)) |
 					         RuntimeStrideData(descriptor);
+					if (descriptor.ChecksIndex() && descriptor.GetSize() <= BufferResource::MaxIndexCheckedSize) {
+						stride |= BufferResource::IndexCheckBit;
+					}
 				}
 			}
 			for (size_t i = 0; i < result.buffers.size() && i < 32; ++i) {
