@@ -1429,7 +1429,7 @@ private:
         if (!unlockedHostWrites() || bytes == 0 || bytes > unlockedWriteBytes || address >= limit || bytes > limit - address) return false;
         const auto end = address + bytes;
         for (auto block = address & ~(ownedBlockBytes - 1); block < end; block += ownedBlockBytes) writerSlot(block).fetch_add(1);
-        if (viewsTakeUnlockedWrite(address, end) && !ownedIn(address, end) && !zeroIn(address, end) && track.HoldOpen(address, end)) return true;
+        if (trappedViews.load(std::memory_order_seq_cst) == 0 && viewsTakeUnlockedWrite(address, end) && !ownedIn(address, end) && !zeroIn(address, end) && track.HoldOpen(address, end)) return true;
         for (auto block = address & ~(ownedBlockBytes - 1); block < end; block += ownedBlockBytes) writerSlot(block).fetch_sub(1);
         return false;
     }
@@ -2834,16 +2834,26 @@ private:
         if (track.Enabled() || overlapsOwnedRange(ownedHostAccess, address, end) || overlapsOwnedRange(ownedPins, address, end)) return false;
         if (const auto same = privateTraps.find(address); same != privateTraps.end() && same->second == end) return true;
         if (privateTrapped(address, end)) return false;
+        trappedViews.fetch_add(1, std::memory_order_seq_cst);
+        if (writersIn(address, end)) {
+            trappedViews.fetch_sub(1, std::memory_order_release);
+            return false;
+        }
         for (auto cursor = address; cursor < end;) {
             MEMORY_BASIC_INFORMATION memory{};
-            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) return false;
-            if (memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE || memory.Protect != PAGE_READWRITE) return false;
+            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) ||
+                memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE || memory.Protect != PAGE_READWRITE) {
+                trappedViews.fetch_sub(1, std::memory_order_release);
+                return false;
+            }
             cursor = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
         }
         DWORD previous;
-        if (!VirtualProtect(reinterpret_cast<void*>(address), end - address, PAGE_NOACCESS, &previous)) return false;
+        if (!VirtualProtect(reinterpret_cast<void*>(address), end - address, PAGE_NOACCESS, &previous)) {
+            trappedViews.fetch_sub(1, std::memory_order_release);
+            return false;
+        }
         privateTraps.emplace(address, end);
-        trappedViews.fetch_add(1, std::memory_order_release);
         return true;
     }
 

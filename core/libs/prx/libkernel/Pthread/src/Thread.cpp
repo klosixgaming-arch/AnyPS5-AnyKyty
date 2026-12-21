@@ -1275,6 +1275,12 @@ static void ReleaseThread(PthreadPrivate* thread) {
     delete thread;
 }
 
+#ifdef _WIN32
+void ReleaseGuestThread(PthreadPrivate* thread) {
+    if (thread != nullptr) ReleaseThread(thread);
+}
+#endif
+
 class GuestThreadReference {
 public:
     GuestThreadReference() = default;

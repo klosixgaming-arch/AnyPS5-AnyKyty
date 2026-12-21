@@ -332,17 +332,8 @@ bool RetainExceptionThread(Pthread thread) {
 }
 
 void ReleaseExceptionThread(Pthread thread) {
-    if (thread == nullptr || thread->_adopted) return;
-    if (thread->references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-    if (thread->wakeEvent != nullptr) {
-        CloseHandle(static_cast<HANDLE>(thread->wakeEvent));
-        thread->wakeEvent = nullptr;
-    }
-    if (thread->nativeHandle != nullptr) {
-        CloseHandle(static_cast<HANDLE>(thread->nativeHandle));
-        thread->nativeHandle = nullptr;
-    }
-    delete thread;
+    if (thread == nullptr) return;
+    ReleaseGuestThread(reinterpret_cast<PthreadPrivate*>(thread));
 }
 
 class ScopedExceptionThread {
