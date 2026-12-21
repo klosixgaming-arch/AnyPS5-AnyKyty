@@ -23,7 +23,7 @@ inline constexpr std::size_t TableRvaOffset = 0x30;
 inline constexpr std::size_t TableCountOffset = 0x34;
 inline constexpr std::size_t TableEntryBytes = 8;
 inline constexpr std::size_t HeaderBytes = 0x80;
-inline constexpr std::size_t MaxTables = 32;
+inline constexpr std::size_t MaxTables = 128;
 inline constexpr wchar_t GuestSuffix[] = L".guest.prx";
 
 enum class Image { Host, Framed, Unframed, FramedExcept };
@@ -191,8 +191,26 @@ struct LoaderSubscription {
     }
 };
 
+inline void Forget(const void* dllBase) {
+    if (dllBase == nullptr) return;
+    const auto target = reinterpret_cast<std::uintptr_t>(dllBase);
+    auto& gate = State();
+    const auto used = std::min(gate.tableCount.load(std::memory_order_acquire), MaxTables);
+    for (std::size_t index = 0; index < used; ++index) {
+        auto& table = gate.tables[index];
+        if (table.base.load(std::memory_order_acquire) == target) {
+            table.base.store(0, std::memory_order_release);
+        }
+    }
+}
+
 inline VOID CALLBACK Loaded(ULONG reason, const LoaderNotice* notice, PVOID) {
-    if (reason != 1 || notice == nullptr || notice->FullDllName == nullptr || notice->DllBase == nullptr || notice->SizeOfImage < HeaderBytes) return;
+    if (notice == nullptr || notice->DllBase == nullptr) return;
+    if (reason == 2) {
+        Forget(notice->DllBase);
+        return;
+    }
+    if (reason != 1 || notice->FullDllName == nullptr || notice->SizeOfImage < HeaderBytes) return;
     Note(notice->FullDllName->Buffer, notice->FullDllName->Length / sizeof(wchar_t), static_cast<const unsigned char*>(notice->DllBase), notice->SizeOfImage);
 }
 

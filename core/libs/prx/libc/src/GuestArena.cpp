@@ -174,11 +174,25 @@ bool mayBeHostProtected(std::uintptr_t address, std::size_t bytes) {
 }
 #endif
 
+struct RestoreHostErrors {
+    int savedErrno = errno;
+#ifdef _WIN32
+    DWORD savedLastError = GetLastError();
+#endif
+    ~RestoreHostErrors() {
+#ifdef _WIN32
+        SetLastError(savedLastError);
+#endif
+        errno = savedErrno;
+    }
+};
+
 void prepareHostWrite(const void* pointer, std::size_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return;
     const auto prepare = hostWritePreparer.load(std::memory_order_acquire);
     if (prepare == nullptr) return;
+    const RestoreHostErrors restore;
 #if defined(ANYPS5_KYTY)
     if (preparingHostWrite.load(std::memory_order_relaxed) != 0) return;
     const HostWritePreparation preparation;
@@ -189,13 +203,19 @@ void prepareHostWrite(const void* pointer, std::size_t bytes) {
 
 void holdHostWrite(const void* pointer, std::size_t bytes) {
     if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(pointer)) return;
-    if (const auto hold = hostWriteHold.load(std::memory_order_acquire)) hold(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    if (const auto hold = hostWriteHold.load(std::memory_order_acquire)) {
+        const RestoreHostErrors restore;
+        hold(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    }
 }
 
 void releaseHostWrite(const void* pointer, std::size_t bytes) {
     if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(pointer)) return;
     const auto release = hostWriteRelease.load(std::memory_order_acquire);
-    if (release != nullptr && release(reinterpret_cast<std::uintptr_t>(pointer), bytes)) prepareHostWrite(pointer, bytes);
+    if (release != nullptr) {
+        const RestoreHostErrors restore;
+        if (release(reinterpret_cast<std::uintptr_t>(pointer), bytes)) prepareHostWrite(pointer, bytes);
+    }
 }
 #endif
 
@@ -1581,7 +1601,14 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #if defined(ANYPS5_KYTY)
     holdHostWrite(pointer, bytes);
     prepareHostWrite(pointer, bytes);
-    const bool open = WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    bool open = false;
+    try {
+        open = WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    } catch (...) {
+        releaseHostWrite(pointer, bytes);
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        throw;
+    }
     if (!open) {
         releaseHostWrite(pointer, bytes);
         GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
@@ -1652,7 +1679,14 @@ std::uint64_t GuestArenaOpenHostWrite_nid_no_patch(void* pointer, std::size_t by
 #if defined(ANYPS5_KYTY)
     holdHostWrite(pointer, bytes);
     prepareHostWrite(pointer, bytes);
-    const auto token = WindowsMappings::Get().OpenHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    std::uint64_t token = 0;
+    try {
+        token = WindowsMappings::Get().OpenHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    } catch (...) {
+        releaseHostWrite(pointer, bytes);
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        throw;
+    }
     if (token == 0) {
         releaseHostWrite(pointer, bytes);
         GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);

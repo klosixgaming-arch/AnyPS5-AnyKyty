@@ -250,6 +250,7 @@ std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thr
 extern "C" int ResumeGuestThread_nid_no_patch(PthreadPrivate* thread);
 #ifdef _WIN32
 extern "C" void DeliverPendingException_nid_no_patch(PthreadPrivate* thread);
+void ReleaseGuestThread(PthreadPrivate* thread);
 #else
 void DeliverDeferredGuestException();
 PthreadPrivate* CurrentGuestThreadForDelivery();
