@@ -159,6 +159,7 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 	state.ranges.clear();
 	const auto* granules = resources.ReadGranules();
 	uint32_t    backed   = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> eval_ranges;
 	const auto  locate   = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
                             uint64_t& out, bool bounded, uint32_t records, bool& watched) {
         if (bounded) {
@@ -237,10 +238,9 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 				                             bounded, bounded ? get(op.args[2]) : 0u, watched);
 				    loss != Loss::None)
 					return loss;
-				state.ranges.push_back({address, 4ull, watched ? 1ull : 0ull});
-				backed += watched ? 1u : 0u;
-				if (watched ? !Libs::LibKernel::Memory::TryReadBackingToHost(address, &evals[i], 4ull)
-				            : !Read(&evals[i], address, 4ull))
+				if (watched) return Loss::Refused;
+				eval_ranges.emplace_back(address, 4ull);
+				if (!Read(&evals[i], address, 4ull))
 					return Loss::Short;
 			} else {
 				evals[i] = ShaderRecompiler::IR::TablePlan::EvalAlu(opcode, get(op.args[0]), get(op.args[1]),
@@ -276,6 +276,9 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 	for (const auto& [address, bytes, watched]: state.ranges)
 		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page)
 			state.pages.push_back(page << 1u | (watched != 0 ? 0u : 1u));
+	for (const auto& [address, bytes]: eval_ranges)
+		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page)
+			state.pages.push_back(page << 1u | 1u);
 	std::sort(state.pages.begin(), state.pages.end());
 	size_t kept = 0;
 	for (const auto entry: state.pages) {

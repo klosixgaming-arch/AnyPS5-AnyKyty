@@ -62,6 +62,8 @@ constexpr uint8_t  HOT_COLD           = 0;
 constexpr uint8_t  HOT_ON             = 1;
 constexpr uint8_t  HOT_REFUSED        = 2;
 constexpr uint8_t  HOT_PROMOTING      = 3;
+constexpr uint8_t  HOT_DEMOTING       = 4;
+constexpr uint8_t  HOT_CANCELLED      = 5;
 constexpr uint8_t  HOT_FAULTS         = 2;
 constexpr uint64_t HOT_WINDOW_NS      = 1'000'000'000;
 constexpr uint32_t HOT_IDLE_SECONDS   = 4;
@@ -550,17 +552,26 @@ struct PageManager::Impl {
 		hot_runs_dirty = false;
 	}
 
-	void Demote(uint64_t page, bool keep_protection) {
+	bool BeginDemote(uint64_t page, bool keep_protection) {
 		Region* region = nullptr;
 		auto*   state  = FindPage(page, &region);
-		if (state == nullptr) return;
+		if (state == nullptr) return false;
 		SpinGuard lock(region->lock);
-		if (state->hot != HOT_ON && state->hot != HOT_PROMOTING) return;
-		state->hot          = HOT_COLD;
+		if (state->hot != HOT_ON) return false;
+		state->hot          = HOT_DEMOTING;
 		state->write_faults = 0;
 		if (keep_protection && state->WriteProtected() && state->access_watchers == 0) {
 			Protect(page, PAGE_SIZE, Common::VirtualMemory::Mode::Read);
 		}
+		return true;
+	}
+
+	void FinishDemote(uint64_t page) {
+		Region* region = nullptr;
+		auto*   state  = FindPage(page, &region);
+		if (state == nullptr) return;
+		SpinGuard lock(region->lock);
+		if (state->hot == HOT_DEMOTING) state->hot = HOT_COLD;
 	}
 
 	void LogHotSummary(uint64_t now_ns) {
@@ -872,6 +883,7 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 	if (!watched) {
 		SpinGuard lock(region->lock);
 		if (state->hot == HOT_PROMOTING) state->hot = HOT_REFUSED;
+		else if (state->hot == HOT_CANCELLED) state->hot = HOT_COLD;
 		impl.hot_refused.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
@@ -897,6 +909,8 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 	}
 	if (cancelled) {
 		HotWriteWatch::Get().Unwatch(page, page + PAGE_SIZE);
+		SpinGuard lock(region->lock);
+		if (state->hot == HOT_CANCELLED) state->hot = HOT_COLD;
 	}
 }
 
@@ -990,14 +1004,18 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 		impl.hot_scan_ns.fetch_add(TracedNow() - started, std::memory_order_relaxed);
 	}
 	for (const auto page: lost) {
-		impl.Demote(page, true);
-		watch.Unwatch(page, page + PAGE_SIZE);
+		if (impl.BeginDemote(page, true)) {
+			watch.Unwatch(page, page + PAGE_SIZE);
+			impl.FinishDemote(page);
+		}
 		reported.push_back(page);
 	}
 	for (const auto page: idle) {
-		impl.Demote(page, true);
-		if (!traced_collect(page, page + PAGE_SIZE, true, reported)) reported.push_back(page);
-		watch.Unwatch(page, page + PAGE_SIZE);
+		if (impl.BeginDemote(page, true)) {
+			if (!traced_collect(page, page + PAGE_SIZE, true, reported)) reported.push_back(page);
+			watch.Unwatch(page, page + PAGE_SIZE);
+			impl.FinishDemote(page);
+		}
 	}
 	if (reported.empty()) return;
 	std::sort(reported.begin(), reported.end());
@@ -1045,7 +1063,7 @@ void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 				const size_t last_idx  = first_idx + (region_end - cur) / PAGE_SIZE;
 				for (size_t idx = first_idx; idx < last_idx; ++idx) {
 					if (region->pages[idx].hot == HOT_PROMOTING) {
-						region->pages[idx].hot = HOT_COLD;
+						region->pages[idx].hot = HOT_CANCELLED;
 					}
 				}
 			}
@@ -1070,8 +1088,10 @@ void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 	}
 	const auto& watch = HotWriteWatch::Get();
 	for (const auto page: pages) {
-		impl.Demote(page, false);
-		watch.Unwatch(page, page + PAGE_SIZE);
+		if (impl.BeginDemote(page, false)) {
+			watch.Unwatch(page, page + PAGE_SIZE);
+			impl.FinishDemote(page);
+		}
 	}
 }
 
