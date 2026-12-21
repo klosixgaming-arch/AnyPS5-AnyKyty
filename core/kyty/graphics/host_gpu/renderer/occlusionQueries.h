@@ -88,6 +88,7 @@ public:
 	}
 
 	[[nodiscard]] uint32_t Capacity() const noexcept { return m_capacity; }
+	[[nodiscard]] uint64_t UsedSlots() const noexcept { return m_next_slot - m_released; }
 	[[nodiscard]] size_t   OpenQueries() const noexcept { return m_open.size(); }
 
 private:
@@ -126,6 +127,14 @@ public:
 		std::lock_guard lock(m_mutex);
 		return !m_pending.empty();
 	}
+	[[nodiscard]] uint64_t PublishCalls() const {
+		std::lock_guard lock(m_mutex);
+		return m_publish_calls;
+	}
+	[[nodiscard]] uint64_t ResetCalls() const {
+		std::lock_guard lock(m_mutex);
+		return m_reset_calls;
+	}
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] uint64_t LastPendingDumpTick() const {
 		std::lock_guard lock(m_mutex);
@@ -153,10 +162,11 @@ private:
 	void EndQuery(const CommandRecorder& recorder);
 	struct PendingDump {
 		OcclusionCounters::Segments::Dump dump;
-		uint64_t                          tick  = 0;
-		uint64_t                          frame = 0;
-		uint64_t                          seq   = 0;
-		bool                              write = true;
+		uint64_t                          tick         = 0;
+		uint64_t                          frame        = 0;
+		uint64_t                          seq          = 0;
+		uint64_t                          priority_seq = 0;
+		bool                              write        = true;
 	};
 	struct PendingPage {
 		uint64_t page     = UINT64_MAX;
@@ -177,11 +187,11 @@ private:
 	};
 
 	void                   PublishUpTo(uint64_t max_seq);
-	void                   PublishFront(size_t count);
+	void                   PublishFront(size_t count, bool force_reset = false);
 	[[nodiscard]] bool     ReadResults(uint64_t first_slot, uint64_t end_slot);
 	void                   WriteCounters(uint64_t address);
 	void                   ResetSlots(uint64_t first_slot, uint64_t end_slot);
-	void                   ReleaseSlots(uint64_t end_slot);
+	void                   ReleaseSlots(uint64_t end_slot, bool force = false);
 	void                   NotePendingPages(uint64_t address, uint64_t seq);
 	[[nodiscard]] bool     MayReadPendingDump(uint64_t address, uint64_t size) const;
 	void                   WaitAndPublish(uint64_t tick);
@@ -207,7 +217,9 @@ private:
 	uint64_t                    m_published_slot = 0;
 	uint64_t                    m_reset_slot     = 0;
 	std::deque<SlotHold>        m_holds;
-	uint64_t                    m_dump_seq = 0;
+	uint64_t                    m_dump_seq      = 0;
+	uint64_t                    m_publish_calls = 0;
+	uint64_t                    m_reset_calls   = 0;
 	std::atomic<uint64_t>       m_published_seq {0};
 	std::vector<PendingPage>    m_pending_pages;
 	uint64_t                    m_evicted_seq = 0;

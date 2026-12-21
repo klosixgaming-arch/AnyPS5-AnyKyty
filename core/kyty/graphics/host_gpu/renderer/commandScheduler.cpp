@@ -406,9 +406,9 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation, 
 	QueueOperation(TrackGuestOperation(std::move(operation), address, size));
 }
 
-void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
-                                              uint64_t address, uint64_t size) {
-	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, std::nullopt, true));
+uint64_t CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
+                                                  uint64_t address, uint64_t size) {
+	return QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, std::nullopt, true));
 }
 
 void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
@@ -533,13 +533,20 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, 
 		bool notify = false;
 		{
 			Common::ScopedLock lock(m_guest_writes_mutex);
-			const auto it = std::find_if(m_guest_writes.begin(), m_guest_writes.end(),
-			                             [id](const GuestWrite& write) { return write.id == id; });
-			EXIT_IF(it == m_guest_writes.end());
-			if (it->gpu_ordered) {
-				m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+			if (!m_guest_writes.empty() && m_guest_writes.front().id == id) {
+				if (m_guest_writes.front().gpu_ordered) {
+					m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+				}
+				m_guest_writes.pop_front();
+			} else {
+				const auto it = std::find_if(m_guest_writes.begin(), m_guest_writes.end(),
+				                             [id](const GuestWrite& write) { return write.id == id; });
+				EXIT_IF(it == m_guest_writes.end());
+				if (it->gpu_ordered) {
+					m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+				}
+				m_guest_writes.erase(it);
 			}
-			m_guest_writes.erase(it);
 			m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
 			notify = m_guest_writes_waiters != 0;
 		}
@@ -704,21 +711,29 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation) 
 	operation();
 }
 
-void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& operation) {
+uint64_t CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& operation) {
 	CheckActive();
 	EXIT_IF(!operation);
 	Common::UniqueLock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
 		m_priority_operations.push({std::move(operation), CurrentTick()});
+		const auto seq = m_priority_enqueued.fetch_add(1, std::memory_order_release) + 1u;
 		UpdateOldestPriorityTick();
+		const bool notify = m_priority_sleeping;
+		if (notify) {
+			m_priority_sleeping = false;
+		}
 		lock.unlock();
-		m_operation_available.notify_one();
-		return;
+		if (notify) {
+			m_priority_notifies.fetch_add(1, std::memory_order_relaxed);
+			m_operation_available.notify_one();
+		}
+		return seq;
 	}
 	if (g_deferred_callback_scheduler == this) {
 		lock.unlock();
 		operation();
-		return;
+		return 0;
 	}
 	++m_priority_waiters;
 	m_priority_done.wait(lock.Native(),
@@ -726,6 +741,7 @@ void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& ope
 	--m_priority_waiters;
 	lock.unlock();
 	operation();
+	return 0;
 }
 
 void CommandScheduler::UpdateOldestPriorityTick() noexcept {
@@ -761,9 +777,11 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 		batch.clear();
 		{
 			Common::UniqueLock lock(m_operation_mutex);
+			m_priority_sleeping = true;
 			m_operation_available.wait(lock.Native(), [this, &stop]() KYTY_REQUIRES(m_operation_mutex) {
 				return stop.stop_requested() || !m_priority_operations.empty();
 			});
+			m_priority_sleeping = false;
 			if (stop.stop_requested()) {
 				return;
 			}

@@ -156,6 +156,7 @@ public:
 	[[nodiscard]] bool SettleInFlightReadbacks(uint64_t vaddr, uint64_t size);
 	void ForgetGuestMemory(uint64_t vaddr, uint64_t size);
 	void EnsureRangeContents(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool NoImageStartsAt(uint64_t vaddr) const noexcept;
 	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept { return buffer != nullptr && buffer == m_storage.get(); }
 	[[nodiscard]] std::pair<uint64_t, uint64_t> OwnedRun(uint64_t vaddr, uint64_t size, uint64_t low, uint64_t high) const;
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainRange(uint64_t vaddr, uint64_t size, bool is_written,
@@ -198,6 +199,8 @@ public:
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasTrackedGpuDirtyBytes(uint64_t vaddr, uint64_t size);
+	void               CollectNonGpuDirtySubranges(uint64_t vaddr, uint64_t size,
+	                                               std::vector<std::pair<uint64_t, uint64_t>>& out);
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
@@ -386,7 +389,7 @@ public:
 	}
 
 private:
-	void MaterializePendingLabels(uint64_t address, uint64_t bytes);
+	bool MaterializePendingLabels(uint64_t address, uint64_t bytes);
 	friend struct BufferCacheTestAccess;
 	friend struct UploadBatchFlushTestAccess;
 	friend struct MirrorWindowsTestAccess;
@@ -417,7 +420,6 @@ private:
 	[[nodiscard]] bool MayMarkAhead() const noexcept;
 
 	void DiscardGpuWrites(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] bool NoImageStartsAt(uint64_t vaddr) const noexcept;
 	[[nodiscard]] bool SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer);
 	void RecordUploadBatch();
 	[[nodiscard]] bool FlushAndSubmitUploadBatch();
@@ -646,6 +648,7 @@ private:
 		ReadbackPublication::Ticket publication;
 	};
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
+	std::atomic<bool>                                 m_has_inflight_readbacks {false};
 	struct PendingGpuLabel {
 		uint64_t address = 0;
 		uint64_t size    = 0;

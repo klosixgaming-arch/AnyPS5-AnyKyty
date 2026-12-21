@@ -124,6 +124,9 @@ void OcclusionQueries::BeginQuery(const CommandRecorder& recorder) {
 	EXIT_IF(m_query_active || !m_rendering);
 	{
 		std::lock_guard lock(m_mutex);
+		if (m_segments.UsedSlots() >= m_segments.Capacity()) {
+			ReleaseSlots(m_published_slot, true);
+		}
 		if (!m_segments.AllocateSlot(m_active_slot)) {
 			return;
 		}
@@ -188,8 +191,9 @@ void OcclusionQueries::OnFrame() {
 }
 
 void OcclusionQueries::PublishCompleted(bool refresh) {
-	auto&           scheduler = m_context.GetCommandScheduler();
-	auto&           master    = scheduler.GetMasterSemaphore();
+	auto&           scheduler   = m_context.GetCommandScheduler();
+	auto&           master      = scheduler.GetMasterSemaphore();
+	const bool      force_reset = refresh;
 	std::lock_guard lock(m_mutex);
 	size_t          count = 0;
 	while (count < m_pending.size()) {
@@ -207,14 +211,17 @@ void OcclusionQueries::PublishCompleted(bool refresh) {
 		count++;
 	}
 	if (count != 0) {
-		PublishFront(count);
+		PublishFront(count, force_reset);
 	}
-	if (!m_holds.empty()) {
-		ReleaseSlots(m_published_slot);
+	if (force_reset || !m_holds.empty()) {
+		ReleaseSlots(m_published_slot, force_reset);
 	}
 }
 
 void OcclusionQueries::PublishUpTo(uint64_t max_seq) {
+	if (m_published_seq.load(std::memory_order_acquire) >= max_seq) {
+		return;
+	}
 	auto&           master  = m_context.GetCommandScheduler().GetMasterSemaphore();
 	std::lock_guard lock(m_mutex);
 	bool            refresh = true;
@@ -230,11 +237,20 @@ void OcclusionQueries::PublishUpTo(uint64_t max_seq) {
 		}
 		count++;
 	}
+	if (count != 0 && m_pending[count - 1u].seq == max_seq) {
+		const auto batch_tick = m_pending[count - 1u].tick;
+		auto       prev_pseq  = m_pending[count - 1u].priority_seq;
+		while (count < m_pending.size() && m_pending[count].tick == batch_tick && prev_pseq != 0 &&
+		       m_pending[count].priority_seq == prev_pseq + 1u) {
+			prev_pseq = m_pending[count].priority_seq;
+			count++;
+		}
+	}
 	if (count != 0) {
-		PublishFront(count);
+		PublishFront(count, false);
 	}
 	if (!m_holds.empty()) {
-		ReleaseSlots(m_published_slot);
+		ReleaseSlots(m_published_slot, false);
 	}
 }
 
@@ -259,17 +275,33 @@ void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
 	if (m_query_active) {
 		EndQuery(recorder);
 	}
-	const auto tick = scheduler.CurrentTick();
-	const auto seq  = ++m_dump_seq;
+	const auto tick           = scheduler.CurrentTick();
+	const auto seq            = ++m_dump_seq;
+	bool       high_watermark = false;
 	{
 		std::lock_guard lock(m_mutex);
-		m_pending.push_back(
-		    {.dump = m_segments.OnDump(address), .tick = tick, .frame = m_frame, .seq = seq});
+		m_pending.push_back({.dump         = m_segments.OnDump(address),
+		                     .tick         = tick,
+		                     .frame        = m_frame,
+		                     .seq          = seq,
+		                     .priority_seq = 0});
+		high_watermark = m_segments.UsedSlots() >= PoolCapacity / 2u;
 	}
 	NotePendingPages(address, seq);
-	scheduler.DeferPriorityOperation([this, seq] { PublishUpTo(seq); }, address,
-	                                 OcclusionCounters::DumpSize);
-	PublishCompleted(false);
+	const auto pseq = scheduler.DeferPriorityOperation([this, seq] { PublishUpTo(seq); }, address,
+	                                                   OcclusionCounters::DumpSize);
+	if (pseq != 0) {
+		std::lock_guard lock(m_mutex);
+		for (auto it = m_pending.rbegin(); it != m_pending.rend(); ++it) {
+			if (it->seq == seq) {
+				it->priority_seq = pseq;
+				break;
+			}
+		}
+	}
+	if (high_watermark) {
+		PublishCompleted(false);
+	}
 	if (m_segments.Counting() && buffer.IsRendering()) {
 		EXIT_IF(!m_rendering);
 		BeginQuery(recorder);
@@ -283,6 +315,7 @@ void OcclusionQueries::ResetSlots(uint64_t first_slot, uint64_t end_slot) {
 		const auto count = static_cast<uint32_t>(
 		    std::min<uint64_t>(end_slot - first_slot, uint64_t {capacity} - slot));
 		m_device.resetQueryPool(m_pool, slot, count);
+		m_reset_calls++;
 		first_slot += count;
 	}
 }
@@ -318,7 +351,8 @@ void OcclusionQueries::WriteCounters(uint64_t address) {
 	                                    OcclusionCounters::DbCount, OcclusionCounters::DbStride);
 }
 
-void OcclusionQueries::PublishFront(size_t count) {
+void OcclusionQueries::PublishFront(size_t count, bool force_reset) {
+	m_publish_calls++;
 	const auto first_slot = m_pending.front().dump.first_slot;
 	const auto end_slot   = m_pending[count - 1u].dump.end_slot;
 	const bool counted    = ReadResults(first_slot, end_slot);
@@ -342,21 +376,27 @@ void OcclusionQueries::PublishFront(size_t count) {
 		}
 	}
 	m_published_seq.store(m_pending[count - 1u].seq, std::memory_order_release);
-	ReleaseSlots(end_slot);
+	ReleaseSlots(end_slot, force_reset);
 	m_pending.erase(m_pending.begin(), m_pending.begin() + static_cast<ptrdiff_t>(count));
 }
 
-void OcclusionQueries::ReleaseSlots(uint64_t end_slot) {
+void OcclusionQueries::ReleaseSlots(uint64_t end_slot, bool force) {
+	constexpr uint64_t ResetBatchSlots = 256;
 	m_published_slot = std::max(m_published_slot, end_slot);
 	auto        end    = m_published_slot;
-	const auto& master = m_context.GetCommandScheduler().GetMasterSemaphore();
+	auto&       master = m_context.GetCommandScheduler().GetMasterSemaphore();
+	if (force && !m_holds.empty() && !master.IsFree(m_holds.front().tick)) {
+		master.Refresh();
+	}
 	while (!m_holds.empty() && master.IsFree(m_holds.front().tick)) {
 		m_holds.pop_front();
 	}
 	if (!m_holds.empty()) {
 		end = std::min(end, m_holds.front().slot);
 	}
-	if (end > m_reset_slot) {
+	if (end > m_reset_slot &&
+	    (force || end - m_reset_slot >= ResetBatchSlots ||
+	     m_segments.Capacity() - m_segments.UsedSlots() < ResetBatchSlots * 2u)) {
 		ResetSlots(m_reset_slot, end);
 		m_segments.Release(end);
 		m_reset_slot = end;

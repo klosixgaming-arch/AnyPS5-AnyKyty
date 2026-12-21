@@ -1,3 +1,4 @@
+#include "../src/Faults.hpp"
 #include "TestVulkanDevice.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
@@ -7,6 +8,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/pipeline/strictWatch.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
@@ -119,6 +121,14 @@ void AppendCondExec32EqualZero(std::vector<uint32_t>& cmd, uint64_t address, uin
 
 void AppendSetPredication32NonZero(std::vector<uint32_t>& cmd, uint32_t condition, uint64_t address) {
 	const uint32_t flags = ((condition & 1u) << 8u) | (3u << 16u);
+	cmd.push_back(KYTY_PM4(4, SetPredicationOpcode, 0));
+	cmd.push_back(flags);
+	cmd.push_back(Low32(address) & 0xfffffff0u);
+	cmd.push_back(High32(address) & 0xffffu);
+}
+
+void AppendSetPredicationOcclusion(std::vector<uint32_t>& cmd, uint32_t condition, uint64_t address) {
+	const uint32_t flags = ((condition & 1u) << 8u) | (1u << 16u);
 	cmd.push_back(KYTY_PM4(4, SetPredicationOpcode, 0));
 	cmd.push_back(flags);
 	cmd.push_back(Low32(address) & 0xfffffff0u);
@@ -931,6 +941,516 @@ const char* ProbeStaleCpuDirtyImageAllowsLabelCoalescing(GraphicContext& graphic
 	return failure;
 }
 
+const char* ProbeDeferredWriteAroundGpuSiblingSkipsReadback(GraphicContext& graphics) {
+	constexpr uint64_t Page         = 0x4000;
+	constexpr uint64_t MapSize      = StrictWatch::MinSize + 2 * Page;
+	constexpr uint32_t SiblingVal   = 0xA1B2C3D4u;
+	constexpr uint32_t WriteVal     = 0x55667788u;
+	constexpr uint32_t DmaVal       = 0x11223344u;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, MapSize, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for deferred-write sibling test");
+	const auto base       = reinterpret_cast<uint64_t>(guest);
+	const auto page       = base + Page;
+	const auto sibling    = page + 0x000u;
+	const auto label_addr = page + 0x080u;
+	const auto write_addr = page + 0x100u;
+	const auto dma_addr   = page + 0x140u;
+	const auto clock_addr = page + 0x180u;
+	const auto copy_dst   = base + 2 * Page;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, MapSize); }};
+
+	const std::vector<uint8_t> zeros(MapSize, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu          = renderer.GetGpu();
+		auto& buffers      = renderer.GetBufferCache();
+		auto& scheduler    = renderer.GetCommandScheduler();
+		auto& strict_watch = renderer.GetStrictWatch();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			renderer.GetTextureCache().UnmapMemory(base, MapSize);
+			strict_watch.UnmapMemory(base, MapSize);
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, base, MapSize);
+			renderer.ShutdownGpu();
+		}};
+
+		gpu.SendCommandSync([&] {
+			(void)buffers.ObtainRange(sibling, sizeof(uint32_t), true, true);
+			buffers.FillBuffer(sibling, sizeof(uint32_t), SiblingVal, false);
+			scheduler.Flush();
+		});
+		const uint64_t watch_version = strict_watch.Watch(page, StrictWatch::MinSize);
+
+		std::vector<uint32_t> cmd;
+		AppendReleaseMem32(cmd, label_addr, 1u);
+		AppendWaitRegMem32Equal(cmd, label_addr, 1u);
+		AppendWriteData32(cmd, write_addr, WriteVal);
+		cmd.push_back(KYTY_PM4(7, Pm4::IT_DMA_DATA, 0));
+		cmd.push_back(2u << 29u);
+		cmd.push_back(DmaVal);
+		cmd.push_back(0u);
+		cmd.push_back(Low32(dma_addr));
+		cmd.push_back(High32(dma_addr));
+		cmd.push_back(sizeof(uint32_t));
+		cmd.push_back(KYTY_PM4(6, Pm4::IT_COPY_DATA, 0));
+		cmd.push_back(0x4u | (1u << 8u) | (1u << 16u) | (1u << 30u));
+		cmd.push_back(0u);
+		cmd.push_back(0u);
+		cmd.push_back(Low32(clock_addr));
+		cmd.push_back(High32(clock_addr));
+		gpu.Submit(cmd);
+		gpu.WaitForIdle();
+
+		bool sibling_still_gpu = false;
+		gpu.SendCommandSync([&] {
+			scheduler.Finish();
+			scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+			sibling_still_gpu = buffers.IsRegionGpuModified(sibling, sizeof(uint32_t));
+		});
+		if (!sibling_still_gpu) {
+			failure = "deferred write triggered a readback that evicted GPU-modified sibling bytes";
+		}
+
+		if (failure == nullptr) {
+			std::vector<std::pair<uint64_t, uint64_t>> changed_runs;
+			strict_watch.Changed(write_addr, sizeof(uint32_t), watch_version, changed_runs);
+			if (changed_runs.empty()) {
+				failure = "deferred write did not invalidate StrictWatch for GPU-modified sibling page";
+			}
+		}
+
+		uint64_t clock_backing = 0;
+		if (failure == nullptr) {
+			const auto w = ReadBackingWord(write_addr, "could not read deferred write_addr backing");
+			const auto d = ReadBackingWord(dma_addr, "could not read deferred dma_addr backing");
+			Require(Libs::LibKernel::Memory::TryReadBacking(clock_addr, &clock_backing, sizeof(clock_backing)),
+			        "could not read deferred clock_addr backing");
+			if (w != WriteVal) {
+				failure = "deferred WRITE_DATA value mismatch in backing";
+			} else if (d != DmaVal) {
+				failure = "deferred DMA_DATA value mismatch in backing";
+			} else if (clock_backing == 0u) {
+				failure = "deferred reference-clock copy wrote zero to backing";
+			}
+		}
+
+		if (failure == nullptr) {
+			gpu.SendCommandSync([&] {
+				buffers.MaterializeWaitLabels(write_addr, sizeof(uint32_t));
+				buffers.CopyBuffer(copy_dst, page, 0x200u, false, false);
+				scheduler.Flush();
+				scheduler.Finish();
+				buffers.ReadMemory(copy_dst, 0x200u);
+			});
+			const auto c_sib   = ReadBackingWord(copy_dst + 0x000u, "could not read copied sibling");
+			const auto c_write = ReadBackingWord(copy_dst + 0x100u, "could not read copied write_addr");
+			const auto c_dma   = ReadBackingWord(copy_dst + 0x140u, "could not read copied dma_addr");
+			uint64_t   c_clock = 0;
+			Require(Libs::LibKernel::Memory::TryReadBacking(copy_dst + 0x180u, &c_clock, sizeof(c_clock)),
+			        "could not read copied clock_addr");
+			if (c_sib != SiblingVal) {
+				failure = "GPU buffer sibling value was lost after deferred writes";
+			} else if (c_write != WriteVal) {
+				failure = "GPU buffer did not observe deferred WRITE_DATA value";
+			} else if (c_dma != DmaVal) {
+				failure = "GPU buffer did not observe deferred DMA_DATA value";
+			} else if (c_clock == 0u || c_clock != clock_backing) {
+				failure = "GPU buffer did not observe deferred reference-clock value";
+			}
+		}
+
+		if (failure == nullptr) {
+			const auto part_addr = page + 0x200u;
+			const auto line_gpu  = page + 0x400u;
+			const auto line_def  = page + 0x410u;
+			constexpr uint32_t PartGpuVal  = 0xaaaa1111u;
+			constexpr uint32_t LineGpuVal  = 0x12345678u;
+			constexpr uint32_t LineDefVal  = 0x778899aau;
+			const std::array<uint32_t, 4> part_words {0x0000deadu, 0xbbbb2222u, 0xcccc3333u, 0xdddd4444u};
+			auto& textures = renderer.GetTextureCache();
+			ImageId img_id {};
+			gpu.SendCommandSync([&] {
+				(void)buffers.ObtainRange(part_addr, sizeof(uint32_t), true, true);
+				buffers.FillBuffer(part_addr, sizeof(uint32_t), PartGpuVal, false);
+				(void)buffers.ObtainRange(line_gpu, sizeof(uint32_t), true, true);
+				buffers.FillBuffer(line_gpu, sizeof(uint32_t), LineGpuVal, false);
+				scheduler.Flush();
+				scheduler.Finish();
+				TextureCache::ImageDesc desc {};
+				desc.type                 = TextureCache::BindingType::Texture;
+				desc.info.data            = {line_gpu, 0};
+				desc.info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+				desc.info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+				desc.info.type            = Prospero::ImageType::kColor2D;
+				desc.info.extent          = vk::Extent3D {16u, 16u, 1u};
+				desc.info.resources       = {.levels = 1u, .layers = 1u};
+				desc.info.pitch           = 16u;
+				desc.info.bytes_per_block = 4u;
+				desc.info.samples         = 1u;
+				desc.info.tile_mode       = Prospero::TileMode::kLinear;
+				desc.info.UpdateSize();
+				desc.view_info.format      = vk::Format::eR8G8B8A8Unorm;
+				desc.view_info.type        = vk::ImageViewType::e2D;
+				desc.view_info.aspect      = vk::ImageAspectFlagBits::eColor;
+				desc.view_info.level_count = 1u;
+				desc.view_info.layer_count = 1u;
+				img_id = textures.FindImage(desc);
+			});
+			Require(static_cast<bool>(img_id), "could not register same-page linear image");
+			renderer.WriteFromCompletion(reinterpret_cast<void*>(part_addr), part_words.data(),
+			                             sizeof(part_words));
+			renderer.WriteFromCompletion(reinterpret_cast<void*>(line_def), &LineDefVal, sizeof(LineDefVal));
+			gpu.SendCommandSync([&] {
+				textures.UpdateImage(img_id);
+				buffers.CopyBuffer(copy_dst, part_addr, sizeof(part_words), false, false);
+				buffers.CopyBuffer(copy_dst + 0x40u, line_gpu, 0x20u, false, false);
+				scheduler.Flush();
+				scheduler.Finish();
+				buffers.ReadMemory(copy_dst, 0x60u);
+			});
+			const auto p0 = ReadBackingWord(copy_dst + 0x00u, "could not read partial overlap word 0");
+			const auto p1 = ReadBackingWord(copy_dst + 0x04u, "could not read partial overlap word 1");
+			const auto p2 = ReadBackingWord(copy_dst + 0x08u, "could not read partial overlap word 2");
+			const auto p3 = ReadBackingWord(copy_dst + 0x0cu, "could not read partial overlap word 3");
+			const auto l0 = ReadBackingWord(copy_dst + 0x40u, "could not read same-line gpu word");
+			const auto l1 = ReadBackingWord(copy_dst + 0x50u, "could not read same-line deferred word");
+			if (p0 != PartGpuVal) {
+				failure = "partial-overlap deferred write clobbered GPU-dirty prefix";
+			} else if (p1 != part_words[1] || p2 != part_words[2] || p3 != part_words[3]) {
+				failure = "partial-overlap deferred write dropped clean tail subrange";
+			} else if (l0 != LineGpuVal || l1 != LineDefVal) {
+				failure = "same-line completion replay failed during locked image update";
+			}
+		}
+	}
+	return failure;
+}
+
+const char* ProbeCleanPm4PacketOnGpuModifiedPageSkipsReadback(GraphicContext& graphics) {
+	constexpr uint64_t Page     = 0x4000;
+	constexpr uint32_t Pattern1 = 0x13579BDFu;
+	constexpr uint32_t Pattern2 = 0x2468ACE0u;
+	constexpr uint32_t Pattern3 = 0x55AA33CCu;
+	constexpr uint64_t ReadyBit = 1ull << 63u;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 3 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for clean-packet false-sharing test");
+	const auto base         = reinterpret_cast<uint64_t>(guest);
+	const auto code_store1  = base + 0x000u;
+	const auto code_store3  = base + 0x100u;
+	const auto result_addr1 = base + 0x200u;
+	const auto result_addr2 = base + 0x210u;
+	const auto result_addr3 = base + 0x220u;
+	const auto result_addr4 = base + 0x230u;
+	const auto result_addr5 = base + 0x240u;
+	const auto result_addr6 = base + 0x250u;
+	const auto sync_label   = base + 0x260u;
+	const auto gpu_addr     = base + Page + 0x000u;
+	const auto ib_addr1     = base + Page + 0x400u;
+	const auto pred_addr    = base + Page + 0x800u;
+	const auto pred_addr2   = base + Page + 0xA00u;
+	const auto ib_addr2     = base + 2 * Page + 0x000u;
+	const auto cond_addr    = base + 2 * Page + 0x100u;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 3 * Page); }};
+
+	const std::vector<uint8_t> zeros(3 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	std::array<uint64_t, 32> pred_init {};
+	pred_init.fill(ReadyBit | 10ull);
+	Libs::LibKernel::Memory::WriteBacking(pred_addr, pred_init.data(), sizeof(pred_init));
+	Libs::LibKernel::Memory::WriteBacking(pred_addr2, pred_init.data(), sizeof(pred_init));
+
+	const auto sh_store1 = MakeStoreZeroShader(Pattern1);
+	Libs::LibKernel::Memory::WriteBacking(code_store1, sh_store1.data(), sizeof(sh_store1));
+	ShaderMapUserData(code_store1, {.type = Prospero::ShaderBinaryType::kCs,
+	                                .code_size_bytes = static_cast<uint32_t>(sizeof(sh_store1))});
+
+	const auto sh_store3 = MakeStoreZeroShader(Pattern3);
+	Libs::LibKernel::Memory::WriteBacking(code_store3, sh_store3.data(), sizeof(sh_store3));
+	ShaderMapUserData(code_store3, {.type = Prospero::ShaderBinaryType::kCs,
+	                                .code_size_bytes = static_cast<uint32_t>(sizeof(sh_store3))});
+
+	std::vector<uint32_t> ib1;
+	AppendReleaseMem32(ib1, result_addr1, Pattern2);
+	Libs::LibKernel::Memory::WriteBacking(ib_addr1, ib1.data(), ib1.size() * sizeof(uint32_t));
+
+	std::vector<uint32_t> ib2;
+	AppendReleaseMem32(ib2, result_addr2, 0xDEAD0001u);
+	Libs::LibKernel::Memory::WriteBacking(ib_addr2, ib2.data(), ib2.size() * sizeof(uint32_t));
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		Require(renderer.MapMemory(base, 3 * Page), "could not map memory into renderer for clean-packet test");
+		Libs::LibKernel::Memory::InstallGpuResources(&renderer);
+		KytyShim::InstallFaultChain();
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 3 * Page);
+			renderer.UnmapMemory(base, 3 * Page);
+			KytyShim::RemoveFaultChain();
+			Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+			renderer.ShutdownGpu();
+		}};
+
+		std::vector<uint32_t> setup;
+		AppendCsSetupAndDispatch(setup, code_store1, gpu_addr, 16u);
+		gpu.Submit(setup);
+		gpu.WaitForIdle();
+
+		bool page_mod = false;
+		bool ib_dirty = true;
+		gpu.SendCommandSync([&] {
+			auto& buffers = renderer.GetBufferCache();
+			page_mod = buffers.IsRegionGpuModified(ib_addr1, 4u);
+			ib_dirty = buffers.HasGpuDirtyBytes(ib_addr1, ib1.size() * sizeof(uint32_t));
+		});
+		if (!page_mod || ib_dirty) {
+			failure = "setup did not leave ib_addr1 clean on a GPU-modified page";
+		} else {
+			std::vector<uint32_t> run_ib1 {
+			    KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0),
+			    Low32(ib_addr1),
+			    High32(ib_addr1),
+			    static_cast<uint32_t>(ib1.size()),
+			};
+			gpu.Submit(run_ib1);
+			gpu.WaitForIdle();
+
+			bool still_gpu_modified = false;
+			gpu.SendCommandSync([&] {
+				still_gpu_modified = renderer.GetBufferCache().IsRegionGpuModified(gpu_addr, 4u);
+			});
+			if (!still_gpu_modified) {
+				failure = "clean PM4 packet on GPU-modified page triggered unnecessary readback";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_pred1;
+			AppendSetPredicationOcclusion(cmd_pred1, 1u, pred_addr);
+			AppendWriteData32(cmd_pred1, result_addr4, 0xBAD00001u, true);
+			AppendClearPredication(cmd_pred1);
+			gpu.Submit(cmd_pred1);
+			gpu.WaitForIdle();
+
+			bool still_gpu_modified = false;
+			gpu.SendCommandSync([&] {
+				still_gpu_modified = renderer.GetBufferCache().IsRegionGpuModified(gpu_addr, 4u);
+			});
+			if (!still_gpu_modified) {
+				failure = "clean IT_SET_PREDICATION buffer on GPU-modified page triggered unnecessary readback";
+			} else if (FinishAndReadWord(renderer, result_addr4) != 0u) {
+				failure = "clean IT_SET_PREDICATION did not skip predicated packet when occlusion sum was zero";
+			} else if (FinishAndReadWord(renderer, result_addr1) != Pattern2) {
+				failure = "clean PM4 indirect buffer did not execute expected RELEASE_MEM";
+			} else if (FinishAndReadWord(renderer, gpu_addr) != Pattern1) {
+				failure = "neighboring GPU write on same page was corrupted";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_reseed;
+			AppendCsSetupAndDispatch(cmd_reseed, code_store1, gpu_addr, 4u);
+			gpu.Submit(cmd_reseed);
+			gpu.WaitForIdle();
+
+			bool page_mod2   = false;
+			bool pred2_dirty = true;
+			gpu.SendCommandSync([&] {
+				auto& buffers = renderer.GetBufferCache();
+				page_mod2   = buffers.IsRegionGpuModified(pred_addr2, sizeof(pred_init));
+				pred2_dirty = buffers.HasGpuDirtyBytes(pred_addr2, sizeof(pred_init));
+			});
+			if (!page_mod2 || pred2_dirty) {
+				failure = "setup did not leave pred_addr2 clean on a GPU-modified page";
+			} else {
+				std::binary_semaphore gate_entered {0};
+				std::binary_semaphore gate_release {0};
+				bool gate_released = false;
+				const ScopeExit release_gate {[&] {
+					if (!gate_released) {
+						gate_released = true;
+						gate_release.release();
+					}
+				}};
+				gpu.SendCommand([&] {
+					gate_entered.release();
+					gate_release.acquire();
+				});
+				if (!gate_entered.try_acquire_for(std::chrono::seconds(2))) {
+					failure = "execute thread did not enter gate for untracked decision-memory test";
+				} else {
+					std::vector<uint32_t> comp_pred;
+					AppendCsSetupAndDispatch(comp_pred, code_store3, pred_addr2 + 8u, 4u);
+					AppendReleaseMem32(comp_pred, sync_label, 1u);
+					gpu.SubmitCompute(0x20u, comp_pred);
+
+					std::vector<uint32_t> gfx_pred;
+					AppendWaitRegMem32Equal(gfx_pred, sync_label, 1u);
+					AppendSetPredicationOcclusion(gfx_pred, 1u, pred_addr2);
+					AppendWriteData32(gfx_pred, result_addr6, Pattern3, true);
+					AppendClearPredication(gfx_pred);
+					gpu.Submit(gfx_pred);
+
+					(void)WaitUntil([&] { return gpu.ExecutionWaiting(); }, 100);
+					gate_released = true;
+					gate_release.release();
+					gpu.WaitForIdle();
+
+					if (FinishAndReadWord(renderer, result_addr6) != Pattern3) {
+						failure = "ReadDecisionMemory read stale backing while an untracked compute write was unexecuted";
+					}
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_pred2_setup;
+			AppendCsSetupAndDispatch(cmd_pred2_setup, code_store3, pred_addr + 8u, 4u);
+			gpu.Submit(cmd_pred2_setup);
+			gpu.WaitForIdle();
+			std::vector<uint32_t> cmd_pred2;
+			AppendSetPredicationOcclusion(cmd_pred2, 1u, pred_addr);
+			AppendWriteData32(cmd_pred2, result_addr5, Pattern3, true);
+			AppendClearPredication(cmd_pred2);
+			gpu.Submit(cmd_pred2);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, result_addr5) != Pattern3) {
+				failure = "ReadDecisionMemory read stale backing for GPU-modified IT_SET_PREDICATION buffer";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd2;
+			AppendCsSetupAndDispatch(cmd2, code_store3, ib_addr2 + 20u, 16u);
+			AppendPfpSyncMe(cmd2);
+			cmd2.push_back(KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0));
+			cmd2.push_back(Low32(ib_addr2));
+			cmd2.push_back(High32(ib_addr2));
+			cmd2.push_back(static_cast<uint32_t>(ib2.size()));
+			gpu.Submit(cmd2);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, result_addr2) != Pattern3) {
+				failure = "ProcessPm4 read stale backing for GPU-modified PM4 packet bytes";
+			}
+		}
+
+		if (failure == nullptr) {
+			WriteBackingWord(cond_addr, 0u);
+			WriteBackingWord(result_addr3, 0u);
+			std::vector<uint32_t> cmd3_setup;
+			AppendCsSetupAndDispatch(cmd3_setup, code_store3, cond_addr, 16u);
+			gpu.Submit(cmd3_setup);
+			gpu.WaitForIdle();
+			std::vector<uint32_t> cmd3;
+			AppendCondExec32EqualZero(cmd3, cond_addr, 5u);
+			AppendWriteData32(cmd3, result_addr3, Pattern3, false);
+			gpu.Submit(cmd3);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, result_addr3) != Pattern3) {
+				failure = "CompareMemory read stale backing for GPU-modified IT_COND_EXEC word";
+			}
+		}
+	}
+	return failure;
+}
+
+const char* ProbeNoopEventsAndRedundantWritebacksSkipCallbacks(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 2 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for noop-event test");
+	const auto base       = reinterpret_cast<uint64_t>(guest);
+	const auto label_addr = base + Page;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 2 * Page); }};
+
+	const std::vector<uint8_t> zeros(2 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 2 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		const uint64_t emitted_before = gpu.EmittedOperations();
+		std::vector<uint32_t> cmd;
+		constexpr std::array<uint32_t, 4> NoopTypes {0x07u, 0x10u, 0x2cu, 0x2eu};
+		for (uint32_t i = 0; i < 32u; ++i) {
+			cmd.push_back(KYTY_PM4(2, EventWriteOpcode, 0));
+			cmd.push_back(NoopTypes[i % NoopTypes.size()]);
+		}
+		for (uint32_t i = 0; i < 16u; ++i) {
+			cmd.push_back(KYTY_PM4(8, ReleaseMemOpcode, 0));
+			cmd.push_back(1u << 21u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+			cmd.push_back(0u);
+		}
+		AppendReleaseMem32(cmd, label_addr, 1u);
+		AppendWaitRegMem32Equal(cmd, label_addr, 1u);
+		gpu.Submit(cmd);
+		gpu.WaitForIdle();
+		const uint64_t emitted_delta = gpu.EmittedOperations() - emitted_before;
+		if (emitted_delta > 6u) {
+			std::fprintf(stderr, "noop events and writebacks emitted=%llu expected<=6\n",
+			             static_cast<unsigned long long>(emitted_delta));
+			failure = "no-op EVENT_WRITE or redundant WriteBackImages emitted unnecessary callbacks";
+		} else if (FinishAndReadWord(renderer, label_addr) != 1u) {
+			failure = "RELEASE_MEM label did not write expected value after no-op events";
+		}
+
+		if (failure == nullptr) {
+			const uint64_t wakeup_label = label_addr + 0x100u;
+			Libs::LibKernel::Memory::WriteBacking(wakeup_label, zeros.data(), sizeof(uint32_t));
+			std::vector<uint32_t> wait_cmd;
+			AppendWaitRegMem32Equal(wait_cmd, wakeup_label, 0xCAFEBABEu);
+			AppendReleaseMem32(wait_cmd, wakeup_label + 0x40u, 0x12345678u);
+			gpu.Submit(wait_cmd);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			const uint32_t wake_value = 0xCAFEBABEu;
+			std::vector<uint32_t> wake_cmd;
+			AppendReleaseMem32(wake_cmd, wakeup_label, wake_value);
+			gpu.SubmitCompute(0x20u, wake_cmd);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, wakeup_label + 0x40u) != 0x12345678u) {
+				failure = "WAIT_REG_MEM did not wake and complete after NotifyLabelProgress";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> event_cmd;
+			event_cmd.push_back(KYTY_PM4(2, EventWriteOpcode, 0));
+			event_cmd.push_back(0x07u);
+			AppendReleaseMem32(event_cmd, label_addr + 0x200u, 0xDEADBEEFu);
+			AppendWaitRegMem32Equal(event_cmd, label_addr + 0x200u, 0xDEADBEEFu);
+			gpu.Submit(event_cmd);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, label_addr + 0x200u) != 0xDEADBEEFu) {
+				failure = "EVENT_WRITE(0x07) barrier path failed to complete subsequent label";
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -961,6 +1481,18 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeStaleCpuDirtyImageAllowsLabelCoalescing(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeDeferredWriteAroundGpuSiblingSkipsReadback(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeCleanPm4PacketOnGpuModifiedPageSkipsReadback(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeNoopEventsAndRedundantWritebacksSkipCallbacks(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}

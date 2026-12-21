@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <span>
 #include <cstdio>
 #include <memory>
@@ -23,10 +24,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-#if defined(ANYPS5_KYTY)
-#include <deque>
-#endif
 
 namespace Libs::Graphics {
 
@@ -68,8 +65,8 @@ public:
 	void               WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint64_t id);
 	void DeferOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
 	                    uint64_t size = UINT64_MAX);
-	void DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
-	                            uint64_t size = UINT64_MAX);
+	uint64_t DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
+	                                uint64_t size = UINT64_MAX);
 	enum class LabelProducer : uint8_t { ReleaseMem, WriteData, DmaData };
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address, uint64_t size,
 	                     uint64_t value, LabelProducer producer = LabelProducer::ReleaseMem,
@@ -97,6 +94,9 @@ public:
 	void DeferFlipCompletion(Common::UniqueFunction<void>&& complete);
 #endif
 	[[nodiscard]] bool HasPendingPriorityOperations();
+	[[nodiscard]] uint64_t PriorityNotifies() const noexcept {
+		return m_priority_notifies.load(std::memory_order_relaxed);
+	}
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
@@ -127,7 +127,7 @@ public:
 private:
 	friend struct VramBudgetTestAccess;
 	void QueueOperation(Common::UniqueFunction<void>&& operation);
-	void QueuePriorityOperation(Common::UniqueFunction<void>&& operation);
+	uint64_t QueuePriorityOperation(Common::UniqueFunction<void>&& operation);
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&& operation,
 	                                                 uint64_t address, uint64_t size,
 	                                                 std::optional<uint64_t> label = std::nullopt,
@@ -222,10 +222,13 @@ private:
 	std::condition_variable      m_operation_available;
 	std::condition_variable      m_priority_done;
 	uint32_t                     m_priority_waiters KYTY_GUARDED_BY(m_operation_mutex) = 0;
-	std::jthread                 m_priority_thread;
 	OperationState               m_operation_state KYTY_GUARDED_BY(m_operation_mutex) = OperationState::Open;
+	bool                         m_priority_sleeping KYTY_GUARDED_BY(m_operation_mutex) = false;
+	std::atomic<uint64_t>        m_priority_notifies {0};
 	uint64_t                     m_priority_active_tick KYTY_GUARDED_BY(m_operation_mutex) = 0;
 	std::atomic<uint64_t>        m_oldest_priority_tick {UINT64_MAX};
+	std::atomic<uint64_t>        m_priority_enqueued {0};
+	std::jthread                 m_priority_thread;
 	struct GuestWrite {
 		uint64_t tick  = 0;
 		uint64_t id    = 0;
@@ -239,7 +242,7 @@ private:
 	};
 	Common::AnnotatedMutex       m_guest_writes_mutex;
 	std::condition_variable      m_guest_writes_changed;
-	std::vector<GuestWrite>      m_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);
+	std::deque<GuestWrite>       m_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);
 	uint64_t                     m_next_guest_write KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
 	uint32_t                     m_guest_writes_waiters KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
 	std::atomic<size_t>          m_guest_write_count {0};

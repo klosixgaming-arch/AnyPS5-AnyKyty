@@ -1009,6 +1009,143 @@ const char* CheckGuestHostViewSharedSlabCoalescing(CommandScheduler& scheduler, 
 	return nullptr;
 }
 
+const char* CheckFormattedReadBufferUsesCacheWhenNoImageStarts(RenderContext& renderer, uint64_t address) {
+	namespace IR = ShaderRecompiler::IR;
+	auto& executor = renderer.GetRenderExecutor();
+	auto& cache    = renderer.GetBufferCache();
+	auto& textures = renderer.GetTextureCache();
+	if (!cache.NoImageStartsAt(address)) return "clean address unexpectedly reported a registered image";
+	ShaderModule module;
+	module.info.stage = ShaderType::Pixel;
+	module.info.info.buffers.push_back({.descriptor_index = 0, .read = true, .formatted = true});
+	module.info.bindings.descriptor_counts[static_cast<size_t>(IR::DescriptorBindingKind::Buffers)] = 1;
+	IR::ResourceSnapshot snapshot;
+	ShaderStageRuntime runtime {.module = &module, .resources = &snapshot};
+	PreparedBindings prepared;
+	prepared.runtime = &runtime;
+	prepared.buffer_sources.push_back({address, Page});
+	prepared.shader_data.resize(module.info.bindings.ShaderDataDwords());
+	const auto hits0 = executor.ReadOnlyBufferCacheHits();
+	executor.RebindBuffers(prepared);
+	const auto first_view = prepared.buffers.front();
+	executor.RebindBuffers(prepared);
+	const auto hits1 = executor.ReadOnlyBufferCacheHits();
+	if (prepared.buffers.front() != first_view) return "formatted read-only buffer returned inconsistent cached view";
+	if (hits1 <= hits0) return "formatted read-only buffer without image missed read-only cache";
+	TextureCache::ImageDesc desc {};
+	desc.info.data            = {address, Page};
+	desc.info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+	desc.info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+	desc.info.type            = Prospero::ImageType::kColor2D;
+	desc.info.extent          = vk::Extent3D {16u, 16u, 1u};
+	desc.info.resources       = {.levels = 1u, .layers = 1u};
+	desc.info.pitch           = 16u;
+	desc.info.bytes_per_block = 4u;
+	desc.info.tile_mode       = Prospero::TileMode::kLinear;
+	desc.info.UpdateSize();
+	desc.view_info.format     = vk::Format::eR8G8B8A8Unorm;
+	desc.view_info.type       = vk::ImageViewType::e2D;
+	desc.type                 = TextureCache::BindingType::Texture;
+	const auto image_id = textures.FindImage(desc);
+	if (!image_id) return "failed to register overlapping image for formatted buffer test";
+	if (cache.NoImageStartsAt(address)) return "NoImageStartsAt ignored registered overlapping image";
+	const auto hits2 = executor.ReadOnlyBufferCacheHits();
+	executor.RebindBuffers(prepared);
+	const auto hits3 = executor.ReadOnlyBufferCacheHits();
+	if (hits3 != hits2) return "formatted read-only buffer hit cache despite overlapping registered image";
+	const uint64_t clean_addr = address + Page;
+	if (!cache.NoImageStartsAt(clean_addr)) return "clean adjacent address unexpectedly reported an image";
+	prepared.buffer_sources[0] = {clean_addr, 2 * Page};
+	const auto hits4 = executor.ReadOnlyBufferCacheHits();
+	executor.RebindBuffers(prepared);
+	executor.RebindBuffers(prepared);
+	const auto hits5 = executor.ReadOnlyBufferCacheHits();
+	if (hits5 <= hits4) return "multi-page formatted read-only buffer without image missed cache";
+	return nullptr;
+}
+
+const char* CheckPriorityNotifyElisionAndCleanGuards(RenderContext& renderer, CommandScheduler& scheduler,
+                                                     BufferCache& buffers, TextureCache& textures,
+                                                     uint64_t address, uint64_t unrelated) {
+	if (textures.OverlapsSurfaceMeta(address, 64)) return "OverlapsSurfaceMeta reported hit on clean address";
+	if (textures.WriteBackTick(address, 64) != 0) return "WriteBackTick reported pending writeback on clean address";
+	if (buffers.HasGpuDirtyBytes(address, 64)) return "HasGpuDirtyBytes reported dirty bytes on clean page";
+
+	const uint64_t depth_addr = address;
+	const uint64_t meta_addr  = address + Page;
+	if (!renderer.MapMemory(depth_addr, 4 * Page)) {
+		return "could not map depth target memory for HTILE metadata test";
+	}
+	TextureCache::ImageDesc desc {};
+	desc.type                   = TextureCache::BindingType::DepthTarget;
+	desc.info.data              = {depth_addr, 0};
+	desc.info.pixel_format      = vk::Format::eD32Sfloat;
+	desc.info.guest_format      = Prospero::BufferFormat::k32Float;
+	desc.info.type              = Prospero::ImageType::kColor2D;
+	desc.info.extent            = vk::Extent3D {16u, 16u, 1u};
+	desc.info.resources         = {.levels = 1u, .layers = 1u};
+	desc.info.pitch             = 16u;
+	desc.info.bytes_per_block   = 4u;
+	desc.info.samples           = 1u;
+	desc.info.tile_mode         = Prospero::TileMode::kLinear;
+	desc.info.metadata.range    = {meta_addr, Page};
+	desc.info.metadata.kind     = ImageMetadataKind::Htile;
+	desc.info.UpdateSize();
+	desc.view_info.format       = vk::Format::eD32Sfloat;
+	desc.view_info.type         = vk::ImageViewType::e2D;
+	desc.view_info.aspect       = vk::ImageAspectFlagBits::eDepth;
+	desc.view_info.level_count  = 1u;
+	desc.view_info.layer_count  = 1u;
+	desc.view_info.usage        = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+	ImageId depth_id = textures.FindImage(desc);
+	if (!depth_id) {
+		renderer.UnmapMemory(depth_addr, 4 * Page);
+		return "failed to create depth target for HTILE metadata test";
+	}
+	(void)textures.FindDepthTarget(depth_id, desc, nullptr, {1.0f, 0});
+	if (!textures.OverlapsSurfaceMeta(meta_addr, 64)) {
+		scheduler.Finish();
+		renderer.UnmapMemory(depth_addr, 4 * Page);
+		return "OverlapsSurfaceMeta missed registered HTILE range";
+	}
+	if (textures.OverlapsSurfaceMeta(unrelated, 64)) {
+		scheduler.Finish();
+		renderer.UnmapMemory(depth_addr, 4 * Page);
+		return "OverlapsSurfaceMeta falsely matched unrelated page";
+	}
+	desc.info.metadata.range = {meta_addr, 2 * Page};
+	(void)textures.FindDepthTarget(depth_id, desc, nullptr, {1.0f, 0});
+	if (!textures.OverlapsSurfaceMeta(meta_addr + Page, 64)) {
+		scheduler.Finish();
+		renderer.UnmapMemory(depth_addr, 4 * Page);
+		return "OverlapsSurfaceMeta missed expanded HTILE tail";
+	}
+	scheduler.Finish();
+	renderer.UnmapMemory(depth_addr, 4 * Page);
+	if (textures.OverlapsSurfaceMeta(meta_addr, 64)) {
+		return "OverlapsSurfaceMeta stayed true after unmap";
+	}
+
+	const auto notifies0 = scheduler.PriorityNotifies();
+	constexpr size_t Burst = 64;
+	std::vector<size_t> order;
+	order.reserve(Burst);
+	for (size_t i = 0; i < Burst; ++i) {
+		scheduler.DeferPriorityOperation([&order, i] { order.push_back(i); }, address, 4);
+	}
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Flush();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	const auto notifies_delta = scheduler.PriorityNotifies() - notifies0;
+	if (order.size() != Burst) return "not all burst priority operations ran";
+	for (size_t i = 0; i < Burst; ++i) {
+		if (order[i] != i) return "burst priority operations ran out of FIFO order";
+	}
+	if (notifies_delta >= 16) return "QueuePriorityOperation notified sleeping thread too many times during burst";
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1087,6 +1224,21 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 			failures += Report(CheckWaitLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, label_pages + Page));
 			renderer.UnmapMemory(label_pages, 2 * Page);
 		}
+	}
+	if (failures == 0) {
+		const auto fmt_page = BlockAt(address, 2) + 9 * Page;
+		if (!renderer.MapMemory(fmt_page, 3 * Page)) {
+			failures += Report("could not register formatted-buffer pages in renderer");
+		} else {
+			failures += Report(CheckFormattedReadBufferUsesCacheWhenNoImageStarts(renderer, fmt_page));
+			scheduler.Finish();
+			renderer.UnmapMemory(fmt_page, 3 * Page);
+		}
+	}
+	if (failures == 0) {
+		failures += Report(CheckPriorityNotifyElisionAndCleanGuards(
+		    renderer, scheduler, buffers, renderer.GetTextureCache(),
+		    BlockAt(address, 2) + 12 * Page, BlockAt(address, 2) + 20 * Page));
 	}
 	if (failures == 0) {
 		failures += Report(CheckGuestHostViewSharedSlabCoalescing(scheduler, buffers));

@@ -399,6 +399,7 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 			}
 			if (reserve_inflight != nullptr && !copies.empty()) {
 				m_inflight_readbacks.push_back(*reserve_inflight);
+				m_has_inflight_readbacks.store(true, std::memory_order_release);
 			}
 		}
 		for (const auto& [address, bytes]: ranges) {
@@ -664,6 +665,7 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 		m_scheduler.WaitPriorityOperations(inflight);
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		std::erase_if(m_inflight_readbacks, [inflight](const InFlightReadback& readback) { return readback.tick <= inflight; });
+		m_has_inflight_readbacks.store(!m_inflight_readbacks.empty(), std::memory_order_release);
 	}
 	for (const auto& [begin, stop]: {std::pair {first, vaddr}, std::pair {end, last}}) {
 		bool intersects = false;
@@ -841,6 +843,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			std::erase_if(m_inflight_readbacks, [inflight](const InFlightReadback& readback) {
 				return readback.tick <= inflight;
 			});
+			m_has_inflight_readbacks.store(!m_inflight_readbacks.empty(), std::memory_order_release);
 		}
 		const bool downloaded = DownloadMemory<false>(read.begin, read.size, trace);
 		{
@@ -1882,6 +1885,7 @@ void BufferCache::ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_
                                   uint64_t pages_end, uint64_t tick, bool is_write) {
 	std::erase_if(m_inflight_readbacks,
 	              [tick](const InFlightReadback& readback) { return readback.tick <= tick; });
+	m_has_inflight_readbacks.store(!m_inflight_readbacks.empty(), std::memory_order_release);
 	if (InFlightReadbackTick(pages_begin, pages_end) == 0 &&
 	    !m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
 		if (is_write) {
@@ -1937,6 +1941,7 @@ void BufferCache::CompleteReadbackQueueRelease(uint64_t vaddr, uint64_t size, ui
 		                              });
 		if (own != m_inflight_readbacks.end()) {
 			m_inflight_readbacks.erase(own);
+			m_has_inflight_readbacks.store(!m_inflight_readbacks.empty(), std::memory_order_release);
 		}
 		ReleaseReadback(vaddr, size, pages_begin, pages_end, 0, is_write);
 		if (!followers.empty()) {
@@ -1951,6 +1956,7 @@ void BufferCache::CompleteReadbackQueueRelease(uint64_t vaddr, uint64_t size, ui
 				       readback.end - readback.begin == TRACKER_PAGE_SIZE &&
 				       std::binary_search(pages.begin(), pages.end(), readback.begin);
 			});
+			m_has_inflight_readbacks.store(!m_inflight_readbacks.empty(), std::memory_order_release);
 			CompleteFollowerPages(followers);
 		}
 	}
@@ -2304,6 +2310,7 @@ bool BufferCache::SettleInFlightReadbacks(uint64_t vaddr, uint64_t size) {
 	std::erase_if(m_inflight_readbacks, [tick](const InFlightReadback& readback) {
 		return !readback.publication && readback.tick <= tick;
 	});
+	m_has_inflight_readbacks.store(!m_inflight_readbacks.empty(), std::memory_order_release);
 	return true;
 }
 
@@ -3191,16 +3198,20 @@ void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
 	if (m_resources != nullptr && bytes != 0 && m_resources->HasReplayedWrites()) {
 		m_resources->ApplyReplayedWrites(address, bytes);
 	}
-	MaterializePendingLabels(address, bytes);
+	if (MaterializePendingLabels(address, bytes) && m_resources != nullptr && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(address, bytes);
+	}
 }
 
-void BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
-	if (m_wait_labels.empty() || bytes == 0) return;
+bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
+	if (m_wait_labels.empty() || bytes == 0) return false;
 	const auto end = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
 	const auto begin = Common::AlignDown(address, sizeof(uint32_t));
+	bool       any   = false;
 	for (;;) {
 		const auto it = m_wait_labels.lower_bound(begin);
-		if (it == m_wait_labels.end() || it->first >= end) return;
+		if (it == m_wait_labels.end() || it->first >= end) return any;
+		any = true;
 		const auto word_address = it->first;
 		m_wait_labels.erase(it);
 		if (const auto label = m_scheduler.FindPendingLabel(word_address, sizeof(uint32_t))) {
@@ -4315,7 +4326,52 @@ bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	return HasTrackedGpuDirtyBytes(vaddr, size);
 }
 
+void BufferCache::CollectNonGpuDirtySubranges(uint64_t vaddr, uint64_t size,
+                                              std::vector<std::pair<uint64_t, uint64_t>>& out) {
+	if (size == 0) {
+		return;
+	}
+	const auto end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	std::vector<std::pair<uint64_t, uint64_t>> blocked;
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		m_gpu_modified_ranges.ForEachInRange(vaddr, end - vaddr, [&](uint64_t start, uint64_t finish) {
+			const auto lo = std::max(vaddr, start);
+			const auto hi = std::min(end, finish);
+			if (lo < hi) {
+				blocked.emplace_back(lo, hi);
+			}
+		});
+		for (const auto& readback: m_inflight_readbacks) {
+			const auto lo = std::max(vaddr, readback.begin);
+			const auto hi = std::min(end, readback.end);
+			if (lo < hi) {
+				blocked.emplace_back(lo, hi);
+			}
+		}
+	}
+	if (blocked.empty()) {
+		out.emplace_back(vaddr, end - vaddr);
+		return;
+	}
+	std::sort(blocked.begin(), blocked.end());
+	uint64_t cursor = vaddr;
+	for (const auto& [lo, hi]: blocked) {
+		if (lo > cursor) {
+			out.emplace_back(cursor, lo - cursor);
+		}
+		cursor = std::max(cursor, hi);
+	}
+	if (cursor < end) {
+		out.emplace_back(cursor, end - cursor);
+	}
+}
+
 bool BufferCache::HasTrackedGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
+	if (!m_has_inflight_readbacks.load(std::memory_order_acquire) &&
+	    !MayBeGpuModified(vaddr, size) && NoGpuBytesNow(vaddr, size)) {
+		return false;
+	}
 	constexpr uint64_t PageSize = 4096;
 	const auto         page     = vaddr / PageSize;
 	std::lock_guard readback_lock(m_readback_state_mutex);

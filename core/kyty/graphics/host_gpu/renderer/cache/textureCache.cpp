@@ -1408,11 +1408,15 @@ void TextureCache::DeleteImage(ImageId id) {
 		}
 	}
 	m_download_images.erase(id);
+	if (m_download_images.empty()) {
+		m_has_download_images.store(false, std::memory_order_release);
+	}
 	image.pending_htile_clear.store(false, std::memory_order_release);
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
 		const auto metadata = m_surface_metas.find(image.info.metadata.range.address);
 		if (metadata != m_surface_metas.end() && metadata->second.owner == id) {
 			m_surface_metas.erase(metadata);
+			UpdateSurfaceMetaBoundsLocked();
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
@@ -1781,6 +1785,7 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 			return;
 		}
 		m_download_images.insert(id);
+		m_has_download_images.store(true, std::memory_order_release);
 		return;
 	}
 	if (image.depth_id || info.data.Empty() || !CanDownload(image)) {
@@ -1789,6 +1794,7 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	if (info.data.size < LazyReadbackBytes &&
 	    m_readback_consumers.contains(ReadbackConsumerKey(info))) {
 		m_download_images.insert(id);
+		m_has_download_images.store(true, std::memory_order_release);
 		return;
 	}
 	ArmLazyReadback(image);
@@ -2337,6 +2343,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, const Imag
 			cached.pending_htile_clear.store(false, std::memory_order_release);
 			meta->second.owner = replacement_id;
 			SyncPendingHtileClear(replacement, meta->second);
+			UpdateSurfaceMetaBoundsLocked();
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
@@ -2930,6 +2937,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					                                   : std::nullopt;
 				}
 				image.ContentChanged();
+			}
+			if (erased || (meta_changed && !m_surface_metas.empty())) {
+				UpdateSurfaceMetaBoundsLocked();
 			}
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -3857,6 +3867,9 @@ void TextureCache::ParkImage(ImageId id) {
 	ReleaseDepthCopies(id);
 	ReleaseDepthFeedbackCopy(id);
 	m_download_images.erase(id);
+	if (m_download_images.empty()) {
+		m_has_download_images.store(false, std::memory_order_release);
+	}
 	image.pending_htile_clear.store(false, std::memory_order_release);
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
 		const auto meta = m_surface_metas.find(image.info.metadata.range.address);
@@ -3865,6 +3878,7 @@ void TextureCache::ParkImage(ImageId id) {
 				owner->pending_htile_clear.store(false, std::memory_order_release);
 			}
 			m_surface_metas.erase(meta);
+			UpdateSurfaceMetaBoundsLocked();
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
@@ -4808,7 +4822,8 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 		                             desc.info.resources.layers};
 	}
 	image.info.stencil = desc.info.stencil;
-	if (image.info.metadata != desc.info.metadata) {
+	const bool metadata_changed = image.info.metadata != desc.info.metadata;
+	if (metadata_changed) {
 		image.info.metadata = desc.info.metadata;
 		image.color_metadata_base.reset();
 		if (const auto mapped = MapColorMetadataSubresource(image.info, desc.info)) {
@@ -4840,10 +4855,14 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 		}
 		metadata->second.owner = id;
 		metadata->second.clear_value = clear;
+		UpdateSurfaceMetaBoundsLocked();
 		SyncPendingHtileClear(image, metadata->second);
 		m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 	} else {
 		image.pending_htile_clear.store(false, std::memory_order_release);
+		if (metadata_changed && !m_surface_metas.empty()) {
+			UpdateSurfaceMetaBoundsLocked();
+		}
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -5574,6 +5593,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 			}
 		}
 		m_write_backs.push_back(write_back);
+		m_has_write_backs.store(true, std::memory_order_release);
 		std::erase_if(m_completion_writes, [&](const CompletionWrite& entry) {
 			const auto entry_size = entry.end - entry.begin;
 			return !MayHoldGpuModifiedImages(entry.begin, entry_size) &&
@@ -5632,13 +5652,14 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		    }
 		    Common::ScopedLock write_back_lock {m_write_back_mutex};
 		    std::erase(m_write_backs, write_back);
+		    m_has_write_backs.store(!m_write_backs.empty(), std::memory_order_release);
 	    },
 	    range.address, range.size);
 	return true;
 }
 
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
-	if (!m_readback_storage_images) {
+	if (!m_readback_storage_images || !m_has_write_backs.load(std::memory_order_acquire)) {
 		return 0;
 	}
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -5855,6 +5876,25 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool inc
 	return modified;
 }
 
+bool TextureCache::IsRegionGpuModifiedAllowLocked(uint64_t address, uint64_t size,
+                                                  bool include_depth_aliases) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size)) {
+		return false;
+	}
+	const bool       held = m_lock.OwnedByCurrentThread();
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!held) {
+		lock.lock();
+	}
+	bool modified = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		const bool aliases_modified_depth = include_depth_aliases && image.depth_id && m_slot_images[image.depth_id].IsGpuModified();
+		modified = !image.IsDefinitelyCpuDirty() && (image.depth_id ? aliases_modified_depth : image.IsGpuModified());
+		return modified;
+	});
+	return modified;
+}
+
 std::optional<bool> TextureCache::TryIsRegionGpuModified(uint64_t address, uint64_t size,
                                                          bool include_depth_aliases) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size)) {
@@ -5894,8 +5934,7 @@ bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 }
 
 bool TextureCache::InvalidateFromCompletion(uint64_t address, uint64_t size) {
-	auto& gpu = m_scheduler.Context().GetGpu();
-	if (gpu.IsStopping()) {
+	if (!m_scheduler.Context().HasGpu() || m_scheduler.Context().GetGpu().IsStopping()) {
 		FlushLazyReadback(address, size, false);
 		Common::ScopedLock lock {m_lock};
 		return InvalidateLocked(address, size);
@@ -6393,8 +6432,76 @@ bool TextureCache::HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size) 
 	return active;
 }
 
+void TextureCache::UpdateSurfaceMetaBoundsLocked() {
+	if (m_surface_metas.empty()) {
+		m_surface_meta_begin.store(UINT64_MAX, std::memory_order_relaxed);
+		m_surface_meta_end.store(0, std::memory_order_relaxed);
+		for (auto& word: m_surface_meta_granules) {
+			word.store(0, std::memory_order_relaxed);
+		}
+		m_surface_meta_count.store(0, std::memory_order_release);
+		return;
+	}
+	uint64_t min_begin = UINT64_MAX;
+	uint64_t max_end   = 0;
+	std::array<uint64_t, 64> words {};
+	bool conservative = false;
+	for (const auto& [addr, info]: m_surface_metas) {
+		min_begin = std::min(min_begin, addr);
+		const auto* owner = m_slot_images.try_get(info.owner);
+		if (owner == nullptr || owner->info.metadata.range.address != addr ||
+		    owner->info.metadata.range.size == 0) {
+			conservative = true;
+			break;
+		}
+		const uint64_t end = owner->info.metadata.range.End();
+		max_end = std::max(max_end, end);
+		const auto first = addr >> PendingMetaGranuleBits;
+		const auto last  = (end - 1) >> PendingMetaGranuleBits;
+		if (last - first >= 4096u) {
+			conservative = true;
+			break;
+		}
+		for (auto granule = first; granule <= last; ++granule) {
+			const auto bit = granule & 4095u;
+			words[bit >> 6u] |= uint64_t {1} << (bit & 63u);
+		}
+	}
+	if (conservative) {
+		max_end = UINT64_MAX;
+		words.fill(~uint64_t {0});
+	}
+	for (size_t i = 0; i < words.size(); ++i) {
+		m_surface_meta_granules[i].store(words[i], std::memory_order_relaxed);
+	}
+	m_surface_meta_begin.store(min_begin, std::memory_order_relaxed);
+	m_surface_meta_end.store(max_end, std::memory_order_relaxed);
+	m_surface_meta_count.store(m_surface_metas.size(), std::memory_order_release);
+}
+
+bool TextureCache::MaybeSurfaceMeta(uint64_t address, uint64_t end) const {
+	const auto first = address >> PendingMetaGranuleBits;
+	const auto last  = (end - 1) >> PendingMetaGranuleBits;
+	if (last - first >= 64u) {
+		return true;
+	}
+	for (auto granule = first; granule <= last; ++granule) {
+		const auto bit = granule & 4095u;
+		if (((m_surface_meta_granules[bit >> 6u].load(std::memory_order_relaxed) >> (bit & 63u)) & 1u) != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool TextureCache::OverlapsSurfaceMeta(uint64_t address, uint64_t size) {
-	if (size == 0) {
+	if (size == 0 || m_surface_meta_count.load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	const uint64_t end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	if (end <= m_surface_meta_begin.load(std::memory_order_relaxed) ||
+	    address >= m_surface_meta_end.load(std::memory_order_relaxed) ||
+	    !MaybeSurfaceMeta(address, end)) {
 		return false;
 	}
 	Common::ScopedLock lock {m_lock};
@@ -6431,7 +6538,11 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 			owner->pending_htile_clear.store(false, std::memory_order_release);
 		}
 	}
+	const bool erased_metas = meta_first != meta_last;
 	m_surface_metas.erase(meta_first, meta_last);
+	if (erased_metas) {
+		UpdateSurfaceMetaBoundsLocked();
+	}
 	DisarmDccMetadataWatch(address, size, true);
 	DropPendingMetaClears(address, size);
 	m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -6666,6 +6777,9 @@ bool TextureCache::WriteBackImages() {
 }
 
 bool TextureCache::DownloadQueuedImages() {
+	if (!m_has_download_images.load(std::memory_order_acquire)) {
+		return false;
+	}
 	Common::ScopedLock lock {m_lock};
 	bool             downloaded = false;
 	for (const auto id: m_download_images) {
@@ -6674,6 +6788,7 @@ bool TextureCache::DownloadQueuedImages() {
 		}
 	}
 	m_download_images.clear();
+	m_has_download_images.store(false, std::memory_order_release);
 	return downloaded;
 }
 
