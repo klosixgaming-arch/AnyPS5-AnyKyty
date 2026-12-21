@@ -113,8 +113,8 @@ constexpr std::array<std::uint32_t, 9> PixelWords{
     0xc80e0402, 0x100606f0, 0x7e0402ff, 0x3e800000, 0x7e0802f2, 0x7e0a0280, 0xf800180f, 0x05040302, 0xbf810000,
 };
 
-constexpr std::array<std::uint8_t, 4> LeftTexel{255, 0, 137, 0};
-constexpr std::array<std::uint8_t, 4> RightTexel{255, 188, 137, 0};
+constexpr std::array<std::uint8_t, 4> LeftTexel{255, 0, 137, 255};
+constexpr std::array<std::uint8_t, 4> RightTexel{255, 188, 137, 255};
 static_assert(LeftTexel != RightTexel);
 
 std::uint32_t low(std::uint64_t address) {
