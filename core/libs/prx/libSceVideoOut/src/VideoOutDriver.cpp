@@ -980,7 +980,11 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             }
             ModalDialogSetPresenter_nid_postfix(window.Handle() != nullptr);
             pollHostHdr();
-            OnMainThread([&] { mouseInput->UpdateCapture(!padInput->MouseModeEnabled()); });
+            OnMainThread([&] {
+                const auto handle = window.Handle();
+                const bool windowFocused = handle != nullptr && (SDL_GetWindowFlags(handle) & SDL_WINDOW_INPUT_FOCUS) != 0;
+                mouseInput->UpdateCapture(!padInput->MouseModeEnabled(), windowFocused);
+            });
             {
                 std::lock_guard lock(flipQueue->mutex);
                 if (!flipQueue->requests.empty()) {
