@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -457,6 +458,112 @@ void LockFree4kGates(Fixture& fixture) {
 	      "unmapping disarms lazy readback, clears GPU-modified pages, and empties vacated 4 MiB registered leaf");
 }
 
+IR::DescriptorValue SmallTiledValue(uint64_t address) {
+	IR::DescriptorValue value {.dword_count = 8u};
+	constexpr uint32_t  extent = 63u;
+	value.dwords[0]            = static_cast<uint32_t>(address >> 8u);
+	value.dwords[1]            = static_cast<uint32_t>((address >> 40u) & 0xffu) |
+	                  (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) | ((extent & 3u) << 30u);
+	value.dwords[2] = ((extent >> 2u) & 0xfffu) | (extent << 14u);
+	value.dwords[3] = 0xfacu | (static_cast<uint32_t>(Prospero::TileMode::kStandard64KB) << 20u) |
+	                  (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
+	value.dwords[4] = 0u;
+	value.dwords[5] = 0u;
+	return value;
+}
+
+void BatchesUpdateImagesAndDefersHostBarriers(Fixture& fixture) {
+	constexpr size_t   Count  = 8u;
+	constexpr uint64_t Stride = 0x20000u;
+	const auto         region = fixture.Region();
+	auto&              textures = fixture.renderer.GetTextureCache();
+	auto&              scheduler = fixture.renderer.GetCommandScheduler();
+	auto&              executor  = fixture.renderer.GetRenderExecutor();
+
+	std::array<uint64_t, Count> addrs {};
+	std::array<ImageId, Count>  ids {};
+	std::vector<uint16_t>       words(Stride / sizeof(uint16_t));
+	for (size_t i = 0; i < Count; ++i) {
+		addrs[i] = region + i * Stride;
+		for (size_t w = 0; w < words.size(); ++w) {
+			words[w] = static_cast<uint16_t>(0x1000u + i * 0x101u + w * 5u);
+		}
+		Libs::LibKernel::Memory::WriteBacking(addrs[i], words.data(), Stride);
+		(void)fixture.renderer.InvalidateMemory(addrs[i], Stride);
+		ids[i] = executor.ResolveTexture(Sampled(), SmallTiledValue(addrs[i])).image_id;
+		Check(static_cast<bool>(ids[i]), "batched update test texture " + std::to_string(i) + " binds");
+	}
+	const uint64_t ref_addr = region + Count * Stride;
+	for (size_t w = 0; w < words.size(); ++w) {
+		words[w] = static_cast<uint16_t>(0x5500u + w * 5u);
+	}
+	Libs::LibKernel::Memory::WriteBacking(ref_addr, words.data(), Stride);
+	(void)fixture.renderer.InvalidateMemory(ref_addr, Stride);
+	const ImageId ref_id = executor.ResolveTexture(Sampled(), SmallTiledValue(ref_addr)).image_id;
+	Check(static_cast<bool>(ref_id), "reference single-update texture binds");
+	if (!ref_id) return;
+
+	for (size_t i = 0; i < Count; ++i) {
+		if (!ids[i]) return;
+		textures.UpdateImage(ids[i]);
+	}
+	textures.UpdateImage(ref_id);
+
+	for (size_t i = 0; i < Count; ++i) {
+		for (size_t w = 0; w < words.size(); ++w) {
+			words[w] = static_cast<uint16_t>(0x7000u + i * 0x101u + w * 11u);
+		}
+		Libs::LibKernel::Memory::WriteBacking(addrs[i], words.data(), Stride);
+		(void)fixture.renderer.InvalidateMemory(addrs[i], Stride);
+	}
+	for (size_t w = 0; w < words.size(); ++w) {
+		words[w] = static_cast<uint16_t>(0x7000u + 3u * 0x101u + w * 11u);
+	}
+	Libs::LibKernel::Memory::WriteBacking(ref_addr, words.data(), Stride);
+	(void)fixture.renderer.InvalidateMemory(ref_addr, Stride);
+
+	std::vector<ImageId> request(ids.begin(), ids.end());
+	request.push_back(ids[0]);
+	request.push_back(ids[3]);
+	const uint64_t before_barriers = CommandRecorder::RecordedBarriers();
+	textures.UpdateImages(request, true);
+	const uint64_t batched_barriers = CommandRecorder::RecordedBarriers() - before_barriers;
+	Check(batched_barriers > 0u && batched_barriers <= 6u,
+	      "UpdateImages batches 8 dirty tiled images into <= 6 barriers (got " +
+	          std::to_string(batched_barriers) + ")");
+
+	textures.UpdateImage(ref_id);
+	const auto ref_texels    = fixture.Read(ref_id, 0);
+	const auto target_texels = fixture.Read(ids[3], 0);
+	Check(!ref_texels.empty() && target_texels == ref_texels,
+	      "UpdateImages uploads identical texels to single UpdateImage");
+	for (size_t i = 0; i < Count; ++i) {
+		Check(!textures.GetImage(ids[i]).IsCpuDirty(),
+		      "UpdateImages clears CPU-dirty state for image " + std::to_string(i));
+	}
+
+	Buffer host_a(fixture.graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, 64u);
+	Buffer host_b(fixture.graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, 64u);
+	auto&  cmd                 = scheduler.Current();
+	const uint64_t before_host = CommandRecorder::RecordedBarriers();
+	cmd.DeferHostReadBarrier(host_a.Handle(), vk::PipelineStageFlagBits::eTransfer,
+	                         vk::AccessFlagBits::eTransferWrite);
+	cmd.DeferHostReadBarrier(host_a.Handle(), vk::PipelineStageFlagBits::eComputeShader,
+	                         vk::AccessFlagBits::eShaderWrite);
+	cmd.DeferHostReadBarrier(host_b.Handle(), vk::PipelineStageFlagBits::eTransfer,
+	                         vk::AccessFlagBits::eTransferWrite);
+	Check(CommandRecorder::RecordedBarriers() == before_host,
+	      "DeferHostReadBarrier does not emit immediate pipeline barriers");
+	cmd.FlushDeferredHostReadBarriers();
+	const uint64_t after_flush = CommandRecorder::RecordedBarriers();
+	Check(after_flush == before_host + 1u,
+	      "FlushDeferredHostReadBarriers emits exactly one coalesced barrier (got " +
+	          std::to_string(after_flush - before_host) + ")");
+	cmd.FlushDeferredHostReadBarriers();
+	Check(CommandRecorder::RecordedBarriers() == after_flush,
+	      "second FlushDeferredHostReadBarriers is a no-op");
+}
+
 void StressLockFree4kGates(GraphicContext& graphics, uint64_t base, uint64_t bytes) {
 	RenderContext   stress(graphics);
 	stress.InitializeGpu(nullptr);
@@ -618,7 +725,7 @@ int Replay() {
 	}
 	if (!gpu.graphics.CreateAllocator()) return 1;
 	void*              guest = nullptr;
-	constexpr uint64_t bytes = 0x1000000u;
+	constexpr uint64_t bytes = 0x1400000u;
 	if (sceKernelMapFlexibleMemory(&guest, bytes, 3, 0) != 0 || guest == nullptr) {
 		Check(false, "map backing for the textures");
 		return 1;
@@ -635,6 +742,7 @@ int Replay() {
 		Trims(fixture, enabled);
 		TracksGpuModifiedImagePages(fixture);
 		LockFree4kGates(fixture);
+		BatchesUpdateImagesAndDefersHostBarriers(fixture);
 		if (enabled) {
 			ReusesCoarserCut(fixture);
 			CutsAtTheNearestMatchingLevel(fixture);

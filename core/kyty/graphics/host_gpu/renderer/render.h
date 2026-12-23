@@ -203,6 +203,9 @@ public:
 	[[nodiscard]] bool HasPendingShaderWrites() const noexcept {
 		return static_cast<bool>(m_pending_shader_writes);
 	}
+	void DeferHostReadBarrier(vk::Buffer buffer, vk::PipelineStageFlags src_stage,
+	                          vk::AccessFlags src_access) const;
+	void FlushDeferredHostReadBarriers() const;
 
 	[[nodiscard]] CommandRecorder Handle() const {
 		return m_stream != nullptr ? CommandRecorder(m_stream) : CommandRecorder(m_buffer);
@@ -233,9 +236,16 @@ private:
 	vk::CommandBuffer   m_buffer = nullptr;
 	CommandStream*      m_stream = nullptr;
 	bool                m_open   = false;
+	struct DeferredHostReadBarrier {
+		vk::Buffer             buffer = nullptr;
+		vk::PipelineStageFlags src_stage;
+		vk::AccessFlags        src_access;
+	};
+
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
 	mutable vk::PipelineStageFlags m_pending_shader_writes;
+	mutable std::vector<DeferredHostReadBarrier> m_deferred_host_read_barriers;
 	const HW::Context*    m_registers   = nullptr;
 	const HW::UserConfig* m_user_config = nullptr;
 	const HW::Shader*     m_shaders     = nullptr;

@@ -1052,11 +1052,14 @@ struct IndirectThreadPass {
 		vk::MemoryBarrier after {};
 		after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 		after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
-		                      vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eHostRead;
+		                      vk::AccessFlagBits::eUniformRead;
 		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 		                          vk::PipelineStageFlagBits::eDrawIndirect |
-		                              vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eHost,
+		                              vk::PipelineStageFlagBits::eComputeShader,
 		                          {}, 1, &after, 0, nullptr, 0, nullptr);
+		scheduler.Current().DeferHostReadBarrier(clamps->buffer.Handle(),
+		                                         vk::PipelineStageFlagBits::eComputeShader,
+		                                         vk::AccessFlagBits::eShaderWrite);
 		if (schedule_drain) {
 			scheduler.DeferHostOperation([clamps = clamps, tick] { clamps->FinishTick(tick); });
 		}
