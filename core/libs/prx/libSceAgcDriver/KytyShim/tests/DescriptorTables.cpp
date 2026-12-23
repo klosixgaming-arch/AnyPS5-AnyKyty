@@ -2000,6 +2000,14 @@ void CheckHeapDccAliasedAndNarrowScans(GraphicContext& graphics, uint64_t addres
 		Check(ImageHeapTestAccess::Resolves(heap) == steady_resolves_before,
 		      "dcc aliased stamp: stamped aliased entry skips resolves across steady dispatches");
 
+		const auto unrelated_page = base + 0x30000u;
+		buffers.InvalidateMemory(unrelated_page, 0x1000u);
+		Check(dispatch(), "dcc aliased stamp: unrelated same-region CPU write keeps aliased entry");
+		Check(ImageHeapTestAccess::DccChecks(heap) == steady_checks_before,
+		      "dcc aliased stamp: unrelated same-region CPU write does not invalidate stamp");
+		Check(ImageHeapTestAccess::Resolves(heap) == steady_resolves_before,
+		      "dcc aliased stamp: unrelated same-region CPU write does not re-resolve entry");
+
 		auto& alias_image = textures.GetImage(alias_binding.image_id);
 		alias_image.MarkGpuModified();
 		(void)alias_image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,

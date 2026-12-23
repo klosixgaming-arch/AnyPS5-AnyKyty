@@ -321,6 +321,12 @@ public:
 	[[nodiscard]] bool ForEachGpuWriteSince(uint64_t epoch, Fn&& fn) const noexcept {
 		return m_gpu_write_epochs.ForEachWriteSince(epoch, std::forward<Fn>(fn));
 	}
+	[[nodiscard]] uint64_t RegionCpuDirtyEpoch(uint64_t index) const {
+		return m_memory_tracker.RegionCpuDirtyEpoch(index);
+	}
+	[[nodiscard]] uint64_t RangeCpuDirtyEpoch(uint64_t vaddr, uint64_t size) const noexcept {
+		return m_memory_tracker.RangeCpuDirtyEpoch(vaddr, size);
+	}
 	[[nodiscard]] uint64_t CpuDirtyEpoch(uint64_t vaddr, uint64_t size) const {
 		uint64_t epoch = 0;
 		for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size;
