@@ -3368,6 +3368,41 @@ bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t siz
 	return true;
 }
 
+bool BufferCache::PrepareGpuOrderedWrite(uint64_t address, uint64_t size) {
+	if (size == 0 || !GuestRange {address, size}.Valid() || m_storage == nullptr ||
+	    m_guest_mirror == nullptr || !m_guest_mirror->Holds(address, size)) {
+		return false;
+	}
+	std::vector<ReadbackPublication::Ticket> publications;
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		if (!m_inflight_readbacks.empty() &&
+		    FindInFlightReadback(address, address + size, publications) != 0) {
+			return false;
+		}
+	}
+	if (!publications.empty()) {
+		for (const auto& publication: publications) {
+			publication->gpu_copied.wait(false, std::memory_order_acquire);
+		}
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		for (const auto& publication: publications) {
+			publication->superseded.store(true, std::memory_order_release);
+		}
+	}
+	return true;
+}
+
+bool BufferCache::WriteGpuData(uint64_t address, const void* data, uint64_t size) {
+	if (data == nullptr || size == 0 || (address & 3u) != 0 || (size & 3u) != 0 ||
+	    !PrepareGpuOrderedWrite(address, size)) {
+		return false;
+	}
+	m_gpu_write_epochs.NoteWrite(address, size);
+	WriteStreamLabel(address, data, size);
+	return true;
+}
+
 void BufferCache::CompleteGpuLabel(const GpuLabelToken& token) {
 	if (token.seq == 0 || token.size == 0 || m_resources == nullptr) {
 		return;

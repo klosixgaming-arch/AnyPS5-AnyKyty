@@ -231,6 +231,8 @@ public:
 	};
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing = true);
 	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size, GpuLabelToken* token = nullptr);
+	[[nodiscard]] bool PrepareGpuOrderedWrite(uint64_t address, uint64_t size);
+	[[nodiscard]] bool WriteGpuData(uint64_t address, const void* data, uint64_t size);
 	void               CompleteGpuLabel(const GpuLabelToken& token);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);
