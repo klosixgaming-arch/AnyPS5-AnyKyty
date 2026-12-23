@@ -2368,9 +2368,13 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	const bool overlaps      = src_is_mem && dst_is_mem &&
 	                           src_address_or_offset_or_immediate < dst_address_or_offset + num_bytes &&
 	                           dst_address_or_offset < src_address_or_offset_or_immediate + num_bytes;
-	const bool can_order_on_gpu =
-	    (!dst_is_mem || GuestRange {dst_address_or_offset, num_bytes}.Valid()) &&
-	    (!src_is_mem || GuestRange {src_address_or_offset_or_immediate, num_bytes}.Valid()) &&
+	const auto* mirror          = m_renderer.GetBufferCache().GetGuestMirror();
+	const bool  can_order_on_gpu =
+	    mirror != nullptr &&
+	    (!dst_is_mem || (GuestRange {dst_address_or_offset, num_bytes}.Valid() &&
+	                     mirror->Holds(dst_address_or_offset, num_bytes))) &&
+	    (!src_is_mem || (GuestRange {src_address_or_offset_or_immediate, num_bytes}.Valid() &&
+	                     mirror->Holds(src_address_or_offset_or_immediate, num_bytes))) &&
 	    !overlaps;
 	const bool force_gpu = has_label_dep && can_order_on_gpu;
 	if (!force_gpu && !WaitForLabelOnCpu()) return;
