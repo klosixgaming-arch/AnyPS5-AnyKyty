@@ -1161,13 +1161,17 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 				if (candidate->Size() != m_list_stream_bytes) continue;
 				allocation = candidate->Map(list_bytes, 16, false);
 				if (allocation.first != nullptr) {
+					auto chosen = std::move(candidate);
+					m_list_stream_pool.erase(m_list_stream_pool.begin() + static_cast<std::ptrdiff_t>(i));
 					if (has_active_stream) {
 						m_retired_list_streams.push_back(std::move(m_list_stream));
-						m_list_stream = std::move(candidate);
-						m_list_stream_pool.erase(m_list_stream_pool.begin() + static_cast<std::ptrdiff_t>(i));
+					} else if (m_list_stream->Size() == m_list_stream_bytes &&
+					           m_list_stream_pool.size() < m_list_stream_pool_limit) {
+						m_list_stream_pool.push_back(std::move(m_list_stream));
 					} else {
-						std::swap(m_list_stream, candidate);
+						m_retired_list_streams.push_back(std::move(m_list_stream));
 					}
+					m_list_stream            = std::move(chosen);
 					m_list_stream_has_active = false;
 					break;
 				}
@@ -1176,7 +1180,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		if (allocation.first == nullptr) {
 			const size_t total_streams =
 			    m_list_stream_pool.size() + m_retired_list_streams.size() + (m_list_stream ? 1u : 0u);
-			if (total_streams < MaxListStreamPool) {
+			if (total_streams < m_list_stream_pool_limit) {
 				if (has_active_stream) {
 					m_retired_list_streams.push_back(std::move(m_list_stream));
 				} else if (m_list_stream->Size() == m_list_stream_bytes) {
@@ -1204,6 +1208,19 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 				m_list_stream_has_active = false;
 				allocation               = m_list_stream->Map(list_bytes, 16, true);
 			} else {
+				for (auto it = m_list_stream_pool.begin(); it != m_list_stream_pool.end(); ++it) {
+					if ((*it)->Size() == m_list_stream_bytes) {
+						auto oldest = std::move(*it);
+						m_list_stream_pool.erase(it);
+						if (m_list_stream->Size() == m_list_stream_bytes) {
+							m_list_stream_pool.push_back(std::move(m_list_stream));
+						} else {
+							m_retired_list_streams.push_back(std::move(m_list_stream));
+						}
+						m_list_stream = std::move(oldest);
+						break;
+					}
+				}
 				allocation = m_list_stream->Map(list_bytes, 16, true);
 			}
 		}
@@ -1296,7 +1313,7 @@ void ImageHeap::RetireListStreams(CommandScheduler& scheduler) {
 	if (m_retired_list_streams.empty()) return;
 	std::vector<std::unique_ptr<StreamBuffer>> destroy;
 	for (auto& stream: m_retired_list_streams) {
-		if (stream && stream->Size() == m_list_stream_bytes && m_list_stream_pool.size() < MaxListStreamPool) {
+		if (stream && stream->Size() == m_list_stream_bytes && m_list_stream_pool.size() < m_list_stream_pool_limit) {
 			m_list_stream_pool.push_back(std::move(stream));
 		} else if (stream) {
 			destroy.push_back(std::move(stream));
