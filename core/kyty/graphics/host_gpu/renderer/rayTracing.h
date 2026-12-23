@@ -374,7 +374,7 @@ private:
 	void ProcessReadback(Readback& readback);
 
 	bool              m_enabled           = false;
-	bool              m_slots_initialized = false;
+	std::atomic<bool> m_slots_initialized {false};
 	bool              m_cleared           = false;
 
 	vk::DescriptorSetLayout m_walk_descriptor_layout = nullptr;

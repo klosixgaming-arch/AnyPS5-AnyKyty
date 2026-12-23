@@ -658,7 +658,7 @@ uint64_t RayTracing::UserPointer(const TlasSource& source, std::span<const uint3
 static_assert(ShaderRecompiler::IR::MaxRayQuerySources <= RayTracing::MaxContexts);
 
 void RayTracing::InvalidateContext(const CommandRecorder& command, uint32_t context) {
-	if (!m_enabled || !m_slots_initialized || context == 0 || context >= MaxContexts || m_context_table == nullptr) {
+	if (!m_enabled || !m_slots_initialized.load(std::memory_order_acquire) || context == 0 || context >= MaxContexts || m_context_table == nullptr) {
 		return;
 	}
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eAllCommands,
@@ -958,22 +958,25 @@ bool RayTracing::EnsureSlots() {
 	if (!m_enabled) {
 		return false;
 	}
+	if (m_slots_initialized.load(std::memory_order_acquire)) {
+		return true;
+	}
 	Common::LockGuard lock(m_mutex);
-	if (m_slots_initialized) {
+	if (m_slots_initialized.load(std::memory_order_relaxed)) {
 		return true;
 	}
 	CreatePipelines();
 	CreateBuffers();
 	CreateTlas(InstanceCapacity);
-	m_slots_initialized = true;
+	m_slots_initialized.store(true, std::memory_order_release);
 	return true;
 }
 
 void RayTracing::DestroySlots() {
-	if (!m_enabled || !m_slots_initialized) {
+	if (!m_enabled || !m_slots_initialized.load(std::memory_order_acquire)) {
 		return;
 	}
-	m_slots_initialized = false;
+	m_slots_initialized.store(false, std::memory_order_release);
 	auto device = m_graphics.device;
 	if (m_phase_queries != nullptr) {
 		device.destroyQueryPool(m_phase_queries);
@@ -1419,8 +1422,7 @@ void RayTracing::ReportAgain(uint64_t blas_va, uint32_t root, uint32_t table_ind
 }
 
 void RayTracing::PendingWalks(std::vector<uint64_t>& blases) {
-	if (!m_slots_initialized) {
-		blases.clear();
+	if (!m_slots_initialized.load(std::memory_order_acquire)) {
 		return;
 	}
 	Common::LockGuard lock(m_mutex);
@@ -1444,7 +1446,7 @@ void RayTracing::PendingWalks(std::vector<uint64_t>& blases) {
 }
 
 void RayTracing::AnnounceWalks(std::span<const uint64_t> blases) {
-	if (!m_enabled || !m_slots_initialized) {
+	if (!m_enabled || !m_slots_initialized.load(std::memory_order_acquire)) {
 		return;
 	}
 	m_announced_walks.assign(blases.begin(), blases.end());

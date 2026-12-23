@@ -35,7 +35,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas, uint64_t frame, uint64_t sh
 }
 
 void RayTracing::RunGarbageCollector() {
-	if (!m_enabled || !m_slots_initialized) {
+	if (!m_enabled || !m_slots_initialized.load(std::memory_order_acquire)) {
 		return;
 	}
 	Common::LockGuard lock(m_mutex);
