@@ -245,8 +245,9 @@ public:
 	void               MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys);
 	[[nodiscard]] bool IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const;
 	[[nodiscard]] StreamBuffer& GetTableUploadBuffer();
-	void               PrepareFaultBuffer(bool may_write = false);
-	void               PrepareBdaFaultBuffer(bool may_write);
+	void               PrepareHackMarksBuffer();
+	void               PrepareFaultBuffer(bool may_write = false, bool materialize_all_labels = true);
+	void               PrepareBdaFaultBuffer(bool may_write, bool materialize_all_labels = true);
 	void               ProcessFaultBuffer();
 	bool               ProcessHackMarks() { return m_fault_manager.ProcessHackMarkBuffer(); }
 	bool               ProcessUseBuffer(bool before_eviction = false);
@@ -383,6 +384,8 @@ public:
 	void NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick);
 	void DropWaitLabels(uint64_t address, uint64_t bytes);
 	void MaterializeWaitLabels(uint64_t address, uint64_t bytes);
+	void MaterializeWaitLabelsInSpans(std::span<const std::pair<uint64_t, uint64_t>> spans);
+	void MaterializeWaitLabelsInSet(const RangeSet& set);
 	void CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
 	                      Buffer& result);
 	[[nodiscard]] bool TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size);
@@ -505,7 +508,13 @@ private:
 	void FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size);
 	void WaitReadbackQueueCopies();
 	void DrainHostCopies();
+	struct StreamLabelRun {
+		uint64_t address     = 0;
+		size_t   word_offset = 0;
+		size_t   word_count  = 0;
+	};
 	void WriteStreamLabel(uint64_t address, const void* data, uint64_t size);
+	void WriteStreamLabels(std::span<const StreamLabelRun> runs, std::span<const uint32_t> words);
 	void WriteWaitLabel(uint64_t address, uint32_t value);
 	void InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size);
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {

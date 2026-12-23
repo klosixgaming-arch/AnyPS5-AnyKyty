@@ -1467,12 +1467,16 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		}
 	}
 	m_buffer_cache.SynchronizeBuffersInSpans(m_dma_spans);
+	m_buffer_cache.MaterializeWaitLabelsInSpans(m_dma_spans);
 	for (auto* table: m_dma_sets) {
 		if (table->synced_in == reach_layout) {
 			continue;
 		}
 		table->synced_in = reach_layout;
 		m_buffer_cache.SynchronizeBuffersInSet(table->ranges, table->regions);
+	}
+	for (auto* table: m_dma_sets) {
+		m_buffer_cache.MaterializeWaitLabelsInSet(table->ranges);
 	}
 	return true;
 }
@@ -1909,15 +1913,17 @@ void RenderContext::PrepareShaderBda(std::span<const ShaderStageRuntime* const> 
 		return true;
 	};
 	const bool bounded = !may_write || std::ranges::all_of(stages, track_writes);
-	PrepareBda(may_write, !synchronized, bounded ? BdaWriteTracking::ExplicitRanges : BdaWriteTracking::PageBitmap, cause);
+	PrepareBda(may_write, !synchronized, bounded ? BdaWriteTracking::ExplicitRanges : BdaWriteTracking::PageBitmap, cause,
+	           !synchronized);
 }
 
-void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking tracking, BdaFullSyncCause cause) {
+void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking tracking, BdaFullSyncCause cause,
+                               bool materialize_all_labels) {
 	[[maybe_unused]] static const bool logged = [] {
 		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
 		return true;
 	}();
-	m_buffer_cache.PrepareBdaFaultBuffer(may_write);
+	m_buffer_cache.PrepareBdaFaultBuffer(may_write, full_sync || materialize_all_labels);
 	if (may_write) {
 		m_buffer_cache.NoteDeviceAddressUse(tracking);
 		m_indirect_write_tables.TrackWriteBitmap();
@@ -1977,7 +1983,7 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 }
 
 void RenderContext::PrepareHackMarks() {
-	m_buffer_cache.PrepareFaultBuffer();
+	m_buffer_cache.PrepareHackMarksBuffer();
 	m_hack_marks_pending = true;
 }
 

@@ -182,7 +182,7 @@ public:
 	[[nodiscard]] bool SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* const> stages,
 	                                           BdaFullSyncCause* cause = nullptr);
 	void PrepareBda(bool may_write, bool full_sync = true, BdaWriteTracking tracking = BdaWriteTracking::Unknown,
-	                BdaFullSyncCause cause = {});
+	                BdaFullSyncCause cause = {}, bool materialize_all_labels = true);
 	void               PrepareHackMarks();
 	void PrepareShaderBda(std::span<const ShaderStageRuntime* const> stages, bool may_write);
 	void               ProcessIndirectWrites();

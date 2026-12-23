@@ -1780,6 +1780,83 @@ const char* ProbeHostRetryWakeupFast(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* ProbeHackMarksAndBatchedWaitLabels(GraphicContext& graphics) {
+	constexpr uint64_t MapSize = 0x10000u;
+	void*              guest   = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, MapSize, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map memory for hack marks and batched wait labels probe");
+	const auto      base = reinterpret_cast<uint64_t>(guest);
+	const ScopeExit unmap {[&] { (void)sceKernelMunmap(base, MapSize); }};
+	const std::array<uint64_t, 4> addrs {base + 0x100u, base + 0x200u, base + 0x300u, base + 0x400u};
+	const std::array<uint32_t, 4> vals {0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
+	const uint64_t                gate = base + 0x800u;
+	const std::array<uint32_t, 4> zeros {};
+	for (size_t i = 0; i < addrs.size(); ++i) {
+		Libs::LibKernel::Memory::WriteBacking(addrs[i], &zeros[i], sizeof(uint32_t));
+	}
+	Libs::LibKernel::Memory::WriteBacking(gate, &zeros[0], sizeof(uint32_t));
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu       = renderer.GetGpu();
+		auto& buffers   = renderer.GetBufferCache();
+		auto& scheduler = renderer.GetCommandScheduler();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			renderer.GetTextureCache().UnmapMemory(base, MapSize);
+			renderer.GetStrictWatch().UnmapMemory(base, MapSize);
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, base, MapSize);
+			renderer.ShutdownGpu();
+		}};
+
+		gpu.SendCommandSync([&] {
+			const auto tick = scheduler.CurrentTick();
+			for (size_t i = 0; i < addrs.size(); ++i) {
+				const auto vaddr = addrs[i];
+				const auto value = vals[i];
+				scheduler.DeferLabelWrite(
+				    [&renderer, vaddr, value] {
+					    renderer.WriteFromCompletion(reinterpret_cast<void*>(vaddr), &value, sizeof(value));
+				    },
+				    vaddr, sizeof(value), value, CommandScheduler::LabelProducer::WriteData, false);
+				buffers.NoteWaitLabel(vaddr, sizeof(value), tick);
+			}
+			renderer.PrepareHackMarks();
+			for (const auto vaddr: addrs) {
+				if (buffers.HasGpuDirtyBytes(vaddr, sizeof(uint32_t))) {
+					failure = "PrepareHackMarks materialized an unrelated deferred wait label";
+					break;
+				}
+			}
+			if (failure == nullptr) {
+				buffers.MaterializeWaitLabels(addrs[0], (addrs[3] - addrs[0]) + sizeof(uint32_t));
+				for (const auto vaddr: addrs) {
+					if (!buffers.HasGpuDirtyBytes(vaddr, sizeof(uint32_t))) {
+						failure = "batched MaterializeWaitLabels missed a deferred wait label";
+						break;
+					}
+				}
+			}
+			scheduler.Flush();
+			scheduler.Finish();
+			for (const auto vaddr: addrs) {
+				buffers.ReadMemory(vaddr, sizeof(uint32_t));
+			}
+		});
+		if (failure == nullptr) {
+			for (size_t i = 0; i < addrs.size(); ++i) {
+				if (ReadBackingWord(addrs[i], "could not read batched wait label backing") != vals[i]) {
+					failure = "batched MaterializeWaitLabels wrote the wrong value";
+					break;
+				}
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -1834,6 +1911,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeHostRetryWakeupFast(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeHackMarksAndBatchedWaitLabels(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}
