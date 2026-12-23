@@ -2621,7 +2621,7 @@ uint64_t ImageHeap::CpuEpochOf(const Discovery& last) {
 	return CpuEpochOfRanges(m_context.GetBufferCache(), last.data, last.metadata);
 }
 
-bool ImageHeap::HasSoleBackingCached(GuestRange range) {
+bool ImageHeap::HasSoleBackingCached(GuestRange range, bool allow_unmapped) {
 	if (range.Empty()) return true;
 	const auto epoch = LibKernel::Memory::BackingEpoch();
 	if (m_sole_backing_cache.size() != SoleBackingCacheSize) {
@@ -2635,14 +2635,26 @@ bool ImageHeap::HasSoleBackingCached(GuestRange range) {
 	                      (SoleBackingCacheSize - 1u);
 	auto&        cached = m_sole_backing_cache[slot];
 	if (cached.size == range.size && cached.address == range.address && cached.epoch == epoch) {
+		if (cached.state == 1u) return true;
+		if (allow_unmapped && cached.state == 2u) return true;
+	}
+	if (!allow_unmapped) {
+		if (LibKernel::Memory::SoleBackingStamp(range.address, range.size, nullptr) !=
+		    LibKernel::Memory::BackingShare::Sole) {
+			return false;
+		}
+		if (LibKernel::Memory::BackingEpoch() == epoch) {
+			cached = {range.address, range.size, epoch, 1u};
+		}
 		return true;
 	}
-	if (LibKernel::Memory::SoleBackingStamp(range.address, range.size, nullptr) !=
-	    LibKernel::Memory::BackingShare::Sole) {
+	if (!LibKernel::Memory::HasUnaliasedBacking(range.address, range.size)) {
 		return false;
 	}
-	if (LibKernel::Memory::BackingEpoch() == epoch) {
-		cached = {range.address, range.size, epoch};
+	if (LibKernel::Memory::BackingEpoch() == epoch &&
+	    (cached.epoch != epoch || cached.address != range.address || cached.size != range.size ||
+	     cached.state == 0u)) {
+		cached = {range.address, range.size, epoch, 2u};
 	}
 	return true;
 }
@@ -2736,8 +2748,8 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 			return {};
 		}
 		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
-			if (!HasSoleBackingCached(alias_meta[i]) || !HasSoleBackingCached(alias_stencil[i]) ||
-			    !HasSoleBackingCached(alias_data[i])) {
+			if (!HasSoleBackingCached(alias_meta[i], true) || !HasSoleBackingCached(alias_stencil[i], true) ||
+			    !HasSoleBackingCached(alias_data[i], true)) {
 				return {};
 			}
 		}

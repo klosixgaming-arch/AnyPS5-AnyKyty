@@ -225,6 +225,7 @@ bool                   IsBackingOrZeroReadable(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t GuestDiscardEpoch() noexcept;
 enum class BackingShare : uint8_t { Sole, Aliased, Private, Unmapped };
 [[nodiscard]] BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);
+[[nodiscard]] bool         HasUnaliasedBacking(uint64_t vaddr, uint64_t size);
 [[nodiscard]] BackingShare BackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);
 [[nodiscard]] BackingShare CollectBackingAliases(uint64_t vaddr, uint64_t size,
                                                  std::vector<std::pair<uint64_t, uint64_t>>& aliases,

@@ -204,6 +204,7 @@ void TestSoleBacking() {
     std::uint64_t head = 0;
     std::uint64_t stamp = 0;
     Require(Memory::SoleBackingStamp(address, bytes, &whole) == Memory::BackingShare::Sole);
+    Require(Memory::HasUnaliasedBacking(address, bytes));
     Require(Memory::BackingStamp(address, bytes, &stamp) == Memory::BackingShare::Sole && stamp == whole);
     Require(Memory::SoleBackingStamp(address, bytes, &stamp) == Memory::BackingShare::Sole && stamp == whole);
     Require(Memory::SoleBackingStamp(address, Page, &head) == Memory::BackingShare::Sole);
@@ -211,6 +212,7 @@ void TestSoleBacking() {
     void* alias = nullptr;
     Require(sceKernelMapDirectMemory(&alias, Page, CpuReadWrite | GpuReadWrite, 0, phys + static_cast<int64_t>(Page), 0) == 0 && alias != nullptr);
     Require(Memory::SoleBackingStamp(address, bytes, &stamp) == Memory::BackingShare::Aliased);
+    Require(!Memory::HasUnaliasedBacking(address, bytes));
     Require(Memory::SoleBackingStamp(Address(alias), Page, &stamp) == Memory::BackingShare::Aliased);
     std::uint64_t aliased_stamp = 0;
     Require(Memory::BackingStamp(address, bytes, &aliased_stamp) == Memory::BackingShare::Aliased);
@@ -218,6 +220,7 @@ void TestSoleBacking() {
     Require(Memory::SoleBackingStamp(address, Page, &stamp) == Memory::BackingShare::Sole && stamp == head);
     Require(sceKernelMunmap(Address(alias), Page) == 0);
     Require(Memory::SoleBackingStamp(Address(alias), Page, &stamp) == Memory::BackingShare::Unmapped);
+    Require(Memory::HasUnaliasedBacking(Address(alias), Page));
     Require(Memory::BackingStamp(Address(alias), Page, &stamp) == Memory::BackingShare::Unmapped);
     Require(Memory::SoleBackingStamp(address, bytes, &stamp) == Memory::BackingShare::Sole && stamp != whole);
     Require(Memory::BackingStamp(address, bytes, &stamp) == Memory::BackingShare::Sole && stamp != aliased_stamp);
@@ -245,10 +248,32 @@ void TestSoleBacking() {
     static_cast<std::uint8_t*>(second)[5] = 0x6b;
     Require(static_cast<const std::uint8_t*>(shared)[5] == 0x6b);
     Require(Memory::SoleBackingStamp(Address(shared), Page, &stamp) == Memory::BackingShare::Private);
+    Require(!Memory::HasUnaliasedBacking(Address(shared), Page));
     Require(Memory::BackingStamp(Address(shared), Page, &stamp) == Memory::BackingShare::Private);
     Require(sceKernelMunmap(Address(second), Page) == 0);
     Require(sceKernelMunmap(Address(shared), Page) == 0);
     ::close(file);
+    void* mixed = nullptr;
+    Require(sceKernelMapFlexibleMemory(&mixed, Page * 3, CpuReadWrite, 0) == 0 && mixed != nullptr);
+    const auto mixed_addr = Address(mixed);
+    Require(sceKernelMunmap(mixed_addr + Page, Page) == 0);
+    Require(Memory::HasUnaliasedBacking(mixed_addr, Page * 3));
+    Require(sceKernelMunmap(mixed_addr, Page) == 0);
+    Require(sceKernelMunmap(mixed_addr + Page * 2, Page) == 0);
+    off_t mixed_phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x2000000000, Page, Page, 0, &mixed_phys) == 0);
+    void* mixed_reserve = nullptr;
+    Require(sceKernelReserveVirtualRange(&mixed_reserve, Page * 2, 0, Page) == 0 && mixed_reserve != nullptr);
+    const auto maddr = Address(mixed_reserve);
+    void* mixed_place = reinterpret_cast<void*>(maddr + Page);
+    Require(sceKernelMapDirectMemory(&mixed_place, Page, CpuReadWrite | GpuReadWrite, MapFixed, mixed_phys, 0) == 0 && mixed_place == reinterpret_cast<void*>(maddr + Page));
+    void* mixed_alias = nullptr;
+    Require(sceKernelMapDirectMemory(&mixed_alias, Page, CpuReadWrite | GpuReadWrite, 0, mixed_phys, 0) == 0 && mixed_alias != nullptr);
+    Require(!Memory::HasUnaliasedBacking(maddr, Page * 2));
+    Require(sceKernelMunmap(Address(mixed_alias), Page) == 0);
+    Require(Memory::HasUnaliasedBacking(maddr, Page * 2));
+    Require(sceKernelMunmap(maddr + Page, Page) == 0);
+    Require(sceKernelReleaseDirectMemory(mixed_phys, Page) == 0);
     std::printf("sole backing: one mapping keeps its stamp, a second mapping of a page reads as aliased, an unmapped alias or a remap changes the stamp, a file mapped twice reads as private\n");
 }
 

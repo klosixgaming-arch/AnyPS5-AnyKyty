@@ -496,7 +496,7 @@ private:
 	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
 	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr);
 	[[nodiscard]] uint64_t CpuEpochOf(const Discovery& last);
-	[[nodiscard]] bool     HasSoleBackingCached(GuestRange range);
+	[[nodiscard]] bool     HasSoleBackingCached(GuestRange range, bool allow_unmapped = false);
 	DccStamp StampDcc(DccEntry& entry);
 	bool     DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache);
 	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
@@ -619,6 +619,7 @@ private:
 		uint64_t address = 0;
 		uint64_t size    = 0;
 		uint64_t epoch   = 0;
+		uint8_t  state   = 0;
 	};
 	uint64_t                                                            m_sole_backing_epoch = 0;
 	std::vector<SoleBackingCacheEntry>                                  m_sole_backing_cache;
