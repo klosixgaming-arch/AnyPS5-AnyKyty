@@ -2362,28 +2362,52 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	                        .known = true}, GpuWriteSource::DmaData, true)) {
 		return;
 	}
-	if (!WaitForLabelOnCpu()) return;
-	const auto sequence = EmitCallback([=, this] {
-		ExecuteDmaData(dst_gds, dst_address_or_offset, src_sel, src_gds,
-		               src_address_or_offset_or_immediate, num_bytes);
-	});
+	const bool has_label_dep = m_label_dependency_tick != 0 || m_label_write_sequence != 0;
+	const bool src_is_mem    = src_sel != 2 && !src_gds;
+	const bool dst_is_mem    = !dst_gds;
+	const bool overlaps      = src_is_mem && dst_is_mem &&
+	                           src_address_or_offset_or_immediate < dst_address_or_offset + num_bytes &&
+	                           dst_address_or_offset < src_address_or_offset_or_immediate + num_bytes;
+	const auto* mirror          = m_renderer.GetBufferCache().GetGuestMirror();
+	const bool  can_order_on_gpu =
+	    mirror != nullptr &&
+	    (!dst_is_mem || (GuestRange {dst_address_or_offset, num_bytes}.Valid() &&
+	                     mirror->Holds(dst_address_or_offset, num_bytes))) &&
+	    (!src_is_mem || (GuestRange {src_address_or_offset_or_immediate, num_bytes}.Valid() &&
+	                     mirror->Holds(src_address_or_offset_or_immediate, num_bytes))) &&
+	    !overlaps;
+	const bool force_gpu = has_label_dep && can_order_on_gpu;
+	if (!force_gpu && !WaitForLabelOnCpu()) return;
+	const GpuGuestWrite write = dst_gds ? GpuGuestWrite {}
+	                                    : GpuGuestWrite {.address = dst_address_or_offset,
+	                                                     .bytes   = num_bytes,
+	                                                     .known   = false};
+	const auto sequence = EmitCallback(
+	    [this, dst_gds, dst_address_or_offset, src_sel, src_gds,
+	     src_address_or_offset_or_immediate, num_bytes, force_gpu] {
+		    ExecuteDmaData(dst_gds, dst_address_or_offset, src_sel, src_gds,
+		                   src_address_or_offset_or_immediate, num_bytes, force_gpu);
+	    },
+	    write, GuestMemoryEffects::Tracked);
 	if (!dst_gds) {
-		NoteGuestWrite(sequence, dst_address_or_offset, num_bytes);
+		NoteGuestWrite(sequence, dst_address_or_offset, num_bytes, nullptr, {}, GpuWriteSource::DmaData);
 	}
 }
 
 void CommandProcessor::ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offset,
                                       uint8_t src_sel, bool src_gds,
                                       uint64_t src_address_or_offset_or_immediate,
-                                      uint32_t num_bytes) {
+                                      uint32_t num_bytes, bool force_gpu) {
 #if defined(ANYPS5_KYTY)
 	if (!dst_gds) SettlePendingLabels(GetScheduler(), dst_address_or_offset, num_bytes);
+	if (!src_gds && src_sel != 2) SettlePendingLabels(GetScheduler(), src_address_or_offset_or_immediate, num_bytes);
 #endif
 	auto& buffer_cache = m_renderer.GetBufferCache();
 	if (src_sel == 2) {
 		buffer_cache.FillBuffer(
 		    dst_address_or_offset, num_bytes,
-		    static_cast<uint32_t>(src_address_or_offset_or_immediate & 0xffffffffu), dst_gds);
+		    static_cast<uint32_t>(src_address_or_offset_or_immediate & 0xffffffffu), dst_gds,
+		    force_gpu);
 		return;
 	}
 	if (!src_gds) {
@@ -2391,7 +2415,7 @@ void CommandProcessor::ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offs
 		                                                 num_bytes);
 	}
 	buffer_cache.CopyBuffer(dst_address_or_offset, src_address_or_offset_or_immediate, num_bytes,
-	                        dst_gds, src_gds);
+	                        dst_gds, src_gds, force_gpu);
 }
 
 void GuestGpu::Enqueue(Submission submission) {
