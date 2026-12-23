@@ -300,7 +300,7 @@ int APS5_VABI pthread_suspend_all_np_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI pthread_suspend_np_nid_postfix(void) {
+int APS5_VABI pthread_suspend_np_nid_postfix(Pthread) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1794,7 +1794,7 @@ int APS5_VABI scePthreadSingle(void) {
     return 0;
 }
 
-int APS5_VABI scePthreadSuspend(void) {
+int APS5_VABI scePthreadSuspend(Pthread) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
