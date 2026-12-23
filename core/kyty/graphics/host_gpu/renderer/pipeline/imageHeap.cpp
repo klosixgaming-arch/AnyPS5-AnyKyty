@@ -418,8 +418,10 @@ void ImageHeap::BeginDraw() {
 	m_active.clear();
 	for (auto* list: m_active_lists) {
 		list->stream_slices.clear();
+		list->active = false;
 	}
 	m_active_lists.clear();
+	m_list_stream_has_active = false;
 	RetireListStreams(m_context.GetCommandScheduler());
 	m_context.GetBufferCache().BeginHeapDraw();
 	ServiceMisses();
@@ -1136,23 +1138,74 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	vk::DeviceAddress result_addr = 0;
 	if (want_stream) {
 		if (!m_list_stream) {
-			m_list_stream = std::make_unique<StreamBuffer>(
-			    m_context.GetGraphics(), scheduler, MemoryUsage::Stream, m_list_stream_bytes, MemoryTelemetry::Kind::Upload);
+			for (auto it = m_list_stream_pool.begin(); it != m_list_stream_pool.end(); ++it) {
+				if ((*it)->Size() == m_list_stream_bytes) {
+					m_list_stream = std::move(*it);
+					m_list_stream_pool.erase(it);
+					break;
+				}
+			}
+			if (!m_list_stream) {
+				m_list_stream = std::make_unique<StreamBuffer>(
+				    m_context.GetGraphics(), scheduler, MemoryUsage::Stream, m_list_stream_bytes, MemoryTelemetry::Kind::Upload);
+			}
 		}
-		const bool has_active_stream = std::ranges::any_of(m_active_lists, [&](const List* active) {
-			return std::ranges::any_of(active->stream_slices, [&](const StreamSlice& slice) {
-				return slice.buffer == m_list_stream.get();
-			});
-		});
+		const bool has_active_stream = m_list_stream_has_active;
 		std::pair<uint8_t*, uint64_t> allocation {nullptr, 0};
 		if (!has_active_stream || !m_list_stream->WouldWrap(list_bytes, 16)) {
-			allocation = m_list_stream->Map(list_bytes, 16, !has_active_stream);
+			allocation = m_list_stream->Map(list_bytes, 16, false);
 		}
-		if (allocation.first == nullptr && has_active_stream) {
-			m_retired_list_streams.push_back(std::move(m_list_stream));
-			m_list_stream = std::make_unique<StreamBuffer>(
-			    m_context.GetGraphics(), scheduler, MemoryUsage::Stream, m_list_stream_bytes, MemoryTelemetry::Kind::Upload);
-			allocation = m_list_stream->Map(list_bytes, 16, true);
+		if (allocation.first == nullptr) {
+			for (size_t i = 0; i < m_list_stream_pool.size(); ++i) {
+				auto& candidate = m_list_stream_pool[i];
+				if (candidate->Size() != m_list_stream_bytes) continue;
+				allocation = candidate->Map(list_bytes, 16, false);
+				if (allocation.first != nullptr) {
+					if (has_active_stream) {
+						m_retired_list_streams.push_back(std::move(m_list_stream));
+						m_list_stream = std::move(candidate);
+						m_list_stream_pool.erase(m_list_stream_pool.begin() + static_cast<std::ptrdiff_t>(i));
+					} else {
+						std::swap(m_list_stream, candidate);
+					}
+					m_list_stream_has_active = false;
+					break;
+				}
+			}
+		}
+		if (allocation.first == nullptr) {
+			const size_t total_streams =
+			    m_list_stream_pool.size() + m_retired_list_streams.size() + (m_list_stream ? 1u : 0u);
+			if (total_streams < MaxListStreamPool) {
+				if (has_active_stream) {
+					m_retired_list_streams.push_back(std::move(m_list_stream));
+				} else if (m_list_stream->Size() == m_list_stream_bytes) {
+					m_list_stream_pool.push_back(std::move(m_list_stream));
+				} else {
+					m_retired_list_streams.push_back(std::move(m_list_stream));
+				}
+				m_list_stream = std::make_unique<StreamBuffer>(
+				    m_context.GetGraphics(), scheduler, MemoryUsage::Stream, m_list_stream_bytes, MemoryTelemetry::Kind::Upload);
+				m_list_stream_has_active = false;
+				allocation               = m_list_stream->Map(list_bytes, 16, true);
+			} else if (has_active_stream) {
+				m_retired_list_streams.push_back(std::move(m_list_stream));
+				for (auto it = m_list_stream_pool.begin(); it != m_list_stream_pool.end(); ++it) {
+					if ((*it)->Size() == m_list_stream_bytes) {
+						m_list_stream = std::move(*it);
+						m_list_stream_pool.erase(it);
+						break;
+					}
+				}
+				if (!m_list_stream) {
+					m_list_stream = std::make_unique<StreamBuffer>(
+					    m_context.GetGraphics(), scheduler, MemoryUsage::Stream, m_list_stream_bytes, MemoryTelemetry::Kind::Upload);
+				}
+				m_list_stream_has_active = false;
+				allocation               = m_list_stream->Map(list_bytes, 16, true);
+			} else {
+				allocation = m_list_stream->Map(list_bytes, 16, true);
+			}
 		}
 		if (allocation.first != nullptr) {
 			if (held.buffer != nullptr) {
@@ -1183,9 +1236,10 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 			                              .tick   = scheduler.CurrentTick(),
 			                              .addr   = addr,
 			                              .slots  = slots});
-			held.dirty_begin = held.dirty_end = 0;
-			result_addr      = addr;
-			stream_ok        = true;
+			m_list_stream_has_active = true;
+			held.dirty_begin         = held.dirty_end = 0;
+			result_addr              = addr;
+			stream_ok                = true;
 		}
 	}
 	if (!stream_ok) {
@@ -1198,7 +1252,8 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		}
 		result_addr = held.buffer->BufferDeviceAddress();
 	}
-	if (std::ranges::find(m_active_lists, &held) == m_active_lists.end()) {
+	if (!held.active) {
+		held.active = true;
 		m_active_lists.push_back(&held);
 	}
 	result = {.slots      = result_addr,
@@ -1239,10 +1294,18 @@ void ImageHeap::Unlink(List& list, size_t slot, uint32_t entry) {
 
 void ImageHeap::RetireListStreams(CommandScheduler& scheduler) {
 	if (m_retired_list_streams.empty()) return;
-	if (scheduler.Active()) {
-		scheduler.DeferOperation([streams = std::move(m_retired_list_streams)] {});
+	std::vector<std::unique_ptr<StreamBuffer>> destroy;
+	for (auto& stream: m_retired_list_streams) {
+		if (stream && stream->Size() == m_list_stream_bytes && m_list_stream_pool.size() < MaxListStreamPool) {
+			m_list_stream_pool.push_back(std::move(stream));
+		} else if (stream) {
+			destroy.push_back(std::move(stream));
+		}
 	}
 	m_retired_list_streams.clear();
+	if (!destroy.empty() && scheduler.Active()) {
+		scheduler.DeferOperation([streams = std::move(destroy)] {});
+	}
 }
 
 void ImageHeap::UploadLists(CommandBuffer& buffer) {
@@ -1257,11 +1320,12 @@ void ImageHeap::UploadLists(CommandBuffer& buffer) {
 				std::memcpy(slice.mapped, list->slots.data(), copy_bytes);
 				slice.buffer->Flush(slice.offset, slice.size);
 			}
-			if (slice.buffer == m_list_stream.get() && slice.tick != current_tick) {
-				m_list_stream->ExtendWatch(slice.lap, slice.offset, slice.size, current_tick);
+			if (slice.buffer != nullptr && slice.tick != current_tick) {
+				slice.buffer->ExtendWatch(slice.lap, slice.offset, slice.size, current_tick);
 			}
 		}
 		list->stream_slices.clear();
+		list->active = false;
 		if (dirty && list->buffer != nullptr) {
 			const auto words = std::span(list->slots).subspan(list->dirty_begin, list->dirty_end - list->dirty_begin);
 			const auto [source, offset] = m_context.GetBufferCache().UploadHeapData(
@@ -1274,6 +1338,7 @@ void ImageHeap::UploadLists(CommandBuffer& buffer) {
 		}
 		list->dirty_begin = list->dirty_end = 0;
 	}
+	m_list_stream_has_active = false;
 	RetireListStreams(scheduler);
 	if (m_list_copies.empty()) return;
 	buffer.EndRendering();
@@ -3511,16 +3576,43 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 
 void ImageHeap::WriteDescriptors() {
 	if (m_writes.empty()) return;
-	std::vector<vk::WriteDescriptorSet> writes(m_writes.size());
-	for (size_t write = 0; write < m_writes.size(); ++write) {
-		writes[write].dstSet          = m_set;
-		writes[write].dstArrayElement = m_writes[write].first;
-		writes[write].descriptorCount = 1;
-		writes[write].descriptorType  = vk::DescriptorType::eSampledImage;
-		writes[write].pImageInfo      = &m_writes[write].second;
+	if (m_writes.size() > 1u) {
+		std::stable_sort(m_writes.begin(), m_writes.end(),
+		                 [](const auto& a, const auto& b) { return a.first < b.first; });
+		size_t unique_count = 0;
+		for (size_t i = 0; i < m_writes.size(); ++i) {
+			if (unique_count > 0 && m_writes[unique_count - 1].first == m_writes[i].first) {
+				m_writes[unique_count - 1].second = m_writes[i].second;
+			} else {
+				if (unique_count != i) m_writes[unique_count] = m_writes[i];
+				++unique_count;
+			}
+		}
+		m_writes.resize(unique_count);
 	}
-	m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(writes.size()),
-	                                                    writes.data(), 0, nullptr);
+	m_descriptor_infos.clear();
+	m_descriptor_infos.reserve(m_writes.size());
+	for (const auto& entry: m_writes) {
+		m_descriptor_infos.push_back(entry.second);
+	}
+	m_descriptor_writes.clear();
+	size_t i = 0;
+	while (i < m_writes.size()) {
+		size_t end = i + 1;
+		while (end < m_writes.size() && m_writes[end].first == m_writes[end - 1].first + 1u) {
+			++end;
+		}
+		vk::WriteDescriptorSet write {};
+		write.dstSet          = m_set;
+		write.dstArrayElement = m_writes[i].first;
+		write.descriptorCount = static_cast<uint32_t>(end - i);
+		write.descriptorType  = vk::DescriptorType::eSampledImage;
+		write.pImageInfo      = m_descriptor_infos.data() + i;
+		m_descriptor_writes.push_back(write);
+		i = end;
+	}
+	m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(m_descriptor_writes.size()),
+	                                                    m_descriptor_writes.data(), 0, nullptr);
 	m_writes.clear();
 }
 
@@ -3541,7 +3633,9 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	cost.lists += m_active_lists.size();
 	UploadLists(buffer);
 	lap(cost.list_barriers);
+	for (auto* list: m_active_lists) list->active = false;
 	m_active_lists.clear();
+	m_list_stream_has_active = false;
 	m_active.clear();
 	Retire();
 	auto& textures = m_context.GetTextureCache();

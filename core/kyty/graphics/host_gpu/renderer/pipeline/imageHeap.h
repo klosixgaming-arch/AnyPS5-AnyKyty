@@ -362,7 +362,8 @@ private:
 	};
 
 	struct List {
-		Shape*                   shape = nullptr;
+		Shape*                   shape  = nullptr;
+		bool                     active = false;
 		std::vector<uint32_t>    slots;
 		std::vector<uint32_t>    uses;
 		std::unique_ptr<Buffer>  buffer;
@@ -650,9 +651,14 @@ private:
 	std::vector<uint8_t>                                                m_bytes;
 	std::deque<Ring>                                                    m_rings;
 	std::vector<std::unique_ptr<Buffer>>                                m_free_rings;
+	static constexpr size_t                                             MaxListStreamPool = 4;
+	std::vector<std::unique_ptr<StreamBuffer>>                          m_list_stream_pool;
 	std::unique_ptr<StreamBuffer>                                       m_list_stream;
 	std::vector<std::unique_ptr<StreamBuffer>>                          m_retired_list_streams;
+	bool                                                                m_list_stream_has_active = false;
 	uint64_t                                                            m_list_stream_bytes = 4ull * 1024ull * 1024ull;
+	std::vector<vk::WriteDescriptorSet>                                 m_descriptor_writes;
+	std::vector<vk::DescriptorImageInfo>                                m_descriptor_infos;
 	std::unique_ptr<Buffer>                                             m_buckets;
 	std::unique_ptr<Buffer>                                             m_used;
 	std::unique_ptr<Buffer>                                             m_null_slots;
