@@ -701,6 +701,7 @@ private:
 	std::deque<Ring>                                                    m_rings;
 	std::vector<std::unique_ptr<Buffer>>                                m_free_rings;
 	static constexpr size_t                                             MaxListStreamPool = 4;
+	size_t                                                              m_list_stream_pool_limit = MaxListStreamPool;
 	std::vector<std::unique_ptr<StreamBuffer>>                          m_list_stream_pool;
 	std::unique_ptr<StreamBuffer>                                       m_list_stream;
 	std::vector<std::unique_ptr<StreamBuffer>>                          m_retired_list_streams;
