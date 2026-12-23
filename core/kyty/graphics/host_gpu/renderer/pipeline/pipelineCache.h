@@ -120,6 +120,7 @@ public:
 	[[nodiscard]] bool MayHaveReadGpuWrites() const { return m_gpu_written; }
 	[[nodiscard]] bool ReadAroundGpuWrites() const { return m_around; }
 	void               NoteAroundLoads(std::span<uint64_t> addresses);
+	void               NoteAroundPages(std::span<uint64_t> pages);
 	[[nodiscard]] bool StillValid() const;
 	[[nodiscard]] bool HasDescriptorRefresh() const { return !m_refresh.empty(); }
 	void RefreshDescriptorWords(std::span<ShaderRecompiler::IR::ResourceSnapshot>          resources,
@@ -260,6 +261,7 @@ private:
 		const uint8_t* backing = nullptr;
 		uint32_t       gen     = 0;
 		bool           owned   = false;
+		bool           clean   = false;
 	};
 	uint32_t NextCheckedGen() const noexcept {
 		if (++m_checked_gen == 0) {

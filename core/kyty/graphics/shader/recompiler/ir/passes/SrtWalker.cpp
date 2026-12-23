@@ -193,9 +193,10 @@ struct WalkerPageAnswer {
 	const uint8_t* backing = nullptr;
 };
 struct WalkerThreadScratch {
-	std::array<WalkerPageAnswer, 4> page_answers;
+	std::array<WalkerPageAnswer, 32> page_answers;
 #if defined(ANYPS5_KYTY)
 	std::vector<uint64_t>                      around_loads;
+	std::vector<uint64_t>                      around_pages;
 	std::vector<uint64_t>                      deferred_loads;
 	std::vector<std::pair<uint64_t, uint32_t>> deferred_slots;
 #endif
@@ -214,7 +215,7 @@ struct WalkerCachedPage {
 	uint64_t       page    = ~uint64_t {0};
 	const uint8_t* backing = nullptr;
 };
-constexpr uint32_t WalkerPageCacheSlots = 4;
+constexpr uint32_t WalkerPageCacheSlots = 16;
 
 #if defined(ANYPS5_KYTY)
 thread_local bool t_walker_around     = false;
@@ -249,6 +250,11 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 	if (answer.walk != t_walk || answer.page != page) {
 		answer = {.walk = t_walk, .page = page};
 		answer.kind = g_guest_memory.page(address, t_walker_ahead, answer.backing);
+#if defined(ANYPS5_KYTY)
+		if (t_walker_around && answer.kind == SrtWalkerPage::Backing) {
+			scratch.around_pages.push_back(page);
+		}
+#endif
 	}
 	uint32_t value = 0;
 	if (cache != nullptr && answer.kind != SrtWalkerPage::PerLoad &&
@@ -2528,6 +2534,10 @@ std::vector<std::pair<uint64_t, uint32_t>>& SrtDeferredSlotsOfThread() {
 
 std::vector<uint64_t>& SrtAroundLoadsOfThread() {
 	return WalkerScratch().around_loads;
+}
+
+std::vector<uint64_t>& SrtAroundPagesOfThread() {
+	return WalkerScratch().around_pages;
 }
 #endif
 

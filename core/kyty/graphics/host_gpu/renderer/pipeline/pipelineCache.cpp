@@ -929,6 +929,20 @@ void GuestReadLog::NoteAroundLoads(std::span<uint64_t> addresses) {
 	}
 }
 
+void GuestReadLog::NoteAroundPages(std::span<uint64_t> pages) {
+	if (pages.empty()) return;
+	std::ranges::sort(pages);
+	for (auto& entry: m_entries) {
+		if (entry.strict || entry.around || entry.size == 0) continue;
+		const auto first_page = entry.address & ~uint64_t {4095u};
+		const auto last_page  = (entry.address + entry.size - 1u) & ~uint64_t {4095u};
+		const auto first      = std::ranges::lower_bound(pages, first_page);
+		if (first == pages.end() || *first > last_page) continue;
+		entry.around = true;
+		m_around     = true;
+	}
+}
+
 void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot>                resources,
                                     bool                                                             gpu_copies_allowed,
                                     std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const> programs) const {
@@ -961,6 +975,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 			page.page          = page_index;
 			page.gen           = gen;
 			page.owned         = queried.gpu_owned;
+			page.clean         = queried.gpu_clean;
 			page.backing       = queried.backing;
 		}
 		auto*      values = resources[load.stage].flattened_srt.data() + load.slot;
@@ -971,7 +986,10 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 #else
 		const bool header = false;
 #endif
-		if (gpu_copies && (header || (page.owned && page.backing != nullptr &&
+		const bool same_page         = ((load.address ^ (load.address + bytes - 1)) >> 12u) == 0;
+		const bool checked_clean_gpu =
+		    gpu_copies && !header && page.owned && page.backing != nullptr && (!page.clean || !same_page);
+		if (gpu_copies && (header || (checked_clean_gpu &&
 		                              Libs::LibKernel::Memory::HasGpuWrittenBytes(load.address, bytes)))) {
 			resources[load.stage].gpu_flat_loads.push_back({load.address, load.slot, load.count});
 #if defined(ANYPS5_KYTY)
@@ -984,12 +1002,16 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 			ReadOrderedShaderState(nullptr, load.address, values, bytes);
 			continue;
 		}
+		if (page.owned && page.backing != nullptr && same_page && (page.clean || checked_clean_gpu)) {
+			std::memcpy(values, page.backing + (load.address & 0xfffu), bytes);
+			continue;
+		}
 		const bool around =
 		    page.owned &&
-		    (page.backing != nullptr ? Libs::LibKernel::Memory::TryReadAroundGpuWritesOnPage(
-		                                   load.address, values, bytes, page.backing)
-		                             : Libs::LibKernel::Memory::TryReadAroundGpuWrites(
-		                                   load.address, values, bytes));
+		    (page.backing != nullptr && same_page ? Libs::LibKernel::Memory::TryReadAroundGpuWritesOnPage(
+		                                                load.address, values, bytes, page.backing)
+		                                          : Libs::LibKernel::Memory::TryReadAroundGpuWrites(
+		                                                load.address, values, bytes));
 		if (!around) {
 			if (gpu_copies && page.owned && page.backing != nullptr) {
 				resources[load.stage].gpu_flat_loads.push_back({load.address, load.slot, load.count});
@@ -1264,6 +1286,7 @@ bool GuestReadLog::StillValid() const {
 			const auto  first_page   = entry.address >> 12u;
 			const auto  last_page    = (entry.address + entry.size - 1) >> 12u;
 			bool        gpu_owned    = false;
+			bool        page_clean   = false;
 			const auto* page_backing = static_cast<const uint8_t*>(nullptr);
 			if (first_page == last_page) {
 				auto& page = checked[CheckedPageSlot(first_page)];
@@ -1272,12 +1295,22 @@ bool GuestReadLog::StillValid() const {
 					page.page          = first_page;
 					page.gen           = gen;
 					page.owned         = queried.gpu_owned;
+					page.clean         = queried.gpu_clean;
 					page.backing       = queried.backing;
 				}
 				gpu_owned    = page.owned;
+				page_clean   = page.clean;
 				page_backing = page.backing;
 			} else {
 				gpu_owned = Libs::LibKernel::Memory::MayFaultOnGpuRead(entry.address, entry.size);
+			}
+			if (page_clean && page_backing != nullptr) {
+				if (!SameGuestBytes(page_backing + (entry.address & 0xfffu), recorded, entry.size) &&
+				    !refreshable(entry)) {
+					m_stale = entry.around ? StaleRead::AroundGpuWrite : StaleRead::GpuWrite;
+					return false;
+				}
+				continue;
 			}
 			bool around = gpu_owned;
 			for (uint32_t done = 0; around && done < entry.size; done += sizeof(buffer)) {
@@ -4187,6 +4220,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		runtime.note_around_loads = true;
 		ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
 		ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
+		ShaderRecompiler::IR::SrtAroundPagesOfThread().clear();
 #endif
 		const bool materialized = generic
 		    ? ShaderRecompiler::IR::MaterializeGenericGraphics(*active_plan, runtime, resources,
@@ -4201,6 +4235,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			ahead.reads.NoteDeferredLoads(ShaderRecompiler::IR::SrtDeferredLoadsOfThread());
 		}
 		ahead.reads.NoteAroundLoads(ShaderRecompiler::IR::SrtAroundLoadsOfThread());
+		ahead.reads.NoteAroundPages(ShaderRecompiler::IR::SrtAroundPagesOfThread());
 #endif
 		NoteAheadWrites(*active_plan, resources);
 		if (generic && generic->info.info.uses_image_heap && !PlaceDeferredHeap(*generic, resources, heap_requests)) {
