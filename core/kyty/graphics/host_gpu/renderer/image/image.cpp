@@ -881,6 +881,87 @@ uint64_t Image::HashGuestEdges() const {
 	return XXH3_64bits(bytes.data(), static_cast<size_t>(head_size + tail_size));
 }
 
+bool Image::CoversExtraColorMetadata(const ImageInfo& view) const noexcept {
+	if (extra_color_meta_count == 0 ||
+	    (view.metadata.kind != ImageMetadataKind::Dcc &&
+	     view.metadata.kind != ImageMetadataKind::Cmask) ||
+	    !view.metadata.range.Valid()) {
+		return false;
+	}
+	bool                                    mapped_computed = false;
+	std::optional<ColorMetadataSubresource> mapped;
+	for (uint8_t i = 0; i < extra_color_meta_count; ++i) {
+		const auto& entry = extra_color_metas[i];
+		if (entry.kind != view.metadata.kind || entry.compression != view.metadata.compression) {
+			continue;
+		}
+		if (entry.exact_view) {
+			if (entry.range == view.metadata.range && entry.view_data == view.data &&
+			    entry.view_extent == view.extent && entry.view_resources == view.resources) {
+				return true;
+			}
+			continue;
+		}
+		if (!entry.canonical_base) {
+			continue;
+		}
+		if (!mapped_computed) {
+			mapped          = MapColorMetadataSubresource(info, view);
+			mapped_computed = true;
+		}
+		if (!mapped || *entry.canonical_base != mapped->canonical_base ||
+		    entry.range.address < *entry.canonical_base ||
+		    entry.range.End() > *entry.canonical_base + mapped->total_size) {
+			continue;
+		}
+		const GuestRange expected {*entry.canonical_base + mapped->offset, mapped->size};
+		if (view.metadata.range == expected && entry.range.address <= expected.address &&
+		    expected.End() <= entry.range.End()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool Image::CoversColorMetadata(const ImageInfo& view) const noexcept {
+	return CoversColorMetadataSurface(info, color_metadata_base, view) || CoversExtraColorMetadata(view);
+}
+
+void Image::RecordExtraColorMetadata(const ExtraColorMetadata& entry) noexcept {
+	if (entry.range.Empty() ||
+	    (entry.kind != ImageMetadataKind::Dcc && entry.kind != ImageMetadataKind::Cmask)) {
+		return;
+	}
+	for (uint8_t i = 0; i < extra_color_meta_count; ++i) {
+		auto& cur = extra_color_metas[i];
+		if (entry.exact_view) {
+			if (cur.exact_view && cur.kind == entry.kind && cur.compression == entry.compression &&
+			    cur.range == entry.range && cur.view_data == entry.view_data &&
+			    cur.view_extent == entry.view_extent && cur.view_resources == entry.view_resources) {
+				return;
+			}
+		} else if (entry.canonical_base && !cur.exact_view && cur.canonical_base == entry.canonical_base &&
+		           cur.kind == entry.kind && cur.compression == entry.compression &&
+		           cur.range.address <= entry.range.End() && entry.range.address <= cur.range.End()) {
+			const auto begin = std::min(cur.range.address, entry.range.address);
+			const auto end   = std::max(cur.range.End(), entry.range.End());
+			cur.range        = {begin, end - begin};
+			return;
+		}
+	}
+	if (extra_color_meta_count < MaxExtraColorMetas) {
+		extra_color_metas[extra_color_meta_count++] = entry;
+		return;
+	}
+	extra_color_metas[extra_color_meta_next] = entry;
+	extra_color_meta_next = static_cast<uint8_t>((extra_color_meta_next + 1u) % MaxExtraColorMetas);
+}
+
+void Image::ClearExtraColorMetadata() noexcept {
+	extra_color_meta_count = 0;
+	extra_color_meta_next  = 0;
+}
+
 Image::~Image() {
 	KYTY_PROFILER_FUNCTION();
 	for (const auto& cached: views) {

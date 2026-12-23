@@ -2000,6 +2000,14 @@ void CheckHeapDccAliasedAndNarrowScans(GraphicContext& graphics, uint64_t addres
 		Check(ImageHeapTestAccess::Resolves(heap) == steady_resolves_before,
 		      "dcc aliased stamp: stamped aliased entry skips resolves across steady dispatches");
 
+		const auto unrelated_page = base + 0x30000u;
+		buffers.InvalidateMemory(unrelated_page, 0x1000u);
+		Check(dispatch(), "dcc aliased stamp: unrelated same-region CPU write keeps aliased entry");
+		Check(ImageHeapTestAccess::DccChecks(heap) == steady_checks_before,
+		      "dcc aliased stamp: unrelated same-region CPU write does not invalidate stamp");
+		Check(ImageHeapTestAccess::Resolves(heap) == steady_resolves_before,
+		      "dcc aliased stamp: unrelated same-region CPU write does not re-resolve entry");
+
 		auto& alias_image = textures.GetImage(alias_binding.image_id);
 		alias_image.MarkGpuModified();
 		(void)alias_image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
@@ -2018,8 +2026,8 @@ void CheckHeapDccAliasedAndNarrowScans(GraphicContext& graphics, uint64_t addres
 		          ImageHeapTestAccess::Resolves(heap) == resteady_resolves,
 		      "dcc aliased stamp: restamps cleanly after alias write");
 
-		for (uint32_t extra = 1u; extra <= 8u; ++extra) {
-			auto extra_desc = HeapTexture(data + uint64_t {extra} * 0x100u);
+		for (uint32_t extra = 1u; extra <= 32u; ++extra) {
+			auto extra_desc = HeapTexture(data + uint64_t {extra % 8u} * 0x100u);
 			extra_desc.dwords[2] = 7u + (extra << 14u);
 			const auto extra_bind = executor.ResolveTexture(
 			    IR::ImageHeapResource(root, IR::ImageHeapKind(root, extra_desc)), extra_desc);
@@ -2714,6 +2722,20 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 		Check(ImageHeapTestAccess::DccChecks(heap) == epoch_checks &&
 		          ImageHeapTestAccess::Resolves(heap) == epoch_resolves,
 		      "dcc active stamping: unrelated epochs do not invalidate aliased DCC stamp");
+
+		auto& color_alias             = textures.GetImage(alias_bind.image_id);
+		color_alias.binding.is_target = true;
+		Check(dispatch(), "dcc active stamping: dispatch after color alias becomes target under same_backing");
+		Check(ImageHeapTestAccess::DccChecks(heap) == epoch_checks &&
+		          ImageHeapTestAccess::Resolves(heap) == epoch_resolves,
+		      "dcc active stamping: same_backing color alias is_target toggle does not invalidate stamp");
+		color_alias.binding.is_target = false;
+
+		heap.RunGarbageCollector();
+		Check(dispatch(), "dcc active stamping: dispatch across frame boundary with resolved aliased stamp");
+		Check(ImageHeapTestAccess::DccChecks(heap) == epoch_checks &&
+		          ImageHeapTestAccess::Resolves(heap) == epoch_resolves,
+		      "dcc active stamping: resolved aliased DCC stamp persists across frame boundary");
 	}
 
 	{
@@ -2860,6 +2882,322 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 		Check(dispatch(), "dcc active stamping: steady dispatch after HTILE clear");
 		Check(ImageHeapTestAccess::DccChecks(heap) == cleared_checks,
 		      "dcc active stamping: clearing pending HTILE clear restores stamping");
+	}
+
+	{
+		const auto           unm_data = right + 0x80000u;
+		const auto           unm_meta = right + 0x90000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(unm_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(unm_meta, codes.size());
+		auto dcc_val = HeapTexture(unm_data);
+		dcc_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(dcc_val, unm_meta);
+		auto alias_val = HeapTexture(unm_data);
+		alias_val.dwords[2] = 7u | (7u << 14u);
+		alias_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(alias_val, gap);
+		IR::ImageResource root;
+		root.dimension           = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto alias_res           = root;
+		alias_res.resource_class = IR::ImageResourceClass::Sampled;
+		alias_res.numeric_class  = Prospero::TextureNumericClass::Float;
+		alias_res.read           = true;
+		const auto alias_bind    = executor.ResolveTexture(alias_res, alias_val);
+		if (!alias_bind.image_id) {
+			Check(false, "dcc active stamping: unmapped-metadata alias registers");
+			finish(layout.value);
+			return;
+		}
+		std::vector<IR::DescriptorValue> values {dcc_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc active stamping: admit DCC image with unmapped-metadata alias");
+		Check(dispatch(), "dcc active stamping: stamp DCC image with unmapped-metadata alias");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		for (uint32_t i = 0; i < 4u; ++i) {
+			Check(dispatch(), "dcc active stamping: steady dispatch with unmapped-metadata alias");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc active stamping: unmapped-metadata alias skips steady checks");
+		textures.GetImage(alias_bind.image_id).ContentChanged();
+		const auto inv_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc active stamping: dispatch after unmapped-metadata alias ContentChanged");
+		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks,
+		      "dcc active stamping: unmapped-metadata alias ContentChanged invalidates stamp");
+	}
+
+	{
+		const auto           dual_data = base + 0x180000u;
+		const auto           meta_a    = base + 0x190000u;
+		const auto           meta_b    = base + 0x1a0000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(meta_a, codes.data(), codes.size());
+		buffers.InvalidateMemory(meta_a, codes.size());
+		Libs::LibKernel::Memory::WriteBacking(meta_b, codes.data(), codes.size());
+		buffers.InvalidateMemory(meta_b, codes.size());
+		auto val_a = HeapTexture(dual_data);
+		val_a.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(val_a, meta_a);
+		auto val_b = val_a;
+		set_dcc(val_b, meta_b);
+		auto alias_val      = HeapTexture(dual_data);
+		alias_val.dwords[2] = 7u | (7u << 14u);
+		alias_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		IR::ImageResource root;
+		root.dimension           = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto alias_res           = root;
+		alias_res.resource_class = IR::ImageResourceClass::Sampled;
+		alias_res.numeric_class  = Prospero::TextureNumericClass::Float;
+		alias_res.read           = true;
+		const auto alias_bind    = executor.ResolveTexture(alias_res, alias_val);
+		if (!alias_bind.image_id) {
+			Check(false, "dcc multi-meta: alias registers");
+			finish(layout.value);
+			return;
+		}
+		std::vector<IR::DescriptorValue> values {val_a, val_b};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc multi-meta: admit dual DCC metadata views");
+		const auto id_a = ImageHeapTestAccess::BoundImage(heap, val_a);
+		const auto id_b = ImageHeapTestAccess::BoundImage(heap, val_b);
+		Check(static_cast<bool>(id_a) && id_a == id_b, "dcc multi-meta: both views share one image");
+		if (!id_a || id_a != id_b) {
+			finish(layout.value);
+			return;
+		}
+		Check(dispatch(), "dcc multi-meta: stabilize dual DCC metadata views");
+		Check(dispatch(), "dcc multi-meta: stamp dual DCC metadata views");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		const auto ver_before      = textures.GetImage(id_a).ContentVersion();
+		for (uint32_t i = 0; i < 6u; ++i) {
+			Check(dispatch(), "dcc multi-meta: steady dispatch with dual DCC metadata");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before &&
+		          textures.GetImage(id_a).ContentVersion() == ver_before,
+		      "dcc multi-meta: dual disjoint DCC metadata skips steady checks without ContentVersion churn");
+		std::vector<uint8_t> dirty(4096, 0x00);
+		Libs::LibKernel::Memory::WriteBacking(meta_a, dirty.data(), dirty.size());
+		buffers.InvalidateMemory(meta_a, dirty.size());
+		const auto inv_checks   = ImageHeapTestAccess::DccChecks(heap);
+		const auto inv_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc multi-meta: dispatch after modifying meta_a");
+		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks &&
+		          ImageHeapTestAccess::Resolves(heap) > inv_resolves,
+		      "dcc multi-meta: modifying meta_a invalidates stamp");
+	}
+
+	{
+		const auto           mip_data      = right;
+		const auto           mip_meta_full = right + 0x20000u;
+		const auto           mip_meta_1    = right + 0x30000u;
+		std::vector<uint8_t> codes(16384, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(mip_meta_full, codes.data(), codes.size());
+		buffers.InvalidateMemory(mip_meta_full, codes.size());
+		Libs::LibKernel::Memory::WriteBacking(mip_meta_1, codes.data(), codes.size());
+		buffers.InvalidateMemory(mip_meta_1, codes.size());
+		auto full_val      = HeapTexture(mip_data);
+		full_val.dwords[2] = 63u | (63u << 14u);
+		full_val.dwords[3] = 0xfacu | (static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u) |
+		                     (2u << 16u) | (9u << 28u);
+		set_dcc(full_val, mip_meta_full);
+		auto mip1_val      = HeapTexture(mip_data);
+		mip1_val.dwords[2] = 63u | (63u << 14u);
+		mip1_val.dwords[3] = 0xfacu | (static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u) |
+		                     (9u << 28u);
+		set_dcc(mip1_val, mip_meta_1);
+		auto alias_val      = HeapTexture(mip_data);
+		alias_val.dwords[2] = 7u | (7u << 14u);
+		alias_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		IR::ImageResource root;
+		root.dimension           = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto alias_res           = root;
+		alias_res.resource_class = IR::ImageResourceClass::Sampled;
+		alias_res.numeric_class  = Prospero::TextureNumericClass::Float;
+		alias_res.read           = true;
+		const auto alias_bind    = executor.ResolveTexture(alias_res, alias_val);
+		if (!alias_bind.image_id) {
+			Check(false, "dcc multi-meta exact: alias registers");
+			finish(layout.value);
+			return;
+		}
+		std::vector<IR::DescriptorValue> values {full_val, mip1_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc multi-meta exact: admit 3-mip and 1-mip DCC views");
+		const auto id_full = ImageHeapTestAccess::BoundImage(heap, full_val);
+		const auto id_mip1 = ImageHeapTestAccess::BoundImage(heap, mip1_val);
+		Check(static_cast<bool>(id_full) && id_full == id_mip1,
+		      "dcc multi-meta exact: 3-mip and 1-mip views share one image");
+		if (!id_full || id_full != id_mip1) {
+			finish(layout.value);
+			return;
+		}
+		Check(dispatch(), "dcc multi-meta exact: stabilize 3-mip and 1-mip views");
+		Check(dispatch(), "dcc multi-meta exact: stamp 3-mip and 1-mip views");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		const auto ver_before      = textures.GetImage(id_full).ContentVersion();
+		for (uint32_t i = 0; i < 6u; ++i) {
+			Check(dispatch(), "dcc multi-meta exact: steady dispatch with 3-mip and 1-mip views");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before &&
+		          textures.GetImage(id_full).ContentVersion() == ver_before,
+		      "dcc multi-meta exact: 1-mip exact view skips steady checks without ContentVersion churn");
+		std::vector<uint8_t> dirty(4096, 0x00);
+		Libs::LibKernel::Memory::WriteBacking(mip_meta_1, dirty.data(), dirty.size());
+		buffers.InvalidateMemory(mip_meta_1, dirty.size());
+		const auto inv_checks   = ImageHeapTestAccess::DccChecks(heap);
+		const auto inv_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc multi-meta exact: dispatch after modifying mip_meta_1");
+		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks &&
+		          ImageHeapTestAccess::Resolves(heap) > inv_resolves,
+		      "dcc multi-meta exact: modifying mip_meta_1 invalidates stamp");
+	}
+
+	{
+		const auto           st_depth_data = base + 0x1c0000u;
+		const auto           st_data       = base + 0x1d0000u;
+		const auto           st_meta       = base + 0x1e0000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(st_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(st_meta, codes.size());
+		auto dcc_val = HeapTexture(st_data);
+		dcc_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(dcc_val, st_meta);
+		IR::ImageResource root;
+		root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		TextureCache::ImageDesc depth_desc {};
+		depth_desc.type                      = TextureCache::BindingType::DepthTarget;
+		depth_desc.info.data                 = {st_depth_data, 0x10000u};
+		depth_desc.info.stencil              = {st_data, 0x10000u};
+		depth_desc.info.pixel_format         = vk::Format::eD32SfloatS8Uint;
+		depth_desc.info.guest_format         = Prospero::BufferFormat::k32Float;
+		depth_desc.info.type                 = Prospero::ImageType::kColor2D;
+		depth_desc.info.extent               = vk::Extent3D {16u, 16u, 1u};
+		depth_desc.info.resources            = {1u, 1u};
+		depth_desc.info.tile_mode            = Prospero::TileMode::kDepth;
+		depth_desc.info.bytes_per_block      = 4u;
+		depth_desc.info.pitch                = 64u;
+		depth_desc.info.UpdateSize();
+		depth_desc.info.stencil              = {st_data, 0x10000u};
+		depth_desc.view_info.format          = vk::Format::eD32SfloatS8Uint;
+		depth_desc.view_info.type            = vk::ImageViewType::e2D;
+		depth_desc.view_info.aspect          = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+		depth_desc.view_info.usage           = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+		const auto depth_id                  = textures.FindImage(depth_desc, true);
+		ImageId    stencil_id {};
+		const auto depth_view = depth_id
+		                            ? textures.FindDepthTarget(depth_id, depth_desc, &stencil_id, {1.0f, 0u})
+		                            : vk::ImageView {};
+		if (!depth_id || !depth_view || !stencil_id) {
+			Check(false, "dcc stencil alias: depth+stencil target registers");
+			finish(layout.value);
+			return;
+		}
+		auto& stencil_image = textures.GetImage(stencil_id);
+		auto& depth_image   = textures.GetImage(depth_id);
+		Check(stencil_image.depth_id == depth_id && stencil_image.registered,
+		      "dcc stencil alias: stencil plane links to parent depth image");
+		std::vector<IR::DescriptorValue> values {dcc_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc stencil alias: admit color DCC image overlapping stencil plane");
+		Check(dispatch(), "dcc stencil alias: stamp color DCC image overlapping stencil plane");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		for (uint32_t i = 0; i < 4u; ++i) {
+			Check(dispatch(), "dcc stencil alias: steady dispatch with stencil-plane alias");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc stencil alias: stencil-plane alias skips steady checks");
+		depth_image.ContentChanged();
+		const auto inv_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc stencil alias: dispatch after parent depth ContentChanged");
+		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks,
+		      "dcc stencil alias: parent depth ContentChanged invalidates stamp");
+	}
+
+	{
+		const auto           data_a = right + 0xc0000u;
+		const auto           meta_a = right + 0xd0000u;
+		const auto           data_b = right + 0xe0000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(meta_a, codes.data(), codes.size());
+		buffers.InvalidateMemory(meta_a, codes.size());
+		auto dcc_a = HeapTexture(data_a);
+		dcc_a.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(dcc_a, meta_a);
+		auto alias_a      = HeapTexture(data_a);
+		alias_a.dwords[2] = 7u | (7u << 14u);
+		alias_a.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		IR::ImageResource root;
+		root.dimension           = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto alias_res           = root;
+		alias_res.resource_class = IR::ImageResourceClass::Sampled;
+		alias_res.numeric_class  = Prospero::TextureNumericClass::Float;
+		alias_res.read           = true;
+		const auto alias_bind    = executor.ResolveTexture(alias_res, alias_a);
+		if (!alias_bind.image_id) {
+			Check(false, "dcc dormant skip: alias registers");
+			finish(layout.value);
+			return;
+		}
+		auto                             plain_b = HeapTexture(data_b);
+		std::vector<IR::DescriptorValue> values_a {dcc_a};
+		std::vector<IR::DescriptorValue> values_b {plain_b};
+		const auto                       dispatch_list = [&](std::vector<IR::DescriptorValue>& vals) {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &vals, .root = &root, .values = vals}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch_list(values_a), "dcc dormant skip: admit list A");
+		Check(dispatch_list(values_a), "dcc dormant skip: stamp list A");
+		textures.GetImage(alias_bind.image_id).ContentChanged();
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch_list(values_b), "dcc dormant skip: dispatch unrelated list B");
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc dormant skip: dormant aliased DCC entry is skipped during unrelated dispatch");
+		Check(dispatch_list(values_a), "dcc dormant skip: dispatch list A again after alias change");
+		Check(ImageHeapTestAccess::DccChecks(heap) > checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) > resolves_before,
+		      "dcc dormant skip: aliased DCC entry is re-checked and resolved when list A becomes active");
 	}
 
 	{

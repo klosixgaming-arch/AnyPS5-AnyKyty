@@ -209,6 +209,7 @@ private:
 	RenderContext&                                    m_context;
 
 	void InitializeSlots();
+	bool EnsureSlots();
 	void DestroySlots();
 
 	struct Allocation {
@@ -372,8 +373,9 @@ private:
 	bool RecordBuildBatch(const CommandRecorder& command, bool urgent_only, bool& gathered);
 	void ProcessReadback(Readback& readback);
 
-	bool              m_enabled = false;
-	bool              m_cleared = false;
+	bool              m_enabled           = false;
+	std::atomic<bool> m_slots_initialized {false};
+	bool              m_cleared           = false;
 
 	vk::DescriptorSetLayout m_walk_descriptor_layout = nullptr;
 	vk::PipelineLayout      m_tlas_layout       = nullptr;

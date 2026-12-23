@@ -42,6 +42,7 @@ public:
 	void SendReadbackCommandSync(Common::UniqueFunction<void>&& command);
 	[[nodiscard]] bool PostReadbackCommand(Common::UniqueFunction<void>&& command);
 	void PostUrgentCommand(Common::UniqueFunction<void>&& command, bool drain_copies);
+	[[nodiscard]] bool OverlapsBlockedWait(uint64_t vaddr, uint64_t size) const noexcept;
 	uint64_t WaitForOrderedOperations(uint64_t begin, uint64_t end);
 	[[nodiscard]] uint64_t UnorderedForwardLimit(uint64_t begin, uint64_t limit);
 	void NoteOrderedSequence(uint64_t sequence) noexcept { m_cp_ordered = std::max(m_cp_ordered, sequence); }
@@ -148,7 +149,8 @@ private:
 	void              StopExecution();
 	void              ExecuteSync(Common::UniqueFunction<void>&& command);
 	bool              Process(Submission& submission);
-	bool              HasReadyCommands(std::optional<uint32_t> exclude_queue = std::nullopt);
+	bool              HasReadyCommands(std::optional<uint32_t> exclude_queue = std::nullopt,
+	                                   bool include_in_flight = false);
 	bool              CanDeferFlush(bool has_ready) noexcept;
 	void              ResetDeferredFlush() noexcept;
 	void              NotifyLabelProgress();
@@ -219,7 +221,9 @@ private:
 		std::atomic_uint64_t mask {0};
 		std::atomic_uint64_t shape {0};
 	};
+	static_assert(QueueCount <= 64);
 	std::array<BlockedSlot, QueueCount> m_blocked_slots;
+	std::atomic<uint64_t>               m_blocked_slot_mask {0};
 	std::atomic_bool                    m_hold {false};
 	bool                                m_in_submission = false;
 	uint64_t                            m_last_submission_sequence = 0;

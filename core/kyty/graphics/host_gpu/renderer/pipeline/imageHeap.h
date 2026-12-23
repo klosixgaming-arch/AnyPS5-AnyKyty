@@ -191,44 +191,67 @@ private:
 		ImageId    sole_image;
 	};
 
-	static constexpr size_t MaxStampAliases = 8;
+	static constexpr size_t MaxStampAliases     = 32;
+	static constexpr size_t InlineWatchedRanges = 16;
 
 	struct DccStampAlias {
 		ImageId  id;
+		ImageId  depth_id;
 		uint64_t serial    = 0;
 		uint64_t content   = 0;
 		uint64_t uploads   = 0;
 		bool     is_target = false;
+		bool     is_depth  = false;
 	};
 
 	struct DccStamp {
-		ImageId                                    image;
-		uint64_t                                   content               = 0;
-		uint64_t                                   uploads               = 0;
-		uint64_t                                   gpu                   = 0;
-		uint64_t                                   clears                = 0;
-		uint64_t                                   metas                 = 0;
-		uint64_t                                   hot                   = 0;
-		uint64_t                                   cpu                   = 0;
-		uint64_t                                   global_cpu            = 0;
-		uint64_t                                   gc                    = 0;
-		uint64_t                                   image_epoch           = 0;
-		uint64_t                                   mapping_epoch         = 0;
-		uint64_t                                   backing_epoch         = 0;
-		uint64_t                                   color_metadata_base   = 0;
-		uint32_t                                   frame                 = 0;
-		GuestRange                                 image_data {};
-		ImageMetadataInfo                          image_meta {};
-		std::array<DccStampAlias, MaxStampAliases> aliases {};
-		uint8_t                                    alias_count             = 0;
-		bool                                       aliased                 = false;
-		bool                                       hot_pages               = false;
-		bool                                       has_color_metadata_base = false;
-		bool                                       settled                 = false;
-		bool                                       has_gpu                 = false;
-		bool                                       is_gpu_modified         = false;
-		bool                                       target_is_target        = false;
-		bool                                       valid                   = false;
+		ImageId                                     image;
+		uint64_t                                    content               = 0;
+		uint64_t                                    uploads               = 0;
+		uint64_t                                    gpu                   = 0;
+		uint64_t                                    clears                = 0;
+		uint64_t                                    metas                 = 0;
+		uint64_t                                    hot                   = 0;
+		uint64_t                                    cpu                   = 0;
+		uint64_t                                    chunk_cpu             = 0;
+		uint64_t                                    global_cpu            = 0;
+		uint64_t                                    gc                    = 0;
+		uint64_t                                    image_epoch           = 0;
+		uint64_t                                    mapping_epoch         = 0;
+		uint64_t                                    backing_epoch         = 0;
+		uint64_t                                    color_metadata_base   = 0;
+		uint64_t                                    watched_min           = 0;
+		uint64_t                                    watched_max           = 0;
+		uint32_t                                    frame                 = 0;
+		GuestRange                                  image_data {};
+		ImageMetadataInfo                           image_meta {};
+		std::array<DccStampAlias, MaxStampAliases>  aliases {};
+		std::array<GuestRange, InlineWatchedRanges> watched_ranges {};
+		std::vector<GuestRange>                     watched_overflow;
+		uint8_t                                     alias_count             = 0;
+		uint8_t                                     watched_count           = 0;
+		bool                                        aliased                 = false;
+		bool                                        same_backing            = false;
+		bool                                        frame_bound             = false;
+		bool                                        hot_pages               = false;
+		bool                                        has_color_metadata_base = false;
+		bool                                        has_chunk_cpu           = false;
+		bool                                        settled                 = false;
+		bool                                        has_gpu                 = false;
+		bool                                        is_gpu_modified         = false;
+		bool                                        target_is_target        = false;
+		bool                                        valid                   = false;
+
+		template <typename Fn>
+		bool AllWatched(Fn&& fn) const {
+			for (uint8_t i = 0; i < watched_count; ++i) {
+				if (!fn(watched_ranges[i])) return false;
+			}
+			for (const auto& range: watched_overflow) {
+				if (!fn(range)) return false;
+			}
+			return true;
+		}
 	};
 
 	struct DccEntry {
@@ -495,9 +518,10 @@ private:
 	Discovery RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc, ImageId image,
 	                   uint64_t mappings, uint64_t backing);
 	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
-	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr);
+	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr,
+	                  bool* deferred_out = nullptr);
 	[[nodiscard]] uint64_t CpuEpochOf(const Discovery& last);
-	[[nodiscard]] bool     HasSoleBackingCached(GuestRange range);
+	[[nodiscard]] bool     HasSoleBackingCached(GuestRange range, bool allow_unmapped = false);
 	DccStamp StampDcc(DccEntry& entry);
 	bool     DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache);
 	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
@@ -604,6 +628,7 @@ private:
 	std::vector<DccEntry>                                               m_dcc_watched;
 	EpochChanges                                                        m_dcc_clear_changes;
 	EpochChanges                                                        m_dcc_meta_changes;
+	EpochChanges                                                        m_dcc_gpu_changes;
 	std::vector<GuestRange>                                             m_dcc_dirty_ranges;
 	std::vector<size_t>                                                 m_dcc_dirty_indices;
 	std::vector<ListCopy>                                               m_list_copies;
@@ -615,11 +640,12 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_image_set_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_cached_backing_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
-	static constexpr size_t SoleBackingCacheSize = 256;
+	static constexpr size_t SoleBackingCacheSize = 4096;
 	struct SoleBackingCacheEntry {
 		uint64_t address = 0;
 		uint64_t size    = 0;
 		uint64_t epoch   = 0;
+		uint8_t  state   = 0;
 	};
 	uint64_t                                                            m_sole_backing_epoch = 0;
 	std::vector<SoleBackingCacheEntry>                                  m_sole_backing_cache;

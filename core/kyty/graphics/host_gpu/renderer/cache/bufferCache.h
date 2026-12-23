@@ -190,11 +190,11 @@ public:
 	    uint64_t size, const std::function<void(uint8_t*, uint64_t)>& write);
 	[[nodiscard]] uint64_t StreamUpload(const void* data, uint64_t size, uint64_t alignment);
 	[[nodiscard]] vk::DeviceAddress TableUpload(const void* data, uint64_t size);
-	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds, bool force_gpu = false);
 	[[nodiscard]] bool ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t source,
 	                                   uint64_t pattern);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
-	                bool src_gds);
+	                bool src_gds, bool force_gpu = false);
 	void ScheduleCopyFeedback(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
@@ -231,7 +231,12 @@ public:
 	};
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing = true);
 	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size, GpuLabelToken* token = nullptr);
+	[[nodiscard]] bool BeginDeferredClockLabel(uint64_t address, uint64_t size, GpuLabelToken* token);
+	[[nodiscard]] bool PrepareGpuOrderedWrite(uint64_t address, uint64_t size);
+	[[nodiscard]] bool WriteGpuData(uint64_t address, const void* data, uint64_t size);
 	void               CompleteGpuLabel(const GpuLabelToken& token);
+	void               CompleteDeferredClockLabel(const GpuLabelToken& token, uint64_t value);
+	void               CancelDeferredClockLabel(const GpuLabelToken& token);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);
 	}
@@ -321,6 +326,15 @@ public:
 	[[nodiscard]] bool ForEachGpuWriteSince(uint64_t epoch, Fn&& fn) const noexcept {
 		return m_gpu_write_epochs.ForEachWriteSince(epoch, std::forward<Fn>(fn));
 	}
+	[[nodiscard]] uint64_t RegionCpuDirtyEpoch(uint64_t index) const {
+		return m_memory_tracker.RegionCpuDirtyEpoch(index);
+	}
+	[[nodiscard]] uint64_t RangeCpuDirtyEpoch(uint64_t vaddr, uint64_t size) const noexcept {
+		return m_memory_tracker.RangeCpuDirtyEpoch(vaddr, size);
+	}
+	[[nodiscard]] uint64_t RangeChunkCpuDirtyEpoch(uint64_t vaddr, uint64_t size) const noexcept {
+		return m_memory_tracker.RangeChunkCpuDirtyEpoch(vaddr, size);
+	}
 	[[nodiscard]] uint64_t CpuDirtyEpoch(uint64_t vaddr, uint64_t size) const {
 		uint64_t epoch = 0;
 		for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size;
@@ -367,6 +381,7 @@ public:
 	void               PaceGuestMirror();
 	void CommitWriteTicks();
 	void NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick);
+	void DropWaitLabels(uint64_t address, uint64_t bytes);
 	void MaterializeWaitLabels(uint64_t address, uint64_t bytes);
 	void CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
 	                      Buffer& result);
@@ -575,11 +590,11 @@ private:
 		std::atomic<uint64_t> begin {0};
 		std::atomic<uint64_t> end {0};
 	};
-	static constexpr size_t                       GpuLineSlots   = size_t {1} << 18u;
-	static constexpr size_t                       GpuLineProbes  = 16;
+	static constexpr size_t                       GpuLineSlots   = size_t {1} << 20u;
+	static constexpr size_t                       GpuLineProbes  = 32;
 	static constexpr size_t                       GpuDwordSlots  = size_t {1} << 16u;
 	static constexpr size_t                       GpuDwordWays   = 8;
-	static constexpr size_t                       GpuLineRanges  = 64;
+	static constexpr size_t                       GpuLineRanges  = 512;
 	static constexpr size_t                       PageWriteTickSlots = 4096;
 	std::unique_ptr<GpuLineSlot[]>                m_gpu_line_slots  = std::make_unique<GpuLineSlot[]>(GpuLineSlots);
 	std::unique_ptr<GpuDwordSlot[]>               m_gpu_dword_slots = std::make_unique<GpuDwordSlot[]>(GpuDwordSlots);
@@ -592,11 +607,17 @@ private:
 	void                                          NoteDeviceAddressWriteTick() noexcept;
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_current_ranges {};
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_ever_ranges {};
-	std::atomic<bool>                             m_gpu_line_overflow {false};
+	std::atomic<uint64_t>                         m_gpu_line_gen {0};
+	std::atomic<bool>                             m_gpu_line_current_overflow {false};
+	std::atomic<bool>                             m_gpu_line_ever_overflow {false};
+	size_t                                        m_gpu_line_last_compact_live = 0;
+	size_t                                        m_gpu_line_cleared_since_compact = 0;
 	std::atomic<uint32_t>                         m_indirect_writes_pending {0};
 	static constexpr size_t                       GpuLineMemo = 8;
 	std::array<GpuLineRange, GpuLineMemo>         m_gpu_line_memo {};
 	size_t                                        m_gpu_line_memo_next = 0;
+	[[nodiscard]] bool                            CompactCurrentGpuLinesLocked() noexcept;
+	[[nodiscard]] bool                            InsertCurrentGpuLineRangeLocked(uint64_t vaddr, uint64_t end) noexcept;
 	[[nodiscard]] GpuDwordSlot*                   FindGpuDwordSlot(uint64_t page) noexcept;
 	[[nodiscard]] GpuDwordSlot*                   FindOrCreateGpuDwordSlot(uint64_t page) noexcept;
 	void                                          ReleaseGpuDwordSlot(GpuDwordSlot& slot) noexcept;
@@ -865,6 +886,15 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>> m_sync_spans;
 	std::vector<std::pair<uint64_t, size_t>>                m_set_visits;
 	std::vector<std::vector<std::pair<uint64_t, uint64_t>>> m_set_chunks;
+	struct PendingReplayedCopy {
+		uint64_t begin;
+		uint64_t end;
+		uint64_t payload_offset;
+		uint64_t size;
+	};
+	std::vector<uint8_t>             m_replay_payload;
+	std::vector<PendingReplayedCopy> m_replay_pending;
+	std::vector<vk::BufferCopy>      m_replay_copies;
 	uint32_t m_device_syncs     = 0;
 	uint32_t m_device_sync_pass = 0;
 	uint32_t m_device_full_pass = 0;

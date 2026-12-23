@@ -247,9 +247,35 @@ void GuestHostView::HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair
 
 void GuestHostView::UpdateHoleFlagsLocked() {
 	m_has_holes.store(!m_holes.empty(), std::memory_order_release);
-	m_has_refreshable_holes.store(
-	    std::ranges::any_of(m_holes, [](const auto& entry) { return entry.second.deferred || entry.second.host != nullptr; }),
-	    std::memory_order_release);
+	bool refreshable = false;
+	bool deferred    = false;
+	for (const auto& entry: m_holes) {
+		if (entry.second.deferred) {
+			deferred    = true;
+			refreshable = true;
+			break;
+		}
+		if (entry.second.host != nullptr) refreshable = true;
+	}
+	m_has_deferred_holes = deferred;
+	m_has_refreshable_holes.store(refreshable, std::memory_order_release);
+}
+
+void GuestHostView::RecordHoleDeltaLocked(uint64_t guest, const Hole& hole, bool added) {
+	if (hole.host == nullptr || hole.deferred || m_cached_hole_deltas_overflow) return;
+	if (m_cached_hole_deltas.size() >= MaxCachedHoleDeltas) {
+		m_cached_hole_deltas.clear();
+		m_cached_hole_deltas_overflow = true;
+		return;
+	}
+	m_cached_hole_deltas.push_back({.guest         = guest,
+	                                .end           = hole.end,
+	                                .host          = hole.host,
+	                                .blocks        = hole.blocks,
+	                                .direct_blocks = hole.direct_blocks,
+	                                .epoch         = hole.epoch,
+	                                .id            = hole.id,
+	                                .added         = added});
 }
 
 void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
@@ -265,9 +291,12 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 		if (run.guest >= run.end) continue;
 		auto guest = run.guest;
 		Hole hole {.end = run.end, .host = run.host, .blocks = guest_blocks, .direct_blocks = direct_blocks, .epoch = epoch,
-		           .deferred = run.deferred};
+		           .id = m_next_hole_id++, .deferred = run.deferred};
 		auto next  = m_holes.lower_bound(guest);
-		if (next != m_holes.end() && next->first == guest) next = m_holes.erase(next);
+		if (next != m_holes.end() && next->first == guest) {
+			RecordHoleDeltaLocked(next->first, next->second, false);
+			next = m_holes.erase(next);
+		}
 		if (next != m_holes.begin()) {
 			const auto before = std::prev(next);
 			const bool same_backing = before->second.host == nullptr
@@ -277,6 +306,7 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 				stamp(hole, before->second);
 				hole.host = before->second.host;
 				guest     = before->first;
+				RecordHoleDeltaLocked(before->first, before->second, false);
 				m_holes.erase(before);
 			}
 		}
@@ -287,9 +317,11 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 			if (next->first == hole.end && same_backing && next->second.deferred == hole.deferred) {
 				stamp(hole, next->second);
 				hole.end = next->second.end;
+				RecordHoleDeltaLocked(next->first, next->second, false);
 				m_holes.erase(next);
 			}
 		}
+		RecordHoleDeltaLocked(guest, hole, true);
 		m_holes.emplace(guest, hole);
 	}
 	UpdateHoleFlagsLocked();
@@ -313,6 +345,7 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end, bool update_fl
 			                                .blocks        = hole.blocks,
 			                                .direct_blocks = hole.direct_blocks,
 			                                .epoch         = hole.epoch,
+			                                .id            = m_next_hole_id++,
 			                                .deferred      = hole.deferred});
 		}
 		if (hole.end > end) {
@@ -321,11 +354,16 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end, bool update_fl
 			                              .blocks        = hole.blocks,
 			                              .direct_blocks = hole.direct_blocks,
 			                              .epoch         = hole.epoch,
+			                              .id            = m_next_hole_id++,
 			                              .deferred      = hole.deferred});
 		}
+		RecordHoleDeltaLocked(guest, hole, false);
 		at = m_holes.erase(at);
 	}
-	for (const auto& [guest, hole]: kept) m_holes.emplace(guest, hole);
+	for (const auto& [guest, hole]: kept) {
+		RecordHoleDeltaLocked(guest, hole, true);
+		m_holes.emplace(guest, hole);
+	}
 	if (update_flags) UpdateHoleFlagsLocked();
 	if (changed) {
 		m_holes_version++;
@@ -353,11 +391,21 @@ bool GuestHostView::UsingSharedHostImports() const noexcept {
 #endif
 }
 
+void GuestHostView::NoteShareableChangeLocked(const uint8_t* begin, const uint8_t* end) {
+	const auto version = m_shareable_version.fetch_add(1, std::memory_order_release) + 1;
+	constexpr std::size_t MaxDirty = 256;
+	if (m_shareable_dirty.size() >= MaxDirty) {
+		m_shareable_dirty.erase(m_shareable_dirty.begin(),
+		                        m_shareable_dirty.begin() + static_cast<std::ptrdiff_t>(m_shareable_dirty.size() - MaxDirty + 1));
+	}
+	m_shareable_dirty.push_back({.version = version, .begin = begin, .end = end});
+}
+
 uint64_t GuestHostView::ShareLocked(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import,
                                     bool require_full) {
 	const auto next = m_shareable.upper_bound(host);
 	if (next != m_shareable.begin()) {
-		auto&       hosted     = m_hosted.at(std::prev(next)->second);
+		auto&       hosted     = m_hosted.at(std::prev(next)->second.memory);
 		const auto& allocation = hosted.allocation;
 		if (host < allocation.host + allocation.bytes) {
 			const auto offset = static_cast<uint64_t>(host - allocation.host);
@@ -388,7 +436,12 @@ void GuestHostView::Seal(const Imported& import) {
 	const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
 	if (found == m_hosted.end()) return;
 	const auto at = m_shareable.find(found->second.allocation.host);
-	if (at != m_shareable.end() && at->second == found->first) m_shareable.erase(at);
+	if (at != m_shareable.end() && at->second.memory == found->first) {
+		const auto* begin = at->first;
+		const auto* end   = at->second.end;
+		m_shareable.erase(at);
+		NoteShareableChangeLocked(begin, end);
+	}
 }
 
 bool GuestHostView::Unshare(Imported& import) {
@@ -399,7 +452,12 @@ bool GuestHostView::Unshare(Imported& import) {
 	if (found == m_hosted.end()) return true;
 	if (--found->second.users != 0) return false;
 	const auto at = m_shareable.find(found->second.allocation.host);
-	if (at != m_shareable.end() && at->second == found->first) m_shareable.erase(at);
+	if (at != m_shareable.end() && at->second.memory == found->first) {
+		const auto* begin = at->first;
+		const auto* end   = at->second.end;
+		m_shareable.erase(at);
+		NoteShareableChangeLocked(begin, end);
+	}
 	import = found->second.allocation;
 	m_hosted.erase(found);
 	return true;
@@ -609,9 +667,8 @@ bool GuestHostView::ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t byt
 			win_end = std::min(win_end, Common::AlignDown(reinterpret_cast<uintptr_t>(next->first), step));
 		}
 		if (next != m_shareable.begin()) {
-			const auto& prev_alloc = m_hosted.at(std::prev(next)->second).allocation;
-			const auto  prev_end   = reinterpret_cast<uintptr_t>(prev_alloc.host) + prev_alloc.bytes;
-			win_begin              = std::max(win_begin, Common::AlignUp(prev_end, step));
+			const auto prev_end = reinterpret_cast<uintptr_t>(std::prev(next)->second.end);
+			win_begin           = std::max(win_begin, Common::AlignUp(prev_end, step));
 		}
 	}
 	if (win_begin > host_addr || win_end < host_addr + bytes || win_end - win_begin <= bytes) return false;
@@ -640,14 +697,15 @@ bool GuestHostView::ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t byt
 			    next != m_shareable.end() && reinterpret_cast<uintptr_t>(next->first) < aligned_end;
 			bool overlaps_prev = false;
 			if (next != m_shareable.begin()) {
-				const auto& prev_alloc = m_hosted.at(std::prev(next)->second).allocation;
-				overlaps_prev          = reinterpret_cast<uintptr_t>(prev_alloc.host) + prev_alloc.bytes > aligned_begin;
+				overlaps_prev = reinterpret_cast<uintptr_t>(std::prev(next)->second.end) > aligned_begin;
 			}
 			if (overlaps_next || overlaps_prev) {
 				conflict = true;
 			} else {
 				m_hosted[static_cast<VkDeviceMemory>(slab.memory)] = {.allocation = slab, .users = 1};
-				m_shareable[slab.host]                             = static_cast<VkDeviceMemory>(slab.memory);
+				m_shareable[slab.host]                             = {.memory = static_cast<VkDeviceMemory>(slab.memory),
+				                                                      .end    = slab.host + slab.bytes};
+				NoteShareableChangeLocked(slab.host, slab.host + slab.bytes);
 				const auto off                                     = static_cast<uint64_t>(host - slab.host);
 				import.buffer                                      = slab.buffer;
 				import.memory                                      = slab.memory;
@@ -697,12 +755,13 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 			    next != m_shareable.end() && next->first < import.host + import.bytes;
 			bool overlaps_prev = false;
 			if (next != m_shareable.begin()) {
-				const auto& prev_alloc = m_hosted.at(std::prev(next)->second).allocation;
-				overlaps_prev          = prev_alloc.host + prev_alloc.bytes > import.host;
+				overlaps_prev = std::prev(next)->second.end > import.host;
 			}
 			if (!overlaps_next && !overlaps_prev) {
 				m_hosted[static_cast<VkDeviceMemory>(import.memory)] = {.allocation = import, .users = 1};
-				m_shareable[import.host]                             = static_cast<VkDeviceMemory>(import.memory);
+				m_shareable[import.host]                             = {.memory = static_cast<VkDeviceMemory>(import.memory),
+				                                                        .end    = import.host + import.bytes};
+				NoteShareableChangeLocked(import.host, import.host + import.bytes);
 			}
 		}
 		if (import.memory) made.push_back(import);
@@ -912,138 +971,472 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 
 void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size || !HasRefreshableHoles()) return;
-	uint64_t       guest_blocks  = 0;
-	uint64_t       direct_blocks = 0;
-	const uint8_t* view          = nullptr;
-	uint64_t       guest_bytes   = 0;
-	uint64_t       view_bytes    = 0;
-	const bool     counted       = LibKernel::Memory::TryGetBackingFileBlocks(guest_blocks, direct_blocks) &&
-	                     LibKernel::Memory::GuestViewRange(&view, &guest_bytes, &view_bytes);
+	std::lock_guard refresh_lock(m_refresh_mutex);
+	uint64_t        guest_blocks  = 0;
+	uint64_t        direct_blocks = 0;
+	const uint8_t*  view          = nullptr;
+	uint64_t        guest_bytes   = 0;
+	uint64_t        view_bytes    = 0;
+	const bool      counted       = LibKernel::Memory::TryGetBackingFileBlocks(guest_blocks, direct_blocks) &&
+	                      LibKernel::Memory::GuestViewRange(&view, &guest_bytes, &view_bytes);
 	if (!counted) {
 		guest_blocks  = UINT64_MAX;
 		direct_blocks = UINT64_MAX;
 	}
-	const auto epoch = LibKernel::Memory::BackingEpoch();
-	const auto end   = vaddr + size;
-	const auto fresh = [&](uint64_t guest, const Hole& hole) {
-		if (!counted || hole.epoch != epoch || hole.host == nullptr || hole.host < view) return false;
+	const auto epoch       = LibKernel::Memory::BackingEpoch();
+	const auto guest_epoch = LibKernel::Memory::GuestDiscardEpoch();
+	const auto end         = vaddr + size;
+	const auto is_fresh    = [&](const CachedHole& hole) {
+		if (!counted) return false;
+		if (hole.in_guest && (guest_epoch == UINT64_MAX || hole.epoch != guest_epoch || hole.blocks != guest_blocks)) {
+			return false;
+		}
+		if (hole.in_direct && hole.direct_blocks != direct_blocks) return false;
+		return hole.in_guest || hole.in_direct || hole.epoch == epoch;
+	};
+	const auto quiet_epoch = [&]() { return m_cached_has_non_file ? epoch : guest_epoch; };
+	const auto is_fresh_hole = [&](uint64_t guest, const Hole& hole) {
+		if (!counted || hole.host == nullptr || hole.host < view) return false;
 		const auto offset = static_cast<uint64_t>(hole.host - view);
 		const auto bytes  = hole.end - guest;
 		if (offset > view_bytes || bytes > view_bytes - offset) return false;
 		const bool in_guest  = offset < guest_bytes;
 		const bool in_direct = offset + bytes > guest_bytes;
-		return (!in_guest || hole.blocks == guest_blocks) && (!in_direct || hole.direct_blocks == direct_blocks);
+		if (in_guest && (guest_epoch == UINT64_MAX || hole.epoch != guest_epoch || hole.blocks != guest_blocks)) {
+			return false;
+		}
+		if (in_direct && hole.direct_blocks != direct_blocks) return false;
+		return in_guest || in_direct || hole.epoch == epoch;
 	};
-	std::vector<std::pair<uint64_t, Hole>> stale;
-	uint64_t                               holes_version_before = 0;
+	m_refresh_stale_idx.clear();
+	uint64_t holes_version_before = 0;
+	bool     cache_usable         = false;
 	{
 		std::lock_guard lock(m_mutex);
 		m_hole_checks.refreshes++;
-		if (counted && m_quiet.version == m_holes_version && m_quiet.epoch == epoch && m_quiet.guest == guest_blocks &&
-		    m_quiet.direct == direct_blocks && m_quiet.begin <= vaddr && end <= m_quiet.end) {
+		const auto q_epoch = quiet_epoch();
+		if (counted && q_epoch != UINT64_MAX && m_quiet.version == m_holes_version && m_quiet.epoch == q_epoch &&
+		    m_quiet.guest == guest_blocks && m_quiet.direct == direct_blocks && m_quiet.begin <= vaddr && end <= m_quiet.end) {
 			m_hole_checks.quiet++;
 			return;
 		}
-		auto at = m_holes.upper_bound(vaddr);
-		if (at != m_holes.begin() && std::prev(at)->second.end > vaddr) --at;
-		std::vector<std::pair<uint64_t, uint64_t>> deferred;
-		for (; at != m_holes.end() && at->first < end; ++at) {
-			if (at->second.deferred) {
-				deferred.emplace_back(at->first, at->second.end);
-				continue;
-			}
-			if (at->second.host == nullptr) continue;
-			if (fresh(at->first, at->second)) {
-				m_hole_checks.kept++;
-				if (at->second.blocks + at->second.direct_blocks != guest_blocks + direct_blocks) {
-					m_hole_checks.kept_by_file++;
+		if (counted && m_cached_holes_version == m_holes_version && m_cached_begin == vaddr && m_cached_end == end &&
+		    m_cached_view == view && m_cached_guest_bytes == guest_bytes && m_cached_view_bytes == view_bytes) {
+			cache_usable = true;
+			for (std::size_t i = 0; i < m_cached_holes.size(); ++i) {
+				const auto& hole = m_cached_holes[i];
+				if (is_fresh(hole)) {
+					m_hole_checks.kept++;
+					if (hole.blocks + hole.direct_blocks != guest_blocks + direct_blocks) {
+						m_hole_checks.kept_by_file++;
+					}
+					continue;
 				}
-				continue;
+				m_refresh_stale_idx.push_back(i);
 			}
-			stale.emplace_back(*at);
+			holes_version_before = m_holes_version;
+			m_hole_checks.checked += m_refresh_stale_idx.size();
+		} else if (counted && m_cached_holes_version != UINT64_MAX && !m_cached_hole_deltas_overflow &&
+		           !m_has_deferred_holes && m_cached_begin == vaddr && m_cached_end == end &&
+		           m_cached_view == view && m_cached_guest_bytes == guest_bytes &&
+		           m_cached_view_bytes == view_bytes) {
+			m_refresh_hole_deltas.swap(m_cached_hole_deltas);
+			m_cached_hole_deltas.clear();
+			bool need_recompute = false;
+			for (const auto& delta: m_refresh_hole_deltas) {
+				if (delta.guest >= end || delta.end <= vaddr) continue;
+				if (!delta.added) {
+					auto it = std::ranges::lower_bound(m_cached_holes, delta.host, {},
+					                                   [](const CachedHole& h) { return h.host; });
+					for (; it != m_cached_holes.end() && it->host == delta.host; ++it) {
+						if (it->id == delta.id) {
+							if (it->end - it->guest >= m_cached_max_hole_bytes || (!it->in_guest && !it->in_direct)) {
+								need_recompute = true;
+							}
+							m_cached_holes.erase(it);
+							break;
+						}
+					}
+					continue;
+				}
+				const bool in_range = delta.host >= view &&
+				                      static_cast<uint64_t>(delta.host - view) <= view_bytes &&
+				                      (delta.end - delta.guest) <=
+				                          view_bytes - static_cast<uint64_t>(delta.host - view);
+				const auto offset    = in_range ? static_cast<uint64_t>(delta.host - view) : 0;
+				const auto bytes     = delta.end - delta.guest;
+				const bool in_guest  = in_range && offset < guest_bytes;
+				const bool in_direct = in_range && offset + bytes > guest_bytes;
+				if (bytes > m_cached_max_hole_bytes) m_cached_max_hole_bytes = bytes;
+				if (!in_guest && !in_direct) m_cached_has_non_file = true;
+				auto pos = std::ranges::lower_bound(m_cached_holes, delta.host, {},
+				                                    [](const CachedHole& h) { return h.host; });
+				m_cached_holes.insert(pos, {.guest         = delta.guest,
+				                            .end           = delta.end,
+				                            .host          = delta.host,
+				                            .blocks        = delta.blocks,
+				                            .direct_blocks = delta.direct_blocks,
+				                            .epoch         = delta.epoch,
+				                            .id            = delta.id,
+				                            .in_guest      = in_guest,
+				                            .in_direct     = in_direct,
+				                            .skip_share    = false,
+				                            .share_known   = false});
+			}
+			m_refresh_hole_deltas.clear();
+			if (need_recompute) {
+				uint64_t max_hole_bytes = 0;
+				bool     has_non_file   = false;
+				for (const auto& hole: m_cached_holes) {
+					max_hole_bytes = std::max(max_hole_bytes, hole.end - hole.guest);
+					if (!hole.in_guest && !hole.in_direct) has_non_file = true;
+				}
+				m_cached_max_hole_bytes = max_hole_bytes;
+				m_cached_has_non_file   = has_non_file;
+			}
+			m_cached_holes_version = m_holes_version;
+			holes_version_before   = m_holes_version;
+			cache_usable           = true;
+			for (std::size_t i = 0; i < m_cached_holes.size(); ++i) {
+				const auto& hole = m_cached_holes[i];
+				if (is_fresh(hole)) {
+					m_hole_checks.kept++;
+					if (hole.blocks + hole.direct_blocks != guest_blocks + direct_blocks) {
+						m_hole_checks.kept_by_file++;
+					}
+					continue;
+				}
+				m_refresh_stale_idx.push_back(i);
+			}
+			m_hole_checks.checked += m_refresh_stale_idx.size();
+		} else {
+			m_cached_hole_deltas.clear();
+			m_cached_hole_deltas_overflow = false;
+			const bool can_carry =
+			    counted && !m_cached_holes.empty() &&
+			    m_cached_view == view && m_cached_guest_bytes == guest_bytes && m_cached_view_bytes == view_bytes;
+			m_cached_holes_prev.clear();
+			if (can_carry) {
+				m_cached_holes_prev.swap(m_cached_holes);
+				std::ranges::sort(m_cached_holes_prev, {}, [](const CachedHole& h) { return h.guest; });
+			} else {
+				m_cached_holes.clear();
+			}
+			uint64_t max_hole_bytes = 0;
+			bool     has_non_file   = false;
+			auto     prev_it        = m_cached_holes_prev.begin();
+			auto     at             = m_holes.upper_bound(vaddr);
+			if (at != m_holes.begin() && std::prev(at)->second.end > vaddr) --at;
+			m_refresh_deferred.clear();
+			for (; at != m_holes.end() && at->first < end; ++at) {
+				if (at->second.deferred) {
+					m_refresh_deferred.emplace_back(at->first, at->second.end);
+					continue;
+				}
+				if (at->second.host == nullptr) continue;
+				if (!counted) {
+					if (is_fresh_hole(at->first, at->second)) {
+						m_hole_checks.kept++;
+						continue;
+					}
+					m_cached_holes.push_back({.guest         = at->first,
+					                          .end           = at->second.end,
+					                          .host          = at->second.host,
+					                          .blocks        = at->second.blocks,
+					                          .direct_blocks = at->second.direct_blocks,
+					                          .epoch         = at->second.epoch,
+					                          .id            = at->second.id});
+					continue;
+				}
+				uint64_t h_blocks      = at->second.blocks;
+				uint64_t h_direct      = at->second.direct_blocks;
+				uint64_t h_epoch       = at->second.epoch;
+				bool     h_skip_share  = false;
+				bool     h_share_known = false;
+				if (can_carry) {
+					while (prev_it != m_cached_holes_prev.end() && prev_it->guest < at->first) ++prev_it;
+					if (prev_it != m_cached_holes_prev.end() && prev_it->id == at->second.id &&
+					    prev_it->guest == at->first && prev_it->end == at->second.end &&
+					    prev_it->host == at->second.host) {
+						h_blocks      = prev_it->blocks;
+						h_direct      = prev_it->direct_blocks;
+						h_epoch       = prev_it->epoch;
+						h_skip_share  = prev_it->skip_share;
+						h_share_known = prev_it->share_known;
+					}
+				}
+				const bool in_range = at->second.host >= view &&
+				                      static_cast<uint64_t>(at->second.host - view) <= view_bytes &&
+				                      (at->second.end - at->first) <= view_bytes - static_cast<uint64_t>(at->second.host - view);
+				const auto offset    = in_range ? static_cast<uint64_t>(at->second.host - view) : 0;
+				const auto bytes     = at->second.end - at->first;
+				max_hole_bytes       = std::max(max_hole_bytes, bytes);
+				const bool in_guest  = in_range && offset < guest_bytes;
+				const bool in_direct = in_range && offset + bytes > guest_bytes;
+				if (!in_guest && !in_direct) has_non_file = true;
+				m_cached_holes.push_back({.guest         = at->first,
+				                          .end           = at->second.end,
+				                          .host          = at->second.host,
+				                          .blocks        = h_blocks,
+				                          .direct_blocks = h_direct,
+				                          .epoch         = h_epoch,
+				                          .id            = at->second.id,
+				                          .in_guest      = in_guest,
+				                          .in_direct     = in_direct,
+				                          .skip_share    = h_skip_share,
+				                          .share_known   = h_share_known});
+			}
+			for (const auto& [from, to]: m_refresh_deferred) DropHolesLocked(from, to, false);
+			if (!m_refresh_deferred.empty()) UpdateHoleFlagsLocked();
+			holes_version_before = m_holes_version;
+			if (counted) {
+				std::ranges::sort(m_cached_holes, {}, [](const CachedHole& h) { return h.host; });
+				m_cached_holes_version  = m_holes_version;
+				m_cached_max_hole_bytes = max_hole_bytes;
+				m_cached_has_non_file   = has_non_file;
+				if (!can_carry) {
+					m_cached_shareable_version = UINT64_MAX;
+				}
+				m_cached_begin             = vaddr;
+				m_cached_end               = end;
+				m_cached_view              = view;
+				m_cached_guest_bytes       = guest_bytes;
+				m_cached_view_bytes        = view_bytes;
+				cache_usable               = true;
+				for (std::size_t i = 0; i < m_cached_holes.size(); ++i) {
+					const auto& hole = m_cached_holes[i];
+					if (is_fresh(hole)) {
+						m_hole_checks.kept++;
+						if (hole.blocks + hole.direct_blocks != guest_blocks + direct_blocks) {
+							m_hole_checks.kept_by_file++;
+						}
+						continue;
+					}
+					m_refresh_stale_idx.push_back(i);
+				}
+			} else {
+				m_cached_holes_version = UINT64_MAX;
+				for (std::size_t i = 0; i < m_cached_holes.size(); ++i) m_refresh_stale_idx.push_back(i);
+			}
+			m_hole_checks.checked += m_refresh_stale_idx.size();
 		}
-		for (const auto& [from, to]: deferred) DropHolesLocked(from, to, false);
-		if (!deferred.empty()) UpdateHoleFlagsLocked();
-		holes_version_before = m_holes_version;
-		m_hole_checks.checked += stale.size();
-		if (counted && stale.empty()) {
+		const auto q_epoch_store = quiet_epoch();
+		if (counted && q_epoch_store != UINT64_MAX && m_refresh_stale_idx.empty()) {
 			m_quiet = {.begin   = vaddr,
 			           .end     = end,
 			           .guest   = guest_blocks,
 			           .direct  = direct_blocks,
-			           .epoch   = epoch,
+			           .epoch   = q_epoch_store,
 			           .version = m_holes_version};
 		}
 	}
-	if (stale.empty()) return;
-	if (counted) {
-		std::ranges::sort(stale, {}, [](const auto& entry) { return entry.second.host; });
-	}
-	std::vector<uint8_t> skip_share;
-	if (counted && !WindowsViewImports() && UsingSharedHostImports()) {
-		skip_share.resize(stale.size(), 0);
-		std::lock_guard lock(m_hosted_mutex);
-		auto            it = m_shareable.begin();
-		for (std::size_t i = 0; i < stale.size(); ++i) {
-			const auto& [guest, hole] = stale[i];
-			const auto* host          = hole.host;
-			const auto  hole_end      = host + (hole.end - guest);
-			while (it != m_shareable.end() && it->first <= host) ++it;
-			bool overlaps = false;
-			if (it != m_shareable.begin()) {
-				const auto& prev_alloc = m_hosted.at(std::prev(it)->second).allocation;
-				overlaps               = host < prev_alloc.host + prev_alloc.bytes;
+	if (m_refresh_stale_idx.empty()) return;
+	if (counted && cache_usable && !WindowsViewImports() && UsingSharedHostImports()) {
+		const auto cur_share_ver = m_shareable_version.load(std::memory_order_acquire);
+		bool       need_share    = cur_share_ver != m_cached_shareable_version;
+		if (!need_share) {
+			for (const auto idx: m_refresh_stale_idx) {
+				if (!m_cached_holes[idx].share_known) {
+					need_share = true;
+					break;
+				}
 			}
-			if (!overlaps && it != m_shareable.end()) overlaps = it->first < hole_end;
-			if (!overlaps) skip_share[i] = 1;
+		}
+		if (need_share) {
+			std::lock_guard lock(m_hosted_mutex);
+			const auto      locked_ver = m_shareable_version.load(std::memory_order_relaxed);
+			if (locked_ver != m_cached_shareable_version) {
+				if (m_cached_shareable_version != UINT64_MAX && !m_shareable_dirty.empty() &&
+				    m_shareable_dirty.front().version <= m_cached_shareable_version + 1) {
+					m_refresh_share_dirty.clear();
+					for (const auto& entry: m_shareable_dirty) {
+						if (entry.version > m_cached_shareable_version && entry.version <= locked_ver) {
+							m_refresh_share_dirty.emplace_back(entry.begin, entry.end);
+						}
+					}
+					for (const auto& [dirty_begin, dirty_end]: m_refresh_share_dirty) {
+						const auto begin_addr = reinterpret_cast<uintptr_t>(dirty_begin);
+						const auto lo_addr =
+						    begin_addr > m_cached_max_hole_bytes ? begin_addr - m_cached_max_hole_bytes : 0;
+						const auto* lo = reinterpret_cast<const uint8_t*>(lo_addr);
+						auto        it = std::ranges::lower_bound(m_cached_holes, lo, {},
+						                                          [](const CachedHole& h) { return h.host; });
+						for (; it != m_cached_holes.end() && it->host < dirty_end; ++it) {
+							const auto* hole_end = it->host + (it->end - it->guest);
+							if (hole_end > dirty_begin) it->share_known = false;
+						}
+					}
+				} else {
+					for (auto& hole: m_cached_holes) hole.share_known = false;
+				}
+				m_cached_shareable_version = locked_ver;
+			}
+			std::size_t unknown = 0;
+			for (const auto idx: m_refresh_stale_idx) {
+				if (!m_cached_holes[idx].share_known) ++unknown;
+			}
+			if (unknown > 0) {
+				const auto overlaps_at = [&](std::map<const uint8_t*, ShareEntry>::iterator it,
+				                             const uint8_t* host, const uint8_t* hole_end) {
+					if (it != m_shareable.begin() && host < std::prev(it)->second.end) return true;
+					return it != m_shareable.end() && it->first < hole_end;
+				};
+				if (unknown * 16 < m_shareable.size()) {
+					for (const auto idx: m_refresh_stale_idx) {
+						auto& hole = m_cached_holes[idx];
+						if (hole.share_known) continue;
+						const auto* host     = hole.host;
+						const auto* hole_end = host + (hole.end - hole.guest);
+						const auto  it       = m_shareable.upper_bound(host);
+						hole.skip_share      = !overlaps_at(it, host, hole_end);
+						hole.share_known     = true;
+					}
+				} else {
+					auto it = m_shareable.begin();
+					for (const auto idx: m_refresh_stale_idx) {
+						auto& hole = m_cached_holes[idx];
+						if (hole.share_known) continue;
+						const auto* host     = hole.host;
+						const auto* hole_end = host + (hole.end - hole.guest);
+						while (it != m_shareable.end() && it->first <= host) ++it;
+						hole.skip_share  = !overlaps_at(it, host, hole_end);
+						hole.share_known = true;
+					}
+				}
+			}
 		}
 	}
-	LibKernel::Memory::PopulatedRunsCursor     cursor_cache;
-	std::vector<std::pair<uint64_t, uint64_t>> runs_scratch;
-	std::vector<Imported>                      made;
-	std::vector<HoleRun>                       holes;
-	std::vector<std::pair<uint64_t, Hole>>     written;
-	std::vector<std::pair<uint64_t, Hole>>     unchanged;
-	bool                                       share_dirty = false;
-	for (std::size_t i = 0; i < stale.size(); ++i) {
-		const auto& entry         = stale[i];
-		const auto& [guest, hole] = entry;
-		const auto made_before    = made.size();
-		const auto holes_before   = holes.size();
-		const bool can_skip_share = !share_dirty && !skip_share.empty() && skip_share[i] != 0;
-		ImportPopulated(hole.host, guest, hole.end - guest, made, holes, counted ? &cursor_cache : nullptr, &runs_scratch,
-		                can_skip_share);
-		if (made.size() != made_before) share_dirty = true;
-		if (made.size() == made_before && holes.size() == holes_before + 1 && holes.back().guest == guest && holes.back().end == hole.end) {
-			holes.pop_back();
-			unchanged.push_back(entry);
+	LibKernel::Memory::PopulatedRunsCursor cursor_cache;
+	const bool                             no_share_needed = WindowsViewImports() || !UsingSharedHostImports();
+	m_refresh_made.clear();
+	m_refresh_holes.clear();
+	m_refresh_written.clear();
+	m_refresh_unchanged.clear();
+	m_refresh_share_dirty.clear();
+	uint64_t refresh_share_ver    = m_cached_shareable_version;
+	bool     share_dirty_overflow = false;
+	const auto sync_new_share_ranges = [&]() {
+		if (share_dirty_overflow || no_share_needed || !counted || !cache_usable || refresh_share_ver == UINT64_MAX) {
+			return;
+		}
+		const auto cur_ver = m_shareable_version.load(std::memory_order_acquire);
+		if (cur_ver == refresh_share_ver) return;
+		std::lock_guard lock(m_hosted_mutex);
+		const auto      locked_ver = m_shareable_version.load(std::memory_order_relaxed);
+		if (locked_ver == refresh_share_ver) return;
+		constexpr std::size_t MaxLoopDirty = 64;
+		if (!m_shareable_dirty.empty() && m_shareable_dirty.front().version <= refresh_share_ver + 1) {
+			for (const auto& entry: m_shareable_dirty) {
+				if (entry.version > refresh_share_ver && entry.version <= locked_ver) {
+					if (m_refresh_share_dirty.size() >= MaxLoopDirty) {
+						share_dirty_overflow = true;
+						break;
+					}
+					m_refresh_share_dirty.emplace_back(entry.begin, entry.end);
+				}
+			}
 		} else {
-			written.push_back(entry);
+			share_dirty_overflow = true;
+		}
+		refresh_share_ver = locked_ver;
+	};
+	for (const auto idx: m_refresh_stale_idx) {
+		auto& hole           = m_cached_holes[idx];
+		bool  can_skip_share = no_share_needed;
+		if (!can_skip_share && counted && cache_usable && hole.skip_share) {
+			sync_new_share_ranges();
+			if (!share_dirty_overflow) {
+				bool overlaps_new = false;
+				if (!m_refresh_share_dirty.empty()) {
+					const auto* h_begin = hole.host;
+					const auto* h_end   = h_begin + (hole.end - hole.guest);
+					for (const auto& [d_begin, d_end]: m_refresh_share_dirty) {
+						if (h_begin < d_end && h_end > d_begin) {
+							overlaps_new = true;
+							break;
+						}
+					}
+				}
+				if (overlaps_new) {
+					hole.share_known = false;
+				} else {
+					can_skip_share = true;
+				}
+			}
+		}
+		if (counted && cache_usable && can_skip_share && !HostImportAuditEnabled() && hole.host != nullptr &&
+		    hole.host >= view && hole.in_guest != hole.in_direct) {
+			const auto h_off   = static_cast<uint64_t>(hole.host - view);
+			const auto h_bytes = hole.end - hole.guest;
+			const auto h_end   = h_off + h_bytes;
+			const bool empty   = hole.in_guest
+			                         ? (h_off >= cursor_cache.guest_empty_begin && h_end <= cursor_cache.guest_empty_end)
+			                         : (h_off >= cursor_cache.direct_empty_begin && h_end <= cursor_cache.direct_empty_end);
+			const auto stamp_epoch = hole.in_guest ? guest_epoch : epoch;
+			if (empty) {
+				m_refresh_unchanged.emplace_back(hole.guest, Hole {.end           = hole.end,
+				                                                   .host          = hole.host,
+				                                                   .blocks        = guest_blocks,
+				                                                   .direct_blocks = direct_blocks,
+				                                                   .epoch         = stamp_epoch});
+				continue;
+			}
+		}
+		const auto made_before  = m_refresh_made.size();
+		const auto holes_before = m_refresh_holes.size();
+		ImportPopulated(hole.host, hole.guest, hole.end - hole.guest, m_refresh_made, m_refresh_holes,
+		                counted ? &cursor_cache : nullptr, &m_refresh_runs, can_skip_share);
+		if (m_refresh_made.size() == made_before && m_refresh_holes.size() == holes_before + 1 &&
+		    m_refresh_holes.back().guest == hole.guest && m_refresh_holes.back().end == hole.end) {
+			const auto stamp_epoch = hole.in_guest ? guest_epoch : epoch;
+			m_refresh_holes.pop_back();
+			m_refresh_unchanged.emplace_back(hole.guest, Hole {.end           = hole.end,
+			                                                   .host          = hole.host,
+			                                                   .blocks        = guest_blocks,
+			                                                   .direct_blocks = direct_blocks,
+			                                                   .epoch         = stamp_epoch});
+		} else {
+			m_refresh_written.emplace_back(hole.guest, hole.end);
 		}
 	}
 	{
 		std::lock_guard lock(m_mutex);
-		for (const auto& [guest, hole]: unchanged) {
-			const auto found = m_holes.find(guest);
-			if (found != m_holes.end() && found->second.end == hole.end && found->second.host == hole.host) {
-				found->second.blocks        = guest_blocks;
-				found->second.direct_blocks = direct_blocks;
-				found->second.epoch         = epoch;
+		const bool no_concurrent_hole_change = m_holes_version == holes_version_before;
+		if (counted && cache_usable && no_concurrent_hole_change) {
+			for (const auto idx: m_refresh_stale_idx) {
+				auto& hole         = m_cached_holes[idx];
+				hole.blocks        = guest_blocks;
+				hole.direct_blocks = direct_blocks;
+				hole.epoch         = hole.in_guest ? guest_epoch : epoch;
 			}
 		}
-		for (const auto& [guest, hole]: written) DropHolesLocked(guest, hole.end, false);
-		KeepHolesLocked(holes, guest_blocks, direct_blocks, epoch);
-		if (counted && written.empty() && made.empty() && m_holes_version == holes_version_before) {
+		if (!m_refresh_written.empty() || !no_concurrent_hole_change) {
+			if (!no_concurrent_hole_change) {
+				for (const auto& [guest, hole]: m_refresh_unchanged) {
+					const auto found = m_holes.find(guest);
+					if (found != m_holes.end() && found->second.end == hole.end && found->second.host == hole.host) {
+						found->second.blocks        = guest_blocks;
+						found->second.direct_blocks = direct_blocks;
+						found->second.epoch         = hole.epoch;
+					}
+				}
+			}
+			for (const auto& [from, to]: m_refresh_written) DropHolesLocked(from, to, false);
+			KeepHolesLocked(m_refresh_holes, guest_blocks, direct_blocks, guest_epoch != UINT64_MAX ? guest_epoch : UINT64_MAX);
+		}
+		const auto q_epoch = quiet_epoch();
+		const auto cur_q   = m_cached_has_non_file ? LibKernel::Memory::BackingEpoch() : LibKernel::Memory::GuestDiscardEpoch();
+		if (counted && no_concurrent_hole_change && q_epoch != UINT64_MAX && cur_q == q_epoch) {
 			m_quiet = {.begin   = vaddr,
 			           .end     = end,
 			           .guest   = guest_blocks,
 			           .direct  = direct_blocks,
-			           .epoch   = epoch,
+			           .epoch   = q_epoch,
 			           .version = m_holes_version};
 		}
-		if (!made.empty()) {
-			for (const auto& item: made) m_arrival_ranges.Add(item.guest, item.bytes);
-			m_arrivals.insert(m_arrivals.end(), made.begin(), made.end());
+		if (!m_refresh_made.empty()) {
+			for (const auto& item: m_refresh_made) m_arrival_ranges.Add(item.guest, item.bytes);
+			m_arrivals.insert(m_arrivals.end(), m_refresh_made.begin(), m_refresh_made.end());
 			m_arrived.store(true, std::memory_order_release);
 		}
 	}
@@ -1116,6 +1509,17 @@ Buffer& GuestHostView::Chunk(uint64_t index) {
 	return *chunk;
 }
 
+void GuestHostView::WriteZeroRange(uint64_t begin, uint64_t end) {
+	for (auto at = begin; at < end;) {
+		const auto offset = at - m_base;
+		const auto first  = (offset >> PageBits) & (EntriesPerChunk - 1);
+		const auto count  = std::min<uint64_t>(EntriesPerChunk - first, (end - at) >> PageBits);
+		auto&      chunk  = Chunk(offset >> ChunkBits);
+		chunk.Fill(first * sizeof(uint64_t), count * sizeof(uint64_t), 0);
+		at += count << PageBits;
+	}
+}
+
 void GuestHostView::WriteEntries(const Imported& import, bool present) {
 	const auto end = import.guest + import.bytes;
 	for (auto at = import.guest; at < end;) {
@@ -1181,6 +1585,10 @@ void GuestHostView::WriteEntriesBatch(std::span<const Imported> batch) {
 
 void GuestHostView::Publish() {
 	Reap();
+	PublishArrivals();
+}
+
+void GuestHostView::PublishArrivals() {
 	if (!m_arrived.load(std::memory_order_acquire) || m_closed.load(std::memory_order_acquire)) return;
 	std::vector<Imported> taken;
 	std::vector<Imported> late;
@@ -1278,7 +1686,7 @@ void GuestHostView::TrimRetired() {
 
 void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	if (!Enabled() || size == 0 || vaddr >= m_base + m_size || UINT64_MAX - vaddr < size || vaddr + size <= m_base) return;
-	Publish();
+	if (m_arrived.load(std::memory_order_acquire)) PublishArrivals();
 	const auto            begin = Common::AlignDown(std::max(vaddr, m_base), PageSize);
 	const auto            end   = Common::AlignUp(std::min(vaddr + size, m_base + m_size), PageSize);
 	std::vector<Imported> doomed;
@@ -1297,7 +1705,62 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	if (doomed.empty()) return;
-	for (const auto& import: doomed) {
+	std::vector<Imported> split_kept;
+	std::vector<Imported> fallback_doomed;
+	uint64_t              split_removed_bytes = 0;
+	for (auto& import: doomed) {
+		const bool has_left  = import.guest < begin;
+		const bool has_right = import.guest + import.bytes > end;
+		bool       sliced    = false;
+		if ((has_left || has_right) && import.backing.owner == 0 && !WindowsViewImports() && import.memory) {
+			std::lock_guard lock(m_hosted_mutex);
+			const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
+			if (found != m_hosted.end()) {
+				const auto at = m_shareable.find(found->second.allocation.host);
+				if (at != m_shareable.end() && at->second.memory == found->first) {
+					const auto* share_begin = at->first;
+					const auto* share_end   = at->second.end;
+					m_shareable.erase(at);
+					NoteShareableChangeLocked(share_begin, share_end);
+				}
+				if (has_left && has_right) found->second.users++;
+				sliced = true;
+			}
+		}
+		if (!sliced) {
+			fallback_doomed.push_back(import);
+			continue;
+		}
+		const auto cut_begin = std::max(import.guest, begin);
+		const auto cut_end   = std::min(import.guest + import.bytes, end);
+		WriteZeroRange(cut_begin, cut_end);
+		split_removed_bytes += cut_end - cut_begin;
+		if (has_left) {
+			Imported left;
+			left.buffer  = import.buffer;
+			left.memory  = import.memory;
+			left.address = import.address;
+			left.offset  = import.offset;
+			left.guest   = import.guest;
+			left.host    = import.host;
+			left.bytes   = begin - import.guest;
+			split_kept.push_back(left);
+		}
+		if (has_right) {
+			const auto delta = end - import.guest;
+			Imported   right;
+			right.buffer  = import.buffer;
+			right.memory  = import.memory;
+			right.address = import.address + delta;
+			right.offset  = import.offset + delta;
+			right.guest   = end;
+			right.host    = import.host + delta;
+			right.bytes   = import.guest + import.bytes - end;
+			split_kept.push_back(right);
+		}
+	}
+	m_stats.bytes -= split_removed_bytes;
+	for (const auto& import: fallback_doomed) {
 		WriteEntries(import, false);
 		m_stats.bytes -= import.bytes;
 	}
@@ -1307,26 +1770,29 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		m_stats.waits++;
 	}
 	const auto            tick = m_scheduler.CurrentTick();
-	std::vector<Imported> kept;
-	for (auto& import: doomed) {
+	std::vector<Imported> reimported;
+	for (auto& import: fallback_doomed) {
 		auto* const host  = import.host;
 		const auto  guest = import.guest;
 		const auto  bytes = import.bytes;
 		auto backing = import.backing;
 		Retire(import, tick);
-		if (guest < begin) ImportRun(host, guest, begin - guest, kept, backing);
+		if (guest < begin) ImportRun(host, guest, begin - guest, reimported, backing);
 		if (guest + bytes > end) {
 			if (backing.owner != 0) backing.offset += end - guest;
-			ImportRun(host + (end - guest), end, guest + bytes - end, kept, backing);
+			ImportRun(host + (end - guest), end, guest + bytes - end, reimported, backing);
 		}
 	}
 	{
 		std::lock_guard lock(m_mutex);
-		for (const auto& import: kept) {
+		for (const auto& import: split_kept) {
+			if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
+		}
+		for (const auto& import: reimported) {
 			if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
 		}
 	}
-	for (const auto& import: kept) {
+	for (const auto& import: reimported) {
 		WriteEntries(import, true);
 		m_stats.bytes += import.bytes;
 	}

@@ -7,6 +7,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -203,6 +204,7 @@ void TestSoleBacking() {
     std::uint64_t head = 0;
     std::uint64_t stamp = 0;
     Require(Memory::SoleBackingStamp(address, bytes, &whole) == Memory::BackingShare::Sole);
+    Require(Memory::HasUnaliasedBacking(address, bytes));
     Require(Memory::BackingStamp(address, bytes, &stamp) == Memory::BackingShare::Sole && stamp == whole);
     Require(Memory::SoleBackingStamp(address, bytes, &stamp) == Memory::BackingShare::Sole && stamp == whole);
     Require(Memory::SoleBackingStamp(address, Page, &head) == Memory::BackingShare::Sole);
@@ -210,6 +212,7 @@ void TestSoleBacking() {
     void* alias = nullptr;
     Require(sceKernelMapDirectMemory(&alias, Page, CpuReadWrite | GpuReadWrite, 0, phys + static_cast<int64_t>(Page), 0) == 0 && alias != nullptr);
     Require(Memory::SoleBackingStamp(address, bytes, &stamp) == Memory::BackingShare::Aliased);
+    Require(!Memory::HasUnaliasedBacking(address, bytes));
     Require(Memory::SoleBackingStamp(Address(alias), Page, &stamp) == Memory::BackingShare::Aliased);
     std::uint64_t aliased_stamp = 0;
     Require(Memory::BackingStamp(address, bytes, &aliased_stamp) == Memory::BackingShare::Aliased);
@@ -217,6 +220,7 @@ void TestSoleBacking() {
     Require(Memory::SoleBackingStamp(address, Page, &stamp) == Memory::BackingShare::Sole && stamp == head);
     Require(sceKernelMunmap(Address(alias), Page) == 0);
     Require(Memory::SoleBackingStamp(Address(alias), Page, &stamp) == Memory::BackingShare::Unmapped);
+    Require(Memory::HasUnaliasedBacking(Address(alias), Page));
     Require(Memory::BackingStamp(Address(alias), Page, &stamp) == Memory::BackingShare::Unmapped);
     Require(Memory::SoleBackingStamp(address, bytes, &stamp) == Memory::BackingShare::Sole && stamp != whole);
     Require(Memory::BackingStamp(address, bytes, &stamp) == Memory::BackingShare::Sole && stamp != aliased_stamp);
@@ -244,10 +248,32 @@ void TestSoleBacking() {
     static_cast<std::uint8_t*>(second)[5] = 0x6b;
     Require(static_cast<const std::uint8_t*>(shared)[5] == 0x6b);
     Require(Memory::SoleBackingStamp(Address(shared), Page, &stamp) == Memory::BackingShare::Private);
+    Require(!Memory::HasUnaliasedBacking(Address(shared), Page));
     Require(Memory::BackingStamp(Address(shared), Page, &stamp) == Memory::BackingShare::Private);
     Require(sceKernelMunmap(Address(second), Page) == 0);
     Require(sceKernelMunmap(Address(shared), Page) == 0);
     ::close(file);
+    void* mixed = nullptr;
+    Require(sceKernelMapFlexibleMemory(&mixed, Page * 3, CpuReadWrite, 0) == 0 && mixed != nullptr);
+    const auto mixed_addr = Address(mixed);
+    Require(sceKernelMunmap(mixed_addr + Page, Page) == 0);
+    Require(Memory::HasUnaliasedBacking(mixed_addr, Page * 3));
+    Require(sceKernelMunmap(mixed_addr, Page) == 0);
+    Require(sceKernelMunmap(mixed_addr + Page * 2, Page) == 0);
+    off_t mixed_phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x2000000000, Page, Page, 0, &mixed_phys) == 0);
+    void* mixed_reserve = nullptr;
+    Require(sceKernelReserveVirtualRange(&mixed_reserve, Page * 2, 0, Page) == 0 && mixed_reserve != nullptr);
+    const auto maddr = Address(mixed_reserve);
+    void* mixed_place = reinterpret_cast<void*>(maddr + Page);
+    Require(sceKernelMapDirectMemory(&mixed_place, Page, CpuReadWrite | GpuReadWrite, MapFixed, mixed_phys, 0) == 0 && mixed_place == reinterpret_cast<void*>(maddr + Page));
+    void* mixed_alias = nullptr;
+    Require(sceKernelMapDirectMemory(&mixed_alias, Page, CpuReadWrite | GpuReadWrite, 0, mixed_phys, 0) == 0 && mixed_alias != nullptr);
+    Require(!Memory::HasUnaliasedBacking(maddr, Page * 2));
+    Require(sceKernelMunmap(Address(mixed_alias), Page) == 0);
+    Require(Memory::HasUnaliasedBacking(maddr, Page * 2));
+    Require(sceKernelMunmap(maddr + Page, Page) == 0);
+    Require(sceKernelReleaseDirectMemory(mixed_phys, Page) == 0);
     std::printf("sole backing: one mapping keeps its stamp, a second mapping of a page reads as aliased, an unmapped alias or a remap changes the stamp, a file mapped twice reads as private\n");
 }
 
@@ -1620,6 +1646,30 @@ void TestBackingFileBlocksByFile() {
         static_cast<unsigned long long>(directLast));
 }
 
+void TestAmmRangeInsideGuestView() {
+    const uint8_t* view_base = nullptr;
+    uint64_t guest_bytes = 0;
+    uint64_t view_bytes = 0;
+    Require(Memory::GuestViewRange(&view_base, &guest_bytes, &view_bytes));
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimap_start = 0;
+    std::uint64_t multimap_end = 0;
+    AmmVirtualAddressRanges_nid_no_patch(&start, &end, &multimap_start, &multimap_end);
+    Require(start != 0 && start < end);
+    Require(multimap_start == end && multimap_end > multimap_start);
+    Require(multimap_end <= guest_bytes);
+    std::uintptr_t arena_base = 0;
+    std::size_t arena_bytes = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&arena_base, &arena_bytes);
+    Require(arena_base != 0 && start >= arena_base);
+    Require(multimap_end - arena_base <= arena_bytes);
+    std::printf("AMM range inside guest view: ok (0x%llx..0x%llx <= 0x%llx)\n",
+        static_cast<unsigned long long>(start),
+        static_cast<unsigned long long>(multimap_end),
+        static_cast<unsigned long long>(guest_bytes));
+}
+
 }
 
 int main() {
@@ -1688,6 +1738,7 @@ int main() {
     TestHostWriteHoldRaised();
     TestThreadRegistryRaised();
     TestViewHookRaised();
+    TestAmmRangeInsideGuestView();
     std::printf("KytyShim memory: all checks passed\n");
     return 0;
 }

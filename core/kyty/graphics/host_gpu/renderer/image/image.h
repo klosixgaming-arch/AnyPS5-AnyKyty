@@ -379,7 +379,25 @@ public:
 	uint64_t                       uploads                = 0;
 	uint64_t                       gpu_write_sequence     = 0;
 	uint64_t                       applied_clears_version = 0;
-	std::optional<uint64_t>        color_metadata_base;
+	struct ExtraColorMetadata {
+		ImageMetadataKind       kind        = ImageMetadataKind::None;
+		VideoOutCompression     compression = VideoOutCompression::Uncompressed;
+		GuestRange              range {};
+		std::optional<uint64_t> canonical_base;
+		bool                    exact_view = false;
+		GuestRange              view_data {};
+		vk::Extent3D            view_extent {1, 1, 1};
+		ImageSubresources       view_resources {};
+	};
+	static constexpr size_t                            MaxExtraColorMetas     = 4;
+	std::optional<uint64_t>                            color_metadata_base;
+	std::array<ExtraColorMetadata, MaxExtraColorMetas> extra_color_metas {};
+	uint8_t                                            extra_color_meta_count = 0;
+	uint8_t                                            extra_color_meta_next  = 0;
+	[[nodiscard]] bool CoversExtraColorMetadata(const ImageInfo& view) const noexcept;
+	[[nodiscard]] bool CoversColorMetadata(const ImageInfo& view) const noexcept;
+	void               RecordExtraColorMetadata(const ExtraColorMetadata& entry) noexcept;
+	void               ClearExtraColorMetadata() noexcept;
 	std::vector<AppliedColorClear> applied_clears;
 	bool             is_depth_copy      = false;
 	ImageId          depth_copy_source {};

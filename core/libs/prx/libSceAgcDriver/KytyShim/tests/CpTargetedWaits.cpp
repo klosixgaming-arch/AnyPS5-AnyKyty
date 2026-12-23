@@ -1451,6 +1451,264 @@ const char* ProbeNoopEventsAndRedundantWritebacksSkipCallbacks(GraphicContext& g
 	return failure;
 }
 
+const char* ProbeDmaDataGpuOrderedAfterWaitAndTracked(GraphicContext& graphics) {
+	constexpr uint64_t Page         = 0x4000;
+	constexpr int      CpuReadWrite = 0x03;
+	constexpr uint64_t MapSize      = 3 * Page;
+	constexpr uint32_t CopyWords    = 16u;
+	constexpr uint32_t CopyBytes    = CopyWords * sizeof(uint32_t);
+	constexpr uint32_t LabelValue   = 0x55667788u;
+	void* mapped = nullptr;
+	Require(sceKernelMapFlexibleMemory(&mapped, MapSize, CpuReadWrite, 0) == 0 && mapped != nullptr,
+	        "could not map memory for DmaData GPU-ordered probe");
+	const auto base      = reinterpret_cast<uint64_t>(mapped);
+	const auto label1    = base + 0x040u;
+	const auto label2    = base + 0x080u;
+	const auto src_label = base + 0x0c0u;
+	const auto src       = base + 0x200u;
+	const auto dst       = base + Page + 0x200u;
+	const auto dst2      = base + 2 * Page + 0x200u;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, MapSize); }};
+
+	const std::vector<uint8_t> zeros(MapSize, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+	std::array<uint32_t, CopyWords> pattern {};
+	for (uint32_t i = 0; i < CopyWords; ++i) {
+		pattern[i] = 0x11110000u + i;
+	}
+	Libs::LibKernel::Memory::WriteBacking(src, pattern.data(), CopyBytes);
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu       = renderer.GetGpu();
+		auto& buffers   = renderer.GetBufferCache();
+		auto& scheduler = renderer.GetCommandScheduler();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			renderer.GetTextureCache().UnmapMemory(base, MapSize);
+			renderer.GetStrictWatch().UnmapMemory(base, MapSize);
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, base, MapSize);
+			renderer.ShutdownGpu();
+		}};
+
+		const auto append_dma_copy = [](std::vector<uint32_t>& cmd, uint64_t dst_addr, uint64_t src_addr,
+		                                uint32_t bytes) {
+			cmd.push_back(KYTY_PM4(7, Pm4::IT_DMA_DATA, 0));
+			cmd.push_back(0u);
+			cmd.push_back(Low32(src_addr));
+			cmd.push_back(High32(src_addr));
+			cmd.push_back(Low32(dst_addr));
+			cmd.push_back(High32(dst_addr));
+			cmd.push_back(bytes);
+		};
+
+		std::vector<uint32_t> cmd;
+		AppendReleaseMem32(cmd, label1, 1u);
+		AppendReleaseMem32(cmd, label2, 2u);
+		AppendWaitRegMem32Equal(cmd, label1, 1u);
+		append_dma_copy(cmd, dst, src, CopyBytes);
+		AppendWaitRegMem32Equal(cmd, label2, 2u);
+		gpu.Submit(cmd);
+		gpu.WaitForIdle();
+
+		bool dst_gpu_modified = false;
+		gpu.SendCommandSync([&] {
+			dst_gpu_modified = buffers.IsRegionGpuModified(dst, CopyBytes);
+			scheduler.Finish();
+			buffers.ReadMemory(dst, CopyBytes);
+		});
+		if (!dst_gpu_modified) {
+			failure = "DMA_DATA copy after WAIT_REG_MEM did not execute on GPU when force_gpu was active";
+		}
+		if (failure == nullptr) {
+			std::array<uint32_t, CopyWords> actual {};
+			Require(Libs::LibKernel::Memory::TryReadBacking(dst, actual.data(), CopyBytes),
+			        "could not read DMA_DATA destination backing");
+			if (actual != pattern) {
+				failure = "GPU-ordered DMA_DATA copy bytes mismatch";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd2;
+			AppendReleaseMem32(cmd2, src_label, LabelValue);
+			append_dma_copy(cmd2, dst2, src_label, sizeof(uint32_t));
+			gpu.Submit(cmd2);
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] {
+				scheduler.Finish();
+				buffers.ReadMemory(dst2, sizeof(uint32_t));
+			});
+			const auto actual_label = ReadBackingWord(dst2, "could not read DMA_DATA settled label backing");
+			if (actual_label != LabelValue) {
+				failure = "DMA_DATA copy from deferred RELEASE_MEM label did not settle source";
+			}
+		}
+	}
+	return failure;
+}
+
+const char* ProbeDeferredWriteGpuOrderedOnGpuDirtyBytes(GraphicContext& graphics) {
+	constexpr uint64_t Page         = 0x4000;
+	constexpr int      CpuReadWrite = 0x03;
+	constexpr uint64_t MapSize      = 2 * Page;
+	constexpr uint32_t LabelVal     = 0xCAFE1234u;
+	constexpr uint32_t DmaVal       = 0x778899AAu;
+	constexpr std::array<uint32_t, 4> MultiVals {1u, 2u, 3u, 4u};
+	void* mapped = nullptr;
+	Require(sceKernelMapFlexibleMemory(&mapped, MapSize, CpuReadWrite, 0) == 0 && mapped != nullptr,
+	        "could not map memory for GPU-ordered deferred write probe");
+	const auto base         = reinterpret_cast<uint64_t>(mapped);
+	const auto gate_addr    = base + 0x040u;
+	const auto target_label = base + 0x100u;
+	const auto target_multi = base + 0x140u;
+	const auto target_dma   = base + 0x180u;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, MapSize); }};
+
+	const std::vector<uint8_t> zeros(MapSize, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu       = renderer.GetGpu();
+		auto& buffers   = renderer.GetBufferCache();
+		auto& scheduler = renderer.GetCommandScheduler();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			renderer.GetTextureCache().UnmapMemory(base, MapSize);
+			renderer.GetStrictWatch().UnmapMemory(base, MapSize);
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, base, MapSize);
+			renderer.ShutdownGpu();
+		}};
+
+		gpu.SendCommandSync([&] {
+			buffers.FillBuffer(target_label, sizeof(uint32_t), 0xAAAAAAAAu, false, true);
+			buffers.FillBuffer(target_multi, MultiVals.size() * sizeof(uint32_t), 0xBBBBBBBBu, false, true);
+			buffers.FillBuffer(target_dma, 4u * sizeof(uint32_t), 0xCCCCCCCCu, false, true);
+			scheduler.Flush();
+		});
+
+		std::vector<uint32_t> cmd;
+		AppendReleaseMem32(cmd, gate_addr, 1u);
+		AppendWaitRegMem32Equal(cmd, gate_addr, 1u);
+		AppendWriteData32(cmd, target_label, LabelVal);
+		AppendWaitRegMem32Equal(cmd, target_label, LabelVal);
+		AppendWriteData32(cmd, target_label, LabelVal + 1u);
+		AppendWaitRegMem32Equal(cmd, target_label, LabelVal + 1u);
+		cmd.push_back(KYTY_PM4(static_cast<uint32_t>(4u + MultiVals.size()), Pm4::IT_WRITE_DATA, 0));
+		cmd.push_back(2u << 8u);
+		cmd.push_back(Low32(target_multi));
+		cmd.push_back(High32(target_multi));
+		for (const auto value: MultiVals) {
+			cmd.push_back(value);
+		}
+		cmd.push_back(KYTY_PM4(7, Pm4::IT_DMA_DATA, 0));
+		cmd.push_back(2u << 29u);
+		cmd.push_back(DmaVal);
+		cmd.push_back(0u);
+		cmd.push_back(Low32(target_dma));
+		cmd.push_back(High32(target_dma));
+		cmd.push_back(static_cast<uint32_t>(4u * sizeof(uint32_t)));
+		gpu.Submit(cmd);
+		gpu.WaitForIdle();
+
+		gpu.SendCommandSync([&] {
+			scheduler.Finish();
+			buffers.ReadMemory(target_label, sizeof(uint32_t));
+			buffers.ReadMemory(target_multi, MultiVals.size() * sizeof(uint32_t));
+			buffers.ReadMemory(target_dma, 4u * sizeof(uint32_t));
+		});
+		if (ReadBackingWord(target_label, "could not read target_label backing") != LabelVal + 1u) {
+			failure = "GPU-ordered deferred WRITE_DATA label mismatch";
+		}
+		if (failure == nullptr) {
+			std::array<uint32_t, 4> actual_multi {};
+			Require(Libs::LibKernel::Memory::TryReadBacking(target_multi, actual_multi.data(), sizeof(actual_multi)),
+			        "could not read target_multi backing");
+			if (actual_multi != MultiVals) {
+				failure = "GPU-ordered deferred multi-word WRITE_DATA mismatch";
+			}
+		}
+		if (failure == nullptr) {
+			std::array<uint32_t, 4> actual_dma {};
+			Require(Libs::LibKernel::Memory::TryReadBacking(target_dma, actual_dma.data(), sizeof(actual_dma)),
+			        "could not read target_dma backing");
+			if (actual_dma != std::array<uint32_t, 4> {DmaVal, DmaVal, DmaVal, DmaVal}) {
+				failure = "GPU-ordered deferred DMA_DATA immediate fill mismatch";
+			}
+		}
+	}
+	return failure;
+}
+
+const char* ProbeHostRetryWakeupFast(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 2 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for host retry wakeup test");
+	const auto base        = reinterpret_cast<uint64_t>(guest);
+	const auto host_label  = base + 0x00u;
+	const auto host_done   = base + 0x40u;
+	const auto xq_label    = base + 0x80u;
+	const auto xq_done     = base + 0xc0u;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 2 * Page); }};
+
+	const std::vector<uint8_t> zeros(2 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 2 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		std::vector<uint32_t> cmd_host;
+		AppendWaitRegMem32Equal(cmd_host, host_label, 0x77u);
+		AppendWriteData32(cmd_host, host_done, 0x12345678u);
+		gpu.Submit(cmd_host);
+
+		if (!WaitUntil([&] { return HasBlockedAddress(gpu, host_label); }, 1500)) {
+			failure = "host-backed WAIT_REG_MEM did not suspend on non-matching initial value";
+		} else {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			WriteBackingWord(host_label, 0x77u);
+			if (!WaitUntil([&] { return ReadBackingWord(host_done, "could not read host_done") == 0x12345678u; }, 1000)) {
+				failure = "host-backed WAIT_REG_MEM did not wake after host CPU write";
+			}
+		}
+
+		if (failure == nullptr) {
+			gpu.WaitForIdle();
+			std::vector<uint32_t> cmd_xq;
+			AppendWaitRegMem32Equal(cmd_xq, xq_label, 0x99u);
+			AppendWriteData32(cmd_xq, xq_done, 0x87654321u);
+			gpu.Submit(cmd_xq);
+			if (!WaitUntil([&] { return HasBlockedAddress(gpu, xq_label); }, 1500)) {
+				failure = "cross-queue WAIT_REG_MEM did not suspend on non-matching initial value";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				std::vector<uint32_t> unblock;
+				AppendWriteData32(unblock, xq_label, 0x99u);
+				gpu.SubmitCompute(0x20u, unblock);
+				gpu.WaitForIdle();
+				if (FinishAndReadWord(renderer, xq_done) != 0x87654321u) {
+					failure = "cross-queue WAIT_REG_MEM did not wake after other-queue write";
+				}
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -1493,6 +1751,18 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeNoopEventsAndRedundantWritebacksSkipCallbacks(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeDmaDataGpuOrderedAfterWaitAndTracked(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeDeferredWriteGpuOrderedOnGpuDirtyBytes(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeHostRetryWakeupFast(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}

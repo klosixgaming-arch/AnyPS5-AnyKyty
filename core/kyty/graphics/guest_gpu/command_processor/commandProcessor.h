@@ -83,11 +83,13 @@ private:
 		uint64_t dependency_tick = 0;
 		uint64_t execution_sequence = 0;
 		uint64_t sampled_progress_epoch = 0;
+		uint64_t seen_write_sequence = 0;
 		uint64_t compare_gpu_write_gen = 0;
 		uint64_t compare_bda_epoch = 0;
 		uint64_t compare_cpu_epoch = 0;
 		uint64_t compare_register_epoch = 0;
 		uint64_t compare_backing_epoch = 0;
+		uint32_t retry_count = 0;
 		bool flushed = false;
 		bool flushed_sample = false;
 		bool counted_shader = false;
@@ -275,7 +277,7 @@ private:
 	void ExecuteTriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address);
 	void ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offset, uint8_t src_sel,
 	                    bool src_gds, uint64_t src_address_or_offset_or_immediate,
-	                    uint32_t num_bytes);
+	                    uint32_t num_bytes, bool force_gpu = false);
 
 	template <typename T>
 	struct SnapshotRing {

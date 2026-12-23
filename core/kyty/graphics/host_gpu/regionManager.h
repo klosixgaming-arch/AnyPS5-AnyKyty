@@ -211,6 +211,35 @@ public:
 		return m_cpu_dirty_epoch.load(std::memory_order_acquire);
 	}
 
+	static constexpr size_t   CPU_DIRTY_CHUNK_PAGES = 16;
+	static constexpr uint64_t CPU_DIRTY_CHUNK_BYTES = TRACKER_PAGE_SIZE * CPU_DIRTY_CHUNK_PAGES;
+	static constexpr size_t   CPU_DIRTY_CHUNKS      = TRACKER_REGION_PAGES / CPU_DIRTY_CHUNK_PAGES;
+	static_assert(TRACKER_REGION_PAGES % CPU_DIRTY_CHUNK_PAGES == 0);
+
+	[[nodiscard]] uint64_t RangeCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
+		const auto [start, end] = GetPageRange(offset, size);
+		uint64_t sum            = 1;
+		for (auto page = start; page < end; ++page) {
+			sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_relaxed);
+		}
+		return sum;
+	}
+
+	[[nodiscard]] uint64_t RangeChunkCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (start >= end) return 0;
+		if (start == 0 && end == TRACKER_REGION_PAGES) {
+			return m_cpu_dirty_epoch.load(std::memory_order_acquire);
+		}
+		const auto first_chunk = start / CPU_DIRTY_CHUNK_PAGES;
+		const auto last_chunk  = (end - 1) / CPU_DIRTY_CHUNK_PAGES;
+		uint64_t   sum         = 1;
+		for (auto chunk = first_chunk; chunk <= last_chunk; ++chunk) {
+			sum += m_chunk_cpu_dirty_epoch[chunk].load(std::memory_order_relaxed);
+		}
+		return sum;
+	}
+
 	[[nodiscard]] uint64_t CpuModificationEpoch() const {
 		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
 		return m_cpu_dirty_epoch.load(std::memory_order_acquire) + m_gpu_clean_epoch.load(std::memory_order_acquire) +
@@ -404,6 +433,7 @@ public:
 				for (auto& written: m_cpu_written) {
 					written.SetRangeAtomic(start, end);
 				}
+				AdvancePageCpuDirtyEpoch(start, end);
 				m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 				s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 			}
@@ -411,9 +441,6 @@ public:
 				NoteOpenedUpload(nullptr, changed);
 			}
 			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
-			if constexpr (enable) {
-				AdvancePageCpuDirtyEpoch(start, end);
-			}
 			UpdateProtection<!enable, false>(changed);
 		} else {
 			if constexpr (!enable) {
@@ -445,10 +472,10 @@ public:
 		for (auto& written: m_cpu_written) {
 			written.SetRangeAtomic(c_start, c_end);
 		}
+		AdvancePageCpuDirtyEpoch(c_start, c_end);
 		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
-		AdvancePageCpuDirtyEpoch(c_start, c_end);
 		if (!gpu_changed.None() && !cpu_changed.None()) {
 			m_page_manager.UntrackReadAndWriteForRegion(m_cpu_addr, gpu_changed, cpu_changed);
 		} else if (!gpu_changed.None()) {
@@ -684,8 +711,14 @@ private:
 	friend struct BufferCacheTestAccess;
 
 	void AdvancePageCpuDirtyEpoch(size_t start, size_t end) noexcept {
+		if (start >= end) return;
 		for (auto page = start; page < end; ++page) {
 			m_page_cpu_dirty_epoch[page].fetch_add(1, std::memory_order_acq_rel);
+		}
+		const auto first_chunk = start / CPU_DIRTY_CHUNK_PAGES;
+		const auto last_chunk  = (end - 1) / CPU_DIRTY_CHUNK_PAGES;
+		for (auto chunk = first_chunk; chunk <= last_chunk; ++chunk) {
+			m_chunk_cpu_dirty_epoch[chunk].fetch_add(1, std::memory_order_acq_rel);
 		}
 	}
 
@@ -788,6 +821,7 @@ private:
 	std::atomic<uint32_t>      m_kept_sync {0};
 	std::atomic<uint64_t> m_host_write_epoch {0};
 	std::array<std::atomic<uint64_t>, TRACKER_REGION_PAGES> m_page_cpu_dirty_epoch {};
+	std::array<std::atomic<uint64_t>, CPU_DIRTY_CHUNKS>     m_chunk_cpu_dirty_epoch {};
 	std::atomic<uint32_t> m_deferred_protects {0};
 
 	inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};

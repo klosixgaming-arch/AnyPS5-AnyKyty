@@ -142,6 +142,31 @@ const char* CheckReadbackCopyAttribution(BufferCache& buffers, uint64_t block) {
 	return nullptr;
 }
 
+const char* CheckChunkCpuDirtyEpoch(BufferCache& buffers, uint64_t block) {
+	const auto target      = block;
+	const auto same_chunk  = block + Page;
+	const auto other_chunk = block + Block;
+	const auto region_base = target & ~(TRACKER_REGION_SIZE - 1);
+	buffers.InvalidateMemory(target, Page);
+	const auto target_before = buffers.RangeChunkCpuDirtyEpoch(target, Page);
+	const auto full_before   = buffers.RangeChunkCpuDirtyEpoch(region_base, TRACKER_REGION_SIZE);
+	if (target_before == 0 || full_before == 0) {
+		return "chunk CPU dirty epoch returned zero for a tracked region";
+	}
+	buffers.InvalidateMemory(other_chunk, Page);
+	if (buffers.RangeChunkCpuDirtyEpoch(target, Page) != target_before) {
+		return "a write to an unrelated 64 KiB chunk changed the target chunk CPU dirty epoch";
+	}
+	if (buffers.RangeChunkCpuDirtyEpoch(region_base, TRACKER_REGION_SIZE) == full_before) {
+		return "a full-region chunk CPU dirty epoch query missed a chunk write";
+	}
+	buffers.InvalidateMemory(same_chunk, Page);
+	if (buffers.RangeChunkCpuDirtyEpoch(target, Page) == target_before) {
+		return "a write to the same 64 KiB chunk did not advance the target chunk CPU dirty epoch";
+	}
+	return nullptr;
+}
+
 const char* CheckGpuPageLeftByWriteAround(BufferCache& buffers, uint64_t block) {
 	const auto page = block + 3 * Page;
 	(void)buffers.ObtainRange(page, sizeof(GameValue), true);
@@ -664,6 +689,73 @@ const char* CheckGpuDwordSlotReclamation(BufferCache& buffers) {
 	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, extra, Page);
 	for (size_t i = 0; i < 16u; ++i) {
 		BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, pages[i] << 12u, Page);
+	}
+	return nullptr;
+}
+
+const char* CheckGpuLineTableRecoveryAndEverIsolation(BufferCache& buffers) {
+	constexpr uint64_t StartPage = 0x7000000000ull >> 12u;
+	constexpr size_t   SlotMask  = (size_t {1} << 20u) - 1u;
+	constexpr auto     bucket_of = [](uint64_t page) {
+		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> 40u) & SlotMask;
+	};
+	const size_t             target_bucket = bucket_of(StartPage);
+	std::array<uint64_t, 36> pages {};
+	size_t                   found = 0;
+	for (uint64_t page = StartPage; found < pages.size(); ++page) {
+		if (bucket_of(page) == target_bucket) {
+			pages[found++] = page;
+		}
+	}
+	const auto live_addr = pages[0] << 12u;
+	BufferCacheTestAccess::NoteLargeGpuRange(buffers, live_addr, 4);
+	if (buffers.NoGpuBytesNow(live_addr, 4) || !buffers.NoGpuBytesNow(live_addr + 4, 4)) {
+		return "live page did not preserve partial-line precision before compaction";
+	}
+	for (size_t i = 1; i <= 34u; ++i) {
+		const auto addr = pages[i] << 12u;
+		BufferCacheTestAccess::NoteLargeGpuRange(buffers, addr, 64);
+		BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, addr, Page);
+	}
+	const auto new_addr = pages[35] << 12u;
+	BufferCacheTestAccess::NoteLargeGpuRange(buffers, new_addr, 4);
+	if (buffers.NoGpuBytesNow(live_addr, 4) || !buffers.NoGpuBytesNow(live_addr + 4, 4)) {
+		return "dead-slot compaction lost live page partial-line dword precision";
+	}
+	if (buffers.NoGpuBytesNow(new_addr, 4) || !buffers.NoGpuBytesNow(new_addr + 4, 4)) {
+		return "dead-slot compaction failed to reclaim probe window for a new colliding page";
+	}
+	if (buffers.NeverGpuWritten(live_addr + 4, 4)) {
+		return "dead-slot compaction did not conservatively disable NeverGpuWritten";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, live_addr, Page);
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, new_addr, Page);
+	if (!buffers.NoGpuBytesNow(live_addr, Page) || !buffers.NoGpuBytesNow(new_addr, Page)) {
+		return "clearing compacted colliding pages left GPU dirty state behind";
+	}
+	constexpr uint64_t LargeBase  = 0x9000000000ull;
+	constexpr uint64_t LargeSize  = ((uint64_t {1} << 10u) + 1u) * Page;
+	constexpr uint64_t LargeStep  = LargeSize + Page;
+	for (uint64_t i = 0; i < 520u; ++i) {
+		const auto base = LargeBase + i * LargeStep;
+		BufferCacheTestAccess::NoteLargeGpuRange(buffers, base, LargeSize);
+		BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, base, LargeSize);
+	}
+	const auto probe_clean = 0x8000000000ull;
+	const auto probe_dirty = 0x8000010000ull;
+	if (!buffers.NoGpuBytesNow(probe_clean, 4)) {
+		return "saturating ever-written large ranges poisoned NoGpuBytesNow on clean memory";
+	}
+	BufferCacheTestAccess::NoteLargeGpuRange(buffers, probe_dirty, 4);
+	if (buffers.NoGpuBytesNow(probe_dirty, 4) || !buffers.NoGpuBytesNow(probe_dirty + 4, 4)) {
+		return "NoGpuBytesNow lost precision after ever-written large range saturation";
+	}
+	if (buffers.NeverGpuWritten(probe_clean, 4)) {
+		return "NeverGpuWritten did not conservatively return false after ever-written range saturation";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, probe_dirty, Page);
+	if (!buffers.NoGpuBytesNow(probe_dirty, Page)) {
+		return "clearing probe page after ever-written range saturation left it dirty";
 	}
 	return nullptr;
 }
@@ -1201,6 +1293,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 		failures += Report(CheckGpuDwordSlotReclamation(buffers));
 	}
 	if (failures == 0) {
+		failures += Report(CheckGpuLineTableRecoveryAndEverIsolation(buffers));
+	}
+	if (failures == 0) {
 		failures += Report(CheckCallBytesRefuseGpuWrites(renderer, buffers, first));
 	}
 	if (failures == 0) {
@@ -1242,6 +1337,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckGuestHostViewSharedSlabCoalescing(scheduler, buffers));
+	}
+	if (failures == 0) {
+		failures += Report(CheckChunkCpuDirtyEpoch(buffers, first));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
