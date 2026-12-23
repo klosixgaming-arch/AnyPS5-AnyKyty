@@ -33,6 +33,8 @@ private:
 	std::vector<uint32_t> m_windows;
 	std::vector<uint32_t> m_guest_windows;
 	std::vector<uint8_t> m_pinned;
+	uint32_t m_free_slots = 0;
+	uint32_t m_first_free_hint = 0;
 	std::mutex m_mutex;
 };
 
