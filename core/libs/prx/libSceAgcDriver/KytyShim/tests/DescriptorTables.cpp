@@ -2862,6 +2862,57 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 		      "dcc active stamping: clearing pending HTILE clear restores stamping");
 	}
 
+	{
+		const auto           unm_data = right + 0x80000u;
+		const auto           unm_meta = right + 0x90000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(unm_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(unm_meta, codes.size());
+		auto dcc_val = HeapTexture(unm_data);
+		dcc_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(dcc_val, unm_meta);
+		auto alias_val = HeapTexture(unm_data);
+		alias_val.dwords[2] = 7u | (7u << 14u);
+		alias_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(alias_val, gap);
+		IR::ImageResource root;
+		root.dimension           = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto alias_res           = root;
+		alias_res.resource_class = IR::ImageResourceClass::Sampled;
+		alias_res.numeric_class  = Prospero::TextureNumericClass::Float;
+		alias_res.read           = true;
+		const auto alias_bind    = executor.ResolveTexture(alias_res, alias_val);
+		if (!alias_bind.image_id) {
+			Check(false, "dcc active stamping: unmapped-metadata alias registers");
+			finish(layout.value);
+			return;
+		}
+		std::vector<IR::DescriptorValue> values {dcc_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc active stamping: admit DCC image with unmapped-metadata alias");
+		Check(dispatch(), "dcc active stamping: stamp DCC image with unmapped-metadata alias");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		for (uint32_t i = 0; i < 4u; ++i) {
+			Check(dispatch(), "dcc active stamping: steady dispatch with unmapped-metadata alias");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc active stamping: unmapped-metadata alias skips steady checks");
+		textures.GetImage(alias_bind.image_id).ContentChanged();
+		const auto inv_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc active stamping: dispatch after unmapped-metadata alias ContentChanged");
+		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks,
+		      "dcc active stamping: unmapped-metadata alias ContentChanged invalidates stamp");
+	}
+
 	finish(layout.value);
 }
 

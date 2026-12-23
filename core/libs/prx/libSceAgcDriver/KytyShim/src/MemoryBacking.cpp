@@ -186,6 +186,28 @@ public:
 		return false;
 	}
 
+	template <typename Check>
+	[[nodiscard]] bool HasUnaliasedPages(uint64_t first, uint64_t end_inclusive, Check&& check_entry) const {
+		for (auto page = first; page <= end_inclusive;) {
+			const auto bucket_idx = page / BucketPages;
+			if (bucket_idx >= BucketCount) break;
+			const auto* bucket = m_buckets[bucket_idx].load(std::memory_order_acquire);
+			if (bucket == nullptr) {
+				const auto next = (bucket_idx + 1u) * BucketPages;
+				if (next <= page) break;
+				page = next;
+				continue;
+			}
+			const auto stop = std::min(end_inclusive + 1u, (bucket_idx + 1u) * BucketPages);
+			for (; page < stop; ++page) {
+				const auto entry = bucket->pages[page % BucketPages].load(std::memory_order_relaxed);
+				if (entry == 0) continue;
+				if (!check_entry(entry)) return false;
+			}
+		}
+		return true;
+	}
+
 	void StoreExecutable(uint64_t start, uint64_t end, bool executable) {
 		for (auto host = start & ~HostPageMask; host < end; host += HostPageSize) {
 			const auto page = host >> PageBits;
@@ -1570,6 +1592,15 @@ BackingShare ScanBackingStamp(uint64_t vaddr, uint64_t size, bool stop_on_alias,
 
 BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
 	return ScanBackingStamp(vaddr, size, true, stamp);
+}
+
+bool HasUnaliasedBacking(uint64_t vaddr, uint64_t size) {
+	if (!ValidRange(vaddr, size)) return size == 0;
+	if (!Shim::ViewEnabled()) return false;
+	const auto& shares = Shares();
+	return Pages().HasUnaliasedPages(vaddr >> PageBits, (vaddr + size - 1u) >> PageBits, [&](uint32_t entry) {
+		return entry != PrivateEntry && entry != ZeroEntry && (shares.Load(entry) & ShareTable::CountMask) == 1u;
+	});
 }
 
 BackingShare BackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
