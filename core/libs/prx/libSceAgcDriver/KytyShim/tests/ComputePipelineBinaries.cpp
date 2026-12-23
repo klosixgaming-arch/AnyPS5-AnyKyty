@@ -9,7 +9,10 @@
 #include "graphics/presentation/window.h"
 
 #include <spirv-tools/libspirv.hpp>
+#include <zdict.h>
+#include <zstd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -19,9 +22,12 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -577,8 +583,425 @@ void TestBinaryCaptureGate() {
 	}
 }
 
+struct Device {
+	GraphicContext graphics;
+
+	~Device() {
+		if (graphics.device) graphics.device.destroy(nullptr);
+		if (graphics.instance) graphics.instance.destroy(nullptr);
+	}
+};
+
+std::optional<fs::path> FindDictionaryRecord(const fs::path& index) {
+	const auto bytes = ReadFile(index);
+	if (bytes.size() < HeaderSize || std::string(bytes.data(), 8) != std::string("KYTYCB2", 8)) return std::nullopt;
+	uint32_t count = 0;
+	std::memcpy(&count, bytes.data() + HeaderSize - sizeof(count), sizeof(count));
+	if (bytes.size() != HeaderSize + count * EntrySize) return std::nullopt;
+	for (uint32_t i = 0; i < count; i++) {
+		const size_t base = HeaderSize + i * EntrySize;
+		uint32_t     key_size = 0;
+		std::memcpy(&key_size, bytes.data() + base, sizeof(key_size));
+		if (key_size == 0 || key_size > 32) continue;
+		const std::string_view key_view(bytes.data() + base + 4, key_size);
+		if (key_view.find("_NVDICT_") == std::string_view::npos) continue;
+		uint64_t checksum = 0;
+		std::memcpy(&checksum, bytes.data() + base + 40, sizeof(checksum));
+		char name[32];
+		std::snprintf(name, sizeof(name), "-%016llx.rec", static_cast<unsigned long long>(checksum));
+		return index.parent_path() / (index.filename().string().substr(0, 16) + name);
+	}
+	return std::nullopt;
+}
+
+std::vector<uint8_t> BuildTestZstdDict(uint32_t dict_id, uint8_t seed) {
+	std::vector<uint8_t> content(16384);
+	for (size_t i = 0; i < content.size(); ++i) {
+		content[i] = static_cast<uint8_t>(((i * 37u + seed * 13u) ^ (i >> 3u)) & 0xffu);
+	}
+	std::vector<uint8_t> samples;
+	std::vector<size_t>  sizes;
+	for (uint32_t s = 0; s < 32; ++s) {
+		const size_t len = 512;
+		sizes.push_back(len);
+		for (size_t i = 0; i < len; ++i) {
+			samples.push_back(content[(s * 251u + i) % content.size()]);
+		}
+	}
+	std::vector<uint8_t> dict(32768);
+	ZDICT_params_t       params {};
+	params.compressionLevel  = 3;
+	params.notificationLevel = 0;
+	params.dictID            = dict_id;
+	const size_t dict_size   = ZDICT_finalizeDictionary(dict.data(), dict.size(), content.data(), content.size(),
+	                                                    samples.data(), sizes.data(), static_cast<unsigned>(sizes.size()),
+	                                                    params);
+	Require(!ZDICT_isError(dict_size) && ZSTD_getDictID_fromDict(dict.data(), dict_size) == dict_id,
+	        "could not finalize synthetic Zstd dictionary");
+	dict.resize(dict_size);
+	return dict;
+}
+
+std::vector<uint8_t> CompressWithPrefix(const std::vector<uint8_t>& raw, const std::vector<uint8_t>& dict) {
+	ZSTD_CDict* cdict = ZSTD_createCDict(dict.data(), dict.size(), 3);
+	ZSTD_CCtx*  cctx  = ZSTD_createCCtx();
+	Require(cdict != nullptr && cctx != nullptr, "could not create Zstd compression context");
+	const size_t         bound = ZSTD_compressBound(raw.size());
+	std::vector<uint8_t> out(4 + bound);
+	const uint32_t       uncompressed = static_cast<uint32_t>(raw.size());
+	std::memcpy(out.data(), &uncompressed, sizeof(uncompressed));
+	const size_t written = ZSTD_compress_usingCDict(cctx, out.data() + 4, bound, raw.data(), raw.size(), cdict);
+	ZSTD_freeCCtx(cctx);
+	ZSTD_freeCDict(cdict);
+	Require(!ZSTD_isError(written), "could not compress synthetic pipeline payload");
+	out.resize(4 + written);
+	return out;
+}
+
+struct MockNvDictDriver {
+	inline static MockNvDictDriver* active = nullptr;
+
+	struct StoredBinary {
+		std::vector<uint8_t> key;
+		std::vector<uint8_t> data;
+	};
+
+	struct DeviceState {
+		uint32_t             active_dict_id = 0;
+		std::vector<uint8_t> active_dict_bytes;
+		uint32_t             seeded_calls  = 0;
+		uint32_t             refused_calls = 0;
+		uint32_t             restore_calls = 0;
+		uint32_t             capture_calls = 0;
+		bool                 saw_seed_before_capture = false;
+	};
+
+	PFN_vkCreateDescriptorSetLayout       prev_create_dsl  = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorSetLayout;
+	PFN_vkDestroyDescriptorSetLayout      prev_destroy_dsl = VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyDescriptorSetLayout;
+	PFN_vkCreatePipelineLayout            prev_create_pl   = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreatePipelineLayout;
+	PFN_vkDestroyPipelineLayout           prev_destroy_pl  = VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipelineLayout;
+	PFN_vkCreateComputePipelines          prev_create_cp   = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
+	PFN_vkDestroyPipeline                 prev_destroy_cp  = VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline;
+	PFN_vkGetPipelineKeyKHR               prev_get_key     = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineKeyKHR;
+	PFN_vkCreatePipelineBinariesKHR       prev_create_bin  = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreatePipelineBinariesKHR;
+	PFN_vkDestroyPipelineBinaryKHR        prev_destroy_bin = VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipelineBinaryKHR;
+	PFN_vkGetPipelineBinaryDataKHR        prev_get_data    = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineBinaryDataKHR;
+	PFN_vkReleaseCapturedPipelineDataKHR  prev_release     = VULKAN_HPP_DEFAULT_DISPATCHER.vkReleaseCapturedPipelineDataKHR;
+
+	std::vector<uint8_t>                dict_key;
+	std::map<VkDevice, DeviceState>     devices;
+	std::map<uint64_t, std::vector<uint8_t>> expected_raw_by_module;
+	std::map<uint64_t, std::vector<uint8_t>> capture_dict_by_device;
+	std::map<uint64_t, StoredBinary>    binaries;
+	std::map<uint64_t, uint64_t>        pipeline_module;
+	uint64_t                            next_handle = 0x10000;
+
+	MockNvDictDriver() {
+		const char raw_key[20] = {'\x51', '\xa3', '\x38', '\x8a', '\x12', '\x6e', '\xa8', '\xd9',
+		                          '_',    'N',    'V',    'D',    'I',    'C',    'T',    '_',
+		                          '\xff', '\xff', '\xff', '\xff'};
+		dict_key.assign(raw_key, raw_key + sizeof(raw_key));
+		active                                                     = this;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorSetLayout  = CreateDsl;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyDescriptorSetLayout = DestroyDsl;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreatePipelineLayout       = CreatePl;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipelineLayout      = DestroyPl;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines     = CreateCp;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline            = DestroyCp;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineKeyKHR          = GetKey;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreatePipelineBinariesKHR  = CreateBin;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipelineBinaryKHR   = DestroyBin;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineBinaryDataKHR   = GetData;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkReleaseCapturedPipelineDataKHR = Release;
+	}
+
+	~MockNvDictDriver() {
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorSetLayout      = prev_create_dsl;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyDescriptorSetLayout     = prev_destroy_dsl;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreatePipelineLayout           = prev_create_pl;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipelineLayout          = prev_destroy_pl;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines         = prev_create_cp;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipeline                = prev_destroy_cp;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineKeyKHR              = prev_get_key;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreatePipelineBinariesKHR      = prev_create_bin;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyPipelineBinaryKHR       = prev_destroy_bin;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineBinaryDataKHR       = prev_get_data;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkReleaseCapturedPipelineDataKHR = prev_release;
+		active                                                         = nullptr;
+	}
+
+	static VKAPI_ATTR VkResult VKAPI_CALL CreateDsl(VkDevice, const VkDescriptorSetLayoutCreateInfo*,
+	                                                const VkAllocationCallbacks*, VkDescriptorSetLayout* out) {
+		*out = reinterpret_cast<VkDescriptorSetLayout>(++active->next_handle);
+		return VK_SUCCESS;
+	}
+	static VKAPI_ATTR void VKAPI_CALL DestroyDsl(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*) {}
+	static VKAPI_ATTR VkResult VKAPI_CALL CreatePl(VkDevice, const VkPipelineLayoutCreateInfo*,
+	                                               const VkAllocationCallbacks*, VkPipelineLayout* out) {
+		*out = reinterpret_cast<VkPipelineLayout>(++active->next_handle);
+		return VK_SUCCESS;
+	}
+	static VKAPI_ATTR void VKAPI_CALL DestroyPl(VkDevice, VkPipelineLayout, const VkAllocationCallbacks*) {}
+	static VKAPI_ATTR void VKAPI_CALL DestroyCp(VkDevice, VkPipeline, const VkAllocationCallbacks*) {}
+	static VKAPI_ATTR VkResult VKAPI_CALL Release(VkDevice, const VkReleaseCapturedPipelineDataInfoKHR*,
+	                                              const VkAllocationCallbacks*) {
+		return VK_SUCCESS;
+	}
+	static VKAPI_ATTR VkResult VKAPI_CALL GetKey(VkDevice, const VkPipelineCreateInfoKHR* info,
+	                                             VkPipelineBinaryKeyKHR* out) {
+		const auto* cp  = static_cast<const VkComputePipelineCreateInfo*>(info->pNext);
+		const auto  mod = reinterpret_cast<uint64_t>(cp->stage.module);
+		out->keySize    = 16;
+		std::memset(out->key, 0, sizeof(out->key));
+		std::memcpy(out->key, &mod, sizeof(mod));
+		return VK_SUCCESS;
+	}
+	static VKAPI_ATTR VkResult VKAPI_CALL CreateBin(VkDevice device, const VkPipelineBinaryCreateInfoKHR* info,
+	                                                const VkAllocationCallbacks*, VkPipelineBinaryHandlesInfoKHR* out) {
+		auto& self = *active;
+		auto& dev  = self.devices[device];
+		if (info->pKeysAndDataInfo != nullptr) {
+			const auto& kd = *info->pKeysAndDataInfo;
+			out->pipelineBinaryCount = kd.binaryCount;
+			for (uint32_t i = 0; i < kd.binaryCount; ++i) {
+				const auto& k = kd.pPipelineBinaryKeys[i];
+				const auto& d = kd.pPipelineBinaryData[i];
+				StoredBinary stored;
+				stored.key.assign(k.key, k.key + k.keySize);
+				const auto* bytes = static_cast<const uint8_t*>(d.pData);
+				stored.data.assign(bytes, bytes + d.dataSize);
+				if (kd.binaryCount == 1 && stored.key == self.dict_key) {
+					dev.seeded_calls++;
+					if (dev.active_dict_id == 0) {
+						dev.active_dict_id    = ZSTD_getDictID_fromDict(stored.data.data(), stored.data.size());
+						dev.active_dict_bytes = stored.data;
+					}
+				}
+				const uint64_t h = ++self.next_handle;
+				self.binaries[h] = std::move(stored);
+				if (out->pPipelineBinaries != nullptr) {
+					out->pPipelineBinaries[i] = reinterpret_cast<VkPipelineBinaryKHR>(h);
+				}
+			}
+			return VK_SUCCESS;
+		}
+		if (out->pPipelineBinaries == nullptr) {
+			out->pipelineBinaryCount = 2;
+			return VK_SUCCESS;
+		}
+		const auto pipe_h = reinterpret_cast<uint64_t>(info->pipeline);
+		const auto mod    = self.pipeline_module[pipe_h];
+		const auto& dict  = dev.active_dict_bytes;
+		const auto& raw   = self.expected_raw_by_module[mod];
+		const auto  blob  = CompressWithPrefix(raw, dict);
+		std::vector<uint8_t> data_key(20, 0);
+		std::memcpy(data_key.data(), &mod, sizeof(mod));
+		const uint64_t h_dict = ++self.next_handle;
+		const uint64_t h_blob = ++self.next_handle;
+		self.binaries[h_dict] = {self.dict_key, dict};
+		self.binaries[h_blob] = {data_key, blob};
+		out->pipelineBinaryCount  = 2;
+		out->pPipelineBinaries[0] = reinterpret_cast<VkPipelineBinaryKHR>(h_dict);
+		out->pPipelineBinaries[1] = reinterpret_cast<VkPipelineBinaryKHR>(h_blob);
+		return VK_SUCCESS;
+	}
+	static VKAPI_ATTR void VKAPI_CALL DestroyBin(VkDevice, VkPipelineBinaryKHR bin, const VkAllocationCallbacks*) {
+		active->binaries.erase(reinterpret_cast<uint64_t>(bin));
+	}
+	static VKAPI_ATTR VkResult VKAPI_CALL GetData(VkDevice, const VkPipelineBinaryDataInfoKHR* info,
+	                                              VkPipelineBinaryKeyKHR* key, size_t* size, void* data) {
+		const auto& stored = active->binaries.at(reinterpret_cast<uint64_t>(info->pipelineBinary));
+		key->keySize       = static_cast<uint32_t>(stored.key.size());
+		std::memcpy(key->key, stored.key.data(), stored.key.size());
+		if (data == nullptr) {
+			*size = stored.data.size();
+			return VK_SUCCESS;
+		}
+		std::memcpy(data, stored.data.data(), stored.data.size());
+		*size = stored.data.size();
+		return VK_SUCCESS;
+	}
+	static VKAPI_ATTR VkResult VKAPI_CALL CreateCp(VkDevice device, VkPipelineCache, uint32_t count,
+	                                               const VkComputePipelineCreateInfo* infos,
+	                                               const VkAllocationCallbacks*, VkPipeline* out) {
+		auto& self = *active;
+		auto& dev  = self.devices[device];
+		for (uint32_t i = 0; i < count; ++i) {
+			const auto mod = reinterpret_cast<uint64_t>(infos[i].stage.module);
+			const VkPipelineBinaryInfoKHR* bin_info = nullptr;
+			for (const auto* next = static_cast<const VkBaseInStructure*>(infos[i].pNext); next != nullptr;
+			     next             = next->pNext) {
+				if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR) {
+					bin_info = reinterpret_cast<const VkPipelineBinaryInfoKHR*>(next);
+				}
+			}
+			if (bin_info != nullptr) {
+				dev.restore_calls++;
+				const StoredBinary* payload = nullptr;
+				for (uint32_t b = 0; b < bin_info->binaryCount; ++b) {
+					const auto& stored = self.binaries.at(reinterpret_cast<uint64_t>(bin_info->pPipelineBinaries[b]));
+					if (stored.key == self.dict_key) {
+						if (dev.active_dict_id == 0) {
+							dev.active_dict_id    = ZSTD_getDictID_fromDict(stored.data.data(), stored.data.size());
+							dev.active_dict_bytes = stored.data;
+						}
+					} else {
+						payload = &stored;
+					}
+				}
+				if (payload == nullptr || dev.active_dict_id == 0 || payload->data.size() < 8) {
+					dev.refused_calls++;
+					return VK_PIPELINE_COMPILE_REQUIRED;
+				}
+				const uint32_t frame_dict_id =
+				    ZSTD_getDictID_fromFrame(payload->data.data() + 4, payload->data.size() - 4);
+				if (frame_dict_id != dev.active_dict_id) {
+					dev.refused_calls++;
+					return VK_PIPELINE_COMPILE_REQUIRED;
+				}
+				uint32_t raw_size = 0;
+				std::memcpy(&raw_size, payload->data.data(), sizeof(raw_size));
+				std::vector<uint8_t> decoded(raw_size);
+				ZSTD_DDict* ddict = ZSTD_createDDict(dev.active_dict_bytes.data(), dev.active_dict_bytes.size());
+				ZSTD_DCtx*  dctx  = ZSTD_createDCtx();
+				const size_t got  = ZSTD_decompress_usingDDict(dctx, decoded.data(), decoded.size(),
+				                                               payload->data.data() + 4, payload->data.size() - 4, ddict);
+				ZSTD_freeDCtx(dctx);
+				ZSTD_freeDDict(ddict);
+				if (ZSTD_isError(got) || got != raw_size || decoded != self.expected_raw_by_module[mod]) {
+					dev.refused_calls++;
+					return VK_PIPELINE_COMPILE_REQUIRED;
+				}
+				const uint64_t h    = ++self.next_handle;
+				self.pipeline_module[h] = mod;
+				out[i]              = reinterpret_cast<VkPipeline>(h);
+			} else {
+				dev.capture_calls++;
+				if (dev.seeded_calls != 0) dev.saw_seed_before_capture = true;
+				if (dev.active_dict_id == 0) {
+					const auto& preset    = self.capture_dict_by_device.at(reinterpret_cast<uint64_t>(device));
+					dev.active_dict_bytes = preset;
+					dev.active_dict_id    = ZSTD_getDictID_fromDict(preset.data(), preset.size());
+				}
+				const uint64_t h        = ++self.next_handle;
+				self.pipeline_module[h] = mod;
+				out[i]                  = reinterpret_cast<VkPipeline>(h);
+			}
+		}
+		return VK_SUCCESS;
+	}
+};
+
+void TestDriverDictionaryReconciliationUnit(const GraphicContext& host) {
+	const auto directory =
+	    fs::temp_directory_path() /
+	    ("kyty-nvdict-reconcile-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+	std::error_code error;
+	fs::remove_all(directory, error);
+	fs::create_directories(directory, error);
+
+	const auto dict_a = BuildTestZstdDict(0x11223344u, 1u);
+	const auto dict_b = BuildTestZstdDict(0x55667788u, 2u);
+	auto make_raw = [](uint8_t tag) {
+		std::vector<uint8_t> raw(2048);
+		for (size_t i = 0; i < raw.size(); ++i) {
+			raw[i] = static_cast<uint8_t>((i * 29u + tag * 71u) & 0xffu);
+		}
+		return raw;
+	};
+
+	const auto init_context = [&](GraphicContext& ctx, uint64_t dev_id) {
+		ctx.instance                          = host.instance;
+		ctx.physical_device                   = host.physical_device;
+		ctx.device                            = vk::Device(reinterpret_cast<VkDevice>(static_cast<uintptr_t>(dev_id)));
+		ctx.driver_id                         = vk::DriverId::eNvidiaProprietary;
+		ctx.compute_pipeline_binaries         = true;
+		ctx.compute_pipeline_binary_directory = directory;
+		ctx.physical_device_properties.vendorID      = 0x10de;
+		ctx.physical_device_properties.deviceID      = 0x2b85;
+		ctx.physical_device_properties.driverVersion = 0x12345678;
+	};
+
+	const auto make_mod = [](uint64_t id) {
+		ShaderModule mod;
+		mod.info.stage  = ShaderType::Compute;
+		mod.spirv_words = 1024;
+		mod.id          = id;
+		mod.module      = vk::ShaderModule(reinterpret_cast<VkShaderModule>(static_cast<uintptr_t>(id)));
+		return mod;
+	};
+
+	{
+		MockNvDictDriver mock;
+		GraphicContext   ctx_a;
+		GraphicContext   ctx_b;
+		GraphicContext   ctx_c;
+		init_context(ctx_a, 0x9001);
+		init_context(ctx_b, 0x9002);
+		init_context(ctx_c, 0x9003);
+		const auto       mod_a = make_mod(0xa001);
+		const auto       mod_b = make_mod(0xa002);
+		const auto       mod_c = make_mod(0xa003);
+		mock.expected_raw_by_module[0xa001] = make_raw(1u);
+		mock.expected_raw_by_module[0xa002] = make_raw(2u);
+		mock.expected_raw_by_module[0xa003] = make_raw(3u);
+		mock.capture_dict_by_device[0x9001] = dict_a;
+		mock.capture_dict_by_device[0x9002] = dict_b;
+		mock.capture_dict_by_device[0x9003] = dict_b;
+
+		PipelineCache::Pipeline pipeline;
+		Check(Create(ctx_a, pipeline, mod_a, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+		      "mock device A failed to capture pipeline with dictionary A");
+		pipeline = {};
+		const auto dir_b = directory / "session-b";
+		fs::create_directories(dir_b, error);
+		ctx_b.compute_pipeline_binary_directory = dir_b;
+		Check(Create(ctx_b, pipeline, mod_b, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+		      "mock device B failed to capture pipeline with dictionary B");
+		pipeline = {};
+
+		const auto files_b = ListFiles(dir_b);
+		Require(files_b.binaries == 1, "mock device B did not write one binary index");
+		const auto imported_b = directory / files_b.last.filename();
+		fs::copy_file(files_b.last, imported_b, fs::copy_options::overwrite_existing);
+		for (const auto& rec: RecordPaths(files_b.last)) {
+			fs::copy_file(rec, directory / rec.filename(), fs::copy_options::overwrite_existing);
+		}
+		fs::remove_all(dir_b, error);
+
+		const auto dict_a_rec = FindDictionaryRecord(ListFiles(directory).indexes.front() == imported_b
+		                                                 ? ListFiles(directory).indexes.back()
+		                                                 : ListFiles(directory).indexes.front());
+		const auto dict_b_rec_before = FindDictionaryRecord(imported_b);
+		Check(dict_a_rec && dict_b_rec_before && dict_a_rec->filename() != dict_b_rec_before->filename(),
+		      "synthetic session A and B did not record distinct driver dictionaries");
+
+		Check(Restore(ctx_a, pipeline, mod_b),
+		      "cross-dictionary binary was not reconciled to active driver dictionary");
+		pipeline = {};
+		const auto& state_a = mock.devices[static_cast<VkDevice>(ctx_a.device)];
+		Check(state_a.refused_calls == 1, "expected exactly one PipelineCompileRequired refusal before reconciliation");
+		const auto dict_b_rec_after = FindDictionaryRecord(imported_b);
+		Check(dict_b_rec_after && dict_a_rec && dict_b_rec_after->filename() == dict_a_rec->filename(),
+		      "reconciled binary index was not persisted with active driver dictionary");
+
+		Check(Restore(ctx_a, pipeline, mod_b), "persisted reconciled binary failed on second restore");
+		pipeline = {};
+		Check(state_a.refused_calls == 1, "second restore of persisted reconciled binary still triggered a refusal");
+
+		Check(Create(ctx_c, pipeline, mod_c, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+		      "fresh device C failed to capture a new pipeline with seeded dictionary");
+		pipeline = {};
+		const auto& state_c = mock.devices[static_cast<VkDevice>(ctx_c.device)];
+		Check(state_c.saw_seed_before_capture && state_c.active_dict_id == 0x11223344u,
+		      "fresh device C did not seed the existing on-disk driver dictionary before first capture");
+	}
+	fs::remove_all(directory, error);
+}
+
 int Run(GraphicContext& graphics) {
 	TestBinaryCaptureGate();
+	TestDriverDictionaryReconciliationUnit(graphics);
 	const auto directory = fs::temp_directory_path() / ("kyty-compute-binaries-" + std::to_string(
 	                                                        std::chrono::steady_clock::now().time_since_epoch().count()));
 	std::error_code error;
@@ -830,15 +1253,6 @@ int Run(GraphicContext& graphics) {
 	fs::remove_all(directory, error);
 	return result;
 }
-
-struct Device {
-	GraphicContext graphics;
-
-	~Device() {
-		if (graphics.device) graphics.device.destroy(nullptr);
-		if (graphics.instance) graphics.instance.destroy(nullptr);
-	}
-};
 
 }
 
