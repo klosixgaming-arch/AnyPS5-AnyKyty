@@ -1371,10 +1371,10 @@ static void MaybeSubmitWhenIdle(CommandScheduler& scheduler, uint64_t recorded_o
 		return;
 	}
 	constexpr uint32_t MinWorkOps        = 32;
-	constexpr uint32_t MinWorkOpsInPass  = 64;
+	constexpr uint32_t MinWorkOpsInPass  = 128;
 	constexpr int64_t  RefreshIntervalNs = 250'000;
 	constexpr int64_t  MinFlushGapNs     = 2'000'000;
-	constexpr int64_t  MaxHoldNs         = 2'000'000;
+	constexpr int64_t  MaxHoldNs         = 8'000'000;
 
 	struct IdleSubmitState {
 		const CommandScheduler* scheduler           = nullptr;
@@ -1568,8 +1568,8 @@ void CommandProcessor::BufferInit() {
 }
 
 bool GuestGpu::ShouldCoalesceFlush(uint64_t tick) noexcept {
-	constexpr uint32_t MaxCoalescedFlushes = 8;
-	constexpr int64_t  MaxCoalesceNs       = 1'000'000;
+	constexpr uint32_t MaxCoalescedFlushes = 64;
+	constexpr int64_t  MaxCoalesceNs       = 8'000'000;
 	if (!m_pipelined) {
 		return false;
 	}
@@ -3059,8 +3059,8 @@ void GuestGpu::ResetDeferredFlush() noexcept {
 }
 
 bool GuestGpu::CanDeferFlush(bool has_ready) noexcept {
-	constexpr uint32_t MaxDeferredFlushes = 64;
-	constexpr int64_t  MaxDeferredFlushNs = 4'000'000;
+	constexpr uint32_t MaxDeferredFlushes = 128;
+	constexpr int64_t  MaxDeferredFlushNs = 8'000'000;
 	if (!has_ready) {
 		return false;
 	}
