@@ -1673,13 +1673,22 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 			const auto clock_sibling_addr = clock_page + 64u;
 			const auto clock_dirty_addr = clock_page + 128u;
 			const auto clock_overwrite_addr = clock_page + 192u;
+			const auto clock_partial_addr = clock_page + 256u;
+			const auto clock_bda_addr = clock_page + 320u;
+			const auto clock_cancel_addr = clock_page + 384u;
 			*reinterpret_cast<uint64_t*>(clock_sibling_addr) = 0;
 			*reinterpret_cast<uint64_t*>(clock_dirty_addr) = 0;
 			*reinterpret_cast<uint64_t*>(clock_overwrite_addr) = 0;
-			(void)buffers.ObtainRange(clock_page, 256u, true, true);
+			*reinterpret_cast<uint64_t*>(clock_partial_addr) = 0;
+			*reinterpret_cast<uint64_t*>(clock_bda_addr) = 0;
+			*reinterpret_cast<uint64_t*>(clock_cancel_addr) = 0;
+			(void)buffers.ObtainRange(clock_page, 448u, true, true);
 			buffers.FillBuffer(clock_page, 16u, FillPattern, false);
 			buffers.FillBuffer(clock_dirty_addr, sizeof(uint64_t), FillPattern, false);
 			buffers.FillBuffer(clock_overwrite_addr, sizeof(uint64_t), FillPattern, false);
+			buffers.FillBuffer(clock_partial_addr, sizeof(uint32_t), FillPattern, false);
+			buffers.FillBuffer(clock_bda_addr, sizeof(uint64_t), FillPattern, false);
+			buffers.FillBuffer(clock_cancel_addr, sizeof(uint64_t), FillPattern, false);
 
 			const auto tick_clock_sibling = scheduler.CurrentTick();
 			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(clock_sibling_addr), 0, 0, false);
@@ -1690,6 +1699,23 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(clock_dirty_addr), 0, 0, false);
 			Require(scheduler.CurrentTick() > tick_clock_dirty,
 			        "dirty GPU-page clock RELEASE_MEM did not flush its deferred write");
+
+			const auto tick_clock_partial = scheduler.CurrentTick();
+			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(clock_partial_addr), 0, 0, false);
+			Require(scheduler.CurrentTick() > tick_clock_partial,
+			        "partial GPU-dirty clock RELEASE_MEM did not flush its deferred write");
+
+			BufferCache::GpuLabelToken bda_token {};
+			Require(buffers.BeginDeferredClockLabel(clock_bda_addr, sizeof(uint64_t), &bda_token),
+			        "BeginDeferredClockLabel rejected a GPU-dirty 64-bit clock slot before BDA bump");
+			buffers.NoteDeviceAddressUse();
+			buffers.CompleteDeferredClockLabel(bda_token, 0x0fedcba987654321ull);
+
+			BufferCache::GpuLabelToken cancel_token {};
+			Require(buffers.BeginDeferredClockLabel(clock_cancel_addr, sizeof(uint64_t), &cancel_token),
+			        "BeginDeferredClockLabel rejected a GPU-dirty 64-bit clock slot for cancel test");
+			buffers.CancelDeferredClockLabel(cancel_token);
+			buffers.CompleteDeferredClockLabel(cancel_token, 0x1122334455667788ull);
 
 			BufferCache::GpuLabelToken overwrite_token {};
 			Require(buffers.BeginDeferredClockLabel(clock_overwrite_addr, sizeof(uint64_t), &overwrite_token),
@@ -1718,10 +1744,16 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 				failure = "deferred clock label corrupted sibling GPU-dirty bytes";
 			} else if (clock_words[4] != OverwritePattern || clock_words[5] != OverwritePattern) {
 				failure = "CompleteDeferredClockLabel overwrote a newer FillBuffer value";
+			} else if (*reinterpret_cast<const uint64_t*>(clock_partial_addr) == 0) {
+				failure = "deferred clock label on partially GPU-dirty slot was silently dropped";
+			} else if (*reinterpret_cast<const uint64_t*>(clock_bda_addr) != 0x0fedcba987654321ull) {
+				failure = "deferred clock label was silently dropped after unrelated BDA write epoch";
+			} else if (*reinterpret_cast<const uint64_t*>(clock_cancel_addr) != 0) {
+				failure = "cancelled deferred clock label still wrote backing memory";
 			} else if (*reinterpret_cast<const uint64_t*>(clock_overwrite_addr) != 0) {
 				failure = "stale deferred clock label wrote backing memory after FillBuffer";
 			}
-			BufferCacheTestAccess::DiscardGpuWrites(buffers, clock_page, 256u);
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, clock_page, 448u);
 		}
 		if (failure == nullptr) {
 			const auto supersede_addr = block + 0xB000u;
