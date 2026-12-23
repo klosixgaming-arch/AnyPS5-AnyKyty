@@ -119,6 +119,10 @@ struct ReadbackStats {
 	std::atomic<uint64_t> replayed_after_copy {0};
 	std::atomic<uint64_t> waited_after_copy {0};
 	std::atomic<bool>     line_overflow {false};
+	std::atomic<bool>     ever_line_overflow {false};
+	std::atomic<uint64_t> line_compactions {0};
+	std::atomic<uint64_t> line_compact_live {0};
+	std::atomic<uint32_t> line_overflow_reason {0};
 	std::atomic<int64_t>  last_line {0};
 };
 
@@ -1023,11 +1027,19 @@ void BufferCache::LogReadbackSummary() {
 	    "wrote, {} on other bytes of a GPU written page, {} on other bytes replayed on the backing view without a readback; "
 	    "{:.3f} s handing them to the execution thread, {:.3f} s waiting for the GPU copy, {:.3f} s releasing them through "
 	    "the execution thread; {} released without waiting, the faulted instruction replayed on the copy {} times and "
-	    "waiting for the release {} times){}\n",
+	    "waiting for the release {} times){}{}{}\n",
 	    seconds(static_cast<uint64_t>(now - last)), cp_reads, seconds(cp_ns), ordered, seconds(ordered_ns), not_waited,
 	    staged, other_reads, seconds(other_ns), gpu_bytes, false_share, replayed, seconds(dispatch_ns), seconds(wait_ns),
 	    seconds(release_ns), async_rel, replayed_cp, waited_cp,
-	    stats.line_overflow.load(std::memory_order_relaxed) ? "; GPU line table overflowed" : ""));
+	    stats.line_overflow.load(std::memory_order_relaxed)
+	        ? fmt::format("; GPU line table overflowed (reason={})", stats.line_overflow_reason.load(std::memory_order_relaxed))
+	        : "",
+	    stats.ever_line_overflow.load(std::memory_order_relaxed) ? "; GPU ever-written line table overflowed" : "",
+	    stats.line_compactions.load(std::memory_order_relaxed) != 0
+	        ? fmt::format("; GPU line compactions={} (last_live={})",
+	                      stats.line_compactions.load(std::memory_order_relaxed),
+	                      stats.line_compact_live.load(std::memory_order_relaxed))
+	        : ""));
 }
 
 void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault,
@@ -4358,11 +4370,12 @@ bool BufferCache::HasTrackedGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 
 namespace {
 
-constexpr uint64_t GpuLinePageBits  = 12;
-constexpr uint64_t GpuLineBits      = 6;
-constexpr uint64_t GpuLineMaxPages  = uint64_t {1} << 16u;
-constexpr uint64_t GpuLineMemoPages = 256;
-constexpr uint64_t GpuLineChunk     = 512;
+constexpr uint64_t GpuLinePageBits            = 12;
+constexpr uint64_t GpuLineBits                = 6;
+constexpr uint64_t GpuLineMaxPages            = uint64_t {1} << 16u;
+constexpr uint64_t GpuLineRangeThresholdPages = uint64_t {1} << 10u;
+constexpr uint64_t GpuLineMemoPages           = 256;
+constexpr uint64_t GpuLineChunk               = 512;
 
 uint64_t GpuLineMask(uint64_t page, uint64_t vaddr, uint64_t size) {
 	const auto base  = page << GpuLinePageBits;
@@ -4466,35 +4479,202 @@ BufferCache::GpuDwordSlot* BufferCache::FindOrCreateGpuDwordSlot(uint64_t page) 
 	return free_slot;
 }
 
+bool BufferCache::CompactCurrentGpuLinesLocked() noexcept {
+	if (m_gpu_line_last_compact_live >= GpuLineSlots * 3u / 4u &&
+	    m_gpu_line_cleared_since_compact < GpuLineSlots / 16u) {
+		return false;
+	}
+	struct LiveEntry {
+		uint64_t page;
+		uint64_t current;
+		uint64_t full_lines;
+	};
+	size_t live_count = 0;
+	for (size_t i = 0; i < GpuLineSlots; i++) {
+		const auto& slot = m_gpu_line_slots[i];
+		if (slot.page.load(std::memory_order_relaxed) != 0 && slot.current.load(std::memory_order_relaxed) != 0) {
+			live_count++;
+		}
+	}
+	std::unique_ptr<LiveEntry[]> live;
+	if (live_count != 0) {
+		live.reset(new (std::nothrow) LiveEntry[live_count]);
+		if (!live) {
+			return false;
+		}
+		size_t out = 0;
+		for (size_t i = 0; i < GpuLineSlots; i++) {
+			const auto& slot    = m_gpu_line_slots[i];
+			const auto  key     = slot.page.load(std::memory_order_relaxed);
+			const auto  current = slot.current.load(std::memory_order_relaxed);
+			if (key != 0 && current != 0 && out < live_count) {
+				live[out++] = {key - 1, current, slot.full_lines.load(std::memory_order_relaxed)};
+			}
+		}
+		live_count = out;
+	}
+	m_gpu_line_ever_overflow.store(true, std::memory_order_release);
+	g_readback_stats.ever_line_overflow.store(true, std::memory_order_relaxed);
+	m_gpu_line_gen.fetch_add(1, std::memory_order_acq_rel);
+	std::atomic_thread_fence(std::memory_order_acq_rel);
+	for (size_t i = 0; i < GpuLineSlots; i++) {
+		auto& slot = m_gpu_line_slots[i];
+		slot.page.store(0, std::memory_order_relaxed);
+		slot.current.store(0, std::memory_order_relaxed);
+		slot.full_lines.store(0, std::memory_order_relaxed);
+		slot.ever.store(0, std::memory_order_relaxed);
+	}
+	for (auto& range: m_gpu_line_memo) {
+		range.end.store(0, std::memory_order_relaxed);
+	}
+	bool all_fit = true;
+	for (size_t i = 0; i < live_count; i++) {
+		const auto& entry  = live[i];
+		const auto  key    = entry.page + 1;
+		bool        placed = false;
+		for (size_t probe = 0; probe < GpuLineProbes; probe++) {
+			auto& slot = m_gpu_line_slots[(GpuLineHash(entry.page) + probe) % GpuLineSlots];
+			if (slot.page.load(std::memory_order_relaxed) == 0) {
+				slot.page.store(key, std::memory_order_relaxed);
+				slot.full_lines.store(entry.full_lines, std::memory_order_relaxed);
+				slot.current.store(entry.current, std::memory_order_relaxed);
+				placed = true;
+				break;
+			}
+		}
+		if (!placed) {
+			all_fit = false;
+			break;
+		}
+	}
+	m_gpu_line_last_compact_live     = live_count;
+	m_gpu_line_cleared_since_compact = 0;
+	g_readback_stats.line_compact_live.store(live_count, std::memory_order_relaxed);
+	g_readback_stats.line_compactions.fetch_add(1, std::memory_order_relaxed);
+	if (!all_fit) {
+		m_gpu_line_current_overflow.store(true, std::memory_order_release);
+		g_readback_stats.line_overflow_reason.store(2, std::memory_order_relaxed);
+		g_readback_stats.line_overflow.store(true, std::memory_order_relaxed);
+	}
+	std::atomic_thread_fence(std::memory_order_release);
+	m_gpu_line_gen.fetch_add(1, std::memory_order_release);
+	return all_fit;
+}
+
+bool BufferCache::InsertCurrentGpuLineRangeLocked(uint64_t vaddr, uint64_t end) noexcept {
+	for (auto& range: m_gpu_line_current_ranges) {
+		const auto re = range.end.load(std::memory_order_relaxed);
+		if (re != 0 && range.begin.load(std::memory_order_relaxed) <= vaddr && end <= re) {
+			return true;
+		}
+	}
+	for (auto& range: m_gpu_line_current_ranges) {
+		if (range.end.load(std::memory_order_relaxed) == 0) {
+			range.begin.store(vaddr, std::memory_order_release);
+			range.end.store(end, std::memory_order_release);
+			return true;
+		}
+	}
+	GpuLineRange* freed = nullptr;
+	for (auto& range: m_gpu_line_current_ranges) {
+		const auto rb = range.begin.load(std::memory_order_relaxed);
+		const auto re = range.end.load(std::memory_order_relaxed);
+		if (re != 0 && !m_gpu_modified_ranges.Intersects(rb, re - rb) &&
+		    (m_inflight_readbacks.empty() || InFlightReadbackTick(rb, re) == 0)) {
+			range.end.store(0, std::memory_order_release);
+			if (freed == nullptr) {
+				freed = &range;
+			}
+		}
+	}
+	if (freed != nullptr) {
+		m_gpu_line_gen.fetch_add(1, std::memory_order_acq_rel);
+		std::atomic_thread_fence(std::memory_order_acq_rel);
+		freed->begin.store(vaddr, std::memory_order_relaxed);
+		freed->end.store(end, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		m_gpu_line_gen.fetch_add(1, std::memory_order_release);
+		return true;
+	}
+	std::array<std::pair<uint64_t, uint64_t>, GpuLineRanges + 1> spans {};
+	size_t                                                         count = 0;
+	for (const auto& range: m_gpu_line_current_ranges) {
+		const auto re = range.end.load(std::memory_order_relaxed);
+		if (re != 0) {
+			spans[count++] = {range.begin.load(std::memory_order_relaxed), re};
+		}
+	}
+	spans[count++] = {vaddr, end};
+	std::sort(spans.begin(), spans.begin() + static_cast<ptrdiff_t>(count));
+	size_t merged = 0;
+	for (size_t i = 0; i < count; i++) {
+		if (merged > 0 && spans[i].first <= spans[merged - 1].second) {
+			spans[merged - 1].second = std::max(spans[merged - 1].second, spans[i].second);
+		} else {
+			spans[merged++] = spans[i];
+		}
+	}
+	if (merged > GpuLineRanges) {
+		return false;
+	}
+	m_gpu_line_gen.fetch_add(1, std::memory_order_acq_rel);
+	std::atomic_thread_fence(std::memory_order_acq_rel);
+	for (size_t i = 0; i < merged; i++) {
+		m_gpu_line_current_ranges[i].begin.store(spans[i].first, std::memory_order_relaxed);
+		m_gpu_line_current_ranges[i].end.store(spans[i].second, std::memory_order_relaxed);
+	}
+	for (size_t i = merged; i < GpuLineRanges; i++) {
+		m_gpu_line_current_ranges[i].end.store(0, std::memory_order_relaxed);
+	}
+	std::atomic_thread_fence(std::memory_order_release);
+	m_gpu_line_gen.fetch_add(1, std::memory_order_release);
+	return true;
+}
+
 bool BufferCache::NoteGpuLinePages(uint64_t vaddr, uint64_t size, bool mark_ever, bool set_overflow) noexcept {
 	if (size == 0) {
 		return true;
+	}
+	if (m_gpu_line_current_overflow.load(std::memory_order_relaxed)) {
+		return false;
 	}
 	const auto first = vaddr >> GpuLinePageBits;
 	const auto last  = (vaddr + size - 1) >> GpuLinePageBits;
 	if (last - first >= GpuLineMaxPages) {
 		return false;
 	}
+	bool compacted = false;
 	for (auto page = first; page <= last; page++) {
 		const auto   line_mask    = GpuLineMask(page, vaddr, size);
 		auto         full_mask    = GpuFullLineMask(page, vaddr, size);
 		const auto   partial_mask = line_mask & ~full_mask;
 		const auto   key          = page + 1;
 		GpuLineSlot* target       = nullptr;
-		for (size_t probe = 0; probe < GpuLineProbes; probe++) {
-			auto&    slot    = m_gpu_line_slots[(GpuLineHash(page) + probe) % GpuLineSlots];
-			uint64_t current = slot.page.load(std::memory_order_acquire);
-			if (current == 0 && slot.page.compare_exchange_strong(current, key, std::memory_order_acq_rel)) {
-				current = key;
+		const auto   find_slot    = [&]() -> GpuLineSlot* {
+			for (size_t probe = 0; probe < GpuLineProbes; probe++) {
+				auto&    slot    = m_gpu_line_slots[(GpuLineHash(page) + probe) % GpuLineSlots];
+				uint64_t current = slot.page.load(std::memory_order_acquire);
+				if (current == 0 && slot.page.compare_exchange_strong(current, key, std::memory_order_acq_rel)) {
+					current = key;
+				}
+				if (current == key) {
+					return &slot;
+				}
 			}
-			if (current == key) {
-				target = &slot;
-				break;
+			return nullptr;
+		};
+		target = find_slot();
+		if (target == nullptr && !compacted) {
+			compacted = true;
+			if (CompactCurrentGpuLinesLocked()) {
+				target = find_slot();
 			}
 		}
 		if (target == nullptr) {
 			if (set_overflow) {
-				m_gpu_line_overflow.store(true, std::memory_order_release);
+				m_gpu_line_current_overflow.store(true, std::memory_order_release);
+				uint32_t expected = 0;
+				g_readback_stats.line_overflow_reason.compare_exchange_strong(expected, 1, std::memory_order_relaxed);
 				g_readback_stats.line_overflow.store(true, std::memory_order_relaxed);
 			}
 			return false;
@@ -4510,7 +4690,7 @@ bool BufferCache::NoteGpuLinePages(uint64_t vaddr, uint64_t size, bool mark_ever
 		if (full_mask != 0) {
 			target->full_lines.fetch_or(full_mask, std::memory_order_release);
 		}
-		if (mark_ever) {
+		if (mark_ever && !m_gpu_line_ever_overflow.load(std::memory_order_relaxed)) {
 			target->ever.fetch_or(line_mask, std::memory_order_release);
 		}
 		target->current.fetch_or(line_mask, std::memory_order_release);
@@ -4525,7 +4705,9 @@ bool BufferCache::TryNoteCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept
 void BufferCache::ApplyKeptGpuLinePage(GpuLineSlot& slot, uint64_t page, uint64_t kept_lines,
                                        uint64_t kept_full) noexcept {
 	if (kept_lines == 0) {
-		slot.current.store(0, std::memory_order_release);
+		if (slot.current.exchange(0, std::memory_order_release) != 0) {
+			m_gpu_line_cleared_since_compact++;
+		}
 		slot.full_lines.store(0, std::memory_order_release);
 		if (auto* dw = FindGpuDwordSlot(page)) {
 			ReleaseGpuDwordSlot(*dw);
@@ -4584,17 +4766,23 @@ void BufferCache::NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept {
 	}
 	const auto first = vaddr >> GpuLinePageBits;
 	const auto last  = (vaddr + size - 1) >> GpuLinePageBits;
-	if (last - first >= GpuLineMaxPages) {
+	if (last - first >= GpuLineRangeThresholdPages) {
 		const auto end = vaddr + size;
-		for (auto* list: {&m_gpu_line_current_ranges, &m_gpu_line_ever_ranges}) {
+		if (!InsertCurrentGpuLineRangeLocked(vaddr, end)) {
+			m_gpu_line_current_overflow.store(true, std::memory_order_release);
+			uint32_t expected = 0;
+			g_readback_stats.line_overflow_reason.compare_exchange_strong(expected, 3, std::memory_order_relaxed);
+			g_readback_stats.line_overflow.store(true, std::memory_order_relaxed);
+		}
+		if (!m_gpu_line_ever_overflow.load(std::memory_order_relaxed)) {
 			bool kept = false;
-			for (auto& range: *list) {
+			for (auto& range: m_gpu_line_ever_ranges) {
 				if (range.begin.load(std::memory_order_relaxed) <= vaddr && end <= range.end.load(std::memory_order_relaxed)) {
 					kept = true;
 					break;
 				}
 			}
-			for (auto& range: *list) {
+			for (auto& range: m_gpu_line_ever_ranges) {
 				if (kept) {
 					break;
 				}
@@ -4605,8 +4793,8 @@ void BufferCache::NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept {
 				}
 			}
 			if (!kept) {
-				m_gpu_line_overflow.store(true, std::memory_order_release);
-				g_readback_stats.line_overflow.store(true, std::memory_order_relaxed);
+				m_gpu_line_ever_overflow.store(true, std::memory_order_release);
+				g_readback_stats.ever_line_overflow.store(true, std::memory_order_relaxed);
 			}
 		}
 		return;
@@ -4752,7 +4940,15 @@ void BufferCache::HandOverGpuToCpu(uint64_t cpu_vaddr, uint64_t cpu_size, uint64
 }
 
 bool BufferCache::GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const noexcept {
-	if (size == 0 || m_gpu_line_overflow.load(std::memory_order_acquire)) {
+	if (size == 0) {
+		return false;
+	}
+	const auto gen = m_gpu_line_gen.load(std::memory_order_acquire);
+	if ((gen & 1u) != 0u) {
+		return false;
+	}
+	const auto& overflow = ever ? m_gpu_line_ever_overflow : m_gpu_line_current_overflow;
+	if (overflow.load(std::memory_order_acquire)) {
 		return false;
 	}
 	const auto end = vaddr + size;
@@ -4830,7 +5026,8 @@ bool BufferCache::GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const 
 			return false;
 		}
 	}
-	return true;
+	std::atomic_thread_fence(std::memory_order_acquire);
+	return m_gpu_line_gen.load(std::memory_order_acquire) == gen;
 }
 
 bool BufferCache::NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept {
