@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <stdexcept>
 #ifdef _WIN32
@@ -33,6 +34,20 @@ static bool Throws(Call call) {
         call();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename Call>
+static bool Faults(const char* function, Call call) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
     }
     return false;
 }
