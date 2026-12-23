@@ -1057,9 +1057,14 @@ void RayTracing::CreateBuffers() {
 	m_hle_pool       = make(uint64_t {HleRefitPoolCapacity} * 4, DataFlags, "HLE refit pool");
 	m_hle_state      = make(HleRefitStateSize, DataFlags, "HLE refit state");
 	m_upload = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, UploadSize);
-	for (auto& readback: m_readbacks) {
-		readback.buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
-		                                           AllFlags, ReadbackSize);
+	const uint64_t readback_align =
+	    std::max<uint64_t>(256u, m_graphics.physical_device_properties.limits.nonCoherentAtomSize);
+	m_readback_stride = (ReadbackSize + readback_align - 1u) & ~(readback_align - 1u);
+	m_readback_buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, AllFlags,
+	                                             m_readback_stride * m_readbacks.size());
+	SetVulkanObjectNameF(m_graphics.device, m_readback_buffer->Handle(), "RT readbacks");
+	for (size_t i = 0; i < m_readbacks.size(); ++i) {
+		m_readbacks[i].offset = uint64_t {i} * m_readback_stride;
 	}
 	m_context_address = m_context_table->BufferDeviceAddress();
 }
@@ -1247,7 +1252,7 @@ void RayTracing::DestroyRetired() {
 	while (!m_retired.empty()) {
 		auto& retired = m_retired.front();
 		const bool readbacks_done = retired.slot == UINT32_MAX ||
-		                            m_prepare_id > retired.prepare_id + m_readbacks.size();
+		                            m_processed_prepare_id >= retired.prepare_id;
 		if (!readbacks_done || !m_scheduler.IsFree(retired.tick)) {
 			break;
 		}
@@ -1800,9 +1805,14 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	g_rt_stats.native.Add();
 	auto& readback = m_readbacks[m_readback_index];
 	if (readback.tick != 0) {
-		KYTY_FRAME_STAGE(Readback);
-		m_scheduler.Wait(readback.tick);
-		m_scheduler.PopPendingOperations(true);
+		if (m_scheduler.IsFree(readback.tick)) {
+			m_scheduler.PopPendingOperations(false);
+		}
+		if (readback.tick != 0) {
+			KYTY_FRAME_STAGE(Readback);
+			m_scheduler.Wait(readback.tick);
+			m_scheduler.PopPendingOperations(true);
+		}
 	}
 	readback.build_count = 0;
 	readback.build_slots.clear();
@@ -2116,23 +2126,27 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	                  vk::AccessFlagBits2::eTransferRead);
 	StampPhase(command, 3);
 
-	const std::array<vk::BufferCopy, 5> regions {{
-	    {0, 0, StateSize},
-	    {0, ReadbackMissing, uint64_t {MissingCapacity} * MissingStride},
-	    {0, ReadbackJobs, uint64_t {JobCapacity} * JobStride},
-	    {0, ReadbackChanged, uint64_t {ChangedCapacity} * 4},
-	    {0, ReadbackUsed, uint64_t {SlotCapacity} * 4},
-	}};
-	command.copyBuffer(m_walk_state->Handle(), readback.buffer->Handle(), 1, &regions[0]);
-	command.copyBuffer(m_missing->Handle(), readback.buffer->Handle(), 1, &regions[1]);
-	command.copyBuffer(m_jobs->Handle(), readback.buffer->Handle(), 1, &regions[2]);
-	command.copyBuffer(m_changed->Handle(), readback.buffer->Handle(), 1, &regions[3]);
-	command.copyBuffer(m_verify_list->Handle(), readback.buffer->Handle(), 1, &regions[4]);
+	const uint64_t       base = readback.offset;
+	const auto           dst  = m_readback_buffer->Handle();
+	const vk::BufferCopy state_copy {0, base, StateSize};
+	const vk::BufferCopy missing_copy {0, base + ReadbackMissing, uint64_t {MissingCapacity} * MissingStride};
+	const vk::BufferCopy changed_copy {0, base + ReadbackChanged, uint64_t {ChangedCapacity} * 4};
+	const vk::BufferCopy used_copy {0, base + ReadbackUsed, uint64_t {SlotCapacity} * 4};
+	command.copyBuffer(m_walk_state->Handle(), dst, 1, &state_copy);
+	command.copyBuffer(m_missing->Handle(), dst, 1, &missing_copy);
+	if (readback.build_count != 0) {
+		const vk::BufferCopy jobs_copy {0, base + ReadbackJobs, uint64_t {readback.build_count} * JobStride};
+		command.copyBuffer(m_jobs->Handle(), dst, 1, &jobs_copy);
+	}
+	command.copyBuffer(m_changed->Handle(), dst, 1, &changed_copy);
+	command.copyBuffer(m_verify_list->Handle(), dst, 1, &used_copy);
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
-	              vk::PipelineStageFlagBits2::eAllCommands,
-	              vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
+	                  vk::PipelineStageFlagBits2::eHost,
+	              vk::AccessFlagBits2::eHostRead);
 	StampPhase(command, 4);
 	readback.tick        = m_scheduler.CurrentTick();
+	readback.prepare_id  = m_prepare_id;
 	readback.capacity    = tlas_count;
 	readback.preparation = m_preparations.load(std::memory_order_relaxed) + 1;
 	m_preparations.store(readback.preparation, std::memory_order_release);
@@ -2142,8 +2156,8 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 
 void RayTracing::ProcessReadback(Readback& readback) {
 	ReadPhases(readback);
-	readback.buffer->Invalidate(0, ReadbackSize);
-	const auto* bytes = readback.buffer->Mapped().data();
+	m_readback_buffer->Invalidate(readback.offset, m_readback_stride);
+	const auto* bytes = m_readback_buffer->Mapped().data() + readback.offset;
 	RtState     state {};
 	std::memcpy(&state, bytes, sizeof(state));
 	const auto               missing_count = std::min(state.missing_count, MissingCapacity);
@@ -2157,6 +2171,7 @@ void RayTracing::ProcessReadback(Readback& readback) {
 	std::vector<PendingSlot> pending;
 	std::vector<uint32_t>    retry;
 	Common::LockGuard        lock(m_mutex);
+	m_processed_prepare_id = std::max(m_processed_prepare_id, readback.prepare_id);
 	if (state.dispatch[1] == 0) {
 		(state.header_va == 0 ? g_rt_stats.walks_null_header : g_rt_stats.walks_bad_header).Add();
 		g_rt_stats.last_unpublished.store(readback.shader_hash, std::memory_order_relaxed);
