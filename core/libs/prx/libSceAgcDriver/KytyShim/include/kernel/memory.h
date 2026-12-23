@@ -203,6 +203,7 @@ bool                   HasGpuWrittenBytes(uint64_t vaddr, uint64_t size);
 bool                   TryReadAroundGpuWrites(uint64_t vaddr, void* data, uint64_t size);
 struct AroundBackingPage {
 	bool           gpu_owned = false;
+	bool           gpu_clean = false;
 	const uint8_t* backing   = nullptr;
 };
 [[nodiscard]] const uint8_t*    FindAroundBackingPage(uint64_t vaddr);

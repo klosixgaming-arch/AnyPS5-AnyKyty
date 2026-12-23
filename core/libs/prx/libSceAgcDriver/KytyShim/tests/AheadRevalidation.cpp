@@ -660,6 +660,23 @@ void MultiStageGraphicsFlatLoadRevalidation() {
 	      "disabling gpu_flat_loads refreshes all slots on CPU");
 }
 
+void AroundPagesMarkReads() {
+	static GuestWords guest;
+	guest.words = {0x11u, 0x22u, 0x33u, 0x44u};
+	GuestReadLog log;
+	log.Clear();
+	RecordAhead(log, guest, {0, 1});
+	std::vector<uint64_t> other_page {(guest.Address(0) & ~uint64_t {4095u}) + 4096u};
+	log.NoteAroundPages(other_page);
+	Check(!log.ReadAroundGpuWrites(), "an unrelated page does not mark reads as around GPU writes");
+	std::vector<uint64_t> matching_page {guest.Address(0) & ~uint64_t {4095u}};
+	log.NoteAroundPages(matching_page);
+	Check(log.ReadAroundGpuWrites(), "a matching backing page marks reads as around GPU writes");
+	guest.words[0] = 0x88u;
+	Check(!log.StillValid() && log.Stale() == StaleRead::AroundGpuWrite,
+	      "a write on a page marked via NoteAroundPages reports AroundGpuWrite");
+}
+
 }
 
 extern "C" int RunKytyAheadRevalidationTest() {
@@ -674,6 +691,7 @@ extern "C" int RunKytyAheadRevalidationTest() {
 	DeferredHeapAcquisition();
 	ManyPagesAndGenerationReset();
 	MultiStageGraphicsFlatLoadRevalidation();
+	AroundPagesMarkReads();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_ahead_revalidation: %d failures\n", g_failures);
 		return 1;

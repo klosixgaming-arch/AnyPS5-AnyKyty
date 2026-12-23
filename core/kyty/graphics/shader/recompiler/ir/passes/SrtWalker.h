@@ -169,6 +169,7 @@ void SetSrtWalkerGuestMemory(const SrtWalkerGuestMemory& memory);
 [[nodiscard]] std::vector<uint64_t>& SrtDeferredLoadsOfThread();
 [[nodiscard]] std::vector<std::pair<uint64_t, uint32_t>>& SrtDeferredSlotsOfThread();
 [[nodiscard]] std::vector<uint64_t>& SrtAroundLoadsOfThread();
+[[nodiscard]] std::vector<uint64_t>& SrtAroundPagesOfThread();
 #endif
 uint32_t SrtWalkerLoadLength(uint64_t rip);
 uint32_t SrtWalkerAheadLoadLength(uint64_t rip, uint64_t address);
