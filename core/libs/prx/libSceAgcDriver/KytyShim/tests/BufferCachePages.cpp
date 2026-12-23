@@ -2,6 +2,7 @@
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -12,9 +13,11 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -87,6 +90,18 @@ struct BufferCacheTestAccess {
 
 	static uint64_t ReadAheadCp(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t forward_limit) {
 		return cache.ReadAheadCpSize(vaddr, size, forward_limit);
+	}
+
+	static void QueueProactivePage(BufferCache& cache, uint64_t page) {
+		cache.m_pending_proactive_pages.push_back(page);
+	}
+
+	static size_t PendingProactiveCount(const BufferCache& cache) {
+		return cache.m_pending_proactive_pages.size();
+	}
+
+	static void MarkCpuModified(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		cache.m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 	}
 };
 
@@ -935,6 +950,107 @@ const char* CheckReadViewKeepsMirrorInUse(RenderContext& renderer, uint64_t addr
 	return nullptr;
 }
 
+const char* CheckPrepareBdaReleasesMappedRangesLockDuringSync(Libs::Graphics::GraphicContext& graphics) {
+	constexpr uint64_t MapBytes    = 4u * Block;
+	constexpr uint64_t UploadBytes = 2u * Block;
+	void* mapped = nullptr;
+	if (sceKernelMapFlexibleMemory(&mapped, MapBytes, CpuReadWrite, 0) != 0 || mapped == nullptr) {
+		return "could not map flexible memory for PrepareBda lock test";
+	}
+	const auto base = reinterpret_cast<uint64_t>(mapped);
+	struct Cleanup {
+		uint64_t base;
+		uint64_t size;
+		~Cleanup() { (void)sceKernelMunmap(base, size); }
+	} cleanup {base, MapBytes};
+
+	const auto target = Common::AlignUp(base, Block);
+	const auto extra  = target + UploadBytes;
+	if (extra + Block > base + MapBytes) {
+		return "aligned ranges exceeded mapped range for PrepareBda lock test";
+	}
+	std::memset(reinterpret_cast<void*>(target), 0x33, UploadBytes);
+	std::memset(reinterpret_cast<void*>(extra), 0x55, Block);
+
+	auto renderer = std::make_unique<RenderContext>(graphics);
+	auto producer = std::make_unique<CommandProcessor>(*renderer, 0);
+	producer->Reset();
+	renderer->InitializeGpu(nullptr);
+	auto& gpu       = renderer->GetGpu();
+	auto& scheduler = renderer->GetCommandScheduler();
+	auto& buffers   = renderer->GetBufferCache();
+	struct StopGpu {
+		RenderContext&    renderer;
+		GuestGpu&         gpu;
+		CommandScheduler& scheduler;
+		~StopGpu() {
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] {
+				if (scheduler.Active()) scheduler.Finish();
+			});
+			renderer.ShutdownGpu();
+		}
+	} stop {*renderer, gpu, scheduler};
+
+	uint64_t submitted_before = 0;
+	gpu.SendCommandSync([&] {
+		scheduler.Begin(producer->GetCtx(), producer->GetUcfg(), producer->GetShCtx());
+		(void)renderer->MapMemory(target, UploadBytes);
+		(void)buffers.ObtainRange(target, Page, true, false);
+		(void)buffers.ObtainRange(target + Page, UploadBytes - Page, false, false);
+		submitted_before = scheduler.SubmittedTick();
+	});
+
+	std::atomic<bool>     stop_worker {false};
+	std::atomic<uint64_t> worker_ops {0};
+	std::thread worker([&] {
+		uint64_t iter = 0;
+		while (!stop_worker.load(std::memory_order_acquire)) {
+			const auto slot = extra + (iter & 3u) * Page;
+			if (renderer->MapMemory(slot, Page)) {
+				renderer->UnmapMemory(slot, Page);
+				worker_ops.fetch_add(1, std::memory_order_relaxed);
+			}
+			++iter;
+		}
+	});
+
+	size_t   proactive_remaining = 0;
+	uint64_t submitted_after     = 0;
+	for (uint32_t round = 0; round < 12; ++round) {
+		gpu.SendCommandSync([&] {
+			auto& upload_ring = buffers.GetUtilityBuffer(Libs::Graphics::MemoryUsage::Upload);
+			const auto fill = upload_ring.Size() - Page;
+			(void)upload_ring.Map(fill, 16);
+			upload_ring.Commit();
+			BufferCacheTestAccess::QueueProactivePage(buffers, target);
+			BufferCacheTestAccess::MarkCpuModified(buffers, target + Page, UploadBytes - Page);
+			buffers.ForceSynchronization(target + Page, UploadBytes - Page);
+			renderer->PrepareBda(false, true);
+			proactive_remaining = BufferCacheTestAccess::PendingProactiveCount(buffers);
+			submitted_after     = scheduler.SubmittedTick();
+		});
+	}
+
+	stop_worker.store(true, std::memory_order_release);
+	worker.join();
+
+	gpu.SendCommandSync([&] {
+		renderer->UnmapMemory(target, UploadBytes);
+	});
+
+	if (submitted_after <= submitted_before) {
+		return "PrepareBda upload wrap did not flush and submit";
+	}
+	if (proactive_remaining != 0) {
+		return "PrepareBda flush did not drain proactive feedback pages";
+	}
+	if (worker_ops.load(std::memory_order_relaxed) == 0) {
+		return "concurrent MapMemory/UnmapMemory worker made no progress during PrepareBda";
+	}
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1046,10 +1162,13 @@ extern "C" int RunKytyBufferCachePagesTest() {
 		return 1;
 	}
 	const auto address = reinterpret_cast<uint64_t>(guest);
-	const auto failures = CheckBufferCachePages(gpu.graphics, BlockAt(address, 0));
+	int failures = CheckBufferCachePages(gpu.graphics, BlockAt(address, 0));
 	if (sceKernelMunmap(address, Mapped) != 0) {
 		std::fputs("kyty_shim_buffer_cache_pages: FAILED: could not unmap guest backing\n", stderr);
 		return 1;
+	}
+	if (failures == 0) {
+		failures += Report(CheckPrepareBdaReleasesMappedRangesLockDuringSync(gpu.graphics));
 	}
 	if (failures != 0) {
 		return 1;
