@@ -46,6 +46,7 @@ struct RecycledImage {
 	MemoryTelemetry::Allocation charge;
 	ImageAllocation             allocation_policy = ImageAllocation::PreferDevice;
 	bool                        small_pool        = false;
+	bool                        heap_pool         = false;
 };
 
 constexpr size_t   RecycledImagesMax         = 128;
@@ -55,6 +56,8 @@ constexpr uint64_t LargeHeapBlockSize        = 64ull << 20u;
 constexpr uint64_t SpillHeapBlockSize        = 8ull << 20u;
 constexpr uint64_t SmallTexturePoolBlockSize = 16ull << 20u;
 constexpr uint64_t SmallTextureMaxBytes      = 128ull << 10u;
+constexpr uint64_t HeapTexturePoolBlockSize  = 16ull << 20u;
+constexpr uint64_t HeapTexturePoolMaxBytes   = 8ull << 20u;
 
 std::mutex                 g_recycled_mutex;
 std::vector<RecycledImage> g_recycled;
@@ -307,6 +310,16 @@ bool GraphicContext::CreateAllocator() {
 				small_texture_pool             = nullptr;
 				small_texture_pool_memory_type = UINT32_MAX;
 			}
+			VmaPoolCreateInfo heap_pool_info {};
+			heap_pool_info.memoryTypeIndex = memory_type;
+			heap_pool_info.blockSize       = HeapTexturePoolBlockSize;
+			heap_pool_info.priority        = memory_priority_ext_enabled ? 0.2f : 0.0f;
+			if (vmaCreatePool(allocator, &heap_pool_info, &heap_texture_pool) == VK_SUCCESS) {
+				heap_texture_pool_memory_type = memory_type;
+			} else {
+				heap_texture_pool             = nullptr;
+				heap_texture_pool_memory_type = UINT32_MAX;
+			}
 		}
 	}
 	if (std::any_of(heap_limits.begin(), heap_limits.end(), [](VkDeviceSize limit) { return limit != VK_WHOLE_SIZE; })) {
@@ -332,6 +345,11 @@ void GraphicContext::DestroyAllocator() {
 		vmaDestroyPool(allocator, small_texture_pool);
 		small_texture_pool             = nullptr;
 		small_texture_pool_memory_type = UINT32_MAX;
+	}
+	if (heap_texture_pool != nullptr) {
+		vmaDestroyPool(allocator, heap_texture_pool);
+		heap_texture_pool             = nullptr;
+		heap_texture_pool_memory_type = UINT32_MAX;
 	}
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
@@ -572,6 +590,31 @@ static bool FitsSmallTexturePool(const GraphicContext& graphics, const vk::Image
 	       (requirements.memoryTypeBits & (uint32_t {1} << graphics.small_texture_pool_memory_type)) != 0u;
 }
 
+static bool FitsHeapTexturePool(const GraphicContext& graphics, const vk::ImageCreateInfo& image_info,
+                                ImageAllocation allocation) {
+	constexpr auto unsupported_flags = vk::ImageCreateFlagBits::eSparseBinding |
+	                                   vk::ImageCreateFlagBits::eSparseResidency |
+	                                   vk::ImageCreateFlagBits::eSparseAliased |
+	                                   vk::ImageCreateFlagBits::eDisjoint |
+	                                   vk::ImageCreateFlagBits::eProtected;
+	if (allocation != ImageAllocation::HeapTexture || graphics.heap_texture_pool == nullptr ||
+	    graphics.heap_texture_pool_memory_type == UINT32_MAX || !graphics.maintenance4_enabled ||
+	    image_info.pNext != nullptr || image_info.tiling != vk::ImageTiling::eOptimal ||
+	    image_info.samples != vk::SampleCountFlagBits::e1 || (image_info.flags & unsupported_flags) ||
+	    !(image_info.usage & vk::ImageUsageFlagBits::eSampled) ||
+	    (image_info.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment)) {
+		return false;
+	}
+	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
+	const auto details = graphics.device.getImageMemoryRequirements<vk::MemoryRequirements2,
+	                                                               vk::MemoryDedicatedRequirements>(query);
+	const auto& requirements = details.get<vk::MemoryRequirements2>().memoryRequirements;
+	const auto& dedicated    = details.get<vk::MemoryDedicatedRequirements>();
+	return !dedicated.requiresDedicatedAllocation && requirements.size > SmallTextureMaxBytes &&
+	       requirements.size <= HeapTexturePoolMaxBytes &&
+	       (requirements.memoryTypeBits & (uint32_t {1} << graphics.heap_texture_pool_memory_type)) != 0u;
+}
+
 #if defined(_WIN32)
 struct LocalImageSpillPlan {
 	uint32_t types       = 0;
@@ -659,7 +702,9 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	alloc_info.priority = memory_priority_ext_enabled ? main_priority : 0.0f;
 
 	const bool       wants_small_pool = FitsSmallTexturePool(*this, image_info, allocation);
+	const bool       wants_heap_pool  = !wants_small_pool && FitsHeapTexturePool(*this, image_info, allocation);
 	bool             from_small_pool  = false;
+	bool             from_heap_pool   = false;
 	vk::Image::CType native_image     = VK_NULL_HANDLE;
 	if (Recyclable(image_info)) {
 		std::lock_guard lock(g_recycled_mutex);
@@ -667,13 +712,15 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		    std::find_if(g_recycled.begin(), g_recycled.end(), [&](const auto& entry) {
 			    return SameCreateInfo(entry.create, image_info) &&
 			           entry.allocation_policy == allocation &&
-			           entry.small_pool == wants_small_pool;
+			           entry.small_pool == wants_small_pool &&
+			           entry.heap_pool == wants_heap_pool;
 		    });
 		if (found != g_recycled.end()) {
 			native_image     = found->image;
 			image.allocation = found->allocation;
 			image.charge     = found->charge;
 			from_small_pool  = found->small_pool;
+			from_heap_pool   = found->heap_pool;
 			image.charge.Reclassify(category);
 			g_recycled_bytes -= found->charge.bytes;
 			g_recycled.erase(found);
@@ -720,6 +767,15 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			    vmaCreateImage(allocator, create, &pool_alloc, &native_image, &image.allocation, &info);
 			result          = static_cast<vk::Result>(main_result);
 			from_small_pool = result == vk::Result::eSuccess;
+		}
+		if (result != vk::Result::eSuccess && wants_heap_pool) {
+			VmaAllocationCreateInfo pool_alloc {};
+			pool_alloc.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+			pool_alloc.pool  = heap_texture_pool;
+			main_result =
+			    vmaCreateImage(allocator, create, &pool_alloc, &native_image, &image.allocation, &info);
+			result         = static_cast<vk::Result>(main_result);
+			from_heap_pool = result == vk::Result::eSuccess;
 		}
 		if (result != vk::Result::eSuccess) {
 			main_result =
@@ -844,6 +900,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	image.recyclable        = Recyclable(image_info) && !image.spilled;
 	image.allocation_policy = allocation;
 	image.small_pool        = from_small_pool;
+	image.heap_pool         = from_heap_pool;
 	image.flags             = image_info.flags;
 	image.state      = {.layout = image_info.initialLayout};
 	image.subresource_states.clear();
@@ -870,7 +927,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	if (image.recyclable && !LocalMemoryCrowded()) {
 		std::lock_guard lock(g_recycled_mutex);
 		g_recycled.push_back({create, image.image, image.allocation, image.charge,
-		                      image.allocation_policy, image.small_pool});
+		                      image.allocation_policy, image.small_pool, image.heap_pool});
 		g_recycled_bytes += image.charge.bytes;
 		while (g_recycled.size() > RecycledImagesMax || g_recycled_bytes > RecycledImageBytesMax) {
 			const auto& oldest = g_recycled.front();
@@ -887,6 +944,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	image.spilled           = false;
 	image.allocation_policy = ImageAllocation::PreferDevice;
 	image.small_pool        = false;
+	image.heap_pool         = false;
 }
 
 bool GraphicContext::TrimRecycledImages() {
