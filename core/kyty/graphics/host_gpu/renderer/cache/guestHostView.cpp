@@ -25,6 +25,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -78,6 +81,70 @@ bool WindowsViewImports() noexcept {
 	return false;
 #endif
 }
+
+#ifdef _WIN32
+bool WindowsPageReadable(const MEMORY_BASIC_INFORMATION& memory) noexcept {
+	constexpr DWORD Readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+	                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+	return memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) == 0 && (memory.Protect & Readable) != 0;
+}
+
+uint64_t WindowsCommittedPrefix(const uint8_t* host, uint64_t bytes) noexcept {
+	if (host == nullptr || bytes == 0) return 0;
+	MEMORY_BASIC_INFORMATION first {};
+	if (VirtualQuery(host, &first, sizeof(first)) != sizeof(first) || !WindowsPageReadable(first)) return 0;
+	void* const alloc_base = first.AllocationBase;
+	auto        cursor     = reinterpret_cast<uintptr_t>(first.BaseAddress) + first.RegionSize;
+	const auto  start      = reinterpret_cast<uintptr_t>(host);
+	const auto  limit      = start + bytes;
+	while (cursor < limit) {
+		MEMORY_BASIC_INFORMATION next {};
+		if (VirtualQuery(reinterpret_cast<const void*>(cursor), &next, sizeof(next)) != sizeof(next) ||
+		    next.AllocationBase != alloc_base || !WindowsPageReadable(next)) {
+			break;
+		}
+		const auto region_end = reinterpret_cast<uintptr_t>(next.BaseAddress) + next.RegionSize;
+		if (region_end <= cursor) break;
+		cursor = region_end;
+	}
+	return std::min<uint64_t>(bytes, cursor > start ? static_cast<uint64_t>(cursor - start) : 0u);
+}
+
+bool WindowsCommittedRange(const uint8_t* host, uintptr_t win_begin, uintptr_t win_end, uint64_t step,
+                           uintptr_t& out_begin, uintptr_t& out_end) noexcept {
+	if (host == nullptr || win_begin >= win_end || step == 0) return false;
+	MEMORY_BASIC_INFORMATION cur {};
+	if (VirtualQuery(host, &cur, sizeof(cur)) != sizeof(cur) || !WindowsPageReadable(cur)) return false;
+	void* const alloc_base = cur.AllocationBase;
+	auto        run_begin  = std::max(win_begin, reinterpret_cast<uintptr_t>(cur.BaseAddress));
+	auto        run_end    = std::min(win_end, reinterpret_cast<uintptr_t>(cur.BaseAddress) + cur.RegionSize);
+	while (run_end < win_end) {
+		MEMORY_BASIC_INFORMATION next {};
+		if (VirtualQuery(reinterpret_cast<const void*>(run_end), &next, sizeof(next)) != sizeof(next) ||
+		    next.AllocationBase != alloc_base || !WindowsPageReadable(next)) {
+			break;
+		}
+		const auto next_end = reinterpret_cast<uintptr_t>(next.BaseAddress) + next.RegionSize;
+		if (next_end <= run_end) break;
+		run_end = std::min(win_end, next_end);
+	}
+	while (run_begin > win_begin) {
+		const auto probe = run_begin > GuestHostView::PageSize ? run_begin - GuestHostView::PageSize : 0u;
+		if (probe < win_begin) break;
+		MEMORY_BASIC_INFORMATION prev {};
+		if (VirtualQuery(reinterpret_cast<const void*>(probe), &prev, sizeof(prev)) != sizeof(prev) ||
+		    prev.AllocationBase != alloc_base || !WindowsPageReadable(prev)) {
+			break;
+		}
+		const auto prev_begin = reinterpret_cast<uintptr_t>(prev.BaseAddress);
+		if (prev_begin >= run_begin) break;
+		run_begin = std::max(win_begin, prev_begin);
+	}
+	out_begin = Common::AlignUp(run_begin, step);
+	out_end   = Common::AlignDown(run_end, step);
+	return out_begin < out_end;
+}
+#endif
 
 }
 
@@ -157,12 +224,17 @@ GuestHostView::TeardownStats GuestHostView::Teardown() {
 	TeardownStats         stats;
 	std::vector<Imported> doomed;
 	{
+		std::lock_guard publish_lock(m_publish_mutex);
 		std::lock_guard lock(m_mutex);
 		if (m_closed.exchange(true, std::memory_order_acq_rel)) return stats;
 		doomed = std::move(m_arrivals);
 		m_arrivals.clear();
+		m_pending_imports.clear();
 		m_arrival_ranges.Clear();
+		m_publishing_ranges.Clear();
+		m_memory_guests.clear();
 		m_arrived.store(false, std::memory_order_release);
+		m_publishing.store(false, std::memory_order_release);
 		m_holes.clear();
 		m_has_holes.store(false, std::memory_order_release);
 		m_has_refreshable_holes.store(false, std::memory_order_release);
@@ -229,7 +301,8 @@ bool GuestHostView::Overlaps(uint64_t vaddr, uint64_t size) const {
 	auto hole = m_holes.upper_bound(vaddr);
 	if (hole != m_holes.begin() && std::prev(hole)->second.end > vaddr) return true;
 	if (hole != m_holes.end() && hole->first < vaddr + size) return true;
-	return m_arrival_ranges.Intersects(vaddr, std::min(size, UINT64_MAX - vaddr));
+	const auto      clamped = std::min(size, UINT64_MAX - vaddr);
+	return m_arrival_ranges.Intersects(vaddr, clamped) || m_publishing_ranges.Intersects(vaddr, clamped);
 }
 
 void GuestHostView::HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const {
@@ -459,8 +532,26 @@ bool GuestHostView::Unshare(Imported& import) {
 		NoteShareableChangeLocked(begin, end);
 	}
 	import = found->second.allocation;
+	UntrackHostedHostLocked(import);
 	m_hosted.erase(found);
 	return true;
+}
+
+void GuestHostView::TrackHostedHostLocked(const Imported& import) {
+	if (import.host == nullptr || import.bytes == 0) return;
+	m_hosted_by_host.emplace(import.host, import.host + import.bytes);
+}
+
+void GuestHostView::UntrackHostedHostLocked(const Imported& import) {
+	if (import.host == nullptr || import.bytes == 0) return;
+	const auto* end = import.host + import.bytes;
+	const auto  rng = m_hosted_by_host.equal_range(import.host);
+	for (auto it = rng.first; it != rng.second; ++it) {
+		if (it->second == end) {
+			m_hosted_by_host.erase(it);
+			return;
+		}
+	}
 }
 
 void GuestHostView::Destroy(Imported& import) {
@@ -670,6 +761,19 @@ bool GuestHostView::ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t byt
 			const auto prev_end = reinterpret_cast<uintptr_t>(std::prev(next)->second.end);
 			win_begin           = std::max(win_begin, Common::AlignUp(prev_end, step));
 		}
+		const auto* scan_from = win_begin > PieceBytes ? reinterpret_cast<const uint8_t*>(win_begin - PieceBytes) : nullptr;
+		const auto* scan_end  = reinterpret_cast<const uint8_t*>(win_end);
+		for (auto it = m_hosted_by_host.lower_bound(scan_from); it != m_hosted_by_host.end() && it->first < scan_end; ++it) {
+			const auto h_begin = reinterpret_cast<uintptr_t>(it->first);
+			const auto h_end   = reinterpret_cast<uintptr_t>(it->second);
+			if (h_end <= win_begin) continue;
+			if (h_begin < host_addr + bytes && h_end > host_addr) return false;
+			if (h_end <= host_addr) {
+				win_begin = std::max(win_begin, Common::AlignUp(h_end, step));
+			} else if (h_begin >= host_addr + bytes) {
+				win_end = std::min(win_end, Common::AlignDown(h_begin, step));
+			}
+		}
 	}
 	if (win_begin > host_addr || win_end < host_addr + bytes || win_end - win_begin <= bytes) return false;
 	const uint8_t* span_begin = nullptr;
@@ -703,6 +807,7 @@ bool GuestHostView::ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t byt
 				conflict = true;
 			} else {
 				m_hosted[static_cast<VkDeviceMemory>(slab.memory)] = {.allocation = slab, .users = 1};
+				TrackHostedHostLocked(slab);
 				m_shareable[slab.host]                             = {.memory = static_cast<VkDeviceMemory>(slab.memory),
 				                                                      .end    = slab.host + slab.bytes};
 				NoteShareableChangeLocked(slab.host, slab.host + slab.bytes);
@@ -726,6 +831,159 @@ bool GuestHostView::ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t byt
 	return false;
 }
 
+uint64_t GuestHostView::ClampWindowsPiece(const uint8_t* host, uint64_t bytes) const noexcept {
+	if (bytes == 0) return 0;
+#ifdef _WIN32
+	if (WindowsViewImports()) {
+		const uint8_t* view        = nullptr;
+		uint64_t       guest_bytes = 0;
+		uint64_t       view_bytes  = 0;
+		if (LibKernel::Memory::GuestViewRange(&view, &guest_bytes, &view_bytes) && host >= view) {
+			const auto off = static_cast<uint64_t>(host - view);
+			if (off < view_bytes) {
+				const bool     in_guest = off < guest_bytes;
+				const uint64_t sub_off  = in_guest ? off : off - guest_bytes;
+				const uint64_t sub_end  = in_guest ? guest_bytes - off : view_bytes - off;
+				bytes                   = std::min(bytes, sub_end);
+				bytes                   = std::min(bytes, PieceBytes - (sub_off & (PieceBytes - 1)));
+			}
+		}
+		const auto step      = std::max(PageSize, m_alignment);
+		const auto committed = WindowsCommittedPrefix(host, bytes);
+		return Common::AlignDown(committed, step);
+	}
+#else
+	static_cast<void>(host);
+#endif
+	return bytes;
+}
+
+bool GuestHostView::ImportWindowsSharedSlab(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing,
+                                            Imported& import, ImportAudit* audit) {
+#ifdef _WIN32
+	if (!WindowsViewImports() || backing.owner != 0 || bytes == 0 || bytes >= WindowsCoalesceSlabBytes) return false;
+	const uint8_t* view        = nullptr;
+	uint64_t       guest_bytes = 0;
+	uint64_t       view_bytes  = 0;
+	if (!LibKernel::Memory::GuestViewRange(&view, &guest_bytes, &view_bytes)) return false;
+	const auto view_base = reinterpret_cast<uintptr_t>(view);
+	const auto host_addr = reinterpret_cast<uintptr_t>(host);
+	if (host_addr < view_base || bytes > view_bytes || host_addr - view_base > view_bytes - bytes) return false;
+	const auto host_offset = host_addr - view_base;
+	const bool in_guest    = host_offset < guest_bytes;
+	if (in_guest && host_offset + bytes > guest_bytes) return false;
+	const auto step      = std::max(PageSize, m_alignment);
+	const auto sub_begin = Common::AlignUp(view_base + (in_guest ? 0 : guest_bytes), step);
+	const auto sub_end   = Common::AlignDown(view_base + (in_guest ? guest_bytes : view_bytes), step);
+	if (sub_begin >= sub_end || host_addr < sub_begin || host_addr + bytes > sub_end) return false;
+	auto win_begin = std::max(sub_begin, Common::AlignDown(host_addr, WindowsCoalesceSlabBytes));
+	auto win_end   = std::min(sub_end, win_begin + WindowsCoalesceSlabBytes);
+	{
+		std::lock_guard lock(m_hosted_mutex);
+		const uint64_t  hit = ShareLocked(host, guest, bytes, import, true);
+		if (import.memory && hit == bytes) return true;
+		const auto next = m_shareable.upper_bound(host);
+		if (next != m_shareable.end()) {
+			win_end = std::min(win_end, Common::AlignDown(reinterpret_cast<uintptr_t>(next->first), step));
+		}
+		if (next != m_shareable.begin()) {
+			const auto prev_end = reinterpret_cast<uintptr_t>(std::prev(next)->second.end);
+			win_begin           = std::max(win_begin, Common::AlignUp(prev_end, step));
+		}
+		const auto* scan_from = win_begin > PieceBytes ? reinterpret_cast<const uint8_t*>(win_begin - PieceBytes) : nullptr;
+		const auto* scan_end  = reinterpret_cast<const uint8_t*>(win_end);
+		for (auto it = m_hosted_by_host.lower_bound(scan_from); it != m_hosted_by_host.end() && it->first < scan_end; ++it) {
+			const auto h_begin = reinterpret_cast<uintptr_t>(it->first);
+			const auto h_end   = reinterpret_cast<uintptr_t>(it->second);
+			if (h_end <= win_begin) continue;
+			if (h_begin < host_addr + bytes && h_end > host_addr) return false;
+			if (h_end <= host_addr) {
+				win_begin = std::max(win_begin, Common::AlignUp(h_end, step));
+			} else if (h_begin >= host_addr + bytes) {
+				win_end = std::min(win_end, Common::AlignDown(h_begin, step));
+			}
+		}
+	}
+	if (win_begin > host_addr || win_end < host_addr + bytes || win_end - win_begin <= bytes) return false;
+	uintptr_t aligned_begin = 0;
+	uintptr_t aligned_end   = 0;
+	if (!WindowsCommittedRange(host, win_begin, win_end, step, aligned_begin, aligned_end)) return false;
+	if (aligned_begin > host_addr || aligned_end < host_addr + bytes || aligned_end - aligned_begin <= bytes) return false;
+	const auto slab_bytes = aligned_end - aligned_begin;
+	auto*      slab_host  = reinterpret_cast<uint8_t*>(aligned_begin);
+	Imported   slab;
+	if (!ImportPiece(slab_host, guest, slab_bytes, backing, slab, audit)) return false;
+	bool conflict = false;
+	{
+		std::lock_guard lock(m_hosted_mutex);
+		const uint64_t  hit = ShareLocked(host, guest, bytes, import, true);
+		if (import.memory && hit == bytes) {
+			conflict = true;
+		} else {
+			const auto next = m_shareable.upper_bound(slab.host);
+			const bool overlaps_next =
+			    next != m_shareable.end() && reinterpret_cast<uintptr_t>(next->first) < aligned_end;
+			bool overlaps_prev = false;
+			if (next != m_shareable.begin()) {
+				overlaps_prev = reinterpret_cast<uintptr_t>(std::prev(next)->second.end) > aligned_begin;
+			}
+			if (overlaps_next || overlaps_prev) {
+				conflict = true;
+			} else {
+				m_hosted[static_cast<VkDeviceMemory>(slab.memory)] = {.allocation = slab, .users = 1};
+				TrackHostedHostLocked(slab);
+				m_shareable[slab.host]                             = {.memory = static_cast<VkDeviceMemory>(slab.memory),
+				                                                      .end    = slab.host + slab.bytes};
+				NoteShareableChangeLocked(slab.host, slab.host + slab.bytes);
+				const auto off                                     = static_cast<uint64_t>(host - slab.host);
+				import.buffer                                      = slab.buffer;
+				import.memory                                      = slab.memory;
+				import.address                                     = slab.address + off;
+				import.offset                                      = off;
+				import.guest                                       = guest;
+				import.host                                        = host;
+				import.bytes                                       = bytes;
+				import.backing                                     = backing;
+				return true;
+			}
+		}
+	}
+	if (conflict) {
+		Destroy(slab);
+		return static_cast<bool>(import.memory);
+	}
+	return false;
+#else
+	static_cast<void>(host);
+	static_cast<void>(guest);
+	static_cast<void>(bytes);
+	static_cast<void>(backing);
+	static_cast<void>(import);
+	static_cast<void>(audit);
+	return false;
+#endif
+}
+
+void GuestHostView::TrackGuestMemoryLocked(const Imported& import) {
+	if (!WindowsViewImports() || !import.memory) return;
+	m_memory_guests[static_cast<VkDeviceMemory>(import.memory)].push_back(import.guest);
+}
+
+void GuestHostView::UntrackGuestMemoryLocked(const Imported& import) {
+	if (!WindowsViewImports() || !import.memory) return;
+	const auto found = m_memory_guests.find(static_cast<VkDeviceMemory>(import.memory));
+	if (found == m_memory_guests.end()) return;
+	auto& guests = found->second;
+	for (size_t i = 0; i < guests.size(); ++i) {
+		if (guests[i] == import.guest) {
+			guests[i] = guests.back();
+			guests.pop_back();
+			break;
+		}
+	}
+	if (guests.empty()) m_memory_guests.erase(found);
+}
+
 void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
                               Backing backing, ImportAudit* audit) {
 	if (audit == nullptr && HostImportAuditEnabled()) {
@@ -736,11 +994,31 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 	}
 	const bool shared = backing.owner == 0 && UsingSharedHostImports();
 	while (bytes != 0) {
-		auto     piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
+		auto piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
+		if (shared && WindowsViewImports()) {
+			const auto clamped = ClampWindowsPiece(host, piece);
+			if (clamped == 0) {
+				Refuse(guest, piece, "its host pages are not committed");
+				host += piece;
+				guest += piece;
+				bytes -= piece;
+				continue;
+			}
+			piece = clamped;
+		}
 		Imported import;
 		if (shared) piece = Share(host, guest, piece, import);
 		if (!import.memory && shared && !WindowsViewImports() && piece < PieceBytes) {
 			if (ImportSharedSlab(host, guest, piece, backing, import, audit)) {
+				made.push_back(import);
+				host += piece;
+				guest += piece;
+				bytes -= piece;
+				continue;
+			}
+		}
+		if (!import.memory && shared && WindowsViewImports() && piece < WindowsCoalesceSlabBytes) {
+			if (ImportWindowsSharedSlab(host, guest, piece, backing, import, audit)) {
 				made.push_back(import);
 				host += piece;
 				guest += piece;
@@ -759,6 +1037,7 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 			}
 			if (!overlaps_next && !overlaps_prev) {
 				m_hosted[static_cast<VkDeviceMemory>(import.memory)] = {.allocation = import, .users = 1};
+				TrackHostedHostLocked(import);
 				m_shareable[import.host]                             = {.memory = static_cast<VkDeviceMemory>(import.memory),
 				                                                        .end    = import.host + import.bytes};
 				NoteShareableChangeLocked(import.host, import.host + import.bytes);
@@ -926,6 +1205,52 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 	const auto begin = Common::AlignUp(std::max(vaddr, m_base), PageSize);
 	const auto end   = Common::AlignDown(std::min(vaddr + size, m_base + m_size), PageSize);
 	if (begin >= end) return;
+	if (WindowsViewImports() && !m_reached.load(std::memory_order_acquire)) {
+		std::vector<PendingImport>                       pending;
+		std::vector<HoleRun>                             holes;
+		std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
+		if (LibKernel::Memory::TryGetBackingPieces(begin, end - begin, pieces)) {
+			auto guest = begin;
+			pending.reserve(pieces.size());
+			for (const auto& [host, bytes]: pieces) {
+				pending.push_back({.guest = guest, .host = const_cast<uint8_t*>(host), .bytes = bytes});
+				guest += bytes;
+			}
+		} else {
+			uint8_t* run       = nullptr;
+			uint64_t run_guest = 0;
+			uint64_t run_bytes = 0;
+			for (auto page = begin; page < end; page += PageSize) {
+				auto* host =
+				    const_cast<uint8_t*>(static_cast<const uint8_t*>(LibKernel::Memory::FindBackingPointer(page, PageSize)));
+				if (host != nullptr && run != nullptr && host == run + run_bytes) {
+					run_bytes += PageSize;
+					continue;
+				}
+				if (run != nullptr) pending.push_back({.guest = run_guest, .host = run, .bytes = run_bytes});
+				run       = host;
+				run_guest = page;
+				run_bytes = PageSize;
+			}
+			if (run != nullptr) pending.push_back({.guest = run_guest, .host = run, .bytes = run_bytes});
+#ifdef _WIN32
+			std::vector<std::pair<uint64_t, uint64_t>> zero_runs;
+			if (LibKernel::Memory::TryGetZeroRuns(begin, end - begin, zero_runs)) {
+				for (const auto& [zstart, zbytes]: zero_runs) {
+					holes.push_back({.guest = zstart, .end = zstart + zbytes, .host = nullptr});
+				}
+			}
+#endif
+		}
+		if (pending.empty() && holes.empty()) return;
+		std::lock_guard lock(m_mutex);
+		KeepHolesLocked(holes, UINT64_MAX, UINT64_MAX, UINT64_MAX);
+		if (pending.empty()) return;
+		for (const auto& item: pending) m_arrival_ranges.Add(item.guest, item.bytes);
+		m_pending_imports.insert(m_pending_imports.end(), pending.begin(), pending.end());
+		m_arrived.store(true, std::memory_order_release);
+		return;
+	}
 	std::vector<Imported>                            made;
 	std::vector<HoleRun>                             holes;
 	std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
@@ -1588,13 +1913,386 @@ void GuestHostView::Publish() {
 	PublishArrivals();
 }
 
+void GuestHostView::ImportWindowsPendingBatch(std::vector<PendingImport>& pending, std::vector<Imported>& arrivals) {
+	if (pending.empty()) return;
+	const uint8_t* view        = nullptr;
+	uint64_t       guest_bytes = 0;
+	uint64_t       view_bytes  = 0;
+	const bool     has_view    = LibKernel::Memory::GuestViewRange(&view, &guest_bytes, &view_bytes);
+	const auto     host_bucket = [&](const uint8_t* host, uint64_t span_bytes) -> uint64_t {
+		if (!has_view || host < view) return UINT64_MAX;
+		const auto off = static_cast<uint64_t>(host - view);
+		if (off >= view_bytes) return UINT64_MAX;
+		const bool     large   = span_bytes >= WindowsCoalesceSlabBytes;
+		const uint64_t granule = large ? PieceBytes : WindowsCoalesceSlabBytes;
+		const uint64_t region  = off < guest_bytes ? 0u : (uint64_t {1} << 62u);
+		const uint64_t kind    = large ? (uint64_t {1} << 61u) : 0u;
+		const uint64_t sub_off = off < guest_bytes ? off : off - guest_bytes;
+		return region | kind | (sub_off / granule);
+	};
+	struct HostRun {
+		uint8_t* begin = nullptr;
+		uint8_t* end   = nullptr;
+		uint64_t guest = 0;
+		uint64_t bucket = UINT64_MAX;
+		uint64_t limit = PieceBytes;
+	};
+	std::vector<PendingImport> uncovered;
+	std::vector<HostRun>       runs;
+	uncovered.reserve(pending.size());
+	runs.reserve(pending.size());
+	ImportAudit* audit = HostImportAuditEnabled() ? &m_fallback_import_audit : nullptr;
+	for (const auto& item: pending) {
+		if (item.bytes == 0 || item.host == nullptr) continue;
+		if (audit != nullptr) {
+			audit->checks.fetch_add(1, std::memory_order_relaxed);
+			audit->checked_bytes.fetch_add(item.bytes, std::memory_order_relaxed);
+			audit->runs.fetch_add(1, std::memory_order_relaxed);
+			audit->run_bytes.fetch_add(item.bytes, std::memory_order_relaxed);
+		}
+		bool held = false;
+		ForEachSource(item.guest, item.bytes, [&](uint64_t, uint64_t, vk::Buffer, uint64_t) { held = true; });
+		if (held) {
+			Refuse(item.guest, item.bytes, "an import of an earlier mapping still holds its range");
+			continue;
+		}
+		auto*    host  = item.host;
+		uint64_t guest = item.guest;
+		uint64_t bytes = item.bytes;
+		while (bytes != 0) {
+			auto piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
+			const auto clamped = ClampWindowsPiece(host, piece);
+			if (clamped == 0) {
+				Refuse(guest, piece, "its host pages are not committed");
+				host += piece;
+				guest += piece;
+				bytes -= piece;
+				continue;
+			}
+			piece = clamped;
+			Imported import;
+			const auto step = Share(host, guest, piece, import);
+			if (import.memory) {
+				arrivals.push_back(import);
+				host += step;
+				guest += step;
+				bytes -= step;
+				continue;
+			}
+			piece = step;
+			uncovered.push_back({.guest = guest, .host = host, .bytes = piece});
+			const uint64_t run_limit = piece >= WindowsCoalesceSlabBytes ? PieceBytes : WindowsCoalesceSlabBytes;
+			runs.push_back({.begin = host,
+			                .end = host + piece,
+			                .guest = guest,
+			                .bucket = host_bucket(host, piece),
+			                .limit = run_limit});
+			host += piece;
+			guest += piece;
+			bytes -= piece;
+		}
+	}
+	if (audit != nullptr) ReportImportAudit();
+	if (runs.empty()) return;
+	std::sort(runs.begin(), runs.end(), [](const HostRun& a, const HostRun& b) {
+		if (a.begin != b.begin) return a.begin < b.begin;
+		return a.end < b.end;
+	});
+	std::vector<HostRun> merged;
+	merged.reserve(runs.size());
+	for (const auto& run: runs) {
+		if (!merged.empty()) {
+			auto& back = merged.back();
+			if (run.begin <= back.end && run.bucket == back.bucket && run.bucket != UINT64_MAX &&
+			    static_cast<uint64_t>(std::max(back.end, run.end) - back.begin) <= back.limit) {
+				back.end = std::max(back.end, run.end);
+				continue;
+			}
+		}
+		merged.push_back(run);
+	}
+	std::vector<VkDeviceMemory> created_slabs;
+	created_slabs.reserve(merged.size());
+	for (const auto& run: merged) {
+		auto* cursor = run.begin;
+		while (cursor < run.end) {
+			const auto avail = ClampWindowsPiece(cursor, static_cast<uint64_t>(run.end - cursor));
+			if (avail == 0) break;
+			Imported slab;
+			if (ImportPiece(cursor, run.guest, avail, {}, slab, audit)) {
+				bool installed = false;
+				{
+					std::lock_guard lock(m_hosted_mutex);
+					const auto      next = m_shareable.upper_bound(slab.host);
+					const bool      overlaps_next =
+					    next != m_shareable.end() && next->first < slab.host + slab.bytes;
+					bool overlaps_prev = false;
+					if (next != m_shareable.begin()) {
+						overlaps_prev = std::prev(next)->second.end > slab.host;
+					}
+					if (!overlaps_next && !overlaps_prev) {
+						const auto mem   = static_cast<VkDeviceMemory>(slab.memory);
+						m_hosted[mem]    = {.allocation = slab, .users = 0};
+						TrackHostedHostLocked(slab);
+						m_shareable[slab.host] = {.memory = mem, .end = slab.host + slab.bytes};
+						NoteShareableChangeLocked(slab.host, slab.host + slab.bytes);
+						created_slabs.push_back(mem);
+						installed = true;
+					}
+				}
+				if (!installed) Destroy(slab);
+			}
+			cursor += avail;
+		}
+	}
+	for (const auto& item: uncovered) {
+		auto*    host  = item.host;
+		uint64_t guest = item.guest;
+		uint64_t bytes = item.bytes;
+		while (bytes != 0) {
+			Imported import;
+			const auto step = Share(host, guest, bytes, import);
+			if (!import.memory) break;
+			arrivals.push_back(import);
+			host += step;
+			guest += step;
+			bytes -= step;
+		}
+	}
+	std::vector<Imported> unused;
+	{
+		std::lock_guard lock(m_hosted_mutex);
+		for (const auto mem: created_slabs) {
+			const auto found = m_hosted.find(mem);
+			if (found == m_hosted.end() || found->second.users != 0) continue;
+			const auto at = m_shareable.find(found->second.allocation.host);
+			if (at != m_shareable.end() && at->second.memory == mem) {
+				const auto* sbegin = at->first;
+				const auto* send   = at->second.end;
+				m_shareable.erase(at);
+				NoteShareableChangeLocked(sbegin, send);
+			}
+			unused.push_back(found->second.allocation);
+			UntrackHostedHostLocked(found->second.allocation);
+			m_hosted.erase(found);
+		}
+	}
+	for (auto& slab: unused) Destroy(slab);
+}
+
+void GuestHostView::CompactWindowsShareable(std::span<const Imported> added) {
+	if (!WindowsViewImports() || added.empty()) return;
+	constexpr uint64_t MaxCompactPiece = WindowsCoalesceSlabBytes / 2u;
+	bool               has_small       = false;
+	for (const auto& imp: added) {
+		if (imp.offset == 0 && imp.bytes < MaxCompactPiece) {
+			has_small = true;
+			break;
+		}
+	}
+	if (!has_small) return;
+	const uint8_t* view        = nullptr;
+	uint64_t       guest_bytes = 0;
+	uint64_t       view_bytes  = 0;
+	if (!LibKernel::Memory::GuestViewRange(&view, &guest_bytes, &view_bytes)) return;
+	std::vector<std::pair<const uint8_t*, const uint8_t*>> buckets;
+	buckets.reserve(added.size());
+	for (const auto& imp: added) {
+		if (imp.offset != 0 || imp.bytes >= MaxCompactPiece || imp.host == nullptr || imp.host < view) continue;
+		const auto off = static_cast<uint64_t>(imp.host - view);
+		if (off >= view_bytes) continue;
+		const bool           in_guest = off < guest_bytes;
+		const uint8_t* const sub_base = in_guest ? view : view + guest_bytes;
+		const uint8_t* const sub_end  = in_guest ? view + guest_bytes : view + view_bytes;
+		const auto           b_off =
+		    Common::AlignDown(static_cast<uint64_t>(imp.host - sub_base), WindowsCoalesceSlabBytes);
+		const uint8_t* const b_begin = sub_base + b_off;
+		const uint8_t* const b_end   = std::min(sub_end, b_begin + WindowsCoalesceSlabBytes);
+		buckets.emplace_back(b_begin, b_end);
+	}
+	if (buckets.empty()) return;
+	std::sort(buckets.begin(), buckets.end());
+	buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
+
+	struct ChainMember {
+		VkDeviceMemory memory = {};
+		const uint8_t* host   = nullptr;
+		uint64_t       bytes  = 0;
+		uint64_t       users  = 0;
+	};
+	struct Candidate {
+		const uint8_t*           begin = nullptr;
+		uint64_t                 bytes = 0;
+		std::vector<ChainMember> members;
+	};
+	std::vector<Candidate> candidates;
+	{
+		std::lock_guard lock(m_hosted_mutex);
+		for (const auto& [b_begin, b_end]: buckets) {
+			std::vector<ChainMember> chain;
+			const uint8_t*           chain_begin = nullptr;
+			const uint8_t*           chain_end   = nullptr;
+			uint64_t                 max_piece   = 0;
+			const auto               flush_chain = [&] {
+				const auto total = chain_begin != nullptr ? static_cast<uint64_t>(chain_end - chain_begin) : 0u;
+				if (chain.size() >= 8u && total >= 2u * max_piece && total <= WindowsCoalesceSlabBytes) {
+					candidates.push_back({.begin = chain_begin, .bytes = total, .members = std::move(chain)});
+				}
+				chain.clear();
+				chain_begin = nullptr;
+				chain_end   = nullptr;
+				max_piece   = 0;
+			};
+			for (auto it = m_shareable.lower_bound(b_begin); it != m_shareable.end() && it->first < b_end; ++it) {
+				if (it->second.end > b_end) {
+					flush_chain();
+					continue;
+				}
+				const auto piece_bytes = static_cast<uint64_t>(it->second.end - it->first);
+				if (piece_bytes >= MaxCompactPiece) {
+					flush_chain();
+					continue;
+				}
+				const auto hosted_it = m_hosted.find(it->second.memory);
+				if (hosted_it == m_hosted.end() || hosted_it->second.users == 0 ||
+				    hosted_it->second.allocation.backing.owner != 0) {
+					flush_chain();
+					continue;
+				}
+				if (!chain.empty() &&
+				    (it->first != chain_end ||
+				     static_cast<uint64_t>(it->second.end - chain_begin) > WindowsCoalesceSlabBytes)) {
+					flush_chain();
+				}
+				if (chain.empty()) chain_begin = it->first;
+				chain_end = it->second.end;
+				max_piece = std::max(max_piece, piece_bytes);
+				chain.push_back({.memory = it->second.memory,
+				                 .host   = it->first,
+				                 .bytes  = piece_bytes,
+				                 .users  = hosted_it->second.users});
+			}
+			flush_chain();
+		}
+	}
+	if (candidates.empty()) return;
+	ImportAudit* audit = HostImportAuditEnabled() ? &m_fallback_import_audit : nullptr;
+	for (const auto& cand: candidates) {
+		if (ClampWindowsPiece(cand.begin, cand.bytes) != cand.bytes) continue;
+		uint64_t first_guest = 0;
+		uint64_t total_users = 0;
+		bool     matches     = true;
+		{
+			std::lock_guard lock(m_mutex);
+			for (const auto& member: cand.members) {
+				const auto found = m_memory_guests.find(member.memory);
+				if (found == m_memory_guests.end() || found->second.size() != member.users) {
+					matches = false;
+					break;
+				}
+				if (first_guest == 0 && !found->second.empty()) first_guest = found->second.front();
+				total_users += member.users;
+			}
+		}
+		if (!matches || first_guest == 0 || total_users == 0) continue;
+		Imported merged;
+		if (!ImportPiece(const_cast<uint8_t*>(cand.begin), first_guest, cand.bytes, {}, merged, audit)) continue;
+		std::vector<Imported> old_allocs;
+		bool                  swapped = false;
+		{
+			std::lock_guard lock(m_hosted_mutex);
+			bool            still_valid = true;
+			for (const auto& member: cand.members) {
+				const auto hit = m_hosted.find(member.memory);
+				const auto sit = m_shareable.find(member.host);
+				if (hit == m_hosted.end() || hit->second.users != member.users || sit == m_shareable.end() ||
+				    sit->second.memory != member.memory) {
+					still_valid = false;
+					break;
+				}
+			}
+			if (still_valid) {
+				old_allocs.reserve(cand.members.size());
+				for (const auto& member: cand.members) {
+					const auto sit = m_shareable.find(member.host);
+					if (sit != m_shareable.end()) {
+						m_shareable.erase(sit);
+					}
+					auto& hosted = m_hosted.at(member.memory);
+					old_allocs.push_back(hosted.allocation);
+					hosted.users = 1;
+				}
+				const auto merged_mem          = static_cast<VkDeviceMemory>(merged.memory);
+				m_hosted[merged_mem]           = {.allocation = merged, .users = total_users};
+				TrackHostedHostLocked(merged);
+				m_shareable[merged.host]       = {.memory = merged_mem, .end = merged.host + merged.bytes};
+				NoteShareableChangeLocked(merged.host, merged.host + merged.bytes);
+				swapped = true;
+			}
+		}
+		if (!swapped) {
+			Destroy(merged);
+			continue;
+		}
+		std::vector<Imported> rewritten;
+		rewritten.reserve(total_users);
+		{
+			std::lock_guard lock(m_mutex);
+			auto&           merged_guests = m_memory_guests[static_cast<VkDeviceMemory>(merged.memory)];
+			merged_guests.reserve(merged_guests.size() + total_users);
+			for (const auto& member: cand.members) {
+				const auto git = m_memory_guests.find(member.memory);
+				if (git == m_memory_guests.end()) continue;
+				for (const auto guest: git->second) {
+					const auto iit = m_imports.find(guest);
+					if (iit == m_imports.end()) continue;
+					auto&      imp = iit->second;
+					const auto off = static_cast<uint64_t>(imp.host - merged.host);
+					imp.buffer     = merged.buffer;
+					imp.memory     = merged.memory;
+					imp.offset     = off;
+					imp.address    = merged.address + off;
+					rewritten.push_back(imp);
+					merged_guests.push_back(guest);
+				}
+				m_memory_guests.erase(git);
+			}
+		}
+		std::ranges::sort(rewritten, {}, &Imported::guest);
+		WriteEntriesBatch(rewritten);
+		m_generation.fetch_add(1, std::memory_order_release);
+		const auto tick = m_scheduler.CurrentTick();
+		for (auto& old_alloc: old_allocs) Retire(old_alloc, tick);
+	}
+}
+
 void GuestHostView::PublishArrivals() {
-	if (!m_arrived.load(std::memory_order_acquire) || m_closed.load(std::memory_order_acquire)) return;
+	if ((!m_arrived.load(std::memory_order_acquire) && !m_publishing.load(std::memory_order_acquire)) ||
+	    m_closed.load(std::memory_order_acquire)) {
+		return;
+	}
+	std::lock_guard            publish_lock(m_publish_mutex);
+	if (m_closed.load(std::memory_order_acquire)) return;
+	std::vector<Imported>      arrivals;
+	std::vector<PendingImport> pending;
+	{
+		std::lock_guard lock(m_mutex);
+		if (m_arrivals.empty() && m_pending_imports.empty()) return;
+		arrivals.swap(m_arrivals);
+		pending.swap(m_pending_imports);
+		m_arrival_ranges.ForEach([&](uint64_t b, uint64_t e) { m_publishing_ranges.Add(b, e - b); });
+		m_arrival_ranges.Clear();
+		m_arrived.store(false, std::memory_order_release);
+		m_publishing.store(true, std::memory_order_release);
+	}
+	if (!pending.empty()) {
+		ImportWindowsPendingBatch(pending, arrivals);
+	}
 	std::vector<Imported> taken;
 	std::vector<Imported> late;
 	{
 		std::lock_guard lock(m_mutex);
-		for (auto& import: m_arrivals) {
+		for (auto& import: arrivals) {
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
 			if (import.backing.owner != 0 &&
 			    (LibKernel::Memory::FindBackingPointer(import.guest, import.bytes) != import.host ||
@@ -1608,13 +2306,15 @@ void GuestHostView::PublishArrivals() {
 			if (held) {
 				late.push_back(import);
 			} else {
-				if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
+				if (m_imports.emplace(import.guest, import).second) {
+					m_covered.Add(import.guest, import.bytes);
+					TrackGuestMemoryLocked(import);
+				}
 				taken.push_back(import);
 			}
 		}
-		m_arrivals.clear();
-		m_arrival_ranges.Clear();
-		m_arrived.store(false, std::memory_order_release);
+		m_publishing_ranges.Clear();
+		m_publishing.store(false, std::memory_order_release);
 	}
 	for (auto& import: late) {
 		Refuse(import.guest, import.bytes, "an import of an earlier mapping still holds its range");
@@ -1623,12 +2323,15 @@ void GuestHostView::PublishArrivals() {
 	std::ranges::sort(taken, {}, &Imported::guest);
 	WriteEntriesBatch(taken);
 	for (const auto& import: taken) m_stats.bytes += import.bytes;
-	if (!taken.empty()) m_generation.fetch_add(1, std::memory_order_release);
+	if (!taken.empty()) {
+		m_generation.fetch_add(1, std::memory_order_release);
+		CompactWindowsShareable(taken);
+	}
 }
 
 void GuestHostView::Retire(Imported& import, uint64_t tick) {
 	Seal(import);
-	if (!m_reached) {
+	if (!m_reached.load(std::memory_order_acquire)) {
 		Destroy(import);
 		return;
 	}
@@ -1686,9 +2389,39 @@ void GuestHostView::TrimRetired() {
 
 void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	if (!Enabled() || size == 0 || vaddr >= m_base + m_size || UINT64_MAX - vaddr < size || vaddr + size <= m_base) return;
-	if (m_arrived.load(std::memory_order_acquire)) PublishArrivals();
-	const auto            begin = Common::AlignDown(std::max(vaddr, m_base), PageSize);
-	const auto            end   = Common::AlignUp(std::min(vaddr + size, m_base + m_size), PageSize);
+	const auto begin = Common::AlignDown(std::max(vaddr, m_base), PageSize);
+	const auto end   = Common::AlignUp(std::min(vaddr + size, m_base + m_size), PageSize);
+	bool       has_ready_arrivals = false;
+	{
+		std::lock_guard lock(m_mutex);
+		if (!m_pending_imports.empty()) {
+			std::vector<PendingImport> kept;
+			kept.reserve(m_pending_imports.size());
+			bool changed = false;
+			for (const auto& item: m_pending_imports) {
+				const auto item_end = item.guest + item.bytes;
+				if (item_end <= begin || item.guest >= end) {
+					kept.push_back(item);
+					continue;
+				}
+				changed = true;
+				if (item.guest < begin) {
+					kept.push_back({.guest = item.guest, .host = item.host, .bytes = begin - item.guest});
+				}
+				if (item_end > end) {
+					const auto delta = end - item.guest;
+					kept.push_back({.guest = end, .host = item.host + delta, .bytes = item_end - end});
+				}
+			}
+			if (changed) {
+				m_pending_imports.swap(kept);
+				m_arrival_ranges.Subtract(begin, end - begin);
+				m_arrived.store(!m_arrivals.empty() || !m_pending_imports.empty(), std::memory_order_release);
+			}
+		}
+		has_ready_arrivals = !m_arrivals.empty() || m_publishing.load(std::memory_order_acquire);
+	}
+	if (has_ready_arrivals) PublishArrivals();
 	std::vector<Imported> doomed;
 	{
 		std::lock_guard lock(m_mutex);
@@ -1701,6 +2434,7 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		while (at != m_imports.end() && at->first < end) {
 			doomed.push_back(at->second);
 			m_covered.Subtract(at->second.guest, at->second.bytes);
+			UntrackGuestMemoryLocked(at->second);
 			at = m_imports.erase(at);
 		}
 	}
@@ -1765,7 +2499,7 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		m_stats.bytes -= import.bytes;
 	}
 	m_generation.fetch_add(1, std::memory_order_release);
-	if (m_reached && m_store_tick != 0 && !m_scheduler.IsFree(m_store_tick)) {
+	if (m_reached.load(std::memory_order_acquire) && m_store_tick != 0 && !m_scheduler.IsFree(m_store_tick)) {
 		(void)WaitTick(m_store_tick);
 		m_stats.waits++;
 	}
@@ -1786,10 +2520,16 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	{
 		std::lock_guard lock(m_mutex);
 		for (const auto& import: split_kept) {
-			if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
+			if (m_imports.emplace(import.guest, import).second) {
+				m_covered.Add(import.guest, import.bytes);
+				TrackGuestMemoryLocked(import);
+			}
 		}
 		for (const auto& import: reimported) {
-			if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
+			if (m_imports.emplace(import.guest, import).second) {
+				m_covered.Add(import.guest, import.bytes);
+				TrackGuestMemoryLocked(import);
+			}
 		}
 	}
 	for (const auto& import: reimported) {
