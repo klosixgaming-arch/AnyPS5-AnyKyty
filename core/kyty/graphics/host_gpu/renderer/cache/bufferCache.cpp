@@ -2396,15 +2396,58 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 	const auto native = command.Handle();
 	const vk::MemoryBarrier written {.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eMemoryWrite,
 	                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead};
-	std::vector<vk::BufferCopy> regions;
+	std::sort(m_ordered_direct.begin(), m_ordered_direct.end(), [](const auto& a, const auto& b) {
+		const auto lhs = static_cast<VkBuffer>(a.first);
+		const auto rhs = static_cast<VkBuffer>(b.first);
+		if (lhs != rhs) return lhs < rhs;
+		return a.second.dstOffset < b.second.dstOffset;
+	});
+	struct OrderedBatch {
+		vk::Buffer                  source;
+		vk::Buffer                  backing;
+		std::vector<vk::BufferCopy> copies;
+	};
+	std::vector<OrderedBatch>            batches;
+	std::vector<vk::BufferCopy>          regions;
+	std::vector<vk::BufferMemoryBarrier> barriers;
 	for (size_t first = 0; first < m_ordered_direct.size();) {
 		regions.clear();
-		auto last = first;
-		for (; last < m_ordered_direct.size() && m_ordered_direct[last].first == m_ordered_direct[first].first; last++) {
+		auto       last   = first;
+		const auto source = m_ordered_direct[first].first;
+		for (; last < m_ordered_direct.size() && m_ordered_direct[last].first == source; last++) {
 			regions.push_back(m_ordered_direct[last].second);
 		}
-		RecordMirrorUpload(*m_guest_mirror, native, m_ordered_direct[first].first, regions, &written);
+		m_guest_mirror->ForEachStorageCopy(
+		    regions, MirrorCopy::Upload, [&](vk::Buffer backing, std::span<const vk::BufferCopy> batch) {
+			    const vk::BufferMemoryBarrier before {
+			        .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
+			                         vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
+			        .dstAccessMask       = vk::AccessFlagBits::eTransferWrite,
+			        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			        .buffer              = backing};
+			    auto chunk = CopyBarriers(batch, false, before);
+			    barriers.insert(barriers.end(), chunk.begin(), chunk.end());
+			    batches.push_back({.source = source,
+			                       .backing = backing,
+			                       .copies = std::vector<vk::BufferCopy>(batch.begin(), batch.end())});
+		    });
 		first = last;
+	}
+	if (!batches.empty()) {
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {},
+		                       1u, &written, static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
+		for (const auto& batch: batches) {
+			native.copyBuffer(batch.source, batch.backing, static_cast<uint32_t>(batch.copies.size()),
+			                  batch.copies.data());
+		}
+		for (auto& after: barriers) {
+			after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		}
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::DependencyFlagBits::eByRegion, 0, nullptr,
+		                       static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
 	}
 	m_host_view->NoteReach();
 	m_host_view->NoteOrderedCopy(ordered);
