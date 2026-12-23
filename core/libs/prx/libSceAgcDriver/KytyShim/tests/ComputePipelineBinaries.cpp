@@ -9,7 +9,6 @@
 #include "graphics/presentation/window.h"
 
 #include <spirv-tools/libspirv.hpp>
-#include <zdict.h>
 #include <zstd.h>
 
 #include <array>
@@ -615,30 +614,21 @@ std::optional<fs::path> FindDictionaryRecord(const fs::path& index) {
 }
 
 std::vector<uint8_t> BuildTestZstdDict(uint32_t dict_id, uint8_t seed) {
-	std::vector<uint8_t> content(16384);
-	for (size_t i = 0; i < content.size(); ++i) {
+	constexpr uint32_t magic = 0xec30a437u;
+	constexpr uint8_t  tables[8] = {0x80u, 0x10u, 0x10u, 0x3fu, 0x10u, 0x3fu, 0x10u, 0x3fu};
+	constexpr uint32_t reps[3]   = {1u, 4u, 8u};
+	constexpr size_t   content_size = 16384u;
+	std::vector<uint8_t> dict(8u + sizeof(tables) + sizeof(reps) + content_size);
+	std::memcpy(dict.data(), &magic, sizeof(magic));
+	std::memcpy(dict.data() + 4u, &dict_id, sizeof(dict_id));
+	std::memcpy(dict.data() + 8u, tables, sizeof(tables));
+	std::memcpy(dict.data() + 16u, reps, sizeof(reps));
+	uint8_t* content = dict.data() + 28u;
+	for (size_t i = 0; i < content_size; ++i) {
 		content[i] = static_cast<uint8_t>(((i * 37u + seed * 13u) ^ (i >> 3u)) & 0xffu);
 	}
-	std::vector<uint8_t> samples;
-	std::vector<size_t>  sizes;
-	for (uint32_t s = 0; s < 32; ++s) {
-		const size_t len = 512;
-		sizes.push_back(len);
-		for (size_t i = 0; i < len; ++i) {
-			samples.push_back(content[(s * 251u + i) % content.size()]);
-		}
-	}
-	std::vector<uint8_t> dict(32768);
-	ZDICT_params_t       params {};
-	params.compressionLevel  = 3;
-	params.notificationLevel = 0;
-	params.dictID            = dict_id;
-	const size_t dict_size   = ZDICT_finalizeDictionary(dict.data(), dict.size(), content.data(), content.size(),
-	                                                    samples.data(), sizes.data(), static_cast<unsigned>(sizes.size()),
-	                                                    params);
-	Require(!ZDICT_isError(dict_size) && ZSTD_getDictID_fromDict(dict.data(), dict_size) == dict_id,
-	        "could not finalize synthetic Zstd dictionary");
-	dict.resize(dict_size);
+	Require(ZSTD_getDictID_fromDict(dict.data(), dict.size()) == dict_id,
+	        "could not build synthetic Zstd dictionary");
 	return dict;
 }
 
