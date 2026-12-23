@@ -208,14 +208,18 @@ private:
 		uint64_t                                   clears    = 0;
 		uint64_t                                   metas     = 0;
 		uint64_t                                   hot       = 0;
-		uint64_t                                   cpu       = 0;
-		uint64_t                                   gc        = 0;
-		uint32_t                                   frame     = 0;
+		uint64_t                                   cpu           = 0;
+		uint64_t                                   gc            = 0;
+		uint64_t                                   image_epoch   = 0;
+		uint64_t                                   mapping_epoch = 0;
+		uint64_t                                   backing_epoch = 0;
+		uint32_t                                   frame         = 0;
 		std::array<DccStampAlias, MaxStampAliases> aliases {};
-		uint8_t                                    alias_count = 0;
-		bool                                       aliased     = false;
-		bool                                       hot_pages   = false;
-		bool                                       valid       = false;
+		uint8_t                                    alias_count      = 0;
+		bool                                       aliased          = false;
+		bool                                       hot_pages        = false;
+		bool                                       target_is_target = false;
+		bool                                       valid            = false;
 	};
 
 	struct DccEntry {

@@ -2619,8 +2619,16 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 	DccStamp stamp;
 	const auto&  element      = m_elements[entry.last.index];
 	const auto   target_image = entry.last.sole_image ? entry.last.sole_image : element.image;
-	if (m_verify_discovery || !target_image || target_image != element.image || element.evicting ||
-	    entry.last.image_epoch == 0) {
+	if (m_verify_discovery || !target_image || target_image != element.image || element.evicting) {
+		return stamp;
+	}
+	const auto& dinfo         = entry.desc.info;
+	const bool  depth_aliased = !entry.last.sole_image && !entry.last.data.Empty() &&
+	                            (dinfo.IsDepth() || dinfo.HasStencil()) &&
+	                            (!element.speculative ||
+	                             (LibKernel::Memory::IsBackingReadable(entry.last.data.address, entry.last.data.size) &&
+	                              (!dinfo.HasMetadata() || entry.last.metadata.Valid())));
+	if (entry.last.image_epoch == 0 && !depth_aliased) {
 		return stamp;
 	}
 	auto&       textures = m_context.GetTextureCache();
@@ -2629,12 +2637,15 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 	if (image == nullptr || image->serial != element.serial) return stamp;
 	uint64_t cpu = CpuEpochOf(entry.last);
 	if (!entry.last.sole_image) {
-		if (textures.HasHotPages() || !image->registered || image->depth_id || image->info.IsDepth() ||
+		const auto cur_image_epoch   = textures.ImageSetEpoch();
+		const auto cur_mapping_epoch = m_context.MappingEpoch();
+		const auto cur_backing_epoch = LibKernel::Memory::BackingEpoch();
+		if (textures.HasHotPages() || !image->registered || image->depth_id || image->HasPendingHtileClear() ||
 		    image->info.HasStencil() || image->info.data != entry.last.data ||
 		    image->info.metadata.range != entry.last.metadata ||
-		    entry.last.image_epoch != textures.ImageSetEpoch() ||
-		    entry.last.mapping_epoch != m_context.MappingEpoch() ||
-		    entry.last.backing_epoch != LibKernel::Memory::BackingEpoch()) {
+		    (entry.last.image_epoch != 0 &&
+		     (entry.last.image_epoch != cur_image_epoch || entry.last.mapping_epoch != cur_mapping_epoch ||
+		      entry.last.backing_epoch != cur_backing_epoch))) {
 			return {};
 		}
 		const auto sole_backing = [](GuestRange range) {
@@ -2642,8 +2653,13 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 			                            LibKernel::Memory::BackingShare::Sole;
 		};
 		if (!sole_backing(entry.last.data) || !sole_backing(entry.last.metadata)) return {};
-		stamp.aliased = true;
-		bool unsupported = false;
+		stamp.aliased          = true;
+		stamp.image_epoch      = cur_image_epoch;
+		stamp.mapping_epoch    = cur_mapping_epoch;
+		stamp.backing_epoch    = cur_backing_epoch;
+		stamp.target_is_target = image->binding.is_target;
+		const bool target_is_depth = image->info.IsDepth();
+		bool       unsupported     = false;
 		std::array<GuestRange, MaxStampAliases> alias_data {};
 		std::array<GuestRange, MaxStampAliases> alias_meta {};
 		{
@@ -2669,7 +2685,7 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 			add_region(entry.last.data);
 			if (entry.last.metadata.size != 0) add_region(entry.last.metadata);
 		}
-		if (unsupported || stamp.alias_count == 0) return {};
+		if (unsupported || (stamp.alias_count == 0 && !target_is_depth && !depth_aliased)) return {};
 		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 			if (!sole_backing(alias_data[i]) || !sole_backing(alias_meta[i])) return {};
 			cpu += CpuEpochOfRanges(buffers, alias_data[i], alias_meta[i]);
@@ -2711,9 +2727,11 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	std::array<GuestRange, MaxStampAliases> alias_data {};
 	std::array<GuestRange, MaxStampAliases> alias_meta {};
 	if (stamp.aliased) {
-		if (entry.last.image_epoch != textures.ImageSetEpoch() ||
-		    entry.last.mapping_epoch != m_context.MappingEpoch() ||
-		    entry.last.backing_epoch != LibKernel::Memory::BackingEpoch()) {
+		if (!image->registered || image->depth_id || image->HasPendingHtileClear() || image->info.HasStencil() ||
+		    image->binding.is_target != stamp.target_is_target ||
+		    stamp.image_epoch != textures.ImageSetEpoch() ||
+		    stamp.mapping_epoch != m_context.MappingEpoch() ||
+		    stamp.backing_epoch != LibKernel::Memory::BackingEpoch()) {
 			return false;
 		}
 		for (uint8_t i = 0; i < stamp.alias_count; ++i) {

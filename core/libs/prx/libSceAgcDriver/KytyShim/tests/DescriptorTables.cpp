@@ -2168,7 +2168,7 @@ void CheckHeapDccEpochFilters(GraphicContext& graphics, uint64_t address, uint64
 	const auto gap       = base + 0x200000u;
 	const auto gap_bytes = uint64_t {0x10000u};
 	const auto right     = base + 0x400000u;
-	if (right + 0x80000u > address + bytes) {
+	if (right + 0x180000u > address + bytes) {
 		Check(false, "dcc epoch filters: guest mapping holds the split DCC test layout");
 		return;
 	}
@@ -2296,6 +2296,86 @@ void CheckHeapDccEpochFilters(GraphicContext& graphics, uint64_t address, uint64
 	Check(dispatch(), "dcc epoch filters: overlapping unmap dispatch succeeds");
 	Check(ImageHeapTestAccess::DccWatchedScans(heap) == watched_scans_2 + 1u,
 	      "dcc epoch filters: overlapping unmap triggers watched DCC scan");
+
+	{
+		const auto set_dcc = [](IR::DescriptorValue& value, uint64_t metadata) {
+			value.dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+			value.dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+		};
+		const auto           depth_data = right + 0x100000u;
+		const auto           depth_meta = right + 0x110000u;
+		std::vector<uint8_t> depth_codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(depth_meta, depth_codes.data(), depth_codes.size());
+		buffers.InvalidateMemory(depth_meta, depth_codes.size());
+		auto dcc_val = DedupTexture(depth_data, Prospero::BufferFormat::k32Float, Prospero::TileMode::kRenderTarget);
+		set_dcc(dcc_val, depth_meta);
+		IR::ImageResource depth_root;
+		depth_root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		depth_root.resource_class = IR::ImageResourceClass::Sampled;
+		depth_root.numeric_class  = Prospero::TextureNumericClass::Float;
+		depth_root.read           = true;
+		depth_root.depth_compare  = true;
+		std::vector<IR::DescriptorValue> depth_values {dcc_val};
+		const auto                       depth_dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted =
+			    heap.AcquireList({.owner = &depth_values, .root = &depth_root, .values = depth_values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(depth_dispatch(), "dcc active stamping: admit depth-format DCC image");
+		const auto depth_id = ImageHeapTestAccess::BoundImage(heap, dcc_val);
+		if (!depth_id) {
+			Check(false, "dcc active stamping: depth-format DCC image binds");
+			finish(layout.value);
+			return;
+		}
+		auto& depth_image = textures.GetImage(depth_id);
+		Check(depth_image.info.IsDepth() && !depth_image.depth_id && !depth_image.info.HasStencil(),
+		      "dcc active stamping: depth-format DCC target is a plain depth image");
+		Check(depth_dispatch(), "dcc active stamping: stamp depth-format DCC image");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		for (uint32_t i = 0; i < 4u; ++i) {
+			Check(depth_dispatch(), "dcc active stamping: steady dispatch with depth-format DCC image");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc active stamping: depth-format DCC image skips steady checks and resolves");
+
+		depth_image.ContentChanged();
+		const auto content_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(depth_dispatch(), "dcc active stamping: dispatch after depth-format DCC ContentChanged");
+		Check(ImageHeapTestAccess::DccChecks(heap) > content_checks,
+		      "dcc active stamping: depth-format DCC ContentChanged invalidates stamp");
+		const auto restamp_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(depth_dispatch(), "dcc active stamping: steady dispatch after depth-format DCC restamp");
+		Check(ImageHeapTestAccess::DccChecks(heap) == restamp_checks,
+		      "dcc active stamping: depth-format DCC stamp holds after restamp");
+
+		depth_image.binding.is_target = true;
+		const auto tgt_checks         = ImageHeapTestAccess::DccChecks(heap);
+		Check(depth_dispatch(), "dcc active stamping: dispatch after depth-format DCC becomes target");
+		Check(ImageHeapTestAccess::DccChecks(heap) > tgt_checks,
+		      "dcc active stamping: depth-format DCC binding.is_target toggle invalidates stamp");
+		depth_image.binding.is_target = false;
+		Check(depth_dispatch(), "dcc active stamping: restamp after depth-format DCC target cleared");
+
+		depth_image.pending_htile_clear.store(true, std::memory_order_release);
+		Check(depth_dispatch(), "dcc active stamping: dispatch with pending HTILE clear on depth-format DCC");
+		const auto htile_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(depth_dispatch(), "dcc active stamping: second dispatch with pending HTILE clear on depth-format DCC");
+		Check(ImageHeapTestAccess::DccChecks(heap) > htile_checks,
+		      "dcc active stamping: pending HTILE clear prevents stamping depth-format DCC");
+		depth_image.pending_htile_clear.store(false, std::memory_order_release);
+		Check(depth_dispatch(), "dcc active stamping: dispatch after depth-format DCC HTILE clear completes");
+		const auto cleared_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(depth_dispatch(), "dcc active stamping: steady dispatch after depth-format DCC HTILE clear");
+		Check(ImageHeapTestAccess::DccChecks(heap) == cleared_checks,
+		      "dcc active stamping: clearing pending HTILE clear restores depth-format DCC stamping");
+	}
 
 	finish(layout.value);
 }
