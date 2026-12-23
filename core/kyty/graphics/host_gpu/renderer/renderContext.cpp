@@ -415,7 +415,8 @@ void RenderContext::QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
 		const size_t total = m_replayed_writes.size() + m_completion_replays.size();
 		m_replayed_writes_queued.store(total, std::memory_order_seq_cst);
 		if (urgent && !m_replayed_writes_posted &&
-		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size))) {
+		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size) ||
+		     m_texture_cache.MayHoldImages(vaddr, size))) {
 			m_replayed_writes_posted = true;
 			post                     = true;
 		}
@@ -443,7 +444,8 @@ void RenderContext::QueueCompletionReplay(uint64_t vaddr, uint64_t size) noexcep
 		const size_t total = m_replayed_writes.size() + m_completion_replays.size();
 		m_replayed_writes_queued.store(total, std::memory_order_seq_cst);
 		if (urgent && !m_replayed_writes_posted &&
-		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size))) {
+		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size) ||
+		     m_texture_cache.MayHoldImages(vaddr, size))) {
 			m_replayed_writes_posted = true;
 			post                     = true;
 		}

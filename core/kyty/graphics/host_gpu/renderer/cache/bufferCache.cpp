@@ -3369,6 +3369,22 @@ bool BufferCache::BeginDeferredClockLabel(uint64_t address, uint64_t size, GpuLa
 	return true;
 }
 
+void BufferCache::CancelDeferredClockLabel(const GpuLabelToken& token) {
+	if (token.seq == 0 || token.size == 0) {
+		return;
+	}
+	std::lock_guard readback_lock(m_readback_state_mutex);
+	const auto it = std::find_if(m_pending_gpu_labels.begin(), m_pending_gpu_labels.end(),
+	                             [&](const PendingGpuLabel& entry) {
+		                             return entry.seq == token.seq && entry.address == token.address &&
+		                                    entry.size == token.size;
+	                             });
+	if (it != m_pending_gpu_labels.end()) {
+		m_pending_gpu_labels.erase(it);
+		m_pending_gpu_label_count.store(static_cast<uint32_t>(m_pending_gpu_labels.size()), std::memory_order_release);
+	}
+}
+
 void BufferCache::CompleteDeferredClockLabel(const GpuLabelToken& token, uint64_t value) {
 	if (token.seq == 0 || token.size != sizeof(uint64_t) || m_resources == nullptr) {
 		return;
@@ -3377,6 +3393,13 @@ void BufferCache::CompleteDeferredClockLabel(const GpuLabelToken& token, uint64_
 	const auto pages_end   = Common::AlignUp(token.address + token.size, TRACKER_PAGE_SIZE);
 	bool       completed   = false;
 	{
+		auto       mapped_lock = m_resources->TryLockMappedRangesShared();
+		const bool mapped_ok   = mapped_lock.owns_lock() &&
+		                         !m_resources->UnmappedSinceLocked(token.mapping_epoch, token.address, token.size) &&
+		                         m_resources->IsMappedLocked(token.address, token.size);
+		if (!mapped_ok && mapped_lock.owns_lock()) {
+			mapped_lock.unlock();
+		}
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		struct PendingLabelCountSync {
 			const std::vector<PendingGpuLabel>& labels;
@@ -3395,9 +3418,7 @@ void BufferCache::CompleteDeferredClockLabel(const GpuLabelToken& token, uint64_
 			return;
 		}
 		m_pending_gpu_labels.erase(it);
-		if (m_texture_cache.MayHoldImages(token.address, token.size) ||
-		    InFlightReadbackTick(pages_begin, pages_end) != 0 ||
-		    !m_gpu_modified_ranges.Contains(token.address, token.size)) {
+		if (!mapped_ok || InFlightReadbackTick(token.address, token.address + token.size) != 0) {
 			return;
 		}
 		if (!LibKernel::Memory::TryWriteBacking(token.address, &value, token.size)) {
@@ -3421,13 +3442,39 @@ void BufferCache::CompleteDeferredClockLabel(const GpuLabelToken& token, uint64_
 	}
 }
 
-void BufferCache::WriteGpuData(uint64_t address, const void* data, uint64_t size) {
+bool BufferCache::PrepareGpuOrderedWrite(uint64_t address, uint64_t size) {
+	if (size == 0 || !GuestRange {address, size}.Valid() || m_storage == nullptr ||
+	    m_guest_mirror == nullptr || !m_guest_mirror->Holds(address, size)) {
+		return false;
+	}
+	std::vector<ReadbackPublication::Ticket> publications;
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		if (!m_inflight_readbacks.empty() &&
+		    FindInFlightReadback(address, address + size, publications) != 0) {
+			return false;
+		}
+	}
+	if (!publications.empty()) {
+		for (const auto& publication: publications) {
+			publication->gpu_copied.wait(false, std::memory_order_acquire);
+		}
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		for (const auto& publication: publications) {
+			publication->superseded.store(true, std::memory_order_release);
+		}
+	}
+	return true;
+}
+
+bool BufferCache::WriteGpuData(uint64_t address, const void* data, uint64_t size) {
 	if (data == nullptr || size == 0 || (address & 3u) != 0 || (size & 3u) != 0 ||
-	    !GuestRange {address, size}.Valid()) {
-		EXIT("BufferCache: invalid GPU data write range\n");
+	    !PrepareGpuOrderedWrite(address, size)) {
+		return false;
 	}
 	m_gpu_write_epochs.NoteWrite(address, size);
 	WriteStreamLabel(address, data, size);
+	return true;
 }
 
 void BufferCache::CompleteGpuLabel(const GpuLabelToken& token) {

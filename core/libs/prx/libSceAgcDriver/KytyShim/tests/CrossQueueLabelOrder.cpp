@@ -1673,13 +1673,22 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 			const auto clock_sibling_addr = clock_page + 64u;
 			const auto clock_dirty_addr = clock_page + 128u;
 			const auto clock_overwrite_addr = clock_page + 192u;
+			const auto clock_partial_addr = clock_page + 256u;
+			const auto clock_bda_addr = clock_page + 320u;
+			const auto clock_cancel_addr = clock_page + 384u;
 			*reinterpret_cast<uint64_t*>(clock_sibling_addr) = 0;
 			*reinterpret_cast<uint64_t*>(clock_dirty_addr) = 0;
 			*reinterpret_cast<uint64_t*>(clock_overwrite_addr) = 0;
-			(void)buffers.ObtainRange(clock_page, 256u, true, true);
+			*reinterpret_cast<uint64_t*>(clock_partial_addr) = 0;
+			*reinterpret_cast<uint64_t*>(clock_bda_addr) = 0;
+			*reinterpret_cast<uint64_t*>(clock_cancel_addr) = 0;
+			(void)buffers.ObtainRange(clock_page, 448u, true, true);
 			buffers.FillBuffer(clock_page, 16u, FillPattern, false);
 			buffers.FillBuffer(clock_dirty_addr, sizeof(uint64_t), FillPattern, false);
 			buffers.FillBuffer(clock_overwrite_addr, sizeof(uint64_t), FillPattern, false);
+			buffers.FillBuffer(clock_partial_addr, sizeof(uint32_t), FillPattern, false);
+			buffers.FillBuffer(clock_bda_addr, sizeof(uint64_t), FillPattern, false);
+			buffers.FillBuffer(clock_cancel_addr, sizeof(uint64_t), FillPattern, false);
 
 			const auto tick_clock_sibling = scheduler.CurrentTick();
 			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(clock_sibling_addr), 0, 0, false);
@@ -1690,6 +1699,23 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(clock_dirty_addr), 0, 0, false);
 			Require(scheduler.CurrentTick() > tick_clock_dirty,
 			        "dirty GPU-page clock RELEASE_MEM did not flush its deferred write");
+
+			const auto tick_clock_partial = scheduler.CurrentTick();
+			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(clock_partial_addr), 0, 0, false);
+			Require(scheduler.CurrentTick() > tick_clock_partial,
+			        "partial GPU-dirty clock RELEASE_MEM did not flush its deferred write");
+
+			BufferCache::GpuLabelToken bda_token {};
+			Require(buffers.BeginDeferredClockLabel(clock_bda_addr, sizeof(uint64_t), &bda_token),
+			        "BeginDeferredClockLabel rejected a GPU-dirty 64-bit clock slot before BDA bump");
+			buffers.NoteDeviceAddressUse();
+			buffers.CompleteDeferredClockLabel(bda_token, 0x0fedcba987654321ull);
+
+			BufferCache::GpuLabelToken cancel_token {};
+			Require(buffers.BeginDeferredClockLabel(clock_cancel_addr, sizeof(uint64_t), &cancel_token),
+			        "BeginDeferredClockLabel rejected a GPU-dirty 64-bit clock slot for cancel test");
+			buffers.CancelDeferredClockLabel(cancel_token);
+			buffers.CompleteDeferredClockLabel(cancel_token, 0x1122334455667788ull);
 
 			BufferCache::GpuLabelToken overwrite_token {};
 			Require(buffers.BeginDeferredClockLabel(clock_overwrite_addr, sizeof(uint64_t), &overwrite_token),
@@ -1710,18 +1736,35 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 			clock_dl.Invalidate(0, 24u);
 			std::array<uint32_t, 6> clock_words {};
 			std::memcpy(clock_words.data(), clock_dl.Mapped().data(), sizeof(clock_words));
-			if (*reinterpret_cast<const uint64_t*>(clock_sibling_addr) == 0) {
+			const auto read_backing_u64 = [](uint64_t addr, uint64_t& out) {
+				out = 0;
+				return Libs::LibKernel::Memory::TryReadBacking(addr, &out, sizeof(out));
+			};
+			uint64_t clock_sibling_val   = 0;
+			uint64_t clock_dirty_val     = 0;
+			uint64_t clock_partial_val   = 0;
+			uint64_t clock_bda_val       = 0;
+			uint64_t clock_cancel_val    = 0;
+			uint64_t clock_overwrite_val = 0;
+			if (!read_backing_u64(clock_sibling_addr, clock_sibling_val) || clock_sibling_val == 0) {
 				failure = "deferred sibling GPU-page clock label was not written";
-			} else if (*reinterpret_cast<const uint64_t*>(clock_dirty_addr) == 0) {
+			} else if (!read_backing_u64(clock_dirty_addr, clock_dirty_val) || clock_dirty_val == 0) {
 				failure = "deferred dirty GPU-page clock label was not written";
 			} else if (clock_words[0] != FillPattern || clock_words[3] != FillPattern) {
 				failure = "deferred clock label corrupted sibling GPU-dirty bytes";
 			} else if (clock_words[4] != OverwritePattern || clock_words[5] != OverwritePattern) {
 				failure = "CompleteDeferredClockLabel overwrote a newer FillBuffer value";
-			} else if (*reinterpret_cast<const uint64_t*>(clock_overwrite_addr) != 0) {
+			} else if (!read_backing_u64(clock_partial_addr, clock_partial_val) || clock_partial_val == 0) {
+				failure = "deferred clock label on partially GPU-dirty slot was silently dropped";
+			} else if (!read_backing_u64(clock_bda_addr, clock_bda_val) ||
+			           clock_bda_val != 0x0fedcba987654321ull) {
+				failure = "deferred clock label was silently dropped after unrelated BDA write epoch";
+			} else if (!read_backing_u64(clock_cancel_addr, clock_cancel_val) || clock_cancel_val != 0) {
+				failure = "cancelled deferred clock label still wrote backing memory";
+			} else if (!read_backing_u64(clock_overwrite_addr, clock_overwrite_val) || clock_overwrite_val != 0) {
 				failure = "stale deferred clock label wrote backing memory after FillBuffer";
 			}
-			BufferCacheTestAccess::DiscardGpuWrites(buffers, clock_page, 256u);
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, clock_page, 448u);
 		}
 		if (failure == nullptr) {
 			const auto supersede_addr = block + 0xB000u;
@@ -1747,9 +1790,12 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 			sup_dl.Invalidate(0, sizeof(uint32_t));
 			uint32_t sup_gpu_val = 0;
 			std::memcpy(&sup_gpu_val, sup_dl.Mapped().data(), sizeof(sup_gpu_val));
+			uint32_t sup_backing_val = 0xffffffffu;
 			if (sup_gpu_val != 0x22222222u) {
 				failure = "superseded host label overwrote GPU FillBuffer value";
-			} else if (*reinterpret_cast<const uint32_t*>(supersede_addr) != 0) {
+			} else if (!Libs::LibKernel::Memory::TryReadBacking(supersede_addr, &sup_backing_val,
+			                                                    sizeof(sup_backing_val)) ||
+			           sup_backing_val != 0) {
 				failure = "cancelled host-deferred label still wrote backing memory";
 			}
 			BufferCacheTestAccess::DiscardGpuWrites(buffers, supersede_addr, sizeof(uint32_t));

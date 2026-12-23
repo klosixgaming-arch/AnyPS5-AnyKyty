@@ -221,8 +221,9 @@ private:
 		std::atomic_uint64_t mask {0};
 		std::atomic_uint64_t shape {0};
 	};
+	static_assert(QueueCount <= 64);
 	std::array<BlockedSlot, QueueCount> m_blocked_slots;
-	std::atomic<uint32_t>               m_blocked_slot_mask {0};
+	std::atomic<uint64_t>               m_blocked_slot_mask {0};
 	std::atomic_bool                    m_hold {false};
 	bool                                m_in_submission = false;
 	uint64_t                            m_last_submission_sequence = 0;
