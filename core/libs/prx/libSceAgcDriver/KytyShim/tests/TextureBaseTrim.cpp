@@ -605,6 +605,47 @@ void StressLockFree4kGates(GraphicContext& graphics, uint64_t base, uint64_t byt
 	stress.ShutdownGpu();
 }
 
+void AllowsEqualAddressIncompatibleMipOverlap(Fixture& fixture) {
+	const uint64_t region = fixture.Region();
+	fixture.Write(region, 0x3579u);
+	const uint64_t at = (region + 0xffffu) & ~uint64_t {0xffffu};
+	auto&          textures = fixture.renderer.GetTextureCache();
+
+	TextureCache::ImageDesc cached_desc {};
+	cached_desc.info.data.address     = at;
+	cached_desc.info.type             = Prospero::ImageType::kColor2D;
+	cached_desc.info.tile_mode        = Prospero::TileMode::kStandard4KB;
+	cached_desc.info.guest_format     = Prospero::BufferFormat::kBc1UNorm;
+	cached_desc.info.pixel_format     = vk::Format::eBc1RgbaUnormBlock;
+	cached_desc.info.extent           = vk::Extent3D {64u, 64u, 1u};
+	cached_desc.info.pitch            = 64u;
+	cached_desc.info.resources.levels = 6u;
+	cached_desc.info.resources.layers = 1u;
+	cached_desc.info.UpdateSize();
+	cached_desc.type                  = TextureCache::BindingType::Texture;
+	cached_desc.view_info.format      = cached_desc.info.pixel_format;
+	cached_desc.view_info.level_count = 6u;
+	const auto cached_id              = textures.FindImage(cached_desc);
+	Check(static_cast<bool>(cached_id), "initial 64x64 6-mip BC1 image registers");
+	if (!cached_id) return;
+
+	TextureCache::ImageDesc overlap_desc = cached_desc;
+	overlap_desc.info.data.size          = 0u;
+	overlap_desc.info.extent             = vk::Extent3D {64u, 65u, 1u};
+	overlap_desc.info.resources.levels   = 4u;
+	overlap_desc.info.UpdateSize();
+	overlap_desc.view_info.level_count   = 4u;
+	Check(overlap_desc.info.BlockExtent() == cached_desc.info.BlockExtent() &&
+	          overlap_desc.info.data.size > cached_desc.info.data.size,
+	      "equal-address 64x65 4-mip BC1 shares BlockExtent with larger backing size than 64x64 6-mip");
+
+	const auto overlap_id = textures.FindImage(overlap_desc);
+	Check(static_cast<bool>(overlap_id) && overlap_id != cached_id &&
+	          textures.GetImage(overlap_id).info.extent == overlap_desc.info.extent &&
+	          textures.GetImage(overlap_id).info.resources.levels == 4u,
+	      "equal-address incompatible mip-layout overlap allocates replacement without aborting");
+}
+
 int Replay() {
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -618,7 +659,7 @@ int Replay() {
 	}
 	if (!gpu.graphics.CreateAllocator()) return 1;
 	void*              guest = nullptr;
-	constexpr uint64_t bytes = 0x1000000u;
+	constexpr uint64_t bytes = 0x1200000u;
 	if (sceKernelMapFlexibleMemory(&guest, bytes, 3, 0) != 0 || guest == nullptr) {
 		Check(false, "map backing for the textures");
 		return 1;
@@ -635,6 +676,7 @@ int Replay() {
 		Trims(fixture, enabled);
 		TracksGpuModifiedImagePages(fixture);
 		LockFree4kGates(fixture);
+		AllowsEqualAddressIncompatibleMipOverlap(fixture);
 		if (enabled) {
 			ReusesCoarserCut(fixture);
 			CutsAtTheNearestMatchingLevel(fixture);
