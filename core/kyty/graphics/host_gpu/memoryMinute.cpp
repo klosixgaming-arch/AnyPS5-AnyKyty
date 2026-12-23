@@ -34,13 +34,22 @@ public:
 		m_started = Clock::now();
 		m_thread = std::jthread([this](std::stop_token stop) {
 			constexpr auto interval = std::chrono::seconds(2);
+			constexpr auto trim_interval = std::chrono::seconds(15);
 			auto next = m_started + interval;
+			auto trim = m_started + trim_interval;
 			auto minute = m_started + std::chrono::minutes(1);
 			std::unique_lock lock(m_wait_mutex);
 			while (!stop.stop_requested()) {
 				m_wake.wait_until(lock, stop, next, [] { return false; });
 				if (stop.stop_requested()) return;
-				if (Clock::now() >= minute) {
+				const auto now = Clock::now();
+				if (now >= trim) {
+					static_cast<void>(Common::TrimUnusedHeap());
+					do {
+						trim += trim_interval;
+					} while (trim <= Clock::now());
+				}
+				if (now >= minute) {
 					m_owner->LogMemoryMinute("minute", Elapsed());
 					do {
 						minute += std::chrono::minutes(1);
