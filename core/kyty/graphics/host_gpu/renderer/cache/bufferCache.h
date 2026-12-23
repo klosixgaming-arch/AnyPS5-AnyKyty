@@ -646,6 +646,19 @@ private:
 		ReadbackPublication::Ticket publication;
 	};
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
+	std::atomic<bool>                                 m_has_inflight_readbacks {false};
+	static constexpr size_t                           InFlightSnapshotCap = 32;
+	struct InFlightSpan {
+		std::atomic<uint64_t> begin {0};
+		std::atomic<uint64_t> end {0};
+	};
+	std::atomic<uint64_t>                             m_inflight_snapshot_seq {0};
+	std::atomic<uint64_t>                             m_inflight_min {UINT64_MAX};
+	std::atomic<uint64_t>                             m_inflight_max {0};
+	std::atomic<uint32_t>                             m_inflight_count {0};
+	std::array<InFlightSpan, InFlightSnapshotCap>     m_inflight_spans {};
+	void                                              PublishInFlightReadbacksLocked() noexcept;
+	[[nodiscard]] bool                                NoInFlightReadbacksOverlap(uint64_t vaddr, uint64_t size) const noexcept;
 	struct PendingGpuLabel {
 		uint64_t address = 0;
 		uint64_t size    = 0;

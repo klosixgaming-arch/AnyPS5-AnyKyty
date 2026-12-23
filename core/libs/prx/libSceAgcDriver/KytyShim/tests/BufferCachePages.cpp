@@ -88,6 +88,32 @@ struct BufferCacheTestAccess {
 	static uint64_t ReadAheadCp(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t forward_limit) {
 		return cache.ReadAheadCpSize(vaddr, size, forward_limit);
 	}
+
+	static void ClearGpuRangeAndRelease(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t page_begin,
+	                                    uint64_t page_end) {
+		std::lock_guard readback_lock(cache.m_readback_state_mutex);
+		if (cache.m_gpu_modified_ranges.Subtract(vaddr, size)) {
+			cache.NoteGpuModifiedChange(vaddr, size, false);
+		}
+		cache.ForgetCurrentGpuLines(vaddr, size);
+		cache.ReleaseReadback(vaddr, size, page_begin, page_end, 0, false);
+	}
+
+	static void PushInFlightReadback(BufferCache& cache, uint64_t begin, uint64_t end, uint64_t tick, uint64_t batch_id) {
+		std::lock_guard lock(cache.m_readback_state_mutex);
+		cache.m_inflight_readbacks.push_back({.begin = begin, .end = end, .tick = tick, .batch_id = batch_id});
+		cache.PublishInFlightReadbacksLocked();
+	}
+
+	static void ClearInFlightReadbacks(BufferCache& cache) {
+		std::lock_guard lock(cache.m_readback_state_mutex);
+		cache.m_inflight_readbacks.clear();
+		cache.PublishInFlightReadbacksLocked();
+	}
+
+	static std::unique_lock<std::mutex> LockReadbackState(BufferCache& cache) {
+		return std::unique_lock<std::mutex>(cache.m_readback_state_mutex);
+	}
 };
 
 }
@@ -136,6 +162,40 @@ const char* CheckReadbackCopyAttribution(BufferCache& buffers, uint64_t block) {
 	    std::array<uint64_t, 3> {0, 0, 0}) {
 		return "a request without a new copy counted transferred bytes";
 	}
+	return nullptr;
+}
+
+const char* CheckLockFreeDirtyBytesAndInFlightSnapshot(BufferCache& buffers, uint64_t block) {
+	const auto page       = block + 4 * Page;
+	const auto other_page = block + 5 * Page;
+	(void)buffers.ObtainRange(page, 64u, true);
+	if (!buffers.IsRegionGpuModified(page, Page)) {
+		return "lock-free dirty-byte test page was not marked GPU-modified";
+	}
+	BufferCacheTestAccess::PushInFlightReadback(buffers, other_page, other_page + Page, 1u, 99u);
+	bool clean_locked_check = true;
+	{
+		auto lock = BufferCacheTestAccess::LockReadbackState(buffers);
+		std::thread probe([&] { clean_locked_check = buffers.HasGpuDirtyBytes(page + 128u, 4u); });
+		probe.join();
+	}
+	if (clean_locked_check) {
+		BufferCacheTestAccess::ClearInFlightReadbacks(buffers);
+		return "clean line on GPU-modified page falsely reported GPU-dirty or locked";
+	}
+	if (!buffers.HasGpuDirtyBytes(page, 4u)) {
+		BufferCacheTestAccess::ClearInFlightReadbacks(buffers);
+		return "GPU-written line falsely reported clean";
+	}
+	if (!buffers.HasGpuDirtyBytes(other_page + 128u, 4u)) {
+		BufferCacheTestAccess::ClearInFlightReadbacks(buffers);
+		return "overlapping in-flight readback page falsely reported clean";
+	}
+	BufferCacheTestAccess::ClearInFlightReadbacks(buffers);
+	if (buffers.HasGpuDirtyBytes(other_page + 128u, 4u)) {
+		return "cleared in-flight readback page remained dirty";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page, 64u, page, page + Page);
 	return nullptr;
 }
 
@@ -1013,6 +1073,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 			failures += Report(CheckWaitLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, label_pages + Page));
 			renderer.UnmapMemory(label_pages, 2 * Page);
 		}
+	}
+	if (failures == 0) {
+		failures += Report(CheckLockFreeDirtyBytesAndInFlightSnapshot(buffers, first));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

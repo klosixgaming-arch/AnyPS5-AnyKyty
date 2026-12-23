@@ -849,17 +849,36 @@ static bool HasFlattenedSrtBinding(const ShaderRecompiler::IR::CompiledShaderInf
 	           ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
 }
 
-static void PartitionDeferredFlatSlots(const ShaderModule& module, size_t flat_size,
+static bool InSelfSizedHeader(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                              const ShaderRecompiler::IR::ResourceSnapshot& snapshot, uint64_t address, uint64_t bytes);
+
+static void PartitionDeferredFlatSlots(const ShaderModule& module,
+                                       const ShaderRecompiler::IR::ResourceSnapshot&     snapshot,
                                        std::vector<std::pair<uint64_t, uint32_t>>&       cpu_reads,
                                        std::vector<ShaderRecompiler::IR::GpuFlatLoad>&   gpu_loads) {
 	gpu_loads.clear();
 	auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
 	if (deferred.empty()) return;
-	const bool has_flat = HasFlattenedSrtBinding(module.info);
+	const size_t flat_size = snapshot.flattened_srt.size();
+	const bool   has_flat  = HasFlattenedSrtBinding(module.info);
+	uint64_t     last_page = UINT64_MAX;
+	Libs::LibKernel::Memory::AroundBackingPage last_query {};
 	for (const auto& [address, slot]: deferred) {
 		if (slot >= flat_size) continue;
-		if (has_flat && !FlatWordsReadOnCpu(module.info, slot, 1u) &&
-		    Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(uint32_t))) {
+		bool use_gpu = false;
+		if (has_flat && !FlatWordsReadOnCpu(module.info, slot, 1u)) {
+			const uint64_t page = address >> 12u;
+			if (page != last_page) {
+				last_query = Libs::LibKernel::Memory::QueryAroundBackingPage(address);
+				last_page  = page;
+			}
+			if (last_query.gpu_owned) {
+				use_gpu = last_query.backing == nullptr ||
+				          InSelfSizedHeader(module.info, snapshot, address, sizeof(uint32_t)) ||
+				          Libs::LibKernel::Memory::HasGpuWrittenBytes(address, sizeof(uint32_t));
+			}
+		}
+		if (use_gpu) {
 			if (!gpu_loads.empty()) {
 				auto& back = gpu_loads.back();
 				if (back.address + back.count * sizeof(uint32_t) == address && back.slot + back.count == slot) {
@@ -2128,7 +2147,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				ok = ShaderRecompiler::IR::MaterializeGenericGraphics(
 				    *plan, runtime, program.resources, program.specialization, module.specialization);
 				if (ok) {
-					PartitionDeferredFlatSlots(module, program.resources.flattened_srt.size(), cpu_reads,
+					PartitionDeferredFlatSlots(module, program.resources, cpu_reads,
 					                           program.resources.gpu_flat_loads);
 					ReadDeferredCpuSlots(cpu_reads, program.resources.flattened_srt);
 				} else {
@@ -2142,7 +2161,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		ok = ShaderRecompiler::IR::MaterializeGenericGraphics(
 		    *program.resource_plan, runtime, program.resources, program.specialization, module.specialization);
 		if (ok) {
-			PartitionDeferredFlatSlots(module, program.resources.flattened_srt.size(), cpu_reads,
+			PartitionDeferredFlatSlots(module, program.resources, cpu_reads,
 			                           program.resources.gpu_flat_loads);
 			ReadDeferredCpuSlots(cpu_reads, program.resources.flattened_srt);
 		} else {
@@ -2219,7 +2238,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #if defined(ANYPS5_KYTY)
 		const ShaderModule*                        bound_module = &module;
 		std::vector<std::pair<uint64_t, uint32_t>> cpu_reads;
-		PartitionDeferredFlatSlots(module, entry->second.resources.flattened_srt.size(), cpu_reads,
+		PartitionDeferredFlatSlots(module, entry->second.resources, cpu_reads,
 		                           entry->second.resources.gpu_flat_loads);
 		if (!cpu_reads.empty()) {
 			auto& flat = entry->second.resources.flattened_srt;
