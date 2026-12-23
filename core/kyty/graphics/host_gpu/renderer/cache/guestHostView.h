@@ -239,6 +239,7 @@ private:
 	                                   bool skip_share = false);
 	void               ReportImportAudit(bool final = false);
 	void               UpdateHoleFlagsLocked();
+	void               RecordHoleDeltaLocked(uint64_t guest, const Hole& hole, bool added);
 	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
 	                                   uint64_t epoch);
 	void               DropHolesLocked(uint64_t begin, uint64_t end, bool update_flags = true);
@@ -322,9 +323,24 @@ private:
 		bool     skip_share    = false;
 		bool     share_known   = false;
 	};
+	struct HoleDelta {
+		uint64_t guest         = 0;
+		uint64_t end           = 0;
+		uint8_t* host          = nullptr;
+		uint64_t blocks        = UINT64_MAX;
+		uint64_t direct_blocks = UINT64_MAX;
+		uint64_t epoch         = UINT64_MAX;
+		uint64_t id            = 0;
+		bool     added         = false;
+	};
+	static constexpr std::size_t               MaxCachedHoleDeltas        = 256;
+	std::vector<HoleDelta>                     m_cached_hole_deltas;
+	bool                                       m_cached_hole_deltas_overflow = false;
+	bool                                       m_has_deferred_holes          = false;
 	std::mutex                                 m_refresh_mutex;
 	std::vector<CachedHole>                    m_cached_holes;
 	std::vector<CachedHole>                    m_cached_holes_prev;
+	std::vector<HoleDelta>                     m_refresh_hole_deltas;
 	uint64_t                                   m_cached_holes_version     = UINT64_MAX;
 	uint64_t                                   m_cached_shareable_version = UINT64_MAX;
 	uint64_t                                   m_cached_max_hole_bytes    = 0;
