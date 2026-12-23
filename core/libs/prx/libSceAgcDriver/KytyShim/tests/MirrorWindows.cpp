@@ -2735,6 +2735,91 @@ const char* CheckRefreshableHolesFastPath(GraphicContext& graphics, uint64_t add
 	return failure;
 }
 
+const char* CheckDirectHoleSurvivesBackingEpoch(GraphicContext& graphics) {
+#ifdef _WIN32
+	static_cast<void>(graphics);
+	return nullptr;
+#else
+	constexpr uint64_t Direct     = 0xa400000000;
+	constexpr uint64_t Bytes      = uint64_t {16} << 20u;
+	constexpr uint64_t TailAt     = uint64_t {12} << 20u;
+	constexpr uint64_t HoleOffset = uint64_t {6} << 20u;
+	constexpr uint64_t LateWord   = 0x5eed5eed12345678ull;
+	const auto         limit      = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+	int64_t            physical   = -1;
+	if (limit < static_cast<int64_t>(4 * Bytes) ||
+	    sceKernelAllocateDirectMemory(limit - static_cast<int64_t>(4 * Bytes), limit, Bytes, 0x10000u, 0, &physical) != 0) {
+		return "could not allocate direct memory for the direct-hole epoch fixture";
+	}
+	void* mapped = reinterpret_cast<void*>(Direct);
+	if (sceKernelMapDirectMemory(&mapped, Bytes, CpuReadWrite, 0x10, physical, 0) != 0 ||
+	    reinterpret_cast<uint64_t>(mapped) != Direct) {
+		sceKernelReleaseDirectMemory(physical, Bytes);
+		return "could not map direct memory for the direct-hole epoch fixture";
+	}
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       cache = renderer.GetBufferCache();
+	const auto* view  = cache.GetGuestHostView();
+	const auto  verify = [&]() -> const char* {
+		if (view == nullptr || !view->Enabled()) return nullptr;
+		if (!cache.GetGuestMirror()->Holds(Direct, Bytes)) return "direct-hole epoch fixture lies outside the guest mirror";
+		*reinterpret_cast<volatile uint64_t*>(Direct) = 0x1111222233334444ull;
+		*reinterpret_cast<volatile uint64_t*>(Direct + TailAt) = 0x5555666677778888ull;
+		if (!renderer.MapMemory(Direct, Bytes)) return "could not admit the direct-hole epoch fixture";
+		renderer.PrepareBda(false, true);
+		if (view->Lookup(Direct) == 0 || !view->HasRefreshableHoles() || view->Lookup(Direct + HoleOffset) != 0) {
+			return nullptr;
+		}
+		const auto epoch_before = Libs::LibKernel::Memory::BackingEpoch();
+		void*      extra        = nullptr;
+		if (sceKernelMapFlexibleMemory(&extra, 0x10000u, CpuReadWrite, 0) != 0 || extra == nullptr) {
+			return "could not map flexible memory to bump BackingEpoch";
+		}
+		if (sceKernelMunmap(reinterpret_cast<uint64_t>(extra), 0x10000u) != 0) {
+			return "could not unmap flexible memory after bumping BackingEpoch";
+		}
+		if (Libs::LibKernel::Memory::BackingEpoch() == epoch_before) {
+			return "unrelated flexible map/unmap did not bump BackingEpoch";
+		}
+		static_cast<void>(MirrorWindowsTestAccess::TakeHoleChecks(cache));
+		renderer.PrepareBda(false, true);
+		const auto checks = MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		if (checks.checked != 0 || checks.kept == 0) {
+			return "unrelated BackingEpoch bump forced re-querying a direct-file hole";
+		}
+		if (view->Lookup(Direct + HoleOffset) != 0) {
+			return "unrelated BackingEpoch bump imported an untouched direct-file hole";
+		}
+		*reinterpret_cast<volatile uint64_t*>(Direct + HoleOffset) = LateWord;
+		renderer.PrepareBda(false, true);
+		const auto page = view->Lookup(Direct + HoleOffset);
+		if (page == 0) return "writing to a direct-file hole after BackingEpoch bump was not imported";
+		AddressReader reader(graphics, scheduler, sizeof(uint64_t));
+		reader.Record(scheduler, page, sizeof(uint64_t));
+		Finish(scheduler);
+		const auto words = reader.Words(sizeof(uint64_t));
+		if (std::memcmp(words.data(), &LateWord, sizeof(LateWord)) != 0) {
+			return "imported direct-file hole word did not match the guest write";
+		}
+		return nullptr;
+	};
+	const auto* failure = verify();
+	renderer.UnmapMemory(Direct, Bytes);
+	Finish(scheduler);
+	if (sceKernelMunmap(Direct, Bytes) != 0 && failure == nullptr) {
+		failure = "could not unmap direct memory for the direct-hole epoch fixture";
+	}
+	if (sceKernelReleaseDirectMemory(physical, Bytes) != 0 && failure == nullptr) {
+		failure = "could not release direct memory for the direct-hole epoch fixture";
+	}
+	return failure;
+#endif
+}
+
 void SetHeapBudgetCap(const char* mib) {
 #ifdef _WIN32
 	_putenv_s("KYTY_HOST_IMPORT_BUDGET_MB", mib == nullptr ? "" : mib);
@@ -3165,6 +3250,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 	}
 	if (refreshable_holes_only) {
 		const auto* failure = CheckRefreshableHolesFastPath(graphics, address);
+		if (failure == nullptr) failure = CheckDirectHoleSurvivesBackingEpoch(graphics);
 #ifdef _WIN32
 		if (failure == nullptr && (segmented || sparse_mode == "observe")) {
 			failure = CheckWindowsSparseDirectImport(graphics, segmented);
