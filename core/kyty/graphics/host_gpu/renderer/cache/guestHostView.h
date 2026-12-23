@@ -146,6 +146,7 @@ private:
 		uint64_t blocks        = UINT64_MAX;
 		uint64_t direct_blocks = UINT64_MAX;
 		uint64_t epoch         = UINT64_MAX;
+		uint64_t id            = 0;
 		bool deferred         = false;
 	};
 
@@ -263,6 +264,7 @@ private:
 	uint64_t              m_refused       = 0;
 	HoleChecks            m_hole_checks;
 	uint64_t              m_holes_version = 0;
+	uint64_t              m_next_hole_id  = 1;
 	struct QuietRefresh {
 		uint64_t begin   = 0;
 		uint64_t end     = 0;
@@ -279,15 +281,15 @@ private:
 		uint64_t blocks        = UINT64_MAX;
 		uint64_t direct_blocks = UINT64_MAX;
 		uint64_t epoch         = UINT64_MAX;
+		uint64_t id            = 0;
 		bool     in_guest      = false;
 		bool     in_direct     = false;
 		bool     skip_share    = false;
+		bool     share_known   = false;
 	};
 	std::mutex                                 m_refresh_mutex;
 	std::vector<CachedHole>                    m_cached_holes;
 	std::vector<CachedHole>                    m_cached_holes_prev;
-	uint64_t                                   m_holes_external_version   = 0;
-	uint64_t                                   m_cached_external_version  = UINT64_MAX;
 	uint64_t                                   m_cached_holes_version     = UINT64_MAX;
 	uint64_t                                   m_cached_shareable_version = UINT64_MAX;
 	uint64_t                                   m_cached_begin             = 0;

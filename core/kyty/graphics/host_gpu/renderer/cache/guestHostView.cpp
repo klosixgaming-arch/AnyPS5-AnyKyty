@@ -265,7 +265,7 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 		if (run.guest >= run.end) continue;
 		auto guest = run.guest;
 		Hole hole {.end = run.end, .host = run.host, .blocks = guest_blocks, .direct_blocks = direct_blocks, .epoch = epoch,
-		           .deferred = run.deferred};
+		           .id = m_next_hole_id++, .deferred = run.deferred};
 		auto next  = m_holes.lower_bound(guest);
 		if (next != m_holes.end() && next->first == guest) next = m_holes.erase(next);
 		if (next != m_holes.begin()) {
@@ -313,6 +313,7 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end, bool update_fl
 			                                .blocks        = hole.blocks,
 			                                .direct_blocks = hole.direct_blocks,
 			                                .epoch         = hole.epoch,
+			                                .id            = m_next_hole_id++,
 			                                .deferred      = hole.deferred});
 		}
 		if (hole.end > end) {
@@ -321,6 +322,7 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end, bool update_fl
 			                              .blocks        = hole.blocks,
 			                              .direct_blocks = hole.direct_blocks,
 			                              .epoch         = hole.epoch,
+			                              .id            = m_next_hole_id++,
 			                              .deferred      = hole.deferred});
 		}
 		at = m_holes.erase(at);
@@ -911,7 +913,6 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 	}
 	if (made.empty() && holes.empty()) return;
 	std::lock_guard lock(m_mutex);
-	m_holes_external_version++;
 	KeepHolesLocked(holes, UINT64_MAX, UINT64_MAX, UINT64_MAX);
 	if (made.empty()) return;
 	for (const auto& item: made) m_arrival_ranges.Add(item.guest, item.bytes);
@@ -978,9 +979,11 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 			holes_version_before = m_holes_version;
 			m_hole_checks.checked += m_refresh_stale_idx.size();
 		} else {
+			const auto share_ver_snapshot = m_shareable_version.load(std::memory_order_acquire);
 			const bool can_carry =
-			    counted && m_cached_external_version == m_holes_external_version &&
+			    counted && !m_cached_holes.empty() &&
 			    m_cached_view == view && m_cached_guest_bytes == guest_bytes && m_cached_view_bytes == view_bytes;
+			const bool carry_share = can_carry && m_cached_shareable_version == share_ver_snapshot;
 			m_cached_holes_prev.clear();
 			if (can_carry) {
 				m_cached_holes_prev.swap(m_cached_holes);
@@ -1008,19 +1011,27 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 					                          .host          = at->second.host,
 					                          .blocks        = at->second.blocks,
 					                          .direct_blocks = at->second.direct_blocks,
-					                          .epoch         = at->second.epoch});
+					                          .epoch         = at->second.epoch,
+					                          .id            = at->second.id});
 					continue;
 				}
-				uint64_t h_blocks = at->second.blocks;
-				uint64_t h_direct = at->second.direct_blocks;
-				uint64_t h_epoch  = at->second.epoch;
+				uint64_t h_blocks      = at->second.blocks;
+				uint64_t h_direct      = at->second.direct_blocks;
+				uint64_t h_epoch       = at->second.epoch;
+				bool     h_skip_share  = false;
+				bool     h_share_known = false;
 				if (can_carry) {
 					while (prev_it != m_cached_holes_prev.end() && prev_it->guest < at->first) ++prev_it;
-					if (prev_it != m_cached_holes_prev.end() && prev_it->guest == at->first &&
-					    prev_it->end == at->second.end && prev_it->host == at->second.host) {
+					if (prev_it != m_cached_holes_prev.end() && prev_it->id == at->second.id &&
+					    prev_it->guest == at->first && prev_it->end == at->second.end &&
+					    prev_it->host == at->second.host) {
 						h_blocks = prev_it->blocks;
 						h_direct = prev_it->direct_blocks;
 						h_epoch  = prev_it->epoch;
+						if (carry_share) {
+							h_skip_share  = prev_it->skip_share;
+							h_share_known = prev_it->share_known;
+						}
 					}
 				}
 				const bool in_range = at->second.host >= view &&
@@ -1036,18 +1047,21 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 				                          .blocks        = h_blocks,
 				                          .direct_blocks = h_direct,
 				                          .epoch         = h_epoch,
+				                          .id            = at->second.id,
 				                          .in_guest      = in_guest,
 				                          .in_direct     = in_direct,
-				                          .skip_share    = false});
+				                          .skip_share    = h_skip_share,
+				                          .share_known   = h_share_known});
 			}
 			for (const auto& [from, to]: m_refresh_deferred) DropHolesLocked(from, to, false);
 			if (!m_refresh_deferred.empty()) UpdateHoleFlagsLocked();
 			holes_version_before = m_holes_version;
 			if (counted) {
 				std::ranges::sort(m_cached_holes, {}, [](const CachedHole& h) { return h.host; });
-				m_cached_holes_version     = m_holes_version;
-				m_cached_external_version  = m_holes_external_version;
-				m_cached_shareable_version = UINT64_MAX;
+				m_cached_holes_version = m_holes_version;
+				if (!carry_share) {
+					m_cached_shareable_version = UINT64_MAX;
+				}
 				m_cached_begin             = vaddr;
 				m_cached_end               = end;
 				m_cached_view              = view;
@@ -1084,22 +1098,57 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 	if (counted && cache_usable && !WindowsViewImports() && UsingSharedHostImports()) {
 		const auto cur_share_ver = m_shareable_version.load(std::memory_order_acquire);
 		if (m_cached_shareable_version != cur_share_ver) {
+			for (auto& hole: m_cached_holes) hole.share_known = false;
+		}
+		std::size_t unknown = 0;
+		for (const auto idx: m_refresh_stale_idx) {
+			if (!m_cached_holes[idx].share_known) ++unknown;
+		}
+		if (unknown > 0) {
 			std::lock_guard lock(m_hosted_mutex);
 			const auto      locked_ver = m_shareable_version.load(std::memory_order_relaxed);
-			auto            it         = m_shareable.begin();
-			for (auto& hole: m_cached_holes) {
-				const auto* host     = hole.host;
-				const auto  hole_end = host + (hole.end - hole.guest);
-				while (it != m_shareable.end() && it->first <= host) ++it;
-				bool overlaps = false;
-				if (it != m_shareable.begin()) {
-					const auto& prev_alloc = m_hosted.at(std::prev(it)->second).allocation;
-					overlaps               = host < prev_alloc.host + prev_alloc.bytes;
-				}
-				if (!overlaps && it != m_shareable.end()) overlaps = it->first < hole_end;
-				hole.skip_share = !overlaps;
+			if (locked_ver != m_cached_shareable_version) {
+				for (auto& hole: m_cached_holes) hole.share_known = false;
+				m_cached_shareable_version = locked_ver;
+				unknown                    = m_refresh_stale_idx.size();
 			}
-			m_cached_shareable_version = locked_ver;
+			VkDeviceMemory cached_mem = {};
+			const uint8_t* cached_end = nullptr;
+			const auto     overlaps_at = [&](std::map<const uint8_t*, VkDeviceMemory>::iterator it,
+			                                 const uint8_t* host, const uint8_t* hole_end) {
+				if (it != m_shareable.begin()) {
+					const auto prev_mem = std::prev(it)->second;
+					if (prev_mem != cached_mem) {
+						const auto& prev_alloc = m_hosted.at(prev_mem).allocation;
+						cached_mem             = prev_mem;
+						cached_end             = prev_alloc.host + prev_alloc.bytes;
+					}
+					if (host < cached_end) return true;
+				}
+				return it != m_shareable.end() && it->first < hole_end;
+			};
+			if (unknown * 16 < m_shareable.size()) {
+				for (const auto idx: m_refresh_stale_idx) {
+					auto& hole = m_cached_holes[idx];
+					if (hole.share_known) continue;
+					const auto* host     = hole.host;
+					const auto* hole_end = host + (hole.end - hole.guest);
+					const auto  it       = m_shareable.upper_bound(host);
+					hole.skip_share      = !overlaps_at(it, host, hole_end);
+					hole.share_known     = true;
+				}
+			} else {
+				auto it = m_shareable.begin();
+				for (const auto idx: m_refresh_stale_idx) {
+					auto& hole = m_cached_holes[idx];
+					if (hole.share_known) continue;
+					const auto* host     = hole.host;
+					const auto* hole_end = host + (hole.end - hole.guest);
+					while (it != m_shareable.end() && it->first <= host) ++it;
+					hole.skip_share  = !overlaps_at(it, host, hole_end);
+					hole.share_known = true;
+				}
+			}
 		}
 	}
 	LibKernel::Memory::PopulatedRunsCursor cursor_cache;
@@ -1229,7 +1278,6 @@ void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
 	}
 	{
 		std::lock_guard lock(m_mutex);
-		m_holes_external_version++;
 		for (const auto& [guest, hole]: claimed) DropHolesLocked(guest, hole.end, false);
 		KeepHolesLocked(holes, UINT64_MAX, UINT64_MAX, UINT64_MAX);
 		if (!made.empty()) {
@@ -1423,7 +1471,6 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	std::vector<Imported> doomed;
 	{
 		std::lock_guard lock(m_mutex);
-		m_holes_external_version++;
 		DropHolesLocked(begin, end);
 	}
 	{
