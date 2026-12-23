@@ -3149,6 +3149,57 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 		      "dcc stencil alias: parent depth ContentChanged invalidates stamp");
 	}
 
+	{
+		const auto           data_a = right + 0xc0000u;
+		const auto           meta_a = right + 0xd0000u;
+		const auto           data_b = right + 0xe0000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(meta_a, codes.data(), codes.size());
+		buffers.InvalidateMemory(meta_a, codes.size());
+		auto dcc_a = HeapTexture(data_a);
+		dcc_a.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(dcc_a, meta_a);
+		auto alias_a      = HeapTexture(data_a);
+		alias_a.dwords[2] = 7u | (7u << 14u);
+		alias_a.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		IR::ImageResource root;
+		root.dimension           = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto alias_res           = root;
+		alias_res.resource_class = IR::ImageResourceClass::Sampled;
+		alias_res.numeric_class  = Prospero::TextureNumericClass::Float;
+		alias_res.read           = true;
+		const auto alias_bind    = executor.ResolveTexture(alias_res, alias_a);
+		if (!alias_bind.image_id) {
+			Check(false, "dcc dormant skip: alias registers");
+			finish(layout.value);
+			return;
+		}
+		auto                             plain_b = HeapTexture(data_b);
+		std::vector<IR::DescriptorValue> values_a {dcc_a};
+		std::vector<IR::DescriptorValue> values_b {plain_b};
+		const auto                       dispatch_list = [&](std::vector<IR::DescriptorValue>& vals) {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &vals, .root = &root, .values = vals}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch_list(values_a), "dcc dormant skip: admit list A");
+		Check(dispatch_list(values_a), "dcc dormant skip: stamp list A");
+		textures.GetImage(alias_bind.image_id).ContentChanged();
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch_list(values_b), "dcc dormant skip: dispatch unrelated list B");
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc dormant skip: dormant aliased DCC entry is skipped during unrelated dispatch");
+		Check(dispatch_list(values_a), "dcc dormant skip: dispatch list A again after alias change");
+		Check(ImageHeapTestAccess::DccChecks(heap) > checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) > resolves_before,
+		      "dcc dormant skip: aliased DCC entry is re-checked and resolved when list A becomes active");
+	}
+
 	finish(layout.value);
 }
 

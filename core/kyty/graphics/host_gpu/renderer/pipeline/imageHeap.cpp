@@ -3570,13 +3570,40 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		};
 	};
 	ActiveEpochs loop_epochs {};
-	if (!m_dcc_active.empty()) loop_epochs = read_active_epochs();
+	bool         have_loop_epochs  = false;
+	const bool   have_active_views = !m_active.empty();
+	const bool   have_active_lists = !m_active_lists.empty();
 	std::erase_if(m_dcc_active, [&](DccEntry& entry) {
 		const auto& element = m_elements[entry.last.index];
-		if (element.generation == entry.last.generation && element.state == State::Live && !element.freed &&
-		    DccStampHolds(entry, &epoch_cache)) {
+		if (element.generation != entry.last.generation || element.state != State::Live || element.freed) {
+			return true;
+		}
+		if (!m_verify_discovery && !element.evicting) {
+			bool needed = false;
+			if (have_active_views && element.table) {
+				needed = element.table_profiles.empty() ||
+				         std::ranges::any_of(m_active, [&](const View* view) {
+					         return std::ranges::find(element.table_profiles, view->shape.profile) !=
+					                element.table_profiles.end();
+				         });
+			}
+			if (!needed && have_active_lists) {
+				for (const auto& use: m_uses[entry.last.index]) {
+					if (use.list->draw == m_draw) {
+						needed = true;
+						break;
+					}
+				}
+			}
+			if (!needed) return false;
+		}
+		if (DccStampHolds(entry, &epoch_cache)) {
 			++m_rebind_stats.dcc_active_skips;
 			return false;
+		}
+		if (!have_loop_epochs) {
+			loop_epochs      = read_active_epochs();
+			have_loop_epochs = true;
 		}
 		++m_rebind_stats.dcc_active_checks;
 		++cost.dcc;
