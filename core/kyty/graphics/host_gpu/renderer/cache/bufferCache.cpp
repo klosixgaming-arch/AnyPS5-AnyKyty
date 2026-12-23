@@ -416,21 +416,43 @@ void BufferCache::ApplyPendingReplayedWrites() {
 	}
 }
 
+uint64_t BufferCache::MeasureDownloadBytes(uint64_t vaddr, uint64_t size) {
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	m_memory_tracker.ForEachDownloadRange<false>(
+	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept { ranges.emplace_back(address, bytes); });
+	if (ranges.empty()) {
+		return 0;
+	}
+	uint64_t        total_size = 0;
+	std::lock_guard readback_lock(m_readback_state_mutex);
+	for (const auto& [address, bytes]: ranges) {
+		m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
+			while (start < end) {
+				const auto chunk = m_guest_mirror->ContiguousSize(start, end - start);
+				EXIT_IF(chunk == 0);
+				total_size += Common::AlignUp(chunk, 64);
+				start += chunk;
+			}
+		});
+	}
+	return total_size;
+}
+
 template <bool async>
 bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace,
-                                 const InFlightReadback* reserve_inflight) {
+                                 InFlightReadback* reserve_inflight) {
 	KYTY_FRAME_STAGE(Readback);
 	ApplyPendingReplayedWrites();
 	const auto&                 buffer = *m_storage;
 	std::vector<vk::BufferCopy> copies;
-	uint64_t                    total_size     = 0;
-	CollectDownloadCopies(vaddr, size, copies, total_size, reserve_inflight);
-	if (copies.empty()) {
-		return false;
-	}
-	CheckMirrorCopies(copies);
-
+	uint64_t                    total_size = 0;
+	StreamBuffer::Download      download {};
 	if constexpr (!async) {
+		CollectDownloadCopies(vaddr, size, copies, total_size, reserve_inflight);
+		if (copies.empty()) {
+			return false;
+		}
+		CheckMirrorCopies(copies);
 		if (DownloadOnReadbackQueue(copies, total_size)) {
 			if (trace) {
 				AccumulateReadbackCopies(trace->copy_bytes, trace->address, trace->size,
@@ -439,8 +461,38 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 			}
 			return true;
 		}
+		download = m_download_buffer.MapDownload(total_size, 64);
+	} else {
+		const uint64_t estimated_size = MeasureDownloadBytes(vaddr, size);
+		if (estimated_size == 0) {
+			return false;
+		}
+		download = m_download_buffer.MapDownload(estimated_size, 64);
+		if (reserve_inflight != nullptr) {
+			reserve_inflight->tick = m_scheduler.CurrentTick();
+		}
+		CollectDownloadCopies(vaddr, size, copies, total_size, reserve_inflight);
+		if (copies.empty()) {
+			return false;
+		}
+		if (total_size > estimated_size) {
+			const auto prev_tick = reserve_inflight != nullptr ? reserve_inflight->tick : 0;
+			download             = m_download_buffer.MapDownload(total_size, 64);
+			const auto next_tick = m_scheduler.CurrentTick();
+			if (reserve_inflight != nullptr && next_tick != prev_tick) {
+				std::lock_guard readback_lock(m_readback_state_mutex);
+				for (auto& entry: m_inflight_readbacks) {
+					if (entry.begin == reserve_inflight->begin && entry.end == reserve_inflight->end &&
+					    entry.tick == prev_tick && entry.batch_id == reserve_inflight->batch_id) {
+						entry.tick = next_tick;
+						break;
+					}
+				}
+				reserve_inflight->tick = next_tick;
+			}
+		}
+		CheckMirrorCopies(copies);
 	}
-	auto download = m_download_buffer.MapDownload(total_size, 64);
 	for (auto& copy: copies) {
 		copy.dstOffset += download.offset;
 	}
@@ -1162,7 +1214,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 			                                                : g_readback_stats.other_false_sharing)
 			    .fetch_add(1, std::memory_order_relaxed);
 		}
-		const InFlightReadback main_inflight {pages_begin, pages_end, m_scheduler.CurrentTick(), 0, {}};
+		InFlightReadback main_inflight {pages_begin, pages_end, m_scheduler.CurrentTick(), 0, {}};
 		if (tick == 0 &&
 		    StartReadbackQueueRead(read_begin, read_size, pages_begin, pages_end, queue_read,
 		                           guest_read && !command_processor)) {
@@ -1181,6 +1233,9 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		} else if (DownloadMemory<true>(read_begin, read_size, trace.get(), &main_inflight)) {
 			if (trace) trace->path = "main_queue";
 			tick = std::max(tick, main_inflight.tick);
+		} else if (tick == 0) {
+			std::lock_guard readback_lock(m_readback_state_mutex);
+			tick = std::max(tick, InFlightReadbackTick(pages_begin, pages_end));
 		}
 		if (guest_read) {
 			NoteGuestReadPages(pages_begin, pages_end);

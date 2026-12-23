@@ -442,7 +442,8 @@ private:
 	struct InFlightReadback;
 	template <bool async>
 	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr,
-	                                  const InFlightReadback* reserve_inflight = nullptr);
+	                                  InFlightReadback* reserve_inflight = nullptr);
+	[[nodiscard]] uint64_t MeasureDownloadBytes(uint64_t vaddr, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	struct ReadAheadSpan {
 		uint64_t begin = 0;

@@ -2,6 +2,7 @@
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -935,6 +936,97 @@ const char* CheckReadViewKeepsMirrorInUse(RenderContext& renderer, uint64_t addr
 	return nullptr;
 }
 
+const char* CheckMainQueueReadbackRefreshesTickOnDownloadWrap(Libs::Graphics::GraphicContext& graphics) {
+	constexpr uint64_t MiB = 1024u * 1024u;
+	constexpr uint64_t MapBytes = 10u * MiB;
+	void* mapped = nullptr;
+	if (sceKernelMapFlexibleMemory(&mapped, MapBytes, CpuReadWrite, 0) != 0 || mapped == nullptr) {
+		return "could not map flexible memory for download-wrap readback test";
+	}
+	const auto base = reinterpret_cast<uint64_t>(mapped);
+	struct Cleanup {
+		uint64_t base;
+		uint64_t size;
+		~Cleanup() { (void)sceKernelMunmap(base, size); }
+	} cleanup {base, MapBytes};
+
+	const auto target = Common::AlignUp(base, Block);
+	constexpr uint64_t ReadBytes = 8u * MiB;
+	if (target + ReadBytes > base + MapBytes) {
+		return "aligned target exceeded mapped range";
+	}
+	std::memset(reinterpret_cast<void*>(target), 0, ReadBytes);
+
+	auto renderer = std::make_unique<RenderContext>(graphics);
+	auto producer = std::make_unique<CommandProcessor>(*renderer, 0);
+	producer->Reset();
+	renderer->InitializeGpu(nullptr);
+	auto& gpu       = renderer->GetGpu();
+	auto& scheduler = renderer->GetCommandScheduler();
+	auto& buffers   = renderer->GetBufferCache();
+	struct StopGpu {
+		RenderContext&    renderer;
+		GuestGpu&         gpu;
+		CommandScheduler& scheduler;
+		~StopGpu() {
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] {
+				if (scheduler.Active()) scheduler.Finish();
+			});
+			renderer.ShutdownGpu();
+		}
+	} stop {*renderer, gpu, scheduler};
+
+	const uint32_t expected_first = 0x51a2b3c4u;
+	const uint32_t expected_last  = 0x7e8f9a0bu;
+	uint64_t tick_before = 0;
+	gpu.SendCommandSync([&] {
+		scheduler.Begin(producer->GetCtx(), producer->GetUcfg(), producer->GetShCtx());
+		(void)renderer->MapMemory(target, ReadBytes);
+		auto& download_ring = buffers.GetUtilityBuffer(Libs::Graphics::MemoryUsage::Download);
+		const auto fill = download_ring.Size() - 4u * MiB;
+		(void)download_ring.MapDownload(fill, 64);
+		const auto [buf, offset] = buffers.ObtainRange(target, ReadBytes, true, false);
+		auto& command = scheduler.Current();
+		command.EndRendering();
+		command.Handle().fillBuffer(buf->Handle(), offset, sizeof(uint32_t), expected_first);
+		command.Handle().fillBuffer(buf->Handle(), offset + ReadBytes - sizeof(uint32_t), sizeof(uint32_t),
+		                            expected_last);
+		buffers.CommitWriteTicks();
+		tick_before = scheduler.CurrentTick();
+	});
+
+	buffers.ReadMemory(target, ReadBytes, false, true);
+
+	uint64_t tick_after = 0;
+	uint64_t submitted = 0;
+	bool has_pending_priority = false;
+	gpu.SendCommandSync([&] {
+		tick_after = scheduler.CurrentTick();
+		submitted = scheduler.SubmittedTick();
+		has_pending_priority = scheduler.HasPendingPriorityOperations();
+		renderer->UnmapMemory(target, ReadBytes);
+	});
+
+	if (tick_after <= tick_before + 1) {
+		return "download buffer wrap did not advance scheduler tick and flush the wrapped main-queue readback";
+	}
+	if (submitted < tick_before + 1) {
+		return "main-queue readback left wrapped tick unsubmitted";
+	}
+	if (has_pending_priority) {
+		return "main-queue readback left priority publish operation pending";
+	}
+	uint32_t first_word = 0;
+	uint32_t last_word = 0;
+	std::memcpy(&first_word, reinterpret_cast<const void*>(target), sizeof(first_word));
+	std::memcpy(&last_word, reinterpret_cast<const void*>(target + ReadBytes - sizeof(last_word)), sizeof(last_word));
+	if (first_word != expected_first || last_word != expected_last) {
+		return "wrapped main-queue readback did not publish GPU bytes to backing";
+	}
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1046,10 +1138,13 @@ extern "C" int RunKytyBufferCachePagesTest() {
 		return 1;
 	}
 	const auto address = reinterpret_cast<uint64_t>(guest);
-	const auto failures = CheckBufferCachePages(gpu.graphics, BlockAt(address, 0));
+	int failures = CheckBufferCachePages(gpu.graphics, BlockAt(address, 0));
 	if (sceKernelMunmap(address, Mapped) != 0) {
 		std::fputs("kyty_shim_buffer_cache_pages: FAILED: could not unmap guest backing\n", stderr);
 		return 1;
+	}
+	if (failures == 0) {
+		failures += Report(CheckMainQueueReadbackRefreshesTickOnDownloadWrap(gpu.graphics));
 	}
 	if (failures != 0) {
 		return 1;
