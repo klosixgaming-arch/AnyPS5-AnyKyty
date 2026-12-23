@@ -348,7 +348,7 @@ uint64_t GuestHostView::Share(uint8_t* host, uint64_t guest, uint64_t bytes, Imp
 	std::lock_guard lock(m_hosted_mutex);
 	const auto      next = m_shareable.upper_bound(host);
 	if (next != m_shareable.begin()) {
-		auto&       hosted     = m_hosted.at(std::prev(next)->second);
+		auto&       hosted     = m_hosted.at(std::prev(next)->second.memory);
 		const auto& allocation = hosted.allocation;
 		if (host < allocation.host + allocation.bytes) {
 			const auto offset = static_cast<uint64_t>(host - allocation.host);
@@ -372,7 +372,7 @@ void GuestHostView::Seal(const Imported& import) {
 	const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
 	if (found == m_hosted.end()) return;
 	const auto at = m_shareable.find(found->second.allocation.host);
-	if (at != m_shareable.end() && at->second == found->first) m_shareable.erase(at);
+	if (at != m_shareable.end() && at->second.memory == found->first) m_shareable.erase(at);
 }
 
 bool GuestHostView::Unshare(Imported& import) {
@@ -556,7 +556,8 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 		if (!import.memory && ImportPiece(host, guest, piece, backing, import, audit) && shared) {
 			std::lock_guard lock(m_hosted_mutex);
 			m_hosted[static_cast<VkDeviceMemory>(import.memory)] = {.allocation = import, .users = 1};
-			m_shareable[import.host] = static_cast<VkDeviceMemory>(import.memory);
+			m_shareable[import.host] = {.memory = static_cast<VkDeviceMemory>(import.memory),
+			                            .end    = import.host + import.bytes};
 		}
 		if (import.memory) made.push_back(import);
 		host += piece;

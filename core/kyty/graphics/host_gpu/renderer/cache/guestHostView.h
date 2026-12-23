@@ -136,6 +136,39 @@ public:
 		});
 	}
 
+	template <typename Func>
+	void ForEachUnheldGapInRanges(const RangeSet& mapped, uint64_t vaddr, uint64_t size, Func&& func) const {
+		if (size == 0 || UINT64_MAX - vaddr < size) return;
+		std::vector<std::pair<uint64_t, uint64_t>> unheld;
+		{
+			std::lock_guard lock(m_mutex);
+			auto            hole_it = m_holes.end();
+			bool            started = false;
+			mapped.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
+				if (begin >= end) return;
+				ForEachGap(begin, end - begin, [&](uint64_t from, uint64_t to) {
+					if (from >= to) return;
+					if (!started || (hole_it != m_holes.end() && hole_it->first > from)) {
+						hole_it = m_holes.upper_bound(from);
+						if (hole_it != m_holes.begin() && std::prev(hole_it)->second.end > from) --hole_it;
+						started = true;
+					} else {
+						while (hole_it != m_holes.end() && hole_it->second.end <= from) ++hole_it;
+					}
+					auto at = from;
+					for (; hole_it != m_holes.end() && hole_it->first < to; ++hole_it) {
+						if (hole_it->second.deferred) continue;
+						if (at < hole_it->first) unheld.emplace_back(at, hole_it->first);
+						at = std::max(at, hole_it->second.end);
+						if (at >= to) break;
+					}
+					if (at < to) unheld.emplace_back(at, to);
+				});
+			});
+		}
+		for (const auto& [from, to]: unheld) func(from, to);
+	}
+
 private:
 	struct Hole {
 		uint64_t end    = 0;
@@ -294,9 +327,13 @@ private:
 	ImportAudit   m_populated_import_audit;
 	ImportAudit   m_unchecked_import_audit;
 	std::atomic<int64_t>   m_next_import_audit_ms {};
+	struct ShareEntry {
+		VkDeviceMemory memory = {};
+		const uint8_t* end    = nullptr;
+	};
 	std::mutex                            m_hosted_mutex;
 	std::map<VkDeviceMemory, Hosted>      m_hosted;
-	std::map<const uint8_t*, VkDeviceMemory> m_shareable;
+	std::map<const uint8_t*, ShareEntry>  m_shareable;
 };
 
 }
