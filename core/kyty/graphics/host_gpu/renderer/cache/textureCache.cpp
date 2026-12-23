@@ -2908,15 +2908,17 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			m_surface_metas.erase(meta);
 			erased = true;
 		}
-		const bool meta_changed =
-		    !CoversColorMetadataSurface(image.info, image.color_metadata_base, desc.info);
+		const bool allow_extra  = !IsPromotedR8(image.info);
+		const bool meta_changed = !(CoversColorMetadataSurface(image.info, image.color_metadata_base, desc.info) ||
+		                            (allow_extra && image.CoversExtraColorMetadata(desc.info)));
 		if (erased || meta_changed) {
 			if (meta_changed) {
-				const auto& existing = image.info.metadata;
-				const auto  mapped   = MapColorMetadataSubresource(image.info, desc.info);
-				const bool  merge_color_meta =
-				    mapped.has_value() && image.color_metadata_base.has_value() &&
-				    *image.color_metadata_base == mapped->canonical_base &&
+				const auto existing = image.info.metadata;
+				const auto old_base = image.color_metadata_base;
+				const auto mapped   = MapColorMetadataSubresource(image.info, desc.info);
+				const bool merge_color_meta =
+				    mapped.has_value() && old_base.has_value() &&
+				    *old_base == mapped->canonical_base &&
 				    existing.kind == desc.info.metadata.kind &&
 				    existing.compression == desc.info.metadata.compression &&
 				    existing.range.Valid() && desc.info.metadata.range.Valid() &&
@@ -2932,9 +2934,40 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					image.info.metadata       = desc.info.metadata;
 					image.info.metadata.range = {begin, end - begin};
 				} else {
+					const bool same_surface_class =
+					    allow_extra && existing.kind == desc.info.metadata.kind &&
+					    existing.compression == desc.info.metadata.compression &&
+					    existing.range.Valid() && !existing.range.Empty();
+					if (same_surface_class) {
+						if (old_base.has_value()) {
+							image.RecordExtraColorMetadata({.kind           = existing.kind,
+							                                .compression    = existing.compression,
+							                                .range          = existing.range,
+							                                .canonical_base = old_base});
+						} else {
+							image.RecordExtraColorMetadata({.kind           = existing.kind,
+							                                .compression    = existing.compression,
+							                                .range          = existing.range,
+							                                .exact_view     = true,
+							                                .view_data      = image.info.data,
+							                                .view_extent    = image.info.extent,
+							                                .view_resources = image.info.resources});
+						}
+					} else {
+						image.ClearExtraColorMetadata();
+					}
 					image.info.metadata       = desc.info.metadata;
 					image.color_metadata_base = mapped ? std::optional<uint64_t> {mapped->canonical_base}
 					                                   : std::nullopt;
+					if (allow_extra && !mapped.has_value()) {
+						image.RecordExtraColorMetadata({.kind           = desc.info.metadata.kind,
+						                                .compression    = desc.info.metadata.compression,
+						                                .range          = desc.info.metadata.range,
+						                                .exact_view     = true,
+						                                .view_data      = desc.info.data,
+						                                .view_extent    = desc.info.extent,
+						                                .view_resources = desc.info.resources});
+					}
 				}
 				image.ContentChanged();
 			}
@@ -3371,7 +3404,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 			lock_fail = ColorClearFailReason::KeyMiss;
 		} else if (expected_serial != nullptr &&
 		           (image->serial != *expected_serial ||
-		            !CoversColorMetadataSurface(image->info, image->color_metadata_base, desc.info) ||
+		            !image->CoversColorMetadata(desc.info) ||
 		            m_surface_metas.contains(desc.info.metadata.range.address))) {
 			lock_fail = ColorClearFailReason::MetaMismatch;
 		} else {
@@ -3909,6 +3942,7 @@ ImageId TextureCache::UnparkImage(const ImageInfo& info) {
 		m_parked_images.erase(it);
 		image.info    = info;
 		image.binding = {};
+		image.ClearExtraColorMetadata();
 		RegisterImage(id);
 		StencilPlanesChanged(image);
 		WriteBackStencilCopies(id);
@@ -4826,6 +4860,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 	if (metadata_changed) {
 		image.info.metadata = desc.info.metadata;
 		image.color_metadata_base.reset();
+		image.ClearExtraColorMetadata();
 		if (const auto mapped = MapColorMetadataSubresource(image.info, desc.info)) {
 			image.color_metadata_base = mapped->canonical_base;
 		}
