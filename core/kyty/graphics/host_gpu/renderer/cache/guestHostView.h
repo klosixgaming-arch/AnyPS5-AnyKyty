@@ -200,8 +200,8 @@ private:
 	                                   LibKernel::Memory::PopulatedRunsCursor* cursor_cache = nullptr);
 	void               ReportImportAudit(bool final = false);
 	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
-	                                   uint64_t epoch);
-	void               DropHolesLocked(uint64_t begin, uint64_t end);
+	                                   uint64_t epoch, bool external = true);
+	void               DropHolesLocked(uint64_t begin, uint64_t end, bool external = true);
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
 	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit);
 	[[nodiscard]] bool FitsHeap(uint32_t type, uint64_t bytes);
@@ -258,7 +258,34 @@ private:
 		uint64_t epoch   = UINT64_MAX;
 		uint64_t version = UINT64_MAX;
 	};
-	QuietRefresh          m_quiet;
+	struct CachedHole {
+		uint64_t guest         = 0;
+		uint64_t end           = 0;
+		uint8_t* host          = nullptr;
+		uint64_t blocks        = UINT64_MAX;
+		uint64_t direct_blocks = UINT64_MAX;
+		uint64_t epoch         = UINT64_MAX;
+		bool     in_guest      = true;
+		bool     in_direct     = true;
+	};
+	QuietRefresh                               m_quiet;
+	std::mutex                                 m_refresh_mutex;
+	uint64_t                                   m_holes_external_version   = 0;
+	std::vector<CachedHole>                    m_cached_holes;
+	std::vector<CachedHole>                    m_cached_holes_prev;
+	uint64_t                                   m_cached_holes_version     = UINT64_MAX;
+	uint64_t                                   m_cached_external_version  = UINT64_MAX;
+	uint64_t                                   m_cached_begin             = 0;
+	uint64_t                                   m_cached_end               = 0;
+	const uint8_t*                             m_cached_view              = nullptr;
+	uint64_t                                   m_cached_guest_bytes       = 0;
+	uint64_t                                   m_cached_view_bytes        = 0;
+	std::vector<std::size_t>                   m_refresh_stale_idx;
+	std::vector<std::pair<uint64_t, uint64_t>> m_refresh_deferred;
+	std::vector<Imported>                      m_refresh_made;
+	std::vector<HoleRun>                       m_refresh_holes;
+	std::vector<std::pair<uint64_t, uint64_t>> m_refresh_written;
+	std::vector<std::pair<uint64_t, Hole>>     m_refresh_unchanged;
 	bool                  m_refusal_logged = false;
 	uint64_t              m_heap_budget_cap = UINT64_MAX;
 	std::atomic<bool>     m_heap_full_logged {false};
