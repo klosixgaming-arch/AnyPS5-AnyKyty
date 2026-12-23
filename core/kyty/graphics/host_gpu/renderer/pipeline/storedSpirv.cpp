@@ -14,7 +14,9 @@
 #include <unistd.h>
 #endif
 
-#include <unordered_map>
+#include <algorithm>
+#include <array>
+#include <memory>
 
 namespace Libs::Graphics {
 
@@ -48,28 +50,31 @@ bool ForEachInstruction(std::span<const uint32_t> code, Visit&& visit) {
 }
 
 std::vector<uint32_t> FragmentStageSpirv(std::span<const uint32_t> code) {
-	bool fragment = false;
+	bool                fragment = false;
+	std::vector<size_t> decorate_offsets;
 	if (!ForEachInstruction(code, [&](size_t at, uint32_t opcode, uint32_t count) {
-		    fragment |= opcode == OpEntryPoint && count > 1 && code[at + 1] == ExecutionFragment;
+		    if (opcode == OpEntryPoint && count > 1 && code[at + 1] == ExecutionFragment) {
+			    fragment = true;
+		    } else if (opcode == OpDecorate && count == 4 && code[at + 2] == DecorationSet &&
+		               code[at + 3] == PreRasterizationDescriptorSet) {
+			    decorate_offsets.push_back(at + 3);
+		    }
 	    }) ||
 	    !fragment) {
 		return {};
 	}
 	std::vector<uint32_t> moved(code.begin(), code.end());
-	(void)ForEachInstruction(code, [&](size_t at, uint32_t opcode, uint32_t count) {
-		if (opcode == OpDecorate && count == 4 && code[at + 2] == DecorationSet &&
-		    code[at + 3] == PreRasterizationDescriptorSet) {
-			moved[at + 3] = FragmentDescriptorSet;
-		}
-	});
+	for (const size_t offset: decorate_offsets) {
+		moved[offset] = FragmentDescriptorSet;
+	}
 	return moved;
 }
 
-std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uint32_t> code) {
-	if (code.size() < SpirvHeaderWords || code[0] != SpirvMagic) return {};
-	const uint32_t bound = code[3];
-	if (bound == 0 || bound > (1u << 24u)) return {};
+namespace {
 
+constexpr uint32_t CachedBoundLimit = 131072u;
+
+struct ActiveMaskScratch {
 	struct BinaryOperands {
 		uint32_t first  = 0;
 		uint32_t second = 0;
@@ -79,12 +84,80 @@ std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uin
 		uint32_t on_true   = 0;
 	};
 
-	uint32_t                   u32_type = 0;
-	std::vector<uint8_t>       is_zero(bound, 0);
-	std::vector<uint32_t>      nonzero_of(bound, 0);
-	std::vector<SelectInfo>    select_def(bound);
-	std::vector<BinaryOperands> and_def(bound);
-	std::unordered_map<size_t, uint32_t> matches;
+	std::vector<uint32_t>                    nonzero_of;
+	std::vector<uint32_t>                    nonzero_gen;
+	std::vector<SelectInfo>                  select_def;
+	std::vector<uint32_t>                    select_gen;
+	std::vector<BinaryOperands>              and_def;
+	std::vector<uint32_t>                    and_gen;
+	std::vector<std::pair<size_t, uint32_t>> matches;
+	uint32_t                                 gen = 0;
+
+	void Prepare(uint32_t bound) {
+		matches.clear();
+		if (nonzero_of.size() < bound) {
+			nonzero_of.resize(bound);
+			nonzero_gen.resize(bound, 0u);
+			select_def.resize(bound);
+			select_gen.resize(bound, 0u);
+			and_def.resize(bound);
+			and_gen.resize(bound, 0u);
+		}
+		if (++gen == 0u) {
+			std::fill(nonzero_gen.begin(), nonzero_gen.end(), 0u);
+			std::fill(select_gen.begin(), select_gen.end(), 0u);
+			std::fill(and_gen.begin(), and_gen.end(), 0u);
+			gen = 1u;
+		}
+	}
+};
+
+}
+
+std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uint32_t> code) {
+	if (code.size() < SpirvHeaderWords || code[0] != SpirvMagic) return {};
+	const uint32_t bound = code[3];
+	if (bound == 0 || bound > (1u << 24u)) return {};
+
+	ActiveMaskScratch local_scratch;
+	auto&             scratch = [&]() -> ActiveMaskScratch& {
+		if (bound <= CachedBoundLimit) {
+			thread_local ActiveMaskScratch cached;
+			return cached;
+		}
+		return local_scratch;
+	}();
+	scratch.Prepare(bound);
+	const uint32_t gen         = scratch.gen;
+	auto&          nonzero_of  = scratch.nonzero_of;
+	auto&          nonzero_gen = scratch.nonzero_gen;
+	auto&          select_def  = scratch.select_def;
+	auto&          select_gen  = scratch.select_gen;
+	auto&          and_def     = scratch.and_def;
+	auto&          and_gen     = scratch.and_gen;
+	auto&          matches     = scratch.matches;
+
+	uint32_t                 u32_type = 0;
+	std::array<uint32_t, 4>  zero_ids {};
+	size_t                   zero_count = 0;
+	std::vector<uint32_t>    zero_overflow;
+	const auto is_zero_id = [&](uint32_t id) {
+		for (size_t i = 0; i < zero_count; ++i) {
+			if (zero_ids[i] == id) return true;
+		}
+		for (const uint32_t extra: zero_overflow) {
+			if (extra == id) return true;
+		}
+		return false;
+	};
+	const auto add_zero_id = [&](uint32_t id) {
+		if (is_zero_id(id)) return;
+		if (zero_count < zero_ids.size()) {
+			zero_ids[zero_count++] = id;
+		} else {
+			zero_overflow.push_back(id);
+		}
+	};
 
 	const bool valid = ForEachInstruction(code, [&](size_t at, uint32_t opcode, uint32_t count) {
 		if (opcode == OpTypeInt && count == 4 && code[at + 2] == 32 && code[at + 3] == 0) {
@@ -94,12 +167,12 @@ std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uin
 		if (u32_type == 0) return;
 		if (opcode == OpConstant && count == 4 && code[at + 1] == u32_type && code[at + 3] == 0) {
 			const uint32_t id = code[at + 2];
-			if (id < bound) is_zero[id] = 1;
+			if (id < bound) add_zero_id(id);
 			return;
 		}
 		if (opcode == OpConstantNull && count == 3 && code[at + 1] == u32_type) {
 			const uint32_t id = code[at + 2];
-			if (id < bound) is_zero[id] = 1;
+			if (id < bound) add_zero_id(id);
 			return;
 		}
 		if (opcode == OpINotEqual && count == 5) {
@@ -107,10 +180,12 @@ std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uin
 			const uint32_t a  = code[at + 3];
 			const uint32_t b  = code[at + 4];
 			if (id < bound && a < bound && b < bound) {
-				if (is_zero[a] && !is_zero[b]) {
-					nonzero_of[id] = b;
-				} else if (is_zero[b] && !is_zero[a]) {
-					nonzero_of[id] = a;
+				if (is_zero_id(a) && !is_zero_id(b)) {
+					nonzero_of[id]  = b;
+					nonzero_gen[id] = gen;
+				} else if (is_zero_id(b) && !is_zero_id(a)) {
+					nonzero_of[id]  = a;
+					nonzero_gen[id] = gen;
 				}
 			}
 			return;
@@ -119,7 +194,10 @@ std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uin
 			const uint32_t id = code[at + 2];
 			const uint32_t a  = code[at + 3];
 			const uint32_t b  = code[at + 4];
-			if (id < bound && a < bound && b < bound) and_def[id] = {a, b};
+			if (id < bound && a < bound && b < bound) {
+				and_def[id] = {a, b};
+				and_gen[id] = gen;
+			}
 			return;
 		}
 		if (opcode == OpSelect && count == 6 && code[at + 1] == u32_type) {
@@ -128,7 +206,7 @@ std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uin
 			const uint32_t obj1 = code[at + 4];
 			const uint32_t obj2 = code[at + 5];
 			if (id >= bound || cond >= bound || obj1 >= bound || obj2 >= bound) return;
-			if (obj2 != 0 && nonzero_of[cond] == obj2) {
+			if (obj2 != 0 && nonzero_gen[cond] == gen && nonzero_of[cond] == obj2 && and_gen[obj1] == gen) {
 				const auto& ab   = and_def[obj1];
 				uint32_t    mask = 0;
 				if (ab.first == obj2) {
@@ -137,34 +215,36 @@ std::vector<uint32_t> SimplifyRedundantActiveMaskSelectSpirv(std::span<const uin
 					mask = ab.first;
 				}
 				if (mask != 0 && mask < bound) {
-					if (select_def[mask].condition == cond && select_def[mask].on_true != 0) {
+					if (select_gen[mask] == gen && select_def[mask].condition == cond &&
+					    select_def[mask].on_true != 0) {
 						mask = select_def[mask].on_true;
 					}
-					matches.emplace(at, mask);
+					matches.emplace_back(at, mask);
 					and_def[id] = {obj2, mask};
+					and_gen[id] = gen;
 					return;
 				}
 			}
 			select_def[id] = {cond, obj1};
+			select_gen[id] = gen;
 		}
 	});
 	if (!valid || matches.empty()) return {};
 
 	std::vector<uint32_t> rewritten;
 	rewritten.reserve(code.size() - matches.size());
-	rewritten.insert(rewritten.end(), code.begin(), code.begin() + SpirvHeaderWords);
-	(void)ForEachInstruction(code, [&](size_t at, uint32_t, uint32_t count) {
-		if (const auto found = matches.find(at); found != matches.end()) {
-			rewritten.push_back((5u << 16u) | OpBitwiseAnd);
-			rewritten.push_back(u32_type);
-			rewritten.push_back(code[at + 2]);
-			rewritten.push_back(code[at + 5]);
-			rewritten.push_back(found->second);
-			return;
-		}
-		const auto begin = code.begin() + static_cast<std::ptrdiff_t>(at);
-		rewritten.insert(rewritten.end(), begin, begin + static_cast<std::ptrdiff_t>(count));
-	});
+	size_t copy_pos = 0;
+	for (const auto& [match_at, mask]: matches) {
+		rewritten.insert(rewritten.end(), code.begin() + static_cast<std::ptrdiff_t>(copy_pos),
+		                 code.begin() + static_cast<std::ptrdiff_t>(match_at));
+		rewritten.push_back((5u << 16u) | OpBitwiseAnd);
+		rewritten.push_back(u32_type);
+		rewritten.push_back(code[match_at + 2]);
+		rewritten.push_back(code[match_at + 5]);
+		rewritten.push_back(mask);
+		copy_pos = match_at + 6u;
+	}
+	rewritten.insert(rewritten.end(), code.begin() + static_cast<std::ptrdiff_t>(copy_pos), code.end());
 	return rewritten;
 }
 
@@ -198,12 +278,23 @@ namespace {
 
 constexpr uint64_t SpillAlignment = 4096;
 
+struct ZstdDCtxDeleter {
+	void operator()(ZSTD_DCtx* ctx) const noexcept { ZSTD_freeDCtx(ctx); }
+};
+
+struct ZstdCCtxDeleter {
+	void operator()(ZSTD_CCtx* ctx) const noexcept { ZSTD_freeCCtx(ctx); }
+};
+
 bool DecodeSpilled(std::span<const uint8_t> frame, uint64_t checksum, bool, std::vector<uint32_t>& spirv) {
 	if (XXH3_64bits(frame.data(), frame.size()) != checksum) return false;
 	const auto size = ZSTD_getFrameContentSize(frame.data(), frame.size());
 	if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size % sizeof(uint32_t) != 0) return false;
 	spirv.resize(size / sizeof(uint32_t));
-	const auto written = ZSTD_decompress(spirv.data(), size, frame.data(), frame.size());
+	thread_local std::unique_ptr<ZSTD_DCtx, ZstdDCtxDeleter> dctx(ZSTD_createDCtx());
+	const auto written = dctx != nullptr
+	                         ? ZSTD_decompressDCtx(dctx.get(), spirv.data(), size, frame.data(), frame.size())
+	                         : ZSTD_decompress(spirv.data(), size, frame.data(), frame.size());
 	return !ZSTD_isError(written) && written == size;
 }
 
@@ -223,7 +314,11 @@ SpirvSpill::~SpirvSpill() {
 std::shared_ptr<StoredSpirv> SpirvSpill::Keep(std::span<const uint32_t> spirv, bool split) {
 	if (spirv.empty()) return nullptr;
 	std::vector<uint8_t> frame(ZSTD_compressBound(spirv.size_bytes()));
-	const auto size = ZSTD_compress(frame.data(), frame.size(), spirv.data(), spirv.size_bytes(), 1);
+	thread_local std::unique_ptr<ZSTD_CCtx, ZstdCCtxDeleter> cctx(ZSTD_createCCtx());
+	const auto size =
+	    cctx != nullptr
+	        ? ZSTD_compressCCtx(cctx.get(), frame.data(), frame.size(), spirv.data(), spirv.size_bytes(), 1)
+	        : ZSTD_compress(frame.data(), frame.size(), spirv.data(), spirv.size_bytes(), 1);
 	if (ZSTD_isError(size) || size > UINT32_MAX) return nullptr;
 	const auto reserved = (size + SpillAlignment - 1) / SpillAlignment * SpillAlignment;
 	const auto offset   = m_end.fetch_add(reserved, std::memory_order_relaxed);
