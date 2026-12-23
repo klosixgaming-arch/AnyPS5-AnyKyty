@@ -201,6 +201,7 @@ private:
 		uint64_t content   = 0;
 		uint64_t uploads   = 0;
 		bool     is_target = false;
+		bool     is_depth  = false;
 	};
 
 	struct DccStamp {
@@ -212,13 +213,15 @@ private:
 		uint64_t                                    metas                 = 0;
 		uint64_t                                    hot                   = 0;
 		uint64_t                                    cpu                   = 0;
-		uint64_t                                    page_cpu              = 0;
+		uint64_t                                    chunk_cpu             = 0;
 		uint64_t                                    global_cpu            = 0;
 		uint64_t                                    gc                    = 0;
 		uint64_t                                    image_epoch           = 0;
 		uint64_t                                    mapping_epoch         = 0;
 		uint64_t                                    backing_epoch         = 0;
 		uint64_t                                    color_metadata_base   = 0;
+		uint64_t                                    watched_min           = 0;
+		uint64_t                                    watched_max           = 0;
 		uint32_t                                    frame                 = 0;
 		GuestRange                                  image_data {};
 		ImageMetadataInfo                           image_meta {};
@@ -228,9 +231,11 @@ private:
 		uint8_t                                     alias_count             = 0;
 		uint8_t                                     watched_count           = 0;
 		bool                                        aliased                 = false;
+		bool                                        same_backing            = false;
+		bool                                        frame_bound             = false;
 		bool                                        hot_pages               = false;
 		bool                                        has_color_metadata_base = false;
-		bool                                        has_page_cpu            = false;
+		bool                                        has_chunk_cpu           = false;
 		bool                                        settled                 = false;
 		bool                                        has_gpu                 = false;
 		bool                                        is_gpu_modified         = false;
@@ -512,7 +517,8 @@ private:
 	Discovery RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc, ImageId image,
 	                   uint64_t mappings, uint64_t backing);
 	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
-	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr);
+	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr,
+	                  bool* deferred_out = nullptr);
 	[[nodiscard]] uint64_t CpuEpochOf(const Discovery& last);
 	[[nodiscard]] bool     HasSoleBackingCached(GuestRange range, bool allow_unmapped = false);
 	DccStamp StampDcc(DccEntry& entry);

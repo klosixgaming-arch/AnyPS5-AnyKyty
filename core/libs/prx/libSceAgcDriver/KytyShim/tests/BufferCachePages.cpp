@@ -142,6 +142,31 @@ const char* CheckReadbackCopyAttribution(BufferCache& buffers, uint64_t block) {
 	return nullptr;
 }
 
+const char* CheckChunkCpuDirtyEpoch(BufferCache& buffers, uint64_t block) {
+	const auto target      = block;
+	const auto same_chunk  = block + Page;
+	const auto other_chunk = block + Block;
+	const auto region_base = target & ~(TRACKER_REGION_SIZE - 1);
+	buffers.InvalidateMemory(target, Page);
+	const auto target_before = buffers.RangeChunkCpuDirtyEpoch(target, Page);
+	const auto full_before   = buffers.RangeChunkCpuDirtyEpoch(region_base, TRACKER_REGION_SIZE);
+	if (target_before == 0 || full_before == 0) {
+		return "chunk CPU dirty epoch returned zero for a tracked region";
+	}
+	buffers.InvalidateMemory(other_chunk, Page);
+	if (buffers.RangeChunkCpuDirtyEpoch(target, Page) != target_before) {
+		return "a write to an unrelated 64 KiB chunk changed the target chunk CPU dirty epoch";
+	}
+	if (buffers.RangeChunkCpuDirtyEpoch(region_base, TRACKER_REGION_SIZE) == full_before) {
+		return "a full-region chunk CPU dirty epoch query missed a chunk write";
+	}
+	buffers.InvalidateMemory(same_chunk, Page);
+	if (buffers.RangeChunkCpuDirtyEpoch(target, Page) == target_before) {
+		return "a write to the same 64 KiB chunk did not advance the target chunk CPU dirty epoch";
+	}
+	return nullptr;
+}
+
 const char* CheckGpuPageLeftByWriteAround(BufferCache& buffers, uint64_t block) {
 	const auto page = block + 3 * Page;
 	(void)buffers.ObtainRange(page, sizeof(GameValue), true);
@@ -1312,6 +1337,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckGuestHostViewSharedSlabCoalescing(scheduler, buffers));
+	}
+	if (failures == 0) {
+		failures += Report(CheckChunkCpuDirtyEpoch(buffers, first));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

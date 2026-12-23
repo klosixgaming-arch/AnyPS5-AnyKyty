@@ -329,6 +329,9 @@ public:
 	[[nodiscard]] uint64_t RangeCpuDirtyEpoch(uint64_t vaddr, uint64_t size) const noexcept {
 		return m_memory_tracker.RangeCpuDirtyEpoch(vaddr, size);
 	}
+	[[nodiscard]] uint64_t RangeChunkCpuDirtyEpoch(uint64_t vaddr, uint64_t size) const noexcept {
+		return m_memory_tracker.RangeChunkCpuDirtyEpoch(vaddr, size);
+	}
 	[[nodiscard]] uint64_t CpuDirtyEpoch(uint64_t vaddr, uint64_t size) const {
 		uint64_t epoch = 0;
 		for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size;

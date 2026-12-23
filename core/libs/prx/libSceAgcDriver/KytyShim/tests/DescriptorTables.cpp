@@ -2722,6 +2722,20 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 		Check(ImageHeapTestAccess::DccChecks(heap) == epoch_checks &&
 		          ImageHeapTestAccess::Resolves(heap) == epoch_resolves,
 		      "dcc active stamping: unrelated epochs do not invalidate aliased DCC stamp");
+
+		auto& color_alias             = textures.GetImage(alias_bind.image_id);
+		color_alias.binding.is_target = true;
+		Check(dispatch(), "dcc active stamping: dispatch after color alias becomes target under same_backing");
+		Check(ImageHeapTestAccess::DccChecks(heap) == epoch_checks &&
+		          ImageHeapTestAccess::Resolves(heap) == epoch_resolves,
+		      "dcc active stamping: same_backing color alias is_target toggle does not invalidate stamp");
+		color_alias.binding.is_target = false;
+
+		heap.RunGarbageCollector();
+		Check(dispatch(), "dcc active stamping: dispatch across frame boundary with resolved aliased stamp");
+		Check(ImageHeapTestAccess::DccChecks(heap) == epoch_checks &&
+		          ImageHeapTestAccess::Resolves(heap) == epoch_resolves,
+		      "dcc active stamping: resolved aliased DCC stamp persists across frame boundary");
 	}
 
 	{
