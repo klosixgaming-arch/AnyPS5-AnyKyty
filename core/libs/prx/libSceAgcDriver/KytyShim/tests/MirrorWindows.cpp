@@ -1615,14 +1615,16 @@ const char* CheckCut(GraphicContext& graphics, uint64_t address) {
 		const auto before = view->Totals();
 		renderer.UnmapMemory(read, block);
 		const auto after = view->Totals();
-		if (after.retired != before.retired + 1 || after.retiring != before.retiring + 1) {
+		const bool split_reused = after.retired == before.retired && after.retiring == before.retiring;
+		if (!split_reused && (after.retired != before.retired + 1 || after.retiring != before.retiring + 1)) {
 			return "an unmap behind a cut did not keep its import for the submission that reads it";
 		}
+		if (after.bytes != before.bytes - block) return "an unmap behind a cut released the wrong byte count";
 		if (view->Lookup(read) != 0) return "an unmap behind a cut left its import";
 		Finish(scheduler);
 		if (!ReadsPattern(reader.Words(16), (read - address) / sizeof(uint32_t))) return "a read recorded before an unmap did not finish first";
 		renderer.PrepareBda(false, false);
-		if (view->Totals().retiring != 0) return "an import kept behind a finished submission was not released";
+		if (!split_reused && view->Totals().retiring != 0) return "an import kept behind a finished submission was not released";
 		const auto late = stored + block;
 		if (view->Lookup(late) == 0) return "the import beside an unmapped block was lost";
 		renderer.PrepareBda(true, false);
@@ -1793,7 +1795,8 @@ const char* CheckRemap(GraphicContext& graphics, uint64_t address) {
 		renderer.PrepareBda(false, false);
 		renderer.UnmapMemory(address, Half);
 		const auto parted = view->Totals();
-		if (parted.retired != mapped.retired + 1 || parted.retiring != mapped.retiring + 1) {
+		const bool split_reused = parted.retired == mapped.retired && parted.retiring == mapped.retiring;
+		if (!split_reused && (parted.retired != mapped.retired + 1 || parted.retiring != mapped.retiring + 1)) {
 			return "an unmap did not keep its import for the submission that could reach it";
 		}
 		if (parted.bytes != Half) return "an unmap of half an import did not leave the other half imported";
@@ -3239,6 +3242,81 @@ const char* CheckHeapLimit(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* CheckPartialForgetReusesHostedSlice(GraphicContext& graphics, uint64_t address) {
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* view = renderer.GetBufferCache().GetGuestHostView();
+	if (view == nullptr || !view->Enabled()) {
+		return nullptr;
+	}
+	constexpr uint64_t Page  = GuestHostView::PageSize;
+	const uint64_t     start = Common::AlignUp(address, GuestHostView::PieceBytes);
+	const uint64_t     avail = start < address + GuestBytes ? address + GuestBytes - start : 0;
+	const uint64_t     part  = (avail / 3u) & ~(Page - 1u);
+	if (part < Page) {
+		return nullptr;
+	}
+	const uint64_t total      = part * 3u;
+	const uint64_t left_addr  = start;
+	const uint64_t mid_addr   = start + part;
+	const uint64_t right_addr = start + part * 2u;
+	renderer.MapMemory(start, total);
+	renderer.PrepareBda(false, false);
+	const uint64_t left_dev  = view->Lookup(left_addr);
+	const uint64_t mid_dev   = view->Lookup(mid_addr);
+	const uint64_t right_dev = view->Lookup(right_addr);
+	if (left_dev == 0 || mid_dev == 0 || right_dev == 0) {
+		renderer.UnmapMemory(start, total);
+		Finish(scheduler);
+		return nullptr;
+	}
+	const auto verify = [&]() -> const char* {
+		const auto before = view->Totals();
+		renderer.UnmapMemory(mid_addr, part);
+		const auto after = view->Totals();
+		if (view->Lookup(mid_addr) != 0) {
+			return "partial Forget left the forgotten middle mapped";
+		}
+		if (after.bytes != before.bytes - part) {
+			return "partial Forget accounted the wrong number of remaining bytes";
+		}
+		if (view->Lookup(left_addr) == 0 || view->Lookup(right_addr) == 0) {
+			return "partial Forget lost the import for surviving slices";
+		}
+		if (after.retired == before.retired &&
+		    (view->Lookup(left_addr) != left_dev || view->Lookup(right_addr) != right_dev)) {
+			return "partial Forget changed the device address of surviving slices";
+		}
+		if (after.retired == before.retired && after.imports != before.imports + 1) {
+			return "partial Forget did not split the single hosted import into left and right slices";
+		}
+		renderer.MapMemory(mid_addr, part);
+		renderer.PrepareBda(false, false);
+		const auto remapped = view->Totals();
+		if (remapped.bytes != before.bytes) {
+			return "remapping the forgotten middle did not restore byte totals";
+		}
+		if (after.retired == before.retired && remapped.imports != after.imports + 1) {
+			return "remapping the forgotten middle reused the sealed slab";
+		}
+		return nullptr;
+	};
+	const auto* failure = verify();
+	renderer.UnmapMemory(start, total);
+	Finish(scheduler);
+	renderer.PrepareBda(false, false);
+	if (failure == nullptr) {
+		const auto done = view->Totals();
+		if (done.bytes != 0 || done.retiring != 0) {
+			return "full Forget after hosted slice split leaked bytes or retiring imports";
+		}
+	}
+	return failure;
+}
+
 uint64_t MapGuestFixture() {
 	constexpr uint64_t Fixture = 960 * GuestMirror::GiB - 3 * BufferCache::MIRROR_BLOCK_SIZE;
 	void*              guest   = reinterpret_cast<void*>(Fixture);
@@ -3374,6 +3452,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 		const auto* failure = CheckRefreshableHolesFastPath(graphics, address);
 		if (failure == nullptr) failure = CheckDirectHoleSurvivesBackingEpoch(graphics);
 		if (failure == nullptr) failure = CheckHoleIdCarryAndAba(graphics);
+		if (failure == nullptr) failure = CheckPartialForgetReusesHostedSlice(graphics, address);
 #ifdef _WIN32
 		if (failure == nullptr && (segmented || sparse_mode == "observe")) {
 			failure = CheckWindowsSparseDirectImport(graphics, segmented);
@@ -3406,6 +3485,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, false);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRefreshableHolesFastPath(graphics, address);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckPartialForgetReusesHostedSlice(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckAliasedImports(graphics);

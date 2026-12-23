@@ -255,7 +255,9 @@ private:
 	[[nodiscard]] bool Unshare(Imported& import);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
+	void               WriteZeroRange(uint64_t begin, uint64_t end);
 	void               WriteEntriesBatch(std::span<const Imported> batch);
+	void               PublishArrivals();
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
 	void               Retire(Imported& import, uint64_t tick);
 	bool               WaitTick(uint64_t tick);
