@@ -143,6 +143,7 @@ private:
 		uint64_t blocks        = UINT64_MAX;
 		uint64_t direct_blocks = UINT64_MAX;
 		uint64_t epoch         = UINT64_MAX;
+		uint64_t id            = 0;
 		bool deferred         = false;
 	};
 
@@ -265,16 +266,16 @@ private:
 		uint64_t blocks        = UINT64_MAX;
 		uint64_t direct_blocks = UINT64_MAX;
 		uint64_t epoch         = UINT64_MAX;
+		uint64_t id            = 0;
 		bool     in_guest      = true;
 		bool     in_direct     = true;
 	};
 	QuietRefresh                               m_quiet;
 	std::mutex                                 m_refresh_mutex;
-	uint64_t                                   m_holes_external_version   = 0;
+	uint64_t                                   m_next_hole_id             = 1;
 	std::vector<CachedHole>                    m_cached_holes;
 	std::vector<CachedHole>                    m_cached_holes_prev;
 	uint64_t                                   m_cached_holes_version     = UINT64_MAX;
-	uint64_t                                   m_cached_external_version  = UINT64_MAX;
 	uint64_t                                   m_cached_begin             = 0;
 	uint64_t                                   m_cached_end               = 0;
 	const uint8_t*                             m_cached_view              = nullptr;
