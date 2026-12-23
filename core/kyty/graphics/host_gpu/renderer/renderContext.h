@@ -195,6 +195,7 @@ public:
 
 private:
 	friend struct BufferCacheTestAccess;
+	friend class BufferCache;
 	void ProfileFlip() noexcept;
 	void QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
 	void QueueCompletionReplay(uint64_t vaddr, uint64_t size) noexcept;

@@ -62,18 +62,25 @@ public:
 		uint64_t regular_tick = 0;
 	};
 	[[nodiscard]] GuestWriteFence PendingGuestWrites(uint64_t address, uint64_t size);
+	[[nodiscard]] GuestWriteFence PendingHostGuestWrites(uint64_t address, uint64_t size);
+	[[nodiscard]] GuestWriteFence SupersedeHostWrites(uint64_t address, uint64_t size);
+	void               WaitGuestWriteFence(uint64_t address, uint64_t size, const GuestWriteFence& fence);
 	void               WaitGuestWrites(uint64_t address, uint64_t size);
+	void               WaitHostGuestWrites(uint64_t address, uint64_t size);
 	void               WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint64_t id);
 	void DeferOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
 	                    uint64_t size = UINT64_MAX);
 	uint64_t DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
-	                                uint64_t size = UINT64_MAX);
+	                                uint64_t size = UINT64_MAX,
+	                                std::shared_ptr<std::atomic_bool> superseded = {});
 	enum class LabelProducer : uint8_t { ReleaseMem, WriteData, DmaData };
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address, uint64_t size,
 	                     uint64_t value, LabelProducer producer = LabelProducer::ReleaseMem,
-	                     bool gpu_ordered = false);
+	                     bool gpu_ordered = false,
+	                     std::shared_ptr<std::atomic_bool> superseded = {});
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
-	                     std::span<const uint32_t> words, LabelProducer producer);
+	                     std::span<const uint32_t> words, LabelProducer producer,
+	                     std::shared_ptr<std::atomic_bool> superseded = {});
 	struct PendingLabel {
 		uint64_t      tick;
 		uint64_t      value;
@@ -135,7 +142,8 @@ private:
 	                                                 bool priority = false,
 	                                                 LabelProducer producer = LabelProducer::ReleaseMem,
 	                                                 std::span<const uint32_t> words = {},
-	                                                 bool gpu_ordered = false);
+	                                                 bool gpu_ordered = false,
+	                                                 std::shared_ptr<std::atomic_bool> superseded = {});
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&&                     operation,
 	                                                 const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 
@@ -241,6 +249,9 @@ private:
 		std::span<const uint32_t> words {};
 		bool gpu_ordered = false;
 		bool gpu_only    = false;
+		bool active      = false;
+		bool cancelled   = false;
+		std::shared_ptr<std::atomic_bool> superseded {};
 	};
 	Common::AnnotatedMutex       m_guest_writes_mutex;
 	std::condition_variable      m_guest_writes_changed;

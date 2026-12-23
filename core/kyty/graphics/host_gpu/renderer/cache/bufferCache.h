@@ -231,8 +231,10 @@ public:
 	};
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing = true);
 	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size, GpuLabelToken* token = nullptr);
+	[[nodiscard]] bool BeginDeferredClockLabel(uint64_t address, uint64_t size, GpuLabelToken* token);
 	void               WriteGpuData(uint64_t address, const void* data, uint64_t size);
 	void               CompleteGpuLabel(const GpuLabelToken& token);
+	void               CompleteDeferredClockLabel(const GpuLabelToken& token, uint64_t value);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);
 	}
@@ -377,6 +379,7 @@ public:
 	void               PaceGuestMirror();
 	void CommitWriteTicks();
 	void NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick);
+	void DropWaitLabels(uint64_t address, uint64_t bytes);
 	void MaterializeWaitLabels(uint64_t address, uint64_t bytes);
 	void CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
 	                      Buffer& result);

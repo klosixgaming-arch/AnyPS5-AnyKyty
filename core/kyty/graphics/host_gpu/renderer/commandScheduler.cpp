@@ -407,28 +407,36 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation, 
 }
 
 uint64_t CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
-                                                  uint64_t address, uint64_t size) {
-	return QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, std::nullopt, true));
+                                                  uint64_t address, uint64_t size,
+                                                  std::shared_ptr<std::atomic_bool> superseded) {
+	return QueuePriorityOperation(
+	    TrackGuestOperation(std::move(operation), address, size, std::nullopt, true,
+	                        LabelProducer::ReleaseMem, {}, false, std::move(superseded)));
 }
 
 void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
                                        uint64_t size, uint64_t value, LabelProducer producer,
-                                       bool gpu_ordered) {
+                                       bool gpu_ordered,
+                                       std::shared_ptr<std::atomic_bool> superseded) {
 	EXIT_IF(size != sizeof(uint32_t) && size != sizeof(uint64_t));
 	QueuePriorityOperation(
-	    TrackGuestOperation(std::move(operation), address, size, value, true, producer, {}, gpu_ordered));
+	    TrackGuestOperation(std::move(operation), address, size, value, true, producer, {},
+	                        gpu_ordered, std::move(superseded)));
 }
 
 void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
-                                       std::span<const uint32_t> words, LabelProducer producer) {
+                                       std::span<const uint32_t> words, LabelProducer producer,
+                                       std::shared_ptr<std::atomic_bool> superseded) {
 	if (words.size_bytes() <= sizeof(uint64_t)) {
 		uint64_t value = 0;
 		std::memcpy(&value, words.data(), words.size_bytes());
-		DeferLabelWrite(std::move(operation), address, words.size_bytes(), value, producer);
+		DeferLabelWrite(std::move(operation), address, words.size_bytes(), value, producer, false,
+		                std::move(superseded));
 		return;
 	}
 	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, words.size_bytes(),
-	                                           std::nullopt, true, producer, words));
+	                                           std::nullopt, true, producer, words, false,
+	                                           std::move(superseded)));
 }
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
@@ -514,7 +522,8 @@ Common::UniqueFunction<void>
 CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, uint64_t address,
                                       uint64_t size, std::optional<uint64_t> label, bool priority,
                                       LabelProducer producer, std::span<const uint32_t> words,
-                                      bool gpu_ordered) {
+                                      bool gpu_ordered,
+                                      std::shared_ptr<std::atomic_bool> superseded) {
 	EXIT_IF(!operation);
 	uint64_t id = 0;
 	{
@@ -522,13 +531,21 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, 
 		id = ++m_next_guest_write;
 		m_guest_writes.push_back(
 		    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
-		     label, priority, producer, words, gpu_ordered, gpu_ordered});
+		     label, priority, producer, words, gpu_ordered, gpu_ordered, false, false, superseded});
 		m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
 		if (gpu_ordered) {
 			m_gpu_ordered_labels.fetch_add(1, std::memory_order_release);
 		}
 	}
-	return [this, id, operation = std::move(operation)]() mutable {
+	return [this, id, superseded = std::move(superseded), operation = std::move(operation)]() mutable {
+		if (superseded) {
+			Common::ScopedLock lock(m_guest_writes_mutex);
+			const auto it = std::find_if(m_guest_writes.begin(), m_guest_writes.end(),
+			                             [id](const GuestWrite& write) { return write.id == id; });
+			if (it != m_guest_writes.end() && !it->cancelled) {
+				it->active = true;
+			}
+		}
 		operation();
 		bool notify = false;
 		{
@@ -604,7 +621,7 @@ uint64_t CommandScheduler::NewestPendingGuestOperation(uint64_t address, uint64_
 	const auto      end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	for (auto it = m_guest_writes.rbegin(); it != m_guest_writes.rend() && it->id > after; ++it) {
-		if (it->begin < end && address < it->end) {
+		if (!it->cancelled && it->begin < end && address < it->end) {
 			return it->id;
 		}
 	}
@@ -617,7 +634,7 @@ uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
 	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	for (auto it = m_guest_writes.rbegin(); it != m_guest_writes.rend(); ++it) {
-		if (it->begin < end && address < it->end) return it->tick;
+		if (!it->cancelled && it->begin < end && address < it->end) return it->tick;
 	}
 	return 0;
 }
@@ -628,7 +645,7 @@ CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t 
 	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	for (const auto& write: m_guest_writes) {
-		if (write.begin >= end || address >= write.end) continue;
+		if (write.cancelled || write.begin >= end || address >= write.end) continue;
 		fence.id = write.id;
 		fence.tick = std::max(fence.tick, write.tick);
 		if (!write.priority) fence.regular_tick = std::max(fence.regular_tick, write.tick);
@@ -636,9 +653,48 @@ CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t 
 	return fence;
 }
 
-void CommandScheduler::WaitGuestWrites(uint64_t address, uint64_t size) {
+CommandScheduler::GuestWriteFence CommandScheduler::PendingHostGuestWrites(uint64_t address, uint64_t size) {
+	GuestWriteFence fence;
+	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return fence;
+	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	Common::ScopedLock lock(m_guest_writes_mutex);
+	for (const auto& write: m_guest_writes) {
+		if (write.cancelled || write.gpu_only || write.begin >= end || address >= write.end) continue;
+		fence.id = write.id;
+		fence.tick = std::max(fence.tick, write.tick);
+		if (!write.priority) fence.regular_tick = std::max(fence.regular_tick, write.tick);
+	}
+	return fence;
+}
+
+CommandScheduler::GuestWriteFence CommandScheduler::SupersedeHostWrites(uint64_t address, uint64_t size) {
+	GuestWriteFence fence;
+	if (m_guest_write_count.load(std::memory_order_acquire) == 0 || size == 0) return fence;
+	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	bool notify = false;
+	{
+		Common::ScopedLock lock(m_guest_writes_mutex);
+		for (auto& write: m_guest_writes) {
+			if (write.cancelled || write.gpu_only || write.begin >= end || address >= write.end) continue;
+			if (write.superseded && !write.active && address <= write.begin && write.end <= end) {
+				write.superseded->store(true, std::memory_order_release);
+				write.cancelled = true;
+				write.label.reset();
+				write.words = {};
+				notify = notify || m_guest_writes_waiters != 0;
+				continue;
+			}
+			fence.id = write.id;
+			fence.tick = std::max(fence.tick, write.tick);
+			if (!write.priority) fence.regular_tick = std::max(fence.regular_tick, write.tick);
+		}
+	}
+	if (notify) m_guest_writes_changed.notify_all();
+	return fence;
+}
+
+void CommandScheduler::WaitGuestWriteFence(uint64_t address, uint64_t size, const GuestWriteFence& fence) {
 	EXIT_IF(InDeferredOperation());
-	const auto fence = PendingGuestWrites(address, size);
 	if (fence.id == 0) return;
 	if (fence.tick == CurrentTick()) Flush();
 	if (fence.regular_tick != 0) {
@@ -648,13 +704,21 @@ void CommandScheduler::WaitGuestWrites(uint64_t address, uint64_t size) {
 	WaitGuestWritesUpTo(address, size, fence.id);
 }
 
+void CommandScheduler::WaitGuestWrites(uint64_t address, uint64_t size) {
+	WaitGuestWriteFence(address, size, PendingGuestWrites(address, size));
+}
+
+void CommandScheduler::WaitHostGuestWrites(uint64_t address, uint64_t size) {
+	WaitGuestWriteFence(address, size, PendingHostGuestWrites(address, size));
+}
+
 void CommandScheduler::WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint64_t id) {
 	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return;
 	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::UniqueLock lock(m_guest_writes_mutex);
 	auto none_matching = [&]() KYTY_REQUIRES(m_guest_writes_mutex) {
 		return std::ranges::none_of(m_guest_writes, [&](const GuestWrite& write) {
-			return write.id <= id && write.begin < end && address < write.end;
+			return !write.cancelled && write.id <= id && write.begin < end && address < write.end;
 		});
 	};
 	if (none_matching()) return;
@@ -672,7 +736,7 @@ bool CommandScheduler::HasHostPendingGuestOperations(uint64_t address, uint64_t 
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	for (auto it = m_guest_writes.rbegin(); it != m_guest_writes.rend(); ++it) {
-		if (!it->gpu_only && it->begin < end && address < it->end) return true;
+		if (!it->cancelled && !it->gpu_only && it->begin < end && address < it->end) return true;
 	}
 	return false;
 }
@@ -684,7 +748,7 @@ std::optional<CommandScheduler::PendingLabel> CommandScheduler::FindPendingLabel
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	std::optional<PendingLabel> result;
 	for (auto it = m_guest_writes.rbegin(); it != m_guest_writes.rend(); ++it) {
-		if (it->begin >= end || address >= it->end) continue;
+		if (it->cancelled || it->begin >= end || address >= it->end) continue;
 		if (!it->priority) return std::nullopt;
 		if (result) continue;
 		if ((!it->label && it->words.empty()) || it->begin > address || it->end < end) return std::nullopt;
