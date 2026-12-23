@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -28,6 +30,16 @@ void Check(bool condition, int line) {
 }
 
 #define Require(cond) Check((cond), __LINE__)
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 struct GuardSpan {
     void* base = nullptr;
