@@ -1037,6 +1037,17 @@ Buffer& GuestHostView::Chunk(uint64_t index) {
 	return *chunk;
 }
 
+void GuestHostView::WriteZeroRange(uint64_t begin, uint64_t end) {
+	for (auto at = begin; at < end;) {
+		const auto offset = at - m_base;
+		const auto first  = (offset >> PageBits) & (EntriesPerChunk - 1);
+		const auto count  = std::min<uint64_t>(EntriesPerChunk - first, (end - at) >> PageBits);
+		auto&      chunk  = Chunk(offset >> ChunkBits);
+		chunk.Fill(first * sizeof(uint64_t), count * sizeof(uint64_t), 0);
+		at += count << PageBits;
+	}
+}
+
 void GuestHostView::WriteEntries(const Imported& import, bool present) {
 	const auto end = import.guest + import.bytes;
 	for (auto at = import.guest; at < end;) {
@@ -1060,6 +1071,10 @@ void GuestHostView::WriteEntries(const Imported& import, bool present) {
 
 void GuestHostView::Publish() {
 	Reap();
+	PublishArrivals();
+}
+
+void GuestHostView::PublishArrivals() {
 	if (!m_arrived.load(std::memory_order_acquire) || m_closed.load(std::memory_order_acquire)) return;
 	std::vector<Imported> taken;
 	std::vector<Imported> late;
@@ -1157,7 +1172,7 @@ void GuestHostView::TrimRetired() {
 
 void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	if (!Enabled() || size == 0 || vaddr >= m_base + m_size || UINT64_MAX - vaddr < size || vaddr + size <= m_base) return;
-	Publish();
+	if (m_arrived.load(std::memory_order_acquire)) PublishArrivals();
 	const auto            begin = Common::AlignDown(std::max(vaddr, m_base), PageSize);
 	const auto            end   = Common::AlignUp(std::min(vaddr + size, m_base + m_size), PageSize);
 	std::vector<Imported> doomed;
@@ -1176,7 +1191,59 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	if (doomed.empty()) return;
-	for (const auto& import: doomed) {
+	std::vector<Imported> split_kept;
+	std::vector<Imported> fallback_doomed;
+	uint64_t              split_removed_bytes = 0;
+	for (auto& import: doomed) {
+		const bool has_left  = import.guest < begin;
+		const bool has_right = import.guest + import.bytes > end;
+		bool       sliced    = false;
+		if ((has_left || has_right) && import.backing.owner == 0 && !WindowsViewImports() && import.memory) {
+			std::lock_guard lock(m_hosted_mutex);
+			const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
+			if (found != m_hosted.end()) {
+				const auto at = m_shareable.find(found->second.allocation.host);
+				if (at != m_shareable.end() && at->second.memory == found->first) {
+					m_shareable.erase(at);
+				}
+				if (has_left && has_right) found->second.users++;
+				sliced = true;
+			}
+		}
+		if (!sliced) {
+			fallback_doomed.push_back(import);
+			continue;
+		}
+		const auto cut_begin = std::max(import.guest, begin);
+		const auto cut_end   = std::min(import.guest + import.bytes, end);
+		WriteZeroRange(cut_begin, cut_end);
+		split_removed_bytes += cut_end - cut_begin;
+		if (has_left) {
+			Imported left;
+			left.buffer  = import.buffer;
+			left.memory  = import.memory;
+			left.address = import.address;
+			left.offset  = import.offset;
+			left.guest   = import.guest;
+			left.host    = import.host;
+			left.bytes   = begin - import.guest;
+			split_kept.push_back(left);
+		}
+		if (has_right) {
+			const auto delta = end - import.guest;
+			Imported   right;
+			right.buffer  = import.buffer;
+			right.memory  = import.memory;
+			right.address = import.address + delta;
+			right.offset  = import.offset + delta;
+			right.guest   = end;
+			right.host    = import.host + delta;
+			right.bytes   = import.guest + import.bytes - end;
+			split_kept.push_back(right);
+		}
+	}
+	m_stats.bytes -= split_removed_bytes;
+	for (const auto& import: fallback_doomed) {
 		WriteEntries(import, false);
 		m_stats.bytes -= import.bytes;
 	}
@@ -1186,26 +1253,29 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		m_stats.waits++;
 	}
 	const auto            tick = m_scheduler.CurrentTick();
-	std::vector<Imported> kept;
-	for (auto& import: doomed) {
+	std::vector<Imported> reimported;
+	for (auto& import: fallback_doomed) {
 		auto* const host  = import.host;
 		const auto  guest = import.guest;
 		const auto  bytes = import.bytes;
 		auto backing = import.backing;
 		Retire(import, tick);
-		if (guest < begin) ImportRun(host, guest, begin - guest, kept, backing);
+		if (guest < begin) ImportRun(host, guest, begin - guest, reimported, backing);
 		if (guest + bytes > end) {
 			if (backing.owner != 0) backing.offset += end - guest;
-			ImportRun(host + (end - guest), end, guest + bytes - end, kept, backing);
+			ImportRun(host + (end - guest), end, guest + bytes - end, reimported, backing);
 		}
 	}
 	{
 		std::lock_guard lock(m_mutex);
-		for (const auto& import: kept) {
+		for (const auto& import: split_kept) {
+			if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
+		}
+		for (const auto& import: reimported) {
 			if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
 		}
 	}
-	for (const auto& import: kept) {
+	for (const auto& import: reimported) {
 		WriteEntries(import, true);
 		m_stats.bytes += import.bytes;
 	}

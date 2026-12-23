@@ -720,7 +720,7 @@ bool RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 		if (m_gpu == nullptr || m_gpu->IsStopping()) {
 			map();
 		} else {
-			m_gpu->SendUrgentCommandSync(map);
+			m_gpu->SendUrgentCommandSync(map, false);
 		}
 	}
 	return true;
