@@ -9,6 +9,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <new>
 #include <span>
 #include <type_traits>
@@ -101,12 +102,17 @@ struct Use {
 };
 static_assert(std::is_trivially_copyable_v<Use>);
 
+namespace Detail {
+Use* AllocateUseBuffer(uint32_t cap);
+void DeallocateUseBuffer(Use* ptr, uint32_t cap) noexcept;
+}
+
 class SmallUseList {
 public:
 	SmallUseList() noexcept = default;
 	~SmallUseList() {
 		if (on_heap) {
-			::operator delete(storage.heap.ptr);
+			Detail::DeallocateUseBuffer(storage.heap.ptr, storage.heap.capacity);
 		}
 	}
 
@@ -143,7 +149,7 @@ public:
 				count = other.count;
 				return *this;
 			}
-			::operator delete(storage.heap.ptr);
+			Detail::DeallocateUseBuffer(storage.heap.ptr, storage.heap.capacity);
 			on_heap = false;
 			count   = 0u;
 		}
@@ -172,7 +178,7 @@ public:
 			return *this;
 		}
 		if (on_heap) {
-			::operator delete(storage.heap.ptr);
+			Detail::DeallocateUseBuffer(storage.heap.ptr, storage.heap.capacity);
 			on_heap = false;
 		}
 		count = 0u;
@@ -266,18 +272,19 @@ public:
 
 private:
 	void Allocate(uint32_t cap) {
-		storage.heap.ptr      = static_cast<Use*>(::operator new(static_cast<size_t>(cap) * sizeof(Use)));
-		storage.heap.capacity = cap;
-		on_heap               = true;
+		const uint32_t alloc_cap = cap <= 4u ? 4u : (cap <= 8u ? 8u : cap);
+		storage.heap.ptr         = Detail::AllocateUseBuffer(alloc_cap);
+		storage.heap.capacity    = alloc_cap;
+		on_heap                  = true;
 	}
 
 	void Grow(uint32_t min_cap) {
 		const uint32_t new_cap = std::max(min_cap, storage.heap.capacity * 2u);
-		auto*          new_ptr = static_cast<Use*>(::operator new(static_cast<size_t>(new_cap) * sizeof(Use)));
+		auto*          new_ptr = Detail::AllocateUseBuffer(new_cap);
 		if (count != 0u) {
 			std::memcpy(new_ptr, storage.heap.ptr, static_cast<size_t>(count) * sizeof(Use));
 		}
-		::operator delete(storage.heap.ptr);
+		Detail::DeallocateUseBuffer(storage.heap.ptr, storage.heap.capacity);
 		storage.heap.ptr      = new_ptr;
 		storage.heap.capacity = new_cap;
 	}
@@ -297,6 +304,7 @@ static_assert(sizeof(SmallUseList) == 24);
 class Inst {
 public:
 	explicit Inst(ValueOpcode opcode, uint64_t flags = 0);
+	Inst(ValueOpcode opcode, Block* owner, std::initializer_list<Value> args, uint64_t flags = 0);
 	~Inst();
 
 	Inst(const Inst&)            = delete;
