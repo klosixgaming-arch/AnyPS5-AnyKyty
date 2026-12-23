@@ -291,6 +291,21 @@ public:
 		return sum;
 	}
 
+	[[nodiscard]] uint64_t RangeChunkCpuDirtyEpoch(uint64_t vaddr, uint64_t size) const noexcept {
+		if (size == 0 || !GuestRange {vaddr, size}.Valid()) return 0;
+		uint64_t   sum  = 0;
+		const auto last = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+		for (auto index = vaddr / TRACKER_REGION_SIZE; index <= last && index < REGION_COUNT; ++index) {
+			const auto* manager = m_regions[index].load(std::memory_order_acquire);
+			if (manager == nullptr) continue;
+			(void)manager->RegionCpuDirtyEpoch();
+			const auto begin = std::max(vaddr, index * TRACKER_REGION_SIZE);
+			const auto end   = std::min(vaddr + size, (index + 1) * TRACKER_REGION_SIZE);
+			sum += manager->RangeChunkCpuDirtyEpoch(begin - index * TRACKER_REGION_SIZE, end - begin);
+		}
+		return sum;
+	}
+
 	[[nodiscard]] uint64_t CpuModificationEpoch(uint64_t vaddr, uint64_t size) const {
 		TrackerTrace::Call trace(TrackerTrace::Op::CpuModificationEpoch, vaddr, size);
 		if (size == 0 || !GuestRange {vaddr, size}.Valid() ||
