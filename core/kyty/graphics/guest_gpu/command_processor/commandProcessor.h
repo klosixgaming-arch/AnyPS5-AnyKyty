@@ -275,7 +275,7 @@ private:
 	void ExecuteTriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address);
 	void ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offset, uint8_t src_sel,
 	                    bool src_gds, uint64_t src_address_or_offset_or_immediate,
-	                    uint32_t num_bytes);
+	                    uint32_t num_bytes, bool force_gpu = false);
 
 	template <typename T>
 	struct SnapshotRing {
