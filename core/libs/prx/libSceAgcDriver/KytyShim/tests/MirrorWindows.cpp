@@ -2904,6 +2904,22 @@ const char* CheckHoleIdCarryAndAba(GraphicContext& graphics) {
 		if (aba_checks.checked == 0) {
 			return "re-importing range A at the same address reused stale hole metadata";
 		}
+		RangeSet query;
+		query.Add(AddrA, Bytes);
+		query.Add(AddrB, Bytes);
+		std::vector<std::pair<uint64_t, uint64_t>> single_gaps;
+		query.ForEachInRange(AddrA, (AddrB + Bytes) - AddrA, [&](uint64_t begin, uint64_t end) {
+			view->ForEachUnheldGap(begin, end - begin, [&](uint64_t from, uint64_t to) {
+				single_gaps.emplace_back(from, to);
+			});
+		});
+		std::vector<std::pair<uint64_t, uint64_t>> batched_gaps;
+		view->ForEachUnheldGapInRanges(query, AddrA, (AddrB + Bytes) - AddrA, [&](uint64_t from, uint64_t to) {
+			batched_gaps.emplace_back(from, to);
+		});
+		if (batched_gaps != single_gaps) {
+			return "ForEachUnheldGapInRanges disagreed with per-range ForEachUnheldGap";
+		}
 		return nullptr;
 	};
 	const auto* failure = verify();

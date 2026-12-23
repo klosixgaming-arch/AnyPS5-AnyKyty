@@ -355,11 +355,21 @@ bool GuestHostView::UsingSharedHostImports() const noexcept {
 #endif
 }
 
+void GuestHostView::NoteShareableChangeLocked(const uint8_t* begin, const uint8_t* end) {
+	const auto version = m_shareable_version.fetch_add(1, std::memory_order_release) + 1;
+	constexpr std::size_t MaxDirty = 256;
+	if (m_shareable_dirty.size() >= MaxDirty) {
+		m_shareable_dirty.erase(m_shareable_dirty.begin(),
+		                        m_shareable_dirty.begin() + static_cast<std::ptrdiff_t>(m_shareable_dirty.size() - MaxDirty + 1));
+	}
+	m_shareable_dirty.push_back({.version = version, .begin = begin, .end = end});
+}
+
 uint64_t GuestHostView::ShareLocked(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import,
                                     bool require_full) {
 	const auto next = m_shareable.upper_bound(host);
 	if (next != m_shareable.begin()) {
-		auto&       hosted     = m_hosted.at(std::prev(next)->second);
+		auto&       hosted     = m_hosted.at(std::prev(next)->second.memory);
 		const auto& allocation = hosted.allocation;
 		if (host < allocation.host + allocation.bytes) {
 			const auto offset = static_cast<uint64_t>(host - allocation.host);
@@ -390,9 +400,11 @@ void GuestHostView::Seal(const Imported& import) {
 	const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
 	if (found == m_hosted.end()) return;
 	const auto at = m_shareable.find(found->second.allocation.host);
-	if (at != m_shareable.end() && at->second == found->first) {
+	if (at != m_shareable.end() && at->second.memory == found->first) {
+		const auto* begin = at->first;
+		const auto* end   = at->second.end;
 		m_shareable.erase(at);
-		m_shareable_version.fetch_add(1, std::memory_order_release);
+		NoteShareableChangeLocked(begin, end);
 	}
 }
 
@@ -404,9 +416,11 @@ bool GuestHostView::Unshare(Imported& import) {
 	if (found == m_hosted.end()) return true;
 	if (--found->second.users != 0) return false;
 	const auto at = m_shareable.find(found->second.allocation.host);
-	if (at != m_shareable.end() && at->second == found->first) {
+	if (at != m_shareable.end() && at->second.memory == found->first) {
+		const auto* begin = at->first;
+		const auto* end   = at->second.end;
 		m_shareable.erase(at);
-		m_shareable_version.fetch_add(1, std::memory_order_release);
+		NoteShareableChangeLocked(begin, end);
 	}
 	import = found->second.allocation;
 	m_hosted.erase(found);
@@ -617,9 +631,8 @@ bool GuestHostView::ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t byt
 			win_end = std::min(win_end, Common::AlignDown(reinterpret_cast<uintptr_t>(next->first), step));
 		}
 		if (next != m_shareable.begin()) {
-			const auto& prev_alloc = m_hosted.at(std::prev(next)->second).allocation;
-			const auto  prev_end   = reinterpret_cast<uintptr_t>(prev_alloc.host) + prev_alloc.bytes;
-			win_begin              = std::max(win_begin, Common::AlignUp(prev_end, step));
+			const auto prev_end = reinterpret_cast<uintptr_t>(std::prev(next)->second.end);
+			win_begin           = std::max(win_begin, Common::AlignUp(prev_end, step));
 		}
 	}
 	if (win_begin > host_addr || win_end < host_addr + bytes || win_end - win_begin <= bytes) return false;
@@ -648,15 +661,15 @@ bool GuestHostView::ImportSharedSlab(uint8_t* host, uint64_t guest, uint64_t byt
 			    next != m_shareable.end() && reinterpret_cast<uintptr_t>(next->first) < aligned_end;
 			bool overlaps_prev = false;
 			if (next != m_shareable.begin()) {
-				const auto& prev_alloc = m_hosted.at(std::prev(next)->second).allocation;
-				overlaps_prev          = reinterpret_cast<uintptr_t>(prev_alloc.host) + prev_alloc.bytes > aligned_begin;
+				overlaps_prev = reinterpret_cast<uintptr_t>(std::prev(next)->second.end) > aligned_begin;
 			}
 			if (overlaps_next || overlaps_prev) {
 				conflict = true;
 			} else {
 				m_hosted[static_cast<VkDeviceMemory>(slab.memory)] = {.allocation = slab, .users = 1};
-				m_shareable[slab.host]                             = static_cast<VkDeviceMemory>(slab.memory);
-				m_shareable_version.fetch_add(1, std::memory_order_release);
+				m_shareable[slab.host]                             = {.memory = static_cast<VkDeviceMemory>(slab.memory),
+				                                                      .end    = slab.host + slab.bytes};
+				NoteShareableChangeLocked(slab.host, slab.host + slab.bytes);
 				const auto off                                     = static_cast<uint64_t>(host - slab.host);
 				import.buffer                                      = slab.buffer;
 				import.memory                                      = slab.memory;
@@ -706,13 +719,13 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 			    next != m_shareable.end() && next->first < import.host + import.bytes;
 			bool overlaps_prev = false;
 			if (next != m_shareable.begin()) {
-				const auto& prev_alloc = m_hosted.at(std::prev(next)->second).allocation;
-				overlaps_prev          = prev_alloc.host + prev_alloc.bytes > import.host;
+				overlaps_prev = std::prev(next)->second.end > import.host;
 			}
 			if (!overlaps_next && !overlaps_prev) {
 				m_hosted[static_cast<VkDeviceMemory>(import.memory)] = {.allocation = import, .users = 1};
-				m_shareable[import.host]                             = static_cast<VkDeviceMemory>(import.memory);
-				m_shareable_version.fetch_add(1, std::memory_order_release);
+				m_shareable[import.host]                             = {.memory = static_cast<VkDeviceMemory>(import.memory),
+				                                                        .end    = import.host + import.bytes};
+				NoteShareableChangeLocked(import.host, import.host + import.bytes);
 			}
 		}
 		if (import.memory) made.push_back(import);
@@ -979,11 +992,9 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 			holes_version_before = m_holes_version;
 			m_hole_checks.checked += m_refresh_stale_idx.size();
 		} else {
-			const auto share_ver_snapshot = m_shareable_version.load(std::memory_order_acquire);
 			const bool can_carry =
 			    counted && !m_cached_holes.empty() &&
 			    m_cached_view == view && m_cached_guest_bytes == guest_bytes && m_cached_view_bytes == view_bytes;
-			const bool carry_share = can_carry && m_cached_shareable_version == share_ver_snapshot;
 			m_cached_holes_prev.clear();
 			if (can_carry) {
 				m_cached_holes_prev.swap(m_cached_holes);
@@ -991,8 +1002,9 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 			} else {
 				m_cached_holes.clear();
 			}
-			auto prev_it = m_cached_holes_prev.begin();
-			auto at      = m_holes.upper_bound(vaddr);
+			uint64_t max_hole_bytes = 0;
+			auto     prev_it        = m_cached_holes_prev.begin();
+			auto     at             = m_holes.upper_bound(vaddr);
 			if (at != m_holes.begin() && std::prev(at)->second.end > vaddr) --at;
 			m_refresh_deferred.clear();
 			for (; at != m_holes.end() && at->first < end; ++at) {
@@ -1025,13 +1037,11 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 					if (prev_it != m_cached_holes_prev.end() && prev_it->id == at->second.id &&
 					    prev_it->guest == at->first && prev_it->end == at->second.end &&
 					    prev_it->host == at->second.host) {
-						h_blocks = prev_it->blocks;
-						h_direct = prev_it->direct_blocks;
-						h_epoch  = prev_it->epoch;
-						if (carry_share) {
-							h_skip_share  = prev_it->skip_share;
-							h_share_known = prev_it->share_known;
-						}
+						h_blocks      = prev_it->blocks;
+						h_direct      = prev_it->direct_blocks;
+						h_epoch       = prev_it->epoch;
+						h_skip_share  = prev_it->skip_share;
+						h_share_known = prev_it->share_known;
 					}
 				}
 				const bool in_range = at->second.host >= view &&
@@ -1039,6 +1049,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 				                      (at->second.end - at->first) <= view_bytes - static_cast<uint64_t>(at->second.host - view);
 				const auto offset    = in_range ? static_cast<uint64_t>(at->second.host - view) : 0;
 				const auto bytes     = at->second.end - at->first;
+				max_hole_bytes       = std::max(max_hole_bytes, bytes);
 				const bool in_guest  = !in_range || offset < guest_bytes;
 				const bool in_direct = !in_range || offset + bytes > guest_bytes;
 				m_cached_holes.push_back({.guest         = at->first,
@@ -1058,8 +1069,9 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 			holes_version_before = m_holes_version;
 			if (counted) {
 				std::ranges::sort(m_cached_holes, {}, [](const CachedHole& h) { return h.host; });
-				m_cached_holes_version = m_holes_version;
-				if (!carry_share) {
+				m_cached_holes_version  = m_holes_version;
+				m_cached_max_hole_bytes = max_hole_bytes;
+				if (!can_carry) {
 					m_cached_shareable_version = UINT64_MAX;
 				}
 				m_cached_begin             = vaddr;
@@ -1097,56 +1109,75 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 	if (m_refresh_stale_idx.empty()) return;
 	if (counted && cache_usable && !WindowsViewImports() && UsingSharedHostImports()) {
 		const auto cur_share_ver = m_shareable_version.load(std::memory_order_acquire);
-		if (m_cached_shareable_version != cur_share_ver) {
-			for (auto& hole: m_cached_holes) hole.share_known = false;
+		bool       need_share    = cur_share_ver != m_cached_shareable_version;
+		if (!need_share) {
+			for (const auto idx: m_refresh_stale_idx) {
+				if (!m_cached_holes[idx].share_known) {
+					need_share = true;
+					break;
+				}
+			}
 		}
-		std::size_t unknown = 0;
-		for (const auto idx: m_refresh_stale_idx) {
-			if (!m_cached_holes[idx].share_known) ++unknown;
-		}
-		if (unknown > 0) {
+		if (need_share) {
 			std::lock_guard lock(m_hosted_mutex);
 			const auto      locked_ver = m_shareable_version.load(std::memory_order_relaxed);
 			if (locked_ver != m_cached_shareable_version) {
-				for (auto& hole: m_cached_holes) hole.share_known = false;
-				m_cached_shareable_version = locked_ver;
-				unknown                    = m_refresh_stale_idx.size();
-			}
-			VkDeviceMemory cached_mem = {};
-			const uint8_t* cached_end = nullptr;
-			const auto     overlaps_at = [&](std::map<const uint8_t*, VkDeviceMemory>::iterator it,
-			                                 const uint8_t* host, const uint8_t* hole_end) {
-				if (it != m_shareable.begin()) {
-					const auto prev_mem = std::prev(it)->second;
-					if (prev_mem != cached_mem) {
-						const auto& prev_alloc = m_hosted.at(prev_mem).allocation;
-						cached_mem             = prev_mem;
-						cached_end             = prev_alloc.host + prev_alloc.bytes;
+				if (m_cached_shareable_version != UINT64_MAX && !m_shareable_dirty.empty() &&
+				    m_shareable_dirty.front().version <= m_cached_shareable_version + 1) {
+					m_refresh_share_dirty.clear();
+					for (const auto& entry: m_shareable_dirty) {
+						if (entry.version > m_cached_shareable_version && entry.version <= locked_ver) {
+							m_refresh_share_dirty.emplace_back(entry.begin, entry.end);
+						}
 					}
-					if (host < cached_end) return true;
+					for (const auto& [dirty_begin, dirty_end]: m_refresh_share_dirty) {
+						const auto begin_addr = reinterpret_cast<uintptr_t>(dirty_begin);
+						const auto lo_addr =
+						    begin_addr > m_cached_max_hole_bytes ? begin_addr - m_cached_max_hole_bytes : 0;
+						const auto* lo = reinterpret_cast<const uint8_t*>(lo_addr);
+						auto        it = std::ranges::lower_bound(m_cached_holes, lo, {},
+						                                          [](const CachedHole& h) { return h.host; });
+						for (; it != m_cached_holes.end() && it->host < dirty_end; ++it) {
+							const auto* hole_end = it->host + (it->end - it->guest);
+							if (hole_end > dirty_begin) it->share_known = false;
+						}
+					}
+				} else {
+					for (auto& hole: m_cached_holes) hole.share_known = false;
 				}
-				return it != m_shareable.end() && it->first < hole_end;
-			};
-			if (unknown * 16 < m_shareable.size()) {
-				for (const auto idx: m_refresh_stale_idx) {
-					auto& hole = m_cached_holes[idx];
-					if (hole.share_known) continue;
-					const auto* host     = hole.host;
-					const auto* hole_end = host + (hole.end - hole.guest);
-					const auto  it       = m_shareable.upper_bound(host);
-					hole.skip_share      = !overlaps_at(it, host, hole_end);
-					hole.share_known     = true;
-				}
-			} else {
-				auto it = m_shareable.begin();
-				for (const auto idx: m_refresh_stale_idx) {
-					auto& hole = m_cached_holes[idx];
-					if (hole.share_known) continue;
-					const auto* host     = hole.host;
-					const auto* hole_end = host + (hole.end - hole.guest);
-					while (it != m_shareable.end() && it->first <= host) ++it;
-					hole.skip_share  = !overlaps_at(it, host, hole_end);
-					hole.share_known = true;
+				m_cached_shareable_version = locked_ver;
+			}
+			std::size_t unknown = 0;
+			for (const auto idx: m_refresh_stale_idx) {
+				if (!m_cached_holes[idx].share_known) ++unknown;
+			}
+			if (unknown > 0) {
+				const auto overlaps_at = [&](std::map<const uint8_t*, ShareEntry>::iterator it,
+				                             const uint8_t* host, const uint8_t* hole_end) {
+					if (it != m_shareable.begin() && host < std::prev(it)->second.end) return true;
+					return it != m_shareable.end() && it->first < hole_end;
+				};
+				if (unknown * 16 < m_shareable.size()) {
+					for (const auto idx: m_refresh_stale_idx) {
+						auto& hole = m_cached_holes[idx];
+						if (hole.share_known) continue;
+						const auto* host     = hole.host;
+						const auto* hole_end = host + (hole.end - hole.guest);
+						const auto  it       = m_shareable.upper_bound(host);
+						hole.skip_share      = !overlaps_at(it, host, hole_end);
+						hole.share_known     = true;
+					}
+				} else {
+					auto it = m_shareable.begin();
+					for (const auto idx: m_refresh_stale_idx) {
+						auto& hole = m_cached_holes[idx];
+						if (hole.share_known) continue;
+						const auto* host     = hole.host;
+						const auto* hole_end = host + (hole.end - hole.guest);
+						while (it != m_shareable.end() && it->first <= host) ++it;
+						hole.skip_share  = !overlaps_at(it, host, hole_end);
+						hole.share_known = true;
+					}
 				}
 			}
 		}
