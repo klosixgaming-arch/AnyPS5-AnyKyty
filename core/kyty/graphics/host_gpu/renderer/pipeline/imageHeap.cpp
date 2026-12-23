@@ -2586,7 +2586,7 @@ bool ImageHeap::ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpo
 		Common::ScopedLock lock {textures.m_lock};
 		auto& image = textures.m_slot_images[entry.last.sole_image];
 		if (image.serial != m_elements[entry.last.index].serial ||
-		    !CoversColorMetadataSurface(image.info, image.color_metadata_base, desc.info) ||
+		    !image.CoversColorMetadata(desc.info) ||
 		    textures.m_surface_metas.contains(desc.info.metadata.range.address))
 			return false;
 		uploads = image.uploads;
@@ -2700,7 +2700,7 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 			    locked->info.IsDepth() || locked->info.HasStencil() ||
 			    locked->info.data.address > entry.last.data.address ||
 			    entry.last.data.End() > locked->info.data.End() ||
-			    !CoversColorMetadataSurface(locked->info, locked->color_metadata_base, entry.desc.info) ||
+			    !locked->CoversColorMetadata(entry.desc.info) ||
 			    textures.m_surface_metas.contains(entry.desc.info.metadata.range.address)) {
 				return {};
 			}

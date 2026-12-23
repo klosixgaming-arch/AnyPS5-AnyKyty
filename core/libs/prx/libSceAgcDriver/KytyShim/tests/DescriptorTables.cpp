@@ -2913,6 +2913,150 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 		      "dcc active stamping: unmapped-metadata alias ContentChanged invalidates stamp");
 	}
 
+	{
+		const auto           dual_data = base + 0x180000u;
+		const auto           meta_a    = base + 0x190000u;
+		const auto           meta_b    = base + 0x1a0000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(meta_a, codes.data(), codes.size());
+		buffers.InvalidateMemory(meta_a, codes.size());
+		Libs::LibKernel::Memory::WriteBacking(meta_b, codes.data(), codes.size());
+		buffers.InvalidateMemory(meta_b, codes.size());
+		auto val_a = HeapTexture(dual_data);
+		val_a.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(val_a, meta_a);
+		auto val_b = val_a;
+		set_dcc(val_b, meta_b);
+		auto alias_val      = HeapTexture(dual_data);
+		alias_val.dwords[2] = 7u | (7u << 14u);
+		alias_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		IR::ImageResource root;
+		root.dimension           = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto alias_res           = root;
+		alias_res.resource_class = IR::ImageResourceClass::Sampled;
+		alias_res.numeric_class  = Prospero::TextureNumericClass::Float;
+		alias_res.read           = true;
+		const auto alias_bind    = executor.ResolveTexture(alias_res, alias_val);
+		if (!alias_bind.image_id) {
+			Check(false, "dcc multi-meta: alias registers");
+			finish(layout.value);
+			return;
+		}
+		std::vector<IR::DescriptorValue> values {val_a, val_b};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc multi-meta: admit dual DCC metadata views");
+		const auto id_a = ImageHeapTestAccess::BoundImage(heap, val_a);
+		const auto id_b = ImageHeapTestAccess::BoundImage(heap, val_b);
+		Check(static_cast<bool>(id_a) && id_a == id_b, "dcc multi-meta: both views share one image");
+		if (!id_a || id_a != id_b) {
+			finish(layout.value);
+			return;
+		}
+		Check(dispatch(), "dcc multi-meta: stabilize dual DCC metadata views");
+		Check(dispatch(), "dcc multi-meta: stamp dual DCC metadata views");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		const auto ver_before      = textures.GetImage(id_a).ContentVersion();
+		for (uint32_t i = 0; i < 6u; ++i) {
+			Check(dispatch(), "dcc multi-meta: steady dispatch with dual DCC metadata");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before &&
+		          textures.GetImage(id_a).ContentVersion() == ver_before,
+		      "dcc multi-meta: dual disjoint DCC metadata skips steady checks without ContentVersion churn");
+		std::vector<uint8_t> dirty(4096, 0x00);
+		Libs::LibKernel::Memory::WriteBacking(meta_a, dirty.data(), dirty.size());
+		buffers.InvalidateMemory(meta_a, dirty.size());
+		const auto inv_checks   = ImageHeapTestAccess::DccChecks(heap);
+		const auto inv_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc multi-meta: dispatch after modifying meta_a");
+		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks &&
+		          ImageHeapTestAccess::Resolves(heap) > inv_resolves,
+		      "dcc multi-meta: modifying meta_a invalidates stamp");
+	}
+
+	{
+		const auto           mip_data      = right;
+		const auto           mip_meta_full = right + 0x20000u;
+		const auto           mip_meta_1    = right + 0x30000u;
+		std::vector<uint8_t> codes(16384, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(mip_meta_full, codes.data(), codes.size());
+		buffers.InvalidateMemory(mip_meta_full, codes.size());
+		Libs::LibKernel::Memory::WriteBacking(mip_meta_1, codes.data(), codes.size());
+		buffers.InvalidateMemory(mip_meta_1, codes.size());
+		auto full_val      = HeapTexture(mip_data);
+		full_val.dwords[2] = 63u | (63u << 14u);
+		full_val.dwords[3] = 0xfacu | (static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u) |
+		                     (2u << 16u) | (9u << 28u);
+		set_dcc(full_val, mip_meta_full);
+		auto mip1_val      = HeapTexture(mip_data);
+		mip1_val.dwords[2] = 63u | (63u << 14u);
+		mip1_val.dwords[3] = 0xfacu | (static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u) |
+		                     (9u << 28u);
+		set_dcc(mip1_val, mip_meta_1);
+		auto alias_val      = HeapTexture(mip_data);
+		alias_val.dwords[2] = 7u | (7u << 14u);
+		alias_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		IR::ImageResource root;
+		root.dimension           = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		auto alias_res           = root;
+		alias_res.resource_class = IR::ImageResourceClass::Sampled;
+		alias_res.numeric_class  = Prospero::TextureNumericClass::Float;
+		alias_res.read           = true;
+		const auto alias_bind    = executor.ResolveTexture(alias_res, alias_val);
+		if (!alias_bind.image_id) {
+			Check(false, "dcc multi-meta exact: alias registers");
+			finish(layout.value);
+			return;
+		}
+		std::vector<IR::DescriptorValue> values {full_val, mip1_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc multi-meta exact: admit 3-mip and 1-mip DCC views");
+		const auto id_full = ImageHeapTestAccess::BoundImage(heap, full_val);
+		const auto id_mip1 = ImageHeapTestAccess::BoundImage(heap, mip1_val);
+		Check(static_cast<bool>(id_full) && id_full == id_mip1,
+		      "dcc multi-meta exact: 3-mip and 1-mip views share one image");
+		if (!id_full || id_full != id_mip1) {
+			finish(layout.value);
+			return;
+		}
+		Check(dispatch(), "dcc multi-meta exact: stabilize 3-mip and 1-mip views");
+		Check(dispatch(), "dcc multi-meta exact: stamp 3-mip and 1-mip views");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		const auto ver_before      = textures.GetImage(id_full).ContentVersion();
+		for (uint32_t i = 0; i < 6u; ++i) {
+			Check(dispatch(), "dcc multi-meta exact: steady dispatch with 3-mip and 1-mip views");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before &&
+		          textures.GetImage(id_full).ContentVersion() == ver_before,
+		      "dcc multi-meta exact: 1-mip exact view skips steady checks without ContentVersion churn");
+		std::vector<uint8_t> dirty(4096, 0x00);
+		Libs::LibKernel::Memory::WriteBacking(mip_meta_1, dirty.data(), dirty.size());
+		buffers.InvalidateMemory(mip_meta_1, dirty.size());
+		const auto inv_checks   = ImageHeapTestAccess::DccChecks(heap);
+		const auto inv_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc multi-meta exact: dispatch after modifying mip_meta_1");
+		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks &&
+		          ImageHeapTestAccess::Resolves(heap) > inv_resolves,
+		      "dcc multi-meta exact: modifying mip_meta_1 invalidates stamp");
+	}
+
 	finish(layout.value);
 }
 
