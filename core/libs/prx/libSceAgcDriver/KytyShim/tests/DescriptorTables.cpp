@@ -2018,8 +2018,8 @@ void CheckHeapDccAliasedAndNarrowScans(GraphicContext& graphics, uint64_t addres
 		          ImageHeapTestAccess::Resolves(heap) == resteady_resolves,
 		      "dcc aliased stamp: restamps cleanly after alias write");
 
-		for (uint32_t extra = 1u; extra <= 8u; ++extra) {
-			auto extra_desc = HeapTexture(data + uint64_t {extra} * 0x100u);
+		for (uint32_t extra = 1u; extra <= 32u; ++extra) {
+			auto extra_desc = HeapTexture(data + uint64_t {extra % 8u} * 0x100u);
 			extra_desc.dwords[2] = 7u + (extra << 14u);
 			const auto extra_bind = executor.ResolveTexture(
 			    IR::ImageHeapResource(root, IR::ImageHeapKind(root, extra_desc)), extra_desc);
@@ -3055,6 +3055,76 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks &&
 		          ImageHeapTestAccess::Resolves(heap) > inv_resolves,
 		      "dcc multi-meta exact: modifying mip_meta_1 invalidates stamp");
+	}
+
+	{
+		const auto           st_depth_data = base + 0x1c0000u;
+		const auto           st_data       = base + 0x1d0000u;
+		const auto           st_meta       = base + 0x1e0000u;
+		std::vector<uint8_t> codes(4096, 0xc0);
+		Libs::LibKernel::Memory::WriteBacking(st_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(st_meta, codes.size());
+		auto dcc_val = HeapTexture(st_data);
+		dcc_val.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		set_dcc(dcc_val, st_meta);
+		IR::ImageResource root;
+		root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		TextureCache::ImageDesc depth_desc {};
+		depth_desc.type                      = TextureCache::BindingType::DepthTarget;
+		depth_desc.info.data                 = {st_depth_data, 0x10000u};
+		depth_desc.info.stencil              = {st_data, 0x10000u};
+		depth_desc.info.pixel_format         = vk::Format::eD32SfloatS8Uint;
+		depth_desc.info.guest_format         = Prospero::BufferFormat::k32Float;
+		depth_desc.info.type                 = Prospero::ImageType::kColor2D;
+		depth_desc.info.extent               = vk::Extent3D {16u, 16u, 1u};
+		depth_desc.info.resources            = {1u, 1u};
+		depth_desc.info.tile_mode            = Prospero::TileMode::kDepth;
+		depth_desc.info.bytes_per_block      = 4u;
+		depth_desc.info.pitch                = 64u;
+		depth_desc.info.UpdateSize();
+		depth_desc.info.stencil              = {st_data, 0x10000u};
+		depth_desc.view_info.format          = vk::Format::eD32SfloatS8Uint;
+		depth_desc.view_info.type            = vk::ImageViewType::e2D;
+		depth_desc.view_info.aspect          = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+		depth_desc.view_info.usage           = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+		const auto depth_id                  = textures.FindImage(depth_desc, true);
+		ImageId    stencil_id {};
+		const auto depth_view = depth_id
+		                            ? textures.FindDepthTarget(depth_id, depth_desc, &stencil_id, {1.0f, 0u})
+		                            : vk::ImageView {};
+		if (!depth_id || !depth_view || !stencil_id) {
+			Check(false, "dcc stencil alias: depth+stencil target registers");
+			finish(layout.value);
+			return;
+		}
+		auto& stencil_image = textures.GetImage(stencil_id);
+		auto& depth_image   = textures.GetImage(depth_id);
+		Check(stencil_image.depth_id == depth_id && stencil_image.registered,
+		      "dcc stencil alias: stencil plane links to parent depth image");
+		std::vector<IR::DescriptorValue> values {dcc_val};
+		const auto                       dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc stencil alias: admit color DCC image overlapping stencil plane");
+		Check(dispatch(), "dcc stencil alias: stamp color DCC image overlapping stencil plane");
+		const auto checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		for (uint32_t i = 0; i < 4u; ++i) {
+			Check(dispatch(), "dcc stencil alias: steady dispatch with stencil-plane alias");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == checks_before &&
+		          ImageHeapTestAccess::Resolves(heap) == resolves_before,
+		      "dcc stencil alias: stencil-plane alias skips steady checks");
+		depth_image.ContentChanged();
+		const auto inv_checks = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc stencil alias: dispatch after parent depth ContentChanged");
+		Check(ImageHeapTestAccess::DccChecks(heap) > inv_checks,
+		      "dcc stencil alias: parent depth ContentChanged invalidates stamp");
 	}
 
 	finish(layout.value);

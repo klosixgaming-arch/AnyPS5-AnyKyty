@@ -191,10 +191,11 @@ private:
 		ImageId    sole_image;
 	};
 
-	static constexpr size_t MaxStampAliases = 8;
+	static constexpr size_t MaxStampAliases = 32;
 
 	struct DccStampAlias {
 		ImageId  id;
+		ImageId  depth_id;
 		uint64_t serial    = 0;
 		uint64_t content   = 0;
 		uint64_t uploads   = 0;
@@ -614,7 +615,7 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_image_set_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_cached_backing_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
-	static constexpr size_t SoleBackingCacheSize = 256;
+	static constexpr size_t SoleBackingCacheSize = 4096;
 	struct SoleBackingCacheEntry {
 		uint64_t address = 0;
 		uint64_t size    = 0;
