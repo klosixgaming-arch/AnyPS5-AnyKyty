@@ -1102,6 +1102,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	LibKernel::Memory::PopulatedRunsCursor cursor_cache;
+	const bool                             no_share_needed = WindowsViewImports() || !UsingSharedHostImports();
 	m_refresh_made.clear();
 	m_refresh_holes.clear();
 	m_refresh_written.clear();
@@ -1109,9 +1110,26 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 	bool share_dirty = false;
 	for (const auto idx: m_refresh_stale_idx) {
 		const auto& hole           = m_cached_holes[idx];
-		const auto  made_before    = m_refresh_made.size();
-		const auto  holes_before   = m_refresh_holes.size();
-		const bool  can_skip_share = counted && cache_usable && !share_dirty && hole.skip_share;
+		const bool  can_skip_share = no_share_needed || (counted && cache_usable && !share_dirty && hole.skip_share);
+		if (counted && cache_usable && can_skip_share && !HostImportAuditEnabled() && hole.host != nullptr &&
+		    hole.host >= view && hole.in_guest != hole.in_direct) {
+			const auto h_off   = static_cast<uint64_t>(hole.host - view);
+			const auto h_bytes = hole.end - hole.guest;
+			const auto h_end   = h_off + h_bytes;
+			const bool empty   = hole.in_guest
+			                         ? (h_off >= cursor_cache.guest_empty_begin && h_end <= cursor_cache.guest_empty_end)
+			                         : (h_off >= cursor_cache.direct_empty_begin && h_end <= cursor_cache.direct_empty_end);
+			if (empty) {
+				m_refresh_unchanged.emplace_back(hole.guest, Hole {.end           = hole.end,
+				                                                   .host          = hole.host,
+				                                                   .blocks        = guest_blocks,
+				                                                   .direct_blocks = direct_blocks,
+				                                                   .epoch         = epoch});
+				continue;
+			}
+		}
+		const auto made_before  = m_refresh_made.size();
+		const auto holes_before = m_refresh_holes.size();
 		ImportPopulated(hole.host, hole.guest, hole.end - hole.guest, m_refresh_made, m_refresh_holes,
 		                counted ? &cursor_cache : nullptr, &m_refresh_runs, can_skip_share);
 		if (m_refresh_made.size() != made_before) share_dirty = true;
