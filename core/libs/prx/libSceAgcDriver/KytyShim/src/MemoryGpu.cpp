@@ -311,9 +311,11 @@ AroundBackingPage QueryAroundBackingPage(uint64_t vaddr) {
 		return {};
 	}
 	if (!Graphics::GuestGpu::IsGpuThread() || GetGpuResources().GetTextureCache().IsRegionGpuModified(page, PageSize)) {
-		return {.gpu_owned = true, .backing = nullptr};
+		return {.gpu_owned = true, .gpu_clean = false, .backing = nullptr};
 	}
-	return {.gpu_owned = true, .backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize))};
+	const auto* backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
+	const bool  clean   = backing != nullptr && !buffers.HasGpuDirtyBytes(page, PageSize);
+	return {.gpu_owned = true, .gpu_clean = clean, .backing = backing};
 }
 
 bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing) {
@@ -351,6 +353,7 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 	backing = nullptr;
 	const auto page = address & ~(PageSize - 1);
 	if (!ahead && Graphics::PipelineCache::HasExecuteGuestWrite(page, PageSize)) {
+		backing = FindAroundBackingPage(address);
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 	}
 	if (!MayFaultOnGpuRead(page, PageSize)) {
@@ -359,14 +362,27 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 	if (!Graphics::GuestGpu::IsGpuThread()) {
 		if (!ahead) return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
 		backing = FindAheadAroundBackingPage(address);
+		if (backing != nullptr && g_gpu_resources != nullptr &&
+		    !GetGpuResources().GetTextureCache().MayHoldGpuModifiedImages(page, PageSize) &&
+		    GetGpuResources().GetBufferCache().NoGpuBytesNow(page, PageSize)) {
+			g_ahead_around.read.fetch_add(1, std::memory_order_relaxed);
+			return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Backing;
+		}
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 	}
-	return ahead ? Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct : Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
+	if (ahead) {
+		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
+	}
+	const auto queried = QueryAroundBackingPage(address);
+	backing            = queried.backing;
+	return queried.gpu_clean ? Graphics::ShaderRecompiler::IR::SrtWalkerPage::Backing
+	                         : Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 }
 
 bool WalkerGuestRead(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing) {
 	if (ahead) return TryReadAroundGpuWritesAhead(address, &value, sizeof(value), backing);
 	if (Graphics::PipelineCache::ReadExecuteGuestWord(address, value)) return true;
+	if (backing != nullptr) return TryReadAroundGpuWritesOnPage(address, &value, sizeof(value), backing);
 	return MayFaultOnGpuRead(address, sizeof(value)) && TryReadAroundGpuWrites(address, &value, sizeof(value));
 }
 
