@@ -702,14 +702,17 @@ private:
 	                              uint64_t tick, bool is_write);
 	void CompleteFollowerPages(std::span<const ReadbackQueueRead::Follower> followers);
 	struct MirrorLine {
-		uint32_t slot       = 0;
-		uint64_t tick       = 0;
-		uint64_t dirty_tick = 0;
-		uint64_t last_use   = 0;
+		uint32_t slot           = 0;
+		uint32_t unread_copies  = 0;
+		uint64_t tick           = 0;
+		uint64_t last_copy_tick = 0;
+		uint64_t dirty_tick     = 0;
+		uint64_t last_use       = 0;
 	};
-	static constexpr uint64_t MirrorLineSize      = 64;
-	static constexpr uint64_t MirrorMaxRead       = 256;
-	static constexpr uint32_t MaxMirrorLines      = 8192;
+	static constexpr uint64_t MirrorLineSize        = 64;
+	static constexpr uint64_t MirrorMaxRead         = 256;
+	static constexpr uint32_t MaxMirrorLines        = 8192;
+	static constexpr uint32_t MaxUnreadMirrorCopies = 8;
 	void                      SubmitGuestMirror(SubmitInfo& submit);
 	void                      TickGuestMirror();
 	std::unique_ptr<GuestMirror> m_guest_mirror;
@@ -749,9 +752,11 @@ private:
 	void                      MarkMirrorLinesWritten(uint64_t vaddr, uint64_t size, uint64_t tick);
 	void                      AddMirrorLine(uint64_t line);
 	void                      RecordMirrorCopies(CommandBuffer& command);
+	void                      RecordMirrorCopiesImpl(CommandBuffer& command);
 	std::map<uint64_t, MirrorLine> m_mirror_lines;
 	std::vector<uint64_t>          m_mirror_dirty;
 	std::vector<uint32_t>          m_mirror_free_slots;
+	mutable std::array<std::atomic<uint64_t>, MaxMirrorLines> m_mirror_slot_read_tick {};
 	std::unique_ptr<Buffer>        m_mirror;
 	uint64_t                       m_mirror_uses      = 0;
 	static constexpr size_t        AheadMirrorSlots   = MaxMirrorLines;

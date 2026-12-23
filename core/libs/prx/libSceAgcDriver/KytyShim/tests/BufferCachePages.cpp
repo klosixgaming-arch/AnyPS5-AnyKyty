@@ -88,6 +88,26 @@ struct BufferCacheTestAccess {
 	static uint64_t ReadAheadCp(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t forward_limit) {
 		return cache.ReadAheadCpSize(vaddr, size, forward_limit);
 	}
+
+	static void AddMirrorLine(BufferCache& cache, uint64_t line) {
+		cache.AddMirrorLine(line);
+	}
+
+	static void MarkMirrorLineWritten(BufferCache& cache, uint64_t line, uint64_t tick) {
+		cache.MarkMirrorLinesWritten(line, BufferCache::MirrorLineSize, tick);
+	}
+
+	static void RecordMirrorCopies(BufferCache& cache, CommandBuffer& command) {
+		cache.RecordMirrorCopiesImpl(command);
+	}
+
+	static bool HasMirrorLine(const BufferCache& cache, uint64_t line) {
+		return cache.m_mirror_lines.find(line) != cache.m_mirror_lines.end();
+	}
+
+	static uint32_t MaxUnreadMirrorCopies() {
+		return BufferCache::MaxUnreadMirrorCopies;
+	}
 };
 
 }
@@ -136,6 +156,39 @@ const char* CheckReadbackCopyAttribution(BufferCache& buffers, uint64_t block) {
 	    std::array<uint64_t, 3> {0, 0, 0}) {
 		return "a request without a new copy counted transferred bytes";
 	}
+	return nullptr;
+}
+
+const char* CheckUnreadMirrorLineExpiration(CommandScheduler& scheduler, BufferCache& buffers, uint64_t block) {
+	const auto cold_line = block + 6 * Page;
+	const auto hot_line  = block + 7 * Page;
+	(void)buffers.ObtainRange(cold_line, 64u, true);
+	(void)buffers.ObtainRange(hot_line, 64u, true);
+	BufferCacheTestAccess::AddMirrorLine(buffers, cold_line);
+	BufferCacheTestAccess::AddMirrorLine(buffers, hot_line);
+	const auto limit = BufferCacheTestAccess::MaxUnreadMirrorCopies();
+	uint64_t   tick  = scheduler.CurrentTick();
+	for (uint32_t i = 0; i <= limit; ++i) {
+		BufferCacheTestAccess::RecordMirrorCopies(buffers, scheduler.Current());
+		scheduler.Flush();
+		scheduler.Wait(scheduler.CurrentTick() - 1);
+		uint32_t hot_val = 0;
+		(void)buffers.TryReadAheadMirrored(hot_line, &hot_val, sizeof(hot_val));
+		tick = scheduler.CurrentTick();
+		BufferCacheTestAccess::MarkMirrorLineWritten(buffers, cold_line, tick);
+		BufferCacheTestAccess::MarkMirrorLineWritten(buffers, hot_line, tick);
+	}
+	BufferCacheTestAccess::RecordMirrorCopies(buffers, scheduler.Current());
+	scheduler.Flush();
+	scheduler.Wait(scheduler.CurrentTick() - 1);
+	if (BufferCacheTestAccess::HasMirrorLine(buffers, cold_line)) {
+		return "unread mirror line was not evicted after MaxUnreadMirrorCopies overwrites";
+	}
+	if (!BufferCacheTestAccess::HasMirrorLine(buffers, hot_line)) {
+		return "actively read mirror line was prematurely evicted";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, cold_line, 64u, cold_line, cold_line + Page);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, hot_line, 64u, hot_line, hot_line + Page);
 	return nullptr;
 }
 
@@ -1013,6 +1066,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 			failures += Report(CheckWaitLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, label_pages + Page));
 			renderer.UnmapMemory(label_pages, 2 * Page);
 		}
+	}
+	if (failures == 0) {
+		failures += Report(CheckUnreadMirrorLineExpiration(scheduler, buffers, first));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
