@@ -139,6 +139,39 @@ public:
 		});
 	}
 
+	template <typename Func>
+	void ForEachUnheldGapInRanges(const RangeSet& mapped, uint64_t vaddr, uint64_t size, Func&& func) const {
+		if (size == 0 || UINT64_MAX - vaddr < size) return;
+		std::vector<std::pair<uint64_t, uint64_t>> unheld;
+		{
+			std::lock_guard lock(m_mutex);
+			auto            hole_it = m_holes.end();
+			bool            started = false;
+			mapped.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
+				if (begin >= end) return;
+				ForEachGap(begin, end - begin, [&](uint64_t from, uint64_t to) {
+					if (from >= to) return;
+					if (!started || (hole_it != m_holes.end() && hole_it->first > from)) {
+						hole_it = m_holes.upper_bound(from);
+						if (hole_it != m_holes.begin() && std::prev(hole_it)->second.end > from) --hole_it;
+						started = true;
+					} else {
+						while (hole_it != m_holes.end() && hole_it->second.end <= from) ++hole_it;
+					}
+					auto at = from;
+					for (; hole_it != m_holes.end() && hole_it->first < to; ++hole_it) {
+						if (hole_it->second.deferred) continue;
+						if (at < hole_it->first) unheld.emplace_back(at, hole_it->first);
+						at = std::max(at, hole_it->second.end);
+						if (at >= to) break;
+					}
+					if (at < to) unheld.emplace_back(at, to);
+				});
+			});
+		}
+		for (const auto& [from, to]: unheld) func(from, to);
+	}
+
 private:
 	struct Hole {
 		uint64_t end    = 0;
@@ -146,6 +179,7 @@ private:
 		uint64_t blocks        = UINT64_MAX;
 		uint64_t direct_blocks = UINT64_MAX;
 		uint64_t epoch         = UINT64_MAX;
+		uint64_t id            = 0;
 		bool deferred         = false;
 	};
 
@@ -205,6 +239,7 @@ private:
 	                                   bool skip_share = false);
 	void               ReportImportAudit(bool final = false);
 	void               UpdateHoleFlagsLocked();
+	void               RecordHoleDeltaLocked(uint64_t guest, const Hole& hole, bool added);
 	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
 	                                   uint64_t epoch);
 	void               DropHolesLocked(uint64_t begin, uint64_t end, bool update_flags = true);
@@ -221,7 +256,9 @@ private:
 	[[nodiscard]] bool Unshare(Imported& import);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
+	void               WriteZeroRange(uint64_t begin, uint64_t end);
 	void               WriteEntriesBatch(std::span<const Imported> batch);
+	void               PublishArrivals();
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
 	void               Retire(Imported& import, uint64_t tick);
 	bool               WaitTick(uint64_t tick);
@@ -263,6 +300,7 @@ private:
 	uint64_t              m_refused       = 0;
 	HoleChecks            m_hole_checks;
 	uint64_t              m_holes_version = 0;
+	uint64_t              m_next_hole_id  = 1;
 	struct QuietRefresh {
 		uint64_t begin   = 0;
 		uint64_t end     = 0;
@@ -279,22 +317,39 @@ private:
 		uint64_t blocks        = UINT64_MAX;
 		uint64_t direct_blocks = UINT64_MAX;
 		uint64_t epoch         = UINT64_MAX;
+		uint64_t id            = 0;
 		bool     in_guest      = false;
 		bool     in_direct     = false;
 		bool     skip_share    = false;
+		bool     share_known   = false;
 	};
+	struct HoleDelta {
+		uint64_t guest         = 0;
+		uint64_t end           = 0;
+		uint8_t* host          = nullptr;
+		uint64_t blocks        = UINT64_MAX;
+		uint64_t direct_blocks = UINT64_MAX;
+		uint64_t epoch         = UINT64_MAX;
+		uint64_t id            = 0;
+		bool     added         = false;
+	};
+	static constexpr std::size_t               MaxCachedHoleDeltas        = 256;
+	std::vector<HoleDelta>                     m_cached_hole_deltas;
+	bool                                       m_cached_hole_deltas_overflow = false;
+	bool                                       m_has_deferred_holes          = false;
 	std::mutex                                 m_refresh_mutex;
 	std::vector<CachedHole>                    m_cached_holes;
 	std::vector<CachedHole>                    m_cached_holes_prev;
-	uint64_t                                   m_holes_external_version   = 0;
-	uint64_t                                   m_cached_external_version  = UINT64_MAX;
+	std::vector<HoleDelta>                     m_refresh_hole_deltas;
 	uint64_t                                   m_cached_holes_version     = UINT64_MAX;
 	uint64_t                                   m_cached_shareable_version = UINT64_MAX;
+	uint64_t                                   m_cached_max_hole_bytes    = 0;
 	uint64_t                                   m_cached_begin             = 0;
 	uint64_t                                   m_cached_end               = 0;
 	const uint8_t*                             m_cached_view              = nullptr;
 	uint64_t                                   m_cached_guest_bytes       = 0;
 	uint64_t                                   m_cached_view_bytes        = 0;
+	bool                                       m_cached_has_non_file      = false;
 	std::vector<std::size_t>                   m_refresh_stale_idx;
 	std::vector<std::pair<uint64_t, uint64_t>> m_refresh_deferred;
 	std::vector<std::pair<uint64_t, uint64_t>> m_refresh_runs;
@@ -315,10 +370,22 @@ private:
 	};
 	std::mutex                            m_heap_mutex;
 	std::array<HeapBudget, VK_MAX_MEMORY_HEAPS> m_heap_budgets {};
+	struct ShareEntry {
+		VkDeviceMemory memory = {};
+		const uint8_t* end    = nullptr;
+	};
+	struct ShareDirty {
+		uint64_t       version = 0;
+		const uint8_t* begin   = nullptr;
+		const uint8_t* end     = nullptr;
+	};
 	std::mutex                            m_hosted_mutex;
 	std::atomic<uint64_t>                 m_shareable_version {0};
 	std::map<VkDeviceMemory, Hosted>      m_hosted;
-	std::map<const uint8_t*, VkDeviceMemory> m_shareable;
+	std::map<const uint8_t*, ShareEntry>  m_shareable;
+	std::vector<ShareDirty>               m_shareable_dirty;
+	std::vector<std::pair<const uint8_t*, const uint8_t*>> m_refresh_share_dirty;
+	void NoteShareableChangeLocked(const uint8_t* begin, const uint8_t* end);
 };
 
 }

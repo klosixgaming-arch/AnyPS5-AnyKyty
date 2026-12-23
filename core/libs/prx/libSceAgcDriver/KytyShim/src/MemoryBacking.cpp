@@ -396,13 +396,60 @@ ShareTable& Shares() {
 	return *shares;
 }
 
-void ReleaseShares(uint64_t address, uint64_t bytes) {
-	Pages().ForEachBacking(address, bytes, [](uint32_t entry) { Shares().Change(entry, false); });
-}
-
 ViewState& State() {
 	static auto* state = new ViewState;
 	return *state;
+}
+
+std::atomic<uint64_t> g_guest_discard_epoch {0};
+std::atomic<uint64_t> g_guest_discard_pending {0};
+std::mutex g_guest_discard_mutex;
+std::vector<std::pair<uint64_t, uint64_t>> g_pending_guest_discards;
+
+bool GuestFileHasData(uint64_t address, uint64_t bytes) noexcept {
+#ifdef _WIN32
+	static_cast<void>(address);
+	static_cast<void>(bytes);
+	return true;
+#else
+	const auto& state = State();
+	if (state.guest_file < 0 || bytes == 0 || address >= state.guest_bytes) return false;
+	const auto clamped_end = std::min(state.guest_bytes, bytes > state.guest_bytes - address ? state.guest_bytes : address + bytes);
+	const off_t found = ::lseek(state.guest_file, static_cast<off_t>(address), SEEK_DATA);
+	return found >= 0 && static_cast<uint64_t>(found) < clamped_end;
+#endif
+}
+
+bool ReleaseShares(uint64_t address, uint64_t bytes) {
+	const auto max_guest_entry = static_cast<uint32_t>(State().guest_bytes >> PageBits);
+	bool       released_guest  = false;
+	Pages().ForEachBacking(address, bytes, [&](uint32_t entry) {
+		if (entry <= max_guest_entry) released_guest = true;
+		Shares().Change(entry, false);
+	});
+	return released_guest;
+}
+
+bool CompletePendingGuestDiscards(uint64_t address, uint64_t bytes) {
+	if (bytes == 0 || g_guest_discard_pending.load(std::memory_order_acquire) == 0) return false;
+	GuestDeliveryLock discard_lock(g_guest_discard_mutex);
+	if (g_pending_guest_discards.empty()) return false;
+	const auto end       = address + bytes;
+	bool       completed = false;
+	std::vector<std::pair<uint64_t, uint64_t>> kept;
+	kept.reserve(g_pending_guest_discards.size());
+	for (const auto& [pb, pe]: g_pending_guest_discards) {
+		if (address >= pe || pb >= end) {
+			kept.emplace_back(pb, pe);
+			continue;
+		}
+		completed = true;
+		if (pb < address) kept.emplace_back(pb, address);
+		if (pe > end) kept.emplace_back(end, pe);
+	}
+	g_pending_guest_discards.swap(kept);
+	g_guest_discard_pending.store(g_pending_guest_discards.size(), std::memory_order_release);
+	return completed;
 }
 
 std::atomic<uint64_t> g_probe_calls {0};
@@ -929,11 +976,18 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 		if (pages.AnyMapped(address, bytes)) {
 			if (g_unmap_hook != nullptr) g_unmap_hook(address, bytes);
 			std::vector<std::pair<uint64_t, uint64_t>> peers;
+			bool                                       released_guest = false;
 			{
 				GuestDeliveryLock map_lock(DirectMappingsMutex());
-				ReleaseShares(address, bytes);
+				released_guest = ReleaseShares(address, bytes);
 				pages.Store(address, bytes, 0, false);
 				EraseDirectMappings(address, bytes, peers);
+			}
+			if (released_guest && GuestFileHasData(address, bytes)) {
+				GuestDeliveryLock discard_lock(g_guest_discard_mutex);
+				g_guest_discard_epoch.fetch_add(1, std::memory_order_release);
+				g_pending_guest_discards.emplace_back(address, address + bytes);
+				g_guest_discard_pending.store(g_pending_guest_discards.size(), std::memory_order_release);
 			}
 			BumpBackingEpoch(address, bytes);
 			BumpBackingPeers(peers);
@@ -945,11 +999,16 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 		const bool mapped = pages.AnyMapped(address, bytes);
 		if (mapped && g_unmap_hook != nullptr) g_unmap_hook(address, bytes);
 		std::vector<std::pair<uint64_t, uint64_t>> peers;
+		bool                                       released_guest = false;
 		{
 			GuestDeliveryLock map_lock(DirectMappingsMutex());
-			ReleaseShares(address, bytes);
+			released_guest = ReleaseShares(address, bytes);
 			pages.Store(address, bytes, 0, false);
 			EraseDirectMappings(address, bytes, peers);
+		}
+		const bool completed_pending = CompletePendingGuestDiscards(address, bytes);
+		if (completed_pending || (released_guest && GuestFileHasData(address, bytes))) {
+			g_guest_discard_epoch.fetch_add(1, std::memory_order_release);
 		}
 		BumpBackingEpoch(address, bytes);
 		BumpBackingPeers(peers);
@@ -966,9 +1025,10 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 		step = true;
 	}
 	std::vector<std::pair<uint64_t, uint64_t>> peers;
+	bool                                       released_guest = false;
 	{
 		GuestDeliveryLock map_lock(DirectMappingsMutex());
-		ReleaseShares(address, bytes);
+		released_guest = ReleaseShares(address, bytes);
 		pages.Store(address, bytes, first, step);
 		if (step) {
 			for (uint64_t page = 0; page < bytes >> PageBits; ++page) {
@@ -979,6 +1039,10 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 		if (step) {
 			InsertDirectMapping(address, bytes, offset, peers);
 		}
+	}
+	const bool completed_pending = CompletePendingGuestDiscards(address, bytes);
+	if (completed_pending || (!step && released_guest)) {
+		g_guest_discard_epoch.fetch_add(1, std::memory_order_release);
 	}
 	BumpBackingEpoch(address, bytes);
 	BumpBackingPeers(peers);
@@ -1563,6 +1627,13 @@ bool IsBackingOrZeroReadable(uint64_t vaddr, uint64_t size) {
 
 uint64_t BackingEpoch() noexcept {
 	return g_backing_epoch.load(std::memory_order_acquire);
+}
+
+uint64_t GuestDiscardEpoch() noexcept {
+	if (g_guest_discard_pending.load(std::memory_order_acquire) != 0) {
+		return UINT64_MAX;
+	}
+	return g_guest_discard_epoch.load(std::memory_order_acquire);
 }
 
 namespace {
