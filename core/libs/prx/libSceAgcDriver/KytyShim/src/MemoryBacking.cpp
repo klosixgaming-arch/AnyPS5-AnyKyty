@@ -381,6 +381,7 @@ ViewState& State() {
 
 std::atomic<uint64_t> g_guest_discard_epoch {0};
 std::atomic<uint64_t> g_guest_discard_pending {0};
+std::mutex g_guest_discard_mutex;
 std::vector<std::pair<uint64_t, uint64_t>> g_pending_guest_discards;
 
 bool GuestFileHasData(uint64_t address, uint64_t bytes) noexcept {
@@ -408,7 +409,9 @@ bool ReleaseShares(uint64_t address, uint64_t bytes) {
 }
 
 bool CompletePendingGuestDiscards(uint64_t address, uint64_t bytes) {
-	if (g_pending_guest_discards.empty() || bytes == 0) return false;
+	if (bytes == 0 || g_guest_discard_pending.load(std::memory_order_acquire) == 0) return false;
+	GuestDeliveryLock discard_lock(g_guest_discard_mutex);
+	if (g_pending_guest_discards.empty()) return false;
 	const auto end       = address + bytes;
 	bool       completed = false;
 	std::vector<std::pair<uint64_t, uint64_t>> kept;
@@ -959,6 +962,7 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 				EraseDirectMappings(address, bytes, peers);
 			}
 			if (released_guest && GuestFileHasData(address, bytes)) {
+				GuestDeliveryLock discard_lock(g_guest_discard_mutex);
 				g_guest_discard_epoch.fetch_add(1, std::memory_order_release);
 				g_pending_guest_discards.emplace_back(address, address + bytes);
 				g_guest_discard_pending.store(g_pending_guest_discards.size(), std::memory_order_release);

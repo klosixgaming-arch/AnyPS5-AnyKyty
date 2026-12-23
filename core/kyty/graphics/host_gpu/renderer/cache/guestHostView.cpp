@@ -1065,8 +1065,8 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 				                          view_bytes - static_cast<uint64_t>(delta.host - view);
 				const auto offset    = in_range ? static_cast<uint64_t>(delta.host - view) : 0;
 				const auto bytes     = delta.end - delta.guest;
-				const bool in_guest  = !in_range || offset < guest_bytes;
-				const bool in_direct = !in_range || offset + bytes > guest_bytes;
+				const bool in_guest  = in_range && offset < guest_bytes;
+				const bool in_direct = in_range && offset + bytes > guest_bytes;
 				if (bytes > m_cached_max_hole_bytes) m_cached_max_hole_bytes = bytes;
 				if (!in_guest && !in_direct) m_cached_has_non_file = true;
 				auto pos = std::ranges::lower_bound(m_cached_holes, delta.host, {},
@@ -1171,8 +1171,8 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 				const auto offset    = in_range ? static_cast<uint64_t>(at->second.host - view) : 0;
 				const auto bytes     = at->second.end - at->first;
 				max_hole_bytes       = std::max(max_hole_bytes, bytes);
-				const bool in_guest  = !in_range || offset < guest_bytes;
-				const bool in_direct = !in_range || offset + bytes > guest_bytes;
+				const bool in_guest  = in_range && offset < guest_bytes;
+				const bool in_direct = in_range && offset + bytes > guest_bytes;
 				if (!in_guest && !in_direct) has_non_file = true;
 				m_cached_holes.push_back({.guest         = at->first,
 				                          .end           = at->second.end,
