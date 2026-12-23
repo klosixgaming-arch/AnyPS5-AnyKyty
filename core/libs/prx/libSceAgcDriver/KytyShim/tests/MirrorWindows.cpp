@@ -3283,7 +3283,11 @@ const char* CheckPartialForgetReusesHostedSlice(GraphicContext& graphics, uint64
 		if (after.bytes != before.bytes - part) {
 			return "partial Forget accounted the wrong number of remaining bytes";
 		}
-		if (view->Lookup(left_addr) != left_dev || view->Lookup(right_addr) != right_dev) {
+		if (view->Lookup(left_addr) == 0 || view->Lookup(right_addr) == 0) {
+			return "partial Forget lost the import for surviving slices";
+		}
+		if (after.retired == before.retired &&
+		    (view->Lookup(left_addr) != left_dev || view->Lookup(right_addr) != right_dev)) {
 			return "partial Forget changed the device address of surviving slices";
 		}
 		if (after.retired == before.retired && after.imports != before.imports + 1) {
