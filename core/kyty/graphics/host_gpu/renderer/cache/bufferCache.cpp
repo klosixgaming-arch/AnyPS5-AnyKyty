@@ -553,18 +553,11 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 		if constexpr (!async) trace->path = "gpu_main_queue";
 	}
 
-	const vk::BufferMemoryBarrier after {
-	    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-	    .dstAccessMask = vk::AccessFlagBits::eHostRead,
-	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-	    .buffer = download.buffer->Handle(),
-	    .offset = download.offset,
-	    .size = total_size};
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands |
-	                           vk::PipelineStageFlagBits::eHost,
-	                       {}, 0, nullptr, 1, &after, 0, nullptr);
+	                       vk::PipelineStageFlagBits::eAllCommands,
+	                       {}, 0, nullptr, 0, nullptr, 0, nullptr);
+	command.DeferHostReadBarrier(download.buffer->Handle(), vk::PipelineStageFlagBits::eTransfer,
+	                             vk::AccessFlagBits::eTransferWrite);
 	uint64_t written_begin = UINT64_MAX;
 	uint64_t written_end   = 0;
 	for (auto& copy: copies) {
@@ -1919,17 +1912,11 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 	const auto           native = command.Handle();
 	const vk::BufferCopy copy {m_guest_mirror->Offset(vaddr), selected * CopyFeedback::SlotSize, size};
 	RecordMirrorDownload(*m_guest_mirror, native, download_handle, std::span {&copy, 1});
-	const vk::BufferMemoryBarrier after {
-	    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-	    .dstAccessMask = vk::AccessFlagBits::eHostRead,
-	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-	    .buffer = download_handle,
-	    .offset = copy.dstOffset,
-	    .size = size};
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
-	                       1, &after, 0, nullptr);
+	                       vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr,
+	                       0, nullptr, 0, nullptr);
+	command.DeferHostReadBarrier(download_handle, vk::PipelineStageFlagBits::eTransfer,
+	                             vk::AccessFlagBits::eTransferWrite);
 }
 
 bool BufferCache::TryReadCopyFeedback(uint64_t vaddr, uint64_t size, uint64_t cpu_vaddr, uint64_t cpu_size,
@@ -3883,12 +3870,8 @@ void BufferCache::CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t re
 	native.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_wait_layout, 0, writes);
 	native.pushConstants(m_wait_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
 	native.dispatch(1, 1, 1);
-	vk::MemoryBarrier after {};
-	after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	after.dstAccessMask = vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eMemoryWrite;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                       vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eAllCommands,
-	                       {}, 1, &after, 0, nullptr, 0, nullptr);
+	m_scheduler.Current().DeferHostReadBarrier(result.Handle(), vk::PipelineStageFlagBits::eComputeShader,
+	                                           vk::AccessFlagBits::eShaderWrite);
 }
 
 void BufferCache::CommitWriteTicks() {
@@ -4294,11 +4277,8 @@ void BufferCache::RecordProactiveFeedback() {
 	command.EndRendering();
 	const auto native = command.Handle();
 	RecordMirrorDownload(*m_guest_mirror, native, download_handle, copies);
-	vk::MemoryBarrier after {};
-	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
-	                       {}, 1, &after, 0, nullptr, 0, nullptr);
+	command.DeferHostReadBarrier(download_handle, vk::PipelineStageFlagBits::eTransfer,
+	                             vk::AccessFlagBits::eTransferWrite);
 }
 
 namespace {

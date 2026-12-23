@@ -27,7 +27,7 @@ void CommandBuffer::InvalidateDynamicState() const {
 }
 
 void CommandBuffer::Begin() {
-	EXIT_IF(m_rendering || m_pending_shader_writes || IsInvalid());
+	EXIT_IF(m_rendering || m_pending_shader_writes || !m_deferred_host_read_barriers.empty() || IsInvalid());
 	if (m_stream != nullptr) {
 		return;
 	}
@@ -41,8 +41,44 @@ void CommandBuffer::Begin() {
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
 
+void CommandBuffer::DeferHostReadBarrier(vk::Buffer buffer, vk::PipelineStageFlags src_stage,
+                                         vk::AccessFlags src_access) const {
+	if (!buffer) return;
+	for (auto& entry: m_deferred_host_read_barriers) {
+		if (entry.buffer == buffer) {
+			entry.src_stage |= src_stage;
+			entry.src_access |= src_access;
+			return;
+		}
+	}
+	m_deferred_host_read_barriers.push_back({buffer, src_stage, src_access});
+}
+
+void CommandBuffer::FlushDeferredHostReadBarriers() const {
+	if (m_deferred_host_read_barriers.empty()) return;
+	vk::PipelineStageFlags src_stages {};
+	std::vector<vk::BufferMemoryBarrier> barriers;
+	barriers.reserve(m_deferred_host_read_barriers.size());
+	for (const auto& entry: m_deferred_host_read_barriers) {
+		src_stages |= entry.src_stage;
+		barriers.push_back({
+		    .srcAccessMask       = entry.src_access,
+		    .dstAccessMask       = vk::AccessFlagBits::eHostRead,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .buffer              = entry.buffer,
+		    .offset              = 0,
+		    .size                = VK_WHOLE_SIZE,
+		});
+	}
+	m_deferred_host_read_barriers.clear();
+	Handle().pipelineBarrier(src_stages, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
+	                         static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
+}
+
 void CommandBuffer::End() const {
 	EndRendering();
+	FlushDeferredHostReadBarriers();
 	if (m_stream != nullptr) {
 		return;
 	}
