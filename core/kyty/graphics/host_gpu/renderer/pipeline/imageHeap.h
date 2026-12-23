@@ -191,7 +191,8 @@ private:
 		ImageId    sole_image;
 	};
 
-	static constexpr size_t MaxStampAliases = 32;
+	static constexpr size_t MaxStampAliases     = 32;
+	static constexpr size_t InlineWatchedRanges = 16;
 
 	struct DccStampAlias {
 		ImageId  id;
@@ -203,32 +204,48 @@ private:
 	};
 
 	struct DccStamp {
-		ImageId                                    image;
-		uint64_t                                   content               = 0;
-		uint64_t                                   uploads               = 0;
-		uint64_t                                   gpu                   = 0;
-		uint64_t                                   clears                = 0;
-		uint64_t                                   metas                 = 0;
-		uint64_t                                   hot                   = 0;
-		uint64_t                                   cpu                   = 0;
-		uint64_t                                   global_cpu            = 0;
-		uint64_t                                   gc                    = 0;
-		uint64_t                                   image_epoch           = 0;
-		uint64_t                                   mapping_epoch         = 0;
-		uint64_t                                   backing_epoch         = 0;
-		uint64_t                                   color_metadata_base   = 0;
-		uint32_t                                   frame                 = 0;
-		GuestRange                                 image_data {};
-		ImageMetadataInfo                          image_meta {};
-		std::array<DccStampAlias, MaxStampAliases> aliases {};
-		uint8_t                                    alias_count             = 0;
-		bool                                       aliased                 = false;
-		bool                                       hot_pages               = false;
-		bool                                       has_color_metadata_base = false;
-		bool                                       settled                 = false;
-		bool                                       has_gpu                 = false;
-		bool                                       is_gpu_modified         = false;
-		bool                                       valid                   = false;
+		ImageId                                     image;
+		uint64_t                                    content               = 0;
+		uint64_t                                    uploads               = 0;
+		uint64_t                                    gpu                   = 0;
+		uint64_t                                    clears                = 0;
+		uint64_t                                    metas                 = 0;
+		uint64_t                                    hot                   = 0;
+		uint64_t                                    cpu                   = 0;
+		uint64_t                                    page_cpu              = 0;
+		uint64_t                                    global_cpu            = 0;
+		uint64_t                                    gc                    = 0;
+		uint64_t                                    image_epoch           = 0;
+		uint64_t                                    mapping_epoch         = 0;
+		uint64_t                                    backing_epoch         = 0;
+		uint64_t                                    color_metadata_base   = 0;
+		uint32_t                                    frame                 = 0;
+		GuestRange                                  image_data {};
+		ImageMetadataInfo                           image_meta {};
+		std::array<DccStampAlias, MaxStampAliases>  aliases {};
+		std::array<GuestRange, InlineWatchedRanges> watched_ranges {};
+		std::vector<GuestRange>                     watched_overflow;
+		uint8_t                                     alias_count             = 0;
+		uint8_t                                     watched_count           = 0;
+		bool                                        aliased                 = false;
+		bool                                        hot_pages               = false;
+		bool                                        has_color_metadata_base = false;
+		bool                                        has_page_cpu            = false;
+		bool                                        settled                 = false;
+		bool                                        has_gpu                 = false;
+		bool                                        is_gpu_modified         = false;
+		bool                                        valid                   = false;
+
+		template <typename Fn>
+		bool AllWatched(Fn&& fn) const {
+			for (uint8_t i = 0; i < watched_count; ++i) {
+				if (!fn(watched_ranges[i])) return false;
+			}
+			for (const auto& range: watched_overflow) {
+				if (!fn(range)) return false;
+			}
+			return true;
+		}
 	};
 
 	struct DccEntry {
@@ -604,6 +621,7 @@ private:
 	std::vector<DccEntry>                                               m_dcc_watched;
 	EpochChanges                                                        m_dcc_clear_changes;
 	EpochChanges                                                        m_dcc_meta_changes;
+	EpochChanges                                                        m_dcc_gpu_changes;
 	std::vector<GuestRange>                                             m_dcc_dirty_ranges;
 	std::vector<size_t>                                                 m_dcc_dirty_indices;
 	std::vector<ListCopy>                                               m_list_copies;
