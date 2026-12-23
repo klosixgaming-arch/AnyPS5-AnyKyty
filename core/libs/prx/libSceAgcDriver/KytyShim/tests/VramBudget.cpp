@@ -201,6 +201,28 @@ struct VramBudgetTestAccess {
 		return used == 112 * MiB && reserved == 168 * MiB && arena.Used() == 0 && arena.Reserved() == 64 * MiB;
 	}
 
+	static bool CheckRtReadbackRing(RenderContext& renderer) {
+		auto* rt = renderer.GetRayTracing();
+		if (rt == nullptr || !rt->Enabled()) return true;
+		auto& scheduler = renderer.GetCommandScheduler();
+		constexpr uint32_t Batch = 64u;
+		const uint64_t     tick_before = scheduler.CurrentTick();
+		const uint64_t     prep_before = rt->m_preparations.load(std::memory_order_acquire);
+		RayTracing::TlasSource source {};
+		source.layout[3] = RayTracing::PsrHeaderLayout;
+		for (uint32_t i = 0; i < Batch; ++i) {
+			rt->Prepare(scheduler.Current().Handle(), 0, source, {}, 1u, 0u, false, false, 0u);
+		}
+		if (scheduler.CurrentTick() != tick_before) return false;
+		if (rt->m_readbacks.size() < 128u || rt->m_readback_buffer == nullptr) return false;
+		scheduler.Wait(tick_before);
+		scheduler.PopPendingOperations(true);
+		for (uint32_t i = 1u; i <= Batch; ++i) {
+			if (!rt->Outcome(prep_before + i).has_value()) return false;
+		}
+		return rt->m_processed_prepare_id >= Batch;
+	}
+
 	static uint64_t TextureStop(const TextureCache& cache) { return cache.m_stop_gc_memory; }
 	static uint64_t TexturePressure(const TextureCache& cache) { return cache.m_pressure_gc_memory; }
 	static uint64_t TextureCritical(const TextureCache& cache) { return cache.m_critical_gc_memory; }
@@ -1184,6 +1206,7 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 		if (!VramBudgetTestAccess::CheckScratch(textures)) return "scratch did not shrink and regrow after a burst";
 		if (renderer.GetBufferCache().GetUtilityBuffer(MemoryUsage::Upload).Size() != (64ull << 20)) return "upload ring capacity";
 		if (acceleration_storage && !VramBudgetTestAccess::MeasureArena(renderer)) return "acceleration storage retention";
+		if (acceleration_storage && !VramBudgetTestAccess::CheckRtReadbackRing(renderer)) return "RT readback ring stalled or lost outcomes";
 	}
 	if (spill_content) {
 		if (const auto* failure = CheckSpillContent(graphics, scheduler, textures, address, 128, 2)) return failure;

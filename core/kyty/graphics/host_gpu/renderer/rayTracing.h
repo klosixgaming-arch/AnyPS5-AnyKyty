@@ -318,8 +318,9 @@ private:
 			vk::AccelerationStructureKHR handle       = nullptr;
 			uint64_t                     storage_size = 0;
 		};
-		std::unique_ptr<Buffer>   buffer;
-		uint64_t                  tick  = 0;
+		uint64_t                  offset      = 0;
+		uint64_t                  tick        = 0;
+		uint64_t                  prepare_id  = 0;
 		uint32_t                  build_count = 0;
 		std::vector<uint32_t>     build_slots;
 		std::vector<CompactQuery> compact_queries;
@@ -413,7 +414,9 @@ private:
 	uint64_t                     m_context_address   = 0;
 	Arena                        m_arena;
 
-	std::array<Readback, 32 + MaxContexts> m_readbacks;
+	std::unique_ptr<Buffer>                    m_readback_buffer;
+	uint64_t                                   m_readback_stride = 0;
+	std::array<Readback, 128 + MaxContexts>    m_readbacks;
 	vk::QueryPool                m_phase_queries   = nullptr;
 	uint64_t                     m_phase_mask      = 0;
 	double                       m_phase_ns        = 0.0;
@@ -424,9 +427,10 @@ private:
 	bool                     m_reusable = false;
 	std::atomic<uint64_t>    m_generation {0};
 	uint32_t                m_readback_index = 0;
+	uint64_t                m_processed_prepare_id = 0;
 	std::atomic<uint64_t>   m_preparations {0};
 	mutable std::mutex      m_outcome_mutex;
-	std::array<std::pair<uint64_t, PreparationOutcome>, 64> m_outcomes {};
+	std::array<std::pair<uint64_t, PreparationOutcome>, 256> m_outcomes {};
 
 	Common::Mutex             m_mutex;
 	std::vector<PendingSlot>  m_new_slots;
