@@ -2676,6 +2676,147 @@ const char* CheckAliasedImports(GraphicContext& graphics) {
 #endif
 }
 
+const char* CheckWindowsCoalescedImports(GraphicContext& graphics) {
+#ifndef _WIN32
+	static_cast<void>(graphics);
+	return nullptr;
+#else
+	if (Libs::LibKernel::Memory::WindowsSparseDirectShadowEnabled()) return nullptr;
+	constexpr uint64_t Slice   = 0x10000;
+	constexpr uint64_t Slices  = 32;
+	constexpr uint64_t Bytes   = Slices * Slice;
+	constexpr uint64_t Address = WindowsSparseAddress - 128 * WindowsSparseMiB;
+	const auto         first   = static_cast<int64_t>(sceKernelGetDirectMemorySize()) - static_cast<int64_t>(32 * WindowsSparseMiB);
+	std::vector<int64_t> blocks;
+	blocks.reserve(Slices);
+	for (uint64_t index = 0; index < Slices; ++index) {
+		const auto at    = first + static_cast<int64_t>(index * Slice);
+		int64_t    block = 0;
+		if (sceKernelAllocateDirectMemory(at, at + static_cast<int64_t>(Slice), Slice, Slice, 0, &block) != 0) break;
+		blocks.push_back(block);
+		if (block != at) break;
+	}
+	uint64_t mapped = 0;
+	const auto cleanup = [&] {
+		if (mapped != 0) (void)sceKernelMunmap(Address, mapped * Slice);
+		for (const auto block: blocks) {
+			if (block >= 0) (void)sceKernelReleaseDirectMemory(block, Slice);
+		}
+	};
+	if (blocks.size() != Slices || blocks.back() != first + static_cast<int64_t>((Slices - 1) * Slice)) {
+		cleanup();
+		return "could not allocate adjacent direct blocks for Windows coalesced import fixture";
+	}
+	for (; mapped < Slices; ++mapped) {
+		if (!MapWindowsDirectFixture(Address + mapped * Slice, Slice, blocks[mapped])) {
+			cleanup();
+			return "could not map adjacent direct blocks for Windows coalesced import fixture";
+		}
+	}
+	auto* guest = reinterpret_cast<uint32_t*>(Address);
+	for (uint64_t i = 0; i < Bytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i + 77);
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	const auto* view = renderer.GetBufferCache().GetGuestHostView();
+	if (view == nullptr || !view->Enabled()) {
+		Finish(scheduler);
+		cleanup();
+		return nullptr;
+	}
+	AddressReader reader(graphics, scheduler, 16);
+	const auto    imported = [] { return MemoryTelemetry::imported.load(std::memory_order_relaxed); };
+	const auto    reads    = [&](uint64_t guest_address) {
+		const auto page = view->Lookup(guest_address & ~(GuestHostView::PageSize - 1));
+		if (page == 0) return false;
+		reader.Record(scheduler, page + (guest_address & (GuestHostView::PageSize - 1)), 8);
+		Finish(scheduler);
+		const auto words = reader.Words(8);
+		return std::memcmp(words.data(), reinterpret_cast<const void*>(guest_address), 8) == 0;
+	};
+	const auto verify = [&]() -> const char* {
+		const auto base_imported = imported();
+		const auto before        = view->Totals();
+		if (!renderer.MapMemory(Address, Slice)) return "could not admit pending-cancel direct slice";
+		renderer.UnmapMemory(Address, Slice);
+		renderer.PrepareBda(false, false);
+		if (view->Lookup(Address) != 0 || imported() != base_imported) {
+			return "unmapping a pending Windows direct slice before publish leaked an import";
+		}
+		for (uint64_t index = 0; index < Slices; ++index) {
+			if (!renderer.MapMemory(Address + index * Slice, Slice)) {
+				return "could not admit batched direct slice";
+			}
+		}
+		renderer.PrepareBda(false, false);
+		if (view->Totals().refused != before.refused) return "batched Windows direct import was refused";
+		if (imported() != base_imported + Bytes) return "batched Windows direct import accounted wrong bytes";
+		const auto first_dev = view->Lookup(Address);
+		if (first_dev == 0) return "batched Windows direct import left first slice unresolved";
+		for (uint64_t index = 0; index < Slices; ++index) {
+			if (view->Lookup(Address + index * Slice) != first_dev + index * Slice) {
+				return "batched Windows direct slices did not coalesce into one contiguous device address slab";
+			}
+		}
+		if (!reads(Address) || !reads(Address + (Slices / 2) * Slice) || !reads(Address + Bytes - 8)) {
+			return "coalesced Windows direct slab did not read guest data";
+		}
+		renderer.UnmapMemory(Address, Bytes);
+		Finish(scheduler);
+		renderer.PrepareBda(false, false);
+		if (imported() != base_imported) return "unmapping coalesced Windows direct slab left imported bytes behind";
+		const_cast<GuestHostView*>(view)->NoteReach();
+		for (uint64_t index = 0; index < Slices; ++index) {
+			if (!renderer.MapMemory(Address + index * Slice, Slice)) {
+				return "could not admit live-reached direct slice";
+			}
+		}
+		renderer.PrepareBda(false, false);
+		if (imported() != base_imported + Bytes) return "live-reached Windows shared slab accounted wrong bytes";
+		const auto live_first = view->Lookup(Address);
+		if (live_first == 0) return "live-reached Windows shared slab left first slice unresolved";
+		for (uint64_t index = 0; index < Slices; ++index) {
+			if (view->Lookup(Address + index * Slice) != live_first + index * Slice) {
+				return "live-reached Windows direct slices did not share one contiguous device address slab";
+			}
+		}
+		if (!reads(Address) || !reads(Address + Bytes - 8)) {
+			return "live-reached Windows shared slab did not read guest data";
+		}
+		renderer.UnmapMemory(Address, Bytes);
+		Finish(scheduler);
+		renderer.PrepareBda(false, false);
+		if (imported() != base_imported) return "unmapping live-reached Windows shared slab leaked imported bytes";
+		if (sceKernelMunmap(Address + Slice, Slice) != 0) return "could not unmap single direct slice for reuse-zero check";
+		if (sceKernelReleaseDirectMemory(blocks[1], Slice) != 0) return "could not release single direct slice inside live chunk";
+		blocks[1] = -1;
+		int64_t reused = -1;
+		if (sceKernelAllocateDirectMemory(first + static_cast<int64_t>(Slice), first + static_cast<int64_t>(2 * Slice), Slice,
+		                                  Slice, 0, &reused) != 0 ||
+		    reused != first + static_cast<int64_t>(Slice)) {
+			return "could not reallocate released slice inside live direct chunk";
+		}
+		blocks[1] = reused;
+		if (!MapWindowsDirectFixture(Address + Slice, Slice, reused)) {
+			return "could not remap reallocated slice inside live direct chunk";
+		}
+		const auto* reused_words = reinterpret_cast<const uint32_t*>(Address + Slice);
+		for (uint64_t i = 0; i < Slice / sizeof(uint32_t); ++i) {
+			if (reused_words[i] != 0) return "reallocated slice inside live direct chunk was not zeroed";
+		}
+		return nullptr;
+	};
+	const auto* failure = verify();
+	renderer.UnmapMemory(Address, Bytes);
+	Finish(scheduler);
+	cleanup();
+	if (failure == nullptr) std::printf("%s: coalesced Windows direct imports passed\n", Name);
+	return failure;
+#endif
+}
+
 const char* CheckRefreshableHolesFastPath(GraphicContext& graphics, uint64_t address) {
 	constexpr uint64_t Page       = GuestHostView::PageSize;
 	constexpr uint64_t FirstSpan  = 2 * Page;
@@ -3200,6 +3341,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckAliasedImports(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckWindowsCoalescedImports(graphics);
 #ifdef _WIN32
 	if (failure == nullptr && g_skipped.empty()) failure = CheckZeroPagesReadable();
 	if (failure == nullptr && g_skipped.empty() && (segmented || sparse_mode == "observe")) {

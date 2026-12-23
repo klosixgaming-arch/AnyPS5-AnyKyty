@@ -96,6 +96,7 @@ struct KernelArena {
 
 #if defined(ANYPS5_KYTY)
 static constexpr std::size_t GuestChunkBytes = std::size_t{1} << 30;
+static constexpr std::size_t DirectChunkBytes = std::size_t{64} << 20;
 
 struct GuestView {
     std::atomic<bool> enabled{false};
@@ -108,6 +109,14 @@ struct GuestView {
     std::uint8_t* view = nullptr;
     std::mutex lock;
     std::vector<std::uint64_t> used;
+    struct DirectChunk {
+        HANDLE section = nullptr;
+        std::size_t bytes = 0;
+        std::uint64_t refs = 0;
+        bool mapped = false;
+    };
+    std::vector<DirectChunk> directChunks;
+    std::vector<std::uint64_t> directUsed;
     struct DirectView {
         std::uintptr_t end;
         HANDLE section;
@@ -438,6 +447,205 @@ static void RevokeSparseDirectCoverage(std::uint64_t physical, std::size_t bytes
     for (; entry != view.directViews.end() && entry->first < end; ++entry) {
         if (entry->second.file != nullptr) entry->second.queryable = false;
     }
+}
+
+static void EnsureDirectChunkStorageLocked(GuestView& view) {
+    const auto chunkCount = (DIRECT_MEMORY_SIZE + DirectChunkBytes - 1) / DirectChunkBytes;
+    if (view.directChunks.size() < chunkCount) view.directChunks.resize(chunkCount);
+    const auto usedWords = (DIRECT_MEMORY_SIZE / PS5_PAGE_SIZE + 63) / 64;
+    if (view.directUsed.size() < usedWords) view.directUsed.resize(usedWords, 0);
+}
+
+static void ZeroCommittedSpan(std::uint8_t* base, std::size_t bytes) {
+    auto* cursor = base;
+    auto* const stop = base + bytes;
+    while (cursor < stop) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(cursor, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+        auto* const regionEnd = std::min(stop, static_cast<std::uint8_t*>(mbi.BaseAddress) + mbi.RegionSize);
+        if (regionEnd <= cursor) break;
+        if (mbi.State == MEM_COMMIT) std::memset(cursor, 0, static_cast<std::size_t>(regionEnd - cursor));
+        cursor = regionEnd;
+    }
+}
+
+static void DiscardDirectRangeLocked(GuestView& view, std::uint64_t start, std::size_t bytes) {
+    if (bytes == 0 || view.directUsed.empty()) return;
+    const auto firstPage = start / PS5_PAGE_SIZE;
+    const auto endPage = (start + bytes + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE;
+    for (auto page = firstPage; page < endPage;) {
+        const auto wordIdx = page / 64;
+        if (wordIdx >= view.directUsed.size()) break;
+        if ((view.directUsed[wordIdx] & (std::uint64_t{1} << (page % 64))) == 0) {
+            ++page;
+            continue;
+        }
+        const auto chunkIndex = (page * PS5_PAGE_SIZE) / DirectChunkBytes;
+        const auto chunkEndPage = std::min(endPage, ((chunkIndex + 1) * DirectChunkBytes) / PS5_PAGE_SIZE);
+        auto runEnd = page;
+        while (runEnd < chunkEndPage) {
+            const auto rw = runEnd / 64;
+            const auto rb = std::uint64_t{1} << (runEnd % 64);
+            if ((view.directUsed[rw] & rb) == 0) break;
+            view.directUsed[rw] &= ~rb;
+            ++runEnd;
+        }
+        const auto runStart = page * PS5_PAGE_SIZE;
+        const auto runBytes = static_cast<std::size_t>((runEnd - page) * PS5_PAGE_SIZE);
+        const auto& chunk = view.directChunks[chunkIndex];
+        if (chunk.section != nullptr) {
+            if (chunk.mapped && view.view != nullptr) {
+                ZeroCommittedSpan(DirectViewAddress(runStart), runBytes);
+            } else {
+                const auto chunkOffset = runStart % DirectChunkBytes;
+                const auto alignedOffset = chunkOffset & ~std::uint64_t{0xffff};
+                const auto lead = static_cast<std::size_t>(chunkOffset - alignedOffset);
+                const auto mapBytes = lead + runBytes;
+                auto* mapped = static_cast<std::uint8_t*>(
+                    MapViewOfFile(chunk.section, FILE_MAP_WRITE, static_cast<DWORD>(alignedOffset >> 32),
+                                  static_cast<DWORD>(alignedOffset), mapBytes));
+                if (mapped != nullptr) {
+                    ZeroCommittedSpan(mapped + lead, runBytes);
+                    UnmapViewOfFile(mapped);
+                }
+            }
+        }
+        page = runEnd;
+    }
+}
+
+static void MarkDirectFileUsed(std::uint64_t physical, std::size_t bytes) {
+    if (bytes == 0) return;
+    auto& view = View();
+    std::lock_guard lock(view.lock);
+    EnsureDirectChunkStorageLocked(view);
+    const auto endPage = (physical + bytes + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE;
+    for (auto page = physical / PS5_PAGE_SIZE; page < endPage; ++page) {
+        if (page / 64 < view.directUsed.size()) view.directUsed[page / 64] |= std::uint64_t{1} << (page % 64);
+    }
+}
+
+static void ReleaseDirectChunks(std::uint64_t start, std::size_t bytes) {
+    if (bytes == 0) return;
+    using UnmapFunction = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
+    static const auto unmap = reinterpret_cast<UnmapFunction>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "UnmapViewOfFile2"));
+    auto& view = View();
+    std::vector<HANDLE> doomed;
+    const auto firstChunk = start / DirectChunkBytes;
+    const auto lastChunk = (start + bytes - 1) / DirectChunkBytes;
+    {
+        std::lock_guard lock(view.lock);
+        for (auto index = firstChunk; index <= lastChunk && index < view.directChunks.size(); ++index) {
+            auto& chunk = view.directChunks[index];
+            if (chunk.refs == 0) continue;
+            if (--chunk.refs != 0) continue;
+            const auto chunkStart = index * DirectChunkBytes;
+            const auto chunkBytes = chunk.bytes;
+            const auto chunkFirstPage = chunkStart / PS5_PAGE_SIZE;
+            const auto chunkEndPage = (chunkStart + chunkBytes) / PS5_PAGE_SIZE;
+            for (auto page = chunkFirstPage; page < chunkEndPage && page / 64 < view.directUsed.size(); ++page) {
+                view.directUsed[page / 64] &= ~(std::uint64_t{1} << (page % 64));
+            }
+            const HANDLE section = chunk.section;
+            const bool mapped = chunk.mapped;
+            chunk = {};
+            if (mapped && view.view != nullptr && unmap != nullptr) {
+                const auto viewStart = reinterpret_cast<std::uintptr_t>(DirectViewAddress(chunkStart));
+                const auto it = view.directViews.find(viewStart);
+                if (it != view.directViews.end() && it->second.section == section) {
+                    const auto viewEnd = it->second.end;
+                    if (unmap(GetCurrentProcess(), reinterpret_cast<void*>(viewStart), MEM_PRESERVE_PLACEHOLDER)) {
+                        view.directViews.erase(it);
+                        CoalesceDirectView(view, viewStart, viewEnd);
+                    }
+                }
+            }
+            if (section != nullptr) doomed.push_back(section);
+        }
+    }
+    for (const HANDLE section : doomed) {
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        CloseHandle(section);
+    }
+}
+
+static void AcquireDirectChunks(std::uint64_t start, std::size_t bytes) {
+    if (bytes == 0) return;
+    auto& view = View();
+    const auto firstChunk = start / DirectChunkBytes;
+    const auto lastChunk = (start + bytes - 1) / DirectChunkBytes;
+    std::size_t acquiredCount = 0;
+    try {
+        std::lock_guard lock(view.lock);
+        EnsureDirectChunkStorageLocked(view);
+        for (auto index = firstChunk; index <= lastChunk; ++index) {
+            auto& chunk = view.directChunks[index];
+            const auto chunkStart = index * DirectChunkBytes;
+            if (chunk.section == nullptr) {
+                const auto chunkBytes = static_cast<std::size_t>(std::min<std::uint64_t>(DirectChunkBytes, DIRECT_MEMORY_SIZE - chunkStart));
+                const HANDLE created = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE,
+                                                          static_cast<DWORD>(chunkBytes >> 32), static_cast<DWORD>(chunkBytes), nullptr);
+                if (created == nullptr) {
+                    const auto error = static_cast<int>(GetLastError());
+                    throw std::system_error(error, std::system_category(), "create direct memory chunk section");
+                }
+                if (view.view != nullptr) {
+                    const auto viewStart = reinterpret_cast<std::uintptr_t>(DirectViewAddress(chunkStart));
+                    try {
+                        PlaceDirectView(view, viewStart, viewStart + chunkBytes, created, 0);
+                    } catch (...) {
+                        CloseHandle(created);
+                        throw;
+                    }
+                    chunk.mapped = true;
+                } else {
+                    chunk.mapped = false;
+                }
+                chunk.section = created;
+                chunk.bytes = chunkBytes;
+            } else if (view.view != nullptr && !chunk.mapped) {
+                const auto viewStart = reinterpret_cast<std::uintptr_t>(DirectViewAddress(chunkStart));
+                PlaceDirectView(view, viewStart, viewStart + chunk.bytes, chunk.section, 0);
+                chunk.mapped = true;
+            }
+            ++chunk.refs;
+            ++acquiredCount;
+        }
+        DiscardDirectRangeLocked(view, start, bytes);
+    } catch (...) {
+        if (acquiredCount != 0) {
+            const auto rollbackEnd = std::min<std::uint64_t>(start + bytes, (firstChunk + acquiredCount) * DirectChunkBytes);
+            ReleaseDirectChunks(start, static_cast<std::size_t>(rollbackEnd - start));
+        }
+        throw;
+    }
+}
+
+static void EnsureDirectChunksMapped(std::uint64_t start, std::size_t bytes) {
+    if (bytes == 0) return;
+    auto& view = View();
+    if (view.view == nullptr) return;
+    const auto firstChunk = start / DirectChunkBytes;
+    const auto lastChunk = (start + bytes - 1) / DirectChunkBytes;
+    std::lock_guard lock(view.lock);
+    for (auto index = firstChunk; index <= lastChunk && index < view.directChunks.size(); ++index) {
+        auto& chunk = view.directChunks[index];
+        if (chunk.section == nullptr || chunk.mapped) continue;
+        const auto chunkStart = index * DirectChunkBytes;
+        const auto viewStart = reinterpret_cast<std::uintptr_t>(DirectViewAddress(chunkStart));
+        PlaceDirectView(view, viewStart, viewStart + chunk.bytes, chunk.section, 0);
+        chunk.mapped = true;
+    }
+}
+
+static HANDLE DirectChunkSection(std::uint64_t physical) {
+    auto& view = View();
+    std::lock_guard lock(view.lock);
+    const auto index = physical / DirectChunkBytes;
+    if (index >= view.directChunks.size() || view.directChunks[index].section == nullptr) {
+        throw std::logic_error("direct memory chunk section is missing");
+    }
+    return view.directChunks[index].section;
 }
 #endif
 
@@ -1067,6 +1275,12 @@ public:
 #elif defined(_WIN32)
 #if defined(ANYPS5_KYTY)
         fileOffset = start;
+        if (!g_windowsSparseShadowEnabled.load(std::memory_order_acquire) && start < DIRECT_MEMORY_SIZE &&
+            bytes <= DIRECT_MEMORY_SIZE - start) {
+            AcquireDirectChunks(start, bytes);
+            chunkBacked = true;
+            return;
+        }
 #else
         static_cast<void>(start);
 #endif
@@ -1121,6 +1335,10 @@ public:
 #if defined(_WIN32) && defined(ANYPS5_KYTY)
     std::uint64_t FileOffset() const { return fileOffset; }
     void MapIntoView() const {
+        if (chunkBacked) {
+            EnsureDirectChunksMapped(fileOffset, bytes);
+            return;
+        }
         if (sparseFile == nullptr) MapDirectView(section, fileOffset, bytes);
     }
 #endif
@@ -1129,6 +1347,10 @@ public:
 #if defined(__EMSCRIPTEN__)
 #elif defined(_WIN32)
 #if defined(ANYPS5_KYTY)
+        if (chunkBacked) {
+            ReleaseDirectChunks(fileOffset, bytes);
+            return;
+        }
         UnmapDirectView(section, fileOffset, bytes);
         if (sparseFile != nullptr) {
             GuestArena::GuestArenaForgetSection_nid_postfix(section);
@@ -1160,6 +1382,20 @@ public:
         GuestArena::GuestArenaCommit_nid_postfix(reinterpret_cast<void*>(address), bytes, 0x04, PS5_PAGE_SIZE);
 #elif defined(_WIN32)
 #if defined(ANYPS5_KYTY)
+        if (chunkBacked) {
+            const auto physStart = fileOffset + offset;
+            for (std::size_t done = 0; done < bytes;) {
+                const auto phys = physStart + done;
+                const auto chunkEnd = (phys / DirectChunkBytes + 1) * DirectChunkBytes;
+                const auto piece = std::min<std::size_t>(bytes - done, static_cast<std::size_t>(chunkEnd - phys));
+                const HANDLE chunkSection = DirectChunkSection(phys);
+                GuestArena::GuestArenaMapDirect_nid_postfix(
+                    reinterpret_cast<void*>(address + done), piece, chunkSection, phys % DirectChunkBytes, WinProtFromPosix(protection));
+                MarkDirectFileUsed(phys, piece);
+                done += piece;
+            }
+            return;
+        }
         if (sparseFile != nullptr) {
             const auto opened = EnsureSparseDirectView(section, sparseFile, sparseOwner, fileOffset + offset, offset, bytes);
             try {
@@ -1191,6 +1427,7 @@ private:
     std::uint64_t fileOffset = 0;
     HANDLE sparseFile = nullptr;
     std::uint64_t sparseOwner = 0;
+    bool chunkBacked = false;
 #endif
 #elif defined(__APPLE__)
     mach_port_t entry = MACH_PORT_NULL;
