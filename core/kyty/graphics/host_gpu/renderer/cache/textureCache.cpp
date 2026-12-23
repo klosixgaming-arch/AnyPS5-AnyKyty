@@ -2563,6 +2563,26 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			}
 			return {.rejected = true};
 		}
+		const uint32_t shared_levels =
+		    std::min<uint32_t>(std::min(requested.resources.levels, cached.info.resources.levels),
+		                       static_cast<uint32_t>(requested.mip_layout.size()));
+		const bool shared_mips_match =
+		    std::equal(requested.mip_layout.begin(), requested.mip_layout.begin() + shared_levels,
+		               cached.info.mip_layout.begin(),
+		               [](const ImageMipInfo& left, const ImageMipInfo& right) {
+			               return left.offset == right.offset && left.size == right.size &&
+			                      left.pitch == right.pitch && left.height == right.height &&
+			                      left.tail_x == right.tail_x && left.tail_y == right.tail_y &&
+			                      left.surface_z == right.surface_z;
+		               });
+		if (!shared_mips_match || requested.extent != cached.info.extent ||
+		    (requested.resources.levels != cached.info.resources.levels &&
+		     requested.resources.layers != cached.info.resources.layers)) {
+			if (safe_to_delete) {
+				FreeImage(cached_id);
+			}
+			return {merged_id};
+		}
 		EXIT("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
 		     " requested=%ux%u "
 		     "cached=%ux%u requested_size=0x%016" PRIx64 " cached_size=0x%016" PRIx64
