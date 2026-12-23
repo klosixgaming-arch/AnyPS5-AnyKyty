@@ -7,6 +7,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -1620,6 +1621,30 @@ void TestBackingFileBlocksByFile() {
         static_cast<unsigned long long>(directLast));
 }
 
+void TestAmmRangeInsideGuestView() {
+    const uint8_t* view_base = nullptr;
+    uint64_t guest_bytes = 0;
+    uint64_t view_bytes = 0;
+    Require(Memory::GuestViewRange(&view_base, &guest_bytes, &view_bytes));
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimap_start = 0;
+    std::uint64_t multimap_end = 0;
+    AmmVirtualAddressRanges_nid_no_patch(&start, &end, &multimap_start, &multimap_end);
+    Require(start != 0 && start < end);
+    Require(multimap_start == end && multimap_end > multimap_start);
+    Require(multimap_end <= guest_bytes);
+    std::uintptr_t arena_base = 0;
+    std::size_t arena_bytes = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&arena_base, &arena_bytes);
+    Require(arena_base != 0 && start >= arena_base);
+    Require(multimap_end - arena_base <= arena_bytes);
+    std::printf("AMM range inside guest view: ok (0x%llx..0x%llx <= 0x%llx)\n",
+        static_cast<unsigned long long>(start),
+        static_cast<unsigned long long>(multimap_end),
+        static_cast<unsigned long long>(guest_bytes));
+}
+
 }
 
 int main() {
@@ -1688,6 +1713,7 @@ int main() {
     TestHostWriteHoldRaised();
     TestThreadRegistryRaised();
     TestViewHookRaised();
+    TestAmmRangeInsideGuestView();
     std::printf("KytyShim memory: all checks passed\n");
     return 0;
 }
