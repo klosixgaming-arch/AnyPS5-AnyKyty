@@ -163,6 +163,15 @@ struct SubmitInfo {
 		wait_gate_owners[num_wait_semaphores - 1] = owner;
 	}
 
+	[[nodiscard]] bool HasWaitGates() const noexcept {
+		for (uint32_t index = 0; index < num_wait_semaphores; index++) {
+			if (wait_gates[index] != nullptr) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	void PassWaitGates() {
 		uint32_t kept = 0;
 		for (uint32_t index = 0; index < num_wait_semaphores; index++) {

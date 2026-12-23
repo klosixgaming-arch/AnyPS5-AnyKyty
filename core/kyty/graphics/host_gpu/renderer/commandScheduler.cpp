@@ -927,57 +927,81 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location where)
 
 void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit, uint64_t tick,
                                    const std::source_location& where) {
+	QueuedSubmit item {.buffer = buffer, .buffer_index = 0, .info = submit, .tick = tick, .where = where};
+	QueueSubmitBatch(std::span<QueuedSubmit>(&item, 1u));
+}
+
+void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
+	EXIT_IF(batch.empty() || batch.size() > MaxSubmitBatch);
 	KYTY_FRAME_STAGE(Submit);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Submits);
 	auto& graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
-	EnterSubmit(SubmitStage::WaitGates, tick);
-	submit.PassWaitGates();
-	submit.AddSignal(m_master.Handle(), tick);
 
-	vk::TimelineSemaphoreSubmitInfo timeline_info {};
-	timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
-	timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
-	timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
-	timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
+	std::array<vk::TimelineSemaphoreSubmitInfo, MaxSubmitBatch> timelines {};
+	std::array<vk::SubmitInfo, MaxSubmitBatch>                  submit_infos {};
+	uint32_t                                                    total_command_buffers = 0;
+	uint32_t                                                    total_signal_only     = 0;
+	uint32_t                                                    total_waits           = 0;
+	bool                                                        any_ends_frame        = false;
+	for (size_t i = 0; i < batch.size(); ++i) {
+		auto& item = batch[i];
+		EnterSubmit(SubmitStage::WaitGates, item.tick);
+		item.info.PassWaitGates();
+		item.info.AddSignal(m_master.Handle(), item.tick);
 
-	vk::SubmitInfo submit_info {};
-	submit_info.pNext                = &timeline_info;
-	submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
-	submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
-	submit_info.pWaitDstStageMask    = submit.wait_stages.data();
-	submit_info.commandBufferCount   = buffer != nullptr ? 1 : 0;
-	submit_info.pCommandBuffers      = buffer != nullptr ? &buffer : nullptr;
-	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
-	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
+		timelines[i].waitSemaphoreValueCount   = item.info.num_wait_semaphores;
+		timelines[i].pWaitSemaphoreValues      = item.info.wait_ticks.data();
+		timelines[i].signalSemaphoreValueCount = item.info.num_signal_semaphores;
+		timelines[i].pSignalSemaphoreValues    = item.info.signal_ticks.data();
 
+		submit_infos[i].pNext                = &timelines[i];
+		submit_infos[i].waitSemaphoreCount   = item.info.num_wait_semaphores;
+		submit_infos[i].pWaitSemaphores      = item.info.wait_semaphores.data();
+		submit_infos[i].pWaitDstStageMask    = item.info.wait_stages.data();
+		submit_infos[i].commandBufferCount   = item.buffer != nullptr ? 1u : 0u;
+		submit_infos[i].pCommandBuffers      = item.buffer != nullptr ? &item.buffer : nullptr;
+		submit_infos[i].signalSemaphoreCount = item.info.num_signal_semaphores;
+		submit_infos[i].pSignalSemaphores    = item.info.signal_semaphores.data();
+
+		total_command_buffers += submit_infos[i].commandBufferCount;
+		total_waits += submit_infos[i].waitSemaphoreCount;
+		if (submit_infos[i].commandBufferCount == 0 && submit_infos[i].waitSemaphoreCount == 0) {
+			++total_signal_only;
+		}
+		any_ends_frame |= item.info.ends_frame;
+	}
+
+	const auto last_tick  = batch.back().tick;
 	const bool stats      = SubmitStats::Enabled();
 	const auto lock_start = stats ? Common::SteadyNs() : 0;
 	uint64_t   call_start = 0;
 	uint64_t   call_end   = 0;
 	vk::Result result;
-	EnterSubmit(SubmitStage::QueueLock, tick);
+	EnterSubmit(SubmitStage::QueueLock, last_tick);
 	{
 		std::optional<Common::FrameProfile::Scope> lock_stage(std::in_place, Common::FrameProfile::Stage::QueueLock);
 		Common::LockGuard lock(graphics.queue_mutex);
 		lock_stage.reset();
-		EnterSubmit(SubmitStage::Submit, tick);
-		m_master.NoteSubmitting(tick);
+		EnterSubmit(SubmitStage::Submit, last_tick);
+		m_master.NoteSubmitting(last_tick);
 		KYTY_FRAME_STAGE(VkSubmit);
 		call_start = stats ? Common::SteadyNs() : 0;
-		result     = graphics.queue.submit(1, &submit_info, nullptr);
+		result     = graphics.queue.submit(static_cast<uint32_t>(batch.size()), submit_infos.data(), nullptr);
 		call_end   = stats ? Common::SteadyNs() : 0;
 	}
-	EnterSubmit(SubmitStage::None, tick);
+	EnterSubmit(SubmitStage::None, last_tick);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
-		GpuBreadcrumbs::ReportDeviceLost(graphics, result, "vkQueueSubmit", m_snapshot_name.c_str(), tick);
-		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
+		GpuBreadcrumbs::ReportDeviceLost(graphics, result, "vkQueueSubmit", m_snapshot_name.c_str(), last_tick);
+		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), last_tick);
 	}
-	m_master.NoteSubmitted(tick, std::span(submit.wait_semaphores.data(), submit.num_wait_semaphores),
-	                       std::span(submit.wait_ticks.data(), submit.num_wait_semaphores));
-	m_submitted_tick.store(tick, std::memory_order_release);
+	for (const auto& item: batch) {
+		m_master.NoteSubmitted(item.tick, std::span(item.info.wait_semaphores.data(), item.info.num_wait_semaphores),
+		                       std::span(item.info.wait_ticks.data(), item.info.num_wait_semaphores));
+	}
+	m_submitted_tick.store(last_tick, std::memory_order_release);
 #if defined(ANYPS5_KYTY)
 	if (m_flips_pending.load(std::memory_order_acquire)) {
 		{
@@ -987,25 +1011,26 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 	}
 #endif
 	if (stats) {
-		const bool signal_only = submit_info.commandBufferCount == 0 && submit_info.waitSemaphoreCount == 0;
 		SubmitStats::Record({.queue           = SubmitStats::Queue::Graphics,
-		                     .batches         = 1,
-		                     .command_buffers = submit_info.commandBufferCount,
-		                     .signal_only     = signal_only ? 1u : 0u,
-		                     .waits           = submit_info.waitSemaphoreCount,
+		                     .batches         = static_cast<uint32_t>(batch.size()),
+		                     .command_buffers = total_command_buffers,
+		                     .signal_only     = total_signal_only,
+		                     .waits           = total_waits,
 		                     .lock_ns         = call_start - lock_start,
 		                     .call_ns         = call_end - call_start,
-		                     .tick            = tick,
-		                     .where           = where}, submit.ends_frame);
+		                     .tick            = last_tick,
+		                     .where           = batch.back().where}, any_ends_frame);
 	}
 }
 
 void CommandScheduler::RecordingThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuRecord");
 	Config::ConfigureGpuStageThread(Config::GpuStageThread::Recording);
-	vk::CommandBuffer buffer       = nullptr;
-	size_t            buffer_index = 0;
-	const auto        acquire      = [this, &buffer, &buffer_index] {
+	vk::CommandBuffer          buffer       = nullptr;
+	size_t                     buffer_index = 0;
+	std::vector<QueuedSubmit>  pending;
+	pending.reserve(MaxSubmitBatch);
+	const auto acquire = [this, &buffer, &buffer_index] {
 		if (buffer == nullptr) {
 			std::tie(buffer, buffer_index) = m_command_pool.CommitDeferred();
 			vk::CommandBufferBeginInfo begin_info {};
@@ -1014,17 +1039,41 @@ void CommandScheduler::RecordingThread() {
 		}
 		return buffer;
 	};
+	const auto flush_pending = [this, &pending] {
+		if (pending.empty()) {
+			return;
+		}
+		const auto last_tick = pending.back().tick;
+		EnterRecord(RecordStage::Submitting, last_tick);
+		QueueSubmitBatch(pending);
+		for (const auto& item: pending) {
+			if (item.buffer != nullptr) {
+				m_command_pool.Retire(item.buffer_index, item.tick);
+			}
+		}
+		pending.clear();
+		EnterRecord(RecordStage::Replaying, last_tick + 1);
+	};
 	for (;;) {
-		EnterRecord(RecordStage::Commands, m_submitted_tick.load(std::memory_order_relaxed));
 		std::unique_ptr<CommandStream::Chunk> chunk;
-		{
-			KYTY_FRAME_STAGE(Idle);
-			chunk = m_chunk_queue.Pop();
+		if (!pending.empty()) {
+			chunk = m_chunk_queue.TryPop();
+			if (chunk == nullptr) {
+				flush_pending();
+				continue;
+			}
+		} else {
+			EnterRecord(RecordStage::Commands, m_submitted_tick.load(std::memory_order_relaxed));
+			{
+				KYTY_FRAME_STAGE(Idle);
+				chunk = m_chunk_queue.Pop();
+			}
+			if (chunk == nullptr) {
+				break;
+			}
 		}
-		if (chunk == nullptr) {
-			break;
-		}
-		EnterRecord(RecordStage::Replaying, m_submitted_tick.load(std::memory_order_relaxed) + 1);
+		const auto active_tick = pending.empty() ? m_submitted_tick.load(std::memory_order_relaxed) : pending.back().tick;
+		EnterRecord(RecordStage::Replaying, active_tick + 1);
 		KYTY_FRAME_STAGE(Replay);
 		CommandStream::Replay(*chunk, acquire, [&](const CommandStream::Entry& entry) {
 			if (entry.kind == CommandStream::RecordKind::TrimPool) {
@@ -1032,31 +1081,34 @@ void CommandScheduler::RecordingThread() {
 				return;
 			}
 			EXIT_IF(entry.kind != CommandStream::RecordKind::Submit);
-			SubmitRecorded(buffer, buffer_index,
-			               *static_cast<const RecordedSubmit*>(entry.Payload()));
+			const auto& recorded = *static_cast<const RecordedSubmit*>(entry.Payload());
+			if (buffer != nullptr) {
+				EXIT_NOT_IMPLEMENTED(buffer.end() != vk::Result::eSuccess);
+			}
+			if (m_host_copies != nullptr) {
+				if (!pending.empty() && m_host_copies->Completed() < recorded.host_copies) {
+					flush_pending();
+				}
+				EnterRecord(RecordStage::HostCopies, recorded.tick);
+				m_host_copies->WaitFor(recorded.host_copies);
+			}
+			if (!pending.empty() && recorded.info.HasWaitGates()) {
+				flush_pending();
+			}
+			pending.push_back({.buffer       = buffer,
+			                   .buffer_index = buffer_index,
+			                   .info         = recorded.info,
+			                   .tick         = recorded.tick,
+			                   .where        = recorded.where});
+			buffer = nullptr;
+			if (recorded.info.ends_frame || pending.size() >= MaxSubmitBatch) {
+				flush_pending();
+			}
 		});
 		m_chunk_queue.Recycle(std::move(chunk));
 	}
+	flush_pending();
 	EXIT_IF(buffer != nullptr);
-}
-
-void CommandScheduler::SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_index,
-                                      const RecordedSubmit& recorded) {
-	if (buffer != nullptr) {
-		EXIT_NOT_IMPLEMENTED(buffer.end() != vk::Result::eSuccess);
-	}
-	if (m_host_copies != nullptr) {
-		EnterRecord(RecordStage::HostCopies, recorded.tick);
-		m_host_copies->WaitFor(recorded.host_copies);
-	}
-	EnterRecord(RecordStage::Submitting, recorded.tick);
-	auto submit = recorded.info;
-	QueueSubmit(buffer, submit, recorded.tick, recorded.where);
-	EnterRecord(RecordStage::Replaying, recorded.tick + 1);
-	if (buffer != nullptr) {
-		m_command_pool.Retire(buffer_index, recorded.tick);
-		buffer = nullptr;
-	}
 }
 
 void CommandScheduler::BeginNext() {
