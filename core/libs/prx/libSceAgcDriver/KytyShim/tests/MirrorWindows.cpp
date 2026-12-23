@@ -3340,6 +3340,92 @@ const char* CheckGuestHoleSurvivesDirectMemoryChurn(GraphicContext& graphics) {
 #endif
 }
 
+const char* CheckIncrementalHoleDeltas(GraphicContext& graphics) {
+#ifdef _WIN32
+	static_cast<void>(graphics);
+	return nullptr;
+#else
+	constexpr uint64_t FlexA    = 0xb000000000;
+	constexpr uint64_t FlexB    = 0xb200000000;
+	constexpr uint64_t Bytes    = uint64_t {8} << 20u;
+	constexpr uint64_t TailAt   = uint64_t {6} << 20u;
+	constexpr uint64_t HoleA    = uint64_t {3} << 20u;
+	constexpr uint64_t HoleB    = uint64_t {3} << 20u;
+	constexpr uint64_t SplitA   = uint64_t {4} << 20u;
+	constexpr uint64_t LateWord = 0x51a7beef12345678ull;
+	void*              mapped_a = reinterpret_cast<void*>(FlexA);
+	void*              mapped_b = reinterpret_cast<void*>(FlexB);
+	if (sceKernelMapFlexibleMemory(&mapped_a, Bytes, CpuReadWrite, 0x10) != 0 ||
+	    reinterpret_cast<uint64_t>(mapped_a) != FlexA) {
+		return "could not map first flexible region for incremental hole delta fixture";
+	}
+	if (sceKernelMapFlexibleMemory(&mapped_b, Bytes, CpuReadWrite, 0x10) != 0 ||
+	    reinterpret_cast<uint64_t>(mapped_b) != FlexB) {
+		sceKernelMunmap(FlexA, Bytes);
+		return "could not map second flexible region for incremental hole delta fixture";
+	}
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&      cache  = renderer.GetBufferCache();
+	auto*      view   = cache.GetGuestHostView();
+	const auto verify = [&]() -> const char* {
+		if (view == nullptr || !view->Enabled()) return nullptr;
+		if (!cache.GetGuestMirror()->Holds(FlexA, Bytes) || !cache.GetGuestMirror()->Holds(FlexB, Bytes)) {
+			return "incremental hole delta fixture lies outside the guest mirror";
+		}
+		*reinterpret_cast<volatile uint64_t*>(FlexA)          = 0x1010202030304040ull;
+		*reinterpret_cast<volatile uint64_t*>(FlexA + TailAt) = 0x1111222233334444ull;
+		*reinterpret_cast<volatile uint64_t*>(FlexB)          = 0x2020303040405050ull;
+		*reinterpret_cast<volatile uint64_t*>(FlexB + TailAt) = 0x2222333344445555ull;
+		if (!renderer.MapMemory(FlexA, Bytes) || !renderer.MapMemory(FlexB, Bytes)) {
+			return "could not admit incremental hole delta fixture";
+		}
+		renderer.PrepareBda(false, true);
+		if (view->Lookup(FlexA) == 0 || view->Lookup(FlexB) == 0 || !view->HasRefreshableHoles() ||
+		    view->Lookup(FlexA + HoleA) != 0 || view->Lookup(FlexB + HoleB) != 0) {
+			return nullptr;
+		}
+		auto* mutable_view = const_cast<GuestHostView*>(view);
+		mutable_view->Refresh(FlexA, FlexB + Bytes - FlexA);
+		(void)MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		*reinterpret_cast<volatile uint64_t*>(FlexA + SplitA) = LateWord;
+		mutable_view->Refresh(FlexA, FlexB + Bytes - FlexA);
+		renderer.PrepareBda(false, true);
+		if (view->Lookup(FlexA + SplitA) == 0) {
+			return "incremental hole delta did not import newly populated split page in first region";
+		}
+		(void)MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		mutable_view->Refresh(FlexA, FlexB + Bytes - FlexA);
+		const auto after_split = MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		if (after_split.quiet == 0 && after_split.kept == 0) {
+			return "incremental hole delta did not retain cached state for untouched holes";
+		}
+		*reinterpret_cast<volatile uint64_t*>(FlexA + HoleA) = LateWord + 1;
+		*reinterpret_cast<volatile uint64_t*>(FlexB + HoleB) = LateWord + 2;
+		mutable_view->Refresh(FlexA, FlexB + Bytes - FlexA);
+		renderer.PrepareBda(false, true);
+		if (view->Lookup(FlexA + HoleA) == 0 || view->Lookup(FlexB + HoleB) == 0) {
+			return "incremental hole delta failed to import late pages in both regions";
+		}
+		return nullptr;
+	};
+	const auto* failure = verify();
+	renderer.UnmapMemory(FlexA, Bytes);
+	renderer.UnmapMemory(FlexB, Bytes);
+	Finish(scheduler);
+	if (sceKernelMunmap(FlexA, Bytes) != 0 && failure == nullptr) {
+		failure = "could not unmap first incremental hole delta region";
+	}
+	if (sceKernelMunmap(FlexB, Bytes) != 0 && failure == nullptr) {
+		failure = "could not unmap second incremental hole delta region";
+	}
+	return failure;
+#endif
+}
+
 const char* CheckPartialForgetReusesHostedSlice(GraphicContext& graphics, uint64_t address) {
 	RenderContext    renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -3547,6 +3633,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 		if (failure == nullptr) failure = CheckDirectHoleSurvivesBackingEpoch(graphics);
 		if (failure == nullptr) failure = CheckHoleIdCarryAndAba(graphics);
 		if (failure == nullptr) failure = CheckGuestHoleSurvivesDirectMemoryChurn(graphics);
+		if (failure == nullptr) failure = CheckIncrementalHoleDeltas(graphics);
 		if (failure == nullptr) failure = CheckPartialForgetReusesHostedSlice(graphics, address);
 #ifdef _WIN32
 		if (failure == nullptr && (segmented || sparse_mode == "observe")) {
@@ -3581,6 +3668,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRefreshableHolesFastPath(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckGuestHoleSurvivesDirectMemoryChurn(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckIncrementalHoleDeltas(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPartialForgetReusesHostedSlice(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
