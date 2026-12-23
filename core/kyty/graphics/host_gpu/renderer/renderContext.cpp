@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "common/hackNotice.h"
 #include "common/smallVector.h"
+#include "common/timer.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
@@ -293,6 +294,109 @@ void RenderContext::PublishReplayedWrite(uint64_t vaddr, uint64_t size) noexcept
 	QueueReplayedWrite(vaddr, size);
 }
 
+void RenderContext::MarkReplayedBloomLocked(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return;
+	}
+	const auto end        = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	const auto first_page = vaddr / TRACKER_PAGE_SIZE;
+	const auto last_page  = (end - 1) / TRACKER_PAGE_SIZE;
+	if (last_page - first_page >= 256) {
+		for (auto& word: m_replayed_page_bloom) {
+			word.store(~uint64_t {0}, std::memory_order_release);
+		}
+		return;
+	}
+	for (uint64_t page = first_page; page <= last_page; ++page) {
+		const uint32_t bit = ReplayedPageBit(page);
+		m_replayed_page_bloom[bit >> 6u].fetch_or(uint64_t {1} << (bit & 63u), std::memory_order_release);
+	}
+}
+
+void RenderContext::ClearReplayedBloomLocked() noexcept {
+	for (auto& word: m_replayed_page_bloom) {
+		word.store(0, std::memory_order_release);
+	}
+	m_replayed_writes_oldest_ns.store(0, std::memory_order_relaxed);
+}
+
+bool RenderContext::MayHaveReplayedWrites(uint64_t vaddr, uint64_t size) const noexcept {
+	if (size == 0 || m_replayed_writes_queued.load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	const auto end        = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	const auto first_page = vaddr / TRACKER_PAGE_SIZE;
+	const auto last_page  = (end - 1) / TRACKER_PAGE_SIZE;
+	if (last_page - first_page >= 32) {
+		return true;
+	}
+	for (uint64_t page = first_page; page <= last_page; ++page) {
+		const uint32_t bit = ReplayedPageBit(page);
+		if ((m_replayed_page_bloom[bit >> 6u].load(std::memory_order_acquire) & (uint64_t {1} << (bit & 63u))) != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool RenderContext::HasAgedReplayedWrites(int64_t max_age_ns) const noexcept {
+	if (m_replayed_writes_queued.load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	const auto oldest = m_replayed_writes_oldest_ns.load(std::memory_order_relaxed);
+	return oldest != 0 && Common::SteadyNs() - oldest >= max_age_ns;
+}
+
+void RenderContext::PostReplayedWrites() noexcept {
+	if (m_gpu == nullptr || !m_gpu->Pipelined()) {
+		return;
+	}
+	bool post = false;
+	{
+		std::lock_guard lock(m_replayed_writes_mutex);
+		post = (!m_replayed_writes.empty() || !m_completion_replays.empty() || !m_replayed_invalidations.empty()) &&
+		       !std::exchange(m_replayed_writes_posted, true);
+	}
+	if (post) {
+		m_gpu->PostUrgentCommand([this] { ApplyReplayedWrites(); }, false);
+	}
+}
+
+void RenderContext::PostReplayedWritesIfOverlapping(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0 || m_gpu == nullptr || !m_gpu->Pipelined()) {
+		return;
+	}
+	if (m_replayed_writes_queued.load(std::memory_order_seq_cst) == 0) {
+		return;
+	}
+	if (!MayHaveReplayedWrites(vaddr, size)) {
+		return;
+	}
+	PostReplayedWrites();
+}
+
+void RenderContext::DropReplayedWrites(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return;
+	}
+	const auto end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	std::lock_guard lock(m_replayed_writes_mutex);
+	std::erase_if(m_replayed_writes, [&](const std::pair<uint64_t, uint64_t>& write) {
+		return write.first < end && vaddr < write.first + write.second;
+	});
+	std::erase_if(m_completion_replays, [&](const std::pair<uint64_t, uint64_t>& write) {
+		return write.first < end && vaddr < write.first + write.second;
+	});
+	std::erase_if(m_replayed_invalidations, [&](const std::pair<uint64_t, uint64_t>& inv) {
+		return inv.first < end && vaddr < inv.second;
+	});
+	const size_t total = m_replayed_writes.size() + m_completion_replays.size();
+	m_replayed_writes_queued.store(total, std::memory_order_release);
+	if (total == 0) {
+		ClearReplayedBloomLocked();
+	}
+}
+
 void RenderContext::QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
 	std::shared_lock teardown(m_fault_mutex);
 	if (m_faults_closed.load(std::memory_order_acquire)) {
@@ -302,9 +406,20 @@ void RenderContext::QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
 	bool       post   = false;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
+		const bool was_empty = m_replayed_writes.empty() && m_completion_replays.empty();
 		m_replayed_writes.emplace_back(vaddr, size);
-		m_replayed_writes_queued.store(m_replayed_writes.size() + m_completion_replays.size(), std::memory_order_release);
-		post = urgent && !std::exchange(m_replayed_writes_posted, true);
+		MarkReplayedBloomLocked(vaddr, size);
+		if (was_empty) {
+			m_replayed_writes_oldest_ns.store(Common::SteadyNs(), std::memory_order_relaxed);
+		}
+		const size_t total = m_replayed_writes.size() + m_completion_replays.size();
+		m_replayed_writes_queued.store(total, std::memory_order_seq_cst);
+		if (urgent && !m_replayed_writes_posted &&
+		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size) ||
+		     m_texture_cache.MayHoldImages(vaddr, size))) {
+			m_replayed_writes_posted = true;
+			post                     = true;
+		}
 	}
 	if (post) {
 		m_gpu->PostUrgentCommand([this] { ApplyReplayedWrites(); }, false);
@@ -320,9 +435,20 @@ void RenderContext::QueueCompletionReplay(uint64_t vaddr, uint64_t size) noexcep
 	bool       post   = false;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
+		const bool was_empty = m_replayed_writes.empty() && m_completion_replays.empty();
 		m_completion_replays.emplace_back(vaddr, size);
-		m_replayed_writes_queued.store(m_replayed_writes.size() + m_completion_replays.size(), std::memory_order_release);
-		post = urgent && !std::exchange(m_replayed_writes_posted, true);
+		MarkReplayedBloomLocked(vaddr, size);
+		if (was_empty) {
+			m_replayed_writes_oldest_ns.store(Common::SteadyNs(), std::memory_order_relaxed);
+		}
+		const size_t total = m_replayed_writes.size() + m_completion_replays.size();
+		m_replayed_writes_queued.store(total, std::memory_order_seq_cst);
+		if (urgent && !m_replayed_writes_posted &&
+		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size) ||
+		     m_texture_cache.MayHoldImages(vaddr, size))) {
+			m_replayed_writes_posted = true;
+			post                     = true;
+		}
 	}
 	if (post) {
 		m_gpu->PostUrgentCommand([this] { ApplyReplayedWrites(); }, false);
@@ -339,6 +465,7 @@ void RenderContext::ApplyReplayedWrites() {
 		completions.swap(m_completion_replays);
 		invalidations.swap(m_replayed_invalidations);
 		m_replayed_writes_posted = false;
+		ClearReplayedBloomLocked();
 		m_replayed_writes_queued.store(0, std::memory_order_release);
 	}
 	std::vector<std::pair<uint64_t, uint64_t>> clean_subranges;
@@ -363,6 +490,9 @@ void RenderContext::ApplyReplayedWrites() {
 }
 
 void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
+	if (!MayHaveReplayedWrites(vaddr, size)) {
+		return;
+	}
 	const auto end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
 	std::vector<std::pair<uint64_t, uint64_t>> writes;
 	std::vector<std::pair<uint64_t, uint64_t>> completions;
@@ -378,7 +508,11 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 		});
 		completions.assign(taken_comp.begin(), taken_comp.end());
 		m_completion_replays.erase(taken_comp.begin(), taken_comp.end());
-		m_replayed_writes_queued.store(m_replayed_writes.size() + m_completion_replays.size(), std::memory_order_release);
+		const size_t total = m_replayed_writes.size() + m_completion_replays.size();
+		m_replayed_writes_queued.store(total, std::memory_order_release);
+		if (total == 0) {
+			ClearReplayedBloomLocked();
+		}
 	}
 	std::vector<std::pair<uint64_t, uint64_t>> clean_subranges;
 	for (const auto& [begin, range_size]: completions) {
@@ -399,6 +533,15 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 }
 
 void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uint64_t>>& writes, bool early) {
+	if (writes.empty()) {
+		return;
+	}
+	for (auto& [address, size]: writes) {
+		const auto aligned_begin = Common::AlignDown(address, uint64_t {4});
+		const auto aligned_end   = Common::AlignUp(address + size, uint64_t {4});
+		address                  = aligned_begin;
+		size                     = aligned_end - aligned_begin;
+	}
 	std::sort(writes.begin(), writes.end());
 	std::vector<std::pair<uint64_t, uint64_t>> merged;
 	merged.reserve(writes.size());
@@ -421,9 +564,15 @@ void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uin
 	}
 	writes.clear();
 	m_buffer_cache.ApplyReplayedWritesBatch(merged);
+	m_render_executor.AdvanceDrawWindow();
 	std::vector<std::pair<uint64_t, uint64_t>> invalidations;
 	if (early) {
-		invalidations = std::move(merged);
+		for (const auto& [range_begin, range_end]: merged) {
+			m_strict_watch.InvalidateMemory(range_begin, range_end - range_begin);
+			if (m_texture_cache.MayHoldImages(range_begin, range_end - range_begin)) {
+				invalidations.emplace_back(range_begin, range_end);
+			}
+		}
 	} else {
 		bool rt_invalidated = false;
 		for (const auto& [range_begin, range_end]: merged) {
@@ -795,6 +944,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     vaddr, size);
 	}
 	const auto unmap = [this, vaddr, size] {
+		DropReplayedWrites(vaddr, size);
 		m_page_manager.ForgetHotPages(vaddr, size);
 		if (m_command_scheduler.Active()) {
 			m_command_scheduler.PopPendingOperations();
@@ -1307,6 +1457,15 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 	}
 	const auto reach_layout = ReachLayout();
 	lock.unlock();
+	if (HasReplayedWrites()) {
+		if (!m_dma_sets.empty()) {
+			ApplyReplayedWrites();
+		} else {
+			for (const auto& [begin, end]: m_dma_spans) {
+				ApplyReplayedWrites(begin, end - begin);
+			}
+		}
+	}
 	m_buffer_cache.SynchronizeBuffersInSpans(m_dma_spans);
 	for (auto* table: m_dma_sets) {
 		if (table->synced_in == reach_layout) {
@@ -1764,6 +1923,9 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 		m_indirect_write_tables.TrackWriteBitmap();
 	}
 	if (full_sync) {
+		if (HasReplayedWrites()) {
+			ApplyReplayedWrites();
+		}
 		const auto mapping_epoch = m_mapping_epoch.load(std::memory_order_acquire);
 		const auto reg_epoch     = m_buffer_cache.RegisterEpoch();
 		const bool same_layout   = reg_epoch == m_bda_sync_epochs[1] && mapping_epoch == m_bda_sync_epochs[2];
@@ -1830,6 +1992,9 @@ void RenderContext::ProcessIndirectWrites() {
 }
 
 void RenderContext::RunGarbageCollector() {
+	if (HasReplayedWrites()) {
+		ApplyReplayedWrites();
+	}
 	m_frame_number++;
 	m_pipeline_cache.LogPipelineUse();
 #if defined(ANYPS5_KYTY)

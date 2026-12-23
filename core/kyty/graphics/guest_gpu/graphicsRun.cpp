@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -762,6 +763,10 @@ void GuestGpu::ExecutionThread() {
 		}
 		auto operation = operations.TryPop();
 		if (!operation) {
+			if (m_renderer.HasAgedReplayedWrites(2'000'000)) {
+				KYTY_FRAME_STAGE(Urgent);
+				m_renderer.ApplyReplayedWrites();
+			}
 			m_executed.Notify();
 			{
 				KYTY_FRAME_STAGE(Idle);
@@ -2632,12 +2637,23 @@ bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) 
 	if (!m_pipelined) return true;
 	if (unlimited) {
 		WaitForExecution(target);
+		if (!IsStopping() && m_renderer.HasReplayedWrites()) {
+			PostUrgentCommandSync([this] { m_renderer.ApplyReplayedWrites(); }, false);
+		}
 		return true;
 	}
 	while (m_executed.Load() < target) {
 		const auto now = Clock::now();
 		if (now >= deadline) return false;
 		std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(1)));
+	}
+	if (!IsStopping() && m_renderer.HasReplayedWrites()) {
+		m_renderer.PostReplayedWrites();
+		while (!IsStopping() && m_renderer.HasReplayedWrites()) {
+			const auto now = Clock::now();
+			if (now >= deadline) return false;
+			std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(1)));
+		}
 	}
 	return true;
 }
@@ -2871,6 +2887,62 @@ void GuestGpu::RecordBlockedWait(uint64_t address, uint64_t reference, uint64_t 
 	slot.mask.store(mask, std::memory_order_relaxed);
 	slot.shape.store(function | (uint64_t {bytes} << 32u), std::memory_order_relaxed);
 	slot.sequence.store(sequence + 2, std::memory_order_release);
+	const uint64_t bit = uint64_t {1} << m_current_queue;
+	if (address != 0) {
+		m_blocked_slot_mask.fetch_or(bit, std::memory_order_seq_cst);
+		m_renderer.PostReplayedWritesIfOverlapping(address, bytes != 0 ? uint64_t {bytes} : sizeof(uint32_t));
+	} else {
+		m_blocked_slot_mask.fetch_and(~bit, std::memory_order_release);
+	}
+}
+
+bool GuestGpu::OverlapsBlockedWait(uint64_t vaddr, uint64_t size) const noexcept {
+#if defined(ANYPS5_KYTY)
+	if (size == 0) {
+		return false;
+	}
+	uint64_t mask = m_blocked_slot_mask.load(std::memory_order_seq_cst);
+	if (mask == 0) {
+		return false;
+	}
+	const uint64_t end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	while (mask != 0) {
+		const uint32_t queue = static_cast<uint32_t>(std::countr_zero(mask));
+		mask &= mask - 1;
+		const auto& slot    = m_blocked_slots[queue];
+		bool        sampled = false;
+		for (int attempt = 0; attempt < 4; attempt++) {
+			const auto before = slot.sequence.load(std::memory_order_acquire);
+			if ((before & 1u) != 0) {
+				continue;
+			}
+			const auto wait_address = slot.address.load(std::memory_order_relaxed);
+			const auto shape        = slot.shape.load(std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (slot.sequence.load(std::memory_order_relaxed) != before) {
+				continue;
+			}
+			sampled = true;
+			if (wait_address != 0) {
+				const auto     raw_bytes  = static_cast<uint32_t>(shape >> 32u);
+				const uint64_t wait_bytes = raw_bytes != 0 ? uint64_t {raw_bytes} : sizeof(uint32_t);
+				const uint64_t wait_end   = wait_bytes > UINT64_MAX - wait_address ? UINT64_MAX : wait_address + wait_bytes;
+				if (vaddr < wait_end && wait_address < end) {
+					return true;
+				}
+			}
+			break;
+		}
+		if (!sampled) {
+			return true;
+		}
+	}
+	return false;
+#else
+	(void)vaddr;
+	(void)size;
+	return false;
+#endif
 }
 
 size_t GuestGpu::BlockedWaits(BlockedWait* waits, size_t capacity) const {
@@ -4790,7 +4862,6 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 						    }
 					    },
 					    vaddr, size, superseded);
-					buffers.NoteWaitLabel(vaddr, static_cast<uint32_t>(size), GetScheduler().CurrentTick());
 					if (interrupt) {
 						DeferEopInterrupt(interrupt_context_id);
 					}

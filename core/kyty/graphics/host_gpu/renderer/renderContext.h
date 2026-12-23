@@ -111,6 +111,9 @@ public:
 	void               PublishReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
 	void               ApplyReplayedWrites();
 	void               ApplyReplayedWrites(uint64_t vaddr, uint64_t size);
+	void               PostReplayedWrites() noexcept;
+	void               PostReplayedWritesIfOverlapping(uint64_t vaddr, uint64_t size) noexcept;
+	[[nodiscard]] bool HasAgedReplayedWrites(int64_t max_age_ns) const noexcept;
 	[[nodiscard]] bool HasReplayedWrites() const noexcept {
 		return m_replayed_writes_queued.load(std::memory_order_acquire) != 0;
 	}
@@ -200,6 +203,15 @@ private:
 	void QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
 	void QueueCompletionReplay(uint64_t vaddr, uint64_t size) noexcept;
 	void ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uint64_t>>& writes, bool early);
+	static constexpr size_t ReplayedBloomWords     = 4;
+	static constexpr size_t ReplayedBatchThreshold = 512;
+	static constexpr uint32_t ReplayedPageBit(uint64_t page) noexcept {
+		return static_cast<uint32_t>((page * 0x9e3779b97f4a7c15ull) >> 56u);
+	}
+	void MarkReplayedBloomLocked(uint64_t vaddr, uint64_t size) noexcept;
+	void ClearReplayedBloomLocked() noexcept;
+	[[nodiscard]] bool MayHaveReplayedWrites(uint64_t vaddr, uint64_t size) const noexcept;
+	void DropReplayedWrites(uint64_t vaddr, uint64_t size) noexcept;
 	void NoteCompletionWrite(uint64_t vaddr, uint64_t size, bool note_texture = true) noexcept;
 	bool ReserveMirrorRange(uint64_t address, uint64_t size);
 	[[nodiscard]] bool RayQueryMemoryReadable(uint64_t address, uint64_t size);
@@ -252,6 +264,8 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>> m_completion_replays;
 	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_invalidations;
 	std::atomic<size_t>       m_replayed_writes_queued {0};
+	std::array<std::atomic<uint64_t>, ReplayedBloomWords> m_replayed_page_bloom {};
+	std::atomic<int64_t>      m_replayed_writes_oldest_ns {0};
 	bool                      m_replayed_writes_posted = false;
 	RangeSet                  m_mapped_ranges;
 	uint64_t                  m_mapped_ranges_version = 0;
