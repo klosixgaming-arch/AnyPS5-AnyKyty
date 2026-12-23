@@ -924,7 +924,7 @@ void TestConcurrentOffThreadReadbackQueue(RenderContext& renderer, GraphicContex
 }
 
 void TestCoalescedIdleBufferFlush(RenderContext& renderer, uint64_t base_addr) {
-	constexpr size_t FlushCount = 16;
+	constexpr size_t FlushCount = 72;
 	auto&            gpu        = renderer.GetGpu();
 	auto&            scheduler  = renderer.GetCommandScheduler();
 	gpu.WaitForIdle();
