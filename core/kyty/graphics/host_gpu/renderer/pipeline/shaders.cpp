@@ -48,6 +48,7 @@
 #include <unordered_set>
 #include <utility>
 #include <xxhash.h>
+#include <zstd.h>
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <process.h>
 #else
@@ -371,14 +372,59 @@ bool IsDriverDictionary(const ComputeBinaryKey& key) {
 	                          std::string_view::npos;
 }
 
+struct ZstdCDictDeleter {
+	void operator()(ZSTD_CDict* dict) const noexcept {
+		if (dict != nullptr) ZSTD_freeCDict(dict);
+	}
+};
+
+struct ZstdDDictDeleter {
+	void operator()(ZSTD_DDict* dict) const noexcept {
+		if (dict != nullptr) ZSTD_freeDDict(dict);
+	}
+};
+
+struct ZstdCCtxDeleter {
+	void operator()(ZSTD_CCtx* ctx) const noexcept {
+		if (ctx != nullptr) ZSTD_freeCCtx(ctx);
+	}
+};
+
+struct ZstdDCtxDeleter {
+	void operator()(ZSTD_DCtx* ctx) const noexcept {
+		if (ctx != nullptr) ZSTD_freeDCtx(ctx);
+	}
+};
+
+struct DriverDictionaryBlob {
+	ComputeBinaryKey                             key;
+	uint64_t                                     checksum = 0;
+	uint32_t                                     dict_id  = 0;
+	std::vector<uint8_t>                         bytes;
+	std::unique_ptr<ZSTD_CDict, ZstdCDictDeleter> cdict;
+};
+
 struct DriverDictionaryRegistry {
-	std::mutex                                                 mutex;
-	std::unordered_map<VkDevice, std::unordered_set<uint64_t>> loaded;
+	std::mutex                                                                         mutex;
+	std::unordered_map<VkDevice, std::unordered_set<uint64_t>>                         loaded;
+	std::unordered_map<VkDevice, std::unordered_map<uint64_t, std::shared_ptr<DriverDictionaryBlob>>> active;
+	std::unordered_set<VkDevice>                                                       seeded;
+	std::unordered_map<uint64_t, std::shared_ptr<ZSTD_DDict>>                          ddicts;
 };
 
 DriverDictionaryRegistry& LoadedDriverDictionaries() {
 	static DriverDictionaryRegistry registry;
 	return registry;
+}
+
+uint32_t ReadLittleEndianU32(const uint8_t* bytes) noexcept {
+	uint32_t value = 0;
+	std::memcpy(&value, bytes, sizeof(value));
+	return value;
+}
+
+void WriteLittleEndianU32(uint8_t* bytes, uint32_t value) noexcept {
+	std::memcpy(bytes, &value, sizeof(value));
 }
 
 bool DriverDictionariesLoaded(vk::Device device, std::span<const ComputeBinaryRecord> records) {
@@ -391,14 +437,115 @@ bool DriverDictionariesLoaded(vk::Device device, std::span<const ComputeBinaryRe
 	});
 }
 
-void RememberDriverDictionaries(vk::Device device, std::span<const ComputeBinaryRecord> records) {
+void RememberDriverDictionaryBlob(vk::Device device, const ComputeBinaryKey& key, uint64_t checksum,
+                                  const void* data, size_t size, bool authoritative) {
+	if (!IsDriverDictionary(key) || data == nullptr || size < 8) return;
+	const auto dict_id = ZSTD_getDictID_fromDict(data, size);
+	if (dict_id == 0) return;
+	const auto key_hash = key.Hash();
+	{
+		auto&           registry = LoadedDriverDictionaries();
+		std::lock_guard lock(registry.mutex);
+		auto&           by_key = registry.active[static_cast<VkDevice>(device)];
+		const auto      it     = by_key.find(key_hash);
+		if (it != by_key.end() && it->second && it->second->checksum == checksum) {
+			return;
+		}
+		if (it != by_key.end() && !authoritative) {
+			return;
+		}
+	}
+	auto blob      = std::make_shared<DriverDictionaryBlob>();
+	blob->key      = key;
+	blob->checksum = checksum;
+	blob->dict_id  = dict_id;
+	blob->bytes.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
+	blob->cdict.reset(ZSTD_createCDict(blob->bytes.data(), blob->bytes.size(), 3));
 	auto&           registry = LoadedDriverDictionaries();
 	std::lock_guard lock(registry.mutex);
-	auto&           set = registry.loaded[static_cast<VkDevice>(device)];
-	for (const auto& record: records) {
-		if (!IsDriverDictionary(record.key)) continue;
-		if (set.size() >= 64 && !set.contains(record.checksum)) set.clear();
-		set.insert(record.checksum);
+	auto&           by_key = registry.active[static_cast<VkDevice>(device)];
+	if (by_key.size() >= 16 && !by_key.contains(key_hash)) by_key.clear();
+	if (authoritative || !by_key.contains(key_hash)) {
+		by_key[key_hash] = std::move(blob);
+	}
+}
+
+std::shared_ptr<DriverDictionaryBlob> FindActiveDriverDictionary(vk::Device device, const ComputeBinaryKey& key) {
+	auto&           registry = LoadedDriverDictionaries();
+	std::lock_guard lock(registry.mutex);
+	const auto      dev_it = registry.active.find(static_cast<VkDevice>(device));
+	if (dev_it == registry.active.end()) return nullptr;
+	const auto key_it = dev_it->second.find(key.Hash());
+	if (key_it == dev_it->second.end() || !key_it->second || key_it->second->key != key) return nullptr;
+	return key_it->second;
+}
+
+std::shared_ptr<ZSTD_DDict> GetOrCreateDriverDDict(uint64_t checksum, const void* data, size_t size) {
+	{
+		auto&           registry = LoadedDriverDictionaries();
+		std::lock_guard lock(registry.mutex);
+		const auto      it = registry.ddicts.find(checksum);
+		if (it != registry.ddicts.end()) return it->second;
+	}
+	std::shared_ptr<ZSTD_DDict> ddict(ZSTD_createDDict(data, size), ZstdDDictDeleter {});
+	if (!ddict) return nullptr;
+	auto&           registry = LoadedDriverDictionaries();
+	std::lock_guard lock(registry.mutex);
+	if (registry.ddicts.size() >= 8 && !registry.ddicts.contains(checksum)) registry.ddicts.clear();
+	auto& slot = registry.ddicts[checksum];
+	if (!slot) slot = std::move(ddict);
+	return slot;
+}
+
+void RememberDriverDictionaries(vk::Device device, std::span<const ComputeBinaryRecord> records,
+                                std::span<const vk::PipelineBinaryDataKHR> data = {}, bool authoritative = false) {
+	{
+		auto&           registry = LoadedDriverDictionaries();
+		std::lock_guard lock(registry.mutex);
+		auto&           set = registry.loaded[static_cast<VkDevice>(device)];
+		for (const auto& record: records) {
+			if (!IsDriverDictionary(record.key)) continue;
+			if (set.size() >= 64 && !set.contains(record.checksum)) set.clear();
+			set.insert(record.checksum);
+		}
+	}
+	if (data.size() == records.size()) {
+		for (size_t i = 0; i < records.size(); ++i) {
+			if (IsDriverDictionary(records[i].key)) {
+				RememberDriverDictionaryBlob(device, records[i].key, records[i].checksum, data[i].pData,
+				                             data[i].dataSize, authoritative);
+			}
+		}
+	}
+}
+
+void RememberDriverDictionariesFromBlobs(vk::Device device, std::span<const ComputeBinaryRecord> records,
+                                         std::span<const std::vector<uint8_t>> blobs, bool authoritative) {
+	{
+		auto&           registry = LoadedDriverDictionaries();
+		std::lock_guard lock(registry.mutex);
+		auto&           set = registry.loaded[static_cast<VkDevice>(device)];
+		if (authoritative) {
+			for (const auto& record: records) {
+				if (IsDriverDictionary(record.key)) {
+					set.clear();
+					break;
+				}
+			}
+		}
+		for (const auto& record: records) {
+			if (!IsDriverDictionary(record.key)) continue;
+			if (set.size() >= 64 && !set.contains(record.checksum)) set.clear();
+			set.insert(record.checksum);
+		}
+	}
+	if (blobs.size() == records.size()) {
+		for (size_t i = 0; i < records.size(); ++i) {
+			if (IsDriverDictionary(records[i].key)) {
+				RememberDriverDictionaryBlob(device, records[i].key, records[i].checksum, blobs[i].data(),
+				                             blobs[i].size(), authoritative);
+			}
+		}
 	}
 }
 
@@ -410,6 +557,113 @@ void ForgetDriverDictionaries(vk::Device device, std::span<const ComputeBinaryRe
 	for (const auto& record: records) {
 		if (IsDriverDictionary(record.key)) it->second.erase(record.checksum);
 	}
+}
+
+bool TranscodeZstdBinaryBlob(std::span<const uint8_t> source, uint32_t source_dict_id, ZSTD_DDict* ddict,
+                             ZSTD_CDict* cdict, ZSTD_DCtx* dctx, ZSTD_CCtx* cctx, std::vector<uint8_t>& out) {
+	size_t   frame_offset = 0;
+	bool     has_prefix   = false;
+	uint32_t expected_len = 0;
+	if (source.size() >= 8 && ReadLittleEndianU32(source.data() + 4) == ZSTD_MAGICNUMBER) {
+		frame_offset = 4;
+		has_prefix   = true;
+		expected_len = ReadLittleEndianU32(source.data());
+	} else if (source.size() >= 4 && ReadLittleEndianU32(source.data()) == ZSTD_MAGICNUMBER) {
+		frame_offset = 0;
+	} else {
+		return false;
+	}
+	const auto* frame_ptr  = source.data() + frame_offset;
+	const auto  frame_size = source.size() - frame_offset;
+	if (ZSTD_getDictID_fromFrame(frame_ptr, frame_size) != source_dict_id) {
+		return false;
+	}
+	const auto content_size = ZSTD_getFrameContentSize(frame_ptr, frame_size);
+	if (content_size == ZSTD_CONTENTSIZE_ERROR || content_size == ZSTD_CONTENTSIZE_UNKNOWN ||
+	    content_size > MaxComputeBinaryBytes) {
+		return false;
+	}
+	if (has_prefix && content_size != expected_len) {
+		return false;
+	}
+	std::vector<uint8_t> raw(static_cast<size_t>(content_size));
+	const auto           decompressed =
+	    ZSTD_decompress_usingDDict(dctx, raw.data(), raw.size(), frame_ptr, frame_size, ddict);
+	if (ZSTD_isError(decompressed) || decompressed != content_size) {
+		return false;
+	}
+	const auto bound = ZSTD_compressBound(raw.size());
+	if (bound > MaxComputeBinaryBytes - frame_offset) {
+		return false;
+	}
+	out.resize(frame_offset + bound);
+	const auto compressed =
+	    ZSTD_compress_usingCDict(cctx, out.data() + frame_offset, bound, raw.data(), raw.size(), cdict);
+	if (ZSTD_isError(compressed)) {
+		out.clear();
+		return false;
+	}
+	if (has_prefix) {
+		WriteLittleEndianU32(out.data(), static_cast<uint32_t>(raw.size()));
+	}
+	out.resize(frame_offset + compressed);
+	return true;
+}
+
+bool ReconcileDriverDictionaryRecords(vk::Device device, std::span<const ComputeBinaryRecord> records,
+                                      std::span<const vk::PipelineBinaryDataKHR> data,
+                                      std::vector<ComputeBinaryRecord>&          out_records,
+                                      std::vector<std::vector<uint8_t>>&         out_blobs,
+                                      std::vector<uint8_t>&                      changed) {
+	size_t dict_index = records.size();
+	for (size_t i = 0; i < records.size(); ++i) {
+		if (IsDriverDictionary(records[i].key)) {
+			if (dict_index != records.size()) return false;
+			dict_index = i;
+		}
+	}
+	if (dict_index == records.size()) return false;
+	const auto& dict_record = records[dict_index];
+	const auto  active      = FindActiveDriverDictionary(device, dict_record.key);
+	if (!active || !active->cdict || active->checksum == dict_record.checksum) return false;
+	const auto source_dict_id = ZSTD_getDictID_fromDict(data[dict_index].pData, data[dict_index].dataSize);
+	if (source_dict_id == 0 || source_dict_id == active->dict_id) return false;
+	const auto ddict = GetOrCreateDriverDDict(dict_record.checksum, data[dict_index].pData, data[dict_index].dataSize);
+	if (!ddict) return false;
+	std::unique_ptr<ZSTD_DCtx, ZstdDCtxDeleter> dctx(ZSTD_createDCtx());
+	std::unique_ptr<ZSTD_CCtx, ZstdCCtxDeleter> cctx(ZSTD_createCCtx());
+	if (!dctx || !cctx) return false;
+
+	out_records.assign(records.begin(), records.end());
+	out_blobs.resize(records.size());
+	changed.assign(records.size(), 0);
+	uint64_t total      = 0;
+	size_t   transcoded = 0;
+	for (size_t i = 0; i < records.size(); ++i) {
+		if (i == dict_index) {
+			out_blobs[i]            = active->bytes;
+			out_records[i].key      = active->key;
+			out_records[i].size     = static_cast<uint32_t>(active->bytes.size());
+			out_records[i].checksum = active->checksum;
+			changed[i]              = 1;
+		} else {
+			const auto* ptr = static_cast<const uint8_t*>(data[i].pData);
+			if (TranscodeZstdBinaryBlob({ptr, data[i].dataSize}, source_dict_id, ddict.get(), active->cdict.get(),
+			                            dctx.get(), cctx.get(), out_blobs[i])) {
+				out_records[i].size     = static_cast<uint32_t>(out_blobs[i].size());
+				out_records[i].checksum = XXH3_64bits(out_blobs[i].data(), out_blobs[i].size());
+				changed[i]              = 1;
+				transcoded++;
+			} else {
+				out_blobs[i].assign(ptr, ptr + data[i].dataSize);
+			}
+		}
+		total += out_records[i].size;
+		if (out_records[i].size == 0 || total > MaxComputeBinaryBytes) {
+			return false;
+		}
+	}
+	return transcoded != 0;
 }
 
 struct ComputeBinaryHandles {
@@ -465,6 +719,10 @@ bool ReadComputeBinaryRecord(const std::filesystem::path& path, const ComputeBin
 	return true;
 }
 
+bool PersistReconciledBinary(const std::filesystem::path& path, const ComputeBinaryHeader& header,
+                             std::span<const ComputeBinaryRecord> records,
+                             std::span<const std::vector<uint8_t>> blobs, std::span<const uint8_t> changed, bool shared);
+
 template <class CreateInfo>
 std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::filesystem::path& path,
                                                 const ComputeBinaryHeader& expected, CreateInfo info,
@@ -487,6 +745,7 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
 		return std::nullopt;
 	}
+	file.close();
 	ComputeBinaryHeader header;
 	std::memcpy(&header, bytes.data(), sizeof(header));
 	lookup.reason = "header";
@@ -563,14 +822,17 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 		lookup.reason = "size";
 		return std::nullopt;
 	}
-	const auto try_restore = [&](bool omit) -> std::optional<vk::Result> {
+	const auto try_restore = [&](std::span<const ComputeBinaryRecord> active_records,
+	                             std::span<const vk::PipelineBinaryKeyKHR> active_keys,
+	                             std::span<const vk::PipelineBinaryDataKHR> active_data,
+	                             bool omit) -> std::optional<vk::Result> {
 		uint32_t                               count = 0;
-		std::vector<vk::PipelineBinaryKeyKHR>  keys(header.count);
-		std::vector<vk::PipelineBinaryDataKHR> data(header.count);
-		for (uint32_t i = 0; i < header.count; i++) {
-			if (omit && is_dictionary(records[i])) continue;
-			keys[count] = all_keys[i];
-			data[count] = all_data[i];
+		std::vector<vk::PipelineBinaryKeyKHR>  keys(active_records.size());
+		std::vector<vk::PipelineBinaryDataKHR> data(active_records.size());
+		for (size_t i = 0; i < active_records.size(); i++) {
+			if (omit && is_dictionary(active_records[i])) continue;
+			keys[count] = active_keys[i];
+			data[count] = active_data[i];
 			count++;
 		}
 		const vk::PipelineBinaryKeysAndDataKHR keys_and_data {.binaryCount         = count,
@@ -598,13 +860,48 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 		return out;
 	};
 	const bool omit_now = can_omit && DriverDictionariesLoaded(device, records);
-	auto       restored = try_restore(omit_now);
+	bool       omitted  = omit_now;
+	auto       restored = try_restore(records, all_keys, all_data, omit_now);
 	if (!restored && omit_now && std::string_view(lookup.reason) == "driver-pipeline") {
 		ForgetDriverDictionaries(device, records);
-		restored = try_restore(false);
+		omitted  = false;
+		restored = try_restore(records, all_keys, all_data, false);
+	}
+	if (!restored && std::string_view(lookup.reason) == "driver-pipeline" &&
+	    lookup.result == vk::Result::ePipelineCompileRequired && dictionaries != 0) {
+		std::vector<ComputeBinaryRecord>  reconciled_records;
+		std::vector<std::vector<uint8_t>> reconciled_blobs;
+		std::vector<uint8_t>              changed;
+		if (ReconcileDriverDictionaryRecords(device, records, all_data, reconciled_records, reconciled_blobs,
+		                                     changed)) {
+			std::vector<vk::PipelineBinaryKeyKHR>  reconciled_keys(reconciled_records.size());
+			std::vector<vk::PipelineBinaryDataKHR> reconciled_data(reconciled_records.size());
+			for (size_t i = 0; i < reconciled_records.size(); ++i) {
+				reconciled_keys[i].keySize = reconciled_records[i].key.size;
+				std::memcpy(reconciled_keys[i].key.data(), reconciled_records[i].key.bytes.data(),
+				            reconciled_records[i].key.size);
+				reconciled_data[i].dataSize = reconciled_blobs[i].size();
+				reconciled_data[i].pData    = reconciled_blobs[i].data();
+			}
+			const bool omit_reconciled = can_omit && DriverDictionariesLoaded(device, reconciled_records);
+			auto       reconciled      = try_restore(reconciled_records, reconciled_keys, reconciled_data, omit_reconciled);
+			if (!reconciled && omit_reconciled && std::string_view(lookup.reason) == "driver-pipeline") {
+				ForgetDriverDictionaries(device, reconciled_records);
+				reconciled = try_restore(reconciled_records, reconciled_keys, reconciled_data, false);
+			}
+			if (reconciled && *reconciled == vk::Result::eSuccess) {
+				RememberDriverDictionaries(device, reconciled_records, reconciled_data, false);
+				static_cast<void>(
+				    PersistReconciledBinary(path, header, reconciled_records, reconciled_blobs, changed, shared));
+				return reconciled;
+			}
+			if (reconciled) {
+				return reconciled;
+			}
+		}
 	}
 	if (restored && *restored == vk::Result::eSuccess && dictionaries != 0) {
-		RememberDriverDictionaries(device, records);
+		RememberDriverDictionaries(device, records, all_data, !omitted);
 	}
 	return restored;
 }
@@ -686,6 +983,96 @@ bool WriteComputeBinaryIndex(const std::filesystem::path& path, const ComputeBin
 	return ReplaceComputeBinaryFile(path, parts);
 }
 
+bool PersistReconciledBinary(const std::filesystem::path& path, const ComputeBinaryHeader& header,
+                             std::span<const ComputeBinaryRecord> records,
+                             std::span<const std::vector<uint8_t>> blobs, std::span<const uint8_t> changed, bool shared) {
+	if (records.size() != blobs.size() || records.size() != changed.size()) return false;
+	if (shared) {
+		for (size_t i = 0; i < records.size(); ++i) {
+			if (changed[i] == 0) continue;
+			if (!WriteComputeBinaryRecord(ComputeBinaryRecordPath(path, header.device, records[i].checksum), blobs[i])) {
+				return false;
+			}
+		}
+		return WriteComputeBinaryIndex(path, header, records);
+	}
+	std::vector<std::span<const uint8_t>> parts;
+	parts.reserve(2 + blobs.size());
+	parts.push_back({reinterpret_cast<const uint8_t*>(&header), sizeof(header)});
+	parts.push_back({reinterpret_cast<const uint8_t*>(records.data()), records.size_bytes()});
+	for (const auto& blob: blobs) {
+		parts.push_back(blob);
+	}
+	return ReplaceComputeBinaryFile(path, parts);
+}
+
+void SeedDriverDictionaryIfNeeded(const GraphicContext& graphics, const ComputeBinaryKey& expected_device) {
+	if (graphics.driver_id != vk::DriverId::eNvidiaProprietary || graphics.compute_pipeline_binary_directory.empty()) {
+		return;
+	}
+	{
+		auto&           registry = LoadedDriverDictionaries();
+		std::lock_guard lock(registry.mutex);
+		const auto      dev = static_cast<VkDevice>(graphics.device);
+		if (const auto it = registry.active.find(dev); it != registry.active.end() && !it->second.empty()) {
+			return;
+		}
+		if (!registry.seeded.insert(dev).second) {
+			return;
+		}
+	}
+	const auto      dir = BinaryCachePath(graphics.compute_pipeline_binary_directory);
+	const auto      prefix = fmt::format("{:016x}-", expected_device.Hash());
+	std::error_code error;
+	size_t          inspected = 0;
+	for (std::filesystem::directory_iterator entry(dir, error), end; !error && entry != end && inspected < 32;
+	     entry.increment(error)) {
+		const auto& file_path = entry->path();
+		if (file_path.extension() != ".bin") continue;
+		const auto filename = file_path.filename().string();
+		if (!filename.starts_with(prefix)) continue;
+		++inspected;
+		std::ifstream file(file_path, std::ios::binary | std::ios::ate);
+		if (!file) continue;
+		const auto end_pos = static_cast<uint64_t>(file.tellg());
+		if (end_pos < sizeof(ComputeBinaryHeader) || end_pos > MaxComputeBinaryFile) continue;
+		ComputeBinaryHeader header;
+		file.seekg(0);
+		if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) || header.magic != ComputeBinaryIndexMagic ||
+		    header.device != expected_device || header.count == 0 || header.count > MaxComputeBinaryCount ||
+		    end_pos != sizeof(header) + header.count * sizeof(ComputeBinaryRecord)) {
+			continue;
+		}
+		std::vector<ComputeBinaryRecord> records(header.count);
+		if (!file.read(reinterpret_cast<char*>(records.data()),
+		               static_cast<std::streamsize>(records.size() * sizeof(ComputeBinaryRecord)))) {
+			continue;
+		}
+		for (const auto& record: records) {
+			if (!IsDriverDictionary(record.key) || record.size == 0 || record.size > MaxComputeBinaryBytes) continue;
+			std::vector<uint8_t> blob;
+			BinaryLookup         ignored;
+			if (!ReadComputeBinaryRecord(ComputeBinaryRecordPath(file_path, header.device, record.checksum), record,
+			                             blob, ignored)) {
+				continue;
+			}
+			if (ZSTD_getDictID_fromDict(blob.data(), blob.size()) == 0) continue;
+			vk::PipelineBinaryKeyKHR key {};
+			key.keySize = record.key.size;
+			std::memcpy(key.key.data(), record.key.bytes.data(), record.key.size);
+			const vk::PipelineBinaryDataKHR        data {.dataSize = blob.size(), .pData = blob.data()};
+			const vk::PipelineBinaryKeysAndDataKHR keys_and_data {
+			    .binaryCount = 1, .pPipelineBinaryKeys = &key, .pPipelineBinaryData = &data};
+			const vk::PipelineBinaryCreateInfoKHR create {.pKeysAndDataInfo = &keys_and_data};
+			ComputeBinaryHandles                  handles(graphics.device, 1);
+			vk::PipelineBinaryHandlesInfoKHR      created {
+			         .pipelineBinaryCount = 1, .pPipelineBinaries = handles.handles.data()};
+			static_cast<void>(graphics.device.createPipelineBinariesKHR(&create, nullptr, &created));
+			return;
+		}
+	}
+}
+
 bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, ComputeBinaryHeader header,
                        vk::Pipeline pipeline, bool allow_empty) {
 	const vk::PipelineBinaryCreateInfoKHR create {.pipeline = pipeline};
@@ -727,6 +1114,7 @@ bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, Com
 		total += size;
 	}
 	header.count = created.pipelineBinaryCount;
+	RememberDriverDictionariesFromBlobs(device, records, blobs, true);
 	for (uint32_t i = 0; i < header.count; i++) {
 		if (!WriteComputeBinaryRecord(ComputeBinaryRecordPath(path, header.device, records[i].checksum), blobs[i])) {
 			return false;
@@ -841,6 +1229,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	if (cache_mode == ComputePipelineCacheMode::Lookup) {
 		return std::nullopt;
 	}
+	SeedDriverDictionaryIfNeeded(graphics, header.device);
 	const char* cache = cache_mode == ComputePipelineCacheMode::KnownMiss ? "miss" : "none";
 	const vk::PipelineCreateFlags2CreateInfoKHR flags {
 	    .pNext = info.pNext,
