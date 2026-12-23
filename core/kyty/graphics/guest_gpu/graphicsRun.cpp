@@ -1352,11 +1352,11 @@ static void MaybeSubmitWhenIdle(CommandScheduler& scheduler, uint64_t recorded_o
 	if (!scheduler.Recording()) {
 		return;
 	}
-	constexpr uint32_t MinWorkOps        = 8;
-	constexpr uint32_t MinWorkOpsInPass  = 16;
+	constexpr uint32_t MinWorkOps        = 32;
+	constexpr uint32_t MinWorkOpsInPass  = 64;
 	constexpr int64_t  RefreshIntervalNs = 250'000;
-	constexpr int64_t  MinFlushGapNs     = 500'000;
-	constexpr int64_t  MaxHoldNs         = 500'000;
+	constexpr int64_t  MinFlushGapNs     = 2'000'000;
+	constexpr int64_t  MaxHoldNs         = 2'000'000;
 
 	struct IdleSubmitState {
 		const CommandScheduler* scheduler           = nullptr;
@@ -2753,15 +2753,27 @@ bool GuestGpu::OtherQueueWaitsOn(uint64_t address, uint64_t size) const {
 	return false;
 }
 
-bool GuestGpu::HasReadyCommands(std::optional<uint32_t> exclude_queue) {
+bool GuestGpu::HasReadyCommands(std::optional<uint32_t> exclude_queue, bool include_in_flight) {
 	Common::LockGuard lock(m_queue_mutex);
 	for (uint32_t id = 0; id < QueueCount; ++id) {
 		if (exclude_queue && id == *exclude_queue) {
 			continue;
 		}
 		const auto& queue = m_queues[id];
-		if (!queue.empty() && !queue.front().blocked && queue.front().type == SubmissionType::Commands) {
+		if (queue.empty() || queue.front().type != SubmissionType::Commands) {
+			continue;
+		}
+		if (!queue.front().blocked) {
 			return true;
+		}
+		if (include_in_flight) {
+			const auto& exec = queue.front().execution;
+			const bool pending_probe = exec.m_wait_probe &&
+			    exec.m_wait_probe->result.load(std::memory_order_acquire) == Pm4Execution::WaitResult::Pending;
+			const bool pending_fetch = !exec.m_buffer_stack.empty() && exec.m_buffer_stack.back().fetch_sequence != 0;
+			if (exec.m_register_read || pending_fetch || pending_probe) {
+				return true;
+			}
 		}
 	}
 	return false;
@@ -2773,8 +2785,8 @@ void GuestGpu::ResetDeferredFlush() noexcept {
 }
 
 bool GuestGpu::CanDeferFlush(bool has_ready) noexcept {
-	constexpr uint32_t MaxDeferredFlushes = 8;
-	constexpr int64_t  MaxDeferredFlushNs = 1'000'000;
+	constexpr uint32_t MaxDeferredFlushes = 64;
+	constexpr int64_t  MaxDeferredFlushNs = 4'000'000;
 	if (!has_ready) {
 		return false;
 	}
@@ -2836,7 +2848,8 @@ bool GuestGpu::Process(Submission& submission) {
 					flush = true;
 				} else if ((!waiting_for_sample && complete) || can_defer_blocked) {
 					const bool ready =
-					    HasReadyCommands(complete ? std::nullopt : std::optional<uint32_t> {m_current_queue});
+					    HasReadyCommands(complete ? std::nullopt : std::optional<uint32_t> {m_current_queue},
+					                     can_defer_blocked);
 					if (deferred_active || can_defer_blocked) {
 						flush = !CanDeferFlush(ready);
 					} else {

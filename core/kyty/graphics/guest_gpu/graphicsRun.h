@@ -148,7 +148,8 @@ private:
 	void              StopExecution();
 	void              ExecuteSync(Common::UniqueFunction<void>&& command);
 	bool              Process(Submission& submission);
-	bool              HasReadyCommands(std::optional<uint32_t> exclude_queue = std::nullopt);
+	bool              HasReadyCommands(std::optional<uint32_t> exclude_queue = std::nullopt,
+	                                   bool include_in_flight = false);
 	bool              CanDeferFlush(bool has_ready) noexcept;
 	void              ResetDeferredFlush() noexcept;
 	void              NotifyLabelProgress();

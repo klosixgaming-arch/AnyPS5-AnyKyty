@@ -1161,7 +1161,7 @@ void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
 		const auto flush_before = gpu.LatestFlushSequence();
 		const auto tick_before  = scheduler.CurrentTick();
 		gpu.Submit(cmd_q0);
-		for (uint32_t i = 0; i < 16u; ++i) {
+		for (uint32_t i = 0; i < 80u; ++i) {
 			gpu.SubmitCompute(0x20, cmd_q1);
 		}
 		held = false;
