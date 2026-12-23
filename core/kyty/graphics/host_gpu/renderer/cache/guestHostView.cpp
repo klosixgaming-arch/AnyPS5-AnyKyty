@@ -936,9 +936,10 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 	const auto epoch = LibKernel::Memory::BackingEpoch();
 	const auto end   = vaddr + size;
 	const auto is_fresh = [&](const CachedHole& hole) {
-		return counted && hole.epoch == epoch &&
-		       (!hole.in_guest || hole.blocks == guest_blocks) &&
-		       (!hole.in_direct || hole.direct_blocks == direct_blocks);
+		if (!counted) return false;
+		if (hole.in_guest && (hole.epoch != epoch || hole.blocks != guest_blocks)) return false;
+		if (hole.in_direct && hole.direct_blocks != direct_blocks) return false;
+		return hole.in_guest || hole.in_direct || hole.epoch == epoch;
 	};
 	const auto is_fresh_hole = [&](uint64_t guest, const Hole& hole) {
 		if (!counted || hole.epoch != epoch || hole.host == nullptr || hole.host < view) return false;
