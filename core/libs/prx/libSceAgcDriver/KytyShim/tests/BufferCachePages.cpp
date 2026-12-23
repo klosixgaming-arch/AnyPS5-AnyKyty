@@ -89,16 +89,6 @@ struct BufferCacheTestAccess {
 		return cache.ReadAheadCpSize(vaddr, size, forward_limit);
 	}
 
-	static void ClearGpuRangeAndRelease(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t page_begin,
-	                                    uint64_t page_end) {
-		std::lock_guard readback_lock(cache.m_readback_state_mutex);
-		if (cache.m_gpu_modified_ranges.Subtract(vaddr, size)) {
-			cache.NoteGpuModifiedChange(vaddr, size, false);
-		}
-		cache.ForgetCurrentGpuLines(vaddr, size);
-		cache.ReleaseReadback(vaddr, size, page_begin, page_end, 0, false);
-	}
-
 	static void PushInFlightReadback(BufferCache& cache, uint64_t begin, uint64_t end, uint64_t tick, uint64_t batch_id) {
 		std::lock_guard lock(cache.m_readback_state_mutex);
 		cache.m_inflight_readbacks.push_back({.begin = begin, .end = end, .tick = tick, .batch_id = batch_id});
