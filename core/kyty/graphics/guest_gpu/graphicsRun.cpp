@@ -75,6 +75,7 @@ static std::atomic<uint32_t>          g_deferred_labels {0};
 namespace {
 bool HasPendingLabel(CommandScheduler& scheduler, uint64_t address, uint64_t size);
 void SettlePendingLabels(CommandScheduler& scheduler, uint64_t address, uint64_t size);
+void SettleHostPendingLabels(CommandScheduler& scheduler, uint64_t address, uint64_t size);
 }
 #endif
 
@@ -2200,23 +2201,64 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 		auto* dst = reinterpret_cast<uint32_t*>(address);
 		const bool dma = source == GpuWriteSource::DmaData;
 		uint64_t tick = 0;
-		if (buffers.HasGpuDirtyBytes(address, bytes) || HasWaitImage(textures, address, bytes) ||
-		    (dma && textures.OverlapsSurfaceMeta(address, bytes))) {
+		const bool has_wait_image = HasWaitImage(textures, address, bytes);
+		const bool overlaps_meta  = dma && textures.OverlapsSurfaceMeta(address, bytes);
+		if (buffers.HasGpuDirtyBytes(address, bytes) || has_wait_image || overlaps_meta) {
 			const auto required = std::max(dependency, m_label_write_tick.load(std::memory_order_relaxed));
-			if (required != 0) {
-				KYTY_FRAME_STAGE(Label);
-				if (required == scheduler.CurrentTick()) {
-					Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitCpuWrite);
+			if (!has_wait_image) {
+#if defined(ANYPS5_KYTY)
+				SettleHostPendingLabels(scheduler, address, bytes);
+#endif
+				bool gpu_label_written = false;
+				if (!overlaps_meta && (bytes == sizeof(uint32_t) || bytes == sizeof(uint64_t))) {
+					BufferCache::GpuLabelToken token {};
+					bool written = buffers.WriteGpuLabel(address, data, bytes, &token);
+					if (!written && buffers.SettleInFlightReadbacks(address, bytes)) {
+						written = buffers.WriteGpuLabel(address, data, bytes, &token);
+					}
+					if (written) {
+						uint64_t value = 0;
+						std::memcpy(&value, data, bytes);
+						g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
+						using Producer = CommandScheduler::LabelProducer;
+						scheduler.DeferLabelWrite(
+						    [this, token, publication] {
+							    m_renderer.GetBufferCache().CompleteGpuLabel(token);
+							    g_deferred_labels.fetch_sub(1, std::memory_order_release);
+							    publication->store(true, std::memory_order_release);
+							    m_pipeline->NotifyLabelProgress();
+						    },
+						    address, bytes, value, dma ? Producer::DmaData : Producer::WriteData, true);
+						tick              = std::max(required, scheduler.CurrentTick());
+						gpu_label_written = true;
+						Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelDeferredWrite);
+					}
 				}
-				scheduler.Wait(required);
-				scheduler.WaitPriorityOperations(required);
-			}
-			if (dma) {
-				ExecuteDmaData(false, address, 2, false, immediate[0], bytes);
+				if (!gpu_label_written) {
+					if (dma) {
+						ExecuteDmaData(false, address, 2, false, immediate[0], bytes, true);
+					} else {
+						buffers.WriteGpuData(address, data, bytes);
+					}
+					publication->store(true, std::memory_order_release);
+					tick = std::max(required, scheduler.CurrentTick());
+				}
 			} else {
-				ExecuteWriteData(dst, data, bytes / sizeof(uint32_t), false);
+				if (required != 0) {
+					KYTY_FRAME_STAGE(Label);
+					if (required == scheduler.CurrentTick()) {
+						Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitCpuWrite);
+					}
+					scheduler.Wait(required);
+					scheduler.WaitPriorityOperations(required);
+				}
+				if (dma) {
+					ExecuteDmaData(false, address, 2, false, immediate[0], bytes);
+				} else {
+					ExecuteWriteData(dst, data, bytes / sizeof(uint32_t), false);
+				}
+				publication->store(true, std::memory_order_release);
 			}
-			publication->store(true, std::memory_order_release);
 		} else {
 			tick = scheduler.CurrentTick();
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
@@ -2395,8 +2437,13 @@ void CommandProcessor::ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offs
                                       uint64_t src_address_or_offset_or_immediate,
                                       uint32_t num_bytes, bool force_gpu) {
 #if defined(ANYPS5_KYTY)
-	if (!dst_gds) SettlePendingLabels(GetScheduler(), dst_address_or_offset, num_bytes);
-	if (!src_gds && src_sel != 2) SettlePendingLabels(GetScheduler(), src_address_or_offset_or_immediate, num_bytes);
+	if (force_gpu) {
+		if (!dst_gds) SettleHostPendingLabels(GetScheduler(), dst_address_or_offset, num_bytes);
+		if (!src_gds && src_sel != 2) SettleHostPendingLabels(GetScheduler(), src_address_or_offset_or_immediate, num_bytes);
+	} else {
+		if (!dst_gds) SettlePendingLabels(GetScheduler(), dst_address_or_offset, num_bytes);
+		if (!src_gds && src_sel != 2) SettlePendingLabels(GetScheduler(), src_address_or_offset_or_immediate, num_bytes);
+	}
 #endif
 	auto& buffer_cache = m_renderer.GetBufferCache();
 	if (src_sel == 2) {
@@ -4407,6 +4454,13 @@ bool HasPendingLabel(CommandScheduler& scheduler, uint64_t address, uint64_t siz
 
 void SettlePendingLabels(CommandScheduler& scheduler, uint64_t address, uint64_t size) {
 	if (HasPendingLabel(scheduler, address, size)) CompletePendingGuestWrites(scheduler, address, size);
+}
+
+void SettleHostPendingLabels(CommandScheduler& scheduler, uint64_t address, uint64_t size) {
+	if (g_deferred_labels.load(std::memory_order_acquire) != 0 &&
+	    scheduler.HasHostPendingGuestOperations(address, size)) {
+		CompletePendingGuestWrites(scheduler, address, size);
+	}
 }
 
 void NoteLabelAddress(uint64_t address) {

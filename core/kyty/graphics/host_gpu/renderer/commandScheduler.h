@@ -54,6 +54,7 @@ public:
 	[[nodiscard]] bool        DrainPriorityOperationsUntil(std::chrono::steady_clock::time_point deadline);
 	[[nodiscard]] uint64_t PendingGuestTick(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasPendingGuestOperations(uint64_t address, uint64_t size);
+	[[nodiscard]] bool HasHostPendingGuestOperations(uint64_t address, uint64_t size);
 	void               WaitPriorityOperations(uint64_t tick);
 	struct GuestWriteFence {
 		uint64_t id = 0;
@@ -239,6 +240,7 @@ private:
 		LabelProducer producer = LabelProducer::ReleaseMem;
 		std::span<const uint32_t> words {};
 		bool gpu_ordered = false;
+		bool gpu_only    = false;
 	};
 	Common::AnnotatedMutex       m_guest_writes_mutex;
 	std::condition_variable      m_guest_writes_changed;

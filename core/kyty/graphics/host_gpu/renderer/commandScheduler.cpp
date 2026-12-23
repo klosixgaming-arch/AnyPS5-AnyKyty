@@ -522,7 +522,7 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, 
 		id = ++m_next_guest_write;
 		m_guest_writes.push_back(
 		    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
-		     label, priority, producer, words, gpu_ordered});
+		     label, priority, producer, words, gpu_ordered, gpu_ordered});
 		m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
 		if (gpu_ordered) {
 			m_gpu_ordered_labels.fetch_add(1, std::memory_order_release);
@@ -665,6 +665,16 @@ void CommandScheduler::WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint
 
 bool CommandScheduler::HasPendingGuestOperations(uint64_t address, uint64_t size) {
 	return PendingGuestTick(address, size) != 0;
+}
+
+bool CommandScheduler::HasHostPendingGuestOperations(uint64_t address, uint64_t size) {
+	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return false;
+	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	Common::ScopedLock lock(m_guest_writes_mutex);
+	for (auto it = m_guest_writes.rbegin(); it != m_guest_writes.rend(); ++it) {
+		if (!it->gpu_only && it->begin < end && address < it->end) return true;
+	}
+	return false;
 }
 
 std::optional<CommandScheduler::PendingLabel> CommandScheduler::FindPendingLabel(uint64_t address,

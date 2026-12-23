@@ -3314,6 +3314,15 @@ bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t siz
 	return true;
 }
 
+void BufferCache::WriteGpuData(uint64_t address, const void* data, uint64_t size) {
+	if (data == nullptr || size == 0 || (address & 3u) != 0 || (size & 3u) != 0 ||
+	    !GuestRange {address, size}.Valid()) {
+		EXIT("BufferCache: invalid GPU data write range\n");
+	}
+	m_gpu_write_epochs.NoteWrite(address, size);
+	WriteStreamLabel(address, data, size);
+}
+
 void BufferCache::CompleteGpuLabel(const GpuLabelToken& token) {
 	if (token.seq == 0 || token.size == 0 || m_resources == nullptr) {
 		return;
