@@ -114,6 +114,25 @@ struct ImageHeapBudgetTestAccess {
 	}
 	static bool HasBuckets(const ImageHeap& heap) { return heap.m_buckets != nullptr; }
 	static size_t PendingWrites(const ImageHeap& heap) { return heap.m_writes.size(); }
+	static void QueueWrite(ImageHeap& heap, uint32_t slot, vk::DescriptorImageInfo info) {
+		heap.m_writes.emplace_back(slot, info);
+	}
+	static void FlushWrites(ImageHeap& heap) { heap.WriteDescriptors(); }
+	static const std::vector<vk::WriteDescriptorSet>& LastDescriptorWrites(const ImageHeap& heap) {
+		return heap.m_descriptor_writes;
+	}
+	static const std::vector<vk::DescriptorImageInfo>& LastDescriptorInfos(const ImageHeap& heap) {
+		return heap.m_descriptor_infos;
+	}
+	static void SetListStreamBytes(ImageHeap& heap, uint64_t bytes) {
+		heap.m_list_stream.reset();
+		heap.m_list_stream_pool.clear();
+		heap.m_retired_list_streams.clear();
+		heap.m_list_stream_has_active = false;
+		heap.m_list_stream_bytes      = bytes;
+	}
+	static size_t ListStreamPoolSize(const ImageHeap& heap) { return heap.m_list_stream_pool.size(); }
+	static bool ListStreamHasActive(const ImageHeap& heap) { return heap.m_list_stream_has_active; }
 	static const Buffer* NullSlotsBuffer(const ImageHeap& heap) { return heap.m_null_slots.get(); }
 	static void AdmitLate(ImageHeap& heap, const ImageHeapSlots::Miss& miss) { heap.AdmitLate(miss); }
 	static bool LateMiss(const ImageHeap& heap, uint64_t slots, uint64_t guest,
@@ -823,6 +842,77 @@ void CheckSentinelNullAndReadsInit(GraphicContext& graphics, uint64_t address, u
 	}
 }
 
+void CheckListStreamPoolAndWriteCoalescing(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	auto          processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
+	auto&         processor       = *processor_owner;
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	renderer.MapMemory(address, bytes);
+	auto& heap = renderer.GetImageHeap();
+
+	const vk::DescriptorImageInfo null_a {nullptr, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal};
+	const vk::DescriptorImageInfo null_b {nullptr, nullptr, vk::ImageLayout::eGeneral};
+	Access::QueueWrite(heap, 5u, null_a);
+	Access::QueueWrite(heap, 3u, null_a);
+	Access::QueueWrite(heap, 4u, null_a);
+	Access::QueueWrite(heap, 3u, null_b);
+	Access::QueueWrite(heap, 11u, null_a);
+	Access::QueueWrite(heap, 10u, null_a);
+	Access::FlushWrites(heap);
+	Check(Access::PendingWrites(heap) == 0u, "WriteDescriptors clears queued writes");
+	Check(Access::LastDescriptorWrites(heap).size() == 2u, "WriteDescriptors coalesces contiguous slot runs");
+	Check(Access::LastDescriptorInfos(heap).size() == 5u, "WriteDescriptors deduplicates repeated slots");
+	if (Access::LastDescriptorWrites(heap).size() == 2u && Access::LastDescriptorInfos(heap).size() == 5u) {
+		Check(Access::LastDescriptorWrites(heap)[0].dstArrayElement == 3u &&
+		          Access::LastDescriptorWrites(heap)[0].descriptorCount == 3u,
+		      "first coalesced descriptor run covers slots 3..5");
+		Check(Access::LastDescriptorInfos(heap)[0].imageLayout == vk::ImageLayout::eGeneral,
+		      "deduplicated descriptor write preserves latest image info");
+		Check(Access::LastDescriptorWrites(heap)[1].dstArrayElement == 10u &&
+		          Access::LastDescriptorWrites(heap)[1].descriptorCount == 2u,
+		      "second coalesced descriptor run covers slots 10..11");
+	}
+
+	const auto set_layout = graphics.device.createDescriptorSetLayout({});
+	Check(set_layout.result == vk::Result::eSuccess, "stream pool test descriptor layout creation");
+	const std::array<vk::DescriptorSetLayout, 2> layouts {set_layout.value, graphics.image_heap_layout};
+	vk::PipelineLayoutCreateInfo                 pipe_info {};
+	pipe_info.setLayoutCount = static_cast<uint32_t>(layouts.size());
+	pipe_info.pSetLayouts    = layouts.data();
+	const auto pipe_layout   = graphics.device.createPipelineLayout(pipe_info);
+	Check(pipe_layout.result == vk::Result::eSuccess, "stream pool test pipeline layout creation");
+
+	IR::ImageResource root;
+	root.resource_class = IR::ImageResourceClass::Sampled;
+	root.read           = true;
+	root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	Access::SetListStreamBytes(heap, 4096u);
+	std::vector<IR::DescriptorValue> values(256u);
+	for (uint32_t i = 0; i < values.size(); ++i) {
+		values[i] = MakeTexture(address + 0x10000u, i + 1u);
+	}
+	std::array<int, 8> owners {};
+	heap.BeginDraw();
+	IR::ImageHeapView view {};
+	for (uint32_t pass = 0; pass < 8u; ++pass) {
+		const IR::ImageHeapList list {.owner = &owners[pass], .resource = pass, .root = &root, .values = values};
+		Check(heap.AcquireList(list, view), "list stream bind succeeds across pool rotation");
+	}
+	Check(Access::ListStreamHasActive(heap), "list stream tracks active slices in O(1)");
+	heap.Rebind(renderer.GetRenderExecutor());
+	heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+	scheduler.Finish();
+	Check(!Access::ListStreamHasActive(heap), "Commit clears active list stream flag");
+	Check(Access::ListStreamPoolSize(heap) >= 1u && Access::ListStreamPoolSize(heap) <= 4u,
+	      "retired list streams recycle into bounded pool");
+
+	graphics.device.destroyPipelineLayout(pipe_layout.value);
+	graphics.device.destroyDescriptorSetLayout(set_layout.value);
+	renderer.UnmapMemory(address, bytes);
+}
+
 }
 
 extern "C" int RunKytyImageHeapBudgetTest() {
@@ -859,6 +949,7 @@ extern "C" int RunKytyImageHeapBudgetTest() {
 	CheckLifetimeSynchronizationAndOutOfOrder(device.graphics, address, Bytes);
 	CheckForcedOomFallbackAndAdversarialSweep(device.graphics, address, Bytes);
 	CheckSentinelNullAndReadsInit(device.graphics, address, Bytes);
+	CheckListStreamPoolAndWriteCoalescing(device.graphics, address, Bytes);
 
 	(void)sceKernelMunmap(address, Bytes);
 
