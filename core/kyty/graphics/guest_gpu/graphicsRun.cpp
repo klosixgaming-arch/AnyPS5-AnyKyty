@@ -82,7 +82,18 @@ void SettleHostPendingLabels(CommandScheduler& scheduler, uint64_t address, uint
 
 constexpr size_t OperationQueueSize = 4096;
 constexpr size_t ResolvedQueueSize = 256;
-constexpr uint32_t ExternalLabelPollUs = 1000;
+constexpr uint32_t ExternalLabelPollUs    = 1000;
+constexpr uint32_t MinExternalLabelPollUs = 50;
+
+uint32_t ExternalLabelRetryUs(uint32_t retry_count) noexcept {
+	switch (retry_count) {
+		case 0: return 50;
+		case 1: return 100;
+		case 2: return 200;
+		case 3: return 400;
+		default: return ExternalLabelPollUs;
+	}
+}
 
 static bool TableContinueEnabled() {
 	static const bool enabled = [] {
@@ -1842,7 +1853,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 			probe->compare_gpu_write_gen = buffers.GpuWriteGeneration();
 			if (wait) {
 				probe->host_retry = std::chrono::steady_clock::now() +
-				                    std::chrono::microseconds(ExternalLabelPollUs);
+				                    std::chrono::microseconds(ExternalLabelRetryUs(probe->retry_count++));
 			}
 			probe->result.store(Result::Failed, std::memory_order_release);
 			if (notifier != nullptr) notifier->NotifyLabelProgress();
@@ -1867,7 +1878,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 			std::memcpy(&passed, output->Mapped().data(), sizeof(passed));
 			if (!passed && probe->condition.wait) {
 				probe->host_retry = std::chrono::steady_clock::now() +
-				                    std::chrono::microseconds(ExternalLabelPollUs);
+				                    std::chrono::microseconds(ExternalLabelRetryUs(probe->retry_count++));
 			}
 			probe->result.store(passed ? Result::Passed : Result::Failed, std::memory_order_release);
 			if (notifier != nullptr) notifier->NotifyLabelProgress();
@@ -1889,7 +1900,8 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 		probe->flushed_sample = true;
 	}
 	if (wait && !passed) {
-		probe->host_retry = std::chrono::steady_clock::now() + std::chrono::microseconds(ExternalLabelPollUs);
+		probe->host_retry = std::chrono::steady_clock::now() +
+		                    std::chrono::microseconds(ExternalLabelRetryUs(probe->retry_count++));
 	}
 	probe->result.store(passed ? Result::Passed : Result::Failed, std::memory_order_release);
 	if (notifier != nullptr) notifier->NotifyLabelProgress();
@@ -1909,6 +1921,101 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		}
 		probe.reset();
 	}
+	auto& buffers = m_renderer.GetBufferCache();
+	const auto is_range_gpu_clean = [&] {
+		return GuestRange {address, bytes}.Valid() &&
+		       (buffers.NeverGpuWritten(address, bytes) ||
+		        (!buffers.IndirectWritesPending() &&
+		         buffers.NoGpuBytesNow(address, bytes) &&
+		         !buffers.HasGpuDirtyBytes(address, bytes)));
+	};
+	const auto try_pending_writer = [&](const GuestGpu::GuestWrite* writer, bool count_instruction,
+	                                    bool& handled) -> std::optional<bool> {
+		handled = false;
+		if (!writer || !writer->known || writer->address > address ||
+		    address + bytes > writer->address + writer->size) {
+			return std::nullopt;
+		}
+		uint64_t value = 0;
+		std::memcpy(&value, writer->Bytes() + (address - writer->address), bytes);
+		const bool passed = TestWaitRegMemValue(value, reference, mask, function);
+		if (count_instruction && wait) {
+			Common::FrameProfile::Count(passed ? Counter::CpWaitKnownTrue : Counter::CpWaitKnownFalse);
+			Common::FrameProfile::Count(writer->queue == m_pipeline->m_current_queue
+			                                ? Counter::CpWaitKnownSameQueue : Counter::CpWaitKnownOtherQueue);
+			switch (writer->source) {
+				case GpuWriteSource::ReleaseMem: Common::FrameProfile::Count(Counter::CpWaitReleaseMem); break;
+				case GpuWriteSource::WriteData: Common::FrameProfile::Count(Counter::CpWaitWriteData); break;
+				case GpuWriteSource::DmaData: Common::FrameProfile::Count(Counter::CpWaitDmaData); break;
+				default: break;
+			}
+		} else if (count_instruction) {
+			Common::FrameProfile::Count(Counter::CpDecisionKnown);
+		}
+		const auto untracked = m_pipeline->m_untracked_guest_write;
+		const bool valid_wait = GuestRange {address, bytes}.Valid() &&
+		                        !HasWaitImage(m_renderer.GetTextureCache(), address, bytes);
+		const bool untracked_clean =
+		    writer->sequence >= untracked ||
+		    (m_pipeline->m_executed.Load() >= untracked &&
+		     !buffers.IndirectWritesPending() &&
+		     buffers.NoGpuBytesNow(address, bytes) &&
+		     !buffers.HasGpuDirtyBytes(address, bytes));
+		if ((passed || !wait) && writer->publication && valid_wait && untracked_clean) {
+			if (writer->queue != m_pipeline->m_current_queue) {
+				m_pipeline->NoteQueueSynchronization(writer->queue);
+			}
+			const auto sequence = m_pipeline->NextSequence();
+			m_label_write_sequence = sequence;
+			EmitCallback([this, address, bytes, sequence] {
+				auto& scheduler = GetScheduler();
+				const auto pending = scheduler.PendingGuestTick(address, bytes);
+				const auto label = scheduler.FindPendingLabel(address, bytes);
+				const bool gpu_ordered = label && label->gpu_ordered;
+				if ((!label && pending != 0) ||
+				    (!gpu_ordered && m_renderer.GetBufferCache().HasGpuDirtyBytes(address, bytes)) ||
+				    HasWaitImage(m_renderer.GetTextureCache(), address, bytes)) {
+					Common::FrameProfile::Count(Counter::CpWaitFallback);
+					if (pending != 0) {
+						scheduler.Wait(pending);
+						scheduler.WaitPriorityOperations(pending);
+						scheduler.PopPendingOperations(true);
+					}
+				}
+				if (gpu_ordered) {
+					GetScheduler().RecordLabelWaitBarrier();
+				} else {
+					RecordWaitPoint(address, bytes, label ? label->tick : 0);
+				}
+				const auto tick = std::max(label ? label->tick : 0, m_label_write_tick.load(std::memory_order_relaxed));
+				m_label_write_tick.store(tick, std::memory_order_relaxed);
+				m_label_write_recorded.store(sequence, std::memory_order_release);
+				m_pipeline->NotifyLabelProgress();
+			}, {}, GuestMemoryEffects::Tracked);
+			Common::FrameProfile::Count(Counter::CpWaitPoint);
+			if (probe) {
+				m_label_dependency_tick = std::max(m_label_dependency_tick, probe->dependency_tick);
+				probe.reset();
+			}
+			handled = true;
+			return passed;
+		}
+		if ((passed || !wait) && writer->publication && valid_wait &&
+		    writer->queue == m_pipeline->m_current_queue &&
+		    m_pipeline->m_executed.Load() < untracked) {
+			if (!probe) {
+				probe = std::make_shared<Pm4Execution::WaitProbe>();
+				probe->condition = condition;
+			}
+			probe->execution_sequence = untracked;
+			m_pipeline->NotifyAfterExecution(untracked);
+			if (count_instruction && wait) Common::FrameProfile::Count(Counter::CpWaitExecution);
+			SuspendPm4();
+			handled = true;
+			return std::nullopt;
+		}
+		return std::nullopt;
+	};
 	if (!probe || probe->condition != condition) {
 		probe.reset();
 		const bool count_instruction = !std::exchange(g_current_execution->m_compare_counted, true);
@@ -1917,92 +2024,19 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 			if (!wait) Common::FrameProfile::Count(Counter::LabelDecision);
 		}
 		if (function == 0) return true;
-		auto& buffers = m_renderer.GetBufferCache();
 		const auto* writer = m_pipeline != nullptr ? m_pipeline->FindPendingWrite(address, bytes) : nullptr;
 		if (writer && writer->known && writer->address <= address &&
 		    address + bytes <= writer->address + writer->size) {
-			uint64_t value = 0;
-			std::memcpy(&value, writer->Bytes() + (address - writer->address), bytes);
-			const bool passed = TestWaitRegMemValue(value, reference, mask, function);
-			if (count_instruction && wait) {
-				Common::FrameProfile::Count(passed ? Counter::CpWaitKnownTrue : Counter::CpWaitKnownFalse);
-				Common::FrameProfile::Count(writer->queue == m_pipeline->m_current_queue
-				                                ? Counter::CpWaitKnownSameQueue : Counter::CpWaitKnownOtherQueue);
-				switch (writer->source) {
-					case GpuWriteSource::ReleaseMem: Common::FrameProfile::Count(Counter::CpWaitReleaseMem); break;
-					case GpuWriteSource::WriteData: Common::FrameProfile::Count(Counter::CpWaitWriteData); break;
-					case GpuWriteSource::DmaData: Common::FrameProfile::Count(Counter::CpWaitDmaData); break;
-					default: break;
-				}
-			} else if (count_instruction) {
-				Common::FrameProfile::Count(Counter::CpDecisionKnown);
-			}
-			const auto untracked = m_pipeline->m_untracked_guest_write;
-			const bool valid_wait = GuestRange {address, bytes}.Valid() &&
-			                        !HasWaitImage(m_renderer.GetTextureCache(), address, bytes);
-			const bool untracked_clean =
-			    writer->sequence >= untracked ||
-			    (m_pipeline->m_executed.Load() >= untracked &&
-			     !buffers.IndirectWritesPending() &&
-			     buffers.NoGpuBytesNow(address, bytes) &&
-			     !buffers.HasGpuDirtyBytes(address, bytes));
-			if ((passed || !wait) && writer->publication && valid_wait && untracked_clean) {
-				if (writer->queue != m_pipeline->m_current_queue) {
-					m_pipeline->NoteQueueSynchronization(writer->queue);
-				}
-				const auto sequence = m_pipeline->NextSequence();
-				m_label_write_sequence = sequence;
-				EmitCallback([this, address, bytes, sequence] {
-					auto& scheduler = GetScheduler();
-					const auto pending = scheduler.PendingGuestTick(address, bytes);
-					const auto label = scheduler.FindPendingLabel(address, bytes);
-					const bool gpu_ordered = label && label->gpu_ordered;
-					if ((!label && pending != 0) ||
-					    (!gpu_ordered && m_renderer.GetBufferCache().HasGpuDirtyBytes(address, bytes)) ||
-					    HasWaitImage(m_renderer.GetTextureCache(), address, bytes)) {
-						Common::FrameProfile::Count(Counter::CpWaitFallback);
-						if (pending != 0) {
-							scheduler.Wait(pending);
-							scheduler.WaitPriorityOperations(pending);
-							scheduler.PopPendingOperations(true);
-						}
-					}
-					if (gpu_ordered) {
-						GetScheduler().RecordLabelWaitBarrier();
-					} else {
-						RecordWaitPoint(address, bytes, label ? label->tick : 0);
-					}
-					const auto tick = std::max(label ? label->tick : 0, m_label_write_tick.load(std::memory_order_relaxed));
-					m_label_write_tick.store(tick, std::memory_order_relaxed);
-					m_label_write_recorded.store(sequence, std::memory_order_release);
-					m_pipeline->NotifyLabelProgress();
-				}, {}, GuestMemoryEffects::Tracked);
-				Common::FrameProfile::Count(Counter::CpWaitPoint);
-				return passed;
-			}
-			if ((passed || !wait) && writer->publication && valid_wait &&
-			    writer->queue == m_pipeline->m_current_queue &&
-			    m_pipeline->m_executed.Load() < untracked) {
-				probe = std::make_shared<Pm4Execution::WaitProbe>();
-				probe->condition = condition;
-				probe->execution_sequence = untracked;
-				m_pipeline->NotifyAfterExecution(untracked);
-				if (wait) Common::FrameProfile::Count(Counter::CpWaitExecution);
-				SuspendPm4();
-				return std::nullopt;
-			}
+			bool handled = false;
+			const auto result = try_pending_writer(writer, count_instruction, handled);
+			if (handled) return result;
 		} else if (count_instruction && wait) {
 			Common::FrameProfile::Count(writer ? Counter::CpWaitUnknownValue : Counter::CpWaitNoWriter);
 		}
 		if (!wait && !WaitForLabelOnCpu()) return std::nullopt;
 		const auto required = m_pipeline != nullptr ? m_pipeline->m_untracked_guest_write : 0;
 		const bool ready = m_pipeline != nullptr && m_pipeline->m_executed.Load() >= required;
-		const bool range_gpu_clean =
-		    GuestRange {address, bytes}.Valid() &&
-		    (buffers.NeverGpuWritten(address, bytes) ||
-		     (!buffers.IndirectWritesPending() &&
-		      buffers.NoGpuBytesNow(address, bytes) &&
-		      !buffers.HasGpuDirtyBytes(address, bytes)));
+		const bool range_gpu_clean = is_range_gpu_clean();
 		if (!writer && m_pipeline &&
 		    (wait || (m_label_dependency_tick == 0 && m_label_write_sequence == 0)) &&
 		    GuestRange {address, bytes}.Valid() && !GetScheduler().HasPendingGuestOperations(address, bytes) &&
@@ -2037,18 +2071,76 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 			probe.reset();
 			return previous == Result::Passed;
 		}
-		const bool other_progress = previous == Result::Failed && probe->compare_valid && g_gpu_state != nullptr &&
-		                            g_gpu_state->ProgressEpoch() != probe->sampled_progress_epoch;
-		if (previous == Result::Pending ||
-		    (previous == Result::Failed && g_gpu_state != nullptr && !other_progress &&
-		     std::chrono::steady_clock::now() < probe->host_retry)) {
+		if (previous == Result::Pending) {
 			SuspendPm4();
 			return std::nullopt;
 		}
+		if (m_pipeline != nullptr) {
+			const auto* writer = m_pipeline->FindPendingWrite(address, bytes);
+			bool handled = false;
+			const auto writer_result = try_pending_writer(writer, false, handled);
+			if (handled) return writer_result;
+			const bool new_writer = writer != nullptr && writer->sequence > probe->seen_write_sequence;
+			const bool other_progress =
+			    previous == Result::Failed &&
+			    ((probe->compare_valid && g_gpu_state != nullptr &&
+			      g_gpu_state->ProgressEpoch() != probe->sampled_progress_epoch) ||
+			     new_writer);
+			if (other_progress) {
+				probe->retry_count = 0;
+			}
+			if (previous == Result::Failed && g_gpu_state != nullptr && !other_progress) {
+				const auto now = std::chrono::steady_clock::now();
+				if (now < probe->host_retry) {
+					SuspendPm4();
+					return std::nullopt;
+				}
+				if (wait && !probe->compare_valid && !writer &&
+				    (probe->flushed || !GetScheduler().Active()) &&
+				    !GetScheduler().HasPendingGuestOperations(address, bytes) &&
+				    !m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) &&
+				    is_range_gpu_clean()) {
+					if (const auto* backing = LibKernel::Memory::FindBackingPointer(address, bytes)) {
+						uint64_t value = 0;
+						CopyFromGuest(&value, backing, bytes);
+						const auto required = m_pipeline->m_untracked_guest_write;
+						const bool ready = m_pipeline->m_executed.Load() >= required;
+						if (TestWaitRegMemValue(value, reference, mask, function)) {
+							if (ready) {
+								m_label_dependency_tick = std::max(m_label_dependency_tick, probe->dependency_tick);
+								probe.reset();
+								return true;
+							}
+							probe->execution_sequence = required;
+							m_pipeline->NotifyAfterExecution(required);
+							SuspendPm4();
+							return std::nullopt;
+						}
+						if (ready) {
+							probe->host_retry = now + std::chrono::microseconds(ExternalLabelRetryUs(probe->retry_count++));
+							SuspendPm4();
+							return std::nullopt;
+						}
+					}
+				}
+			}
+		} else {
+			const bool other_progress = previous == Result::Failed && probe->compare_valid && g_gpu_state != nullptr &&
+			                            g_gpu_state->ProgressEpoch() != probe->sampled_progress_epoch;
+			if (previous == Result::Failed && g_gpu_state != nullptr && !other_progress &&
+			    std::chrono::steady_clock::now() < probe->host_retry) {
+				SuspendPm4();
+				return std::nullopt;
+			}
+		}
+		const auto* cur_writer = m_pipeline != nullptr ? m_pipeline->FindPendingWrite(address, bytes) : nullptr;
+		probe->seen_write_sequence = cur_writer != nullptr ? cur_writer->sequence : 0;
 		probe->result.store(Result::Pending, std::memory_order_relaxed);
 	}
 	probe->sampled_progress_epoch = g_gpu_state != nullptr ? g_gpu_state->ProgressEpoch() : 0;
 	if (m_pipeline != nullptr) {
+		const auto* cur_writer = m_pipeline->FindPendingWrite(address, bytes);
+		probe->seen_write_sequence = cur_writer != nullptr ? cur_writer->sequence : 0;
 		EmitCallback([this, probe] { SampleWait(probe); }, {}, GuestMemoryEffects::Tracked);
 	} else {
 		SampleWait(probe);
@@ -2595,16 +2687,30 @@ void GuestGpu::ThreadRun(void* data) {
 					gpu->m_label_waiter.store(true, std::memory_order_seq_cst);
 					if (!gpu->m_label_progress_flag.exchange(false, std::memory_order_seq_cst) &&
 					    !std::exchange(gpu->m_label_progress, false)) {
-						const bool poll_external = std::ranges::any_of(gpu->m_queues, [](const auto& queue) {
-							if (queue.empty()) return false;
-							if (queue.front().execution.m_register_read) return false;
+						bool     poll_external = false;
+						uint32_t poll_us       = ExternalLabelPollUs;
+						const auto now         = std::chrono::steady_clock::now();
+						for (const auto& queue: gpu->m_queues) {
+							if (queue.empty() || queue.front().execution.m_register_read) continue;
 							const auto& probe = queue.front().execution.m_wait_probe;
-							return !probe || probe->result.load(std::memory_order_acquire) !=
-							                     Pm4Execution::WaitResult::Pending;
-						});
+							if (probe && probe->result.load(std::memory_order_acquire) ==
+							                 Pm4Execution::WaitResult::Pending) {
+								continue;
+							}
+							poll_external = true;
+							if (probe && probe->host_retry > now) {
+								const auto rem = std::chrono::duration_cast<std::chrono::microseconds>(
+								                     probe->host_retry - now)
+								                     .count();
+								poll_us = std::min(poll_us,
+								                   static_cast<uint32_t>(std::clamp<int64_t>(rem, 1, ExternalLabelPollUs)));
+							} else {
+								poll_us = std::min(poll_us, MinExternalLabelPollUs);
+							}
+						}
 						KYTY_FRAME_STAGE(WaitLabel);
 						if (poll_external) {
-							gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, ExternalLabelPollUs);
+							gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, poll_us);
 						} else {
 							gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 						}
