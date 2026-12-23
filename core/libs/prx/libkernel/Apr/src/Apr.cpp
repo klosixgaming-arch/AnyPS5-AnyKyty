@@ -1544,6 +1544,20 @@ AmmState& _amm() {
 
 std::uintptr_t _ammBase(AmmState& state) {
     if (state.base == 0) {
+        if (DirectMemoryViewEnabled()) {
+            constexpr std::uint64_t AmmRangeAlignment = 64ull << 30;
+            std::uintptr_t arenaBase = 0;
+            std::size_t arenaBytes = 0;
+            GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
+            if (arenaBase == 0 || arenaBytes < AmmReservedBytes) throw std::runtime_error("AMM: the guest address space arena cannot hold the virtual address range");
+            const auto top = GuestArena::GuestArenaHighestFree_nid_no_patch(AmmReservedBytes, AmmRangeAlignment);
+            if (top == 0) throw std::runtime_error("AMM: the guest address space arena has no free virtual address range");
+            void* address = reinterpret_cast<void*>(top);
+            if (DoReserveVirtual(&address, AmmReservedBytes, GuestMapFixed | GuestMapNoOverwrite, 0) != 0) throw std::runtime_error("AMM: cannot reserve the virtual address range");
+            state.base = reinterpret_cast<std::uintptr_t>(address);
+            state.publishedBase.store(state.base, std::memory_order_release);
+            return state.base;
+        }
         std::uintptr_t windowBase = 0;
         std::size_t windowBytes = 0;
         int windowError = 0;
