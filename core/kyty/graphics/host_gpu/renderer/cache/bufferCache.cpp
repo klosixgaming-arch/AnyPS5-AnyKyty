@@ -2338,11 +2338,10 @@ uint64_t BufferCache::RequestUnimportedRanges(const RangeSet& mapped, uint64_t m
 	if (layout == m_unimported_layout) return 0;
 	uint64_t bytes           = 0;
 	uint64_t newly_requested = 0;
-	mapped.ForEachInRange(m_guest_mirror->Base(), m_guest_mirror->GuestSpan(), [&](uint64_t begin, uint64_t end) {
-		m_host_view->ForEachUnheldGap(begin, end - begin, [&](uint64_t from, uint64_t to) {
-			RequestDeviceRange(from, to - from, measure_expansion ? &newly_requested : nullptr);
-			bytes += to - from;
-		});
+	m_host_view->ForEachUnheldGapInRanges(mapped, m_guest_mirror->Base(), m_guest_mirror->GuestSpan(),
+	                                      [&](uint64_t from, uint64_t to) {
+		RequestDeviceRange(from, to - from, measure_expansion ? &newly_requested : nullptr);
+		bytes += to - from;
 	});
 	m_unimported_bytes  = bytes;
 	m_unimported_layout = layout;

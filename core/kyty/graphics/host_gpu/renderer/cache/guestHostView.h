@@ -139,6 +139,39 @@ public:
 		});
 	}
 
+	template <typename Func>
+	void ForEachUnheldGapInRanges(const RangeSet& mapped, uint64_t vaddr, uint64_t size, Func&& func) const {
+		if (size == 0 || UINT64_MAX - vaddr < size) return;
+		std::vector<std::pair<uint64_t, uint64_t>> unheld;
+		{
+			std::lock_guard lock(m_mutex);
+			auto            hole_it = m_holes.end();
+			bool            started = false;
+			mapped.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
+				if (begin >= end) return;
+				ForEachGap(begin, end - begin, [&](uint64_t from, uint64_t to) {
+					if (from >= to) return;
+					if (!started || (hole_it != m_holes.end() && hole_it->first > from)) {
+						hole_it = m_holes.upper_bound(from);
+						if (hole_it != m_holes.begin() && std::prev(hole_it)->second.end > from) --hole_it;
+						started = true;
+					} else {
+						while (hole_it != m_holes.end() && hole_it->second.end <= from) ++hole_it;
+					}
+					auto at = from;
+					for (; hole_it != m_holes.end() && hole_it->first < to; ++hole_it) {
+						if (hole_it->second.deferred) continue;
+						if (at < hole_it->first) unheld.emplace_back(at, hole_it->first);
+						at = std::max(at, hole_it->second.end);
+						if (at >= to) break;
+					}
+					if (at < to) unheld.emplace_back(at, to);
+				});
+			});
+		}
+		for (const auto& [from, to]: unheld) func(from, to);
+	}
+
 private:
 	struct Hole {
 		uint64_t end    = 0;
@@ -292,6 +325,7 @@ private:
 	std::vector<CachedHole>                    m_cached_holes_prev;
 	uint64_t                                   m_cached_holes_version     = UINT64_MAX;
 	uint64_t                                   m_cached_shareable_version = UINT64_MAX;
+	uint64_t                                   m_cached_max_hole_bytes    = 0;
 	uint64_t                                   m_cached_begin             = 0;
 	uint64_t                                   m_cached_end               = 0;
 	const uint8_t*                             m_cached_view              = nullptr;
@@ -317,10 +351,22 @@ private:
 	};
 	std::mutex                            m_heap_mutex;
 	std::array<HeapBudget, VK_MAX_MEMORY_HEAPS> m_heap_budgets {};
+	struct ShareEntry {
+		VkDeviceMemory memory = {};
+		const uint8_t* end    = nullptr;
+	};
+	struct ShareDirty {
+		uint64_t       version = 0;
+		const uint8_t* begin   = nullptr;
+		const uint8_t* end     = nullptr;
+	};
 	std::mutex                            m_hosted_mutex;
 	std::atomic<uint64_t>                 m_shareable_version {0};
 	std::map<VkDeviceMemory, Hosted>      m_hosted;
-	std::map<const uint8_t*, VkDeviceMemory> m_shareable;
+	std::map<const uint8_t*, ShareEntry>  m_shareable;
+	std::vector<ShareDirty>               m_shareable_dirty;
+	std::vector<std::pair<const uint8_t*, const uint8_t*>> m_refresh_share_dirty;
+	void NoteShareableChangeLocked(const uint8_t* begin, const uint8_t* end);
 };
 
 }
