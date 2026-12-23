@@ -2712,6 +2712,26 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 			img_has_gpu     = locked->HasGpuContent();
 			img_gpu_mod     = locked->IsGpuModified();
 			img_cpu_or_buf  = locked->IsCpuDirty() || locked->IsBufferModified();
+			const auto add_alias = [&](ImageId id, Image& owner) KYTY_REQUIRES(textures.m_lock) {
+				if (unsupported) return;
+				if (id == target_image) {
+					saw_target = true;
+					return;
+				}
+				for (uint8_t i = 0; i < stamp.alias_count; ++i) {
+					if (stamp.aliases[i].id == id) return;
+				}
+				if (stamp.alias_count >= MaxStampAliases || !owner.registered || owner.HasPendingHtileClear()) {
+					unsupported = true;
+					return;
+				}
+				const auto idx     = stamp.alias_count++;
+				stamp.aliases[idx] = {id, owner.depth_id, owner.serial, owner.ContentVersion(), owner.uploads,
+				                      owner.binding.is_target};
+				alias_data[idx]    = owner.info.data;
+				alias_meta[idx]    = owner.info.metadata.range;
+				alias_stencil[idx] = owner.info.stencil;
+			};
 			const auto add_region = [&](const GuestRange& region) KYTY_REQUIRES(textures.m_lock) {
 				if (unsupported || region.size == 0) return;
 				textures.ForEachImageInRegion(region.address, region.size, [&](ImageId id, Image& owner) {
@@ -2720,20 +2740,15 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 						saw_target = true;
 						return;
 					}
-					for (uint8_t i = 0; i < stamp.alias_count; ++i) {
-						if (stamp.aliases[i].id == id) return;
+					add_alias(id, owner);
+					if (!unsupported && owner.depth_id) {
+						auto* parent = textures.m_slot_images.try_get(owner.depth_id);
+						if (parent == nullptr || parent->depth_id) {
+							unsupported = true;
+							return;
+						}
+						add_alias(owner.depth_id, *parent);
 					}
-					if (stamp.alias_count >= MaxStampAliases || owner.depth_id || !owner.registered ||
-					    owner.HasPendingHtileClear()) {
-						unsupported = true;
-						return;
-					}
-					const auto idx     = stamp.alias_count++;
-					stamp.aliases[idx] = {id, owner.serial, owner.ContentVersion(), owner.uploads,
-					                      owner.binding.is_target};
-					alias_data[idx]    = owner.info.data;
-					alias_meta[idx]    = owner.info.metadata.range;
-					alias_stencil[idx] = owner.info.stencil;
 				});
 			};
 			add_region(entry.last.data);
@@ -2853,7 +2868,7 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 			const auto& alias     = stamp.aliases[i];
 			const auto* alias_img = textures.m_slot_images.try_get(alias.id);
 			if (alias_img == nullptr || alias_img->serial != alias.serial || !alias_img->registered ||
-			    alias_img->depth_id || alias_img->HasPendingHtileClear() ||
+			    alias_img->depth_id != alias.depth_id || alias_img->HasPendingHtileClear() ||
 			    alias_img->binding.is_target != alias.is_target || alias_img->ContentVersion() != alias.content ||
 			    alias_img->uploads != alias.uploads) {
 				return false;
