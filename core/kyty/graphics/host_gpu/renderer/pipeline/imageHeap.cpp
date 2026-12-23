@@ -2742,9 +2742,17 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 	DccStamp    stamp;
 	const auto& element      = m_elements[entry.last.index];
 	const auto  target_image = entry.last.sole_image ? entry.last.sole_image : element.image;
-	if (m_verify_discovery || !target_image || target_image != element.image || element.evicting ||
-	    entry.last.image_epoch == 0) {
+	if (m_verify_discovery || !target_image || target_image != element.image || element.evicting) {
 		return stamp;
+	}
+	if (entry.last.image_epoch == 0) {
+		const auto& dinfo = entry.desc.info;
+		const bool  depth_aliased =
+		    !entry.last.sole_image && !entry.last.data.Empty() && (dinfo.IsDepth() || dinfo.HasStencil()) &&
+		    (!element.speculative ||
+		     (LibKernel::Memory::IsBackingReadable(entry.last.data.address, entry.last.data.size) &&
+		      (!dinfo.HasMetadata() || entry.last.metadata.Valid())));
+		if (!depth_aliased) return stamp;
 	}
 	auto&       textures = m_context.GetTextureCache();
 	auto&       buffers  = m_context.GetBufferCache();
@@ -2752,7 +2760,7 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 	if (image == nullptr || image->serial != element.serial) return stamp;
 	const uint64_t global_cpu = RegionManager::CpuDirtyEpoch();
 	if (!entry.last.sole_image) {
-		if (textures.HasHotPages() || !image->registered || image->depth_id || image->info.IsDepth() ||
+		if (textures.HasHotPages() || !image->registered || image->depth_id || image->HasPendingHtileClear() ||
 		    image->info.HasStencil()) {
 			return {};
 		}
@@ -2769,6 +2777,8 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 		bool                     img_has_gpu      = false;
 		bool                     img_gpu_mod      = false;
 		bool                     img_cpu_or_buf   = false;
+		bool                     img_is_depth     = false;
+		bool                     target_is_target = false;
 		bool                     img_same_backing = false;
 		std::array<GuestRange, MaxStampAliases> alias_data {};
 		std::array<GuestRange, MaxStampAliases> alias_meta {};
@@ -2777,7 +2787,7 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 			Common::ScopedLock lock {textures.m_lock};
 			const auto*        locked = textures.m_slot_images.try_get(target_image);
 			if (locked == nullptr || locked->serial != element.serial || !locked->registered || locked->depth_id ||
-			    locked->info.IsDepth() || locked->info.HasStencil() ||
+			    locked->HasPendingHtileClear() || locked->info.HasStencil() ||
 			    locked->info.data.address > entry.last.data.address ||
 			    entry.last.data.End() > locked->info.data.End() ||
 			    !locked->CoversColorMetadata(entry.desc.info) ||
@@ -2792,6 +2802,8 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 			img_has_gpu      = locked->HasGpuContent();
 			img_gpu_mod      = locked->IsGpuModified();
 			img_cpu_or_buf   = locked->IsCpuDirty() || locked->IsBufferModified();
+			img_is_depth     = locked->info.IsDepth();
+			target_is_target = locked->binding.is_target;
 			img_same_backing = TextureCache::SameBacking(
 			                       locked->info, entry.desc.info,
 			                       entry.desc.type != TextureCache::BindingType::Texture) ||
@@ -2904,12 +2916,15 @@ ImageHeap::DccStamp ImageHeap::StampDcc(DccEntry& entry) {
 		const bool     has_chunk_cpu = WatchedChunkCpuEpochFor(buffers, iter_watched, chunk_cpu);
 		std::sort(stamp.aliases.begin(), stamp.aliases.begin() + stamp.alias_count,
 		          [](const DccStampAlias& a, const DccStampAlias& b) { return a.id < b.id; });
-		const bool settled              = !img_cpu_or_buf && textures.ColorClearSettled(entry.desc, entry.clear_memo);
+		const bool settled              = !img_is_depth && !entry.desc.info.IsDepth() &&
+		                                  !entry.desc.info.HasStencil() && !img_cpu_or_buf &&
+		                                  textures.ColorClearSettled(entry.desc, entry.clear_memo);
 		stamp.aliased                   = true;
 		stamp.same_backing              = img_same_backing;
 		stamp.settled                   = settled;
 		stamp.has_gpu                   = img_has_gpu;
 		stamp.is_gpu_modified           = img_gpu_mod;
+		stamp.target_is_target          = target_is_target;
 		stamp.image                     = target_image;
 		stamp.content                   = img_content;
 		stamp.uploads                   = img_uploads;
@@ -2992,7 +3007,9 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 		return false;
 	}
 	if (stamp.aliased) {
-		if (!image->registered || image->info.data != stamp.image_data || image->info.metadata != stamp.image_meta ||
+		if (!image->registered || image->depth_id || image->HasPendingHtileClear() || image->info.HasStencil() ||
+		    image->binding.is_target != stamp.target_is_target || image->info.data != stamp.image_data ||
+		    image->info.metadata != stamp.image_meta ||
 		    image->color_metadata_base.has_value() != stamp.has_color_metadata_base ||
 		    (stamp.has_color_metadata_base && *image->color_metadata_base != stamp.color_metadata_base)) {
 			return false;
