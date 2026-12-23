@@ -1645,6 +1645,70 @@ const char* ProbeDeferredWriteGpuOrderedOnGpuDirtyBytes(GraphicContext& graphics
 	return failure;
 }
 
+const char* ProbeHostRetryWakeupFast(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 2 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for host retry wakeup test");
+	const auto base        = reinterpret_cast<uint64_t>(guest);
+	const auto host_label  = base + 0x00u;
+	const auto host_done   = base + 0x40u;
+	const auto xq_label    = base + 0x80u;
+	const auto xq_done     = base + 0xc0u;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 2 * Page); }};
+
+	const std::vector<uint8_t> zeros(2 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 2 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		std::vector<uint32_t> cmd_host;
+		AppendWaitRegMem32Equal(cmd_host, host_label, 0x77u);
+		AppendWriteData32(cmd_host, host_done, 0x12345678u);
+		gpu.Submit(cmd_host);
+
+		if (!WaitUntil([&] { return HasBlockedAddress(gpu, host_label); }, 1500)) {
+			failure = "host-backed WAIT_REG_MEM did not suspend on non-matching initial value";
+		} else {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			WriteBackingWord(host_label, 0x77u);
+			if (!WaitUntil([&] { return ReadBackingWord(host_done, "could not read host_done") == 0x12345678u; }, 1000)) {
+				failure = "host-backed WAIT_REG_MEM did not wake after host CPU write";
+			}
+		}
+
+		if (failure == nullptr) {
+			gpu.WaitForIdle();
+			std::vector<uint32_t> cmd_xq;
+			AppendWaitRegMem32Equal(cmd_xq, xq_label, 0x99u);
+			AppendWriteData32(cmd_xq, xq_done, 0x87654321u);
+			gpu.Submit(cmd_xq);
+			if (!WaitUntil([&] { return HasBlockedAddress(gpu, xq_label); }, 1500)) {
+				failure = "cross-queue WAIT_REG_MEM did not suspend on non-matching initial value";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				std::vector<uint32_t> unblock;
+				AppendWriteData32(unblock, xq_label, 0x99u);
+				gpu.SubmitCompute(0x20u, unblock);
+				gpu.WaitForIdle();
+				if (FinishAndReadWord(renderer, xq_done) != 0x87654321u) {
+					failure = "cross-queue WAIT_REG_MEM did not wake after other-queue write";
+				}
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -1695,6 +1759,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeDeferredWriteGpuOrderedOnGpuDirtyBytes(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeHostRetryWakeupFast(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}
