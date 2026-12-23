@@ -187,11 +187,20 @@ private:
 		std::source_location where {};
 	};
 
+	struct QueuedSubmit {
+		vk::CommandBuffer    buffer       = nullptr;
+		size_t               buffer_index = 0;
+		SubmitInfo           info;
+		uint64_t             tick         = 0;
+		std::source_location where {};
+	};
+
+	static constexpr size_t MaxSubmitBatch = 16;
+
 	void BeginNext();
 	void RecordingThread();
-	void SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_index,
-	                    const RecordedSubmit& recorded);
 	void QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit, uint64_t tick, const std::source_location& where);
+	void QueueSubmitBatch(std::span<QueuedSubmit> batch);
 	enum class RecordStage : uint32_t { Commands, Replaying, HostCopies, Submitting };
 	enum class SubmitStage : uint32_t { None, QueueLock, Submit, WaitGates };
 	void        EnterRecord(RecordStage stage, uint64_t tick) noexcept;

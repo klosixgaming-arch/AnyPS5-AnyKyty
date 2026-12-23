@@ -1,4 +1,5 @@
 #include "TestVulkanDevice.h"
+#include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "common/timer.h"
@@ -440,6 +441,56 @@ const char* ProbeIndirectDispatchThroughGuestGpu(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* ProbeBatchedRecordingSubmits(GraphicContext& graphics) {
+	const bool prev_enabled = Common::DebugCounters::Enabled();
+	Common::DebugCounters::SetEnabled(true);
+	const ScopeExit restore_counters {[&] { Common::DebugCounters::SetEnabled(prev_enabled); }};
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu       = renderer.GetGpu();
+		auto& scheduler = renderer.GetCommandScheduler();
+		auto& master    = scheduler.GetMasterSemaphore();
+		const ScopeExit shutdown_guard {[&] {
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] { scheduler.Finish(); });
+			renderer.ShutdownGpu();
+		}};
+
+		gpu.SendCommandSync([&] { scheduler.Finish(); });
+		const auto before = Common::DebugCounters::Detail::g_counters[static_cast<int>(
+		    Common::DebugCounters::Counter::QueueSubmits)].load(std::memory_order_relaxed);
+		uint64_t last_tick = 0;
+		{
+			Common::LockGuard hold_queue(graphics.queue_mutex);
+			gpu.SendCommandSync([&] {
+				scheduler.Flush();
+			});
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			gpu.SendCommandSync([&] {
+				for (uint32_t i = 0; i < 6u; ++i) {
+					scheduler.Flush();
+				}
+				last_tick = scheduler.CurrentTick() - 1;
+			});
+		}
+		Require(WaitUntil([&] {
+			        master.Refresh();
+			        return master.IsFree(last_tick);
+		        }, 2000),
+		        "batched submits did not complete on GPU");
+		const auto after = Common::DebugCounters::Detail::g_counters[static_cast<int>(
+		    Common::DebugCounters::Counter::QueueSubmits)].load(std::memory_order_relaxed);
+		const auto calls = after - before;
+		if (calls == 0 || calls >= 7u) {
+			failure = "queued deferred submits were not batched into fewer vkQueueSubmit calls";
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -462,6 +513,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeIndirectDispatchThroughGuestGpu(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_paced_idle_submit: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeBatchedRecordingSubmits(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_paced_idle_submit: FAILED: %s\n", failure);
 			return 1;
 		}
