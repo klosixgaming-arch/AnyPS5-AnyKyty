@@ -2,6 +2,7 @@
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -12,9 +13,12 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -87,6 +91,15 @@ struct BufferCacheTestAccess {
 
 	static uint64_t ReadAheadCp(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t forward_limit) {
 		return cache.ReadAheadCpSize(vaddr, size, forward_limit);
+	}
+
+	static void MarkCpuModified(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		cache.m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+	}
+
+	static bool TryGuestReadFromFeedback(BufferCache& cache, uint64_t vaddr, uint64_t size, bool is_write,
+	                                     bool allow_wait) {
+		return cache.TryGuestReadFromFeedback(vaddr, size, is_write, allow_wait);
 	}
 };
 
@@ -787,6 +800,7 @@ const char* CheckReadAheadReachesPagesBelow(CommandScheduler& scheduler, BufferC
 		BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, below, 4 * Page, below, below + 4 * Page);
 	};
 	(void)buffers.ObtainRange(below, 3 * Page, true);
+	buffers.CommitWriteTicks();
 	scheduler.Flush();
 	const auto descending = BufferCacheTestAccess::ReadAhead(buffers, fault, 1);
 	if (descending[0] != below || descending[0] + descending[1] < fault + 1) {
@@ -806,6 +820,33 @@ const char* CheckReadAheadReachesPagesBelow(CommandScheduler& scheduler, BufferC
 	}
 	if (buffers.IsRegionGpuModified(below, 4 * Page)) {
 		return "the read-behind check left its pages GPU-dirty";
+	}
+	return nullptr;
+}
+
+const char* CheckReadAheadSkipsUnsubmittedFault(CommandScheduler& scheduler, BufferCache& buffers, uint64_t block) {
+	const auto p0 = block + 8 * Page;
+	const auto p2 = p0 + 2 * Page;
+	const auto clear = [&] {
+		BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, p0, 4 * Page, p0, p0 + 4 * Page);
+	};
+	(void)buffers.ObtainRange(p0, 2 * Page, true);
+	buffers.CommitWriteTicks();
+	scheduler.Flush();
+	(void)buffers.ObtainRange(p2, 2 * Page, true);
+	const auto unsubmitted = BufferCacheTestAccess::ReadAhead(buffers, p2 + 16, 1);
+	if (unsubmitted[0] != p2 + 16 || unsubmitted[1] != 1) {
+		clear();
+		return "ReadAheadRange expanded an unsubmitted current-tick fault beyond its requested range";
+	}
+	const auto submitted = BufferCacheTestAccess::ReadAhead(buffers, p0 + 16, 1);
+	if (submitted[0] != p0 + 16 || submitted[0] + submitted[1] != p2) {
+		clear();
+		return "ReadAheadRange did not expand submitted pages up to the unsubmitted boundary";
+	}
+	clear();
+	if (buffers.IsRegionGpuModified(p0, 4 * Page)) {
+		return "ReadAheadRange unsubmitted check left GPU-dirty pages behind";
 	}
 	return nullptr;
 }
@@ -935,6 +976,199 @@ const char* CheckReadViewKeepsMirrorInUse(RenderContext& renderer, uint64_t addr
 	return nullptr;
 }
 
+const char* CheckCallerReadFromFeedbackBypassesGpuThread(Libs::Graphics::GraphicContext& graphics) {
+	constexpr uint64_t MapBytes = 3u * Block;
+	void* mapped = nullptr;
+	if (sceKernelMapFlexibleMemory(&mapped, MapBytes, CpuReadWrite, 0) != 0 || mapped == nullptr) {
+		return "could not map flexible memory for caller-thread feedback test";
+	}
+	const auto base = reinterpret_cast<uint64_t>(mapped);
+	struct Cleanup {
+		uint64_t base;
+		uint64_t size;
+		~Cleanup() { (void)sceKernelMunmap(base, size); }
+	} cleanup {base, MapBytes};
+
+	const auto read_page  = Common::AlignUp(base, Block);
+	const auto write_page = read_page + Page;
+	if (write_page + Page > base + MapBytes) {
+		return "aligned feedback test pages exceeded mapped range";
+	}
+	std::memset(reinterpret_cast<void*>(read_page), 0, 2 * Page);
+
+	auto renderer = std::make_unique<RenderContext>(graphics);
+	auto producer = std::make_unique<CommandProcessor>(*renderer, 0);
+	producer->Reset();
+	renderer->InitializeGpu(nullptr);
+	auto& gpu       = renderer->GetGpu();
+	auto& scheduler = renderer->GetCommandScheduler();
+	auto& buffers   = renderer->GetBufferCache();
+	struct StopGpu {
+		RenderContext&    renderer;
+		GuestGpu&         gpu;
+		CommandScheduler& scheduler;
+		~StopGpu() {
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] {
+				if (scheduler.Active()) scheduler.Finish();
+			});
+			renderer.ShutdownGpu();
+		}
+	} stop {*renderer, gpu, scheduler};
+
+	constexpr uint32_t ReadExpected  = 0x13579bdfu;
+	constexpr uint32_t WriteExpected = 0x2468ace0u;
+	gpu.SendCommandSync([&] {
+		scheduler.Begin(producer->GetCtx(), producer->GetUcfg(), producer->GetShCtx());
+		(void)renderer->MapMemory(read_page, 2 * Page);
+		const auto [rbuf, roff] = buffers.ObtainRange(read_page, 64, true, false);
+		const auto [wbuf, woff] = buffers.ObtainRange(write_page, 64, true, false);
+		auto& command = scheduler.Current();
+		command.EndRendering();
+		command.Handle().fillBuffer(rbuf->Handle(), roff, sizeof(uint32_t), ReadExpected);
+		command.Handle().fillBuffer(wbuf->Handle(), woff, sizeof(uint32_t), WriteExpected);
+		buffers.ScheduleCopyFeedback(read_page, 64);
+		buffers.ScheduleCopyFeedback(write_page, 64);
+		const auto tick = scheduler.CurrentTick();
+		scheduler.Finish();
+		scheduler.WaitPriorityOperations(tick);
+	});
+
+	std::atomic<bool> gpu_parked {false};
+	std::atomic<bool> release_gpu {false};
+	std::atomic<bool> watchdog_tripped {false};
+	gpu.SendCommand([&] {
+		gpu_parked.store(true, std::memory_order_release);
+		while (!release_gpu.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+	});
+	while (!gpu_parked.load(std::memory_order_acquire)) {
+		std::this_thread::yield();
+	}
+	std::thread watchdog([&] {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (!release_gpu.load(std::memory_order_acquire)) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				watchdog_tripped.store(true, std::memory_order_release);
+				release_gpu.store(true, std::memory_order_release);
+				return;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+	});
+
+	buffers.ReadMemory(read_page, sizeof(uint32_t), false, true);
+	buffers.ReadMemory(write_page, sizeof(uint32_t), true, true);
+
+	const bool read_still_gpu  = buffers.IsRegionGpuModified(read_page, Page);
+	const bool write_still_gpu = buffers.IsRegionGpuModified(write_page, Page);
+	const bool write_cpu_dirty = buffers.IsRegionCpuDirty(write_page, sizeof(uint32_t));
+	release_gpu.store(true, std::memory_order_release);
+	watchdog.join();
+
+	uint32_t read_word  = 0;
+	uint32_t write_word = 0;
+	(void)Libs::LibKernel::Memory::TryReadBacking(read_page, &read_word, sizeof(read_word));
+	(void)Libs::LibKernel::Memory::TryReadBacking(write_page, &write_word, sizeof(write_word));
+
+	const auto upload_page = write_page + Page;
+	if (upload_page + Page <= base + MapBytes) {
+		gpu.SendCommandSync([&] {
+			(void)renderer->MapMemory(upload_page, Page);
+		});
+		for (uint32_t round = 0; round < 16; ++round) {
+			const uint32_t expected = ReadExpected + round + 1u;
+			gpu.SendCommandSync([&] {
+				const auto [rbuf, roff] = buffers.ObtainRange(read_page, 64, true, false);
+				auto& command = scheduler.Current();
+				command.EndRendering();
+				command.Handle().fillBuffer(rbuf->Handle(), roff, sizeof(uint32_t), expected);
+				buffers.ScheduleCopyFeedback(read_page, 64);
+				const auto tick = scheduler.CurrentTick();
+				scheduler.Finish();
+				scheduler.WaitPriorityOperations(tick);
+				BufferCacheTestAccess::MarkCpuModified(buffers, upload_page, Page);
+			});
+			std::atomic<bool> start {false};
+			std::thread reader([&] {
+				while (!start.load(std::memory_order_acquire)) {
+					std::this_thread::yield();
+				}
+				if ((round & 1u) == 0u) {
+					(void)BufferCacheTestAccess::TryGuestReadFromFeedback(buffers, read_page, sizeof(uint32_t), false, false);
+				} else {
+					buffers.ReadMemory(read_page, sizeof(uint32_t), true, true);
+				}
+			});
+			gpu.SendCommand([&] {
+				start.store(true, std::memory_order_release);
+				(void)buffers.ObtainRange(upload_page, Page, false, false);
+				if ((round & 1u) == 0u) {
+					(void)buffers.ObtainRange(read_page, 64, true, false);
+				}
+			});
+			reader.join();
+			gpu.WaitForIdle();
+			if ((round & 1u) == 0u) {
+				bool still_gpu_dirty = false;
+				gpu.SendCommandSync([&] {
+					still_gpu_dirty = buffers.IsRegionGpuModified(read_page, Page) &&
+					                  buffers.HasGpuDirtyBytes(read_page, 64);
+				});
+				if (!still_gpu_dirty) {
+					gpu.SendCommandSync([&] {
+						renderer->UnmapMemory(upload_page, Page);
+						renderer->UnmapMemory(read_page, 2 * Page);
+					});
+					return "concurrent caller-thread CopyFeedback read raced with WrittenMemo ObtainRange and dropped GPU-modified state";
+				}
+			}
+		}
+		gpu.SendCommandSync([&] {
+			const auto [rbuf, roff] = buffers.ObtainRange(read_page, 64, true, false);
+			auto& command = scheduler.Current();
+			command.EndRendering();
+			command.Handle().fillBuffer(rbuf->Handle(), roff, sizeof(uint32_t), ReadExpected + 99u);
+			buffers.ScheduleCopyFeedback(read_page, 64);
+			const auto tick = scheduler.CurrentTick();
+			scheduler.Finish();
+			scheduler.WaitPriorityOperations(tick);
+			buffers.NoteDeviceAddressUse();
+		});
+		const bool bda_rejected = !BufferCacheTestAccess::TryGuestReadFromFeedback(
+		    buffers, read_page, sizeof(uint32_t), false, false);
+		gpu.SendCommandSync([&] {
+			BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, read_page, Page, read_page, read_page + Page);
+			renderer->UnmapMemory(upload_page, Page);
+		});
+		if (!bda_rejected) {
+			gpu.SendCommandSync([&] {
+				renderer->UnmapMemory(read_page, 2 * Page);
+			});
+			return "CopyFeedback served a stale slot after NoteDeviceAddressUse advanced the BDA epoch";
+		}
+	}
+
+	gpu.SendCommandSync([&] {
+		renderer->UnmapMemory(read_page, 2 * Page);
+	});
+
+	if (watchdog_tripped.load(std::memory_order_acquire)) {
+		return "caller-thread CopyFeedback read stalled waiting for the blocked GPU thread";
+	}
+	if (read_word != ReadExpected || write_word != WriteExpected) {
+		return "caller-thread CopyFeedback read did not publish expected GPU bytes to guest backing";
+	}
+	if (read_still_gpu || write_still_gpu) {
+		return "caller-thread CopyFeedback read left feedback pages marked GPU-modified";
+	}
+	if (!write_cpu_dirty) {
+		return "caller-thread write-fault CopyFeedback read did not hand page over to CPU";
+	}
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1000,6 +1234,7 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckReadAheadReachesPagesBelow(scheduler, buffers, BlockAt(address, 1)));
+		failures += Report(CheckReadAheadSkipsUnsubmittedFault(scheduler, buffers, BlockAt(address, 1)));
 	}
 	if (failures == 0) {
 		failures += Report(CheckCpReadAheadStopsAtLimitCleanAndUnsubmitted(scheduler, buffers, BlockAt(address, 1) + 8 * Page));
@@ -1046,10 +1281,13 @@ extern "C" int RunKytyBufferCachePagesTest() {
 		return 1;
 	}
 	const auto address = reinterpret_cast<uint64_t>(guest);
-	const auto failures = CheckBufferCachePages(gpu.graphics, BlockAt(address, 0));
+	auto failures = CheckBufferCachePages(gpu.graphics, BlockAt(address, 0));
 	if (sceKernelMunmap(address, Mapped) != 0) {
 		std::fputs("kyty_shim_buffer_cache_pages: FAILED: could not unmap guest backing\n", stderr);
 		return 1;
+	}
+	if (failures == 0) {
+		failures += Report(CheckCallerReadFromFeedbackBypassesGpuThread(gpu.graphics));
 	}
 	if (failures != 0) {
 		return 1;

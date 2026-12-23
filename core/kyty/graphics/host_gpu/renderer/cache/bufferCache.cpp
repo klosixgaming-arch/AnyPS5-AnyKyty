@@ -674,6 +674,9 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 		if (!intersects) continue;
 		(void)DownloadMemory<false>(begin, stop - begin);
 	}
+	if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) {
+		InvalidateCopyFeedback(first, last - first);
+	}
 	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		if (m_gpu_modified_ranges.Subtract(first, last - first)) {
@@ -686,6 +689,9 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noexcept {
 	if (GuestRange {vaddr, size}.Valid()) {
+		if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) {
+			InvalidateCopyFeedback(vaddr, size);
+		}
 		m_texture_cache.NoteMetadataWrite(vaddr, size);
 		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(vaddr, size);
 	}
@@ -694,6 +700,9 @@ void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noe
 void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size,
                                               std::vector<std::pair<uint64_t, uint64_t>>& gpu_pages) noexcept {
 	if (GuestRange {vaddr, size}.Valid()) {
+		if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) {
+			InvalidateCopyFeedback(vaddr, size);
+		}
 		m_texture_cache.NoteMetadataWrite(vaddr, size);
 		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(
 		    vaddr, size, [&](uint64_t begin, uint64_t bytes) { gpu_pages.emplace_back(begin, bytes); });
@@ -1109,6 +1118,13 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 			}
 			return;
 		}
+	}
+	if (TryGuestReadFromFeedback(vaddr, size, is_write, false)) {
+		if (trace) {
+			trace->path  = "feedback_fast";
+			trace->total = SteadyNs() - request_start;
+		}
+		return;
 	}
 	bool capture_load = false;
 	auto&      split          = g_readback_stats;
@@ -1655,12 +1671,13 @@ struct BufferCache::CopyFeedback {
 	static constexpr uint64_t SlotSize  = 64 * 1024;
 	static constexpr size_t   SlotCount = 512;
 	struct Slot {
-		uint64_t address = 0, size = 0, tick = 0, mapping_epoch = 0;
+		uint64_t address = 0, size = 0, tick = 0, mapping_epoch = 0, generation = 0, bda_epoch = 0;
 	};
 	Buffer                      download;
 	std::array<Slot, SlotCount> slots {};
 	std::vector<std::pair<uint64_t, size_t>> index;
-	size_t                                   cursor = 0;
+	size_t                                   cursor          = 0;
+	uint64_t                                 next_generation = 0;
 	[[nodiscard]] auto UpperBound(uint64_t address) {
 		return std::upper_bound(index.begin(), index.end(), address,
 		                        [](uint64_t value, const auto& entry) { return value < entry.first; });
@@ -1701,7 +1718,7 @@ struct BufferCache::CopyFeedback {
 	}
 };
 
-void BufferCache::InvalidateCopyFeedback(uint64_t vaddr, uint64_t size) noexcept {
+void BufferCache::InvalidateCopyFeedbackLocked(uint64_t vaddr, uint64_t size) noexcept {
 	if (!m_copy_feedback || m_copy_feedback->index.empty()) return;
 	auto& feedback = *m_copy_feedback;
 	if (!feedback.MayOverlap(vaddr, size)) return;
@@ -1714,10 +1731,16 @@ void BufferCache::InvalidateCopyFeedback(uint64_t vaddr, uint64_t size) noexcept
 	auto last = it;
 	for (; last != feedback.index.end() && last->first < vaddr + size; ++last) {
 		feedback.Count(feedback.slots[last->second], -1);
-		feedback.slots[last->second].address = 0;
+		feedback.slots[last->second].address    = 0;
+		feedback.slots[last->second].generation = ++feedback.next_generation;
 	}
 	feedback.index.erase(it, last);
-	m_copy_feedback_entries = feedback.index.size();
+	m_copy_feedback_entries.store(feedback.index.size(), std::memory_order_release);
+}
+
+void BufferCache::InvalidateCopyFeedback(uint64_t vaddr, uint64_t size) noexcept {
+	std::lock_guard feedback_lock(m_copy_feedback_mutex);
+	InvalidateCopyFeedbackLocked(vaddr, size);
 }
 
 void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
@@ -1735,13 +1758,19 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 	if (!Holds(vaddr, size)) {
 		return;
 	}
-	if (!m_copy_feedback) m_copy_feedback = std::make_unique<CopyFeedback>(m_graphics, m_scheduler);
-	auto&  feedback = *m_copy_feedback;
-	auto&  master   = m_scheduler.GetMasterSemaphore();
-	size_t selected = CopyFeedback::SlotCount;
+	if (!m_copy_feedback) {
+		auto created = std::make_unique<CopyFeedback>(m_graphics, m_scheduler);
+		std::lock_guard feedback_lock(m_copy_feedback_mutex);
+		if (!m_copy_feedback) m_copy_feedback = std::move(created);
+	}
+	auto&      master          = m_scheduler.GetMasterSemaphore();
+	vk::Buffer download_handle = nullptr;
+	size_t     selected        = CopyFeedback::SlotCount;
 	for (unsigned refresh = 0; refresh < 2 && selected == CopyFeedback::SlotCount; ++refresh) {
 		if (refresh != 0) master.Refresh();
 		const auto completed = master.KnownGpuTick();
+		std::lock_guard feedback_lock(m_copy_feedback_mutex);
+		auto&           feedback = *m_copy_feedback;
 		for (unsigned evict = 0; evict < 2 && selected == CopyFeedback::SlotCount; ++evict) {
 			for (size_t n = 0; n < CopyFeedback::SlotCount; ++n) {
 				const auto  i    = (feedback.cursor + n) % CopyFeedback::SlotCount;
@@ -1752,101 +1781,192 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 				}
 			}
 		}
+		if (selected == CopyFeedback::SlotCount) {
+			continue;
+		}
+		if (m_resources->MappingEpoch() != mapping_epoch) {
+			return;
+		}
+		auto& slot = feedback.slots[selected];
+		if (slot.address != 0 && feedback.Erase(slot.address)) {
+			feedback.Count(slot, -1);
+		}
+		InvalidateCopyFeedbackLocked(vaddr, size);
+		slot = {vaddr, size, m_scheduler.CurrentTick(), mapping_epoch, ++feedback.next_generation,
+		        m_device_address_epoch.load(std::memory_order_acquire)};
+		if (feedback.Insert(vaddr, selected)) feedback.Count(slot, 1);
+		m_copy_feedback_entries.store(feedback.index.size(), std::memory_order_release);
+		feedback.cursor = (selected + 1) % CopyFeedback::SlotCount;
+		download_handle = feedback.download.Handle();
 	}
 	if (selected == CopyFeedback::SlotCount) {
 		return;
 	}
-	if (m_resources->MappingEpoch() != mapping_epoch) return;
-	auto& slot = feedback.slots[selected];
-	if (slot.address != 0 && feedback.Erase(slot.address)) {
-		feedback.Count(slot, -1);
-	}
-	InvalidateCopyFeedback(vaddr, size);
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto native = command.Handle();
+	const auto           native = command.Handle();
 	const vk::BufferCopy copy {m_guest_mirror->Offset(vaddr), selected * CopyFeedback::SlotSize, size};
-	RecordMirrorDownload(*m_guest_mirror, native, feedback.download.Handle(), std::span {&copy, 1});
+	RecordMirrorDownload(*m_guest_mirror, native, download_handle, std::span {&copy, 1});
 	const vk::BufferMemoryBarrier after {
 	    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
 	    .dstAccessMask = vk::AccessFlagBits::eHostRead,
 	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-	    .buffer = feedback.download.Handle(),
+	    .buffer = download_handle,
 	    .offset = copy.dstOffset,
 	    .size = size};
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                       1, &after, 0, nullptr);
-	slot = {vaddr, size, m_scheduler.CurrentTick(), mapping_epoch};
-	if (feedback.Insert(vaddr, selected)) feedback.Count(slot, 1);
-	m_copy_feedback_entries = feedback.index.size();
-	feedback.cursor         = (selected + 1) % CopyFeedback::SlotCount;
 }
 
-bool BufferCache::TryReadCopyFeedback(uint64_t vaddr, uint64_t size) {
+bool BufferCache::TryReadCopyFeedback(uint64_t vaddr, uint64_t size, uint64_t cpu_vaddr, uint64_t cpu_size,
+                                      bool is_write, bool allow_wait) {
 	KYTY_FRAME_STAGE(Readback);
-	if (!m_copy_feedback || m_resources == nullptr) return false;
+	if (m_resources == nullptr) return false;
 	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
-	if (!m_storage->IsInBounds(begin, end - begin) || end - begin > CopyFeedback::SlotSize ||
-	    m_texture_cache.IsRegionRegistered(begin, end - begin)) {
+	if (!m_storage->IsInBounds(begin, end - begin) || end - begin > CopyFeedback::SlotSize) {
+		return false;
+	}
+	if (!allow_wait) {
+		if (m_texture_cache.MayHoldRegisteredPages(begin, end - begin) || HasActiveAheadMirror(begin, end)) {
+			return false;
+		}
+	} else if (m_texture_cache.IsRegionRegistered(begin, end - begin)) {
 		return false;
 	}
 	std::vector<std::pair<uint64_t, uint64_t>> dirty_ranges;
 	m_memory_tracker.ForEachDownloadRange<false>(begin, end - begin, [&](uint64_t address, uint64_t bytes) noexcept {
 		dirty_ranges.emplace_back(address, bytes);
 	});
+	if (dirty_ranges.empty()) return false;
+	struct Part {
+		uint64_t address, size, offset;
+		uint64_t slot_address, slot_size, slot_mapping_epoch, slot_generation, slot_bda_epoch;
+		size_t   slot_index;
+	};
 	std::vector<std::pair<uint64_t, uint64_t>> copies;
-	if (!dirty_ranges.empty()) {
+	std::vector<Part>                          parts;
+	const auto                                 mapping_epoch = m_resources->MappingEpoch();
+	const auto                                 bda_epoch     = m_device_address_epoch.load(std::memory_order_acquire);
+	uint64_t                                   latest_tick   = 0;
+	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
+		if (InFlightReadbackTick(begin, end) != 0) return false;
 		for (const auto& [address, bytes]: dirty_ranges) {
 			m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes, "copy feedback");
 			m_gpu_modified_ranges.ForEachInRange(address, bytes,
 			                                     [&](uint64_t first, uint64_t last) { copies.emplace_back(first, last - first); });
 		}
-	}
-	if (copies.empty()) return false;
-	struct Part {
-		uint64_t address, size, offset;
-	};
-	std::vector<Part> parts;
-	auto&             feedback      = *m_copy_feedback;
-	const auto        mapping_epoch = m_resources->MappingEpoch();
-	uint64_t          latest_tick   = 0;
-	for (const auto& [address, bytes_in]: copies) {
-		auto cursor = address;
-		while (cursor < address + bytes_in) {
-			auto it = feedback.UpperBound(cursor);
-			if (it == feedback.index.begin()) return false;
-			--it;
-			const auto& slot = feedback.slots[it->second];
-			if (cursor >= slot.address + slot.size) return false;
-			if (m_resources->UnmappedSince(slot.mapping_epoch, slot.address, slot.size) ||
-			    !m_resources->IsMapped(slot.address, slot.size)) {
-				return false;
+		if (copies.empty()) return false;
+		std::lock_guard feedback_lock(m_copy_feedback_mutex);
+		if (!m_copy_feedback || m_copy_feedback->index.empty()) return false;
+		auto& feedback = *m_copy_feedback;
+		for (const auto& [address, bytes_in]: copies) {
+			auto cursor = address;
+			while (cursor < address + bytes_in) {
+				auto it = feedback.UpperBound(cursor);
+				if (it == feedback.index.begin()) return false;
+				--it;
+				const auto& slot = feedback.slots[it->second];
+				if (slot.address == 0 || cursor >= slot.address + slot.size || slot.bda_epoch != bda_epoch) return false;
+				const auto bytes = std::min(address + bytes_in, slot.address + slot.size) - cursor;
+				parts.push_back({cursor, bytes, it->second * CopyFeedback::SlotSize + cursor - slot.address,
+				                 slot.address, slot.size, slot.mapping_epoch, slot.generation, slot.bda_epoch,
+				                 it->second});
+				latest_tick = std::max(latest_tick, slot.tick);
+				cursor += bytes;
 			}
-			const auto bytes = std::min(address + bytes_in, slot.address + slot.size) - cursor;
-			parts.push_back({cursor, bytes, it->second * CopyFeedback::SlotSize + cursor - slot.address});
-			latest_tick = std::max(latest_tick, slot.tick);
-			cursor += bytes;
+		}
+	}
+	for (const auto& part: parts) {
+		if (m_resources->UnmappedSince(part.slot_mapping_epoch, part.slot_address, part.slot_size) ||
+		    !m_resources->IsMapped(part.slot_address, part.slot_size)) {
+			return false;
 		}
 	}
 	if (!m_scheduler.IsFree(latest_tick)) return false;
-	m_scheduler.WaitPriorityOperations(latest_tick);
-	if (m_resources->MappingEpoch() != mapping_epoch) return false;
-	for (const auto& part: parts) feedback.download.Invalidate(part.offset, part.size);
-	for (const auto& part: parts) {
-		LibKernel::Memory::WriteBacking(part.address, feedback.download.Mapped().data() + part.offset, part.size);
+	if (m_scheduler.PriorityOperationsPendingThrough(latest_tick)) {
+		if (!allow_wait) return false;
+		m_scheduler.WaitPriorityOperations(latest_tick);
 	}
+	if (m_resources->MappingEpoch() != mapping_epoch ||
+	    m_device_address_epoch.load(std::memory_order_acquire) != bda_epoch) {
+		return false;
+	}
+	std::vector<uint8_t> staging;
+	struct ActiveFeedbackGuard {
+		std::atomic<uint32_t>& count;
+		~ActiveFeedbackGuard() noexcept { count.fetch_sub(1, std::memory_order_release); }
+	};
+	m_caller_feedback_active.fetch_add(1, std::memory_order_seq_cst);
+	const ActiveFeedbackGuard active_feedback {m_caller_feedback_active};
 	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
+		if (InFlightReadbackTick(begin, end) != 0) return false;
+		if (!m_gpu_modified_ranges.Intersects(begin, end - begin)) {
+			if (is_write) {
+				HandOverGpuToCpu(cpu_vaddr, cpu_size, begin, end);
+			} else {
+				UnmarkGpuModified(begin, end - begin);
+			}
+			return true;
+		}
+		for (const auto& [address, bytes]: copies) {
+			if (!m_gpu_modified_ranges.Contains(address, bytes)) {
+				return false;
+			}
+		}
+		uint64_t total_bytes = 0;
+		for (const auto& part: parts) total_bytes += part.size;
+		staging.resize(total_bytes);
+		{
+			std::lock_guard feedback_lock(m_copy_feedback_mutex);
+			if (!m_copy_feedback || m_resources->MappingEpoch() != mapping_epoch ||
+			    m_device_address_epoch.load(std::memory_order_acquire) != bda_epoch) {
+				return false;
+			}
+			auto& feedback = *m_copy_feedback;
+			for (const auto& part: parts) {
+				const auto& slot = feedback.slots[part.slot_index];
+				if (slot.address == 0 || slot.generation != part.slot_generation ||
+				    slot.bda_epoch != part.slot_bda_epoch) {
+					return false;
+				}
+			}
+			uint64_t dst = 0;
+			for (const auto& part: parts) {
+				feedback.download.Invalidate(part.offset, part.size);
+				std::memcpy(staging.data() + dst, feedback.download.Mapped().data() + part.offset, part.size);
+				dst += part.size;
+			}
+			if (is_write) {
+				InvalidateCopyFeedbackLocked(begin, end - begin);
+			}
+		}
+		uint64_t src = 0;
+		for (const auto& part: parts) {
+			if (!LibKernel::Memory::TryWriteBacking(part.address, staging.data() + src, part.size)) {
+				return false;
+			}
+			src += part.size;
+		}
 		for (const auto& [address, bytes]: copies) {
 			if (m_gpu_modified_ranges.Subtract(address, bytes)) {
 				NoteGpuModifiedChange(address, bytes, false);
 			}
 		}
-		UnmarkGpuModified(begin, end - begin);
+		if (!m_gpu_modified_ranges.Intersects(begin, end - begin)) {
+			if (is_write) {
+				HandOverGpuToCpu(cpu_vaddr, cpu_size, begin, end);
+			} else {
+				UnmarkGpuModified(begin, end - begin);
+			}
+		} else {
+			ForgetCurrentGpuLines(begin, end - begin);
+			return false;
+		}
 	}
 	for (const auto& [address, bytes]: copies) {
 		ForgetColorMetadataChecks(address, bytes);
@@ -1854,28 +1974,31 @@ bool BufferCache::TryReadCopyFeedback(uint64_t vaddr, uint64_t size) {
 	return true;
 }
 
-bool BufferCache::TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool is_write) {
-	if (m_copy_feedback_entries == 0 || !m_copy_feedback) return false;
-	auto& feedback = *m_copy_feedback;
-	if (!feedback.MayOverlap(vaddr, size) || !IsRegionRegistered(vaddr, size)) return false;
+bool BufferCache::TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool is_write, bool allow_wait) {
+	if (m_copy_feedback_entries.load(std::memory_order_acquire) == 0 || m_resources == nullptr ||
+	    !GuestRange {vaddr, size}.Valid()) {
+		return false;
+	}
+	if (allow_wait && !IsRegionRegistered(vaddr, size)) return false;
 	auto first = vaddr, last = vaddr + size;
-	if (auto it = feedback.UpperBound(vaddr); it != feedback.index.begin()) {
-		const auto& slot = feedback.slots[std::prev(it)->second];
-		if (slot.address <= vaddr && vaddr < slot.address + slot.size) {
-			first = std::min(first, slot.address);
-			last  = std::max(last, slot.address + slot.size);
+	{
+		std::lock_guard feedback_lock(m_copy_feedback_mutex);
+		if (!m_copy_feedback || m_copy_feedback->index.empty()) return false;
+		auto& feedback = *m_copy_feedback;
+		if (!feedback.MayOverlap(vaddr, size)) return false;
+		if (auto it = feedback.UpperBound(vaddr); it != feedback.index.begin()) {
+			const auto& slot = feedback.slots[std::prev(it)->second];
+			if (slot.address <= vaddr && vaddr < slot.address + slot.size) {
+				first = std::min(first, slot.address);
+				last  = std::max(last, slot.address + slot.size);
+			}
 		}
 	}
-	{
-		std::lock_guard readback_lock(m_readback_state_mutex);
-		if (InFlightReadbackTick(Common::AlignDown(first, TRACKER_PAGE_SIZE), Common::AlignUp(last, TRACKER_PAGE_SIZE)) != 0)
-			return false;
+	if (last - first > size && m_storage->IsInBounds(first, last - first) &&
+	    TryReadCopyFeedback(first, last - first, vaddr, size, is_write, allow_wait)) {
+		return true;
 	}
-	if (last - first == size || !m_storage->IsInBounds(first, last - first) || !TryReadCopyFeedback(first, last - first)) {
-		if (!TryReadCopyFeedback(vaddr, size)) return false;
-	}
-	if (is_write) m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
-	return true;
+	return TryReadCopyFeedback(vaddr, size, vaddr, size, is_write, allow_wait);
 }
 
 void BufferCache::ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_begin,
@@ -1997,11 +2120,11 @@ BufferCache::ReadAheadSpan BufferCache::ReadAheadRange(uint64_t vaddr, uint64_t 
 	};
 	std::lock_guard readback_lock(m_readback_state_mutex);
 	const auto needed = latest_write(faulting_begin, faulting_end);
-	if (needed == 0) {
+	const auto current = m_scheduler.CurrentTick();
+	if (needed == 0 || needed >= current) {
 		return {vaddr, size};
 	}
-	const auto current = m_scheduler.CurrentTick();
-	const auto bound   = needed >= current ? UINT64_MAX : current - 1;
+	const auto bound = current - 1;
 	auto end    = faulting_end;
 	auto cursor = faulting_end;
 	while (cursor + TRACKER_PAGE_SIZE <= limit &&
@@ -2881,8 +3004,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		return {m_storage.get(), m_storage->Offset(vaddr)};
 	}
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
-	const auto        pending_labels = m_pending_gpu_label_count.load(std::memory_order_acquire);
-	const auto        remove_epoch   = m_gpu_modified_remove_epoch.load(std::memory_order_acquire);
+	if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) InvalidateCopyFeedback(vaddr, size);
+	const auto        pending_labels  = m_pending_gpu_label_count.load(std::memory_order_acquire);
+	const auto        caller_feedback = m_caller_feedback_active.load(std::memory_order_acquire);
+	const auto        remove_epoch    = m_gpu_modified_remove_epoch.load(std::memory_order_acquire);
 	const WrittenMemo now {.vaddr                     = vaddr,
 	                       .size                      = size,
 	                       .cpu_epoch                 = RegionManager::CpuDirtyEpoch(),
@@ -2892,7 +3017,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 	                       .gpu_modified_remove_epoch = remove_epoch};
 	auto&      memo        = (*m_written_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots];
 	const bool memo_covers = memo.Covers(now);
-	if (pending_labels == 0 && memo_covers && memo.gpu_modified_remove_epoch == remove_epoch) {
+	if (pending_labels == 0 && caller_feedback == 0 && memo_covers && memo.gpu_modified_remove_epoch == remove_epoch) {
 		if (MirrorCheck()) CheckMirrorRange(vaddr, size);
 	} else {
 		bool     need_sync           = false;
@@ -2936,6 +3061,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 
 	for (const auto& range: writes) {
 		m_gpu_write_epochs.NoteWrite(range.address, range.size);
+		if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) {
+			InvalidateCopyFeedback(range.address, range.size);
+		}
 		m_scheduler.Context().CollectHotPageWrites(range.address, range.size);
 		{
 			std::lock_guard readback_lock(m_readback_state_mutex);
@@ -3732,50 +3860,60 @@ void BufferCache::RecordProactiveFeedback() {
 		return;
 	}
 	if (!m_copy_feedback) {
-		m_copy_feedback = std::make_unique<CopyFeedback>(m_graphics, m_scheduler);
+		auto created = std::make_unique<CopyFeedback>(m_graphics, m_scheduler);
+		std::lock_guard feedback_lock(m_copy_feedback_mutex);
+		if (!m_copy_feedback) {
+			m_copy_feedback = std::move(created);
+		}
 	}
-	auto& feedback = *m_copy_feedback;
-	auto& master   = m_scheduler.GetMasterSemaphore();
+	auto& master = m_scheduler.GetMasterSemaphore();
 	master.Refresh();
-	const auto completed = master.KnownGpuTick();
-	const auto tick      = m_scheduler.CurrentTick();
+	const auto                  completed       = master.KnownGpuTick();
+	const auto                  tick            = m_scheduler.CurrentTick();
+	const auto                  bda_epoch       = m_device_address_epoch.load(std::memory_order_acquire);
+	vk::Buffer                  download_handle = nullptr;
 	std::vector<vk::BufferCopy> copies;
-	copies.reserve(ranges.size());
-	for (const auto& [vaddr, size]: ranges) {
-		size_t selected = CopyFeedback::SlotCount;
-		for (unsigned evict = 0; evict < 2 && selected == CopyFeedback::SlotCount; ++evict) {
-			for (size_t n = 0; n < CopyFeedback::SlotCount; ++n) {
-				const auto  i    = (feedback.cursor + n) % CopyFeedback::SlotCount;
-				const auto& slot = feedback.slots[i];
-				if (slot.tick <= completed && (evict != 0 || slot.address == 0)) {
-					selected = i;
-					break;
+	{
+		std::lock_guard feedback_lock(m_copy_feedback_mutex);
+		auto& feedback = *m_copy_feedback;
+		copies.reserve(ranges.size());
+		for (const auto& [vaddr, size]: ranges) {
+			size_t selected = CopyFeedback::SlotCount;
+			for (unsigned evict = 0; evict < 2 && selected == CopyFeedback::SlotCount; ++evict) {
+				for (size_t n = 0; n < CopyFeedback::SlotCount; ++n) {
+					const auto  i    = (feedback.cursor + n) % CopyFeedback::SlotCount;
+					const auto& slot = feedback.slots[i];
+					if (slot.tick <= completed && (evict != 0 || slot.address == 0)) {
+						selected = i;
+						break;
+					}
 				}
 			}
+			if (selected == CopyFeedback::SlotCount) {
+				break;
+			}
+			auto& slot = feedback.slots[selected];
+			if (slot.address != 0 && feedback.Erase(slot.address)) {
+				feedback.Count(slot, -1);
+			}
+			InvalidateCopyFeedbackLocked(vaddr, size);
+			copies.push_back({m_guest_mirror->Offset(vaddr), selected * CopyFeedback::SlotSize, size});
+			slot = {vaddr, size, tick, mapping_epoch, ++feedback.next_generation, bda_epoch};
+			if (feedback.Insert(vaddr, selected)) {
+				feedback.Count(slot, 1);
+			}
+			feedback.cursor = (selected + 1) % CopyFeedback::SlotCount;
 		}
-		if (selected == CopyFeedback::SlotCount) {
-			break;
-		}
-		auto& slot = feedback.slots[selected];
-		if (slot.address != 0 && feedback.Erase(slot.address)) {
-			feedback.Count(slot, -1);
-		}
-		InvalidateCopyFeedback(vaddr, size);
-		copies.push_back({m_guest_mirror->Offset(vaddr), selected * CopyFeedback::SlotSize, size});
-		slot = {vaddr, size, tick, mapping_epoch};
-		if (feedback.Insert(vaddr, selected)) {
-			feedback.Count(slot, 1);
-		}
-		feedback.cursor = (selected + 1) % CopyFeedback::SlotCount;
+		m_copy_feedback_entries.store(feedback.index.size(), std::memory_order_release);
+		download_handle = feedback.download.Handle();
 	}
-	m_copy_feedback_entries = feedback.index.size();
 	if (copies.empty()) {
 		return;
 	}
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto native = command.Handle();
-	RecordMirrorDownload(*m_guest_mirror, native, feedback.download.Handle(), copies);
+	RecordMirrorDownload(*m_guest_mirror, native, download_handle, copies);
 	vk::MemoryBarrier after {};
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
@@ -3841,6 +3979,26 @@ void BufferCache::InvalidateAheadMirrorLine(uint64_t line) noexcept {
 		entry.seq.store(seq + 2, std::memory_order_release);
 		m_ahead_mirror_active.fetch_sub(1, std::memory_order_relaxed);
 	}
+}
+
+bool BufferCache::HasActiveAheadMirror(uint64_t begin, uint64_t end) const noexcept {
+	if (end <= begin || m_ahead_mirror_active.load(std::memory_order_acquire) == 0) return false;
+	const auto first = Common::AlignDown(begin, MirrorLineSize);
+	const auto last  = Common::AlignUp(end, MirrorLineSize);
+	for (auto line = first; line < last; line += MirrorLineSize) {
+		const auto base = AheadMirrorHash(line) & (AheadMirrorSlots - 1);
+		for (size_t probe = 0; probe < AheadMirrorProbes; ++probe) {
+			const auto& entry = m_ahead_mirror_table[(base + probe) & (AheadMirrorSlots - 1)];
+			const auto  s1    = entry.seq.load(std::memory_order_acquire);
+			if ((s1 & 1u) != 0u) return true;
+			const auto copy_tick  = entry.copy_tick.load(std::memory_order_relaxed);
+			const auto entry_line = entry.line.load(std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (entry.seq.load(std::memory_order_relaxed) != s1) return true;
+			if (copy_tick != 0 && entry_line == line) return true;
+		}
+	}
+	return false;
 }
 
 void BufferCache::InvalidateAheadMirror(uint64_t vaddr, uint64_t size) noexcept {
@@ -4087,6 +4245,7 @@ bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) {
+	std::lock_guard lock(m_color_metadata_mutex);
 	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
 		if ((keys & (1u << slot)) != 0) {
 			m_checked_color_metadata[slot].Add(vaddr, size);
@@ -4095,6 +4254,7 @@ void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32
 }
 
 bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const {
+	std::lock_guard lock(m_color_metadata_mutex);
 	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
 		if ((keys & (1u << slot)) != 0 && !m_checked_color_metadata[slot].Contains(vaddr, size)) {
 			return false;
@@ -4104,8 +4264,11 @@ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t
 }
 
 void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
-	for (auto& checked: m_checked_color_metadata) {
-		checked.Subtract(vaddr, size);
+	{
+		std::lock_guard lock(m_color_metadata_mutex);
+		for (auto& checked: m_checked_color_metadata) {
+			checked.Subtract(vaddr, size);
+		}
 	}
 	m_texture_cache.NoteMetadataWrite(vaddr, size);
 }

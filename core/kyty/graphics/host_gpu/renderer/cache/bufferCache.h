@@ -458,11 +458,17 @@ private:
 	void ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
 	                     uint64_t tick, bool is_write);
 	struct CopyFeedback;
+	mutable std::mutex            m_copy_feedback_mutex;
 	std::unique_ptr<CopyFeedback> m_copy_feedback;
-	size_t                        m_copy_feedback_entries = 0;
+	std::atomic<size_t>           m_copy_feedback_entries {0};
+	std::atomic<uint32_t>         m_caller_feedback_active {0};
+	void                          InvalidateCopyFeedbackLocked(uint64_t vaddr, uint64_t size) noexcept;
 	void                          InvalidateCopyFeedback(uint64_t vaddr, uint64_t size) noexcept;
-	[[nodiscard]] bool TryReadCopyFeedback(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] bool TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool is_write);
+	[[nodiscard]] bool            TryReadCopyFeedback(uint64_t vaddr, uint64_t size, uint64_t cpu_vaddr,
+	                                                  uint64_t cpu_size, bool is_write, bool allow_wait);
+	[[nodiscard]] bool            TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool is_write,
+	                                                       bool allow_wait = true);
+	[[nodiscard]] bool            HasActiveAheadMirror(uint64_t begin, uint64_t end) const noexcept;
 	uint64_t m_protect_jobs = 0;
 	[[nodiscard]] bool DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies, uint64_t total_size);
 	void CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vector<vk::BufferCopy>& copies,
@@ -504,7 +510,7 @@ private:
 			(from_shader ? immediate : shader).Subtract(vaddr, size);
 			(from_shader ? shader : immediate).Add(vaddr, size);
 		}
-		if (m_copy_feedback_entries != 0) InvalidateCopyFeedback(vaddr, size);
+		if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) InvalidateCopyFeedback(vaddr, size);
 		NoteHeapTransfer(vaddr, size, writer);
 		NotePageWriteTick(vaddr, size);
 		if (m_pending_writes.empty() || m_pending_writes.back() != std::pair {vaddr, size}) {
@@ -611,6 +617,7 @@ private:
 	void HandOverGpuToCpu(uint64_t cpu_vaddr, uint64_t cpu_size, uint64_t gpu_begin, uint64_t gpu_end);
 	void UnmarkPagesWithoutGpuBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const noexcept;
+	mutable std::mutex                                m_color_metadata_mutex;
 	std::array<RangeSet, 16>                          m_checked_color_metadata;
 	RangeSet                                          m_released_ranges;
 	bool                                              m_record_released = false;
@@ -850,7 +857,7 @@ private:
 	std::vector<uint64_t>                      m_forced_region_bits;
 	std::vector<uint64_t>                      m_region_forces;
 	void NoteUpload(uint64_t address, uint64_t bytes) noexcept {
-		if (m_copy_feedback_entries != 0) InvalidateCopyFeedback(address, bytes);
+		if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) InvalidateCopyFeedback(address, bytes);
 	}
 	std::vector<uint64_t>                      m_synced_region_epochs;
 	std::vector<std::pair<uint64_t, uint64_t>> m_sync_regions;
