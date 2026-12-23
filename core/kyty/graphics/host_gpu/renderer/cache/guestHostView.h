@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -71,9 +72,10 @@ public:
 
 	static constexpr uint64_t RetiredBytesLimit = uint64_t {2} << 30u;
 	static constexpr uint64_t HeapMargin        = 4 * PieceBytes;
-	static constexpr uint64_t HeapMarginShare   = 8;
-	static constexpr size_t   TeardownBatch   = 256;
-	static constexpr uint64_t TeardownPauseNs = 1'000'000;
+	static constexpr uint64_t HeapMarginShare         = 8;
+	static constexpr uint64_t WindowsCoalesceSlabBytes = uint64_t {4} << 20u;
+	static constexpr size_t   TeardownBatch           = 256;
+	static constexpr uint64_t TeardownPauseNs         = 1'000'000;
 
 	GuestHostView(GraphicContext& graphics, CommandScheduler& scheduler, StreamBuffer& staging, uint64_t base, uint64_t size);
 	~GuestHostView();
@@ -92,7 +94,7 @@ public:
 	void Publish();
 	void Forget(uint64_t vaddr, uint64_t size);
 	void Reap();
-	void NoteReach() noexcept { m_reached = true; }
+	void NoteReach() noexcept { m_reached.store(true, std::memory_order_release); }
 	void NoteStore(uint64_t tick) noexcept { m_store_tick = tick; }
 	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation.load(std::memory_order_acquire); }
 	[[nodiscard]] bool     HasHoles() const noexcept { return m_has_holes.load(std::memory_order_acquire); }
@@ -226,6 +228,20 @@ private:
 		uint64_t users = 0;
 	};
 
+	struct PendingImport {
+		uint64_t guest = 0;
+		uint8_t* host  = nullptr;
+		uint64_t bytes = 0;
+	};
+
+	[[nodiscard]] uint64_t ClampWindowsPiece(const uint8_t* host, uint64_t bytes) const noexcept;
+	[[nodiscard]] bool     ImportWindowsSharedSlab(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing,
+	                                               Imported& import, ImportAudit* audit);
+	void                   ImportWindowsPendingBatch(std::vector<PendingImport>& pending, std::vector<Imported>& arrivals);
+	void                   CompactWindowsShareable(std::span<const Imported> added);
+	void                   TrackGuestMemoryLocked(const Imported& import);
+	void                   UntrackGuestMemoryLocked(const Imported& import);
+
 	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
 	                             Backing backing = {}, ImportAudit* audit = nullptr);
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
@@ -282,13 +298,17 @@ private:
 	RangeSet                             m_covered;
 	std::vector<uint64_t>                m_words;
 	std::atomic<uint64_t>                m_generation {0};
-	bool                                 m_reached    = false;
+	std::atomic<bool>                    m_reached {false};
 	uint64_t                             m_store_tick = 0;
 	Stats                                m_stats;
 
+	mutable std::mutex    m_publish_mutex;
 	mutable std::mutex    m_mutex;
 	std::vector<Imported> m_arrivals;
+	std::vector<PendingImport> m_pending_imports;
 	RangeSet              m_arrival_ranges;
+	RangeSet              m_publishing_ranges;
+	std::unordered_map<VkDeviceMemory, std::vector<uint64_t>> m_memory_guests;
 	std::deque<std::pair<uint64_t, Imported>> m_retired;
 	uint64_t              m_retired_bytes = 0;
 	std::atomic<uint64_t> m_retiring {0};
@@ -296,6 +316,7 @@ private:
 	std::atomic<bool>     m_has_holes {false};
 	std::atomic<bool>     m_has_refreshable_holes {false};
 	std::atomic<bool>     m_arrived {false};
+	std::atomic<bool>     m_publishing {false};
 	std::atomic<bool>     m_closed {false};
 	uint64_t              m_refused       = 0;
 	HoleChecks            m_hole_checks;
@@ -382,10 +403,13 @@ private:
 	std::mutex                            m_hosted_mutex;
 	std::atomic<uint64_t>                 m_shareable_version {0};
 	std::map<VkDeviceMemory, Hosted>      m_hosted;
+	std::multimap<const uint8_t*, const uint8_t*> m_hosted_by_host;
 	std::map<const uint8_t*, ShareEntry>  m_shareable;
 	std::vector<ShareDirty>               m_shareable_dirty;
 	std::vector<std::pair<const uint8_t*, const uint8_t*>> m_refresh_share_dirty;
 	void NoteShareableChangeLocked(const uint8_t* begin, const uint8_t* end);
+	void TrackHostedHostLocked(const Imported& import);
+	void UntrackHostedHostLocked(const Imported& import);
 };
 
 }
