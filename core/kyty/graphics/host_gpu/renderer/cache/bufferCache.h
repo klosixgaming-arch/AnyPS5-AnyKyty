@@ -878,6 +878,15 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>> m_sync_spans;
 	std::vector<std::pair<uint64_t, size_t>>                m_set_visits;
 	std::vector<std::vector<std::pair<uint64_t, uint64_t>>> m_set_chunks;
+	struct PendingReplayedCopy {
+		uint64_t begin;
+		uint64_t end;
+		uint64_t payload_offset;
+		uint64_t size;
+	};
+	std::vector<uint8_t>             m_replay_payload;
+	std::vector<PendingReplayedCopy> m_replay_pending;
+	std::vector<vk::BufferCopy>      m_replay_copies;
 	uint32_t m_device_syncs     = 0;
 	uint32_t m_device_sync_pass = 0;
 	uint32_t m_device_full_pass = 0;

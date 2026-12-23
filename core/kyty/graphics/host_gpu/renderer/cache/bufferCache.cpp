@@ -3358,7 +3358,6 @@ bool BufferCache::BeginDeferredClockLabel(uint64_t address, uint64_t size, GpuLa
 		m_pending_gpu_label_count.store(static_cast<uint32_t>(m_pending_gpu_labels.size()), std::memory_order_release);
 	}
 	NotePageLabelTick(address, size);
-	NoteWaitLabel(address, static_cast<uint32_t>(size), m_scheduler.CurrentTick());
 	*token = {
 	    .address       = address,
 	    .size          = size,
@@ -3396,8 +3395,7 @@ void BufferCache::CompleteDeferredClockLabel(const GpuLabelToken& token, uint64_
 			return;
 		}
 		m_pending_gpu_labels.erase(it);
-		if (m_device_address_epoch.load(std::memory_order_acquire) != token.bda_epoch ||
-		    m_texture_cache.MayHoldImages(token.address, token.size) ||
+		if (m_texture_cache.MayHoldImages(token.address, token.size) ||
 		    InFlightReadbackTick(pages_begin, pages_end) != 0 ||
 		    !m_gpu_modified_ranges.Contains(token.address, token.size)) {
 			return;
@@ -4289,15 +4287,12 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 	if (ranges.empty()) return;
 	auto& stats = g_write_block_stats;
 	constexpr uint64_t MaxChunkBytes = 64 * 1024;
-	struct PendingCopy {
-		uint64_t begin;
-		uint64_t end;
-		uint64_t payload_offset;
-		uint64_t size;
-	};
-	std::vector<uint8_t>     payload;
-	std::vector<PendingCopy> pending;
-	std::vector<vk::BufferCopy> copies;
+	auto& payload = m_replay_payload;
+	auto& pending = m_replay_pending;
+	auto& copies  = m_replay_copies;
+	payload.clear();
+	pending.clear();
+	copies.clear();
 	std::array<uint8_t, TRACKER_PAGE_SIZE> data {};
 
 	const auto flush_chunk = [&] {
@@ -4351,6 +4346,7 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 		stats.replayed_copied.fetch_add(pending.size(), std::memory_order_relaxed);
 		payload.clear();
 		pending.clear();
+		copies.clear();
 	};
 
 	for (const auto& [raw_begin, raw_end]: ranges) {
