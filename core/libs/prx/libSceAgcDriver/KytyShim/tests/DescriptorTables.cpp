@@ -176,8 +176,12 @@ struct ImageHeapTestAccess {
 	}
 
 	static void SetListStreamBytes(ImageHeap& heap, uint64_t bytes) {
-		heap.m_list_stream_bytes = bytes;
+		heap.m_list_stream_bytes      = bytes;
+		heap.m_list_stream_pool_limit = 1u;
 		heap.m_list_stream.reset();
+		heap.m_list_stream_pool.clear();
+		heap.m_retired_list_streams.clear();
+		heap.m_list_stream_has_active = false;
 	}
 
 	static const Buffer* ViewBuffer(const ImageHeap& heap, const ShaderRecompiler::IR::ImageHeapRequest& request) {
