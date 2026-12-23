@@ -227,6 +227,7 @@ private:
 		bool                                       settled                 = false;
 		bool                                       has_gpu                 = false;
 		bool                                       is_gpu_modified         = false;
+		bool                                       target_is_target        = false;
 		bool                                       valid                   = false;
 	};
 
