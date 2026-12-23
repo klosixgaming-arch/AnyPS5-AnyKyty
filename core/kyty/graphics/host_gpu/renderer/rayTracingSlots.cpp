@@ -658,7 +658,7 @@ uint64_t RayTracing::UserPointer(const TlasSource& source, std::span<const uint3
 static_assert(ShaderRecompiler::IR::MaxRayQuerySources <= RayTracing::MaxContexts);
 
 void RayTracing::InvalidateContext(const CommandRecorder& command, uint32_t context) {
-	if (!m_enabled || context == 0 || context >= MaxContexts || m_context_table == nullptr) {
+	if (!m_enabled || !m_slots_initialized || context == 0 || context >= MaxContexts || m_context_table == nullptr) {
 		return;
 	}
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eAllCommands,
@@ -938,9 +938,6 @@ void RayTracing::InitializeSlots() {
 	if (!m_enabled) {
 		return;
 	}
-	CreatePipelines();
-	CreateBuffers();
-	CreateTlas(InstanceCapacity);
 	if (const char* limit = std::getenv("KYTY_RT_ARENA_MB"); limit != nullptr && limit[0] != 0) {
 		m_budget = std::strtoull(limit, nullptr, 10) << 20u;
 	} else {
@@ -957,10 +954,26 @@ void RayTracing::InitializeSlots() {
 	     static_cast<unsigned long long>(m_budget >> 20u));
 }
 
-void RayTracing::DestroySlots() {
+bool RayTracing::EnsureSlots() {
 	if (!m_enabled) {
+		return false;
+	}
+	Common::LockGuard lock(m_mutex);
+	if (m_slots_initialized) {
+		return true;
+	}
+	CreatePipelines();
+	CreateBuffers();
+	CreateTlas(InstanceCapacity);
+	m_slots_initialized = true;
+	return true;
+}
+
+void RayTracing::DestroySlots() {
+	if (!m_enabled || !m_slots_initialized) {
 		return;
 	}
+	m_slots_initialized = false;
 	auto device = m_graphics.device;
 	if (m_phase_queries != nullptr) {
 		device.destroyQueryPool(m_phase_queries);
@@ -1406,6 +1419,10 @@ void RayTracing::ReportAgain(uint64_t blas_va, uint32_t root, uint32_t table_ind
 }
 
 void RayTracing::PendingWalks(std::vector<uint64_t>& blases) {
+	if (!m_slots_initialized) {
+		blases.clear();
+		return;
+	}
 	Common::LockGuard lock(m_mutex);
 	for (const auto& pending: m_new_slots) {
 		blases.push_back(pending.blas_va);
@@ -1427,6 +1444,9 @@ void RayTracing::PendingWalks(std::vector<uint64_t>& blases) {
 }
 
 void RayTracing::AnnounceWalks(std::span<const uint64_t> blases) {
+	if (!m_enabled || !m_slots_initialized) {
+		return;
+	}
 	m_announced_walks.assign(blases.begin(), blases.end());
 	std::ranges::sort(m_announced_walks);
 	m_walks_announced = true;
@@ -1866,6 +1886,9 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	}
 	if (!source.program.empty() && user_pointer == 0) {
 		InvalidateContext(command, context);
+		return;
+	}
+	if (!EnsureSlots()) {
 		return;
 	}
 	auto& tlas_object = m_tlases[context];
@@ -2532,7 +2555,7 @@ void RayTracing::RecordHleTlas(const CommandRecorder& command, uint64_t input_va
                                      uint32_t count, uint32_t stride, uint64_t header_va,
                                      HleTlasFormat format) {
 	NoteGuestOperation();
-	if (!m_enabled || header_va == 0 || (count != 0 && input_va == 0)) {
+	if (!m_enabled || header_va == 0 || (count != 0 && input_va == 0) || !EnsureSlots()) {
 		return;
 	}
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eAllCommands,
@@ -2564,7 +2587,7 @@ void RayTracing::RecordHleTlas(const CommandRecorder& command, uint64_t input_va
 
 void RayTracing::NoteGuestBlasBuilds(std::span<const GuestBlasBuild> builds) {
 	NoteGuestOperation();
-	if (!m_enabled) {
+	if (!m_enabled || !EnsureSlots()) {
 		return;
 	}
 	Common::LockGuard lock(m_mutex);
@@ -2682,7 +2705,7 @@ uint32_t RayTracing::CreateHostSlot(uint64_t blas_va, const SlotSizes& sizes) {
 
 void RayTracing::NoteGuestBlasDecompressed(uint64_t blas_va, uint64_t memory_size) {
 	NoteGuestOperation();
-	if (!m_enabled || blas_va == 0) {
+	if (!m_enabled || blas_va == 0 || !EnsureSlots()) {
 		return;
 	}
 	Common::LockGuard lock(m_mutex);
@@ -2746,7 +2769,7 @@ void RayTracing::RecordHleRefit(const CommandRecorder& command, std::span<const 
                                       std::span<const HleRefitGeometry> geometries, uint32_t header_layout,
                                       bool arguments) {
 	NoteGuestOperation();
-	if (!m_enabled || blases.empty()) {
+	if (!m_enabled || blases.empty() || !EnsureSlots()) {
 		return;
 	}
 	static_assert(sizeof(HleRefitGeometry) == HleRefitGeometryStride);
