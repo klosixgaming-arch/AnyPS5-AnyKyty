@@ -682,6 +682,7 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 	}
 	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
+		InvalidatePendingGpuLabelsLocked(first, last - first);
 		if (m_gpu_modified_ranges.Subtract(first, last - first)) {
 			NoteGpuModifiedChange(first, last - first, false);
 		}
@@ -3249,6 +3250,15 @@ void BufferCache::NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick)
 	}
 }
 
+void BufferCache::DropWaitLabels(uint64_t address, uint64_t bytes) {
+	if (m_wait_labels.empty() || bytes == 0) return;
+	const auto end = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
+	auto it = m_wait_labels.lower_bound(address);
+	while (it != m_wait_labels.end() && it->first + sizeof(uint32_t) <= end) {
+		it = m_wait_labels.erase(it);
+	}
+}
+
 void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
 	if (m_resources != nullptr && bytes != 0 && m_resources->HasReplayedWrites()) {
 		m_resources->ApplyReplayedWrites(address, bytes);
@@ -3366,6 +3376,125 @@ bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t siz
 		};
 	}
 	return true;
+}
+
+bool BufferCache::BeginDeferredClockLabel(uint64_t address, uint64_t size, GpuLabelToken* token) {
+	if (token == nullptr || size != sizeof(uint64_t) || (address & 3u) != 0 ||
+	    !GuestRange {address, size}.Valid() || m_resources == nullptr ||
+	    LibKernel::Memory::FindBackingPointer(address, size) == nullptr ||
+	    (m_texture_cache.MayHoldImages(address, size) &&
+	     m_texture_cache.IsRegionRegistered(address, size))) {
+		return false;
+	}
+	std::vector<ReadbackPublication::Ticket> publications;
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		if (!m_inflight_readbacks.empty() &&
+		    FindInFlightReadback(address, address + size, publications) != 0) {
+			return false;
+		}
+	}
+	if (!publications.empty()) {
+		for (const auto& publication: publications) {
+			publication->gpu_copied.wait(false, std::memory_order_acquire);
+		}
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		for (const auto& publication: publications) {
+			publication->superseded.store(true, std::memory_order_release);
+		}
+	}
+	uint64_t seq = 0;
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		InvalidatePendingGpuLabelsLocked(address, size);
+		seq = ++m_gpu_label_seq;
+		m_pending_gpu_labels.push_back({address, size, seq});
+		m_pending_gpu_label_count.store(static_cast<uint32_t>(m_pending_gpu_labels.size()), std::memory_order_release);
+	}
+	NotePageLabelTick(address, size);
+	NoteWaitLabel(address, static_cast<uint32_t>(size), m_scheduler.CurrentTick());
+	*token = {
+	    .address       = address,
+	    .size          = size,
+	    .seq           = seq,
+	    .mapping_epoch = m_resources->MappingEpoch(),
+	    .bda_epoch     = m_device_address_epoch.load(std::memory_order_acquire),
+	    .value         = 0,
+	};
+	return true;
+}
+
+void BufferCache::CancelDeferredClockLabel(const GpuLabelToken& token) {
+	if (token.seq == 0 || token.size == 0) {
+		return;
+	}
+	std::lock_guard readback_lock(m_readback_state_mutex);
+	const auto it = std::find_if(m_pending_gpu_labels.begin(), m_pending_gpu_labels.end(),
+	                             [&](const PendingGpuLabel& entry) {
+		                             return entry.seq == token.seq && entry.address == token.address &&
+		                                    entry.size == token.size;
+	                             });
+	if (it != m_pending_gpu_labels.end()) {
+		m_pending_gpu_labels.erase(it);
+		m_pending_gpu_label_count.store(static_cast<uint32_t>(m_pending_gpu_labels.size()), std::memory_order_release);
+	}
+}
+
+void BufferCache::CompleteDeferredClockLabel(const GpuLabelToken& token, uint64_t value) {
+	if (token.seq == 0 || token.size != sizeof(uint64_t) || m_resources == nullptr) {
+		return;
+	}
+	const auto pages_begin = Common::AlignDown(token.address, TRACKER_PAGE_SIZE);
+	const auto pages_end   = Common::AlignUp(token.address + token.size, TRACKER_PAGE_SIZE);
+	bool       completed   = false;
+	{
+		auto       mapped_lock = m_resources->TryLockMappedRangesShared();
+		const bool mapped_ok   = mapped_lock.owns_lock() &&
+		                         !m_resources->UnmappedSinceLocked(token.mapping_epoch, token.address, token.size) &&
+		                         m_resources->IsMappedLocked(token.address, token.size);
+		if (!mapped_ok && mapped_lock.owns_lock()) {
+			mapped_lock.unlock();
+		}
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		struct PendingLabelCountSync {
+			const std::vector<PendingGpuLabel>& labels;
+			std::atomic<uint32_t>&              count;
+			~PendingLabelCountSync() noexcept {
+				count.store(static_cast<uint32_t>(labels.size()), std::memory_order_release);
+			}
+		};
+		const PendingLabelCountSync sync_label_count {m_pending_gpu_labels, m_pending_gpu_label_count};
+		const auto it = std::find_if(m_pending_gpu_labels.begin(), m_pending_gpu_labels.end(),
+		                             [&](const PendingGpuLabel& entry) {
+			                             return entry.seq == token.seq && entry.address == token.address &&
+			                                    entry.size == token.size;
+		                             });
+		if (it == m_pending_gpu_labels.end()) {
+			return;
+		}
+		m_pending_gpu_labels.erase(it);
+		if (!mapped_ok || InFlightReadbackTick(token.address, token.address + token.size) != 0) {
+			return;
+		}
+		if (!LibKernel::Memory::TryWriteBacking(token.address, &value, token.size)) {
+			return;
+		}
+		if (m_gpu_modified_ranges.Subtract(token.address, token.size)) {
+			NoteGpuModifiedChange(token.address, token.size, false);
+		}
+		for (uint64_t page = pages_begin; page < pages_end; page += TRACKER_PAGE_SIZE) {
+			if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
+			    InFlightReadbackTick(page, page + TRACKER_PAGE_SIZE) == 0) {
+				UnmarkGpuModified(page, TRACKER_PAGE_SIZE);
+			} else {
+				ForgetCurrentGpuLines(page, TRACKER_PAGE_SIZE);
+			}
+		}
+		completed = true;
+	}
+	if (completed) {
+		m_resources->NoteCompletionWrite(token.address, token.size);
+	}
 }
 
 bool BufferCache::PrepareGpuOrderedWrite(uint64_t address, uint64_t size) {
