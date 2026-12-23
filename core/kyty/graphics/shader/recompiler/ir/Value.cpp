@@ -115,6 +115,7 @@ struct ThreadUseSlabCleanup {
 	~ThreadUseSlabCleanup() {
 		if (!touched) return;
 		g_use_slab.alive = false;
+		g_use_slab.tid   = 0;
 		for (auto& bucket: g_use_slab.buckets) {
 			DetachUseList(bucket.partial_head);
 			DetachUseList(bucket.full_head);
@@ -254,7 +255,7 @@ void DeallocateUseBuffer(Use* ptr, uint32_t cap) noexcept {
 		return;
 	}
 	auto* chunk = reinterpret_cast<UseSlabChunk**>(ptr)[-1];
-	if (g_use_slab.alive && chunk->owner_tid == g_use_slab.tid) [[likely]] {
+	if (const uint64_t tid = g_use_slab.tid; tid != 0 && chunk->owner_tid == tid) [[likely]] {
 		auto& bucket      = g_use_slab.buckets[chunk->bucket];
 		auto* node        = reinterpret_cast<UseFreeNode*>(ptr);
 		node->next        = chunk->local_free;
