@@ -3270,6 +3270,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	TakeChanges();
 	m_rebind_stats.changes += m_changes.size();
 	cost.changes += m_changes.size();
+	std::vector<ImageId> update_ids;
+	update_ids.reserve(m_changes.size());
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
 		const auto id = CurrentImage(change);
 		if (id) {
@@ -3278,15 +3280,15 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				image.tick_accessed_last = textures.m_gc_tick;
 			} else {
 				++cost.updates;
-				textures.UpdateImage(id);
-				if (const auto stencil = textures.FindStencilPlane(image, image.info.stencil)) {
-					textures.UpdateImage(stencil);
-				}
+				update_ids.push_back(id);
 			}
 			m_away.emplace_back(change.serial, id);
 		}
 		return static_cast<bool>(id);
 	});
+	if (!update_ids.empty()) {
+		textures.UpdateImages(update_ids, true);
+	}
 	lap(cost.update_barriers);
 	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
 	const auto resolve = [&](const Element& element) {

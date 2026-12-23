@@ -4709,6 +4709,58 @@ void TextureCache::UpdateImage(ImageId id) {
 	MaterializeHtileClear(id);
 }
 
+void TextureCache::UpdateImages(std::span<const ImageId> ids, bool include_stencil) {
+	if (ids.empty()) return;
+	Common::ScopedLock   lock {m_lock};
+	std::vector<ImageId> primary;
+	std::vector<ImageId> stencils;
+	primary.reserve(ids.size());
+	for (const auto id: ids) {
+		const auto* image = m_slot_images.try_get(id);
+		if (image == nullptr) continue;
+		if (image->depth_id) {
+			stencils.push_back(id);
+		} else {
+			primary.push_back(id);
+		}
+	}
+	if (primary.size() > 1u) {
+		std::ranges::sort(primary, {}, &ImageId::index);
+		primary.erase(std::ranges::unique(primary).begin(), primary.end());
+	}
+	if (include_stencil) {
+		for (const auto id: primary) {
+			const auto& image = m_slot_images[id];
+			if (const auto stencil = FindStencilPlane(image, image.info.stencil)) {
+				stencils.push_back(stencil);
+			}
+		}
+	}
+	if (stencils.size() > 1u) {
+		std::ranges::sort(stencils, {}, &ImageId::index);
+		stencils.erase(std::ranges::unique(stencils).begin(), stencils.end());
+	}
+	std::vector<ImageId> batch;
+	batch.reserve(primary.size());
+	for (const auto id: primary) {
+		auto* image = m_slot_images.try_get(id);
+		if (image == nullptr) continue;
+		TouchImage(*image);
+		if (QueueRefresh(id)) batch.push_back(id);
+	}
+	UploadImages(batch);
+	for (const auto id: primary) {
+		if (m_slot_images.try_get(id) != nullptr) MaterializeHtileClear(id);
+	}
+	for (const auto id: stencils) {
+		auto* image = m_slot_images.try_get(id);
+		if (image == nullptr) continue;
+		TouchImage(*image);
+		RefreshImage(id);
+		if (m_slot_images.try_get(id) != nullptr) MaterializeHtileClear(id);
+	}
+}
+
 ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool ensure_valid) {
 	Common::ScopedLock lock {m_lock};
 	Common::SmallVector<ImageId, 4> matches;

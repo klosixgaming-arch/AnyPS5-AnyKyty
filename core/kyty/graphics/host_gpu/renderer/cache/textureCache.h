@@ -148,6 +148,7 @@ public:
 	[[nodiscard]] bool DepthCopyStale(const Image& image) const;
 	[[nodiscard]] bool DepthCopyCurrent(const Image& image) const;
 	void                        UpdateImage(ImageId id);
+	void                        UpdateImages(std::span<const ImageId> ids, bool include_stencil = false);
 	void                        RefreshImages(std::span<const ImageId> ids);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
