@@ -42,6 +42,11 @@ namespace {
 
 constexpr uint64_t VsharpBaseReach = uint64_t {32} << 20u;
 
+struct RequestSpan {
+	uint64_t start  = 0;
+	uint64_t length = 0;
+};
+
 std::pair<const char*, const char*> DescribeBdaFullSync(BdaFullSyncReason reason) {
 	switch (reason) {
 		case BdaFullSyncReason::DirectRequest: return {"direct", "direct-request"};
@@ -1097,44 +1102,49 @@ void RenderContext::CacheDmaBases(const ShaderStageRuntime& runtime) {
 	    program.info.address_bases.empty() && !has_tlas) {
 		return;
 	}
-	const auto&      resources = *runtime.resources;
-	std::shared_lock lock(m_mapped_ranges_mutex);
-
-	const auto cache_range = [&](uint64_t base, uint64_t window, bool contiguous) {
-		if (base == 0 || base > UINT64_MAX - window) {
-			return;
-		}
-		m_mapped_ranges.ForEachInRange(base, window, [&](uint64_t start, uint64_t end) {
-			if (!contiguous || start == base) {
-				m_buffer_cache.RequestDeviceRange(start, end - start);
+	const auto& resources = *runtime.resources;
+	Common::SmallVector<RequestSpan, 16> request_ranges;
+	{
+		std::shared_lock lock(m_mapped_ranges_mutex);
+		const auto cache_range = [&](uint64_t base, uint64_t window, bool contiguous) {
+			if (base == 0 || base > UINT64_MAX - window) {
+				return;
 			}
-		});
-	};
-	const auto cache_after = [&](const std::array<uint32_t, 2>& pair, uint64_t window,
-	                             bool contiguous) {
-		const auto [low_reg, high_reg] = pair;
-		const auto low  = static_cast<uint64_t>(low_reg) - program.user_data_base;
-		const auto high = static_cast<uint64_t>(high_reg) - program.user_data_base;
-		if (low_reg < program.user_data_base || high_reg < program.user_data_base ||
-		    low >= resources.user_data.size() || high >= resources.user_data.size()) {
-			return;
+			m_mapped_ranges.ForEachInRange(base, window, [&](uint64_t start, uint64_t end) {
+				if (!contiguous || start == base) {
+					request_ranges.push_back({start, end - start});
+				}
+			});
+		};
+		const auto cache_after = [&](const std::array<uint32_t, 2>& pair, uint64_t window,
+		                             bool contiguous) {
+			const auto [low_reg, high_reg] = pair;
+			const auto low  = static_cast<uint64_t>(low_reg) - program.user_data_base;
+			const auto high = static_cast<uint64_t>(high_reg) - program.user_data_base;
+			if (low_reg < program.user_data_base || high_reg < program.user_data_base ||
+			    low >= resources.user_data.size() || high >= resources.user_data.size()) {
+				return;
+			}
+			const auto base = resources.user_data[low] |
+			                  (static_cast<uint64_t>(resources.user_data[high] & 0xffffu) << 32u);
+			cache_range(base, window, contiguous);
+		};
+		for (const auto& pair: program.info.dma_base_registers) {
+			cache_after(pair, BufferCache::CACHING_PAGESIZE, false);
 		}
-		const auto base = resources.user_data[low] |
-		                  (static_cast<uint64_t>(resources.user_data[high] & 0xffffu) << 32u);
-		cache_range(base, window, contiguous);
-	};
-	for (const auto& pair: program.info.dma_base_registers) {
-		cache_after(pair, BufferCache::CACHING_PAGESIZE, false);
-	}
-	for (const auto& pair: program.info.vsharp_base_registers) {
-		cache_after(pair, VsharpBaseReach, true);
-	}
-	const auto& flat = resources.flattened_srt;
-	for (const auto& [low, high]: program.info.address_bases) {
-		if (low < flat.size() && high < flat.size()) {
-			const auto base = flat[low] | (uint64_t {flat[high]} << 32u);
-			cache_range(base, BufferCache::CACHING_PAGESIZE, false);
+		for (const auto& pair: program.info.vsharp_base_registers) {
+			cache_after(pair, VsharpBaseReach, true);
 		}
+		const auto& flat = resources.flattened_srt;
+		for (const auto& [low, high]: program.info.address_bases) {
+			if (low < flat.size() && high < flat.size()) {
+				const auto base = flat[low] | (uint64_t {flat[high]} << 32u);
+				cache_range(base, BufferCache::CACHING_PAGESIZE, false);
+			}
+		}
+	}
+	for (const auto& span: request_ranges) {
+		m_buffer_cache.RequestDeviceRange(span.start, span.length);
 	}
 	if (has_tlas) {
 		CacheTlasMemory(runtime);
@@ -1153,28 +1163,34 @@ bool RenderContext::CacheSelfSizedBuffers(const ShaderStageRuntime& runtime) {
 		result = user_data[index];
 		return true;
 	};
-	bool             written = false;
-	std::shared_lock lock(m_mapped_ranges_mutex);
-	for (const auto& buffer: program.info.self_sized_buffers) {
-		uint32_t low  = 0;
-		uint32_t high = 0;
-		if (!value(buffer.base_low_register, low) || !value(buffer.base_high_register, high)) {
-			if (buffer.written) m_buffer_cache.NoteHeapShaderWrites();
+	bool written = false;
+	Common::SmallVector<RequestSpan, 8> request_ranges;
+	{
+		std::shared_lock lock(m_mapped_ranges_mutex);
+		for (const auto& buffer: program.info.self_sized_buffers) {
+			uint32_t low  = 0;
+			uint32_t high = 0;
+			if (!value(buffer.base_low_register, low) || !value(buffer.base_high_register, high)) {
+				if (buffer.written) m_buffer_cache.NoteHeapShaderWrites();
+				written |= buffer.written;
+				continue;
+			}
 			written |= buffer.written;
-			continue;
+			const auto base = low | (uint64_t {high & 0xffffu} << 32u);
+			if (buffer.written) {
+				const auto first = Common::AlignDown(base, 4u);
+				m_buffer_cache.NoteHeapShaderWrites(first, base - first + uint64_t {UINT32_MAX} + 16u);
+			}
+			if (base == 0) {
+				continue;
+			}
+			m_mapped_ranges.ForEachInRange(base, CachedBytes, [&](uint64_t start, uint64_t end) {
+				request_ranges.push_back({start, end - start});
+			});
 		}
-		written |= buffer.written;
-		const auto base = low | (uint64_t {high & 0xffffu} << 32u);
-		if (buffer.written) {
-			const auto first = Common::AlignDown(base, 4u);
-			m_buffer_cache.NoteHeapShaderWrites(first, base - first + uint64_t {UINT32_MAX} + 16u);
-		}
-		if (base == 0) {
-			continue;
-		}
-		m_mapped_ranges.ForEachInRange(base, CachedBytes, [this](uint64_t start, uint64_t end) {
-			m_buffer_cache.RequestDeviceRange(start, end - start);
-		});
+	}
+	for (const auto& span: request_ranges) {
+		m_buffer_cache.RequestDeviceRange(span.start, span.length);
 	}
 	return written;
 }
@@ -1214,39 +1230,52 @@ void RenderContext::CacheTlasMemory(const ShaderStageRuntime& runtime, const Ray
 	const auto readable = [this](uint64_t address, uint64_t size) {
 		return RayQueryMemoryReadable(address, size);
 	};
-	uint64_t    header = 0;
-	const auto& srt    = resources.flattened_srt;
-	const auto  in_srt = [&](uint32_t slot) {
-		return slot != ShaderRecompiler::IR::ShaderInfo::NoRayQuerySlot && slot < srt.size();
-	};
-	if (in_srt(source.header_slots[0]) && in_srt(source.header_slots[1])) {
-		header = srt[source.header_slots[0]] | (uint64_t {srt[source.header_slots[1]]} << 32u);
-	} else {
-		const auto pointer = RayTracing::UserPointer(source, resources.user_data, program.user_data_base, readable);
-		if (pointer == 0) {
-			return;
-		}
-		if (RayTracing::HeaderInUserData(source)) {
-			header = RayTracing::UserDataHeader(pointer);
-		} else if (pointer > UINT64_MAX - source.header_offset ||
-		           !readable(pointer + source.header_offset, sizeof(header))) {
-			return;
+	Common::SmallVector<RequestSpan, 16> request_ranges;
+	uint32_t tlas_instances        = 0;
+	bool     should_note_instances = false;
+	{
+		std::shared_lock lock(m_mapped_ranges_mutex);
+		uint64_t    header = 0;
+		const auto& srt    = resources.flattened_srt;
+		const auto  in_srt = [&](uint32_t slot) {
+			return slot != ShaderRecompiler::IR::ShaderInfo::NoRayQuerySlot && slot < srt.size();
+		};
+		if (in_srt(source.header_slots[0]) && in_srt(source.header_slots[1])) {
+			header = srt[source.header_slots[0]] | (uint64_t {srt[source.header_slots[1]]} << 32u);
 		} else {
-			std::memcpy(&header, reinterpret_cast<const void*>(pointer + source.header_offset), sizeof(header));
+			const auto pointer = RayTracing::UserPointer(source, resources.user_data, program.user_data_base, readable);
+			if (pointer == 0) {
+				return;
+			}
+			if (RayTracing::HeaderInUserData(source)) {
+				header = RayTracing::UserDataHeader(pointer);
+			} else if (pointer > UINT64_MAX - source.header_offset ||
+			           !readable(pointer + source.header_offset, sizeof(header))) {
+				return;
+			} else {
+				std::memcpy(&header, reinterpret_cast<const void*>(pointer + source.header_offset), sizeof(header));
+			}
+		}
+		std::vector<std::pair<uint64_t, uint64_t>> ranges;
+		const auto tlas = m_ray_tracing->ReadGuestTlas(header, source, readable, ranges);
+		if (tlas.end != 0) {
+			ranges.emplace_back(header, tlas.end);
+		}
+		for (const auto& [first, last]: ranges) {
+			m_mapped_ranges.ForEachInRange(first, last - first, [&](uint64_t start, uint64_t stop) {
+				request_ranges.push_back({start, stop - start});
+			});
+		}
+		if (note_instances && program.info.ray_query && m_ray_tracing->Enabled()) {
+			tlas_instances        = tlas.instances;
+			should_note_instances = true;
 		}
 	}
-	std::vector<std::pair<uint64_t, uint64_t>> ranges;
-	const auto tlas = m_ray_tracing->ReadGuestTlas(header, source, readable, ranges);
-	if (tlas.end != 0) {
-		ranges.emplace_back(header, tlas.end);
+	for (const auto& span: request_ranges) {
+		m_buffer_cache.RequestDeviceRange(span.start, span.length);
 	}
-	for (const auto& [first, last]: ranges) {
-		m_mapped_ranges.ForEachInRange(first, last - first, [this](uint64_t start, uint64_t stop) {
-			m_buffer_cache.RequestDeviceRange(start, stop - start);
-		});
-	}
-	if (note_instances && program.info.ray_query && m_ray_tracing->Enabled()) {
-		m_ray_tracing->NoteTlasInstances(tlas.instances);
+	if (should_note_instances) {
+		m_ray_tracing->NoteTlasInstances(tlas_instances);
 	}
 }
 
@@ -1432,6 +1461,8 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			}
 		}
 	}
+	uint64_t mapped_version = m_mapped_ranges_version;
+	lock.unlock();
 	for (const auto& [begin, end]: m_dma_spans) {
 		if (bind_spans) {
 			m_buffer_cache.RequestDeviceRange(begin, end - begin);
@@ -1439,24 +1470,43 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			m_buffer_cache.RequestUnimportedRange(begin, end - begin);
 		}
 	}
-	const std::array bound_layout {m_mapped_ranges_version, m_buffer_cache.RegistrationEpoch(), m_buffer_cache.ImportGeneration()};
-	for (auto* table: m_dma_sets) {
-		if (table->bound_in == bound_layout) {
-			continue;
+	if (!m_dma_sets.empty()) {
+		std::array<uint64_t, 3> bound_layout {};
+		struct PendingTableRequest {
+			BufferTable*                               table = nullptr;
+			std::vector<std::pair<uint64_t, uint64_t>> spans;
+		};
+		std::vector<PendingTableRequest> pending_tables;
+		{
+			std::shared_lock relock(m_mapped_ranges_mutex);
+			mapped_version = m_mapped_ranges_version;
+			bound_layout = {mapped_version, m_buffer_cache.RegistrationEpoch(), m_buffer_cache.ImportGeneration()};
+			for (auto* table: m_dma_sets) {
+				if (table->bound_in == bound_layout) {
+					continue;
+				}
+				PendingTableRequest pending {table, {}};
+				table->ranges.ForEach([&](uint64_t first, uint64_t last) {
+					m_mapped_ranges.ForEachInRange(first, last - first, [&](uint64_t start, uint64_t end) {
+						pending.spans.emplace_back(start, end - start);
+					});
+				});
+				pending_tables.push_back(std::move(pending));
+			}
 		}
-		const auto requested = m_buffer_cache.RegisterEpoch();
-		table->ranges.ForEach([this](uint64_t first, uint64_t last) {
-			m_mapped_ranges.ForEachInRange(first, last - first, [this](uint64_t start, uint64_t end) {
-				m_buffer_cache.RequestUnimportedRange(start, end - start);
-			});
-		});
-		table->bound_in = bound_layout;
-		if (m_buffer_cache.RegisterEpoch() != requested) {
-			table->synced_in = {};
+		for (const auto& pending: pending_tables) {
+			const auto requested = m_buffer_cache.RegisterEpoch();
+			for (const auto& [start, length]: pending.spans) {
+				m_buffer_cache.RequestUnimportedRange(start, length);
+			}
+			pending.table->bound_in = bound_layout;
+			if (m_buffer_cache.RegisterEpoch() != requested) {
+				pending.table->synced_in = {};
+			}
 		}
 	}
-	const auto reach_layout = ReachLayout();
-	lock.unlock();
+	const std::array<uint64_t, 3> reach_layout {m_bda_generation.load(std::memory_order_acquire),
+	                                            m_buffer_cache.RegisterEpoch(), mapped_version};
 	if (HasReplayedWrites()) {
 		if (!m_dma_sets.empty()) {
 			ApplyReplayedWrites();
@@ -1934,11 +1984,19 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 		    (!same_layout || m_bda_synced_generation != bda_generation) &&
 		    (RegionManager::CpuDirtyEpoch() != m_bda_sync_epochs[0] || !same_layout || m_buffer_cache.HasKeptPages());
 		if (needs_sync || !m_buffer_cache.HasUnimportedLayout(mapping_epoch)) {
-			std::shared_lock lock(m_mapped_ranges_mutex);
+			RangeSet mapped_snapshot;
+			uint64_t mapped_version     = 0;
+			size_t   mapped_since_count = 0;
+			{
+				std::shared_lock lock(m_mapped_ranges_mutex);
+				mapped_snapshot    = m_mapped_ranges;
+				mapped_version     = m_mapped_ranges_version;
+				mapped_since_count = m_bda_mapped_since_sync.size();
+			}
 			const bool audit = !m_first_bda_expansion_reported && HostImportAuditEnabled();
 			const auto bound_before = audit ? m_buffer_cache.GetGuestMirror()->BoundBytes() : 0;
 			const auto newly_requested =
-			    m_buffer_cache.RequestUnimportedRanges(m_mapped_ranges, m_mapped_ranges_version, audit);
+			    m_buffer_cache.RequestUnimportedRanges(mapped_snapshot, mapped_version, audit);
 			if (newly_requested != 0) {
 				m_first_bda_expansion_reported = true;
 				const auto [caller, reason] = DescribeBdaFullSync(cause.reason);
@@ -1953,21 +2011,34 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 				Log::WriteToConsoleAndLog(fmt::format(
 				    "[kyty-bda-full-sync] unix_ms={} frame={} tick={} mapping_epoch={} caller={} reason={} shader_hash={:016x} "
 				    "newly_requested_bytes={} mirror_bound_bytes_before={}{}\n",
-				    unix_ms, FrameNumber(), m_command_scheduler.CurrentTick(), m_mapped_ranges_version, caller, reason,
+				    unix_ms, FrameNumber(), m_command_scheduler.CurrentTick(), mapped_version, caller, reason,
 				    cause.shader_hash, newly_requested, bound_before, detail));
 			}
 			const std::array<uint64_t, 3> epochs {RegionManager::CpuDirtyEpoch(),
-			                                      m_buffer_cache.RegisterEpoch(), m_mapped_ranges_version};
+			                                      m_buffer_cache.RegisterEpoch(), mapped_version};
 			const bool locked_same_layout = epochs[1] == m_bda_sync_epochs[1] && epochs[2] == m_bda_sync_epochs[2];
 			const auto locked_bda_generation = m_bda_generation.load(std::memory_order_acquire);
 			if ((epochs != m_bda_sync_epochs || m_buffer_cache.HasKeptPages()) &&
 			    (!locked_same_layout || m_bda_synced_generation != locked_bda_generation)) {
+				std::vector<std::pair<uint64_t, uint64_t>> mapped_since_sync;
+				{
+					std::unique_lock lock(m_mapped_ranges_mutex);
+					const auto take = std::min(mapped_since_count, m_bda_mapped_since_sync.size());
+					if (take == m_bda_mapped_since_sync.size()) {
+						mapped_since_sync.swap(m_bda_mapped_since_sync);
+					} else if (take != 0) {
+						const auto count = static_cast<std::ptrdiff_t>(take);
+						mapped_since_sync.assign(m_bda_mapped_since_sync.begin(),
+						                         m_bda_mapped_since_sync.begin() + count);
+						m_bda_mapped_since_sync.erase(m_bda_mapped_since_sync.begin(),
+						                              m_bda_mapped_since_sync.begin() + count);
+					}
+				}
 				m_bda_synced_generation = locked_bda_generation;
-				for (const auto& [vaddr, size]: m_bda_mapped_since_sync) {
+				for (const auto& [vaddr, size]: mapped_since_sync) {
 					m_buffer_cache.ForceSynchronization(vaddr, size);
 				}
-				m_bda_mapped_since_sync.clear();
-				m_buffer_cache.SynchronizeBuffersInRanges(m_mapped_ranges, false);
+				m_buffer_cache.SynchronizeBuffersInRanges(mapped_snapshot, false);
 				m_bda_sync_epochs = epochs;
 			}
 		}
