@@ -254,7 +254,9 @@ private:
 	uint64_t                   Emit(GpuOperation&& operation);
 	uint64_t                   EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write = {},
 	                                         GuestMemoryEffects effects = GuestMemoryEffects::Unknown,
+	                                         CallbackMode mode = CallbackMode::Full,
 	                                         std::source_location origin = std::source_location::current());
+	void                       PrepareFullCallback();
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
 	                    const void* value = nullptr,
 	                    std::shared_ptr<std::atomic_bool> publication = {},
