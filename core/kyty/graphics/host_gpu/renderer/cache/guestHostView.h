@@ -333,6 +333,7 @@ private:
 	const uint8_t*                             m_cached_view              = nullptr;
 	uint64_t                                   m_cached_guest_bytes       = 0;
 	uint64_t                                   m_cached_view_bytes        = 0;
+	bool                                       m_cached_has_non_file      = false;
 	std::vector<std::size_t>                   m_refresh_stale_idx;
 	std::vector<std::pair<uint64_t, uint64_t>> m_refresh_deferred;
 	std::vector<std::pair<uint64_t, uint64_t>> m_refresh_runs;

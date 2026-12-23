@@ -222,6 +222,7 @@ bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t siz
 bool                   IsBackingReadable(uint64_t vaddr, uint64_t size);
 bool                   IsBackingOrZeroReadable(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t BackingEpoch() noexcept;
+[[nodiscard]] uint64_t GuestDiscardEpoch() noexcept;
 enum class BackingShare : uint8_t { Sole, Aliased, Private, Unmapped };
 [[nodiscard]] BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);
 [[nodiscard]] BackingShare BackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);
