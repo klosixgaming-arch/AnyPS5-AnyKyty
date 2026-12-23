@@ -1872,6 +1872,9 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 static void CopyGpuFlatLoads(RenderContext& context, const vk::DescriptorBufferInfo& target,
                              std::span<const ShaderRecompiler::IR::GpuFlatLoad> loads,
                              vk::PipelineStageFlags consumer_stage) {
+	if (loads.empty()) {
+		return;
+	}
 	auto& cache = context.GetBufferCache();
 	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies;
 	copies.reserve(loads.size());
@@ -1884,15 +1887,66 @@ static void CopyGpuFlatLoads(RenderContext& context, const vk::DescriptorBufferI
 	}
 	auto& command = context.GetCommandScheduler().Current();
 	command.EndRendering();
-	const auto        native = command.Handle();
-	vk::MemoryBarrier before {};
-	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
-	before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
-	                       nullptr);
+	const auto native = command.Handle();
+	struct SourceRange {
+		vk::Buffer buffer;
+		uint64_t   begin = 0;
+		uint64_t   end   = 0;
+	};
+	std::vector<SourceRange> ranges;
+	ranges.reserve(copies.size());
 	for (const auto& [source, copy]: copies) {
-		native.copyBuffer(source, target.buffer, 1, &copy);
+		ranges.push_back({source, copy.srcOffset, copy.srcOffset + copy.size});
+	}
+	std::sort(ranges.begin(), ranges.end(), [](const SourceRange& a, const SourceRange& b) {
+		if (a.buffer != b.buffer) return a.buffer < b.buffer;
+		return a.begin < b.begin;
+	});
+	std::vector<vk::BufferMemoryBarrier2> before_barriers;
+	before_barriers.reserve(ranges.size() + 1);
+	for (const auto& range: ranges) {
+		if (!before_barriers.empty() && before_barriers.back().buffer == range.buffer &&
+		    range.begin <= before_barriers.back().offset + before_barriers.back().size) {
+			const auto merged_end = std::max(before_barriers.back().offset + before_barriers.back().size, range.end);
+			before_barriers.back().size = merged_end - before_barriers.back().offset;
+			continue;
+		}
+		vk::BufferMemoryBarrier2 barrier {};
+		barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+		barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
+		barrier.dstStageMask        = vk::PipelineStageFlagBits2::eCopy;
+		barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer              = range.buffer;
+		barrier.offset              = range.begin;
+		barrier.size                = range.end - range.begin;
+		before_barriers.push_back(barrier);
+	}
+	vk::BufferMemoryBarrier2 target_before {};
+	target_before.srcStageMask        = vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eCopy;
+	target_before.srcAccessMask       = vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eTransferWrite;
+	target_before.dstStageMask        = vk::PipelineStageFlagBits2::eCopy;
+	target_before.dstAccessMask       = vk::AccessFlagBits2::eTransferWrite;
+	target_before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	target_before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	target_before.buffer              = target.buffer;
+	target_before.offset              = target.offset;
+	target_before.size                = target.range;
+	before_barriers.push_back(target_before);
+	vk::DependencyInfo before_dependency {};
+	before_dependency.setBufferMemoryBarriers(before_barriers);
+	native.pipelineBarrier2(before_dependency);
+	std::vector<vk::BufferCopy> batch;
+	batch.reserve(copies.size());
+	for (size_t i = 0; i < copies.size();) {
+		const auto source = copies[i].first;
+		batch.clear();
+		while (i < copies.size() && copies[i].first == source) {
+			batch.push_back(copies[i].second);
+			++i;
+		}
+		native.copyBuffer(source, target.buffer, static_cast<uint32_t>(batch.size()), batch.data());
 	}
 	vk::BufferMemoryBarrier2 after {};
 	after.srcStageMask        = vk::PipelineStageFlagBits2::eCopy;
