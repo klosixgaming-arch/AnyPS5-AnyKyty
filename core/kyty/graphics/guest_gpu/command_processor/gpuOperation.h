@@ -70,6 +70,7 @@ struct GpuDispatchArgs {
 
 enum class GpuWriteSource : uint8_t { Other, ReleaseMem, WriteData, DmaData, Clock };
 enum class GuestMemoryEffects : uint8_t { Unknown, Tracked };
+enum class CallbackMode : uint8_t { Full, LabelDeferred };
 
 struct GpuGuestWrite {
 	uint64_t address = 0;
@@ -111,6 +112,7 @@ struct GpuOperation {
 	bool clean = false;
 	bool stream_in_place = false;
 	GuestMemoryEffects memory_effects = GuestMemoryEffects::Unknown;
+	CallbackMode callback_mode = CallbackMode::Full;
 	const void*     table_ticket   = nullptr;
 	uint64_t        scout_sequence = 0;
 	union {

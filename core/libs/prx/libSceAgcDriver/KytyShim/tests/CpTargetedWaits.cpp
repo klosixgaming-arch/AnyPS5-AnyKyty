@@ -1857,6 +1857,119 @@ const char* ProbeHackMarksAndBatchedWaitLabels(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* ProbeIndexedWaitLabelsAndSupersede(GraphicContext& graphics) {
+	constexpr uint64_t MapSize = 0x10000u;
+	void*              guest   = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, MapSize, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map memory for indexed wait label probe");
+	const auto      base = reinterpret_cast<uint64_t>(guest);
+	const ScopeExit unmap {[&] { (void)sceKernelMunmap(base, MapSize); }};
+	const uint64_t  single_addr = base + 0x100u;
+	const uint64_t  span_addr   = base + 0x0ffc;
+	const uint64_t  mixed_addr  = base + 0x2100u;
+	const uint32_t  zero        = 0u;
+	Libs::LibKernel::Memory::WriteBacking(single_addr, &zero, sizeof(zero));
+	Libs::LibKernel::Memory::WriteBacking(span_addr, &zero, sizeof(zero));
+	Libs::LibKernel::Memory::WriteBacking(span_addr + 4u, &zero, sizeof(zero));
+	Libs::LibKernel::Memory::WriteBacking(mixed_addr, &zero, sizeof(zero));
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu       = renderer.GetGpu();
+		auto& scheduler = renderer.GetCommandScheduler();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			renderer.GetTextureCache().UnmapMemory(base, MapSize);
+			renderer.GetStrictWatch().UnmapMemory(base, MapSize);
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, MapSize);
+			renderer.ShutdownGpu();
+		}};
+
+		bool superseded_ran   = false;
+		bool superseded_seen  = false;
+		bool keeper_ran       = false;
+		bool keeper_cancelled = false;
+		gpu.SendCommandSync([&] {
+			const auto tick = scheduler.CurrentTick();
+			scheduler.DeferLabelWrite(
+			    [&renderer, single_addr, &superseded_ran, &superseded_seen] {
+				    superseded_ran  = true;
+				    superseded_seen = CommandScheduler::CurrentOperationSuperseded();
+				    if (!superseded_seen) {
+					    const uint32_t stale = 0xdeadbeefu;
+					    renderer.WriteFromCompletion(reinterpret_cast<void*>(single_addr), &stale, sizeof(stale));
+				    }
+			    },
+			    single_addr, sizeof(uint32_t), 0xdeadbeefu, CommandScheduler::LabelProducer::WriteData,
+			    false, true);
+
+			const auto single_info = scheduler.FindPendingWaitLabel(single_addr, sizeof(uint32_t));
+			if (single_info.pending_tick != tick || !single_info.label || single_info.label->value != 0xdeadbeefu) {
+				failure = "FindPendingWaitLabel missed single-page deferred label";
+			}
+
+			const auto fence = scheduler.SupersedeHostWrites(single_addr, sizeof(uint32_t));
+			if (fence.id != 0) {
+				failure = "SupersedeHostWrites returned a fence for a fully superseded label";
+			}
+			const auto after_cancel = scheduler.FindPendingWaitLabel(single_addr, sizeof(uint32_t));
+			if (after_cancel.pending_tick != 0 || after_cancel.label.has_value()) {
+				failure = "FindPendingWaitLabel still returned a superseded label";
+			}
+
+			if (failure == nullptr) {
+				scheduler.DeferLabelWrite(
+				    [&renderer, single_addr, &keeper_ran, &keeper_cancelled] {
+					    keeper_ran       = true;
+					    keeper_cancelled = CommandScheduler::CurrentOperationSuperseded();
+					    const uint32_t fresh = 0x13579bdfu;
+					    renderer.WriteFromCompletion(reinterpret_cast<void*>(single_addr), &fresh, sizeof(fresh));
+				    },
+				    single_addr, sizeof(uint32_t), 0x13579bdfu, CommandScheduler::LabelProducer::ReleaseMem,
+				    false, true);
+			}
+
+			const std::array<uint32_t, 2> span_words {0x11112222u, 0x33334444u};
+			if (failure == nullptr) {
+				scheduler.DeferLabelWrite([] {}, span_addr, span_words,
+				                          CommandScheduler::LabelProducer::WriteData, false);
+				const auto lo = scheduler.FindPendingWaitLabel(span_addr, sizeof(uint32_t));
+				const auto hi = scheduler.FindPendingWaitLabel(span_addr + 4u, sizeof(uint32_t));
+				if (lo.pending_tick != tick || !lo.label || lo.label->value != span_words[0] ||
+				    hi.pending_tick != tick || !hi.label || hi.label->value != span_words[1]) {
+					failure = "FindPendingWaitLabel missed cross-page deferred label words";
+				}
+			}
+
+			if (failure == nullptr) {
+				scheduler.DeferOperation([] {}, mixed_addr, sizeof(uint32_t));
+				scheduler.DeferLabelWrite([] {}, mixed_addr, sizeof(uint32_t), 0xabcdef01u,
+				                          CommandScheduler::LabelProducer::WriteData, false);
+				const auto mixed_info = scheduler.FindPendingWaitLabel(mixed_addr, sizeof(uint32_t));
+				if (mixed_info.pending_tick != tick || mixed_info.label.has_value()) {
+					failure = "FindPendingWaitLabel returned a label across an overlapping regular guest write";
+				}
+			}
+
+			scheduler.Flush();
+			scheduler.Finish();
+			scheduler.DrainPriorityOperations();
+		});
+		if (failure == nullptr) {
+			if (!superseded_ran || !superseded_seen) {
+				failure = "superseded deferred label did not observe CurrentOperationSuperseded";
+			} else if (!keeper_ran || keeper_cancelled) {
+				failure = "subsequent deferred label was incorrectly marked superseded";
+			} else if (ReadBackingWord(single_addr, "could not read single_addr backing") != 0x13579bdfu) {
+				failure = "superseded label overwrote newer label value";
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -1915,6 +2028,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeHackMarksAndBatchedWaitLabels(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeIndexedWaitLabelsAndSupersede(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}

@@ -3547,9 +3547,10 @@ bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 		any = true;
 		const auto word_address = it->first;
 		m_wait_labels.erase(it);
-		if (const auto label = m_scheduler.FindPendingLabel(word_address, sizeof(uint32_t))) {
-			if (!label->gpu_ordered) {
-				const auto word = static_cast<uint32_t>(label->value);
+		const auto wait_info = m_scheduler.FindPendingWaitLabel(word_address, sizeof(uint32_t));
+		if (wait_info.label) {
+			if (!wait_info.label->gpu_ordered) {
+				const auto word = static_cast<uint32_t>(wait_info.label->value);
 				if (!runs.empty() && word_address == runs.back().address + runs.back().word_count * sizeof(uint32_t)) {
 					++runs.back().word_count;
 				} else {
@@ -3557,10 +3558,10 @@ bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 				}
 				words.push_back(word);
 			}
-		} else if (const auto tick = m_scheduler.PendingGuestTick(word_address, sizeof(uint32_t)); tick != 0) {
+		} else if (wait_info.pending_tick != 0) {
 			flush_runs();
 			KYTY_FRAME_STAGE(Label);
-			if (tick == m_scheduler.CurrentTick()) {
+			if (wait_info.pending_tick == m_scheduler.CurrentTick()) {
 				Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitPending);
 			}
 			m_scheduler.WaitGuestWrites(word_address, sizeof(uint32_t));
