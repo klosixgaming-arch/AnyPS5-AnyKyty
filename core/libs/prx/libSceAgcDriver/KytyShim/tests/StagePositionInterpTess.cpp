@@ -468,6 +468,59 @@ void TestObjectPrimitiveIdEndProgramOnly() {
 	      "END_PROGRAM object_primitive_id unexpectedly emitted kill/demote");
 }
 
+void TestDegenerateConditionalBranchLowersToBranch() {
+	IR::Program program;
+	program.stage     = ShaderType::Pixel;
+	program.wave_size = 64u;
+	std::array<IR::Block*, 2> blocks {};
+	for (uint32_t i = 0; i < 2u; ++i) {
+		program.block_storage.push_back(std::make_unique<IR::Block>());
+		blocks[i]     = program.block_storage.back().get();
+		blocks[i]->id = i;
+		program.blocks.push_back(blocks[i]);
+	}
+	blocks[0]->AddBranch(blocks[1]);
+	auto& ff = blocks[0]->AppendNewInst(
+	    IR::ValueOpcode::GetBuiltin,
+	    {IR::Value(static_cast<uint32_t>(IR::StageInputKind::FrontFacing)), IR::Value(0u)});
+	auto& cond = blocks[0]->AppendNewInst(
+	    IR::ValueOpcode::INotEqual32, {IR::Value(&ff), IR::Value(0u)});
+	blocks[0]->condition              = IR::Value(&cond);
+	blocks[0]->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+	blocks[0]->terminator.true_block  = blocks[1];
+	blocks[0]->terminator.false_block = blocks[1];
+	blocks[0]->terminator.merge_block = blocks[1];
+
+	blocks[1]->terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+	auto& out = blocks[1]->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(0x3f800000u), IR::Value(0u), IR::Value(0u), IR::Value(0x3f800000u)});
+	program.export_info.push_back({IR::ExportTargetKind::Mrt, 0u, 0xfu, false, false});
+	blocks[1]->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out), IR::Value(true)},
+	                         std::bit_cast<uint64_t>(IR::ExportFlags {.index = 0u}));
+
+	ShaderPixelInputInfo pixel {};
+	pixel.wave_size              = 64u;
+	pixel.target_shader_mask     = 0xfu;
+	pixel.target_output_mode[0]  = 9u;
+	pixel.ps_front_face_all_bits = true;
+	pixel.target_export_mapping.fill(Prospero::ColorComponentMapping {});
+	program.srt_plan_complete          = true;
+	program.resource_tracking_complete = true;
+	IR::CollectShaderInfo(program, {.pixel = &pixel});
+	const Recompiler::Spirv::Profile profile {};
+	const auto spirv = Recompiler::Spirv::EmitProgram(program, {.pixel = &pixel},
+	                                                  IR::PushData::PixelStart, profile);
+	std::string text;
+	ValidateAndDisassemble(spirv, "DegenerateConditionalBranch", text);
+	Check(text.find("OpBranchConditional") == std::string::npos,
+	      "identical-target conditional branch emitted OpBranchConditional");
+	Check(text.find("OpSelectionMerge") == std::string::npos,
+	      "identical-target conditional branch emitted OpSelectionMerge");
+	Check(text.find("OpBranch ") != std::string::npos,
+	      "identical-target conditional branch missing OpBranch");
+}
+
 }
 
 int main() {
@@ -478,6 +531,7 @@ int main() {
 	TestSharedBarycentricInterpolation();
 	TestCrossBlockAndCombinedBarycentricInterpolation();
 	TestObjectPrimitiveIdEndProgramOnly();
+	TestDegenerateConditionalBranchLowersToBranch();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
 		return 1;

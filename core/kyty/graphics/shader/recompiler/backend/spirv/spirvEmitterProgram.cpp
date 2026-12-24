@@ -343,7 +343,9 @@ void EmitReturn(ValueEmitContext& ctx) {
 }
 
 void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block) {
-	const auto& term       = block->terminator;
+	const auto& term              = block->terminator;
+	const bool  degenerate_branch = term.kind == CFG::TerminatorKind::ConditionalBranch &&
+	                               !term.loop_header && term.true_block == term.false_block;
 	const auto  emit_merge = [&]() {
 		if (term.loop_header) {
 			const auto* merge = term.merge_block;
@@ -375,6 +377,10 @@ void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block) {
 			const auto* false_block = term.false_block;
 			if (true_block == nullptr || false_block == nullptr || block->condition.IsEmpty()) {
 				EmitReturn(ctx);
+				return;
+			}
+			if (degenerate_branch) {
+				ctx.state.builder.AddFunction(spv::OpBranch, true_block->Definition());
 				return;
 			}
 			const auto condition = ctx.Def(block->condition);
