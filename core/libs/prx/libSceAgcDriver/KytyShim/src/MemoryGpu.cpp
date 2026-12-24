@@ -346,8 +346,21 @@ bool TryReadAroundGpuWritesAheadLine(uint64_t vaddr, void* data, uint64_t size, 
 	const bool     same_line = ((vaddr ^ (vaddr + size - 1)) >> 6u) == 0;
 	auto&          textures  = GetGpuResources().GetTextureCache();
 	auto&          buffers   = GetGpuResources().GetBufferCache();
-	if (same_line && !textures.MayHoldGpuModifiedImages(line_base, 64u) && buffers.NoGpuBytesNow(line_base, 64u)) {
-		line_clean = true;
+	if (same_line && !textures.MayHoldGpuModifiedImages(line_base, 64u)) {
+		if (buffers.NoGpuBytesNow(line_base, 64u)) {
+			line_clean = true;
+			std::memcpy(data, page_backing + (vaddr & 0xfffu), size);
+			g_ahead_around.read.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+		if (!buffers.NoGpuBytesNow(vaddr, size)) {
+			if (buffers.TryReadAheadMirrored(vaddr, data, size)) {
+				g_ahead_around.read.fetch_add(1, std::memory_order_relaxed);
+				return true;
+			}
+			g_ahead_around.gpu_bytes.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
 		std::memcpy(data, page_backing + (vaddr & 0xfffu), size);
 		g_ahead_around.read.fetch_add(1, std::memory_order_relaxed);
 		return true;
@@ -408,15 +421,19 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 		backing = FindAroundBackingPage(address);
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 	}
-	if (!MayFaultOnGpuRead(page, PageSize)) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(page, PageSize)) {
+		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
+	}
+	auto& buffers = GetGpuResources().GetBufferCache();
+	if (!buffers.MayBeGpuModified(page, PageSize) || !buffers.IsRegionGpuModified(page, PageSize)) {
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
 	}
 	if (!Graphics::GuestGpu::IsGpuThread()) {
 		if (!ahead) return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
-		backing = FindAheadAroundBackingPage(address);
-		if (backing != nullptr && g_gpu_resources != nullptr &&
+		backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
+		if (backing != nullptr &&
 		    !GetGpuResources().GetTextureCache().MayHoldGpuModifiedImages(page, PageSize) &&
-		    GetGpuResources().GetBufferCache().NoGpuBytesNow(page, PageSize)) {
+		    buffers.NoGpuBytesNow(page, PageSize)) {
 			g_ahead_around.read.fetch_add(1, std::memory_order_relaxed);
 			return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Backing;
 		}
@@ -425,17 +442,20 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 	if (ahead) {
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
 	}
-	const auto queried = QueryAroundBackingPage(address);
-	backing            = queried.backing;
-	return queried.gpu_clean ? Graphics::ShaderRecompiler::IR::SrtWalkerPage::Backing
-	                         : Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
+	if (GetGpuResources().GetTextureCache().IsRegionGpuModified(page, PageSize)) {
+		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
+	}
+	backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
+	return backing != nullptr && !buffers.HasGpuDirtyBytes(page, PageSize)
+	           ? Graphics::ShaderRecompiler::IR::SrtWalkerPage::Backing
+	           : Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 }
 
 bool WalkerGuestRead(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing) {
 	if (ahead) return TryReadAroundGpuWritesAhead(address, &value, sizeof(value), backing);
 	if (Graphics::PipelineCache::ReadExecuteGuestWord(address, value)) return true;
 	if (backing != nullptr) return TryReadAroundGpuWritesOnPage(address, &value, sizeof(value), backing);
-	return MayFaultOnGpuRead(address, sizeof(value)) && TryReadAroundGpuWrites(address, &value, sizeof(value));
+	return TryReadAroundGpuWrites(address, &value, sizeof(value));
 }
 
 bool WalkerGuestReadLine(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing, bool& line_clean) {
@@ -449,7 +469,7 @@ bool WalkerGuestReadLine(uint64_t address, uint32_t& value, bool ahead, const ui
 		}
 		return TryReadAroundGpuWritesOnPage(address, &value, sizeof(value), backing);
 	}
-	return MayFaultOnGpuRead(address, sizeof(value)) && TryReadAroundGpuWrites(address, &value, sizeof(value));
+	return TryReadAroundGpuWrites(address, &value, sizeof(value));
 }
 
 }
