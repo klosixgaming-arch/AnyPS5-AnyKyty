@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/drawTemplates.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/shader.h"
 
@@ -20,18 +21,23 @@ uint64_t DrawResourceKey(std::span<const ShaderStageRuntime* const> stages) {
 	if (stages.empty()) {
 		return 0;
 	}
-	const auto values_words = [](const std::vector<ShaderRecompiler::IR::DescriptorValue>& values) {
+	const auto values_words = [](const std::vector<ShaderRecompiler::IR::DescriptorValue>& values,
+	                             const std::vector<ShaderRecompiler::IR::ImageResource>*   infos) {
 		size_t words = 1 + values.size();
-		for (const auto& value: values) {
-			words += value.dword_count;
+		for (size_t i = 0; i < values.size(); ++i) {
+			if (infos != nullptr && i < infos->size() && (*infos)[i].heap) {
+				continue;
+			}
+			words += values[i].dword_count;
 		}
 		return words;
 	};
 	size_t total_words = 0;
 	for (const auto* stage: stages) {
 		const auto& snapshot = *stage->resources;
+		const auto& infos    = stage->module->info.info.images;
 		total_words += 3 + snapshot.image_tables.size() * 2 +
-		               values_words(snapshot.images) + values_words(snapshot.samplers);
+		               values_words(snapshot.images, &infos) + values_words(snapshot.samplers, nullptr);
 	}
 
 	constexpr size_t StackWords = 1024;
@@ -48,10 +54,16 @@ uint64_t DrawResourceKey(std::span<const ShaderStageRuntime* const> stages) {
 		*cursor++ = static_cast<uint32_t>(value);
 		*cursor++ = static_cast<uint32_t>(value >> 32u);
 	};
-	const auto write_values = [&](const std::vector<ShaderRecompiler::IR::DescriptorValue>& values) {
+	const auto write_values = [&](const std::vector<ShaderRecompiler::IR::DescriptorValue>& values,
+	                              const std::vector<ShaderRecompiler::IR::ImageResource>*   infos) {
 		*cursor++ = static_cast<uint32_t>(values.size());
-		for (const auto& value: values) {
-			*cursor++ = value.dword_count;
+		for (size_t i = 0; i < values.size(); ++i) {
+			if (infos != nullptr && i < infos->size() && (*infos)[i].heap) {
+				*cursor++ = 0u;
+				continue;
+			}
+			const auto& value = values[i];
+			*cursor++         = value.dword_count;
 			if (value.dword_count != 0) {
 				std::memcpy(cursor, value.dwords.data(), size_t {value.dword_count} * sizeof(uint32_t));
 				cursor += value.dword_count;
@@ -61,14 +73,16 @@ uint64_t DrawResourceKey(std::span<const ShaderStageRuntime* const> stages) {
 	for (const auto* stage: stages) {
 		write_u64(reinterpret_cast<uint64_t>(stage->module));
 		const auto& snapshot = *stage->resources;
-		write_values(snapshot.images);
-		write_values(snapshot.samplers);
+		const auto& infos    = stage->module->info.info.images;
+		write_values(snapshot.images, &infos);
+		write_values(snapshot.samplers, nullptr);
 		*cursor++ = static_cast<uint32_t>(snapshot.image_tables.size());
 		for (const auto& table: snapshot.image_tables) {
 			write_u64(table->slots_id);
 		}
 	}
-	const auto key = XXH3_64bits(out, total_words * sizeof(uint32_t));
+	EXIT_IF(cursor != out + total_words);
+	const auto key = XXH3_64bits(out, static_cast<size_t>(cursor - out) * sizeof(uint32_t));
 	return key != 0 ? key : 1;
 }
 

@@ -2548,11 +2548,6 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 	}
 	auto& pipeline = *pipeline_ptr;
-	if (pipeline.uses_image_heap) {
-		template_key   = 0;
-		draw_template  = nullptr;
-		state_template = nullptr;
-	}
 
 	uint64_t index_begin = 0;
 	uint64_t index_end   = 0;
@@ -2564,7 +2559,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
 	if (!state_templates && !split_mesh_layers && m_draw_resource_key != 0 &&
-	    !pipeline.uses_image_heap && DrawTemplateEligible(runtimes)) {
+	    DrawTemplateEligible(runtimes)) {
 		template_key  = DrawTemplateKey(m_draw_resource_key, pipeline_ptr, *m_draw_targets);
 		draw_template = FindDrawTemplate(template_key, runtimes);
 	}
