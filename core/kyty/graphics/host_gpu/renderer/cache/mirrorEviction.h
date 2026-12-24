@@ -59,6 +59,10 @@ struct MirrorEviction {
 		return usage + Margin - target;
 	}
 
+	[[nodiscard]] static constexpr bool ShouldEvictIdleLocal(uint64_t usage, uint64_t target) noexcept {
+		return target == 0 || usage >= target - target / 4u;
+	}
+
 	template <typename Bound, typename Device, typename Host>
 	static void Collect(uint64_t words, Bound&& bound, Device&& device, Host&& host, const UsageBitmap& used, uint32_t older_than,
 	                    std::vector<Candidate>& out) {
