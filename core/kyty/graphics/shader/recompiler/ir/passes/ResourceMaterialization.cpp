@@ -2239,10 +2239,15 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
                                         ResourceSpecialization& specialization,
                                         std::span<const uint8_t> fixed_images = {}) {
 	const auto fixed_image = [&](size_t index) { return index < fixed_images.size() && fixed_images[index] != 0u; };
+	bool any_indirect_root         = false;
 	bool any_unfixed_indirect_root = false;
 	bool any_fmask                 = false;
 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
-		if (fixed_image(i)) continue;
+		if (specialization.images[i].indirect_root == i) any_indirect_root = true;
+		if (fixed_image(i)) {
+			any_fmask |= specialization.images[i].fmask;
+			continue;
+		}
 		const auto& descriptor = snapshot.images[i];
 		auto&       image      = specialization.images[i];
 		if (image.indirect_root == i) any_unfixed_indirect_root = true;
@@ -2502,6 +2507,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 				}
 			}
 		}
+	}
+	if (any_indirect_root) {
 		OrderDenseCandidates(snapshot, specialization);
 	}
 	if (program.stage == ShaderType::Compute && !snapshot.image_tables.empty()) {
