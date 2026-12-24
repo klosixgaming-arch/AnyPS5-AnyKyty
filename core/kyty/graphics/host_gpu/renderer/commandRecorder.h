@@ -46,7 +46,7 @@ public:
 	};
 	static_assert(sizeof(Entry) == 16);
 
-	static constexpr size_t ChunkCapacity = 64u * 1024u;
+	static constexpr size_t ChunkCapacity = 128u * 1024u;
 	static constexpr size_t Alignment     = 16;
 
 	CommandStream() = default;
@@ -169,7 +169,49 @@ public:
 		record->size          = static_cast<uint32_t>(size);
 		record->kind          = kind;
 		m_last_memory_barrier = nullptr;
+		ResetBoundState();
 		return ::new (const_cast<void*>(record->Payload())) T {};
+	}
+
+	void ResetBoundState() noexcept {
+		m_bound_graphics_pipeline = nullptr;
+		m_bound_compute_pipeline  = nullptr;
+		m_index_buffer            = nullptr;
+		m_index_offset            = 0;
+		m_index_type              = vk::IndexType::eUint16;
+		m_has_index_buffer        = false;
+	}
+
+	[[nodiscard]] bool BindPipelineIfChanged(vk::PipelineBindPoint bind_point,
+	                                         vk::Pipeline          pipeline) noexcept {
+		if (bind_point == vk::PipelineBindPoint::eGraphics) {
+			if (m_bound_graphics_pipeline == pipeline) {
+				return false;
+			}
+			m_bound_graphics_pipeline = pipeline;
+			return true;
+		}
+		if (bind_point == vk::PipelineBindPoint::eCompute) {
+			if (m_bound_compute_pipeline == pipeline) {
+				return false;
+			}
+			m_bound_compute_pipeline = pipeline;
+			return true;
+		}
+		return true;
+	}
+
+	[[nodiscard]] bool BindIndexBufferIfChanged(vk::Buffer buffer, vk::DeviceSize offset,
+	                                            vk::IndexType type) noexcept {
+		if (m_has_index_buffer && m_index_buffer == buffer && m_index_offset == offset &&
+		    m_index_type == type) {
+			return false;
+		}
+		m_index_buffer     = buffer;
+		m_index_offset     = offset;
+		m_index_type       = type;
+		m_has_index_buffer = true;
+		return true;
 	}
 
 	void Publish();
@@ -222,7 +264,13 @@ private:
 	Chunk*                              m_current             = nullptr;
 	vk::MemoryBarrier2*                 m_last_memory_barrier = nullptr;
 	std::vector<std::unique_ptr<Chunk>> m_free;
-	uint64_t                            m_commands = 0;
+	uint64_t                            m_commands                = 0;
+	vk::Pipeline                        m_bound_graphics_pipeline = nullptr;
+	vk::Pipeline                        m_bound_compute_pipeline  = nullptr;
+	vk::Buffer                          m_index_buffer            = nullptr;
+	vk::DeviceSize                      m_index_offset            = 0;
+	vk::IndexType                       m_index_type              = vk::IndexType::eUint16;
+	bool                                m_has_index_buffer        = false;
 };
 
 class CommandChunkQueue {
@@ -292,6 +340,9 @@ public:
 	void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
 		if (m_stream == nullptr) {
 			m_direct.bindPipeline(bind_point, pipeline);
+			return;
+		}
+		if (!m_stream->BindPipelineIfChanged(bind_point, pipeline)) {
 			return;
 		}
 		m_stream->RecordState([=](vk::CommandBuffer c) { c.bindPipeline(bind_point, pipeline); });
@@ -526,6 +577,9 @@ public:
 			m_direct.bindIndexBuffer(buffer, offset, type);
 			return;
 		}
+		if (!m_stream->BindIndexBufferIfChanged(buffer, offset, type)) {
+			return;
+		}
 		m_stream->RecordState([=](vk::CommandBuffer c) { c.bindIndexBuffer(buffer, offset, type); });
 	}
 
@@ -574,6 +628,7 @@ public:
 			function(m_direct);
 			return;
 		}
+		m_stream->ResetBoundState();
 		m_stream->Record(std::forward<F>(function));
 	}
 	template <typename T>

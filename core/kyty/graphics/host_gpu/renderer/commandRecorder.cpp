@@ -55,6 +55,7 @@ void CommandStream::Publish() {
 std::vector<std::unique_ptr<CommandStream::Chunk>> CommandStream::TakeChunks() {
 	EXIT_IF(m_output != nullptr);
 	m_last_memory_barrier = nullptr;
+	ResetBoundState();
 	std::vector<std::unique_ptr<Chunk>> chunks;
 	chunks.swap(m_chunks);
 	m_current = nullptr;
