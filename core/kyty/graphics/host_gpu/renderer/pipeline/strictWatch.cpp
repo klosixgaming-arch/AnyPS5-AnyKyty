@@ -17,6 +17,9 @@ StrictWatch::~StrictWatch() {
 uint64_t StrictWatch::Watch(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_mutex};
 	Arm(Find(address, size));
+	if (m_version <= m_last_invalidation_version.load(std::memory_order_relaxed)) {
+		m_version++;
+	}
 	return m_version;
 }
 
@@ -44,13 +47,17 @@ void StrictWatch::Changed(uint64_t address, uint64_t size, uint64_t version,
 
 void StrictWatch::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_mutex};
-	std::erase_if(m_ranges, [&](const std::unique_ptr<Range>& range) {
+	const auto       erased = std::erase_if(m_ranges, [&](const std::unique_ptr<Range>& range) {
 		if (address >= range->end || range->base >= address + size) {
 			return false;
 		}
 		Unwatch(*range, 0, range->versions.size());
 		return true;
 	});
+	if (erased != 0) {
+		m_version++;
+		m_last_invalidation_version.store(m_version, std::memory_order_release);
+	}
 	UpdateBounds();
 }
 
@@ -100,6 +107,7 @@ void StrictWatch::Arm(Range& range) {
 }
 
 void StrictWatch::Unwatch(Range& range, size_t first, size_t last) {
+	bool unwatched = false;
 	for (size_t page = first; page < last;) {
 		if (range.versions[page] == 0) {
 			page++;
@@ -109,8 +117,13 @@ void StrictWatch::Unwatch(Range& range, size_t first, size_t last) {
 		for (; page < last && range.versions[page] != 0; page++) {
 			range.versions[page] = 0;
 		}
+		unwatched = true;
 		m_page_manager.UpdatePageWatchers<false>(range.base + begin * TRACKER_PAGE_SIZE,
 		                                         (page - begin) * TRACKER_PAGE_SIZE);
+	}
+	if (unwatched) {
+		m_version++;
+		m_last_invalidation_version.store(m_version, std::memory_order_release);
 	}
 }
 

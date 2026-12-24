@@ -130,6 +130,12 @@ uint64_t WatchStrictRead(uint64_t vaddr, uint64_t size) {
 }
 
 bool GpuCleanBackingEqualsSince(uint64_t vaddr, const void* expected, uint64_t size, uint64_t version, bool (*equal)(const void*, const void*, uint64_t)) {
+	if (version != 0 && g_gpu_resources != nullptr) {
+		if (!IsGpuCleanBacking(vaddr, size)) return false;
+		if (g_gpu_resources->GetStrictWatch().UnchangedSince(version)) {
+			return true;
+		}
+	}
 	const auto* backing = static_cast<const uint8_t*>(FindBackingPointer(vaddr, size));
 	if (version == 0 || backing == nullptr || g_gpu_resources == nullptr) return GpuCleanBackingEquals(vaddr, expected, size, equal);
 	if (!IsGpuCleanBacking(vaddr, size)) return false;
