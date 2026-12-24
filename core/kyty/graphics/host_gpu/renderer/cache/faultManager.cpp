@@ -26,7 +26,7 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr size_t MaxPageFaults = 1024;
+constexpr size_t MaxPageFaults = 16384;
 constexpr size_t MaxPageWrites = 16384;
 constexpr size_t MaxPageUses = 65536;
 
