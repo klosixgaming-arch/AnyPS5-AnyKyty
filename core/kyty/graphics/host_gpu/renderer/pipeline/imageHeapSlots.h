@@ -117,9 +117,10 @@ inline KeyWordArray ReadKey(std::span<const uint32_t> table, uint64_t slot, uint
 class Directory {
 public:
 	explicit Directory(uint32_t bucket_count = BucketCount)
-	    : m_buckets(bucket_count), m_marked(bucket_count, uint8_t {0}), m_bucket_mask(bucket_count - 1u) {}
+	    : m_bucket_count(bucket_count), m_bucket_mask(bucket_count - 1u) {}
 
 	[[nodiscard]] const Bucket* Find(const KeyWordArray& words, uint32_t profile) const {
+		if (m_buckets.empty()) return nullptr;
 		const auto home = KeyHash(words, profile);
 		for (uint32_t distance = 0; distance < MaxDistance; ++distance) {
 			const auto& bucket = m_buckets[(home + distance) & m_bucket_mask];
@@ -130,6 +131,7 @@ public:
 	}
 
 	bool Insert(const KeyWordArray& words, uint32_t profile, uint32_t value, uint32_t flags) {
+		EnsureStorage();
 		const auto home = KeyHash(words, profile);
 		for (uint32_t distance = 0; distance < MaxDistance; ++distance) {
 			const auto at     = (home + distance) & m_bucket_mask;
@@ -150,6 +152,7 @@ public:
 	}
 
 	bool Erase(const KeyWordArray& words, uint32_t profile) {
+		if (m_buckets.empty()) return false;
 		const auto home = KeyHash(words, profile);
 		for (uint32_t distance = 0; distance < MaxDistance; ++distance) {
 			const auto  at     = (home + distance) & m_bucket_mask;
@@ -165,6 +168,7 @@ public:
 
 	template <typename Keep, typename Lost>
 	void Rebuild(Keep&& keep, Lost&& lost) {
+		if (m_buckets.empty()) return;
 		std::vector<Bucket> kept;
 		kept.reserve(m_size);
 		for (const auto& bucket: m_buckets) {
@@ -181,11 +185,12 @@ public:
 
 	template <typename Fn>
 	void TakeDirty(Fn&& fn) {
+		EnsureStorage();
 		if (m_all) {
 			for (const auto at: m_dirty) m_marked[at] = 0u;
 			m_dirty.clear();
 			m_all = false;
-			fn(uint32_t {0}, static_cast<uint32_t>(m_buckets.size()));
+			fn(uint32_t {0}, m_bucket_count);
 			return;
 		}
 		std::ranges::sort(m_dirty);
@@ -200,13 +205,23 @@ public:
 	}
 
 	[[nodiscard]] bool                    Dirty() const noexcept { return m_all || !m_dirty.empty(); }
+	[[nodiscard]] bool                    Allocated() const noexcept { return !m_buckets.empty(); }
 	[[nodiscard]] size_t                  Size() const noexcept { return m_size; }
 	[[nodiscard]] size_t                  Negative() const noexcept { return m_negative; }
-	[[nodiscard]] uint32_t                BucketCountValue() const noexcept { return static_cast<uint32_t>(m_buckets.size()); }
+	[[nodiscard]] uint32_t                BucketCountValue() const noexcept { return m_bucket_count; }
 	[[nodiscard]] uint32_t                BucketMaskValue() const noexcept { return m_bucket_mask; }
-	[[nodiscard]] std::span<const Bucket> Buckets() const noexcept { return m_buckets; }
+	[[nodiscard]] std::span<const Bucket> Buckets() const {
+		EnsureStorage();
+		return m_buckets;
+	}
 
 private:
+	void EnsureStorage() const {
+		if (!m_buckets.empty()) return;
+		m_buckets.resize(m_bucket_count);
+		m_marked.assign(m_bucket_count, uint8_t {0});
+	}
+
 	void Mark(uint32_t at) {
 		if (m_marked[at] != 0u) return;
 		m_marked[at] = 1u;
@@ -229,13 +244,14 @@ private:
 		Mark(hole);
 	}
 
-	std::vector<Bucket>   m_buckets;
-	std::vector<uint8_t>  m_marked;
-	std::vector<uint32_t> m_dirty;
-	uint32_t              m_bucket_mask = BucketMask;
-	size_t                m_size        = 0;
-	size_t                m_negative    = 0;
-	bool                  m_all         = true;
+	mutable std::vector<Bucket>  m_buckets;
+	mutable std::vector<uint8_t> m_marked;
+	std::vector<uint32_t>        m_dirty;
+	uint32_t                     m_bucket_count = BucketCount;
+	uint32_t                     m_bucket_mask  = BucketMask;
+	size_t                       m_size         = 0;
+	size_t                       m_negative     = 0;
+	bool                         m_all          = true;
 };
 
 struct Lookup {
