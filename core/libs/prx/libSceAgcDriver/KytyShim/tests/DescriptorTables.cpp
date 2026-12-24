@@ -127,6 +127,23 @@ struct ImageHeapTestAccess {
 	}
 	static size_t ViewBytes() { return sizeof(ImageHeap::View); }
 
+	static size_t TableListSlotsTracked(const ImageHeap& heap) { return heap.m_table_list_slots; }
+
+	static size_t TableListSlotsActual(const ImageHeap& heap) {
+		size_t total = 0;
+		for (const auto& [_, list]: heap.m_lists) {
+			if (list.shape != nullptr && heap.m_table_profiles[list.shape->profile]) {
+				total += list.slots.capacity();
+			}
+		}
+		return total;
+	}
+
+	static size_t ListOrder(const ImageHeap& heap, const void* owner) {
+		const auto found = heap.m_lists.find({owner, 0u});
+		return found != heap.m_lists.end() ? found->second.order : 0u;
+	}
+
 	static void MarkStaleAndRepoint(ImageHeap& heap, uint32_t slot) {
 		heap.Mark(slot, ImageHeap::State::Stale);
 		heap.Repoint();
@@ -649,8 +666,13 @@ void CheckHeapListEviction(GraphicContext& graphics, uint64_t address) {
 	}
 	Check(acquire(0, 32u) && result.slot_count == (entries - 1u) * 8u + 9u,
 	      "a full table fits with a nonzero aligned offset");
+	Check(ImageHeapTestAccess::TableListSlotsTracked(heap) == ImageHeapTestAccess::TableListSlotsActual(heap),
+	      "table list slot accounting matches actual capacities after growth");
 	Check(acquire(1, 0u), "growing a table charges only its reserved slots");
 	Check(!acquire(8, 0u), "table list admission cannot evict a list used by this draw");
+	Check(ImageHeapTestAccess::ListOrder(heap, &owners[0]) != 0u &&
+	          ImageHeapTestAccess::ListOrder(heap, &owners[0]) < ImageHeapTestAccess::ListOrder(heap, &owners[1]),
+	      "table lists receive persistent monotonically increasing order");
 	const auto* oldest = ImageHeapTestAccess::ListBuffer(heap, &owners[0]);
 	if (oldest == nullptr) return;
 	const auto empty = graphics.device.createDescriptorSetLayout({});
@@ -679,6 +701,8 @@ void CheckHeapListEviction(GraphicContext& graphics, uint64_t address) {
 	}
 	Check(acquire(8, 0u) && ImageHeapTestAccess::ListBuffer(heap, &owners[0]) == nullptr,
 	      "table list admission reclaims the inactive list");
+	Check(ImageHeapTestAccess::TableListSlotsTracked(heap) == ImageHeapTestAccess::TableListSlotsActual(heap),
+	      "table list slot accounting matches actual capacities after eviction");
 	Check(ImageHeapTestAccess::LiveSlot(heap, texture) == expected,
 	      "eviction preserves the slot shared with the replacement list");
 	Check(acquire(1, 0u) && !acquire(0, 0u), "eviction preserves the newer list and all lists used by this draw");
@@ -893,7 +917,10 @@ void CheckHeapSmallListStreaming(GraphicContext& graphics, uint64_t address) {
 		const auto old_word = ImageHeapTestAccess::ListStreamWord(heap, &owner, 1u);
 		Check(old_word != 0u && old_word != UINT32_MAX,
 		      "small list stream: initial streamed slot word is populated");
+		const auto old_order = ImageHeapTestAccess::ListOrder(heap, &owner);
 		ImageHeapTestAccess::MarkStaleAndRepoint(heap, old_word & ((1u << IR::ImageHeapKindShift) - 1u));
+		Check(old_order != 0u && ImageHeapTestAccess::ListOrder(heap, &owner) == old_order,
+		      "small list stream: repoint preserves persistent list order");
 		heap.Rebind(executor);
 		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
 		Check(ImageHeapTestAccess::ListStreamSliceCount(heap, &owner) == 0u,
