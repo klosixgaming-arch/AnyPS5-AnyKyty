@@ -513,10 +513,25 @@ void TileManager::TrimScratch() {
 		return;
 	}
 	m_scratch_frames = 0;
+	const bool crowded = m_graphics.LocalMemoryCrowded();
 	for (size_t i = 0; i < m_scratch.size(); ++i) {
 		auto& buffer = m_scratch[i];
 		const auto peak = std::exchange(m_scratch_peak[i], 0);
-		if (buffer && buffer->Size() > 64ull * 1024 * 1024 && peak <= buffer->Size() / 2) {
+		if (!buffer) {
+			m_scratch_idle_windows[i] = 0;
+			continue;
+		}
+		if (peak == 0) {
+			++m_scratch_idle_windows[i];
+			if (buffer->Size() > (4ull << 20u) && (crowded || m_scratch_idle_windows[i] >= 2u)) {
+				m_scratch_idle_windows[i] = 0;
+				m_scheduler.DeferHostOperation([old = std::move(buffer)]() mutable { old.reset(); });
+			}
+			continue;
+		}
+		m_scratch_idle_windows[i] = 0;
+		if ((buffer->Size() > (64ull << 20u) && peak <= buffer->Size() / 2) ||
+		    (buffer->Size() > (16ull << 20u) && peak <= buffer->Size() / 4)) {
 			m_scheduler.DeferHostOperation([old = std::move(buffer)]() mutable { old.reset(); });
 		}
 	}
