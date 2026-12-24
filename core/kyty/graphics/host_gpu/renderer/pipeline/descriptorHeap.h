@@ -48,11 +48,22 @@ private:
 	friend struct RuntimeTablePoolsTestAccess;
 
 	static constexpr uint32_t DescriptorSetBatch = 32;
+	static constexpr size_t   HotBatchSlots      = 16;
 
 	struct Batch {
 		std::array<vk::DescriptorSet, DescriptorSetBatch> sets {};
 		uint32_t                                          size = 0;
 	};
+
+	struct HotBatchSlot {
+		vk::DescriptorSetLayout layout = nullptr;
+		Batch*                  batch  = nullptr;
+	};
+
+	static size_t HotBatchIndex(vk::DescriptorSetLayout layout) noexcept {
+		const auto raw = reinterpret_cast<uintptr_t>(static_cast<VkDescriptorSetLayout>(layout));
+		return ((raw >> 4u) ^ (raw >> 11u)) & (HotBatchSlots - 1u);
+	}
 
 	struct Pool {
 		vk::DescriptorPool                  pool = nullptr;
@@ -70,7 +81,10 @@ private:
 		uint32_t           sampled_images = 0;
 	};
 
-	[[nodiscard]] bool Allocate(vk::DescriptorSetLayout layout, Batch& batch);
+	[[nodiscard]] Batch& LookupBatch(vk::DescriptorSetLayout layout);
+	void ResetBatches();
+	[[nodiscard]] bool Allocate(vk::DescriptorSetLayout layout,
+	                            std::span<const vk::DescriptorPoolSize> needs, Batch& batch);
 	[[nodiscard]] vk::DescriptorSet AllocateOneShot(vk::DescriptorSetLayout layout, vk::Result previous_result);
 	[[nodiscard]] vk::DescriptorSet AllocateOneShot(vk::DescriptorSetLayout layout,
 	                                               std::span<const vk::DescriptorPoolSize> sizes,
@@ -105,6 +119,7 @@ private:
 	uint64_t                                           m_trims = 0;
 	std::unordered_map<vk::DescriptorSet, vk::DescriptorPool> m_persistent_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Batch> m_sets;
+	std::array<HotBatchSlot, HotBatchSlots>            m_hot_batches {};
 	std::unordered_map<vk::DescriptorSetLayout, std::vector<vk::DescriptorPoolSize>> m_layout_sizes;
 	TablePool                                          m_table_pool;
 	uint32_t                                           m_table_free      = 0;

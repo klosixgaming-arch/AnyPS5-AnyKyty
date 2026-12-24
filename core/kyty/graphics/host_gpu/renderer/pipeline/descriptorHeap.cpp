@@ -10,6 +10,8 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -35,8 +37,24 @@ constexpr uint32_t TablePoolSets                = 256;
 constexpr uint32_t MinRuntimeTableImages        = 4096;
 
 std::mutex                                                                       g_layout_mutex;
+std::atomic<uint64_t>                                                            g_layout_generation {1};
 std::unordered_map<vk::DescriptorSetLayout, std::vector<vk::DescriptorPoolSize>> g_layout_sizes;
 std::unordered_map<vk::DescriptorSetLayout, uint64_t>                            g_layout_signatures;
+
+struct LayoutSignatureSlot {
+	vk::DescriptorSetLayout layout    = nullptr;
+	uint64_t                signature = 0;
+};
+
+struct LayoutSignatureCache {
+	uint64_t                            generation = 0;
+	std::array<LayoutSignatureSlot, 16> slots {};
+};
+
+size_t LayoutSignatureIndex(vk::DescriptorSetLayout layout) noexcept {
+	const auto raw = reinterpret_cast<uintptr_t>(static_cast<VkDescriptorSetLayout>(layout));
+	return ((raw >> 4u) ^ (raw >> 11u)) & 15u;
+}
 
 vk::DescriptorPoolSize* FindSize(std::vector<vk::DescriptorPoolSize>& sizes,
                                  vk::DescriptorType                   type) {
@@ -115,6 +133,7 @@ void DescriptorHeap::RegisterLayout(vk::DescriptorSetLayout                     
 	std::lock_guard lock(g_layout_mutex);
 	g_layout_sizes[layout]      = std::move(sizes);
 	g_layout_signatures[layout] = signature | 1u;
+	g_layout_generation.fetch_add(1u, std::memory_order_release);
 }
 
 void DescriptorHeap::UnregisterLayout(vk::DescriptorSetLayout layout) {
@@ -124,12 +143,37 @@ void DescriptorHeap::UnregisterLayout(vk::DescriptorSetLayout layout) {
 	std::lock_guard lock(g_layout_mutex);
 	g_layout_sizes.erase(layout);
 	g_layout_signatures.erase(layout);
+	g_layout_generation.fetch_add(1u, std::memory_order_release);
 }
 
 uint64_t DescriptorHeap::LayoutSignature(vk::DescriptorSetLayout layout) {
-	std::lock_guard lock(g_layout_mutex);
-	const auto      found = g_layout_signatures.find(layout);
-	return found != g_layout_signatures.end() ? found->second : 0u;
+	if (!layout) {
+		return 0u;
+	}
+	thread_local LayoutSignatureCache cache;
+	const uint64_t generation = g_layout_generation.load(std::memory_order_acquire);
+	if (cache.generation != generation) {
+		cache.slots      = {};
+		cache.generation = generation;
+	}
+	const size_t index = LayoutSignatureIndex(layout);
+	if (cache.slots[index].layout == layout) [[likely]] {
+		return cache.slots[index].signature;
+	}
+	uint64_t signature = 0u;
+	uint64_t after_gen = generation;
+	{
+		std::lock_guard lock(g_layout_mutex);
+		const auto      found = g_layout_signatures.find(layout);
+		signature             = found != g_layout_signatures.end() ? found->second : 0u;
+		after_gen             = g_layout_generation.load(std::memory_order_acquire);
+	}
+	if (cache.generation != after_gen) {
+		cache.slots      = {};
+		cache.generation = after_gen;
+	}
+	cache.slots[index] = {layout, signature};
+	return signature;
 }
 
 DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)
@@ -355,10 +399,32 @@ DescriptorHeap::~DescriptorHeap() {
 	for (const auto& entry: m_one_shot_pools) MemoryTelemetry::Destroy(m_graphics.device, entry.first.pool);
 }
 
+DescriptorHeap::Batch& DescriptorHeap::LookupBatch(vk::DescriptorSetLayout layout) {
+	auto& slot = m_hot_batches[HotBatchIndex(layout)];
+	if (slot.layout == layout) [[likely]] {
+		return *slot.batch;
+	}
+	auto& batch = m_sets[layout];
+	slot        = {layout, &batch};
+	return batch;
+}
+
+void DescriptorHeap::ResetBatches() {
+	if (m_sets.size() > 1024u) {
+		m_hot_batches = {};
+		m_sets.clear();
+		return;
+	}
+	for (auto& [key, batch]: m_sets) {
+		(void)key;
+		batch.size = 0;
+	}
+}
+
 vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	KYTY_PROFILER_FUNCTION();
-	auto& batch = m_sets[layout];
-	if (batch.size != 0) {
+	auto& batch = LookupBatch(layout);
+	if (batch.size != 0) [[likely]] {
 		return batch.sets[--batch.size];
 	}
 	const auto& needs   = LayoutSizes(layout);
@@ -383,7 +449,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 		}
 	}
 
-	if (Allocate(layout, batch)) {
+	if (Allocate(layout, needs, batch)) {
 		return batch.sets[--batch.size];
 	}
 
@@ -409,18 +475,18 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 		CreateDescriptorPool(LargePoolSizes(needs));
 	}
 
-	m_sets.clear();
-	auto& fresh_batch = m_sets[layout];
-	if (Allocate(layout, fresh_batch)) {
+	ResetBatches();
+	auto& fresh_batch = LookupBatch(layout);
+	if (Allocate(layout, needs, fresh_batch)) {
 		return fresh_batch.sets[--fresh_batch.size];
 	}
 
 	const auto sizes = LargePoolSizes(needs);
 	RetireCurrentPool();
 	CreateDescriptorPool(sizes);
-	m_sets.clear();
-	auto& large_batch = m_sets[layout];
-	if (!Allocate(layout, large_batch)) {
+	ResetBatches();
+	auto& large_batch = LookupBatch(layout);
+	if (!Allocate(layout, needs, large_batch)) {
 		std::string counts;
 		for (const auto& size: sizes) {
 			counts += " " + vk::to_string(size.type) + "=" + std::to_string(size.descriptorCount);
@@ -469,6 +535,10 @@ void DescriptorHeap::ReleasePersistent(vk::DescriptorSet set) {
 void DescriptorHeap::ForgetLayout(vk::DescriptorSetLayout layout) {
 	if (!layout) {
 		return;
+	}
+	auto& slot = m_hot_batches[HotBatchIndex(layout)];
+	if (slot.layout == layout) {
+		slot = {};
 	}
 	m_sets.erase(layout);
 	m_layout_sizes.erase(layout);
@@ -591,11 +661,16 @@ size_t DescriptorHeap::ReclaimOneShotUnderPressure() {
 #endif
 }
 
-bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
-	const auto& needs = LayoutSizes(layout);
-	uint32_t    count = std::min(DescriptorSetBatch, m_free_sets);
-	for (const auto& needed: needs) {
-		const auto* free = FindSize(m_free, needed.type);
+bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout,
+                              std::span<const vk::DescriptorPoolSize> needs, Batch& batch) {
+	uint32_t count = std::min(DescriptorSetBatch, m_free_sets);
+	std::array<vk::DescriptorPoolSize*, 16> free_slots {};
+	for (size_t i = 0; i < needs.size(); ++i) {
+		const auto& needed = needs[i];
+		auto*       free   = FindSize(m_free, needed.type);
+		if (i < free_slots.size()) {
+			free_slots[i] = free;
+		}
 		count =
 		    std::min(count, free == nullptr ? 0 : free->descriptorCount / needed.descriptorCount);
 		if (needed.type == vk::DescriptorType::eSampledImage &&
@@ -627,7 +702,7 @@ bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
 			result = m_graphics.device.allocateDescriptorSets(&allocate, batch.sets.data());
 		}
 		if (DescriptorMemoryPressure(result)) {
-			batch.sets[0] = AllocateOneShot(layout, result);
+			batch.sets[0] = AllocateOneShot(layout, needs, nullptr, result);
 			batch.size = 1;
 			return true;
 		}
@@ -640,8 +715,10 @@ bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
 		return false;
 	}
 	m_free_sets -= count;
-	for (const auto& needed: needs) {
-		FindSize(m_free, needed.type)->descriptorCount -= needed.descriptorCount * count;
+	for (size_t i = 0; i < needs.size(); ++i) {
+		const auto& needed = needs[i];
+		auto*       free   = i < free_slots.size() ? free_slots[i] : FindSize(m_free, needed.type);
+		free->descriptorCount -= needed.descriptorCount * count;
 	}
 	batch.size = count;
 	return true;
