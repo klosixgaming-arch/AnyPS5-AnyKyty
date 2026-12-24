@@ -303,13 +303,8 @@ void RecordBdaPageBit(EmitterState& state, uint32_t page, uint64_t bitmap_offset
 	const auto pointer = FaultElementPointer(state, word);
 	const auto scope   = ConstantU32(state, spv::ScopeDevice);
 	const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
-	if (state.program.info.bvh) {
-		state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), state.builder.AllocateId(),
-		                          pointer, scope, relaxed, bit);
-		return;
-	}
 	const auto value   = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, scope, relaxed);
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
 	const auto missing =
 	    Binary(state, spv::OpIEqual, TypeBool(state),
 	           Binary(state, spv::OpBitwiseAnd, TypeU32(state), value, bit), ConstantU32(state, 0));
@@ -4242,24 +4237,22 @@ uint32_t EmitMirrorDwordAddress(EmitterState& state, uint32_t address, uint32_t 
 	const auto index = Binary(state, spv::OpShiftRightLogical, u32, block, ConstantU32(state, 5));
 	const auto bit = Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 1),
 	                        Binary(state, spv::OpBitwiseAnd, u32, block, ConstantU32(state, 31)));
-	const auto word = [&](uint64_t bitmap) {
-		return FaultElementPointer(state, Binary(state, spv::OpIAdd, u32, ConstantU32(state, bitmap / 4), index));
-	};
-	const auto scope = ConstantU32(state, spv::ScopeDevice);
+	const auto scope   = ConstantU32(state, spv::ScopeDevice);
 	const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
-	const auto use = word(BufferCache::USE_BITMAP_OFFSET);
-	const auto used = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpAtomicLoad, u32, used, use, scope, relaxed);
-	const auto unused = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, used, bit), ConstantU32(state, 0));
-	const auto missed = AndCondition(state, valid, Unary(state, spv::OpLogicalNot, boolean, resident));
-	const auto offset = Binary(state, spv::OpISub, u64, address, LoadMirrorMetadata64(state, 8));
-	const auto inside = Binary(state, spv::OpULessThan, boolean, offset, LoadMirrorMetadata64(state, 16));
+	const auto missed  = AndCondition(state, valid, Unary(state, spv::OpLogicalNot, boolean, resident));
+	const auto offset  = Binary(state, spv::OpISub, u64, address, LoadMirrorMetadata64(state, 8));
+	const auto inside  = Binary(state, spv::OpULessThan, boolean, offset, LoadMirrorMetadata64(state, 16));
 	const auto faulted = AndCondition(state, missed, inside);
-	EmitIfCondition(state, Select(state, boolean, ready, unused, faulted), [&] {
-		const auto bitmap = Select(state, u32, ready, ConstantU32(state, BufferCache::USE_BITMAP_OFFSET / 4),
-		                           ConstantU32(state, BufferCache::FAULT_BITMAP_OFFSET / 4));
-		state.builder.AddFunction(spv::OpAtomicOr, u32, state.builder.AllocateId(),
-		                          FaultElementPointer(state, Binary(state, spv::OpIAdd, u32, bitmap, index)), scope, relaxed, bit);
+	const auto bitmap  = Select(state, u32, ready, ConstantU32(state, BufferCache::USE_BITMAP_OFFSET / 4),
+	                            ConstantU32(state, BufferCache::FAULT_BITMAP_OFFSET / 4));
+	const auto target  = FaultElementPointer(state, Binary(state, spv::OpIAdd, u32, bitmap, index));
+	const auto seen    = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, u32, seen, target);
+	const auto missing =
+	    Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, seen, bit), ConstantU32(state, 0));
+	const auto should_mark = Select(state, boolean, ready, missing, AndCondition(state, faulted, missing));
+	EmitIfCondition(state, should_mark, [&] {
+		state.builder.AddFunction(spv::OpAtomicOr, u32, state.builder.AllocateId(), target, scope, relaxed, bit);
 	});
 	const auto guest_page = EmitValueOrDefaultIfCondition(state, faulted, u64, zero, [&] {
 		const auto guest = EmitGuestPageAddress(state, offset);
@@ -4319,10 +4312,17 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 	const auto word = [&](uint64_t bitmap) {
 		return FaultElementPointer(state, Binary(state, spv::OpIAdd, u32, ConstantU32(state, bitmap / 4), index));
 	};
-	const auto mark = [&](uint32_t pointer) {
+	const auto mark_unchecked = [&](uint32_t pointer) {
 		state.builder.AddFunction(spv::OpAtomicOr, u32, state.builder.AllocateId(), pointer,
 		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
 		                          bit);
+	};
+	const auto mark = [&](uint32_t pointer) {
+		const auto seen = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, seen, pointer);
+		const auto missing = Binary(state, spv::OpIEqual, boolean,
+		                            Binary(state, spv::OpBitwiseAnd, u32, seen, bit), ConstantU32(state, 0));
+		EmitIfCondition(state, missing, [&] { mark_unchecked(pointer); });
 	};
 	const auto first_ready = AndCondition(state, inside, resident(entry, block));
 	auto ready = first_ready;
@@ -4352,10 +4352,9 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 	}
 	const auto use = word(BufferCache::USE_BITMAP_OFFSET);
 	const auto used = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpAtomicLoad, u32, used, use, ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+	state.builder.AddFunction(spv::OpLoad, u32, used, use);
 	const auto unused = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, used, bit), ConstantU32(state, 0));
-	EmitIfCondition(state, AndCondition(state, ready, unused), [&] { mark(use); });
+	EmitIfCondition(state, AndCondition(state, ready, unused), [&] { mark_unchecked(use); });
 	const auto missed = AndCondition(state, inside, Unary(state, spv::OpLogicalNot, boolean, has_resident));
 	const auto guest_page = EmitValueOrDefaultIfCondition(state, missed, u64, ConstantU64(state, 0), [&] {
 		mark(word(BufferCache::FAULT_BITMAP_OFFSET));

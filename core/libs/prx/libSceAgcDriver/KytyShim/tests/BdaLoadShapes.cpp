@@ -220,6 +220,7 @@ void CheckBdaLoad(const Function& function, const std::string& program) {
 		Check(choosed, what + " marks only when a ready block is not yet used or a missing block lies in the mirror");
 	}
 	Check(marks == 1u, what + " marks use and fault bits with one atomic (" + std::to_string(marks) + ")");
+	Check(function.ops.count(227u) == 0u, what + " uses plain OpLoad instead of OpAtomicLoad for bitmap checks");
 }
 
 void CheckConversion(const Function& function, const std::string& program) {
