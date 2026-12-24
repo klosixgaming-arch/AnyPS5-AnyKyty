@@ -849,10 +849,13 @@ void GuestGpu::ResolveThread() {
 		}
 		KYTY_FRAME_STAGE(Resolve);
 		if (operation->kind == GpuOperationKind::Callback) {
-			PipelineCache::NoteAheadGuestWrite(operation->sequence, operation->guest_write);
-		} else {
-			PipelineCache::RetireAheadGuestWrites(m_executed.Load());
+			if (operation->guest_write.bytes != 0) {
+				PipelineCache::NoteAheadGuestWrite(operation->sequence, operation->guest_write);
+			}
+			m_resolved.Push(std::move(*operation));
+			continue;
 		}
+		PipelineCache::RetireAheadGuestWrites(m_executed.Load());
 		uint32_t table_hint = 0;
 		if (operation->kind == GpuOperationKind::DrawIndex || operation->kind == GpuOperationKind::DrawIndirect) {
 			table_hint = executor.TableHint(*operation->state.shaders);
@@ -881,7 +884,7 @@ void GuestGpu::ResolveThread() {
 		}
 		const bool resolve_dispatch = operation->kind == GpuOperationKind::DispatchDirect ||
 		                              operation->kind == GpuOperationKind::DispatchIndirect;
-		const auto resolve_begin    = operation->kind != GpuOperationKind::Callback ? Common::SteadyNs() : 0;
+		const auto resolve_begin    = Common::SteadyNs();
 		if ((operation->kind == GpuOperationKind::DrawIndex ||
 		     operation->kind == GpuOperationKind::DrawIndirect) &&
 		    table_hint == 1u) {
@@ -920,14 +923,12 @@ void GuestGpu::ResolveThread() {
 				    operation->processor->IsAsyncComputeQueue());
 			}
 		}
-		if (operation->kind != GpuOperationKind::Callback) {
-			if (operation->resolved != nullptr) {
-				operation->ahead_note = RenderExecutor::AheadNote::Prepared;
-			}
-			RenderExecutor::NoteAhead(resolve_dispatch, operation->ahead_note, Common::SteadyNs() - resolve_begin);
-			const auto* next = m_operations.TryPeek();
-			operation->stream_in_place = next != nullptr && !IsDrawOperation(next->kind);
+		if (operation->resolved != nullptr) {
+			operation->ahead_note = RenderExecutor::AheadNote::Prepared;
 		}
+		RenderExecutor::NoteAhead(resolve_dispatch, operation->ahead_note, Common::SteadyNs() - resolve_begin);
+		const auto* next = m_operations.TryPeek();
+		operation->stream_in_place = next != nullptr && !IsDrawOperation(next->kind);
 		m_resolved.Push(std::move(*operation));
 	}
 	m_resolved.Stop();
@@ -1459,6 +1460,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	    operation.callback_mode == CallbackMode::LabelDeferred) {
 		StallSnapshot::NoteOperation(GetScheduler().CurrentTick(), OperationName(operation.kind),
 		                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
+		if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 		if (GetScheduler().NeedsBegin()) BindState(operation.state);
 		m_renderer.NoteOperation(operation.submit_id, operation.after_wait);
 		auto& executor = m_renderer.GetRenderExecutor();
@@ -1641,9 +1643,11 @@ void CommandProcessor::BufferFlush(bool force) {
 		    m_pipeline->ShouldCoalesceFlush(GetScheduler().CurrentTick())) {
 			return;
 		}
+		m_renderer.GetBufferCache().PaceGuestMirror();
+		PrepareFullCallback();
 		KYTY_FRAME_STAGE(GuestFlush);
 		GetScheduler().Flush();
-	}, {}, GuestMemoryEffects::Tracked);
+	}, {}, GuestMemoryEffects::Tracked, CallbackMode::LabelDeferred);
 	if (m_pipeline != nullptr) {
 		m_pipeline->NoteFlushEmitted(sequence);
 	}
@@ -2333,20 +2337,28 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 	const auto dependency = m_label_dependency_tick;
 	const auto sequence = m_pipeline->NextSequence();
 	m_label_write_sequence = sequence;
-	EmitCallback([this, address, bytes, immediate = write.immediate, owned = write.owned,
-	              publication = write.publication, dependency, sequence, source] {
+	using RunDeferredFn = void (*)(CommandProcessor*, uint64_t, uint32_t, std::array<uint32_t, 2>,
+	                               const std::shared_ptr<const std::vector<uint32_t>>&,
+	                               const std::shared_ptr<std::atomic_bool>&, uint64_t, uint64_t,
+	                               GpuWriteSource);
+	static const RunDeferredFn run_deferred =
+	    [](CommandProcessor* self, uint64_t address, uint32_t bytes,
+	       std::array<uint32_t, 2> immediate,
+	       const std::shared_ptr<const std::vector<uint32_t>>& owned,
+	       const std::shared_ptr<std::atomic_bool>& publication,
+	       uint64_t dependency, uint64_t sequence, GpuWriteSource source) {
 		const auto* data = owned ? owned->data() : immediate.data();
-		auto& scheduler = GetScheduler();
-		auto& buffers = m_renderer.GetBufferCache();
-		auto& textures = m_renderer.GetTextureCache();
+		auto& scheduler = self->GetScheduler();
+		auto& buffers = self->m_renderer.GetBufferCache();
+		auto& textures = self->m_renderer.GetTextureCache();
 		auto* dst = reinterpret_cast<uint32_t*>(address);
 		const bool dma = source == GpuWriteSource::DmaData;
 		uint64_t tick = 0;
 		const bool has_wait_image = HasWaitImage(textures, address, bytes);
 		const bool overlaps_meta  = dma && textures.OverlapsSurfaceMeta(address, bytes);
 		if (buffers.HasGpuDirtyBytes(address, bytes) || has_wait_image || overlaps_meta) {
-			PrepareFullCallback();
-			const auto required = std::max(dependency, m_label_write_tick.load(std::memory_order_relaxed));
+			self->PrepareFullCallback();
+			const auto required = std::max(dependency, self->m_label_write_tick.load(std::memory_order_relaxed));
 			bool gpu_written = false;
 			if (!has_wait_image) {
 #if defined(ANYPS5_KYTY)
@@ -2364,11 +2376,11 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 						g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 						using Producer = CommandScheduler::LabelProducer;
 						scheduler.DeferLabelWrite(
-						    [this, token, publication] {
-							    m_renderer.GetBufferCache().CompleteGpuLabel(token);
+						    [self, token, publication] {
+							    self->m_renderer.GetBufferCache().CompleteGpuLabel(token);
 							    g_deferred_labels.fetch_sub(1, std::memory_order_release);
 							    publication->store(true, std::memory_order_release);
-							    m_pipeline->NotifyLabelProgress();
+							    self->m_pipeline->NotifyLabelProgress();
 						    },
 						    address, bytes, value, dma ? Producer::DmaData : Producer::WriteData, true);
 						tick        = std::max(required, scheduler.CurrentTick());
@@ -2383,7 +2395,7 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 							ready = buffers.PrepareGpuOrderedWrite(address, bytes);
 						}
 						if (ready) {
-							ExecuteDmaData(false, address, 2, false, immediate[0], bytes, true);
+							self->ExecuteDmaData(false, address, 2, false, immediate[0], bytes, true);
 							publication->store(true, std::memory_order_release);
 							tick        = std::max(required, scheduler.CurrentTick());
 							gpu_written = true;
@@ -2411,9 +2423,9 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 					scheduler.WaitPriorityOperations(required);
 				}
 				if (dma) {
-					ExecuteDmaData(false, address, 2, false, immediate[0], bytes);
+					self->ExecuteDmaData(false, address, 2, false, immediate[0], bytes);
 				} else {
-					ExecuteWriteData(dst, data, bytes / sizeof(uint32_t), false);
+					self->ExecuteWriteData(dst, data, bytes / sizeof(uint32_t), false);
 				}
 				publication->store(true, std::memory_order_release);
 			}
@@ -2424,32 +2436,45 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 			const auto producer = dma ? Producer::DmaData : Producer::WriteData;
 			const auto words    = std::span(data, bytes / sizeof(uint32_t));
 			if (owned) {
-				scheduler.DeferLabelWrite([this, dst, bytes, owned, publication] {
+				scheduler.DeferLabelWrite([self, dst, bytes, owned, publication] {
 					if (!CommandScheduler::CurrentOperationSuperseded()) {
-						m_renderer.WriteFromCompletion(dst, owned->data(), bytes);
+						self->m_renderer.WriteFromCompletion(dst, owned->data(), bytes);
 					}
 					publication->store(true, std::memory_order_release);
 					g_deferred_labels.fetch_sub(1, std::memory_order_release);
-					m_pipeline->NotifyLabelProgress();
+					self->m_pipeline->NotifyLabelProgress();
 				}, address, words, producer, true);
 			} else {
-				scheduler.DeferLabelWrite([this, dst, bytes, immediate, publication] {
+				scheduler.DeferLabelWrite([self, dst, bytes, immediate, publication] {
 					if (!CommandScheduler::CurrentOperationSuperseded()) {
-						m_renderer.WriteFromCompletion(dst, immediate.data(), bytes);
+						self->m_renderer.WriteFromCompletion(dst, immediate.data(), bytes);
 					}
 					publication->store(true, std::memory_order_release);
 					g_deferred_labels.fetch_sub(1, std::memory_order_release);
-					m_pipeline->NotifyLabelProgress();
+					self->m_pipeline->NotifyLabelProgress();
 				}, address, words, producer, true);
 			}
 			if (dma && (immediate[0] & 0xfu) == 0) textures.DropPendingMetaClears(address, bytes);
 			buffers.NoteWaitLabel(address, bytes, tick);
 			Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelDeferredWrite);
 		}
-		m_label_write_tick.store(tick, std::memory_order_relaxed);
-		m_label_write_recorded.store(sequence, std::memory_order_release);
-		m_pipeline->NotifyLabelProgress();
-	}, write, GuestMemoryEffects::Tracked, CallbackMode::LabelDeferred);
+		self->m_label_write_tick.store(tick, std::memory_order_relaxed);
+		self->m_label_write_recorded.store(sequence, std::memory_order_release);
+		self->m_pipeline->NotifyLabelProgress();
+	};
+	if (!write.owned) {
+		auto cb = [this, address, immediate = write.immediate, publication = write.publication,
+		           dependency, sequence, bytes, source] {
+			run_deferred(this, address, bytes, immediate, {}, publication, dependency, sequence, source);
+		};
+		static_assert(sizeof(cb) <= 64);
+		EmitCallback(std::move(cb), write, GuestMemoryEffects::Tracked, CallbackMode::LabelDeferred);
+	} else {
+		EmitCallback([this, address, bytes, immediate = write.immediate, owned = write.owned,
+		              publication = write.publication, dependency, sequence, source] {
+			run_deferred(this, address, bytes, immediate, owned, publication, dependency, sequence, source);
+		}, write, GuestMemoryEffects::Tracked, CallbackMode::LabelDeferred);
+	}
 	NoteGuestWrite(sequence, address, bytes, write.Words().data(), write.publication, source, write.owned);
 	return true;
 }
@@ -4828,9 +4853,11 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		write.bytes = (static_cast<uint32_t>(data) >> 16u) * sizeof(uint32_t);
 	}
 	const auto cb_mode  = (data_sel == 1 || data_sel == 2) ? CallbackMode::LabelDeferred : CallbackMode::Full;
-	const auto sequence = EmitCallback([=, this] {
+	auto       cb       = [this, address, data, publication, data_sel, interrupt_context_id, interrupt] {
 		ExecuteReleaseMem(data_sel, interrupt, address, data, interrupt_context_id, publication);
-	}, write, GuestMemoryEffects::Tracked, cb_mode);
+	};
+	static_assert(sizeof(cb) <= 64);
+	const auto sequence = EmitCallback(std::move(cb), write, GuestMemoryEffects::Tracked, cb_mode);
 	switch (data_sel) {
 		case 1: {
 			const auto value = static_cast<uint32_t>(data);
