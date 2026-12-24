@@ -65,6 +65,11 @@ struct MaterializationThreadState {
 	bool                                           generic_sampler_failure  = false;
 	std::string                                    generic_graphics_refusal;
 	std::vector<uint32_t>                          table_heap_words;
+	std::vector<uint32_t>                          heap_words;
+	std::vector<uint8_t>                           banked;
+	std::vector<uint32_t>                          table_mappings;
+	std::vector<uint32_t>                          deferred_tables;
+	std::vector<uint32_t>                          deferred_heaps;
 	ServeRefusal                                   serve_refusal {};
 	bool                                           serve_rebound = false;
 };
@@ -79,11 +84,57 @@ MaterializationThreadState& MaterializationTls() {
 }
 
 struct FixedHeap {
-	std::vector<uint32_t>                      kinds;
-	std::vector<ResourceSpecialization::Image> views;
-	uint32_t                                   offset  = UINT32_MAX;
-	bool*                                      written = nullptr;
-	const ImageResource*                       root    = nullptr;
+	static constexpr size_t InlineKinds = 6;
+	static constexpr size_t InlineViews = 7;
+
+	std::array<uint32_t, InlineKinds>                      inline_kinds {};
+	uint8_t                                                inline_kind_count = 0;
+	std::vector<uint32_t>                                  extra_kinds;
+	std::array<ResourceSpecialization::Image, InlineViews> inline_views {};
+	uint8_t                                                inline_view_count = 0;
+	std::vector<ResourceSpecialization::Image>             extra_views;
+	uint32_t                                               offset  = UINT32_MAX;
+	bool*                                                  written = nullptr;
+	const ImageResource*                                   root    = nullptr;
+
+	void AddKind(uint32_t kind) {
+		if (!extra_kinds.empty()) {
+			extra_kinds.push_back(kind);
+		} else if (inline_kind_count < InlineKinds) {
+			inline_kinds[inline_kind_count++] = kind;
+		} else {
+			extra_kinds.assign(inline_kinds.begin(), inline_kinds.end());
+			extra_kinds.push_back(kind);
+		}
+	}
+	void SetKinds(std::span<const uint32_t> kinds) {
+		extra_kinds.clear();
+		if (kinds.size() <= InlineKinds) {
+			inline_kind_count = static_cast<uint8_t>(kinds.size());
+			std::copy_n(kinds.data(), kinds.size(), inline_kinds.data());
+		} else {
+			inline_kind_count = 0;
+			extra_kinds.assign(kinds.begin(), kinds.end());
+		}
+	}
+	void AddView(const ResourceSpecialization::Image& view) {
+		if (!extra_views.empty()) {
+			extra_views.push_back(view);
+		} else if (inline_view_count < InlineViews) {
+			inline_views[inline_view_count++] = view;
+		} else {
+			extra_views.assign(inline_views.begin(), inline_views.end());
+			extra_views.push_back(view);
+		}
+	}
+	[[nodiscard]] std::span<const uint32_t> Kinds() const noexcept {
+		return extra_kinds.empty() ? std::span<const uint32_t>(inline_kinds.data(), inline_kind_count)
+		                           : std::span<const uint32_t>(extra_kinds);
+	}
+	[[nodiscard]] std::span<const ResourceSpecialization::Image> Views() const noexcept {
+		return extra_views.empty() ? std::span<const ResourceSpecialization::Image>(inline_views.data(), inline_view_count)
+		                           : std::span<const ResourceSpecialization::Image>(extra_views);
+	}
 };
 
 uint32_t FixedHeapKind(const ResourceSpecialization::Image& view) {
@@ -93,11 +144,11 @@ uint32_t FixedHeapKind(const ResourceSpecialization::Image& view) {
 FixedHeap GenericHeapViews(std::span<const ResourceSpecialization::Image> views, uint32_t resource) {
 	FixedHeap fixed;
 	if (resource >= views.size() || !views[resource].heap || views[resource].indirect_root != resource) return fixed;
-	fixed.views.push_back(views[resource]);
+	fixed.AddView(views[resource]);
 	for (size_t i = 0; i < views.size(); ++i) {
 		if (i == resource || views[i].indirect_root != resource) continue;
-		fixed.views.push_back(views[i]);
-		fixed.kinds.push_back(FixedHeapKind(views[i]));
+		fixed.AddView(views[i]);
+		fixed.AddKind(FixedHeapKind(views[i]));
 	}
 	return fixed;
 }
@@ -125,13 +176,14 @@ void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorVal
 		if (fixed.written != nullptr) *fixed.written = true;
 		return;
 	}
-	auto root                    = fixed.views.front();
+	const auto fixed_views = fixed.Views();
+	auto       root        = fixed_views.front();
 	root.indirect_mapping_offset = static_cast<uint32_t>(flattened.size());
 	specializations[resource]    = root;
 	MarkFixedImage(resource);
 	WriteHeapWords(flattened, root.indirect_mapping_offset, view);
-	for (size_t child = 1; child < fixed.views.size(); ++child) {
-		auto spec                    = fixed.views[child];
+	for (size_t child = 1; child < fixed_views.size(); ++child) {
+		auto spec                    = fixed_views[child];
 		spec.indirect_mapping_offset = root.indirect_mapping_offset;
 		descriptors.push_back({.dword_count = 8u});
 		MarkFixedImage(specializations.size());
@@ -1160,7 +1212,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
 				ImageHeapView view;
-				const auto fixed_kinds = fixed_heap != nullptr ? std::span<const uint32_t>(fixed_heap->kinds)
+				const auto fixed_kinds = fixed_heap != nullptr ? fixed_heap->Kinds()
 				                                               : std::span<const uint32_t> {};
 				const bool can_heap = image_heap && !avoid_heap && runtime.image_heap != nullptr &&
 				                      image.resource_class == ImageResourceClass::Sampled &&
@@ -3209,15 +3261,33 @@ static bool GenericHeapSource(const ResourcePlan& plan, uint32_t index, bool sel
 	return used;
 }
 
-std::vector<uint32_t> GenericHeapKinds(const ImageResource& image) {
-	std::vector<uint32_t> kinds;
-	const uint32_t        faces = image.dimension == Decoder::ImageDimension::Dim2DArray ? 2u : 1u;
-	for (const auto numeric: {Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint,
-	                          Prospero::TextureNumericClass::Sint}) {
-		if (image.depth_compare && numeric != Prospero::TextureNumericClass::Float) continue;
-		for (uint32_t face = 0; face < faces; ++face) kinds.push_back(1u + static_cast<uint32_t>(numeric) * 2u + face);
+static std::span<const uint32_t> GenericHeapKindsSpan(const ImageResource& image) noexcept {
+	static constexpr std::array<uint32_t, 1> DepthSingle {
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u};
+	static constexpr std::array<uint32_t, 2> DepthArray {
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u,
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u + 1u};
+	static constexpr std::array<uint32_t, 3> PlainSingle {
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u,
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Uint) * 2u,
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Sint) * 2u};
+	static constexpr std::array<uint32_t, 6> PlainArray {
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u,
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u + 1u,
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Uint) * 2u,
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Uint) * 2u + 1u,
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Sint) * 2u,
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Sint) * 2u + 1u};
+	const bool is_array = image.dimension == Decoder::ImageDimension::Dim2DArray;
+	if (image.depth_compare) {
+		return is_array ? std::span<const uint32_t>(DepthArray) : std::span<const uint32_t>(DepthSingle);
 	}
-	return kinds;
+	return is_array ? std::span<const uint32_t>(PlainArray) : std::span<const uint32_t>(PlainSingle);
+}
+
+std::vector<uint32_t> GenericHeapKinds(const ImageResource& image) {
+	const auto kinds = GenericHeapKindsSpan(image);
+	return {kinds.begin(), kinds.end()};
 }
 
 bool ComputeHeapImage(const ResourcePlan& plan, uint32_t index) {
@@ -3247,7 +3317,7 @@ template <class Emit>
 static void ComputeHeapForms(const ImageResource& image, uint32_t index, uint32_t offset, Emit&& emit) {
 	const auto root = ComputeHeapRoot(image, index, offset);
 	emit(root);
-	for (const auto kind: GenericHeapKinds(image)) {
+	for (const auto kind: GenericHeapKindsSpan(image)) {
 		auto child          = root;
 		child.numeric_class = static_cast<Prospero::TextureNumericClass>((kind - 1u) / 2u);
 		child.cube          = ((kind - 1u) & 1u) != 0u;
@@ -3297,7 +3367,7 @@ static bool FillComputeHeapImage(const ResourcePlan& program, uint32_t index, ui
 	if (heap == nullptr) return true;
 	auto profile         = image;
 	profile.skip_degamma = SamplerSkipsDegamma(program, snapshot, index);
-	const auto    kinds  = GenericHeapKinds(image);
+	const auto    kinds  = GenericHeapKindsSpan(image);
 	if (!WalkedActive(program, image.source) || !WalkedImageActive(program, ActiveView(program, index))) return null_slots();
 	ImageHeapView view;
 	if (!source.indirect_descriptor) {
@@ -3343,7 +3413,12 @@ static bool FillComputeHeapImage(const ResourcePlan& program, uint32_t index, ui
 	const auto  words     = flat.size();
 	const auto  reads     = snapshot.specialization_reads.size();
 	const auto  keep_root = specialization.images[index];
-	FixedHeap   fixed {.kinds = kinds, .views = {keep_root}, .offset = offset, .written = &written, .root = &profile};
+	FixedHeap fixed;
+	fixed.SetKinds(kinds);
+	fixed.AddView(keep_root);
+	fixed.offset  = offset;
+	fixed.written = &written;
+	fixed.root    = &profile;
 	const bool  bounded   = IsBoundedDescriptorTable(program, indirect);
 	const bool  done      = MaterializeIndirectDescriptor(
         program, image.source, index, 8u, 8u, runtime, snapshot, snapshot.images, specialization.images,
@@ -3371,7 +3446,7 @@ static bool SelectedSource(const ResourcePlan& plan, uint32_t index) {
 	       !plan.descriptor_sources[index].indirect_descriptor->table_array;
 }
 
-static std::vector<uint32_t>         BankKinds(const ImageResource& image);
+static std::span<const uint32_t>     BankKindsSpan(const ImageResource& image) noexcept;
 static ResourceSpecialization::Image BankArm(const ImageResource& image, uint32_t kind);
 static uint32_t                      StorageArm(const ImageResource& image, const DescriptorValue& value, uint32_t& swizzle);
 
@@ -3394,7 +3469,7 @@ static bool GraphicsBankImage(const ResourcePlan& plan, uint32_t index) {
 	    image.dimension == Decoder::ImageDimension::Unknown || image.source >= plan.descriptor_sources.size())
 		return false;
 	const auto& source = plan.descriptor_sources[image.source];
-	return !source.indirect_descriptor && source.dword_count == 8u && BankKinds(image).size() == 2u;
+	return !source.indirect_descriptor && source.dword_count == 8u && BankKindsSpan(image).size() == 2u;
 }
 
 static bool GraphicsAtomicImage(const ResourcePlan& plan, uint32_t index) {
@@ -3463,7 +3538,7 @@ static bool GraphicsHeapViewable(const ResourcePlan& program, uint32_t index, co
 	value.dword_count    = 8u;
 	auto profile         = image;
 	profile.skip_degamma = SamplerSkipsDegamma(program, snapshot, index);
-	const auto kinds     = GenericHeapKinds(image);
+	const auto kinds     = GenericHeapKindsSpan(image);
 	return std::ranges::find(kinds, ComputeHeapKind(ImageHeapResource(profile, 0u), value)) != kinds.end();
 }
 
@@ -3558,7 +3633,7 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 			view.indirect_search_iterations = std::bit_width(GenericSelectedImageKeys);
 			flattened += 1u + GenericSelectedImageKeys * 2u;
 		} else if (GraphicsBankImage(plan, index)) {
-			view                         = BankArm(image, BankKinds(image).front());
+			view                         = BankArm(image, BankKindsSpan(image).front());
 			view.indirect_root           = index;
 			view.indirect_mapping_offset = RuntimeImageBank;
 			continue;
@@ -3573,10 +3648,10 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
 		if (shape.images[i].heap) {
 			const auto& image = plan.info.images[i];
-			const auto  kinds = image.source == table_source
-			                        ? std::vector<uint32_t> {1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u +
-			                                                 (image.cube ? 1u : 0u)}
-			                        : GenericHeapKinds(image);
+			const std::array<uint32_t, 1> table_kind {
+			    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u + (image.cube ? 1u : 0u)};
+			const auto kinds = image.source == table_source ? std::span<const uint32_t>(table_kind)
+			                                                : GenericHeapKindsSpan(image);
 			for (const auto kind: kinds) {
 				auto child          = shape.images[i];
 				child.numeric_class = static_cast<Prospero::TextureNumericClass>((kind - 1u) / 2u);
@@ -3590,7 +3665,7 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 				if (!plan.info.images[i].atomic64) shape.images.push_back(GraphicsNarrowAtomicArm(plan.info.images[i], i));
 				continue;
 			}
-			const auto kinds = BankKinds(plan.info.images[i]);
+			const auto kinds = BankKindsSpan(plan.info.images[i]);
 			for (size_t arm = 1; arm < kinds.size(); ++arm) {
 				auto child                    = BankArm(plan.info.images[i], kinds[arm]);
 				child.indirect_root           = i;
@@ -4270,8 +4345,10 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 	}
 	snapshot.flattened_srt.insert(snapshot.flattened_srt.end(), runtime.call_words.begin(),
 	                              runtime.call_words.end());
-	std::vector<uint32_t> heap_words;
-	std::vector<uint8_t>  banked;
+	auto& heap_words = tls.heap_words;
+	auto& banked     = tls.banked;
+	heap_words.clear();
+	banked.clear();
 	if (!program.info.images.empty()) {
 		heap_words.assign(program.info.images.size(), UINT32_MAX);
 		banked.assign(program.info.images.size(), 0u);
@@ -4441,10 +4518,13 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 	specialization.images.resize(program.info.images.size());
 	auto previous_tables = std::move(snapshot.image_tables);
 	snapshot.image_tables.clear();
-	std::vector<uint32_t> table_mappings;
+	auto& table_mappings = tls.table_mappings;
+	table_mappings.clear();
 #if defined(ANYPS5_KYTY)
-	std::vector<uint32_t> deferred_tables;
-	std::vector<uint32_t> deferred_heaps;
+	auto& deferred_tables = tls.deferred_tables;
+	auto& deferred_heaps  = tls.deferred_heaps;
+	deferred_tables.clear();
+	deferred_heaps.clear();
 #endif
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 		if (heap_words[i] != UINT32_MAX) AddComputeHeapImage(program, i, heap_words[i], snapshot, specialization);
@@ -4512,7 +4592,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				if (fixed.keys != 0u)
 					AppendIdleCandidates(snapshot.flattened_srt, snapshot.images, specialization.images,
 					                     std::span(fixed_layout->images), i, 8u, fixed.keys);
-				if (!fixed_heap.views.empty()) {
+				if (!fixed_heap.Views().empty()) {
 					ImageHeapView idle;
 					if (runtime.image_heap == nullptr || !runtime.image_heap->NullSlots(idle)) return false;
 					AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, i, fixed_heap, idle);
@@ -4522,7 +4602,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			const auto& indirect = *source->indirect_descriptor;
 			if (indirect.table_array) {
 #if defined(ANYPS5_KYTY)
-				if (!fixed_heap.views.empty()) {
+				if (!fixed_heap.Views().empty()) {
 					AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, i, fixed_heap, {});
 					deferred_heaps.push_back(i);
 					continue;
@@ -4551,8 +4631,8 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				             DescriptorImageSwizzle(value) == 0u))
 					        value.dwords.fill(0u);
 				        return true;
-			        }, fixed.keys, fixed.children, fixed_heap.views.empty() ? nullptr : &fixed_heap)) {
-				return fixed.keys != 0u || !fixed_heap.views.empty()
+			        }, fixed.keys, fixed.children, fixed_heap.Views().empty() ? nullptr : &fixed_heap)) {
+				return fixed.keys != 0u || !fixed_heap.Views().empty()
 				           ? false
 				           : resource_failed("image", i, image.source, snapshot.images.size());
 			}
@@ -4933,12 +5013,15 @@ static uint32_t BankKind(const ResourceSpecialization::Image& view) {
 	return BankKind(view.numeric_class, view.cube);
 }
 
-static std::vector<uint32_t> BankKinds(const ImageResource& image) {
-	if (image.resource_class == ImageResourceClass::Storage && image.atomic)
-		return {BankKind(Prospero::TextureNumericClass::Uint, false)};
-	if (image.resource_class == ImageResourceClass::Storage)
-		return {BankKind(Prospero::TextureNumericClass::Float, false), BankKind(Prospero::TextureNumericClass::Uint, false)};
-	return GenericHeapKinds(image);
+static std::span<const uint32_t> BankKindsSpan(const ImageResource& image) noexcept {
+	static constexpr std::array<uint32_t, 1> AtomicStorage {
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Uint) * 2u};
+	static constexpr std::array<uint32_t, 2> PlainStorage {
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u,
+	    1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Uint) * 2u};
+	if (image.resource_class == ImageResourceClass::Storage && image.atomic) return AtomicStorage;
+	if (image.resource_class == ImageResourceClass::Storage) return PlainStorage;
+	return GenericHeapKindsSpan(image);
 }
 
 static bool BankableImage(const ResourcePlan& program, const ResourceSpecialization::Image& view, uint32_t index) {
@@ -4951,7 +5034,7 @@ static bool BankableImage(const ResourcePlan& program, const ResourceSpecializat
 	       !view.heap && view.table_capacity == 0u && !view.fmask &&
 	       view.conversion_format != Prospero::BufferFormat::k11_11_10UNorm && (sampled || storage) && !image.atomic &&
 	       !image.r128 && image.mip_mode == ImageMipMode::None && image.paired_view == ImageResource::NoIndirectImage &&
-	       image.dimension != Decoder::ImageDimension::Unknown && BankKinds(image).size() > 1u;
+	       image.dimension != Decoder::ImageDimension::Unknown && BankKindsSpan(image).size() > 1u;
 }
 
 static ResourceSpecialization::Image BankArm(const ImageResource& image, uint32_t kind) {
@@ -4982,7 +5065,7 @@ static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snap
 		auto first = specialization.images[root];
 		if (!BankableImage(program, first, root)) continue;
 		const auto& image = program.info.images[root];
-		const auto  kinds = BankKinds(image);
+		const auto  kinds = BankKindsSpan(image);
 		const auto  bits  = BankBits(first);
 		const auto  own   = std::ranges::find(kinds, BankKind(first));
 		if (own == kinds.end() || !(BankArm(image, *own) == first)) continue;
@@ -5019,7 +5102,7 @@ bool ComputeBankImage(const ResourcePlan& plan, uint32_t index) {
 
 template <class Emit>
 static void ComputeBankForms(const ImageResource& image, uint32_t index, Emit&& emit) {
-	for (const auto kind: BankKinds(image)) {
+	for (const auto kind: BankKindsSpan(image)) {
 		auto view                    = BankArm(image, kind);
 		view.indirect_root           = index;
 		view.indirect_mapping_offset = RuntimeImageBank;
@@ -5229,8 +5312,8 @@ static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& va
 	    Prospero::IsFmaskTextureFormat(format) || conversion != Prospero::BufferFormat::kInvalid ||
 	    (numeric != Prospero::TextureNumericClass::Float && numeric != Prospero::TextureNumericClass::Uint))
 		return UINT32_MAX;
-	swizzle         = CanonicalStorageSwizzle(DescriptorImageSwizzle(value), format);
-	const auto kinds = BankKinds(image);
+	swizzle          = CanonicalStorageSwizzle(DescriptorImageSwizzle(value), format);
+	const auto kinds = BankKindsSpan(image);
 	const auto arm   = std::ranges::find(kinds, BankKind(numeric, false));
 	return arm == kinds.end() ? UINT32_MAX : static_cast<uint32_t>(arm - kinds.begin());
 }
@@ -5243,7 +5326,7 @@ bool ComputeImageViewable(const ResourcePlan& plan, uint32_t index) {
 	    !WalkedDescriptor(plan, image.source, value) || NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128))
 		return true;
 	uint32_t   swizzle = 0;
-	const auto kinds   = GenericHeapKinds(image);
+	const auto kinds   = GenericHeapKindsSpan(image);
 	const bool viewable = image.resource_class == ImageResourceClass::Storage
 	                          ? StorageArm(image, value, swizzle) != UINT32_MAX
 	                          : std::ranges::find(kinds, ComputeHeapKind(image, value)) != kinds.end();

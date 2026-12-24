@@ -187,10 +187,11 @@ SrtWalkerGuestMemory    g_guest_memory;
 std::atomic_bool        g_guest_memory_set {false};
 thread_local uint64_t   t_walk = 0;
 struct WalkerPageAnswer {
-	uint64_t       walk    = 0;
-	uint64_t       page    = ~uint64_t {0};
-	SrtWalkerPage  kind    = SrtWalkerPage::Direct;
-	const uint8_t* backing = nullptr;
+	uint64_t       walk        = 0;
+	uint64_t       page        = ~uint64_t {0};
+	uint64_t       clean_lines = 0;
+	SrtWalkerPage  kind        = SrtWalkerPage::Direct;
+	const uint8_t* backing     = nullptr;
 };
 struct WalkerThreadScratch {
 	std::array<WalkerPageAnswer, 4> page_answers;
@@ -265,8 +266,25 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 		case SrtWalkerPage::PerLoad: break;
 	}
 #if defined(ANYPS5_KYTY)
-	if (g_guest_memory.read(address, value, t_walker_ahead, answer.backing)) {
-		if (t_walker_around) WalkerScratch().around_loads.push_back(address);
+	const uint64_t line_bit = uint64_t {1} << ((address & (PageSize - 1u)) >> 6u);
+	if (answer.backing != nullptr && (answer.clean_lines & line_bit) != 0u) {
+		std::memcpy(&value, answer.backing + (address - page), sizeof(value));
+		if (t_walker_around) {
+			scratch.around_loads.push_back(address);
+		}
+		return uint64_t {1} << 32u | value;
+	}
+	bool line_clean = false;
+	const bool read_ok = g_guest_memory.read_line != nullptr
+	                         ? g_guest_memory.read_line(address, value, t_walker_ahead, answer.backing, line_clean)
+	                         : g_guest_memory.read(address, value, t_walker_ahead, answer.backing);
+	if (read_ok) {
+		if (line_clean && answer.backing != nullptr) {
+			answer.clean_lines |= line_bit;
+		}
+		if (t_walker_around) {
+			scratch.around_loads.push_back(address);
+		}
 		return uint64_t {1} << 32u | value;
 	}
 	if (t_walker_ahead || t_allow_defer_probe) {

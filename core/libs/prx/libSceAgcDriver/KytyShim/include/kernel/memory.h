@@ -206,6 +206,8 @@ struct AroundBackingPage {
 [[nodiscard]] AroundBackingPage QueryAroundBackingPage(uint64_t vaddr);
 bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size,
                                   const uint8_t* page_backing);
+bool TryReadAroundGpuWritesOnPageLine(uint64_t vaddr, void* data, uint64_t size,
+                                      const uint8_t* page_backing, bool& line_clean);
 [[nodiscard]] const uint8_t* FindAheadAroundBackingPage(uint64_t vaddr);
 bool TryReadAroundGpuWritesAhead(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing);
 struct AheadAroundReads {

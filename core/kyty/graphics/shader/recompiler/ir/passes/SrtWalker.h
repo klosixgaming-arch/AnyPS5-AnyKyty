@@ -157,6 +157,8 @@ enum class SrtWalkerPage : uint8_t { Direct, Backing, PerLoad };
 struct SrtWalkerGuestMemory {
 	SrtWalkerPage (*page)(uint64_t address, bool ahead, const uint8_t*& backing) = nullptr;
 	bool (*read)(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing) = nullptr;
+	bool (*read_line)(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing,
+	                  bool& line_clean) = nullptr;
 };
 void SetSrtWalkerGuestMemory(const SrtWalkerGuestMemory& memory);
 #if defined(ANYPS5_KYTY)

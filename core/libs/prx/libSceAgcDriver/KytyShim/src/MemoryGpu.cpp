@@ -316,11 +316,45 @@ AroundBackingPage QueryAroundBackingPage(uint64_t vaddr) {
 	return {.gpu_owned = true, .backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize))};
 }
 
+bool TryReadAroundGpuWritesAheadLine(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing,
+                                     bool& line_clean) {
+	line_clean = false;
+	if (page_backing == nullptr || g_gpu_resources == nullptr || ((vaddr ^ (vaddr + size - 1)) & ~uint64_t {0xfff}) != 0) {
+		return false;
+	}
+	const uint64_t line_base = vaddr & ~uint64_t {63u};
+	const bool     same_line = ((vaddr ^ (vaddr + size - 1)) >> 6u) == 0;
+	auto&          textures  = GetGpuResources().GetTextureCache();
+	auto&          buffers   = GetGpuResources().GetBufferCache();
+	if (same_line && !textures.MayHoldGpuModifiedImages(line_base, 64u) && buffers.NoGpuBytesNow(line_base, 64u)) {
+		line_clean = true;
+		std::memcpy(data, page_backing + (vaddr & 0xfffu), size);
+		g_ahead_around.read.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	return TryReadAroundGpuWritesAhead(vaddr, data, size, page_backing);
+}
+
 bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing) {
 	auto& buffers = GetGpuResources().GetBufferCache();
 	if (buffers.HasGpuDirtyBytes(vaddr, size)) return buffers.TryReadMirroredGpuWrites(vaddr, data, size);
 	std::memcpy(data, page_backing + (vaddr & 0xfffu), size);
 	return true;
+}
+
+bool TryReadAroundGpuWritesOnPageLine(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing,
+                                      bool& line_clean) {
+	line_clean = false;
+	if (size != 0 && ((vaddr ^ (vaddr + size - 1)) >> 6u) == 0) {
+		const uint64_t line_base = vaddr & ~uint64_t {63u};
+		auto&          buffers   = GetGpuResources().GetBufferCache();
+		if (!buffers.HasGpuDirtyBytes(line_base, 64u)) {
+			line_clean = true;
+			std::memcpy(data, page_backing + (vaddr & 0xfffu), size);
+			return true;
+		}
+	}
+	return TryReadAroundGpuWritesOnPage(vaddr, data, size, page_backing);
 }
 
 [[noreturn]] static void RequiredBackingWriteFailed(uint64_t vaddr, uint64_t size) noexcept {
@@ -370,6 +404,20 @@ bool WalkerGuestRead(uint64_t address, uint32_t& value, bool ahead, const uint8_
 	return MayFaultOnGpuRead(address, sizeof(value)) && TryReadAroundGpuWrites(address, &value, sizeof(value));
 }
 
+bool WalkerGuestReadLine(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing, bool& line_clean) {
+	line_clean = false;
+	if (ahead) return TryReadAroundGpuWritesAheadLine(address, &value, sizeof(value), backing, line_clean);
+	if (Graphics::PipelineCache::ReadExecuteGuestWord(address, value)) return true;
+	if (backing != nullptr) {
+		const uint64_t line_base = address & ~uint64_t {63u};
+		if (!Graphics::PipelineCache::HasExecuteGuestWrite(line_base, 64u)) {
+			return TryReadAroundGpuWritesOnPageLine(address, &value, sizeof(value), backing, line_clean);
+		}
+		return TryReadAroundGpuWritesOnPage(address, &value, sizeof(value), backing);
+	}
+	return MayFaultOnGpuRead(address, sizeof(value)) && TryReadAroundGpuWrites(address, &value, sizeof(value));
+}
+
 }
 #endif
 
@@ -383,7 +431,7 @@ void InstallGpuResources(Graphics::RenderContext* resources) {
 	}
 #if defined(ANYPS5_KYTY)
 	if (resources != nullptr) {
-		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory({&WalkerGuestPage, &WalkerGuestRead});
+		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory({&WalkerGuestPage, &WalkerGuestRead, &WalkerGuestReadLine});
 	}
 #endif
 }

@@ -256,10 +256,11 @@ private:
 		return static_cast<size_t>((page_index * 0x9e3779b97f4a7c15ull) >> 59u) & (CheckedPageSlots - 1u);
 	}
 	struct CheckedPage {
-		uint64_t       page    = UINT64_MAX;
-		const uint8_t* backing = nullptr;
-		uint32_t       gen     = 0;
-		bool           owned   = false;
+		uint64_t       page        = UINT64_MAX;
+		const uint8_t* backing     = nullptr;
+		uint64_t       clean_lines = 0;
+		uint32_t       gen         = 0;
+		bool           owned       = false;
 	};
 	uint32_t NextCheckedGen() const noexcept {
 		if (++m_checked_gen == 0) {
@@ -285,14 +286,52 @@ private:
 
 struct DeferredHeapRequest {
 	enum class Kind : uint8_t { Null, Table, List };
+	static constexpr size_t InlineKinds = 6;
 	Kind                                               kind = Kind::Null;
 	ShaderRecompiler::IR::ImageResource                root;
-	std::vector<uint32_t>                              fixed_kinds;
-	std::vector<ShaderRecompiler::IR::DescriptorValue> values;
+	std::array<uint32_t, InlineKinds>                  inline_kinds {};
+	uint8_t                                            inline_kind_count = 0;
+	std::vector<uint32_t>                              extra_kinds;
+	ShaderRecompiler::IR::DescriptorValue              single_value {};
+	bool                                               has_single_value = false;
+	std::vector<ShaderRecompiler::IR::DescriptorValue> extra_values;
 	ShaderRecompiler::IR::ImageHeapRequest             table;
 	const void*                                        owner    = nullptr;
 	uint32_t                                           resource = 0;
 	uint32_t                                           offset   = UINT32_MAX;
+
+	void SetFixedKinds(std::span<const uint32_t> kinds) {
+		extra_kinds.clear();
+		if (kinds.size() <= InlineKinds) {
+			inline_kind_count = static_cast<uint8_t>(kinds.size());
+			std::copy_n(kinds.data(), kinds.size(), inline_kinds.data());
+		} else {
+			inline_kind_count = 0;
+			extra_kinds.assign(kinds.begin(), kinds.end());
+		}
+	}
+	[[nodiscard]] std::span<const uint32_t> FixedKinds() const noexcept {
+		return extra_kinds.empty() ? std::span<const uint32_t>(inline_kinds.data(), inline_kind_count)
+		                           : std::span<const uint32_t>(extra_kinds);
+	}
+	void SetValues(std::span<const ShaderRecompiler::IR::DescriptorValue> values) {
+		extra_values.clear();
+		if (values.size() == 1u) {
+			single_value     = values[0];
+			has_single_value = true;
+		} else {
+			has_single_value = false;
+			extra_values.assign(values.begin(), values.end());
+		}
+	}
+	[[nodiscard]] std::span<const ShaderRecompiler::IR::DescriptorValue> Values() const noexcept {
+		return has_single_value ? std::span<const ShaderRecompiler::IR::DescriptorValue>(&single_value, 1u)
+		                        : std::span<const ShaderRecompiler::IR::DescriptorValue>(extra_values);
+	}
+	[[nodiscard]] ShaderRecompiler::IR::DescriptorValue* SingleValue() noexcept {
+		if (has_single_value) return &single_value;
+		return extra_values.size() == 1u ? &extra_values[0] : nullptr;
+	}
 };
 
 struct ProgramResolution {
