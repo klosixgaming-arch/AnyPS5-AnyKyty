@@ -193,6 +193,118 @@ void TestUnreachableEqualityFold() {
 	      "impossible inequality did not fold to true");
 	Check(!vec.Arg(2).Resolve().IsImmediate(),
 	      "reachable equality was incorrectly folded");
+
+	IR::Program kp;
+	kp.stage     = ShaderType::Compute;
+	kp.wave_size = 64u;
+	kp.block_storage.push_back(std::make_unique<IR::Block>());
+	auto* kb = kp.block_storage.back().get();
+	kp.blocks.push_back(kb);
+	kb->terminator.kind = CFG::TerminatorKind::Return;
+
+	auto& k_lane    = kb->AppendNewInst(IR::ValueOpcode::LaneId);
+	auto& k_scaled  = kb->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32,
+	                                    {IR::Value(&k_lane), IR::Value(2u)});
+	auto& k_index   = kb->AppendNewInst(IR::ValueOpcode::BitwiseAnd32,
+	                                    {IR::Value(&k_scaled), IR::Value(255u)});
+	auto& k_odd     = kb->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                    {IR::Value(&k_index), IR::Value(107u)});
+	auto& k_high    = kb->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                    {IR::Value(&k_index), IR::Value(256u)});
+	auto& k_odd_neq = kb->AppendNewInst(IR::ValueOpcode::INotEqual32,
+	                                    {IR::Value(3u), IR::Value(&k_index)});
+	auto& k_aligned = kb->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                    {IR::Value(&k_index), IR::Value(108u)});
+	auto& k_is0     = kb->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                    {IR::Value(&k_lane), IR::Value(0u)});
+	auto& k_choice  = kb->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                    {IR::Value(&k_is0), IR::Value(4u), IR::Value(8u)});
+	auto& k_miss    = kb->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                    {IR::Value(&k_choice), IR::Value(5u)});
+	auto& k_hit     = kb->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                    {IR::Value(&k_choice), IR::Value(8u)});
+	auto& k_bf      = kb->AppendNewInst(IR::ValueOpcode::BitFieldUExtract,
+	                                    {IR::Value(&k_lane), IR::Value(4u), IR::Value(2u)});
+	auto& k_bf_bad  = kb->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                    {IR::Value(&k_bf), IR::Value(4u)});
+	auto& k_bf_ok   = kb->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                    {IR::Value(&k_bf), IR::Value(3u)});
+	auto& r_odd     = kb->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                    {IR::Value(&k_odd), IR::Value(1u), IR::Value(2u)});
+	auto& r_high    = kb->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                    {IR::Value(&k_high), IR::Value(1u), IR::Value(2u)});
+	auto& r_neq     = kb->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                    {IR::Value(&k_odd_neq), IR::Value(1u), IR::Value(2u)});
+	auto& r_aligned = kb->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                    {IR::Value(&k_aligned), IR::Value(1u), IR::Value(2u)});
+	auto& r_miss    = kb->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                    {IR::Value(&k_miss), IR::Value(1u), IR::Value(2u)});
+	auto& r_hit     = kb->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                    {IR::Value(&k_hit), IR::Value(1u), IR::Value(2u)});
+	auto& r_bf_bad  = kb->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                    {IR::Value(&k_bf_bad), IR::Value(1u), IR::Value(2u)});
+	auto& r_bf_ok   = kb->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                    {IR::Value(&k_bf_ok), IR::Value(1u), IR::Value(2u)});
+	auto& kv0 = kb->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&r_odd), IR::Value(&r_high), IR::Value(&r_neq), IR::Value(&r_aligned)});
+	auto& kv1 = kb->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&r_miss), IR::Value(&r_hit), IR::Value(&r_bf_bad), IR::Value(&r_bf_ok)});
+	kb->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&kv0), IR::Value(true)});
+	kb->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&kv1), IR::Value(true)});
+	IR::ConstantPropagationPass(kp.blocks, 64u);
+	Check(kv0.Arg(0).Resolve() == IR::Value(2u), "KnownZeroU32 odd equality did not fold false");
+	Check(kv0.Arg(1).Resolve() == IR::Value(2u), "KnownZeroU32 overflow equality did not fold false");
+	Check(kv0.Arg(2).Resolve() == IR::Value(1u), "KnownZeroU32 odd inequality did not fold true");
+	Check(!kv0.Arg(3).Resolve().IsImmediate(), "KnownZeroU32 reachable equality folded");
+	Check(kv1.Arg(0).Resolve() == IR::Value(2u), "SelectU32 impossible equality did not fold false");
+	Check(!kv1.Arg(1).Resolve().IsImmediate(), "SelectU32 reachable equality folded");
+	Check(kv1.Arg(2).Resolve() == IR::Value(2u), "BitFieldUExtract impossible equality did not fold false");
+	Check(!kv1.Arg(3).Resolve().IsImmediate(), "BitFieldUExtract reachable equality folded");
+
+	IR::Program cp;
+	cp.stage     = ShaderType::Compute;
+	cp.wave_size = 64u;
+	for (uint32_t i = 0; i < 3u; ++i) {
+		cp.block_storage.push_back(std::make_unique<IR::Block>());
+		cp.block_storage.back()->id = i;
+		cp.blocks.push_back(cp.block_storage.back().get());
+	}
+	auto* entry_b = cp.blocks[0];
+	auto* loop_b  = cp.blocks[1];
+	auto* exit_b  = cp.blocks[2];
+	entry_b->AddBranch(loop_b);
+	loop_b->AddBranch(loop_b);
+	loop_b->AddBranch(exit_b);
+	entry_b->terminator.kind       = CFG::TerminatorKind::Branch;
+	entry_b->terminator.true_block = loop_b;
+	loop_b->terminator.kind        = CFG::TerminatorKind::ConditionalBranch;
+	loop_b->terminator.true_block  = loop_b;
+	loop_b->terminator.false_block = exit_b;
+	loop_b->terminator.merge_block = exit_b;
+	loop_b->terminator.continue_block = loop_b;
+	loop_b->terminator.loop_header = true;
+	exit_b->terminator.kind        = CFG::TerminatorKind::Return;
+	auto& c_phi  = loop_b->AppendNewInst(IR::ValueOpcode::Phi, {}, static_cast<uint64_t>(IR::Type::U32));
+	auto& c_next = loop_b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&c_phi), IR::Value(4u)});
+	c_phi.AddPhiOperand(entry_b, IR::Value(0u));
+	c_phi.AddPhiOperand(loop_b, IR::Value(&c_next));
+	auto& c_eq4 = loop_b->AppendNewInst(IR::ValueOpcode::IEqual32, {IR::Value(&c_phi), IR::Value(4u)});
+	auto& c_eq1 = loop_b->AppendNewInst(IR::ValueOpcode::IEqual32, {IR::Value(&c_phi), IR::Value(1u)});
+	loop_b->condition = IR::Value(&c_eq4);
+	auto& c_sel4 = exit_b->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&c_eq4), IR::Value(1u), IR::Value(2u)});
+	auto& c_sel1 = exit_b->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&c_eq1), IR::Value(3u), IR::Value(4u)});
+	auto& c_vec  = exit_b->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&c_sel4), IR::Value(&c_sel1), IR::Value(0u), IR::Value(0u)});
+	exit_b->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&c_vec), IR::Value(true)});
+	IR::ConstantPropagationPass(cp.blocks, 64u);
+	Check(!c_vec.Arg(0).Resolve().IsImmediate(), "cyclic phi reachable equality == 4 folded");
+	Check(!c_vec.Arg(1).Resolve().IsImmediate() || c_vec.Arg(1).Resolve() == IR::Value(4u),
+	      "cyclic phi equality == 1 folded to impossible true");
 }
 
 }
