@@ -4121,6 +4121,130 @@ DeferredHeapRequest& DeferredImageHeap::Add(DeferredHeapRequest::Kind kind, Shad
 	return entry;
 }
 
+namespace {
+ShaderRecompiler::IR::DescriptorValue SynthesizeExactHeapDescriptor(ShaderRecompiler::Decoder::ImageDimension dim,
+                                                                    bool                                    cube,
+                                                                    Prospero::TextureNumericClass           numeric_class,
+                                                                    bool                                    srgb) {
+	ShaderRecompiler::IR::DescriptorValue value {.dword_count = 8u};
+	value.dwords[0] = 1u;
+	Prospero::BufferFormat fmt = Prospero::BufferFormat::k8_8_8_8UNorm;
+	if (numeric_class == Prospero::TextureNumericClass::Uint) {
+		fmt = Prospero::BufferFormat::k32UInt;
+	} else if (numeric_class == Prospero::TextureNumericClass::Sint) {
+		fmt = Prospero::BufferFormat::k32SInt;
+	} else if (srgb) {
+		fmt = Prospero::BufferFormat::k8_8_8_8Srgb;
+	}
+	value.dwords[1] = static_cast<uint32_t>(fmt) << 20u;
+	Prospero::ImageType type = Prospero::ImageType::kColor2D;
+	if (cube) {
+		type = Prospero::ImageType::kCube;
+	} else {
+		using Dim = ShaderRecompiler::Decoder::ImageDimension;
+		switch (dim) {
+			case Dim::Dim1D: type = Prospero::ImageType::kColor1D; break;
+			case Dim::Dim1DArray: type = Prospero::ImageType::kColor1DArray; break;
+			case Dim::Dim2D: type = Prospero::ImageType::kColor2D; break;
+			case Dim::Dim2DArray: type = Prospero::ImageType::kColor2DArray; break;
+			case Dim::Dim3D: type = Prospero::ImageType::kColor3D; break;
+			case Dim::Dim2DMsaa: type = Prospero::ImageType::kColor2DMsaa; break;
+			case Dim::Dim2DMsaaArray: type = Prospero::ImageType::kColor2DMsaaArray; break;
+			default: type = Prospero::ImageType::kColor2D; break;
+		}
+	}
+	value.dwords[3] = (static_cast<uint32_t>(type) << 28u) | (4u << 0u) | (5u << 3u) | (6u << 6u) | (7u << 9u);
+	return value;
+}
+
+class ExactDeferredImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
+public:
+	ExactDeferredImageHeap(std::vector<DeferredHeapRequest>&                              requests,
+	                       std::span<const ShaderRecompiler::IR::ImageResource>           plan_images,
+	                       std::span<const ShaderRecompiler::IR::ResourceSpecialization::Image> exact_specs)
+	    : m_requests(requests), m_plan_images(plan_images), m_exact_specs(exact_specs) {}
+
+	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
+	             ShaderRecompiler::IR::ImageHeapView&          view) override {
+		if (request.root == nullptr) {
+			m_refused = true;
+			return false;
+		}
+		if (request.table) {
+			const auto idx = m_requests.size();
+			auto& entry    = m_requests.emplace_back();
+			entry.kind     = DeferredHeapRequest::Kind::Table;
+			entry.root     = *request.root;
+			entry.table    = request;
+			entry.table.root        = nullptr;
+			entry.table.fixed_kinds = {};
+			auto& stored = m_kind_storage.emplace_back();
+			stored.push_back(SynthesizeExactHeapDescriptor(
+			    request.root->dimension, request.root->cube, Prospero::TextureNumericClass::Float,
+			    request.root->skip_degamma));
+			view = {.slots = idx, .slot_count = DeferredImageHeap::Slots, .kinds = stored};
+			return true;
+		}
+		if (request.root < m_plan_images.data() || request.root >= m_plan_images.data() + m_plan_images.size()) {
+			m_refused = true;
+			return false;
+		}
+		const auto res_idx = static_cast<uint32_t>(request.root - m_plan_images.data());
+		if (res_idx >= m_exact_specs.size() || !m_exact_specs[res_idx].heap ||
+		    m_exact_specs[res_idx].indirect_root != res_idx) {
+			m_refused = true;
+			return false;
+		}
+		std::vector<uint32_t> fixed_kinds;
+		std::vector<ShaderRecompiler::IR::DescriptorValue> kinds;
+		for (size_t c = 0; c < m_exact_specs.size(); ++c) {
+			if (c == res_idx || m_exact_specs[c].indirect_root != res_idx) continue;
+			const auto& spec = m_exact_specs[c];
+			fixed_kinds.push_back(1u + static_cast<uint32_t>(spec.numeric_class) * 2u + (spec.cube ? 1u : 0u));
+			kinds.push_back(SynthesizeExactHeapDescriptor(
+			    spec.dimension, spec.cube, spec.numeric_class, spec.skip_degamma));
+		}
+		if (fixed_kinds.empty()) {
+			m_refused = true;
+			return false;
+		}
+		auto& stored = m_kind_storage.emplace_back(std::move(kinds));
+		const auto idx = m_requests.size();
+		auto& entry    = m_requests.emplace_back();
+		entry.kind     = DeferredHeapRequest::Kind::Table;
+		entry.root     = *request.root;
+		entry.SetFixedKinds(fixed_kinds);
+		entry.table             = request;
+		entry.table.root        = nullptr;
+		entry.table.fixed_kinds = {};
+		view                    = {.slots = idx, .slot_count = DeferredImageHeap::Slots, .kinds = stored};
+		return true;
+	}
+
+	bool AcquireList(const ShaderRecompiler::IR::ImageHeapList&, ShaderRecompiler::IR::ImageHeapView&) override {
+		m_refused = true;
+		return false;
+	}
+
+	bool NullSlots(ShaderRecompiler::IR::ImageHeapView& view) override {
+		const auto idx = m_requests.size();
+		auto& entry    = m_requests.emplace_back();
+		entry.kind     = DeferredHeapRequest::Kind::Null;
+		view           = {.slots = idx, .slot_count = DeferredImageHeap::Slots};
+		return true;
+	}
+
+	[[nodiscard]] bool Refused() const noexcept { return m_refused; }
+
+private:
+	std::vector<DeferredHeapRequest>&                                    m_requests;
+	std::span<const ShaderRecompiler::IR::ImageResource>                 m_plan_images;
+	std::span<const ShaderRecompiler::IR::ResourceSpecialization::Image> m_exact_specs;
+	std::deque<std::vector<ShaderRecompiler::IR::DescriptorValue>>       m_kind_storage;
+	bool                                                                 m_refused = false;
+};
+}
+
 bool PlaceDeferredHeap(const ShaderModule& module, const ShaderRecompiler::IR::ResourceSnapshot& resources,
                        std::vector<DeferredHeapRequest>& requests) {
 	const auto& images = module.info.info.images;
@@ -4191,20 +4315,30 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	const bool unlocked = t_ahead_unlocked;
 
 	struct PreloadedStage {
-		bool                                                      valid           = false;
-		bool                                                      exact_heap      = false;
-		bool                                                      try_exact       = false;
-		bool                                                      has_generic     = false;
-		bool                                                      has_calls       = false;
-		AheadRefusal                                              refusal         = AheadRefusal::None;
-		AheadRefusal                                              generic_refusal = AheadRefusal::None;
-		Program*                                                  program         = nullptr;
-		const ShaderModule*                                       generic         = nullptr;
+		bool                                                      valid             = false;
+		const ShaderModule*                                       exact_heap_module = nullptr;
+		bool                                                      try_exact         = false;
+		bool                                                      has_generic       = false;
+		bool                                                      has_calls         = false;
+		AheadRefusal                                              refusal           = AheadRefusal::None;
+		AheadRefusal                                              generic_refusal   = AheadRefusal::None;
+		Program*                                                  program           = nullptr;
+		const ShaderModule*                                       generic           = nullptr;
 		std::shared_ptr<const Program::AheadCallSnapshot>         call_snapshot;
 		std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> call_plan;
 		Program*                                                  generic_program = nullptr;
 		const ShaderModule*                                       generic_module  = nullptr;
 		std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> generic_plan;
+	};
+	const auto find_exact_heap = [](const Program& prog) -> const ShaderModule* {
+		const auto last = prog.last_module[1];
+		if (last < prog.modules.size() && prog.modules[last].info.info.uses_image_heap) {
+			return &prog.modules[last];
+		}
+		const auto it = std::ranges::find_if(prog.modules, [](const ShaderModule& m) {
+			return m.info.info.uses_image_heap;
+		});
+		return it != prog.modules.end() ? &*it : nullptr;
 	};
 	PreloadedStage preloaded {};
 	bool permanent_samplers = false;
@@ -4277,18 +4411,14 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 					const bool exact_ready_program = exact_entry != m_program_cache.end() &&
 					                                 !exact_entry->second.skip_dispatch &&
 					                                 !exact_entry->second.modules.empty();
-					const bool exact_heap =
-					    !force_generic && exact_ready_program &&
-					    std::ranges::any_of(exact_entry->second.modules,
-					                        [](const ShaderModule& m) { return m.info.info.uses_image_heap; });
-					const bool try_exact = !force_generic && exact_ready_program && !exact_heap;
-					if (exact_heap) {
-						preloaded.valid      = true;
-						preloaded.exact_heap = true;
-					} else if (try_exact || generic_mod != nullptr) {
-						preloaded.valid       = true;
-						preloaded.try_exact   = try_exact;
-						preloaded.has_generic = generic_mod != nullptr;
+					const ShaderModule* exact_heap_mod =
+					    !force_generic && exact_ready_program ? find_exact_heap(exact_entry->second) : nullptr;
+					const bool try_exact = !force_generic && exact_ready_program;
+					if (try_exact || generic_mod != nullptr) {
+						preloaded.valid             = true;
+						preloaded.exact_heap_module = exact_heap_mod;
+						preloaded.try_exact         = try_exact;
+						preloaded.has_generic       = generic_mod != nullptr;
 						if (generic_mod != nullptr) {
 							preloaded.generic_program = &generic_entry->second;
 							preloaded.generic_module  = generic_mod;
@@ -4343,9 +4473,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	const auto try_resolve_stage = [&](ProgramKey key, bool allow_queue, bool allow_generic,
 	                                   const PreloadedStage* cached = nullptr)
 	    KYTY_NO_THREAD_SAFETY_ANALYSIS -> const ShaderModule* {
-		Program*            program   = nullptr;
-		const ShaderModule* generic   = nullptr;
-		bool                has_calls = false;
+		Program*            program        = nullptr;
+		const ShaderModule* generic        = nullptr;
+		const ShaderModule* exact_heap_mod = nullptr;
+		bool                has_calls      = false;
 		std::shared_ptr<const Program::AheadCallSnapshot>         call_snapshot;
 		std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> call_plan;
 		if (cached != nullptr && cached->valid &&
@@ -4373,10 +4504,11 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 					ahead.reads.Fail(cached->refusal);
 					return nullptr;
 				}
-				program       = cached->program;
-				has_calls     = cached->has_calls;
-				call_snapshot = cached->call_snapshot;
-				call_plan     = cached->call_plan;
+				program        = cached->program;
+				exact_heap_mod = cached->exact_heap_module;
+				has_calls      = cached->has_calls;
+				call_snapshot  = cached->call_snapshot;
+				call_plan      = cached->call_plan;
 			}
 		} else {
 			const ProgramLockMaybe lock(m_program_lock, unlocked);
@@ -4429,11 +4561,12 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			auto           refusal    =
 			    entry == m_program_cache.end()                ? AheadRefusal::Compiling
 			    : ahead.stages == ProgramResolution::MaxStages || entry->second.skip_dispatch ? AheadRefusal::Shape
-			    : !is_compute && generic == nullptr &&
-			            std::ranges::any_of(entry->second.modules,
-			                                [](const ShaderModule& module) { return module.info.info.uses_image_heap; })
-			        ? AheadRefusal::ImageHeap
-			        : AheadRefusal::None;
+			                                                                                  : AheadRefusal::None;
+			if constexpr (!is_compute) {
+				if (generic == nullptr && entry != m_program_cache.end() && refusal == AheadRefusal::None) {
+					exact_heap_mod = find_exact_heap(entry->second);
+				}
+			}
 			if (refusal == AheadRefusal::None && entry->second.call_source != nullptr) {
 				if (generic == nullptr && entry->second.ahead_call_snapshot != nullptr) {
 					const auto& snapshot = *entry->second.ahead_call_snapshot;
@@ -4468,16 +4601,24 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		                               : nullptr;
 		auto&             heap_requests = ahead.heap_requests[stage_index];
 		DeferredImageHeap deferred_heap(heap_requests, generic != nullptr);
+		std::optional<ExactDeferredImageHeap> exact_deferred_heap;
+		if (exact_heap_mod != nullptr && generic == nullptr) {
+			exact_deferred_heap.emplace(heap_requests, active_plan->info.images, exact_heap_mod->specialization.images);
+		}
 		heap_requests.clear();
+		ShaderRecompiler::IR::ImageHeapSource* heap_source = nullptr;
+		if (exact_deferred_heap.has_value()) {
+			heap_source = &*exact_deferred_heap;
+		} else if (std::is_same_v<InputInfo, ShaderComputeInputInfo> ||
+		           (generic != nullptr && generic->info.info.uses_image_heap)) {
+			heap_source = &deferred_heap;
+		}
 		ShaderRecompiler::IR::SrtRuntime runtime {
 		    .user_data                  = std::span(params.user_data).first(params.user_data_count),
 		    .shader_base                = params.Base(),
 		    .userdata                   = &ahead.reads,
 		    .read_specialization_memory = ReadAheadStrict,
-		    .image_heap                 = std::is_same_v<InputInfo, ShaderComputeInputInfo> ||
-		                                  (generic != nullptr && generic->info.info.uses_image_heap)
-		                                  ? &deferred_heap
-		                                  : nullptr,
+		    .image_heap                 = heap_source,
 		    .record_load                = RecordAheadLoad,
 		    .record_loads               = RecordAheadLoads,
 		    .gpu_produced               = AheadGpuProduced,
@@ -4552,8 +4693,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		    ? ShaderRecompiler::IR::MaterializeGenericGraphics(*active_plan, runtime, resources,
 		                                                       specialization, generic->specialization)
 		    : ShaderRecompiler::IR::MaterializeResources(*active_plan, runtime, resources, specialization);
+		const bool heap_refused = deferred_heap.Refused() || (exact_deferred_heap && exact_deferred_heap->Refused());
 		if (!materialized || t_ahead_unknown_write) {
-			ahead.reads.Fail(!materialized && deferred_heap.Refused() ? AheadRefusal::ImageHeap : AheadRefusal::Materialize);
+			ahead.reads.Fail(!materialized && heap_refused ? AheadRefusal::ImageHeap : AheadRefusal::Materialize);
 			return nullptr;
 		}
 #if defined(ANYPS5_KYTY)
@@ -4593,7 +4735,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 #if defined(ANYPS5_KYTY)
 		const bool same_call_state =
 		    !has_calls || (program->ahead_call_snapshot == call_snapshot && program->resource_plan.get() == active_plan);
-		if (module == modules.end() && same_call_state &&
+		if (module == modules.end() && same_call_state && exact_heap_mod == nullptr &&
 		    program->ShareModule(specialization, resources, push_data_cursor, has_calls,
 		                         has_calls ? std::span<const uint32_t>(call_snapshot->function_code)
 		                                   : std::span<const uint32_t> {})) {
@@ -4610,7 +4752,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		}
 #endif
 		if (module == modules.end()) {
-			if (deferred_heap.Refused()) {
+			if (heap_refused || exact_heap_mod != nullptr) {
 				ahead.reads.Fail(AheadRefusal::ImageHeap);
 				return nullptr;
 			}
@@ -4668,7 +4810,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			bool                has_generic   = false;
 			bool                exact_missing = false;
 			if (cached != nullptr && cached->valid) {
-				exact_heap  = cached->exact_heap;
+				exact_heap  = cached->exact_heap_module != nullptr;
 				try_exact   = cached->try_exact;
 				has_generic = cached->has_generic;
 			} else {
@@ -4700,14 +4842,8 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 				}
 				const bool exact_ready_program =
 				    !exact_missing && !exact_entry->second.skip_dispatch && !exact_entry->second.modules.empty();
-				exact_heap = exact_ready_program &&
-				             std::ranges::any_of(exact_entry->second.modules,
-				                                 [](const ShaderModule& m) { return m.info.info.uses_image_heap; });
-				try_exact = exact_ready_program && !exact_heap;
-			}
-			if (exact_heap) {
-				ahead.reads.Fail(AheadRefusal::ImageHeap);
-				return nullptr;
+				exact_heap = exact_ready_program && find_exact_heap(exact_entry->second) != nullptr;
+				try_exact  = exact_ready_program;
 			}
 			if (try_exact) {
 				const auto     reads_cp     = ahead.reads.SaveCheckpoint();
@@ -4717,6 +4853,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 				const bool     queue_exact  = !has_generic;
 				if (const auto* exact = try_resolve_stage(key, allow_queue && queue_exact, false, cached)) {
 					return exact;
+				}
+				if (exact_heap) {
+					return nullptr;
 				}
 				if (has_generic) {
 					ahead.reads.RestoreCheckpoint(reads_cp);
