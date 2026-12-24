@@ -24,6 +24,7 @@
 #include "graphics/shader/recompiler/ir/passes/RelativeVgprLowering.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
+#include "graphics/shader/recompiler/ir/passes/SelectForwarding.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
@@ -600,6 +601,9 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	}
 	if (IR::LowerRelativeVgprs(ir) != 0) {
 		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
+	if (IR::ForwardGuardedSelects(ir.blocks) != 0) {
 		IR::EliminateDeadCode(ir.blocks);
 	}
 

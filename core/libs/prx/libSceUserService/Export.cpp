@@ -33,12 +33,13 @@
 
 namespace {
 
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_UNSPECIFIED = 0;
 constexpr std::uint32_t GAME_PRESETS_SUBTITLES_OFF = 1;
 constexpr std::uint32_t GAME_PRESETS_SUBTITLES_ON = 2;
 
 std::uint32_t ConfiguredSubtitlesPreset() {
     const char* configured = std::getenv("ANYPS5_SUBTITLES");
-    if (configured == nullptr || configured[0] == '\0') return GAME_PRESETS_SUBTITLES_ON;
+    if (configured == nullptr || configured[0] == '\0') return GAME_PRESETS_SUBTITLES_UNSPECIFIED;
     const std::string_view text(configured);
     if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "on")) return GAME_PRESETS_SUBTITLES_ON;
     if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "off")) return GAME_PRESETS_SUBTITLES_OFF;
@@ -399,9 +400,7 @@ int APS5_VABI sceUserServiceGetAgeLevel(int user_id, uint32_t* age_level) {
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(age_level, &Unrestricted, sizeof(Unrestricted));
  errno = savedErrno;
- if (!copied) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
+ if (!copied) GuestFault_nid_no_patch(__func__);
  return USER_SERVICE_OK;
 }
 
@@ -515,8 +514,9 @@ int APS5_VABI sceUserServiceGetUserName(int user_id, char* name, size_t size) {
  if (size > (1ULL << 47)) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
+ const std::string_view configured = index == 0 ? UserServiceUserName(__func__) : std::string_view(USER_SERVICE_USER_NAMES[index]);
  std::array<char, 256> chunk{};
- std::strncpy(chunk.data(), USER_SERVICE_USER_NAMES[index], std::min(size, chunk.size()));
+ std::memcpy(chunk.data(), configured.data(), configured.size());
  const int savedErrno = errno;
  std::size_t offset = 0;
  while (offset < size) {
@@ -607,11 +607,11 @@ int APS5_VABI sceUserServiceTerminate(void) {
 }
 
 int APS5_VABI sceUserServiceGetPlatformPrivacyWs1(int32_t user_id, int32_t* value) {
-    if (!IsUserLoggedIn(user_id)) {
-        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
-    }
     if (value == nullptr) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    if (!IsUserLoggedIn(user_id)) {
+        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
     }
     const int32_t zero = 0;
     const int savedErrno = errno;
@@ -674,9 +674,7 @@ int APS5_VABI sceUserServiceGetUserColor(int user_id, int* color) {
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(color, &userColor, sizeof(userColor));
  errno = savedErrno;
- if (!copied) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
+ if (!copied) GuestFault_nid_no_patch(__func__);
  return USER_SERVICE_OK;
 }
 

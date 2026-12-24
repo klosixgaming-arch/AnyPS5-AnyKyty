@@ -96,12 +96,16 @@ void CheckFlipQueueWakeup(ReleaseAction action) {
 
         std::atomic<bool> waiterEntered{false};
         std::atomic<bool> waiterWoke{false};
+        std::atomic<std::int64_t> waitMillis{0};
         std::thread waiter([&] {
             std::unique_lock queueLock(queue->mutex);
+            const auto start = std::chrono::steady_clock::now();
             waiterEntered.store(true, std::memory_order_release);
             const bool room = queue->changed.WaitUntil(queueLock, TimedWait::DeadlineNanos(3000000), [&] {
                 return queue->reservations.load() < VIDEO_OUT_FLIP_QUEUE_CAPACITY;
             });
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+            waitMillis.store(elapsed, std::memory_order_relaxed);
             waiterWoke.store(room, std::memory_order_release);
         });
 
@@ -122,6 +126,7 @@ void CheckFlipQueueWakeup(ReleaseAction action) {
 
         waiter.join();
         Require(waiterWoke.load(std::memory_order_acquire), "waiter missed FlipQueue wakeup");
+        Require(waitMillis.load(std::memory_order_relaxed) < 1000, "waiter hit deadline instead of waking promptly");
         Require(queue->reservations.load() == VIDEO_OUT_FLIP_QUEUE_CAPACITY - 1, "reservation count was not decremented");
     }
 }

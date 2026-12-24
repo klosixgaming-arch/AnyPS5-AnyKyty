@@ -31,6 +31,7 @@
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <string_view>
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <cerrno>
 #include <csignal>
@@ -442,6 +443,7 @@ enum class CodeKind : std::uint8_t { Unknown, Guest, Host };
 struct ImageKinds {
     static constexpr std::size_t Capacity = 256;
     std::array<std::atomic<DWORD64>, Capacity> bases{};
+    std::array<std::atomic<DWORD64>, Capacity> sizes{};
     std::array<std::atomic<std::uint8_t>, Capacity> kinds{};
     std::atomic<std::size_t> count{0};
 };
@@ -484,9 +486,12 @@ CodeKind ClassifyImage(DWORD64 base) {
         constexpr std::wstring_view guestSuffix = L".guest.prx";
         if (name.size() >= guestSuffix.size() && name.substr(name.size() - guestSuffix.size()) == guestSuffix) kind = CodeKind::Guest;
     }
+    MODULEINFO module{};
+    if (!K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &module, sizeof(module))) module.SizeOfImage = 0;
     auto& images = Images();
     if (const auto slot = images.count.fetch_add(1, std::memory_order_acq_rel); slot < ImageKinds::Capacity) {
         images.kinds[slot].store(static_cast<std::uint8_t>(kind), std::memory_order_release);
+        images.sizes[slot].store(module.SizeOfImage, std::memory_order_release);
         images.bases[slot].store(base, std::memory_order_release);
     }
     return kind;
@@ -586,6 +591,31 @@ void*** UnwindGuard() {
     __builtin_longjmp(*UnwindGuard(), 1);
 }
 
+bool InGuestImage(DWORD64 address) {
+    const auto& images = Images();
+    const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto base = images.bases[index].load(std::memory_order_acquire);
+        if (base == 0 || address < base || static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire)) != CodeKind::Guest) continue;
+        if (address - base < images.sizes[index].load(std::memory_order_acquire)) return true;
+    }
+    return false;
+}
+
+bool ScanForGuestReturn(DWORD64 stack, DWORD64& at) {
+    constexpr DWORD64 ScanBytes = 4096;
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(stack), &info, sizeof(info)) != sizeof(info)) return false;
+    const auto end = std::min(stack + ScanBytes, reinterpret_cast<DWORD64>(info.BaseAddress) + info.RegionSize);
+    for (; stack + sizeof(DWORD64) <= end; stack += sizeof(DWORD64)) {
+        const auto value = *reinterpret_cast<const DWORD64*>(stack);
+        if (!InGuestImage(value) || !ReturnSite(value)) continue;
+        at = value;
+        return true;
+    }
+    return false;
+}
+
 bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
     for (int depth = 0; depth < 64; ++depth) {
         const auto image = ImageBase(context.Rip);
@@ -605,8 +635,9 @@ bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, const_cast<RUNTIME_FUNCTION*>(function), &context, &handlerData, &establisher, nullptr);
             if (context.Rsp <= rsp) return false;
         } else {
-            if (!StackWritable(context.Rsp, context.Rsp + sizeof(DWORD64))) return false;
-            context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+            const auto caller = *reinterpret_cast<const DWORD64*>(rsp);
+            if (!ReturnSite(caller)) return ScanForGuestReturn(rsp, at);
+            context.Rip = caller;
             context.Rsp += sizeof(DWORD64);
         }
     }
@@ -703,6 +734,13 @@ QueuedDelivery* ClaimReturnBreak(ReturnBreak& entry, QueuedDelivery* queued) {
     Aps5RedirectedExit(&context, nullptr, RtlRestoreContext);
 }
 
+void ClearReturnBreak(CONTEXT& context) {
+    context.Dr0 = 0;
+    context.Dr6 = 0;
+    context.Dr7 &= ~ReturnBreakBits;
+    context.ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+}
+
 LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     const auto unframedSite = LibcUnframedFaultSite_nid_no_patch(info);
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) {
@@ -726,10 +764,7 @@ LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
         if (queued != nullptr) break;
     }
     if (queued == nullptr && !ArmedOnThread(self, at)) return EXCEPTION_CONTINUE_SEARCH;
-    context->Dr0 = 0;
-    context->Dr6 = 0;
-    context->Dr7 &= ~ReturnBreakBits;
-    context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+    ClearReturnBreak(*context);
     if (queued == nullptr) return EXCEPTION_CONTINUE_EXECUTION;
     if (context->Rip == at && !queued->taken.exchange(true, std::memory_order_acq_rel)) {
         auto* stored = new Delivery{queued->handler, queued->signum, *context, {}, 0};
@@ -1120,6 +1155,37 @@ bool DeliverHostFault(void* exceptionPointers) noexcept {
     context.Rsp = (context.Rsp - RedZone) & ~static_cast<DWORD64>(15);
     context.Rip = reinterpret_cast<DWORD64>(&Aps5FaultEntryStub);
     return true;
+}
+
+LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
+    constexpr DWORD TrapFlag = 0x100u;
+    auto& context = *info->ContextRecord;
+    const DWORD self = GetCurrentThreadId();
+    for (auto& entry : ReturnBreaks()) {
+        if (entry.thread.load(std::memory_order_acquire) != self) continue;
+        if ((context.EFlags & TrapFlag) != 0) break;
+        const DWORD64 image = ImageBase(context.Rip);
+        const auto kind = CachedKind(image);
+        if (kind == CodeKind::Unknown) UnclassifiedFaultImage().store(image, std::memory_order_release);
+        if (kind != CodeKind::Guest) break;
+        auto& pending = pendingFault;
+        if (pending.handler != nullptr || pending.siginfo) break;
+        auto* queued = ClaimOwnReturn(entry, self);
+        if (queued == nullptr) continue;
+        if (entry.at.load(std::memory_order_acquire) != FaultReturn) ClearReturnBreak(context);
+        const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
+        if (claimed) {
+            pending.handler = queued->handler;
+            pending.raised = true;
+            pending.signum = queued->signum;
+            pending.code = 0;
+            pending.trap = {};
+            EnterPendingFault(pending, context);
+        }
+        ReleaseQueued(queued);
+        if (claimed) break;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 [[noreturn]] void FaultEntry(const void* vectors) {

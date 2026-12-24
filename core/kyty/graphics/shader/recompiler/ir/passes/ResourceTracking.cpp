@@ -378,6 +378,17 @@ private:
 		uint32_t high = 0;
 	};
 
+	struct TripleHash {
+		size_t operator()(const std::array<uint32_t, 3>& key) const noexcept {
+			constexpr uint64_t Multiplier = 0x9E3779B97F4A7C15ull;
+			uint64_t           hash       = 0;
+			for (const auto part: key) {
+				hash = (hash + part) * Multiplier;
+			}
+			return static_cast<size_t>(hash ^ (hash >> 32u));
+		}
+	};
+
 	uint32_t NodeFor(uint32_t variable, uint32_t low, uint32_t high) {
 		if (low == high) return low;
 		const auto [it, inserted] = m_nodes_by_key.try_emplace(
@@ -453,7 +464,7 @@ private:
 			if (found->second == UINT32_MAX) found->second = Unknown(value.GetType());
 			return found->second;
 		}
-		const auto cached = values.emplace(inst, UINT32_MAX).first;
+		auto&      cached = values.emplace(inst, UINT32_MAX).first->second;
 		auto result = UINT32_MAX;
 		const auto arg = [&](uint32_t index) { return Evaluate(inst->Arg(index), current); };
 		switch (inst->GetOpcode()) {
@@ -500,10 +511,10 @@ private:
 				break;
 		}
 		if (result == UINT32_MAX) {
-			if (cached->second == UINT32_MAX) cached->second = Unknown(value.GetType());
-			return cached->second;
+			if (cached == UINT32_MAX) cached = Unknown(value.GetType());
+			return cached;
 		}
-		cached->second = result;
+		cached = result;
 		return result;
 	}
 
@@ -516,9 +527,9 @@ private:
 	bool m_exclude_bound = true;
 	std::vector<Node> m_nodes {{}, {}};
 	std::vector<std::pair<Value, uint32_t>> m_literals;
-	std::array<std::map<const Inst*, uint32_t>, 3> m_values;
-	std::map<std::array<uint32_t, 3>, uint32_t> m_nodes_by_key;
-	std::map<std::array<uint32_t, 3>, uint32_t> m_choices;
+	std::array<std::unordered_map<const Inst*, uint32_t>, 3>          m_values;
+	std::unordered_map<std::array<uint32_t, 3>, uint32_t, TripleHash> m_nodes_by_key;
+	std::unordered_map<std::array<uint32_t, 3>, uint32_t, TripleHash> m_choices;
 	std::map<std::tuple<ValueOpcode, uint64_t, uint32_t, uint32_t>, uint32_t> m_predicates;
 };
 
