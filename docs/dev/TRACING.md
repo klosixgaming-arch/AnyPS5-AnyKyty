@@ -215,3 +215,33 @@ python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-
 
 A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
 both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
+
+### Built-in investigation guide
+
+Run `python tools/diagnostics.py guide --compact` for an index of questions. Choose one topic
+to get its checks, or pass an existing input to select topics from recorded evidence.
+The guide works offline and never launches a game or executes the suggested steps.
+
+```sh
+python tools/diagnostics.py guide crash --json
+python tools/diagnostics.py guide missing-function --input docs/run-report-fixtures/stop-missing-function.json
+python tools/diagnostics.py guide --input docs/run-report-fixtures/killed-recovered.json --compact
+python tools/diagnostics.py guide --input docs/run-report-fixtures/stop-none.json --against docs/run-report-fixtures/stop-crash.json
+python tools/diagnostics.py guide performance --budget-ms 16.667 --compact
+```
+
+Read `suggested_topics` as investigation leads. A crash workflow can also cover an abort.
+For example, the missing-function report has a recorded stop and a missing call. Use
+`inspect_finding` for the highest-ranked finding or choose a step from
+`workflows["missing-function"].steps` to inspect recorded calls. Steps are argument arrays.
+Replace the whole `INPUT` or `AFTER` argument with a trusted local path and pass the array
+after `python tools/diagnostics.py` without a shell. Reuse results for identical steps.
+The guide does not include report messages in command arguments.
+
+With `--input`, the guide parses the artifact. Check `status` and `errors` first. Exit 7 carries
+partial evidence, as in the recovered example. `--top` limits finding references and errors
+to five each by default. Check `findings_omitted` and `errors_omitted` before treating a list
+as exhaustive. `--against` checks both inputs using the comparison rules below.
+`unavailable` lists absent sections and optional budget support. The guide only adds a frame
+budget to suggested commands when the installed digest supports it. Use `guide --full` for all
+workflows. The topic index and static workflows need no input files.
