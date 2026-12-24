@@ -562,6 +562,7 @@ void BatchesUpdateImagesAndDefersHostBarriers(Fixture& fixture) {
 	cmd.FlushDeferredHostReadBarriers();
 	Check(CommandRecorder::RecordedBarriers() == after_flush,
 	      "second FlushDeferredHostReadBarriers is a no-op");
+	scheduler.Finish();
 }
 
 void StressLockFree4kGates(GraphicContext& graphics, uint64_t base, uint64_t bytes) {
