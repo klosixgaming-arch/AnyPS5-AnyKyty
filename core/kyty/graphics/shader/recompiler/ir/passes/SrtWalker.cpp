@@ -192,8 +192,9 @@ struct WalkerPageAnswer {
 	SrtWalkerPage  kind    = SrtWalkerPage::Direct;
 	const uint8_t* backing = nullptr;
 };
+constexpr size_t WalkerPageAnswerSlots = 256u;
 struct WalkerThreadScratch {
-	std::array<WalkerPageAnswer, 4> page_answers;
+	std::array<WalkerPageAnswer, WalkerPageAnswerSlots> page_answers;
 #if defined(ANYPS5_KYTY)
 	std::vector<uint64_t>                      around_loads;
 	std::vector<uint64_t>                      deferred_loads;
@@ -214,7 +215,20 @@ struct WalkerCachedPage {
 	uint64_t       page    = ~uint64_t {0};
 	const uint8_t* backing = nullptr;
 };
-constexpr uint32_t WalkerPageCacheSlots = 4;
+constexpr uint32_t WalkerPageCacheSlots = 32;
+constexpr uint32_t WalkerPageCacheHash  = 0x9e3779b1u;
+constexpr uint32_t WalkerPageCacheShift = 27u;
+static_assert(sizeof(WalkerCachedPage) == 16u);
+static_assert(WalkerPageCacheSlots == (1u << (32u - WalkerPageCacheShift)));
+
+size_t WalkerPageAnswerSlot(uint64_t page_index) noexcept {
+	return static_cast<size_t>((page_index * 0x9e3779b97f4a7c15ull) >> 56u);
+}
+
+uint32_t WalkerPageCacheSlot(uint64_t page_index) noexcept {
+	const uint32_t folded = static_cast<uint32_t>(page_index ^ (page_index >> 20u));
+	return (folded * WalkerPageCacheHash) >> WalkerPageCacheShift;
+}
 
 #if defined(ANYPS5_KYTY)
 thread_local bool t_walker_around     = false;
@@ -243,9 +257,10 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 	if (!g_guest_memory_set.load(std::memory_order_acquire)) {
 		return 0;
 	}
-	const auto page   = address & ~(PageSize - 1);
-	auto&      scratch = WalkerScratch();
-	auto&      answer  = scratch.page_answers[(page / PageSize) % scratch.page_answers.size()];
+	const auto page       = address & ~(PageSize - 1);
+	const auto page_index = page >> 12u;
+	auto&      scratch    = WalkerScratch();
+	auto&      answer     = scratch.page_answers[WalkerPageAnswerSlot(page_index)];
 	if (answer.walk != t_walk || answer.page != page) {
 		answer = {.walk = t_walk, .page = page};
 		answer.kind = g_guest_memory.page(address, t_walker_ahead, answer.backing);
@@ -253,8 +268,8 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 	uint32_t value = 0;
 	if (cache != nullptr && answer.kind != SrtWalkerPage::PerLoad &&
 	    !(t_walker_ahead && t_pending_write != nullptr)) {
-		auto& slot   = cache[(page / PageSize) % WalkerPageCacheSlots];
-		slot.page    = page / PageSize;
+		auto& slot   = cache[WalkerPageCacheSlot(page_index)];
+		slot.page    = page_index;
 		slot.backing = answer.kind == SrtWalkerPage::Backing ? answer.backing : nullptr;
 	}
 	switch (answer.kind) {
@@ -317,8 +332,11 @@ void LoadGuest(Xbyak::CodeGenerator& code, size_t cache, [[maybe_unused]] uint32
 	Xbyak::Label direct, done, slow;
 	code.mov(code.rax, code.r10);
 	code.shr(code.rax, 12);
-	code.mov(code.r11d, code.eax);
-	code.and_(code.r11d, WalkerPageCacheSlots - 1u);
+	code.mov(code.r11, code.rax);
+	code.shr(code.r11, 20);
+	code.xor_(code.r11d, code.eax);
+	code.imul(code.r11d, code.r11d, static_cast<int>(WalkerPageCacheHash));
+	code.shr(code.r11d, WalkerPageCacheShift);
 	code.shl(code.r11d, 4);
 	code.add(code.r11, code.rdx);
 	code.cmp(code.rax, code.qword[code.r11 + cache]);
@@ -1935,9 +1953,11 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		c.mov(c.qword[At(entry.slot)], c.rax);
 	}
 	if (m_has_guest_load) {
+		c.mov(c.rax, -1);
+		c.xor_(c.ecx, c.ecx);
 		for (uint32_t slot = 0; slot < WalkerPageCacheSlots; ++slot) {
-			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)))], -1);
-			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)) + 8u)], 0);
+			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)))], c.rax);
+			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)) + 8u)], c.rcx);
 		}
 	}
 	Zero(m_reach, m_states_end - m_reach);
