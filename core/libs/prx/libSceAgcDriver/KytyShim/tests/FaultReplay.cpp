@@ -828,12 +828,41 @@ void StormRetirement() {
     g_storm = nullptr;
 }
 
+void SlotTableTracking() {
+    Require(Replay::g_active_slots.load() == 0u, "slot table was not idle initially");
+    Require(Replay::Find(0x100001) == nullptr, "idle Find returned non-null");
+    constexpr std::int64_t t1 = 0x100001;
+    auto*                  s1 = Replay::Claim(t1);
+    Require(s1 != nullptr, "Claim failed for t1");
+    Require(Replay::g_active_slots.load() == 1u, "active slot count mismatch after claiming t1");
+    Require(Replay::Find(t1) == s1, "Find failed to locate t1");
+    Require(Replay::Find(t1 + 4) == nullptr, "Find matched absent thread");
+    const auto   home = Replay::SlotHome(t1);
+    std::int64_t t2   = t1 + 1;
+    while (Replay::SlotHome(t2) != home) ++t2;
+    auto* s2 = Replay::Claim(t2);
+    Require(s2 != nullptr && s2 != s1, "Claim failed for colliding t2");
+    Require(Replay::g_active_slots.load() == 2u, "active slot count mismatch after claiming t2");
+    Require(Replay::Find(t1) == s1 && Replay::Find(t2) == s2, "Find failed with colliding active slots");
+    Replay::ReleaseSlot(s1);
+    Require(Replay::g_active_slots.load() == 1u, "active slot count mismatch after releasing s1");
+    Require(Replay::Find(t1) == nullptr, "Find still matched released t1");
+    Require(Replay::Find(t2) == s2, "Find lost displaced t2 after home slot release");
+    Replay::ReleaseSlot(s2);
+    Require(Replay::g_active_slots.load() == 0u, "active slot count did not return to zero");
+    Require(Replay::Find(t2) == nullptr, "Find still matched released t2");
+    for (std::size_t word = 0; word < Replay::SlotMaskWords; ++word) {
+        Require(Replay::g_slot_mask[word].load() == 0u, "slot occupancy mask remained dirty after release");
+    }
+}
+
 }
 
 int main() {
     Decoding();
     StoreDecoding();
     BulkStoreDecoding();
+    SlotTableTracking();
 #ifdef _WIN32
     const HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, PageSize, nullptr);
     Require(mapping != nullptr, "could not create the page mapping");
