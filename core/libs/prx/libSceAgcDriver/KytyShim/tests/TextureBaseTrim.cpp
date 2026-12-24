@@ -566,12 +566,14 @@ void BatchesUpdateImagesAndDefersHostBarriers(Fixture& fixture) {
 }
 
 void StressLockFree4kGates(GraphicContext& graphics, uint64_t base, uint64_t bytes) {
-	RenderContext   stress(graphics);
+	auto            stress_owner = std::make_unique<RenderContext>(graphics);
+	auto&           stress       = *stress_owner;
 	stress.InitializeGpu(nullptr);
 	auto&           gpu       = stress.GetGpu();
 	auto&           textures  = stress.GetTextureCache();
 	auto&           scheduler = stress.GetCommandScheduler();
-	CommandProcessor processor(stress, 0);
+	auto            processor_owner = std::make_unique<CommandProcessor>(stress, 0);
+	auto&           processor       = *processor_owner;
 
 	const uint64_t at = (base + 0x3fffffu) & ~uint64_t {0x3fffffu};
 	Check(at + 0x200000u <= base + bytes, "stress test 2 MiB span in one 4 MiB leaf fits guest mapping");
@@ -754,6 +756,53 @@ void AllowsEqualAddressIncompatibleMipOverlap(Fixture& fixture) {
 	      "equal-address incompatible mip-layout overlap allocates replacement without aborting");
 }
 
+void LockFreeInvalidationAndMetaChecks(Fixture& fixture) {
+	const uint64_t region = fixture.Region();
+	const uint64_t at     = (region + 0xffffu) & ~uint64_t {0xffffu};
+	auto&          textures = fixture.renderer.GetTextureCache();
+
+	TextureCache::ImageDesc desc {};
+	desc.info.data.address     = at;
+	desc.info.type             = Prospero::ImageType::kColor2D;
+	desc.info.tile_mode        = Prospero::TileMode::kLinear;
+	desc.info.guest_format     = Prospero::BufferFormat::k8_8_8_8UNorm;
+	desc.info.pixel_format     = vk::Format::eR8G8B8A8Unorm;
+	desc.info.extent           = vk::Extent3D {64u, 64u, 1u};
+	desc.info.pitch            = 64u;
+	desc.info.resources.levels = 1u;
+	desc.info.resources.layers = 1u;
+	desc.info.UpdateSize();
+	desc.type                  = TextureCache::BindingType::Texture;
+	desc.view_info.format      = desc.info.pixel_format;
+	desc.view_info.usage       = vk::ImageUsageFlagBits::eSampled;
+
+	const auto id = textures.FindImage(desc);
+	Check(static_cast<bool>(id), "LockFreeInvalidationAndMetaChecks creates test image");
+	if (!id) return;
+	(void)textures.FindTexture(id, desc);
+	Check(!textures.IsRegionGpuModified(at, desc.info.data.size) &&
+	          textures.TryIsRegionGpuModified(at, desc.info.data.size) == std::optional<bool> {false},
+	      "clean registered image reports not GPU-modified through lock-free gate");
+	textures.MarkGpuWritten(id);
+	Check(textures.IsRegionGpuModified(at, desc.info.data.size) &&
+	          textures.TryIsRegionGpuModified(at, desc.info.data.size) == std::optional<bool> {true},
+	      "GPU-written image reports GPU-modified");
+	textures.InvalidateMemoryFromGPU(at + 4096u, 4096u);
+	Check(textures.IsRegionGpuModified(at, desc.info.data.size),
+	      "InvalidateMemoryFromGPU on non-base offset preserves GPU-modified image");
+	textures.InvalidateMemoryFromGPU(at, desc.info.data.size);
+	Check(!textures.IsRegionGpuModified(at, desc.info.data.size) &&
+	          textures.TryIsRegionGpuModified(at, desc.info.data.size) == std::optional<bool> {false} &&
+	          textures.GetImage(id).IsBufferModified(),
+	      "InvalidateMemoryFromGPU at exact image base clears GPU-modified and marks buffer-modified");
+	Check(!textures.IsMeta(at) && !textures.CoversMeta(at, 4096u) && !textures.IsMetaCleared(at, 0u, 1u) &&
+	          !textures.ClearMeta({at, 4096u}),
+	      "surface meta fast paths return false outside metadata bounds");
+	Check(textures.FindImageFromRange(at, desc.info.data.size, false) == id &&
+	          !textures.FindImageFromRange(at + desc.info.data.size + 65536u, 4096u, false),
+	      "FindImageFromRange finds exact image and skips unregistered pages");
+}
+
 int Replay() {
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -767,7 +816,7 @@ int Replay() {
 	}
 	if (!gpu.graphics.CreateAllocator()) return 1;
 	void*              guest = nullptr;
-	constexpr uint64_t bytes = 0x1600000u;
+	constexpr uint64_t bytes = 0x1800000u;
 	if (sceKernelMapFlexibleMemory(&guest, bytes, 3, 0) != 0 || guest == nullptr) {
 		Check(false, "map backing for the textures");
 		return 1;
@@ -780,16 +829,17 @@ int Replay() {
 	}
 	const auto base = (mapped + 0xffffu) & ~uint64_t {0xffffu};
 	{
-		Fixture fixture(gpu.graphics, base, bytes - (base - mapped));
-		Trims(fixture, enabled);
-		TracksGpuModifiedImagePages(fixture);
-		LockFree4kGates(fixture);
-		BatchesUpdateImagesAndDefersHostBarriers(fixture);
-		AllowsEqualAddressIncompatibleMipOverlap(fixture);
+		auto fixture = std::make_unique<Fixture>(gpu.graphics, base, bytes - (base - mapped));
+		Trims(*fixture, enabled);
+		TracksGpuModifiedImagePages(*fixture);
+		LockFree4kGates(*fixture);
+		BatchesUpdateImagesAndDefersHostBarriers(*fixture);
+		AllowsEqualAddressIncompatibleMipOverlap(*fixture);
+		LockFreeInvalidationAndMetaChecks(*fixture);
 		if (enabled) {
-			ReusesCoarserCut(fixture);
-			CutsAtTheNearestMatchingLevel(fixture);
-			KeepsWholeUnderGpuWrites(fixture);
+			ReusesCoarserCut(*fixture);
+			CutsAtTheNearestMatchingLevel(*fixture);
+			KeepsWholeUnderGpuWrites(*fixture);
 		}
 	}
 	StressLockFree4kGates(gpu.graphics, base, bytes - (base - mapped));
