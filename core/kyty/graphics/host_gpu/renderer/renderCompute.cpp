@@ -1019,7 +1019,7 @@ struct IndirectThreadPass {
 
 	template <typename Recorder>
 	void Record(const Recorder& vk_buffer, const vk::DescriptorBufferInfo (&infos)[3], Push push,
-	            uint64_t shader_hash) {
+	            uint64_t shader_hash, bool include_write_hazard = false) {
 		const auto tick = scheduler.CurrentTick();
 		bool       schedule_drain = false;
 		auto       slot = clamps->Acquire(tick, shader_hash, schedule_drain);
@@ -1041,6 +1041,9 @@ struct IndirectThreadPass {
 		vk::MemoryBarrier before {};
 		before.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite |
 		                       vk::AccessFlagBits::eHostWrite;
+		if (include_write_hazard) {
+			before.srcAccessMask |= vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		}
 		before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
 		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
 		                          vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0, nullptr,
@@ -1053,6 +1056,10 @@ struct IndirectThreadPass {
 		after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 		after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
 		                      vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eHostRead;
+		if (include_write_hazard) {
+			after.srcAccessMask |= vk::AccessFlagBits::eShaderRead;
+			after.dstAccessMask |= vk::AccessFlagBits::eShaderWrite;
+		}
 		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 		                          vk::PipelineStageFlagBits::eDrawIndirect |
 		                              vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eHost,
@@ -1176,7 +1183,13 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	push.groups_index   = 0;
 	push.limit_index    = LimitIndex;
 	push.shared_groups  = shared_groups;
-	pass.Record(vk_buffer, infos, push, program.shader_hash);
+	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
+	    HasShaderBufferWrites(input_info.stage) || self_sized_writes ||
+	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
+		    return image.written && image.resource_class ==
+		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
+	    });
+	pass.Record(vk_buffer, infos, push, program.shader_hash, has_storage_writes);
 
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -1184,15 +1197,6 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
 	                                                              program.shader_hash);
 #endif
-	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
-	    HasShaderBufferWrites(input_info.stage) || self_sized_writes ||
-	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
-		    return image.written && image.resource_class ==
-		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
-	    });
-	if (has_storage_writes) {
-		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
-	}
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 	pipeline.last_use = PipelineCache::UseClock();
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
@@ -1206,7 +1210,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 bool RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
                                                 const vk::DispatchIndirectCommand& args, uint32_t shared_groups,
                                                 uint64_t shader_hash, vk::Buffer& dispatch_buffer,
-                                                uint64_t& dispatch_offset) {
+                                                uint64_t& dispatch_offset, bool include_write_hazard) {
 	const auto [args_buffer, args_offset] =
 	    m_context.GetBufferCache().ObtainRange(args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
@@ -1243,7 +1247,8 @@ bool RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t 
 	push.groups_index  = 0;
 	push.limit_index   = 4;
 	push.shared_groups = shared_groups;
-	ThreadPass(m_indirect_thread_pass, m_context).Record(buffer.Handle(), infos, push, shader_hash);
+	ThreadPass(m_indirect_thread_pass, m_context)
+	    .Record(buffer.Handle(), infos, push, shader_hash, include_write_hazard);
 	dispatch_buffer = stream.Handle();
 	dispatch_offset = scratch_offset;
 	return true;
@@ -1357,10 +1362,13 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 				return;
 			}
 		}
-		vk::Buffer dispatch_buffer = nullptr;
-		uint64_t   dispatch_offset = 0;
-		const bool args_synced = RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, args, shared_groups,
-		                                                    program.shader_hash, dispatch_buffer, dispatch_offset);
+		const bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
+		const bool will_chain         = m_dispatch_chained && m_deferred_barrier;
+		vk::Buffer dispatch_buffer    = nullptr;
+		uint64_t   dispatch_offset    = 0;
+		const bool args_synced        = RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, args, shared_groups,
+		                                                           program.shader_hash, dispatch_buffer, dispatch_offset,
+		                                                           has_storage_writes && !will_chain);
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});
 #if defined(ANYPS5_KYTY)
@@ -1368,27 +1376,24 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		                                                              program.shader_hash);
 #endif
 		const auto vk_buffer = buffer.Handle();
-		const bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
 		if (rt_pass == 0) {
 			LearnThinDispatch(input_info, pipeline, bindings, cs_regs, mode, has_storage_writes, indirect_writes);
 		} else {
 			NoteThinRefused(Thin::Refusal::Checks, false);
 		}
 		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
-		if (!chained) {
+		if (!chained && !args_synced) {
 			if (has_storage_writes) {
 				ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 			}
-			if (!args_synced) {
-				vk::MemoryBarrier barrier {};
-				barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-				barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
-				vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
-				                              vk::PipelineStageFlagBits::eComputeShader |
-				                              vk::PipelineStageFlagBits::eTransfer,
-				                          vk::PipelineStageFlagBits::eDrawIndirect, {},
-				                          1, &barrier, 0, nullptr, 0, nullptr);
-			}
+			vk::MemoryBarrier barrier {};
+			barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+			barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+			vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
+			                              vk::PipelineStageFlagBits::eComputeShader |
+			                              vk::PipelineStageFlagBits::eTransfer,
+			                          vk::PipelineStageFlagBits::eDrawIndirect, {},
+			                          1, &barrier, 0, nullptr, 0, nullptr);
 		}
 		if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 		pipeline.last_use = PipelineCache::UseClock();

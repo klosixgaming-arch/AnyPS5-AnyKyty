@@ -210,6 +210,7 @@ private:
 	[[nodiscard]] bool Unshare(Imported& import);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
+	void               WriteEntriesBatch(std::span<const Imported> batch);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
 	void               Retire(Imported& import, uint64_t tick);
 	bool               WaitTick(uint64_t tick);

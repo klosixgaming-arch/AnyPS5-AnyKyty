@@ -615,12 +615,14 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 	buffer.EndRendering();
 	m_context.GetOcclusionQueries().WriteForReaders();
 
+	const bool will_chain      = m_dispatch_chained && m_deferred_barrier;
 	vk::Buffer dispatch_buffer = nullptr;
 	uint64_t   dispatch_offset = 0;
 	bool       args_synced     = false;
 	if (args_addr != 0) {
 		args_synced = RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, indirect_args, 0,
-		                                         bound.module->info.shader_hash, dispatch_buffer, dispatch_offset);
+		                                         bound.module->info.shader_hash, dispatch_buffer, dispatch_offset,
+		                                         bound.writes && !will_chain);
 	}
 
 	const std::array<std::span<const uint32_t>, 2>                 shader_data_spans {shader_data, {}};
@@ -644,7 +646,7 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 #endif
 	const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
 	if (!chained) {
-		if (bound.writes) {
+		if (bound.writes && !args_synced) {
 			ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		}
 		if (args_addr != 0 && !args_synced) {

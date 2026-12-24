@@ -265,7 +265,11 @@ void Probe(GraphicContext& graphics) {
 		Require(gpu_count == 19, "GPU-written dimensions produced the wrong count");
 		const auto batch_tick = scheduler.CurrentTick();
 		Dispatch(processor, dimensions_code, args, sizeof(cpu_dimensions));
+		const auto barriers_before_indirect = CommandRecorder::RecordedBarriers();
 		Dispatch(processor, counter_code, output, sizeof(uint32_t), args);
+		const auto gpu_indirect_barriers = CommandRecorder::RecordedBarriers() - barriers_before_indirect;
+		Require(gpu_indirect_barriers <= 2,
+		        "GPU-written indirect dispatch emitted a redundant write-hazard barrier");
 		if (max_y < UINT32_MAX) {
 			Dispatch(processor, clamp_code, args, sizeof(cpu_dimensions));
 			Dispatch(processor, counter_code, output, sizeof(uint32_t), args);
@@ -277,9 +281,11 @@ void Probe(GraphicContext& graphics) {
 		scheduler.PopPendingOperations();
 		const auto batched_count = ReadCounter(cache, output);
 		Require(batched_count == 43, "batched same-tick GPU indirect dispatches produced the wrong count");
-		std::printf("CPU dispatch readbacks %llu -> %llu; counter direct 1, CPU %u, zero 7, GPU %u, batched %u\n",
-		            static_cast<unsigned long long>(readbacks_before),
-		            static_cast<unsigned long long>(readbacks_after), cpu_count, gpu_count, batched_count);
+		std::printf(
+		    "CPU dispatch readbacks %llu -> %llu; counter direct 1, CPU %u, zero 7, GPU %u, batched %u; indirect barriers %llu\n",
+		    static_cast<unsigned long long>(readbacks_before),
+		    static_cast<unsigned long long>(readbacks_after), cpu_count, gpu_count, batched_count,
+		    static_cast<unsigned long long>(gpu_indirect_barriers));
 	}
 	Require(sceKernelMunmap(code, 3 * Page) == 0, "could not unmap synthetic guest memory");
 }
