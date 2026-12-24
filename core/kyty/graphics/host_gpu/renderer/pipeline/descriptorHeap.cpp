@@ -476,15 +476,33 @@ void DescriptorHeap::ForgetLayout(vk::DescriptorSetLayout layout) {
 
 void DescriptorHeap::TrimCompletedPools() {
 	++m_trims;
-	if (m_pending_pools.size() <= SparePools && m_one_shot_pools.empty()) {
+	const bool   crowded     = m_graphics.LocalMemoryCrowded();
+	const size_t keep_pools  = crowded ? CrowdedSparePools : SparePools;
+	const size_t keep_tables = crowded ? CrowdedSpareTablePools : SpareTablePools;
+	if (m_pending_pools.size() <= keep_pools && m_one_shot_pools.empty() && m_table_pending.empty() &&
+	    m_table_spare.size() <= keep_tables) {
 		return;
 	}
 	m_master_semaphore.Refresh();
 	(void)ReclaimCompletedOneShotPools();
-	while (m_pending_pools.size() > SparePools && m_master_semaphore.IsFree(m_pending_pools[SparePools].second) &&
-	       m_trims - m_pending_pools.front().first.retired_trim > SpareIdleTrims) {
+	while (m_pending_pools.size() > keep_pools && m_master_semaphore.IsFree(m_pending_pools[keep_pools].second) &&
+	       (crowded || m_trims - m_pending_pools.front().first.retired_trim > SpareIdleTrims)) {
 		MemoryTelemetry::Destroy(m_graphics.device, m_pending_pools.front().first.pool);
 		m_pending_pools.pop_front();
+	}
+	while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second)) {
+		const auto pool = m_table_pending.front().first;
+		m_table_pending.pop_front();
+		if (m_table_spare.size() < keep_tables) {
+			EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
+			m_table_spare.push_back(pool);
+		} else {
+			MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
+		}
+	}
+	while (m_table_spare.size() > keep_tables) {
+		MemoryTelemetry::Destroy(m_graphics.device, m_table_spare.back().pool);
+		m_table_spare.pop_back();
 	}
 }
 
