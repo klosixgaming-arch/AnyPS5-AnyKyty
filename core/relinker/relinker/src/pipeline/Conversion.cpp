@@ -24,6 +24,7 @@
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <relinker/pipeline/RedZoneFraming.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
+#include <cstdlib>
 #include <relinker/analysis/SceCodeExtent.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
 #include <map>

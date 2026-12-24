@@ -669,6 +669,9 @@ class ReleasePackageTests(unittest.TestCase):
         self.compression_license = self.source / "3rdparty/zstd/LICENSE"
         self.compression_license.parent.mkdir(parents=True)
         self.compression_license.write_bytes(b"compression license")
+        tracy_license = self.source / "3rdparty/tracy/LICENSE"
+        tracy_license.parent.mkdir(parents=True, exist_ok=True)
+        tracy_license.write_bytes(b"tracy license")
         self.winpthreads_notice = self.source / "core/libs/Winpthreads-COPYING.txt"
         self.winpthreads_notice.write_bytes(b"winpthreads notice\n")
         (libraries / "unpatched").mkdir()
@@ -705,10 +708,10 @@ class ReleasePackageTests(unittest.TestCase):
         before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (self.library, self.unpatched, self.implib)}
         package_release.package("linux", self.build, self.output, "v1")
         with zipfile.ZipFile(self.output / "prx-linux-unpatched-v1.zip") as archive:
-            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
+            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
             self.assertEqual(archive.read("libs/libc.prx"), b"original exports")
         with tarfile.open(self.output / "prx-linux-unpatched-v1.tar.gz") as archive:
-            self.assertEqual(archive.getnames(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
+            self.assertEqual(archive.getnames(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
             self.assertEqual(archive.extractfile("libs/libc.prx").read(), b"original exports")
         for path, (content, timestamp) in before.items():
             self.assertEqual(path.read_bytes(), content)
@@ -914,6 +917,28 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertEqual(archive.read("libs/licenses/zstd.txt"), b"compression license")
             with tarfile.open(self.output / (stem + ".tar.gz")) as archive:
                 self.assertEqual(archive.extractfile("libs/licenses/zstd.txt").read(), b"compression license")
+
+    def test_project_license_in_archives(self):
+        package_release.package("linux", self.build, self.output, "v1")
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                self.assertEqual(archive.read("libs/LICENSE"), b"project license")
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile("libs/LICENSE").read(), b"project license")
+
+    def test_missing_or_empty_project_license_preserves_existing_outputs(self):
+        package_release.package("linux", self.build, self.output, "v1")
+        previous = {file.name: file.read_bytes() for file in self.output.iterdir()}
+        project_license = self.source / "LICENSE"
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                if empty:
+                    project_license.touch()
+                else:
+                    project_license.unlink()
+                with self.assertRaisesRegex(RuntimeError, r"Missing or empty release file: .*source[/\\]LICENSE"):
+                    package_release.package("linux", self.build, self.output, "v1")
+                self.assertEqual({file.name: file.read_bytes() for file in self.output.iterdir()}, previous)
 
     def test_package_without_mimalloc_license_preserves_existing_outputs(self):
         self.allocator_license.unlink()
@@ -1139,7 +1164,7 @@ class ReleasePackageTests(unittest.TestCase):
         package_release.package("windows", self.build, self.output, "v1")
         notice = "libs/licenses/winpthreads.txt"
         with zipfile.ZipFile(self.output / "prx-windows-v1.zip") as archive:
-            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt", notice, *("libs/" + name for name in names + allocator)})
+            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt", notice, *("libs/" + name for name in names + allocator)})
             self.assertEqual(archive.read(notice), self.winpthreads_notice.read_bytes())
             for name in names + allocator:
                 self.assertEqual(archive.read("libs/" + name), name.encode())
@@ -1152,7 +1177,7 @@ class ReleasePackageTests(unittest.TestCase):
         with zipfile.ZipFile(self.output / "prx-windows-unpatched-v1.zip") as archive:
             self.assertEqual(archive.read("libs/libc.prx"), b"original exports")
             self.assertEqual(archive.read("libs/implib/libc.dll.a"), b"import archive")
-            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/implib/libc.dll.a", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt", notice, *("libs/" + name for name in names + allocator)})
+            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/implib/libc.dll.a", "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt", notice, *("libs/" + name for name in names + allocator)})
             self.assertEqual(archive.read(notice), self.winpthreads_notice.read_bytes())
         with tarfile.open(self.output / "prx-windows-unpatched-v1.tar.gz") as archive:
             self.assertEqual(archive.extractfile(notice).read(), self.winpthreads_notice.read_bytes())
@@ -1362,7 +1387,8 @@ class ReleasePackageTests(unittest.TestCase):
                 client = directory / name
                 client.write_bytes(platform.encode() + b" Tracy client")
                 cache = "APS5_ENABLE_TRACY:BOOL=ON\n"
-                expected = {"libs/libc.prx", "libs/" + name, "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"}
+                notice = "libs/licenses/tracy.txt"
+                expected = {"libs/libc.prx", "libs/" + name, "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt", notice}
                 if platform == "linux":
                     expected.add("libs/libmimalloc.so")
                 if platform == "windows":
@@ -1395,7 +1421,7 @@ class ReleasePackageTests(unittest.TestCase):
                 output = self.output / str(index)
                 package_release.package("linux", self.build, output, "v1")
                 with zipfile.ZipFile(output / "prx-linux-v1.zip") as archive:
-                    self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
+                    self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
 
     def test_linux_sanitizer_packages_match_the_configured_library_set(self):
         guest_sanitizer = "libSceAddressSanitizer.prx"
@@ -1420,7 +1446,7 @@ class ReleasePackageTests(unittest.TestCase):
                 (self.build / "CMakeCache.txt").write_text(f"{option}:BOOL=ON\n", encoding="utf-8")
                 package_release.package("linux", self.build, self.output, "v1")
                 for name in ("prx-linux-v1", "prx-linux-unpatched-v1"):
-                    expected = ["libs/libc.prx", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"]
+                    expected = ["libs/libc.prx", "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"]
                     with zipfile.ZipFile(self.output / (name + ".zip")) as archive:
                         self.assertEqual(archive.namelist(), expected)
                     with tarfile.open(self.output / (name + ".tar.gz")) as archive:
@@ -1499,17 +1525,17 @@ class ReleasePackageTests(unittest.TestCase):
         with working_directory(self.source):
             package_release.package("linux", self.build, self.output, "v1.0")
         with zipfile.ZipFile(self.output / "prx-linux-v1.0.zip") as archive:
-            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
+            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
 
     def test_removed_libraries_are_not_packaged_from_a_reused_build(self):
         stale = self.library.with_name("libRemoved.prx")
         stale.write_bytes(b"obsolete library")
         package_release.package("linux", self.build, self.output, "v1.0")
         with zipfile.ZipFile(self.output / "prx-linux-v1.0.zip") as archive:
-            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
+            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
             self.assertEqual(archive.read("libs/libc.prx"), b"library bytes")
         with tarfile.open(self.output / "prx-linux-v1.0.tar.gz") as archive:
-            self.assertEqual(archive.getnames(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
+            self.assertEqual(archive.getnames(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/LICENSE", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
             self.assertEqual(archive.extractfile("libs/libc.prx").read(), b"library bytes")
         self.assertEqual(stale.read_bytes(), b"obsolete library")
 
@@ -2173,6 +2199,7 @@ class ReleaseAssetsTests(unittest.TestCase):
             root = Path(tmp)
             source = root / "source"
             (source / "core/libs/prx/libc").mkdir(parents=True)
+            (source / "LICENSE").write_bytes(b"project license")
             (source / "3rdparty/mimalloc").mkdir(parents=True)
             (source / "3rdparty/mimalloc/LICENSE").write_bytes(b"allocator license")
             (source / "3rdparty/zstd").mkdir(parents=True)
