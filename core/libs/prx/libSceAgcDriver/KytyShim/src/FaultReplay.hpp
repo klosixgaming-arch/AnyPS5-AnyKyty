@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -86,6 +87,13 @@ struct Slot {
 
 inline Slot              g_slots[Slots];
 inline std::atomic<bool> g_broken {false};
+
+constexpr std::size_t SlotMaskWords = Slots / 64u;
+static_assert((Slots & (Slots - 1u)) == 0u);
+static_assert(Slots % 64u == 0u);
+
+inline std::atomic<std::uint32_t> g_active_slots {0};
+inline std::atomic<std::uint64_t> g_slot_mask[SlotMaskWords] {};
 
 struct ReplayStormSlot {
     std::atomic<std::uint64_t> page_and_count {0};
@@ -762,21 +770,51 @@ inline std::int64_t CurrentThread() {
 #endif
 }
 
+inline std::size_t SlotHome(std::int64_t thread) {
+    auto x = static_cast<std::uint64_t>(thread);
+    x ^= x >> 33u;
+    x *= 0xff51afd7ed558ccdu;
+    x ^= x >> 33u;
+    return static_cast<std::size_t>(x) & (Slots - 1u);
+}
+
 inline Slot* Find(std::int64_t thread) {
-    for (std::size_t probe = 0; probe < Slots; probe++) {
-        auto& slot = g_slots[(static_cast<std::size_t>(thread) + probe) % Slots];
-        if (slot.thread.load(std::memory_order_acquire) == thread) return &slot;
+    if (g_active_slots.load(std::memory_order_acquire) == 0u) return nullptr;
+    const auto home = SlotHome(thread);
+    if (g_slots[home].thread.load(std::memory_order_acquire) == thread) return &g_slots[home];
+    for (std::size_t word = 0; word < SlotMaskWords; ++word) {
+        auto bits = g_slot_mask[word].load(std::memory_order_acquire);
+        while (bits != 0u) {
+            const auto bit   = static_cast<std::size_t>(std::countr_zero(bits));
+            const auto index = (word << 6u) | bit;
+            if (g_slots[index].thread.load(std::memory_order_acquire) == thread) return &g_slots[index];
+            bits &= bits - 1u;
+        }
     }
     return nullptr;
 }
 
 inline Slot* Claim(std::int64_t thread) {
+    g_active_slots.fetch_add(1u, std::memory_order_acq_rel);
+    const auto home = SlotHome(thread);
     for (std::size_t probe = 0; probe < Slots; probe++) {
-        auto&        slot = g_slots[(static_cast<std::size_t>(thread) + probe) % Slots];
-        std::int64_t free = 0;
-        if (slot.thread.compare_exchange_strong(free, thread, std::memory_order_acq_rel)) return &slot;
+        const auto   index = (home + probe) & (Slots - 1u);
+        auto&        slot  = g_slots[index];
+        std::int64_t free  = 0;
+        if (slot.thread.compare_exchange_strong(free, thread, std::memory_order_acq_rel)) {
+            g_slot_mask[index >> 6u].fetch_or(std::uint64_t {1} << (index & 63u), std::memory_order_release);
+            return &slot;
+        }
     }
+    g_active_slots.fetch_sub(1u, std::memory_order_release);
     return nullptr;
+}
+
+inline void ReleaseSlot(Slot* slot) {
+    const auto index = static_cast<std::size_t>(slot - g_slots);
+    g_slot_mask[index >> 6u].fetch_and(~(std::uint64_t {1} << (index & 63u)), std::memory_order_acq_rel);
+    slot->thread.store(0, std::memory_order_release);
+    g_active_slots.fetch_sub(1u, std::memory_order_release);
 }
 
 #ifndef _WIN32
@@ -789,6 +827,7 @@ inline void BlockAsynchronousSignals(sigset_t& mask) {
 #endif
 
 inline bool Finish(Context& context, bool retired = true, StoreRange* stored = nullptr) {
+    if (g_active_slots.load(std::memory_order_acquire) == 0u) return false;
     auto* slot = Find(CurrentThread());
     if (slot == nullptr) return false;
     auto* reg = Register(context, slot->reg);
@@ -798,7 +837,7 @@ inline bool Finish(Context& context, bool retired = true, StoreRange* stored = n
     context.uc_sigmask = slot->mask;
 #endif
     if (stored != nullptr) *stored = retired ? slot->store : StoreRange {};
-    slot->thread.store(0, std::memory_order_release);
+    ReleaseSlot(slot);
     return true;
 }
 
@@ -868,6 +907,7 @@ inline std::uint64_t EffectiveAddress(Context& context, const Operand& operand) 
 }
 
 inline int Resume(Context& context, std::uint64_t rip, std::uint64_t rsp) {
+    if (g_active_slots.load(std::memory_order_acquire) == 0u) return -1;
     auto* active = Find(CurrentThread());
     if (active == nullptr) return -1;
     if (active->rip != rip || active->rsp != rsp) return 0;
