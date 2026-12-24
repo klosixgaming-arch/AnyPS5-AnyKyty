@@ -480,13 +480,17 @@ WaveSplitCheck& RenderExecutor::SplitCheck() {
 	return *m_split_check;
 }
 
-bool RenderExecutor::BeginGenericCheck(const ShaderComputeInputInfo& exact, const CommandBuffer& buffer,
-                                       ShaderComputeInputInfo& generic, ShaderRecompiler::IR::ResourceSnapshot& aligned) {
+static bool GenericComputeCheckEnabled() {
 	static const bool enabled = [] {
 		const char* setting = std::getenv("KYTY_GENERIC_COMPUTE_CHECK");
 		return setting != nullptr && std::string_view(setting) == "1";
 	}();
-	if (!enabled) return false;
+	return enabled;
+}
+
+bool RenderExecutor::BeginGenericCheck(const ShaderComputeInputInfo& exact, const CommandBuffer& buffer,
+                                       ShaderComputeInputInfo& generic, ShaderRecompiler::IR::ResourceSnapshot& aligned) {
+	if (!GenericComputeCheckEnabled()) return false;
 	if (!m_generic_check) m_generic_check = std::make_shared<WaveSplitCheck>(m_context, true);
 	generic = exact;
 	return m_context.GetPipelineCache().GetGenericCheckStage(exact.stage, generic.stage, aligned) &&
@@ -823,12 +827,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			                                         m_refused_fill.value, false);
 		}
 	};
-	ShaderComputeInputInfo generic;
-	ShaderRecompiler::IR::ResourceSnapshot aligned;
-	if (BeginGenericCheck(input_info, buffer, generic, aligned)) {
-		record(generic, 5);
-		record(input_info, m_generic_check->Active() ? 6 : 0);
-		return;
+	if (GenericComputeCheckEnabled()) {
+		ShaderComputeInputInfo generic;
+		ShaderRecompiler::IR::ResourceSnapshot aligned;
+		if (BeginGenericCheck(input_info, buffer, generic, aligned)) {
+			record(generic, 5);
+			record(input_info, m_generic_check->Active() ? 6 : 0);
+			return;
+		}
 	}
 	if (RtCheck().Sample(*compute_module, buffer)) {
 		const auto             hash   = compute_module->info.shader_hash;
@@ -1432,12 +1438,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		m_deferred_barrier_queue = m_guest_queue;
 		ResetBindings();
 	};
-	ShaderComputeInputInfo generic;
-	ShaderRecompiler::IR::ResourceSnapshot aligned;
-	if (BeginGenericCheck(input_info, buffer, generic, aligned)) {
-		record(generic, 5);
-		record(input_info, m_generic_check->Active() ? 6 : 0);
-		return;
+	if (GenericComputeCheckEnabled()) {
+		ShaderComputeInputInfo generic;
+		ShaderRecompiler::IR::ResourceSnapshot aligned;
+		if (BeginGenericCheck(input_info, buffer, generic, aligned)) {
+			record(generic, 5);
+			record(input_info, m_generic_check->Active() ? 6 : 0);
+			return;
+		}
 	}
 	if (RtCheck().Sample(*compute_module, buffer)) {
 		const auto             hash   = compute_module->info.shader_hash;
