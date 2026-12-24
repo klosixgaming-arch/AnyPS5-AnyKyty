@@ -340,6 +340,21 @@ struct PrepareLibrariesLast {
 };
 #endif
 
+constexpr size_t RevalidationCheckedSlots = 256;
+
+[[nodiscard]] size_t RevalidationCheckedSlot(uint64_t page_index) noexcept {
+	return static_cast<size_t>((page_index * 0x9e3779b97f4a7c15ull) >> 56u);
+}
+
+struct RevalidationCheckedPage {
+	uint64_t       page        = UINT64_MAX;
+	const uint8_t* backing     = nullptr;
+	uint64_t       clean_lines = 0;
+	uint32_t       gen         = 0;
+	bool           owned       = false;
+	bool           clean       = false;
+};
+
 struct PipelineThreadScratch {
 	AheadGuestWrites     ahead_guest_writes;
 	std::vector<uint8_t> read_log_refreshable;
@@ -347,6 +362,9 @@ struct PipelineThreadScratch {
 	std::vector<uint8_t> read_log_changes;
 	std::vector<uint8_t> read_log_refresh;
 	ShaderProgramKey     get_ahead_base_key;
+	std::array<RevalidationCheckedPage, RevalidationCheckedSlots> checked_pages {};
+	Libs::LibKernel::Memory::AroundBackingEpoch                   checked_epoch {};
+	uint32_t                                                      checked_gen = 0;
 #if defined(ANYPS5_KYTY)
 	TranslatedModule                            translated_module;
 	std::array<const ShaderModule*, 32>         rehydrate_compute {};
@@ -368,6 +386,19 @@ PipelineThreadScratch& PipelineScratch() {
 		t_pipeline_scratch = std::make_unique<PipelineThreadScratch>();
 	}
 	return *t_pipeline_scratch;
+}
+
+uint32_t PrepareCheckedPages(PipelineThreadScratch& scratch) noexcept {
+	const auto epoch = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
+	if (epoch.valid && scratch.checked_epoch.valid && scratch.checked_gen != 0 && epoch == scratch.checked_epoch) {
+		return scratch.checked_gen;
+	}
+	if (++scratch.checked_gen == 0) {
+		scratch.checked_pages.fill({});
+		scratch.checked_gen = 1;
+	}
+	scratch.checked_epoch = epoch;
+	return scratch.checked_gen;
 }
 
 thread_local CommandScheduler* t_execute_scheduler = nullptr;
@@ -410,6 +441,7 @@ bool ReadOrderedShaderState(void*, uint64_t address, void* data, uint64_t size) 
 	}
 	if (t_pipeline_scratch) {
 		t_pipeline_scratch->ahead_guest_writes.Apply(address, data, size);
+		t_pipeline_scratch->checked_epoch.valid = false;
 	}
 	return true;
 }
@@ -983,8 +1015,12 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 	for (auto& snapshot: resources) {
 		snapshot.gpu_flat_loads.clear();
 	}
-	auto&      checked = m_checked;
-	const auto gen     = m_checked_gen != 0 ? m_checked_gen : NextCheckedGen();
+	if (m_flat_loads.empty()) {
+		return;
+	}
+	auto&    scratch = PipelineScratch();
+	auto&    checked = scratch.checked_pages;
+	uint32_t gen     = PrepareCheckedPages(scratch);
 	for (const auto& load: m_flat_loads) {
 		if (load.stage >= resources.size() ||
 		    uint64_t {load.slot} + load.count > resources[load.stage].flattened_srt.size()) {
@@ -998,7 +1034,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 		    !FlatWordsReadOnCpu(*stage_program, load.slot, load.count);
 #endif
 		const auto page_index = load.address >> 12u;
-		auto&      page       = checked[CheckedPageSlot(page_index)];
+		auto&      page       = checked[RevalidationCheckedSlot(page_index)];
 		if (page.gen != gen || page.page != page_index) {
 			const auto queried = Libs::LibKernel::Memory::QueryAroundBackingPage(load.address);
 			page.page          = page_index;
@@ -1033,6 +1069,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 		if ((t_pipeline_scratch && t_pipeline_scratch->ahead_guest_writes.Overlaps(load.address, bytes)) ||
 		    (t_execute_scheduler != nullptr && t_execute_scheduler->HasPendingGuestOperations(load.address, bytes))) {
 			ReadOrderedShaderState(nullptr, load.address, values, bytes);
+			gen = PrepareCheckedPages(scratch);
 			continue;
 		}
 		if (page.owned && page.backing != nullptr && same_page && (page.clean || line_known || checked_clean_gpu)) {
@@ -1059,6 +1096,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 			}
 			if (page.owned || ((load.address ^ (load.address + bytes - 1)) >> 12u) != 0) {
 				ReadOrderedShaderState(nullptr, load.address, values, bytes);
+				gen = PrepareCheckedPages(scratch);
 			} else {
 				std::memcpy(values, reinterpret_cast<const void*>(load.address), bytes);
 			}
@@ -1288,13 +1326,18 @@ bool GuestReadLog::StillValid() const {
 		m_stale = StaleRead::Failed;
 		return false;
 	}
+	if (m_entries.empty()) {
+		return true;
+	}
 	std::array<uint8_t, StrictCheckBytes> buffer {};
-	auto&      checked = m_checked;
-	const auto gen     = NextCheckedGen();
+	auto&    scratch = PipelineScratch();
+	auto&    checked = scratch.checked_pages;
+	uint32_t gen     = PrepareCheckedPages(scratch);
 	const auto refreshable = [&](const Entry& entry) {
 		if (entry.words_begin == entry.words_end || !OnlyRefreshableBitsChanged(entry)) {
 			return false;
 		}
+		gen = PrepareCheckedPages(scratch);
 		m_refresh.push_back(static_cast<uint32_t>(&entry - m_entries.data()));
 		return true;
 	};
@@ -1305,6 +1348,7 @@ bool GuestReadLog::StillValid() const {
 				m_stale = entry.around ? StaleRead::AroundGpuWrite : StaleRead::ZeroTest;
 				return false;
 			}
+			gen = PrepareCheckedPages(scratch);
 			continue;
 		}
 		if (t_pipeline_scratch && t_pipeline_scratch->ahead_guest_writes.Overlaps(entry.address, entry.size)) {
@@ -1314,6 +1358,7 @@ bool GuestReadLog::StillValid() const {
 				ReadOrderedShaderState(nullptr, entry.address + done, buffer.data(), size);
 				equal = std::memcmp(buffer.data(), recorded + done, size) == 0;
 			}
+			gen = PrepareCheckedPages(scratch);
 			if (!equal && (entry.strict || !refreshable(entry))) {
 				m_stale = entry.strict ? StaleRead::Strict : StaleRead::CpuWrite;
 				return false;
@@ -1321,14 +1366,14 @@ bool GuestReadLog::StillValid() const {
 			continue;
 		}
 		if (!entry.strict) {
-			const auto   first_page   = entry.address >> 12u;
-			const auto   last_page    = (entry.address + entry.size - 1) >> 12u;
-			bool         gpu_owned    = false;
-			bool         page_clean   = false;
-			const auto*  page_backing = static_cast<const uint8_t*>(nullptr);
-			CheckedPage* cached_page  = nullptr;
+			const auto               first_page   = entry.address >> 12u;
+			const auto               last_page    = (entry.address + entry.size - 1) >> 12u;
+			bool                     gpu_owned    = false;
+			bool                     page_clean   = false;
+			const auto*              page_backing = static_cast<const uint8_t*>(nullptr);
+			RevalidationCheckedPage* cached_page  = nullptr;
 			if (first_page == last_page) {
-				auto& page = checked[CheckedPageSlot(first_page)];
+				auto& page = checked[RevalidationCheckedSlot(first_page)];
 				if (page.gen != gen || page.page != first_page) {
 					const auto queried = Libs::LibKernel::Memory::QueryAroundBackingPage(entry.address);
 					page.page          = first_page;

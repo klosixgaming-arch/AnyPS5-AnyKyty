@@ -96,7 +96,6 @@ public:
 		m_stale       = StaleRead::None;
 		m_gpu_written = false;
 		m_around      = false;
-		(void)NextCheckedGen();
 #if defined(ANYPS5_KYTY)
 		m_deferred_words     = 0;
 		m_deferred_gpu_words = 0;
@@ -252,27 +251,6 @@ private:
 	std::vector<FlatLoad> m_flat_loads;
 	std::vector<Word>     m_words;
 	mutable std::vector<uint32_t> m_refresh;
-	static constexpr size_t CheckedPageSlots = 32;
-	[[nodiscard]] static size_t CheckedPageSlot(uint64_t page_index) noexcept {
-		return static_cast<size_t>((page_index * 0x9e3779b97f4a7c15ull) >> 59u) & (CheckedPageSlots - 1u);
-	}
-	struct CheckedPage {
-		uint64_t       page        = UINT64_MAX;
-		const uint8_t* backing     = nullptr;
-		uint64_t       clean_lines = 0;
-		uint32_t       gen         = 0;
-		bool           owned       = false;
-		bool           clean       = false;
-	};
-	uint32_t NextCheckedGen() const noexcept {
-		if (++m_checked_gen == 0) {
-			m_checked.fill({});
-			m_checked_gen = 1;
-		}
-		return m_checked_gen;
-	}
-	mutable std::array<CheckedPage, CheckedPageSlots> m_checked {};
-	mutable uint32_t                                  m_checked_gen = 0;
 	uint32_t              m_stage       = 0;
 	const ShaderRecompiler::IR::ResourcePlan* m_plan = nullptr;
 	bool                  m_failed      = false;

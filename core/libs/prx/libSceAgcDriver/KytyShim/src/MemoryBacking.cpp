@@ -1278,9 +1278,13 @@ bool TryReadBackingOrZero(uint64_t vaddr, void* data, uint64_t size) {
 
 const void* FindBackingPointer(uint64_t vaddr, uint64_t size) {
 	if (!ValidRange(vaddr, size) || !Shim::ViewEnabled()) return nullptr;
+	const auto* base = State().base;
+	if (((vaddr ^ (vaddr + size - 1u)) >> PageBits) == 0u) {
+		const auto entry = Pages().LoadBacking(vaddr >> PageBits);
+		return entry != 0u ? base + ((uint64_t {entry - 1u} << PageBits) + (vaddr & PageMask)) : nullptr;
+	}
 	const uint8_t* result = nullptr;
 	bool split = false;
-	const auto* base = State().base;
 	ForEachRun(
 	    vaddr, size,
 	    [&](uint64_t offset, uint64_t start, uint64_t) {

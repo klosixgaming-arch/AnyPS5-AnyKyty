@@ -921,18 +921,30 @@ const char* CheckCallBytesRefuseGpuWrites(RenderContext& renderer, BufferCache& 
 const char* CheckQueryAroundBackingPageMatchesLegacy(RenderContext& renderer, BufferCache& buffers, uint64_t block) {
 	const auto written = block + Block - Page;
 	const auto clean   = block + Block - 2 * Page;
+	if (Libs::LibKernel::Memory::CurrentAroundBackingEpoch().valid) {
+		return "CurrentAroundBackingEpoch reported valid before InstallGpuResources";
+	}
 	Libs::LibKernel::Memory::InstallGpuResources(&renderer);
-	const auto clean_q       = Libs::LibKernel::Memory::QueryAroundBackingPage(clean + 16);
-	const bool clean_fault   = Libs::LibKernel::Memory::MayFaultOnGpuRead(clean, Page);
-	const auto* clean_back   = Libs::LibKernel::Memory::FindAroundBackingPage(clean + 16);
+	const auto off_thread_epoch = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
+	const auto clean_q          = Libs::LibKernel::Memory::QueryAroundBackingPage(clean + 16);
+	const bool clean_fault      = Libs::LibKernel::Memory::MayFaultOnGpuRead(clean, Page);
+	const auto* clean_back      = Libs::LibKernel::Memory::FindAroundBackingPage(clean + 16);
+	const auto* single_ptr      = static_cast<const uint8_t*>(Libs::LibKernel::Memory::FindBackingPointer(block + 16, 64));
+	const auto* span_ptr        = static_cast<const uint8_t*>(Libs::LibKernel::Memory::FindBackingPointer(block + 16, 0x5000));
 	(void)buffers.ObtainRange(written, 64, true);
-	const auto written_q     = Libs::LibKernel::Memory::QueryAroundBackingPage(written + 16);
-	const bool written_fault = Libs::LibKernel::Memory::MayFaultOnGpuRead(written, Page);
-	const auto* written_back = Libs::LibKernel::Memory::FindAroundBackingPage(written + 16);
+	const auto written_q        = Libs::LibKernel::Memory::QueryAroundBackingPage(written + 16);
+	const bool written_fault    = Libs::LibKernel::Memory::MayFaultOnGpuRead(written, Page);
+	const auto* written_back    = Libs::LibKernel::Memory::FindAroundBackingPage(written + 16);
 	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, written, Page, written, written + Page);
-	const auto cleared_q     = Libs::LibKernel::Memory::QueryAroundBackingPage(written + 16);
-	const bool cleared_fault = Libs::LibKernel::Memory::MayFaultOnGpuRead(written, Page);
+	const auto cleared_q        = Libs::LibKernel::Memory::QueryAroundBackingPage(written + 16);
+	const bool cleared_fault    = Libs::LibKernel::Memory::MayFaultOnGpuRead(written, Page);
 	Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+	if (off_thread_epoch.valid) {
+		return "CurrentAroundBackingEpoch reported valid off the GPU thread";
+	}
+	if (single_ptr == nullptr || span_ptr == nullptr || single_ptr != span_ptr) {
+		return "FindBackingPointer single-page fast path disagreed with multi-page scan";
+	}
 	if (clean_q.gpu_owned != clean_fault || clean_q.gpu_owned || clean_q.backing != clean_back ||
 	    clean_q.backing != nullptr) {
 		return "QueryAroundBackingPage disagreed with legacy queries on a clean page";
@@ -1964,6 +1976,67 @@ extern "C" int RunKytyBufferCachePagesTest() {
 	}
 	if (failures == 0) {
 		failures += Report(CheckCallerReadFromFeedbackBypassesGpuThread(gpu.graphics));
+	}
+	if (failures == 0) {
+		constexpr uint64_t MapBytes = 3u * Block;
+		void*              mapped   = nullptr;
+		if (sceKernelMapFlexibleMemory(&mapped, MapBytes, CpuReadWrite, 0) != 0 || mapped == nullptr) {
+			failures += Report("could not map flexible memory for GPU-thread revalidation test");
+		} else {
+			const auto base    = reinterpret_cast<uint64_t>(mapped);
+			const auto page    = Common::AlignUp(base, Block);
+			auto       renderer = std::make_unique<RenderContext>(gpu.graphics);
+			auto       producer = std::make_unique<CommandProcessor>(*renderer, 0);
+			producer->Reset();
+			renderer->InitializeGpu(nullptr);
+			auto&      guest_gpu = renderer->GetGpu();
+			auto&      scheduler = renderer->GetCommandScheduler();
+			auto&      buffers   = renderer->GetBufferCache();
+			const char* err      = nullptr;
+			guest_gpu.SendCommandSync([&] {
+				scheduler.Begin(producer->GetCtx(), producer->GetUcfg(), producer->GetShCtx());
+				(void)renderer->MapMemory(page, 2 * Page);
+				Libs::LibKernel::Memory::InstallGpuResources(renderer.get());
+				const auto epoch_before = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
+				const auto epoch_same   = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
+				const uint32_t initial  = 0x11223344u;
+				Libs::LibKernel::Memory::WriteBacking(page + 128, &initial, sizeof(initial));
+				GuestReadLog log_a;
+				GuestReadLog log_b;
+				log_a.Clear();
+				log_b.Clear();
+				log_a.RecordLoad(page + 128, initial, ShaderRecompiler::IR::NoFlatSlot);
+				log_b.RecordLoad(page + 128, initial, ShaderRecompiler::IR::NoFlatSlot);
+				const bool valid_clean_a = log_a.StillValid();
+				const bool valid_clean_b = log_b.StillValid();
+				(void)buffers.ObtainRange(page, 64, true);
+				const auto epoch_after_write = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
+				const bool valid_around_a    = log_a.StillValid();
+				const bool valid_around_b    = log_b.StillValid();
+				const uint32_t mutated       = 0x55667788u;
+				Libs::LibKernel::Memory::WriteBacking(page + 128, &mutated, sizeof(mutated));
+				const bool stale_after_mutate = !log_b.StillValid();
+				BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page, Page, page, page + Page);
+				const auto epoch_after_clear = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
+				Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+				renderer->UnmapMemory(page, 2 * Page);
+				scheduler.Finish();
+				if (!epoch_before.valid || epoch_before != epoch_same) {
+					err = "CurrentAroundBackingEpoch was not valid and stable on the GPU thread";
+				} else if (!epoch_after_write.valid || epoch_after_write == epoch_before) {
+					err = "CurrentAroundBackingEpoch did not advance after a GPU write";
+				} else if (!epoch_after_clear.valid || epoch_after_clear == epoch_after_write) {
+					err = "CurrentAroundBackingEpoch did not advance after clearing a GPU range";
+				} else if (!valid_clean_a || !valid_clean_b || !valid_around_a || !valid_around_b ||
+				           !stale_after_mutate) {
+					err = "GPU-thread revalidation cache failed to reuse or invalidate across GuestReadLog instances";
+				}
+			});
+			guest_gpu.WaitForIdle();
+			renderer->ShutdownGpu();
+			(void)sceKernelMunmap(base, MapBytes);
+			failures += Report(err);
+		}
 	}
 	if (failures != 0) {
 		return 1;
