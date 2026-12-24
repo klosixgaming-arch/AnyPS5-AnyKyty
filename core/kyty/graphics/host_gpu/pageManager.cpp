@@ -435,6 +435,7 @@ struct PageManager::Impl {
 	    MakeDemandZero<std::atomic<uint64_t>>(ADDRESS_SIZE / READ_GRANULE_SIZE / 64);
 
 	[[nodiscard]] static bool AnyBitSet(const std::atomic<uint64_t>* bits, uint64_t first_g, uint64_t last_g) noexcept {
+		if (first_g > last_g) return false;
 		const auto first_word = first_g / 64;
 		const auto last_word  = last_g / 64;
 		const auto first_mask = ~uint64_t {0} << (first_g % 64);
