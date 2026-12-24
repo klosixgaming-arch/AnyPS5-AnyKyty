@@ -66,6 +66,45 @@ uint32_t CompactMipSize(const ImageInfo& info) {
 	           : 0;
 }
 
+struct TiledLayoutKey {
+	Prospero::BufferFormat guest_format = Prospero::BufferFormat::kInvalid;
+	Prospero::TileMode     tile_mode    = Prospero::TileMode::kLinear;
+	bool                   volume       = false;
+	uint32_t               width        = 0;
+	uint32_t               height       = 0;
+	uint32_t               depth        = 1;
+	uint32_t               levels       = 1;
+	uint32_t               layers       = 1;
+	uint32_t               pitch        = 0;
+
+	bool operator==(const TiledLayoutKey&) const = default;
+};
+
+size_t HashTiledLayoutKey(const TiledLayoutKey& key) noexcept {
+	uint64_t h = (uint64_t {static_cast<uint32_t>(key.guest_format)} << 32u) |
+	             (uint64_t {static_cast<uint32_t>(key.tile_mode)} << 1u) |
+	             uint64_t {key.volume};
+	h ^= (uint64_t {key.width} | (uint64_t {key.height} << 32u)) * 0x9e3779b97f4a7c15ull;
+	h ^= (uint64_t {key.depth} | (uint64_t {key.levels} << 32u)) * 0xbf58476d1ce4e5b9ull;
+	h ^= (uint64_t {key.layers} | (uint64_t {key.pitch} << 32u)) * 0x94d049bb133111ebull;
+	h ^= h >> 30u;
+	h *= 0xbf58476d1ce4e5b9ull;
+	return static_cast<size_t>(h ^ (h >> 27u));
+}
+
+struct TiledLayoutCacheEntry {
+	TiledLayoutKey               key {};
+	TileTextureBlockLayout       tiling {};
+	uint32_t                     first_tail_level = 16;
+	uint64_t                     block_slice_size = 0;
+	uint64_t                     total_size       = 0;
+	std::array<ImageMipInfo, 16> mip_layout {};
+	bool                         valid = false;
+};
+
+constexpr size_t                                                        TiledLayoutCacheSize = 128;
+thread_local std::array<TiledLayoutCacheEntry, TiledLayoutCacheSize>    g_tiled_layout_cache {};
+
 }
 
 vk::Extent3D ImageInfo::MipExtent(uint32_t level) const {
@@ -101,7 +140,6 @@ void ImageInfo::UpdateSize() {
 		bytes_per_block = element.bytes;
 	}
 	EXIT_IF(bytes_per_block != element.bytes);
-	mip_layout                     = {};
 	tiling                         = {};
 	tiling.texel_width             = element.texel_width;
 	tiling.texel_height            = element.texel_height;
@@ -111,6 +149,7 @@ void ImageInfo::UpdateSize() {
 	first_tail_level               = 16;
 
 	if (samples > 1) {
+		mip_layout = {};
 		EXIT_NOT_IMPLEMENTED(IsVolume() || resources.levels != 1 ||
 		                     (tile_mode != Prospero::TileMode::kDepth &&
 		                      tile_mode != Prospero::TileMode::kRenderTarget));
@@ -136,6 +175,7 @@ void ImageInfo::UpdateSize() {
 	}
 	EXIT_IF(pitch == 0);
 	if (IsDepthPlane(*this) && resources.levels == 1) {
+		mip_layout = {};
 		EXIT_NOT_IMPLEMENTED(IsVolume());
 		if (IsTiled()) {
 			EXIT_NOT_IMPLEMENTED(
@@ -156,6 +196,7 @@ void ImageInfo::UpdateSize() {
 		return;
 	}
 	if (!IsTiled()) {
+		mip_layout = {};
 		TileSizeAlign  total {};
 		TileSizeOffset offsets[16] {};
 		TilePaddedSize padded[16] {};
@@ -180,58 +221,87 @@ void ImageInfo::UpdateSize() {
 			linear_slice_stride = std::max(linear_slice_stride, data.size / TransferLayers());
 		}
 	} else {
-		TileSurfaceLayout            surface {};
-		const TileSurfaceDescription description {guest_format,
-		                                          tile_mode,
-		                                          IsVolume() ? TileSurfaceDimension::Dim3D
-		                                                     : TileSurfaceDimension::Dim2D,
-		                                          extent.width,
-		                                          extent.height,
-		                                          IsVolume() ? extent.depth : 1u,
-		                                          resources.levels,
-		                                          resources.layers};
+		const TiledLayoutKey key {guest_format,
+		                          tile_mode,
+		                          IsVolume(),
+		                          extent.width,
+		                          extent.height,
+		                          IsVolume() ? extent.depth : 1u,
+		                          resources.levels,
+		                          resources.layers,
+		                          pitch};
+		auto&                slot =
+		    g_tiled_layout_cache[HashTiledLayoutKey(key) & (TiledLayoutCacheSize - 1u)];
+		if (slot.valid && slot.key == key) [[likely]] {
+			tiling             = slot.tiling;
+			first_tail_level   = slot.first_tail_level;
+			tiled_slice_stride = slot.block_slice_size;
+			mip_layout         = slot.mip_layout;
+			if (data.size == 0) {
+				data.size = slot.total_size;
+			}
+		} else {
+			mip_layout = {};
+			TileSurfaceLayout            surface {};
+			const TileSurfaceDescription description {guest_format,
+			                                          tile_mode,
+			                                          IsVolume() ? TileSurfaceDimension::Dim3D
+			                                                     : TileSurfaceDimension::Dim2D,
+			                                          extent.width,
+			                                          extent.height,
+			                                          IsVolume() ? extent.depth : 1u,
+			                                          resources.levels,
+			                                          resources.layers};
 #if defined(ANYPS5_KYTY)
-		if (!TileGetTiledTextureLayout(description, surface)) {
-			EXIT("Not implemented (!TileGetTiledTextureLayout(description, surface)): format %u, tile mode %u, %s %ux%ux%u, "
-			     "%u levels, %u layers, %u samples, pitch %u, size 0x%llx",
-			     static_cast<uint32_t>(guest_format), static_cast<uint32_t>(tile_mode), IsVolume() ? "3D" : "2D",
-			     extent.width, extent.height, extent.depth, resources.levels, resources.layers, samples, pitch,
-			     static_cast<unsigned long long>(data.size));
-		}
+			if (!TileGetTiledTextureLayout(description, surface)) {
+				EXIT("Not implemented (!TileGetTiledTextureLayout(description, surface)): format %u, tile mode %u, %s %ux%ux%u, "
+				     "%u levels, %u layers, %u samples, pitch %u, size 0x%llx",
+				     static_cast<uint32_t>(guest_format), static_cast<uint32_t>(tile_mode), IsVolume() ? "3D" : "2D",
+				     extent.width, extent.height, extent.depth, resources.levels, resources.layers, samples, pitch,
+				     static_cast<unsigned long long>(data.size));
+			}
 #else
-		EXIT_NOT_IMPLEMENTED(!TileGetTiledTextureLayout(description, surface));
+			EXIT_NOT_IMPLEMENTED(!TileGetTiledTextureLayout(description, surface));
 #endif
-		tiling             = surface.texture;
-		first_tail_level   = surface.first_tail_level;
-		tiled_slice_stride = surface.block_slice_size;
-		if (data.size == 0) {
-			data.size = surface.total_size;
+			tiling             = surface.texture;
+			first_tail_level   = surface.first_tail_level;
+			tiled_slice_stride = surface.block_slice_size;
+			if (data.size == 0) {
+				data.size = surface.total_size;
+			}
+			uint64_t linear_offset = 0;
+			uint32_t mip_pitch     = IsVolume() ? extent.width : pitch;
+			for (uint32_t level = 0; level < resources.levels; ++level) {
+				const auto& source = surface.mips[level];
+				auto&       mip    = mip_layout[level];
+				const auto  active = MipExtent(level);
+				mip.offset         = source.offset;
+				mip.size           = Multiply(source.size, IsVolume() ? 1u : resources.layers);
+				mip.pitch          = source.padded_width;
+				mip.height         = source.padded_height;
+				mip.tail_x         = source.tail_x;
+				mip.tail_y         = source.tail_y;
+				mip.linear_pitch =
+				    Common::AlignUp(mip_pitch, element.texel_width) / element.texel_width;
+				const auto rows =
+				    Common::AlignUp(active.height, element.texel_height) / element.texel_height;
+				mip.linear_size      = Multiply(Multiply(mip.linear_pitch, rows), element.bytes);
+				const auto alignment = std::max(element.bytes, 4u);
+				EXIT_IF(linear_offset > UINT64_MAX - (alignment - 1u));
+				mip.linear_offset = Common::AlignUp<uint64_t>(linear_offset, alignment);
+				linear_offset     = Add(mip.linear_offset, Multiply(mip.linear_size, active.depth));
+				mip_pitch         = std::max(mip_pitch >> 1u, 1u);
+			}
+			slot.key              = key;
+			slot.tiling           = tiling;
+			slot.first_tail_level = first_tail_level;
+			slot.block_slice_size = surface.block_slice_size;
+			slot.total_size       = surface.total_size;
+			slot.mip_layout       = mip_layout;
+			slot.valid            = true;
 		}
 		if (!IsVolume() && resources.layers > 1 && data.size % resources.layers == 0) {
 			tiled_slice_stride = std::max(tiled_slice_stride, data.size / resources.layers);
-		}
-		uint64_t linear_offset = 0;
-		uint32_t mip_pitch     = IsVolume() ? extent.width : pitch;
-		for (uint32_t level = 0; level < resources.levels; ++level) {
-			const auto& source = surface.mips[level];
-			auto&       mip    = mip_layout[level];
-			const auto  active = MipExtent(level);
-			mip.offset         = source.offset;
-			mip.size           = Multiply(source.size, IsVolume() ? 1u : resources.layers);
-			mip.pitch          = source.padded_width;
-			mip.height         = source.padded_height;
-			mip.tail_x         = source.tail_x;
-			mip.tail_y         = source.tail_y;
-			mip.linear_pitch =
-			    Common::AlignUp(mip_pitch, element.texel_width) / element.texel_width;
-			const auto rows =
-			    Common::AlignUp(active.height, element.texel_height) / element.texel_height;
-			mip.linear_size      = Multiply(Multiply(mip.linear_pitch, rows), element.bytes);
-			const auto alignment = std::max(element.bytes, 4u);
-			EXIT_IF(linear_offset > UINT64_MAX - (alignment - 1u));
-			mip.linear_offset = Common::AlignUp<uint64_t>(linear_offset, alignment);
-			linear_offset     = Add(mip.linear_offset, Multiply(mip.linear_size, active.depth));
-			mip_pitch         = std::max(mip_pitch >> 1u, 1u);
 		}
 		const auto compact_size = CompactMipSize(*this);
 		if (compact_size != 0 && (auto_size || data.size == compact_size)) {
