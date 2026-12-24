@@ -347,6 +347,10 @@ struct PipelineThreadScratch {
 	std::vector<uint8_t> read_log_changes;
 	std::vector<uint8_t> read_log_refresh;
 	ShaderProgramKey     get_ahead_base_key;
+	std::vector<std::pair<uint64_t, uint64_t>> call_reads;
+	std::vector<uint32_t>                      call_flat;
+	std::vector<uint32_t>                      call_observed;
+	std::vector<uint64_t>                      call_addresses;
 #if defined(ANYPS5_KYTY)
 	TranslatedModule                            translated_module;
 	std::array<const ShaderModule*, 32>         rehydrate_compute {};
@@ -415,31 +419,43 @@ bool ReadOrderedShaderState(void*, uint64_t address, void* data, uint64_t size) 
 }
 
 struct GpuProducedBounds {
-	static constexpr size_t                     Capacity = 256;
-	std::array<std::atomic<uint64_t>, Capacity> addresses {};
-	std::array<std::atomic<uint64_t>, 4>        bloom {};
-	std::atomic<uint32_t>                       count {0};
+	static constexpr size_t Sets = 1024;
+	static constexpr size_t Ways = 4;
+	struct Set {
+		std::array<std::atomic<uint64_t>, Ways> ways {};
+		std::atomic<uint32_t>                   next {0};
+	};
+	std::array<Set, Sets> sets {};
 
 	static uint64_t Mix(uint64_t address) {
 		return (address ^ (address >> 17u)) * 0x9e3779b97f4a7c15ull;
 	}
+	static size_t SetIndex(uint64_t address) {
+		return static_cast<size_t>((Mix(address) >> 54u) & (Sets - 1u));
+	}
 	[[nodiscard]] bool Contains(uint64_t address) const {
-		const auto hash = Mix(address);
-		const auto bit  = uint64_t {1} << ((hash >> 58u) & 63u);
-		if ((bloom[(hash >> 56u) & 3u].load(std::memory_order_acquire) & bit) == 0) return false;
-		const auto known = std::min<size_t>(count.load(std::memory_order_acquire), Capacity);
-		for (size_t i = 0; i < known; i++) {
-			if (addresses[i].load(std::memory_order_relaxed) == address) return true;
+		if (address == 0u) return false;
+		const auto& set = sets[SetIndex(address)];
+		for (const auto& way: set.ways) {
+			if (way.load(std::memory_order_relaxed) == address) return true;
 		}
 		return false;
 	}
 	void Add(uint64_t address) {
-		if (Contains(address)) return;
-		const auto index = count.load(std::memory_order_relaxed);
-		addresses[index % Capacity].store(address, std::memory_order_relaxed);
-		count.store(index + 1, std::memory_order_release);
-		const auto hash = Mix(address);
-		bloom[(hash >> 56u) & 3u].fetch_or(uint64_t {1} << ((hash >> 58u) & 63u), std::memory_order_release);
+		if (address == 0u) return;
+		auto& set = sets[SetIndex(address)];
+		for (const auto& way: set.ways) {
+			if (way.load(std::memory_order_relaxed) == address) return;
+		}
+		for (auto& way: set.ways) {
+			uint64_t expected = 0u;
+			if (way.compare_exchange_strong(expected, address, std::memory_order_relaxed, std::memory_order_relaxed)) {
+				return;
+			}
+			if (expected == address) return;
+		}
+		const auto victim = set.next.fetch_add(1u, std::memory_order_relaxed) & (Ways - 1u);
+		set.ways[victim].store(address, std::memory_order_relaxed);
 	}
 };
 GpuProducedBounds g_gpu_produced_bounds;
@@ -808,12 +824,34 @@ void GuestReadLog::RecordLoads(std::span<const uint64_t> loads) {
 
 #if defined(ANYPS5_KYTY)
 static bool FlatWordsReadOnCpu(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t slot, uint32_t count) {
-	const auto& info = program.info;
-	if (info.ray_query || info.bvh || !info.ray_query_reach.empty() ||
-	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
+	const auto& info     = program.info;
+	const auto  within   = [&](uint32_t word) { return word >= slot && word - slot < count; };
+	const auto  overlaps = [&](uint32_t first, uint32_t length) {
+		return uint64_t {first} < uint64_t {slot} + count && uint64_t {slot} < uint64_t {first} + length;
+	};
+	if (program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart &&
+	    (within(info.ray_query_tlas[0]) || within(info.ray_query_tlas[1]))) {
 		return true;
 	}
-	const auto within = [&](uint32_t word) { return word >= slot && word - slot < count; };
+	if (info.ray_query) {
+		for (const auto header_slot: info.ray_query_header_slots) {
+			if (header_slot != ShaderRecompiler::IR::ShaderInfo::NoRayQuerySlot && within(header_slot)) {
+				return true;
+			}
+		}
+	}
+	if (!info.ray_query_reach.empty()) {
+		if (info.ray_query_reach.size() != 1u + uint64_t {info.ray_query_reach[0]} * 2u) {
+			return true;
+		}
+		for (uint32_t test = 0; test < info.ray_query_reach[0]; ++test) {
+			const auto table = info.ray_query_reach[2u + test * 2u];
+			if ((table & ShaderRecompiler::IR::ShaderInfo::RayQuerySrtVsharp) != 0u) {
+				const auto first = table & ~ShaderRecompiler::IR::ShaderInfo::RayQuerySrtVsharp;
+				if (overlaps(first, 4u)) return true;
+			}
+		}
+	}
 	for (const auto& [low, high]: info.address_bases) {
 		if (within(low) || within(high)) return true;
 	}
@@ -907,7 +945,7 @@ static bool InSelfSizedHeader(const ShaderRecompiler::IR::CompiledShaderInfo& pr
 }
 
 void GuestReadLog::NoteDeferredLoads(std::span<uint64_t> addresses) {
-	std::ranges::sort(addresses);
+	if (addresses.size() > 1u) std::ranges::sort(addresses);
 	for (auto& load: m_flat_loads) {
 		if (load.stage != m_stage || load.deferred) continue;
 		const auto first = std::ranges::lower_bound(addresses, load.address);
@@ -919,7 +957,7 @@ void GuestReadLog::NoteDeferredLoads(std::span<uint64_t> addresses) {
 
 void GuestReadLog::NoteAroundLoads(std::span<uint64_t> addresses) {
 	if (addresses.empty()) return;
-	std::ranges::sort(addresses);
+	if (addresses.size() > 1u) std::ranges::sort(addresses);
 	for (auto& entry: m_entries) {
 		if (entry.strict) continue;
 		const auto first = std::ranges::lower_bound(addresses, entry.address);
@@ -971,9 +1009,21 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 #else
 		const bool header = false;
 #endif
+		const auto append_gpu_flat = [](std::vector<ShaderRecompiler::IR::GpuFlatLoad>& dst, uint64_t address,
+		                                uint32_t slot, uint32_t count) {
+			if (!dst.empty()) {
+				auto& back = dst.back();
+				if (back.address + uint64_t {back.count} * sizeof(uint32_t) == address &&
+				    back.slot + back.count == slot) {
+					back.count += count;
+					return;
+				}
+			}
+			dst.push_back({address, slot, count});
+		};
 		if (gpu_copies && (header || (page.owned && page.backing != nullptr &&
 		                              Libs::LibKernel::Memory::HasGpuWrittenBytes(load.address, bytes)))) {
-			resources[load.stage].gpu_flat_loads.push_back({load.address, load.slot, load.count});
+			append_gpu_flat(resources[load.stage].gpu_flat_loads, load.address, load.slot, load.count);
 #if defined(ANYPS5_KYTY)
 			if (load.deferred) m_deferred_gpu_words += load.count;
 #endif
@@ -991,8 +1041,8 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 		                             : Libs::LibKernel::Memory::TryReadAroundGpuWrites(
 		                                   load.address, values, bytes));
 		if (!around) {
-			if (gpu_copies && page.owned && page.backing != nullptr) {
-				resources[load.stage].gpu_flat_loads.push_back({load.address, load.slot, load.count});
+			if (gpu_copies && page.owned) {
+				append_gpu_flat(resources[load.stage].gpu_flat_loads, load.address, load.slot, load.count);
 #if defined(ANYPS5_KYTY)
 				if (load.deferred) m_deferred_gpu_words += load.count;
 #endif
@@ -4022,7 +4072,6 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		bool                has_calls = false;
 		std::shared_ptr<const Program::AheadCallSnapshot>         call_snapshot;
 		std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> call_plan;
-		std::vector<std::pair<uint64_t, uint64_t>>                call_reads;
 		{
 			const ProgramLockMaybe lock(m_program_lock, unlocked);
 			auto entry = m_program_cache.end();
@@ -4129,25 +4178,28 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		    .pending_write              = pending_write,
 		};
 		if (has_calls) {
+			auto& call_scratch = PipelineScratch();
+			call_scratch.call_reads.clear();
+			call_scratch.call_flat.clear();
+			call_scratch.call_observed.clear();
+			call_scratch.call_addresses.clear();
 			runtime.call_words = call_snapshot->call_words;
 			runtime.source_reads = &call_snapshot->source_reads;
 			if (call_snapshot->expand_calls) {
-				std::vector<uint32_t> observed;
 				for (const auto& read: call_snapshot->expand_reads) {
-					observed.resize(read.words.size());
-					if (!ahead.reads.ReadCallBytes(read.address, observed) || observed != read.words) {
+					call_scratch.call_observed.resize(read.words.size());
+					if (!ahead.reads.ReadCallBytes(read.address, call_scratch.call_observed) ||
+					    call_scratch.call_observed != read.words) {
 						ahead.reads.Fail(AheadRefusal::Calls);
 						return nullptr;
 					}
 				}
 			} else {
-				std::vector<uint32_t> flat;
-				if (!ShaderRecompiler::IR::WalkSrt(*call_snapshot->call_targets, runtime, flat, &call_reads)) {
+				if (!ShaderRecompiler::IR::WalkSrt(*call_snapshot->call_targets, runtime, call_scratch.call_flat,
+				                                   &call_scratch.call_reads)) {
 					ahead.reads.Fail(AheadRefusal::Calls);
 					return nullptr;
 				}
-				std::vector<uint32_t> observed;
-				std::vector<uint64_t> call_addresses;
 				for (const auto& site: call_snapshot->call_sites) {
 					uint32_t low  = 0;
 					uint32_t high = 0;
@@ -4161,17 +4213,18 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 						ahead.reads.Fail(AheadRefusal::Calls);
 						return nullptr;
 					}
-					observed.resize(site.expected.size());
-					if (!ahead.reads.ReadCallBytes(address, observed) || observed != site.expected) {
+					call_scratch.call_observed.resize(site.expected.size());
+					if (!ahead.reads.ReadCallBytes(address, call_scratch.call_observed) ||
+					    call_scratch.call_observed != site.expected) {
 						ahead.reads.Fail(AheadRefusal::Calls);
 						return nullptr;
 					}
-					if (std::ranges::find(call_addresses, address) == call_addresses.end()) {
-						call_addresses.push_back(address);
-						call_reads.emplace_back(address, site.expected.size() * sizeof(uint32_t));
+					if (std::ranges::find(call_scratch.call_addresses, address) == call_scratch.call_addresses.end()) {
+						call_scratch.call_addresses.push_back(address);
+						call_scratch.call_reads.emplace_back(address, site.expected.size() * sizeof(uint32_t));
 					}
 				}
-				runtime.source_reads = &call_reads;
+				runtime.source_reads = &call_scratch.call_reads;
 			}
 		}
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
