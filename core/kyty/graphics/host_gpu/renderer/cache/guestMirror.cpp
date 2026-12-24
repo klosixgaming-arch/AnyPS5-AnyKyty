@@ -868,6 +868,10 @@ void GuestMirror::AppendChosenRuns(std::span<const uint64_t> chosen, Runs& victi
 void GuestMirror::PickIdleLocal(uint32_t older_than, uint64_t max_bytes, Runs& victims) {
 	victims.clear();
 	if (m_size == 0 || older_than == 0) return;
+	if (m_graphics.CanReportMemoryUsage()) {
+		const auto local = m_graphics.GetLocalMemoryUsage();
+		if (!MirrorEviction::ShouldEvictIdleLocal(local.usage, local.target)) return;
+	}
 	const auto& chosen = m_picker.PickIdleLocal(
 	    m_words, [this](uint64_t word) { return m_bound[word].load(std::memory_order_acquire); },
 	    [this](uint64_t word) { return m_device[word]; },
