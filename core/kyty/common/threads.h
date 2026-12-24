@@ -41,6 +41,7 @@ void KeepCurrentOnLargestCache();
 
 #if defined(ANYPS5_KYTY) && KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 bool PinCurrentToOwnCore(uint32_t index, uint32_t count);
+void KeepCurrentOffLargestCache();
 #endif
 
 }

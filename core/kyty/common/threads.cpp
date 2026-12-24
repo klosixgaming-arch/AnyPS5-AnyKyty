@@ -286,6 +286,27 @@ void Thread::KeepCurrentOnLargestCache() {
 		(void)::SetThreadGroupAffinity(::GetCurrentThread(), &wanted, nullptr);
 	}
 }
+
+void Thread::KeepCurrentOffLargestCache() {
+	static const std::vector<int> cache_cpus = LargestCacheCpus(WindowsCaches());
+	GROUP_AFFINITY                current {};
+	if (cache_cpus.empty() || !::GetThreadGroupAffinity(::GetCurrentThread(), &current)) {
+		return;
+	}
+	KAFFINITY cache_mask = 0;
+	for (const int cpu: cache_cpus) {
+		if (cpu / 64 == current.Group) {
+			cache_mask |= KAFFINITY {1} << static_cast<uint32_t>(cpu % 64);
+		}
+	}
+	const KAFFINITY mask = current.Mask & ~cache_mask;
+	if (mask != 0 && mask != current.Mask) {
+		GROUP_AFFINITY wanted {};
+		wanted.Group = current.Group;
+		wanted.Mask  = mask;
+		(void)::SetThreadGroupAffinity(::GetCurrentThread(), &wanted, nullptr);
+	}
+}
 #endif
 
 bool Thread::HasReservedCore() {

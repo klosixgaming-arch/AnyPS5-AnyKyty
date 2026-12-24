@@ -878,6 +878,7 @@ void TextureCache::SyncGpuModifiedPages(Image& image) {
 		m_gpu_modified_pages.AddRange(want.address, want.size, 1);
 	}
 	image.gpu_modified_pages_range = want;
+	m_gpu_modified_epoch.fetch_add(1u, std::memory_order_release);
 }
 
 bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc) {

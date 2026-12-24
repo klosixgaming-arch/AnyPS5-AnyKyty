@@ -3,6 +3,7 @@
 #include "MemoryShim.hpp"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
+#include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -314,6 +315,17 @@ AroundBackingPage QueryAroundBackingPage(uint64_t vaddr) {
 		return {.gpu_owned = true, .backing = nullptr};
 	}
 	return {.gpu_owned = true, .backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize))};
+}
+
+AroundBackingEpoch CurrentAroundBackingEpoch() noexcept {
+	if (g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread()) {
+		return {};
+	}
+	return {.backing         = BackingEpoch(),
+	        .gpu_write       = g_gpu_resources->GetBufferCache().GpuWriteGeneration(),
+	        .gpu_clean       = Graphics::RegionManager::GpuCleanEpoch(),
+	        .texture_gpu_mod = g_gpu_resources->GetTextureCache().GpuModifiedEpoch(),
+	        .valid           = true};
 }
 
 bool TryReadAroundGpuWritesAheadLine(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing,
