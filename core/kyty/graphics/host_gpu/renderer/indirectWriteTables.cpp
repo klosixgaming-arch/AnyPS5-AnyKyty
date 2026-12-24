@@ -8,6 +8,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstring>
 #include <utility>
@@ -28,27 +29,79 @@ GuestRange IndirectWriteTables::TargetRange(const ShaderBufferResource& target) 
 	return aligned.Valid() ? aligned : GuestRange {};
 }
 
-std::vector<GuestRange> IndirectWriteTables::CoalesceTargets(std::vector<GuestRange> ranges) {
+namespace {
+
+void CoalesceTargetsInPlace(std::vector<GuestRange>& ranges) {
+	if (ranges.empty()) {
+		return;
+	}
 	std::ranges::sort(ranges);
-	std::vector<GuestRange> groups;
+	size_t write = 0;
 	for (const auto& range: ranges) {
 		const auto begin = Common::AlignDown(range.address, BufferCache::CACHING_PAGESIZE);
 		const auto end   = Common::AlignUp(range.End(), BufferCache::CACHING_PAGESIZE);
-		if (!groups.empty() && begin <= groups.back().End()) {
-			groups.back().size = std::max(groups.back().End(), end) - groups.back().address;
+		if (write != 0 && begin <= ranges[write - 1].End()) {
+			ranges[write - 1].size = std::max(ranges[write - 1].End(), end) - ranges[write - 1].address;
 		} else {
-			groups.push_back({begin, end - begin});
+			ranges[write++] = {begin, end - begin};
 		}
 	}
-	return groups;
+	ranges.resize(write);
+}
+
+struct VectorTrimGuard {
+	std::vector<ShaderBufferResource>* vec = nullptr;
+	~VectorTrimGuard() {
+		if (vec != nullptr && vec->capacity() > 16384u) {
+			vec->clear();
+			vec->shrink_to_fit();
+		}
+	}
+};
+
+struct TargetScratchGuard {
+	std::vector<GuestRange>* vec    = nullptr;
+	bool*                    in_use = nullptr;
+	~TargetScratchGuard() {
+		if (vec != nullptr) {
+			vec->clear();
+			if (vec->capacity() > 4096u) {
+				vec->shrink_to_fit();
+			}
+		}
+		if (in_use != nullptr) {
+			*in_use = false;
+		}
+	}
+};
+
+}
+
+std::vector<GuestRange> IndirectWriteTables::CoalesceTargets(std::vector<GuestRange> ranges) {
+	CoalesceTargetsInPlace(ranges);
+	return ranges;
 }
 
 void IndirectWriteTables::Scan(Table& table, uint64_t first, uint64_t last, bool changed_only,
                                std::vector<GuestRange>& targets) {
-	std::vector<ShaderBufferResource> entries(last - first);
+	const uint64_t count = last - first;
+	if (count == 0) {
+		return;
+	}
+	std::array<ShaderBufferResource, 256>                 stack_entries;
+	static thread_local std::vector<ShaderBufferResource> scratch;
+	ShaderBufferResource*                                 entries_ptr = stack_entries.data();
+	VectorTrimGuard                                       trim_guard;
+	if (count > stack_entries.size()) {
+		if (scratch.size() < count) {
+			scratch.resize(count);
+		}
+		entries_ptr    = scratch.data();
+		trim_guard.vec = &scratch;
+	}
 	const auto address = table.address + first * sizeof(ShaderBufferResource);
-	if (!LibKernel::Memory::TryReadBacking(address, entries.data(),
-	                                       entries.size() * sizeof(ShaderBufferResource))) {
+	if (!LibKernel::Memory::TryReadBacking(address, entries_ptr,
+	                                       count * sizeof(ShaderBufferResource))) {
 		static bool logged = false;
 		if (!logged) {
 			logged = true;
@@ -60,9 +113,9 @@ void IndirectWriteTables::Scan(Table& table, uint64_t first, uint64_t last, bool
 		                           "stores through it are not prepared");
 		return;
 	}
-	for (uint64_t index = 0; index < entries.size(); index++) {
+	for (uint64_t index = 0; index < count; index++) {
 		auto&       cached = table.entries[first + index];
-		const auto& entry  = entries[index];
+		const auto& entry  = entries_ptr[index];
 		if (changed_only && std::memcmp(&cached, &entry, sizeof(entry)) == 0) {
 			continue;
 		}
@@ -87,7 +140,8 @@ void IndirectWriteTables::Cover(Table& table, std::vector<GuestRange>& targets) 
 		return false;
 	});
 	auto& buffer_cache = m_context.GetBufferCache();
-	for (const auto& group: CoalesceTargets(std::move(targets))) {
+	CoalesceTargetsInPlace(targets);
+	for (const auto& group: targets) {
 		buffer_cache.RequestDeviceRange(group.address, group.size);
 	}
 	targets.clear();
@@ -114,6 +168,9 @@ bool IndirectWriteTables::Prepare(uint64_t address, uint64_t size) {
 		created.entries.resize(count);
 		table = m_tables.end() - 1;
 		full  = true;
+	} else if (table != m_tables.begin()) {
+		std::iter_swap(m_tables.begin(), table);
+		table = m_tables.begin();
 	}
 	table->last_use = ++m_use_count;
 
@@ -122,7 +179,16 @@ bool IndirectWriteTables::Prepare(uint64_t address, uint64_t size) {
 		buffer_cache.ReadMemory(address, bytes);
 		full = true;
 	}
-	std::vector<GuestRange> targets;
+	static thread_local std::vector<GuestRange> tls_targets;
+	static thread_local bool                    tls_in_use = false;
+	std::vector<GuestRange>                     fallback_targets;
+	const bool                                  pooled = !tls_in_use;
+	if (pooled) {
+		tls_in_use = true;
+		tls_targets.clear();
+	}
+	auto&              targets = pooled ? tls_targets : fallback_targets;
+	TargetScratchGuard target_guard {pooled ? &tls_targets : nullptr, pooled ? &tls_in_use : nullptr};
 	buffer_cache.ConsumeCpuWrites(CpuWriteConsumer::IndirectWriteTables, address, bytes,
 	                              [&](uint64_t run, uint64_t run_size) {
 		if (!full) {
@@ -171,9 +237,8 @@ void IndirectWriteTables::TrackWriteBitmap() noexcept {
 }
 
 void IndirectWriteTables::NoteWrites(std::span<const uint64_t> pages) {
-	RangeSet written;
-	for (const auto page: pages) {
-		written.Add(page, BufferCache::CACHING_PAGESIZE);
+	if (pages.empty()) {
+		return;
 	}
 	auto&      buffer_cache  = m_context.GetBufferCache();
 	auto&      texture_cache = m_context.GetTextureCache();
@@ -184,6 +249,23 @@ void IndirectWriteTables::NoteWrites(std::span<const uint64_t> pages) {
 		buffer_cache.NoteGpuWrites(begin, end - begin);
 		texture_cache.InvalidateMemoryFromGPU(begin, end - begin);
 	};
+	if (pages.size() == 1u) {
+		const auto start = pages[0];
+		bool       targeted = false;
+		m_targets.ForEachInRange(start, BufferCache::CACHING_PAGESIZE,
+		                         [&](uint64_t begin, uint64_t finish) {
+			targeted = true;
+			note(begin, finish);
+		});
+		if (!targeted) {
+			note(start, start + BufferCache::CACHING_PAGESIZE);
+		}
+		return;
+	}
+	RangeSet written;
+	for (const auto page: pages) {
+		written.Add(page, BufferCache::CACHING_PAGESIZE);
+	}
 	written.ForEach([&](uint64_t start, uint64_t end) {
 		bool targeted = false;
 		m_targets.ForEachInRange(start, end - start, [&](uint64_t begin, uint64_t finish) {
