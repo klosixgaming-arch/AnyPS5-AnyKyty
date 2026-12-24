@@ -34,10 +34,16 @@ bool Resident(uint block, uint entry) {
 	const uint bit = 1u << (block & 31u);
 	const uint word = block >> 5;
 	if ((entry & (1u << (block & 15u))) != 0) {
-		atomicOr(words[use_word - 64u + word], bit);
+		const uint index = use_word - 64u + word;
+		if ((words[index] & bit) == 0u) {
+			atomicOr(words[index], bit);
+		}
 		return true;
 	}
-	atomicOr(words[fault_word - 64u + word], bit);
+	const uint index = fault_word - 64u + word;
+	if ((words[index] & bit) == 0u) {
+		atomicOr(words[index], bit);
+	}
 	return false;
 }
 

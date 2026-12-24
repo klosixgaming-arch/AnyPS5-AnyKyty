@@ -1342,9 +1342,7 @@ void EmitMipStatsRecord(EmitterState& state, uint32_t field, uint32_t lod) {
 	const auto sample         = EmitMipStatsSample(state, field, lod);
 	const auto finest_pointer = MipStatsElement(state, counter);
 	const auto current        = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), current, finest_pointer,
-	                          ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), current, finest_pointer);
 	const auto lower = Binary(state, spv::OpULessThan, TypeBool(state), sample.finest, current);
 	EmitIfCondition(state, lower, [&]() {
 		const auto result = state.builder.AllocateId();
