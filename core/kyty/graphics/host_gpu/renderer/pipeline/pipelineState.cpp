@@ -87,18 +87,28 @@ vk::DescriptorType NativeDescriptorType(const ShaderRecompiler::IR::Bindings&   
 	return NativeDescriptorType(kind);
 }
 
+static vk::DescriptorType ResolveLayoutDescriptorType(const ShaderRecompiler::IR::Bindings&        bindings,
+                                                      ShaderRecompiler::IR::DescriptorBindingKind kind,
+                                                      bool native_bindings) {
+	using Kind        = ShaderRecompiler::IR::DescriptorBindingKind;
+	const auto native = NativeDescriptorType(bindings, kind);
+	if (!native_bindings || (kind != Kind::FlattenedSrt && kind != Kind::ShaderData)) {
+		return native;
+	}
+	return native == vk::DescriptorType::eUniformBuffer ? vk::DescriptorType::eUniformBufferDynamic
+	                                                    : vk::DescriptorType::eStorageBufferDynamic;
+}
+
 void AddGraphicsLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
                                const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                vk::ShaderStageFlagBits stage, bool native_bindings) {
 	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
-	for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
-		const auto index  = std::countr_zero(mask);
-		const auto kind   = static_cast<Kind>(index);
-		const auto native = NativeDescriptorType(program.bindings, kind);
-		const auto type   = !native_bindings || (kind != Kind::FlattenedSrt && kind != Kind::ShaderData)
-		                        ? native
-		                    : native == vk::DescriptorType::eUniformBuffer ? vk::DescriptorType::eUniformBufferDynamic
-		                                                                   : vk::DescriptorType::eStorageBufferDynamic;
+	const auto mask_all = program.bindings.descriptor_mask;
+	descriptor_bindings.reserve(descriptor_bindings.size() + static_cast<size_t>(std::popcount(mask_all)));
+	for (auto mask = mask_all; mask != 0; mask &= mask - 1) {
+		const auto index = std::countr_zero(mask);
+		const auto kind  = static_cast<Kind>(index);
+		const auto type  = ResolveLayoutDescriptorType(program.bindings, kind, native_bindings);
 		descriptor_bindings.push_back({ShaderRecompiler::IR::NativeBinding(program.stage, kind), type,
 		                               program.bindings.descriptor_counts[index], stage, nullptr});
 	}
@@ -176,10 +186,15 @@ PipelineStaticParameters LibraryStaticParameters(const HW::Context& context, con
 	}
 	uint32_t   samples = 0;
 	const auto mask    = context.GetRenderTargetMask();
-	for (uint32_t slot = 0; slot < 8 && samples == 0; slot++) {
-		const auto& target = context.GetRenderTarget(slot);
-		if (((mask >> (slot * 4u)) & 0x0fu) != 0 && target.base.addr != 0) {
-			samples = render_sample_count(target.attrib.num_fragments);
+	if (mask != 0) {
+		for (uint32_t slot = 0; slot < 8 && samples == 0; slot++) {
+			if (((mask >> (slot * 4u)) & 0x0fu) == 0) {
+				continue;
+			}
+			const auto& target = context.GetRenderTarget(slot);
+			if (target.base.addr != 0) {
+				samples = render_sample_count(target.attrib.num_fragments);
+			}
 		}
 	}
 	if (samples == 0) {
@@ -199,68 +214,119 @@ bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
 
 namespace {
 
-template <typename T>
-void Append(std::string& key, const T& value) {
-	static_assert(std::is_trivially_copyable_v<T>);
-	key.append(reinterpret_cast<const char*>(&value), sizeof(value));
-}
+struct StackKeyBuilder {
+	static constexpr size_t InlineCapacity = 512;
+	char                    inline_buf[InlineCapacity];
+	size_t                  inline_size = 0;
+	std::string             overflow;
 
-void AppendBindings(std::string& key, std::span<const vk::DescriptorSetLayoutBinding> bindings) {
-	const auto append = [&](uint32_t word) { key.append(reinterpret_cast<const char*>(&word), sizeof(word)); };
-	append(static_cast<uint32_t>(bindings.size()));
-	for (const auto& binding: bindings) {
-		append(binding.binding);
-		append(static_cast<uint32_t>(binding.descriptorType));
-		append(binding.descriptorCount);
-		append(static_cast<uint32_t>(binding.stageFlags));
+	template <typename T>
+	void Append(const T& value) {
+		static_assert(std::is_trivially_copyable_v<T>);
+		if (overflow.empty()) {
+			if (inline_size + sizeof(value) <= InlineCapacity) {
+				std::memcpy(inline_buf + inline_size, &value, sizeof(value));
+				inline_size += sizeof(value);
+				return;
+			}
+			overflow.reserve(std::max(InlineCapacity * 2u, inline_size + sizeof(value)));
+			overflow.append(inline_buf, inline_size);
+		}
+		overflow.append(reinterpret_cast<const char*>(&value), sizeof(value));
 	}
+
+	std::string Finish() {
+		if (overflow.empty()) {
+			return std::string(inline_buf, inline_size);
+		}
+		return std::move(overflow);
+	}
+};
+
+void AppendWord(std::string& key, uint32_t word) {
+	key.append(reinterpret_cast<const char*>(&word), sizeof(word));
 }
 
-void CollectLayoutBindings(const std::array<const ShaderModule*, 4>& stages, bool native,
-                           std::vector<vk::DescriptorSetLayoutBinding>& pre_rasterization,
-                           std::vector<vk::DescriptorSetLayoutBinding>& fragment, bool& image_heap,
-                           bool& pre_ray_query, bool& fragment_ray_query) {
-	for (size_t index = 0; index < stages.size(); index++) {
-		const auto* stage = stages[index];
-		if (stage == nullptr) continue;
-		const auto flag = NativeShaderStage(stage->info.stage);
-		AddGraphicsLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
-		image_heap |= stage->info.info.uses_image_heap;
-		(index == 3 ? fragment_ray_query : pre_ray_query) |= stage->info.info.ray_query;
+void AppendStageLayoutBindings(std::string& key, const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                               vk::ShaderStageFlagBits stage, bool native_bindings) {
+	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+	for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
+		const auto index = std::countr_zero(mask);
+		const auto kind  = static_cast<Kind>(index);
+		const auto type  = ResolveLayoutDescriptorType(program.bindings, kind, native_bindings);
+		const uint32_t words[4] = {
+		    ShaderRecompiler::IR::NativeBinding(program.stage, kind),
+		    static_cast<uint32_t>(type),
+		    program.bindings.descriptor_counts[index],
+		    static_cast<uint32_t>(stage),
+		};
+		key.append(reinterpret_cast<const char*>(words), sizeof(words));
 	}
 }
 
 }
 
 std::string GraphicsLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native) {
-	std::vector<vk::DescriptorSetLayoutBinding> pre_rasterization;
-	std::vector<vk::DescriptorSetLayoutBinding> fragment;
-	bool                                        image_heap         = false;
-	bool                                        pre_ray_query      = false;
-	bool                                        fragment_ray_query = false;
-	CollectLayoutBindings(stages, native, pre_rasterization, fragment, image_heap, pre_ray_query, fragment_ray_query);
+	uint32_t pre_count          = 0;
+	uint32_t frag_count         = 0;
+	bool     image_heap         = false;
+	bool     pre_ray_query      = false;
+	bool     fragment_ray_query = false;
+	for (size_t index = 0; index < stages.size(); index++) {
+		const auto* stage = stages[index];
+		if (stage == nullptr) continue;
+		const auto count = static_cast<uint32_t>(std::popcount(stage->info.bindings.descriptor_mask));
+		if (index == 3) {
+			frag_count += count;
+			fragment_ray_query |= stage->info.info.ray_query;
+		} else {
+			pre_count += count;
+			pre_ray_query |= stage->info.info.ray_query;
+		}
+		image_heap |= stage->info.info.uses_image_heap;
+	}
 	std::string key;
+	key.reserve(3u + sizeof(uint32_t) * 2u + static_cast<size_t>(pre_count + frag_count) * 4u * sizeof(uint32_t));
 	key.push_back(native ? '\1' : '\0');
 	key.push_back(image_heap ? '\1' : '\0');
 	key.push_back((pre_ray_query || fragment_ray_query) ? '\1' : '\0');
-	AppendBindings(key, pre_rasterization);
-	AppendBindings(key, fragment);
+	AppendWord(key, pre_count);
+	for (size_t index = 0; index < 3; index++) {
+		const auto* stage = stages[index];
+		if (stage == nullptr) continue;
+		AppendStageLayoutBindings(key, stage->info, NativeShaderStage(stage->info.stage), native);
+	}
+	AppendWord(key, frag_count);
+	if (const auto* stage = stages[3]; stage != nullptr) {
+		AppendStageLayoutBindings(key, stage->info, NativeShaderStage(stage->info.stage), native);
+	}
 	return key;
 }
 
 std::string GraphicsLibraryLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native,
                                      PipelineLibraryPart part) {
-	std::vector<vk::DescriptorSetLayoutBinding> pre_rasterization;
-	std::vector<vk::DescriptorSetLayoutBinding> fragment;
-	bool                                        image_heap         = false;
-	bool                                        pre_ray_query      = false;
-	bool                                        fragment_ray_query = false;
-	CollectLayoutBindings(stages, native, pre_rasterization, fragment, image_heap, pre_ray_query, fragment_ray_query);
+	const bool   is_fragment = part == PipelineLibraryPart::FragmentShader;
+	const size_t begin       = is_fragment ? 3u : 0u;
+	const size_t end         = is_fragment ? 4u : 3u;
+	uint32_t     count       = 0;
+	bool         ray_query   = false;
+	for (size_t index = begin; index < end; index++) {
+		const auto* stage = stages[index];
+		if (stage == nullptr) continue;
+		count += static_cast<uint32_t>(std::popcount(stage->info.bindings.descriptor_mask));
+		ray_query |= stage->info.info.ray_query;
+	}
 	std::string key;
+	key.reserve(3u + sizeof(uint32_t) + static_cast<size_t>(count) * 4u * sizeof(uint32_t));
 	key.push_back(native ? '\1' : '\0');
 	key.push_back(static_cast<char>(part));
-	key.push_back((part == PipelineLibraryPart::FragmentShader ? fragment_ray_query : pre_ray_query) ? '\1' : '\0');
-	AppendBindings(key, part == PipelineLibraryPart::FragmentShader ? fragment : pre_rasterization);
+	key.push_back(ray_query ? '\1' : '\0');
+	AppendWord(key, count);
+	for (size_t index = begin; index < end; index++) {
+		const auto* stage = stages[index];
+		if (stage == nullptr) continue;
+		AppendStageLayoutBindings(key, stage->info, NativeShaderStage(stage->info.stage), native);
+	}
 	return key;
 }
 
@@ -313,70 +379,71 @@ StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey>
 
 std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
                            const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout) {
-	const auto& params = key.static_params;
-	std::string result;
+	const auto&     params = key.static_params;
+	StackKeyBuilder builder;
 	switch (part) {
 		case PipelineLibraryPart::VertexInput:
-			Append(result, key.vertex_input);
-			Append(result, params.topology);
-			Append(result, params.primitive_restart_enable);
+			builder.Append(key.vertex_input);
+			builder.Append(params.topology);
+			builder.Append(params.primitive_restart_enable);
 			for (uint32_t index = 0; index < key.vertex_input.attribute_count; index++) {
-				Append(result, stages[0]->vertex_formats[index]);
+				builder.Append(stages[0]->vertex_formats[index]);
 			}
 			break;
 		case PipelineLibraryPart::PreRasterization:
-			Append(result, static_cast<VkPipelineLayout>(layout));
-			for (size_t i = 0; i < 3; ++i) Append(result, key.stage_ids[i]);
+			builder.Append(static_cast<VkPipelineLayout>(layout));
+			for (size_t i = 0; i < 3; ++i) builder.Append(key.stage_ids[i]);
 			if (params.patch_control_points != 0 && stages[1] == nullptr && stages[3] != nullptr) {
 				for (const auto& parameter: stages[3]->rect_parameters) {
-					Append(result, parameter.input_location);
-					Append(result, parameter.output_location);
-					Append(result, parameter.flat);
+					builder.Append(parameter.input_location);
+					builder.Append(parameter.output_location);
+					builder.Append(parameter.flat);
 				}
 			}
-			Append(result, params.negative_one_to_one);
-			if (!DynamicDepthClip()) Append(result, params.depth_clip_enable);
-			Append(result, params.patch_control_points);
-			Append(result, params.merged_hull);
+			builder.Append(params.negative_one_to_one);
+			if (!DynamicDepthClip()) builder.Append(params.depth_clip_enable);
+			builder.Append(params.patch_control_points);
+			builder.Append(params.merged_hull);
 			if (params.mesh_layer_count != 0u) {
-				Append(result, params.mesh_layer_base);
-				Append(result, params.mesh_layer_count);
+				builder.Append(params.mesh_layer_base);
+				builder.Append(params.mesh_layer_count);
 			}
-			Append(result, params.provoking_vtx_last);
-			Append(result, params.polygon_mode);
+			builder.Append(params.provoking_vtx_last);
+			builder.Append(params.polygon_mode);
 			break;
 		case PipelineLibraryPart::FragmentShader: {
-			Append(result, static_cast<VkPipelineLayout>(layout));
-			Append(result, key.stage_ids[3]);
+			builder.Append(static_cast<VkPipelineLayout>(layout));
+			builder.Append(key.stage_ids[3]);
 			if (FragmentLibraryMultisample(params, FragmentReadsSamples(stages[3]))) {
-				Append(result, params.samples);
-				Append(result, params.sample_shading_enable);
-				Append(result, params.alpha_to_coverage_enable);
+				builder.Append(params.samples);
+				builder.Append(params.sample_shading_enable);
+				builder.Append(params.alpha_to_coverage_enable);
 			}
-			const bool reads_layer =
-			    stages[3] != nullptr && std::ranges::any_of(stages[3]->info.info.inputs, [](const auto& input) {
+			if (params.mesh_layer_count != 0u && stages[3] != nullptr &&
+			    std::ranges::any_of(stages[3]->info.info.inputs, [](const auto& input) {
 				    return input.kind == ShaderRecompiler::IR::StageInputKind::Layer;
-			    });
-			if (params.mesh_layer_count != 0u && reads_layer) Append(result, params.mesh_layer_base);
+			    })) {
+				builder.Append(params.mesh_layer_base);
+			}
 			break;
 		}
 		case PipelineLibraryPart::FragmentOutput:
-			Append(result, key.rendering);
-			Append(result, params.samples);
-			Append(result, params.sample_shading_enable);
-			Append(result, params.alpha_to_coverage_enable);
-			Append(result, params.color_mask);
-			Append(result, params.blend_enable);
-			Append(result, params.color_srcblend);
-			Append(result, params.color_destblend);
-			Append(result, params.color_comb_fcn);
-			Append(result, params.separate_alpha_blend);
-			Append(result, params.alpha_srcblend);
-			Append(result, params.alpha_destblend);
-			Append(result, params.alpha_comb_fcn);
+			builder.Append(key.rendering);
+			builder.Append(params.samples);
+			builder.Append(params.sample_shading_enable);
+			builder.Append(params.alpha_to_coverage_enable);
+			builder.Append(params.color_mask);
+			builder.Append(params.blend_enable);
+			builder.Append(params.color_srcblend);
+			builder.Append(params.color_destblend);
+			builder.Append(params.color_comb_fcn);
+			builder.Append(params.separate_alpha_blend);
+			builder.Append(params.alpha_srcblend);
+			builder.Append(params.alpha_destblend);
+			builder.Append(params.alpha_comb_fcn);
 			break;
 	}
-	return result;
+	return builder.Finish();
 }
 
 }
