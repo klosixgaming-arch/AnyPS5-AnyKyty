@@ -322,6 +322,8 @@ private:
 		uint64_t                  tick        = 0;
 		uint64_t                  prepare_id  = 0;
 		uint32_t                  build_count = 0;
+		uint32_t                  build_slot  = UINT32_MAX;
+		uint32_t                  used_limit  = 0;
 		std::vector<uint32_t>     build_slots;
 		std::vector<CompactQuery> compact_queries;
 		uint32_t                  source_key  = 0;
@@ -332,6 +334,15 @@ private:
 		bool                      timed       = false;
 		uint32_t                  timed_batches = 0;
 	};
+	struct BuildReadback {
+		uint64_t offset = 0;
+		uint64_t tick   = 0;
+	};
+	struct CompactCopy {
+		vk::AccelerationStructureKHR src = nullptr;
+		vk::AccelerationStructureKHR dst = nullptr;
+	};
+	static constexpr size_t BuildReadbackSlots = 16;
 	struct PendingCompaction {
 		uint32_t                     slot           = 0;
 		vk::AccelerationStructureKHR src_handle     = nullptr;
@@ -416,7 +427,13 @@ private:
 
 	std::unique_ptr<Buffer>                    m_readback_buffer;
 	uint64_t                                   m_readback_stride = 0;
-	std::array<Readback, 128 + MaxContexts>    m_readbacks;
+	std::array<Readback, 512 + MaxContexts>    m_readbacks;
+	std::unique_ptr<Buffer>                    m_build_readback_buffer;
+	uint64_t                                   m_build_readback_stride = 0;
+	std::array<BuildReadback, BuildReadbackSlots> m_build_readbacks {};
+	uint32_t                                   m_build_readback_index = 0;
+	uint64_t                                   m_readback_barrier_tick = 0;
+	uint64_t                                   m_build_readback_barrier_tick = 0;
 	vk::QueryPool                m_phase_queries   = nullptr;
 	uint64_t                     m_phase_mask      = 0;
 	double                       m_phase_ns        = 0.0;
@@ -430,7 +447,7 @@ private:
 	uint64_t                m_processed_prepare_id = 0;
 	std::atomic<uint64_t>   m_preparations {0};
 	mutable std::mutex      m_outcome_mutex;
-	std::array<std::pair<uint64_t, PreparationOutcome>, 256> m_outcomes {};
+	std::array<std::pair<uint64_t, PreparationOutcome>, 1024> m_outcomes {};
 
 	Common::Mutex             m_mutex;
 	std::vector<PendingSlot>  m_new_slots;
@@ -472,6 +489,12 @@ private:
 	std::vector<uint32_t> m_give_up;
 	std::vector<uint64_t> m_announced_walks;
 	bool                  m_walks_announced = false;
+	std::vector<uint32_t>                                 m_prepare_retry;
+	std::vector<std::pair<uint32_t, uint32_t>>            m_prepare_evicted;
+	std::vector<std::pair<uint32_t, vk::DeviceAddress>>   m_prepare_compacted_addresses;
+	std::vector<CompactCopy>                              m_prepare_compactions;
+	std::vector<uint32_t>                                 m_prepare_moved;
+	std::vector<std::tuple<uint32_t, uint64_t, uint32_t>> m_prepare_host_writes;
 };
 
 }
