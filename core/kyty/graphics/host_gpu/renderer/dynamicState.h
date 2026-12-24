@@ -53,6 +53,16 @@ struct DynamicState {
 	static constexpr uint32_t DirtyFeedbackLoopAspects     = 1u << 22;
 	static constexpr uint32_t DirtyDepthClipEnabled        = 1u << 23;
 	static constexpr uint32_t DirtyAll                     = (1u << 24) - 1u;
+	static constexpr uint32_t DirtyDepthGroup =
+	    DirtyDepthTestEnabled | DirtyDepthWriteEnabled | DirtyDepthCompareOp |
+	    DirtyDepthBoundsTestEnabled | DirtyDepthBounds | DirtyDepthBiasEnabled | DirtyDepthBias;
+	static constexpr uint32_t DirtyStencilGroup =
+	    DirtyStencilTestEnabled | DirtyStencilFrontOps | DirtyStencilFrontReference |
+	    DirtyStencilFrontWriteMask | DirtyStencilFrontCompareMask | DirtyStencilBackOps |
+	    DirtyStencilBackReference | DirtyStencilBackWriteMask | DirtyStencilBackCompareMask;
+	static constexpr uint32_t DirtyRasterMiscGroup =
+	    DirtyCullMode | DirtyFrontFace | DirtyBlendConstants | DirtyLineWidth |
+	    DirtyFeedbackLoopAspects | DirtyDepthClipEnabled;
 
 	uint32_t dirty_mask = 0;
 
@@ -94,6 +104,9 @@ struct DynamicState {
 	uint64_t             generation {};
 
 	void Commit(const GraphicContext& graphics, CommandRecorder cmdbuf) {
+		if (dirty_mask == 0) {
+			return;
+		}
 		const uint32_t active =
 		    dirty_mask & ~((depth_test_enabled ? 0u : DirtyDepthCompareOp) |
 		                   (depth_bounds_test_enabled ? 0u : DirtyDepthBounds));
@@ -155,6 +168,13 @@ struct DynamicState {
 
 	void SetViewports(std::span<const vk::Viewport> viewports_) {
 		EXIT_IF(viewports_.size() > viewports.size());
+		if (viewports_.size() == 1u && num_viewports == 1u) {
+			if (viewports[0] != viewports_[0]) {
+				viewports[0] = viewports_[0];
+				dirty_mask |= DirtyViewports;
+			}
+			return;
+		}
 		if (!std::ranges::equal(std::span(viewports).first(num_viewports), viewports_)) {
 			std::ranges::copy(viewports_, viewports.begin());
 			num_viewports = static_cast<uint32_t>(viewports_.size());
@@ -164,6 +184,13 @@ struct DynamicState {
 
 	void SetScissors(std::span<const vk::Rect2D> scissors_) {
 		EXIT_IF(scissors_.size() > scissors.size());
+		if (scissors_.size() == 1u && num_scissors == 1u) {
+			if (scissors[0] != scissors_[0]) {
+				scissors[0] = scissors_[0];
+				dirty_mask |= DirtyScissors;
+			}
+			return;
+		}
 		if (!std::ranges::equal(std::span(scissors).first(num_scissors), scissors_)) {
 			std::ranges::copy(scissors_, scissors.begin());
 			num_scissors = static_cast<uint32_t>(scissors_.size());
@@ -290,7 +317,7 @@ struct DynamicState {
 		}
 	}
 
-	void SetBlendConstants(const std::array<float, 4> blend_constants_) {
+	void SetBlendConstants(const std::array<float, 4>& blend_constants_) {
 		if (blend_constants != blend_constants_) {
 			blend_constants = blend_constants_;
 			dirty_mask |= DirtyBlendConstants;

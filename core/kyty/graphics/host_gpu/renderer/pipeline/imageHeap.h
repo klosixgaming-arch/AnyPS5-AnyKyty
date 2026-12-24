@@ -164,6 +164,7 @@ private:
 		uint32_t born        = 0;
 		uint32_t since       = 0;
 		uint32_t generation  = 0;
+		uint32_t dcc_active_pos = UINT32_MAX;
 		State    state       = State::Live;
 		bool     table       = false;
 		bool     speculative = false;
@@ -260,9 +261,15 @@ private:
 		uint64_t                clear_memo = 0;
 		uint64_t                uploads    = 0;
 		uint64_t                clears     = 0;
+		uint64_t                checked_draw = 0;
 		uint32_t                frame      = 0;
 		DccStamp                stamp;
 		TextureCache::ColorClearWatchAliases watch_aliases {};
+	};
+
+	struct DccActiveMeta {
+		uint32_t index      = 0;
+		uint32_t generation = 0;
 	};
 
 	struct EpochChanges {
@@ -408,6 +415,7 @@ private:
 		size_t                   dirty_end   = 0;
 		size_t                   order       = 0;
 		uint64_t                 draw        = 0;
+		uint32_t                 dcc_active_count = 0;
 	};
 
 	struct ListCopy {
@@ -525,6 +533,9 @@ private:
 	[[nodiscard]] bool     HasSoleBackingCached(GuestRange range, bool allow_unmapped = false);
 	DccStamp StampDcc(DccEntry& entry);
 	bool     DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache);
+	void     PushDccActive(DccEntry&& entry);
+	void     EraseDccActiveAt(size_t pos);
+	void     SetElementTable(uint32_t index, bool value);
 	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
 	static void        ExpandWatchedBounds(GuestPageFilter& filter, const Discovery& last,
 	                                       const TextureCache::ColorClearWatchAliases& aliases) noexcept;
@@ -598,6 +609,8 @@ private:
 	std::unordered_map<uint32_t, std::unique_ptr<Shape>>               m_list_shapes;
 	std::unordered_map<uint32_t, std::unique_ptr<Shape>>               m_fixed_list_shapes;
 	std::unordered_map<ListKey, List, ListKeyHash>                      m_lists;
+	size_t                                                              m_next_list_order  = 0;
+	size_t                                                              m_table_list_slots = 0;
 	std::vector<View*>                                                  m_active;
 	std::vector<List*>                                                  m_active_lists;
 	uint64_t                                                            m_draw         = 1;
@@ -625,6 +638,10 @@ private:
 	std::vector<Discovery>                                              m_held;
 	std::vector<uint32_t>                                               m_declined;
 	std::vector<DccEntry>                                               m_dcc_active;
+	std::vector<DccActiveMeta>                                          m_dcc_active_meta;
+	std::vector<uint32_t>                                               m_dcc_work_elements;
+	uint32_t                                                            m_dcc_active_table_count = 0;
+	bool                                                                m_dcc_active_needs_sweep = false;
 	std::vector<DccEntry>                                               m_dcc_settled;
 	std::vector<DccEntry>                                               m_dcc_watched;
 	EpochChanges                                                        m_dcc_clear_changes;

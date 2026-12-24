@@ -242,6 +242,7 @@ private:
 	uint64_t FetchSequence(uint64_t address, uint64_t size, uint64_t sequence);
 	[[nodiscard]] const uint32_t* TryReadCleanPacketBacking(const uint32_t* packet, uint64_t bytes) const;
 	bool TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word = false);
+	bool TryDeferDmaCopy(uint64_t dst_addr, uint8_t src_sel, uint64_t src_addr, uint32_t bytes);
 	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);
 	const void*         IndexAddress(uint32_t first_index) const;
 	static const void*  IndexAddress(uint64_t base, uint32_t type_and_size, uint32_t first_index);
@@ -253,7 +254,9 @@ private:
 	uint64_t                   Emit(GpuOperation&& operation);
 	uint64_t                   EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write = {},
 	                                         GuestMemoryEffects effects = GuestMemoryEffects::Unknown,
+	                                         CallbackMode mode = CallbackMode::Full,
 	                                         std::source_location origin = std::source_location::current());
+	void                       PrepareFullCallback();
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
 	                    const void* value = nullptr,
 	                    std::shared_ptr<std::atomic_bool> publication = {},

@@ -699,12 +699,21 @@ void TextureCache::RegisteredPageCounts::Add(size_t page, int32_t delta) {
 }
 
 bool TextureCache::RegisteredPageCounts::Any(size_t first, size_t last_exclusive) const noexcept {
-	for (auto page = first; page < last_exclusive; page++) {
-		const auto* leaf = m_leaves[page >> kLeafBits].load(std::memory_order_acquire);
-		if (leaf != nullptr &&
-		    (*leaf)[page & (kLeafSize - 1)].load(std::memory_order_acquire) != 0) {
-			return true;
+	for (size_t page = first; page < last_exclusive;) {
+		const size_t leaf_index = page >> kLeafBits;
+		const size_t leaf_base  = leaf_index << kLeafBits;
+		const size_t leaf_end   = std::min(last_exclusive, leaf_base + kLeafSize);
+		const auto*  leaf       = m_leaves[leaf_index].load(std::memory_order_acquire);
+		if (leaf != nullptr) {
+			const size_t start = page - leaf_base;
+			const size_t end   = leaf_end - leaf_base;
+			for (size_t i = start; i < end; ++i) {
+				if ((*leaf)[i].load(std::memory_order_acquire) != 0) {
+					return true;
+				}
+			}
 		}
+		page = leaf_end;
 	}
 	return false;
 }
@@ -772,10 +781,22 @@ void TextureCache::AtomicPageCounts::AddRange(uint64_t address, uint64_t size, i
 			leaf_slot.store(leaf, std::memory_order_release);
 		}
 		if (delta > 0) {
-			uint32_t newly_active = 0;
-			for (size_t i = leaf_start; i < leaf_end; ++i) {
-				if (leaf->pages[i].load(std::memory_order_relaxed) == 0) {
-					++newly_active;
+			uint32_t     newly_active = 0;
+			const size_t first_word   = leaf_start >> 6;
+			const size_t last_word    = (leaf_end - 1) >> 6;
+			for (size_t w = first_word; w <= last_word; ++w) {
+				const size_t w_base  = w << 6;
+				const size_t w_start = std::max(leaf_start, w_base);
+				const size_t w_end   = std::min(leaf_end, w_base + 64);
+				uint64_t     or_mask = 0;
+				for (size_t i = w_start; i < w_end; ++i) {
+					if (leaf->pages[i].load(std::memory_order_relaxed) == 0) {
+						++newly_active;
+						or_mask |= uint64_t {1} << (i - w_base);
+					}
+				}
+				if (or_mask != 0) {
+					leaf->occupied[w].fetch_or(or_mask, std::memory_order_release);
 				}
 			}
 			if (newly_active != 0) {
@@ -786,14 +807,26 @@ void TextureCache::AtomicPageCounts::AddRange(uint64_t address, uint64_t size, i
 				cell.store(cell.load(std::memory_order_relaxed) + step, std::memory_order_release);
 			}
 		} else {
-			uint32_t newly_empty = 0;
-			for (size_t i = leaf_start; i < leaf_end; ++i) {
-				auto&      cell   = leaf->pages[i];
-				const auto before = cell.load(std::memory_order_relaxed);
-				const auto after  = before + step;
-				cell.store(after, std::memory_order_release);
-				if (before != 0 && after == 0) {
-					++newly_empty;
+			uint32_t     newly_empty = 0;
+			const size_t first_word  = leaf_start >> 6;
+			const size_t last_word   = (leaf_end - 1) >> 6;
+			for (size_t w = first_word; w <= last_word; ++w) {
+				const size_t w_base     = w << 6;
+				const size_t w_start    = std::max(leaf_start, w_base);
+				const size_t w_end      = std::min(leaf_end, w_base + 64);
+				uint64_t     clear_mask = 0;
+				for (size_t i = w_start; i < w_end; ++i) {
+					auto&      cell   = leaf->pages[i];
+					const auto before = cell.load(std::memory_order_relaxed);
+					const auto after  = before + step;
+					cell.store(after, std::memory_order_release);
+					if (before != 0 && after == 0) {
+						++newly_empty;
+						clear_mask |= uint64_t {1} << (i - w_base);
+					}
+				}
+				if (clear_mask != 0) {
+					leaf->occupied[w].fetch_and(~clear_mask, std::memory_order_release);
 				}
 			}
 			if (newly_empty != 0) {
@@ -828,8 +861,19 @@ bool TextureCache::AtomicPageCounts::Any(uint64_t first,
 		const size_t   leaf_end =
 		    static_cast<size_t>(std::min<uint64_t>(last_exclusive - leaf_base, kLeafSize));
 		if (leaf != nullptr && leaf->active.load(std::memory_order_acquire) != 0) {
-			for (size_t i = leaf_start; i < leaf_end; ++i) {
-				if (leaf->pages[i].load(std::memory_order_acquire) != 0) {
+			if (leaf_start == 0 && leaf_end == kLeafSize) {
+				return true;
+			}
+			const size_t first_word = leaf_start >> 6;
+			const size_t last_word  = (leaf_end - 1) >> 6;
+			for (size_t w = first_word; w <= last_word; ++w) {
+				const size_t   w_base  = w << 6;
+				const size_t   w_start = std::max(leaf_start, w_base) - w_base;
+				const size_t   w_end   = std::min(leaf_end, w_base + 64) - w_base;
+				const uint64_t hi_mask = (w_end == 64) ? ~uint64_t {0} : ((uint64_t {1} << w_end) - 1);
+				const uint64_t lo_mask = (uint64_t {1} << w_start) - 1;
+				const uint64_t mask    = hi_mask & ~lo_mask;
+				if ((leaf->occupied[w].load(std::memory_order_acquire) & mask) != 0) {
 					return true;
 				}
 			}
@@ -884,10 +928,13 @@ void TextureCache::SyncGpuModifiedPages(Image& image) {
 }
 
 bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc) {
+	if (desc.type != BindingType::Texture || desc.info.data.Empty() || desc.info.IsDepth() ||
+	    desc.info.HasMetadata() || desc.info.HasStencil() ||
+	    desc.info.tile_mode == Prospero::TileMode::kDepth) {
+		return false;
+	}
 	Common::ScopedLock lock {m_lock};
-	if (m_scheduler.Current().IsInvalid() || desc.type != BindingType::Texture ||
-	    desc.info.data.Empty() || desc.info.IsDepth() || desc.info.HasMetadata() ||
-	    desc.info.HasStencil() || desc.info.tile_mode == Prospero::TileMode::kDepth) {
+	if (m_scheduler.Current().IsInvalid()) {
 		return false;
 	}
 	auto* image = m_slot_images.try_get(id);
@@ -901,12 +948,15 @@ bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc) {
 }
 
 bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool storage_dcc) {
-	Common::ScopedLock lock {m_lock};
 	const bool dcc = (desc.type == BindingType::Texture || (storage_dcc && desc.type == BindingType::Storage)) &&
 	                 desc.info.metadata.kind == ImageMetadataKind::Dcc;
-	if (m_scheduler.Current().IsInvalid() || (desc.type != BindingType::Texture && desc.type != BindingType::Storage) ||
+	if ((desc.type != BindingType::Texture && desc.type != BindingType::Storage) ||
 	    desc.info.data.Empty() || desc.info.IsDepth() || (desc.info.HasMetadata() && !dcc) || desc.info.HasStencil() ||
 	    desc.info.tile_mode == Prospero::TileMode::kDepth) {
+		return false;
+	}
+	Common::ScopedLock lock {m_lock};
+	if (m_scheduler.Current().IsInvalid()) {
 		return false;
 	}
 	auto* image = m_slot_images.try_get(id);

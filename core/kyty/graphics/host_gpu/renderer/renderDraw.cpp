@@ -1950,12 +1950,29 @@ void RenderExecutor::ResolveDrawTargets(CommandBuffer& buffer, uint32_t mrt_mask
 	    })) {
 		const auto raster =
 		    render_sample_count(buffer.GetRegisters().GetAaConfig().msaa_num_samples);
+		std::array<ImageId, RENDER_COLOR_ATTACHMENTS_MAX + 1> unmarked {};
+		size_t                                                unmarked_count = 0;
+		for (const auto& color: colors) {
+			if (color.desc.info.samples != raster) unmarked[unmarked_count++] = color.image_id;
+		}
 		const auto dropped = std::ranges::remove_if(colors, [&](const RenderColorInfo& color) {
 			return color.desc.info.samples != raster;
 		});
 		targets.color_count -= static_cast<uint32_t>(dropped.size());
 		if (targets.depth.image_id && targets.depth.desc.info.samples != raster) {
-			targets.depth = {};
+			unmarked[unmarked_count++] = targets.depth.image_id;
+			targets.depth              = {};
+		}
+		auto&      cache = m_context.GetTextureCache();
+		const auto kept  = std::span {targets.colors, targets.color_count};
+		for (size_t i = 0; i < unmarked_count; i++) {
+			const auto id = unmarked[i];
+			if (targets.depth.image_id == id ||
+			    std::ranges::any_of(kept,
+			                        [&](const RenderColorInfo& c) { return c.image_id == id; })) {
+				continue;
+			}
+			cache.GetImage(id).binding.is_target = false;
 		}
 		static std::atomic_bool logged = false;
 		if (!logged.exchange(true, std::memory_order_relaxed)) {
@@ -2257,6 +2274,13 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	    hw.GetBlendControl(0).enable || state.ps_input_info.ps_pixel_kill_enable ||
 	    state.ps_input_info.ps_depth_export_enable ||
 	    state.ps_input_info.ps_sample_mask_export_enable);
+	if (color.desc.info.data.address == depth.desc.info.data.address) {
+		auto& cache                     = m_context.GetTextureCache();
+		color.desc.view_info.base_level = color.guest_mip_level;
+		color.desc.view_info.base_layer = color.guest_array_layer;
+		color.image_id                  = cache.FindImage(color.desc);
+		return true;
+	}
 	vk::ImageAspectFlags feedback;
 	const auto rendering = AcquireRenderTargets(buffer, &color, 1, depth, feedback);
 	if (depth.load_clear_aspects) {

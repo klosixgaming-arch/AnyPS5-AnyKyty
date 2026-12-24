@@ -26,6 +26,8 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
+#include <span>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -91,6 +93,25 @@ private:
 	Hold m_hold;
 	std::lock_guard<Mutex> m_lock;
 };
+
+template <class Mutex>
+class GuestDeliverySharedLock {
+public:
+	explicit GuestDeliverySharedLock(Mutex& mutex) : m_lock(mutex) {}
+	GuestDeliverySharedLock(const GuestDeliverySharedLock&) = delete;
+	GuestDeliverySharedLock& operator=(const GuestDeliverySharedLock&) = delete;
+
+private:
+	struct Hold {
+		Hold() { GuestDeliveryHold_nid_no_patch(); }
+		~Hold() { GuestDeliveryRelease_nid_no_patch(); }
+		Hold(const Hold&) = delete;
+		Hold& operator=(const Hold&) = delete;
+	};
+
+	Hold m_hold;
+	std::shared_lock<Mutex> m_lock;
+};
 #else
 template <class Mutex>
 class GuestDeliveryLock {
@@ -101,6 +122,17 @@ public:
 
 private:
 	std::lock_guard<Mutex> m_lock;
+};
+
+template <class Mutex>
+class GuestDeliverySharedLock {
+public:
+	explicit GuestDeliverySharedLock(Mutex& mutex) : m_lock(mutex) {}
+	GuestDeliverySharedLock(const GuestDeliverySharedLock&) = delete;
+	GuestDeliverySharedLock& operator=(const GuestDeliverySharedLock&) = delete;
+
+private:
+	std::shared_lock<Mutex> m_lock;
 };
 #endif
 
@@ -500,10 +532,22 @@ HostRange HostPages(uint64_t address, uint64_t bytes) {
 
 struct HostWriteHold {
 	HostRange pages;
-	bool overridden = false;
+	std::atomic<bool> overridden {false};
+
+	HostWriteHold() = default;
+	explicit HostWriteHold(HostRange p) noexcept : pages(p), overridden(false) {}
+	HostWriteHold(const HostWriteHold& other) noexcept
+	    : pages(other.pages), overridden(other.overridden.load(std::memory_order_relaxed)) {}
+	HostWriteHold& operator=(const HostWriteHold& other) noexcept {
+		if (this != &other) {
+			pages = other.pages;
+			overridden.store(other.overridden.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		}
+		return *this;
+	}
 };
 
-std::mutex g_host_write_holds_mutex;
+std::shared_mutex g_host_write_holds_mutex;
 std::vector<HostWriteHold> g_host_write_holds;
 
 #ifndef _WIN32
@@ -1118,7 +1162,7 @@ bool ViewEnabled() {
 
 void HoldHostWrite(std::uintptr_t address, std::size_t bytes) {
 	GuestDeliveryLock lock(g_host_write_holds_mutex);
-	g_host_write_holds.push_back({HostPages(address, bytes)});
+	g_host_write_holds.emplace_back(HostPages(address, bytes));
 }
 
 bool ReleaseHostWrite(std::uintptr_t address, std::size_t bytes) {
@@ -1126,7 +1170,7 @@ bool ReleaseHostWrite(std::uintptr_t address, std::size_t bytes) {
 	GuestDeliveryLock lock(g_host_write_holds_mutex);
 	const auto hold = std::find_if(g_host_write_holds.begin(), g_host_write_holds.end(), [&pages](const auto& held) { return held.pages.first == pages.first && held.pages.end == pages.end; });
 	if (hold == g_host_write_holds.end()) return false;
-	const bool overridden = hold->overridden;
+	const bool overridden = hold->overridden.load(std::memory_order_relaxed);
 	*hold = g_host_write_holds.back();
 	g_host_write_holds.pop_back();
 	return overridden;
@@ -1859,17 +1903,35 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 	const auto& mapped_pages = Pages();
 	const auto host_first = vaddr & ~uint64_t {0xfff};
 	const auto host_end = (vaddr + size + 0xfff) & ~uint64_t {0xfff};
-	std::vector<HostRange> held;
-	std::optional<GuestDeliveryLock<std::mutex>> holds;
+	std::array<HostRange, 8> held_inline {};
+	size_t held_count = 0;
+	std::vector<HostRange> held_overflow;
+	std::optional<GuestDeliverySharedLock<std::shared_mutex>> holds;
 	if (!writable) {
 		holds.emplace(g_host_write_holds_mutex);
-		for (auto& hold : g_host_write_holds) {
-			if (hold.pages.first >= host_end || hold.pages.end <= host_first) continue;
-			hold.overridden = true;
-			held.push_back(hold.pages);
+		if (!g_host_write_holds.empty()) {
+			for (auto& hold : g_host_write_holds) {
+				if (hold.pages.first >= host_end || hold.pages.end <= host_first) continue;
+				hold.overridden.store(true, std::memory_order_relaxed);
+				if (!held_overflow.empty()) {
+					held_overflow.push_back(hold.pages);
+				} else if (held_count < held_inline.size()) {
+					held_inline[held_count++] = hold.pages;
+				} else {
+					held_overflow.assign(held_inline.begin(), held_inline.end());
+					held_overflow.push_back(hold.pages);
+				}
+			}
+			if (!held_overflow.empty()) {
+				std::sort(held_overflow.begin(), held_overflow.end(), [](const HostRange& left, const HostRange& right) { return left.first < right.first; });
+			} else if (held_count > 1) {
+				std::sort(held_inline.begin(), held_inline.begin() + static_cast<std::ptrdiff_t>(held_count), [](const HostRange& left, const HostRange& right) { return left.first < right.first; });
+			}
 		}
-		std::sort(held.begin(), held.end(), [](const HostRange& left, const HostRange& right) { return left.first < right.first; });
 	}
+	const std::span<const HostRange> held = held_overflow.empty()
+	                                            ? std::span<const HostRange>(held_inline.data(), held_count)
+	                                            : std::span<const HostRange>(held_overflow);
 	const auto protect_run = [](uint64_t start, uint64_t stop, DWORD run_protection) {
 		DWORD previous = 0;
 		if (VirtualProtect(reinterpret_cast<void*>(static_cast<std::uintptr_t>(start)), stop - start, run_protection, &previous) != 0) return true;
@@ -1887,25 +1949,29 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 		}
 		return true;
 	};
-	for (auto start = host_first; start < host_end;) {
-		const bool mapped = mapped_pages.Load(start >> PageBits) != 0;
-		auto stop = std::min(host_end, (start | PageMask) + 1u);
-		while (stop < host_end && (mapped_pages.Load(stop >> PageBits) != 0) == mapped) {
-			stop = std::min(host_end, stop + PageSize);
-		}
-		if (mapped) {
-			auto cursor = start;
-			for (const auto& range : held) {
-				if (cursor >= stop) break;
-				if (range.end <= cursor || range.first >= stop) continue;
-				if (range.first > cursor && !protect_run(cursor, range.first, host_protection)) return false;
-				const auto held_end = std::min(stop, range.end);
-				if (!protect_run(std::max(cursor, range.first), held_end, held_protection)) return false;
-				cursor = held_end;
+	if (held.empty() && host_first < host_end && (host_first >> PageBits) == ((host_end - 1u) >> PageBits)) {
+		if (mapped_pages.Load(host_first >> PageBits) != 0 && !protect_run(host_first, host_end, host_protection)) return false;
+	} else {
+		for (auto start = host_first; start < host_end;) {
+			const bool mapped = mapped_pages.Load(start >> PageBits) != 0;
+			auto stop = std::min(host_end, (start | PageMask) + 1u);
+			while (stop < host_end && (mapped_pages.Load(stop >> PageBits) != 0) == mapped) {
+				stop = std::min(host_end, stop + PageSize);
 			}
-			if (cursor < stop && !protect_run(cursor, stop, host_protection)) return false;
+			if (mapped) {
+				auto cursor = start;
+				for (const auto& range : held) {
+					if (cursor >= stop) break;
+					if (range.end <= cursor || range.first >= stop) continue;
+					if (range.first > cursor && !protect_run(cursor, range.first, host_protection)) return false;
+					const auto held_end = std::min(stop, range.end);
+					if (!protect_run(std::max(cursor, range.first), held_end, held_protection)) return false;
+					cursor = held_end;
+				}
+				if (cursor < stop && !protect_run(cursor, stop, host_protection)) return false;
+			}
+			start = stop;
 		}
-		start = stop;
 	}
 	if (writable) GuestArena::GuestArenaNoteHostProtection_nid_no_patch(vaddr, size, true);
 	return true;
@@ -1917,13 +1983,15 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 #if defined(__linux__)
 	GuestThreadStackMappings_nid_no_patch(first, end, &KeepThreadStack, &kept);
 #endif
-	std::optional<GuestDeliveryLock<std::mutex>> holds;
+	std::optional<GuestDeliverySharedLock<std::shared_mutex>> holds;
 	if (!writable) {
 		holds.emplace(g_host_write_holds_mutex);
-		for (auto& hold : g_host_write_holds) {
-			if (hold.pages.first >= end || hold.pages.end <= first) continue;
-			hold.overridden = true;
-			kept.push_back({hold.pages, PageKeep::Writable});
+		if (!g_host_write_holds.empty()) {
+			for (auto& hold : g_host_write_holds) {
+				if (hold.pages.first >= end || hold.pages.end <= first) continue;
+				hold.overridden.store(true, std::memory_order_relaxed);
+				kept.push_back({hold.pages, PageKeep::Writable});
+			}
 		}
 	}
 	const auto& pages = Pages();

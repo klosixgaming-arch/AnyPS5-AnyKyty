@@ -62,7 +62,9 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 	const auto& program   = runtime.module->info;
 	const auto& resources = *runtime.resources;
 	EXIT_IF(resources.buffers.size() != program.info.buffers.size());
-	bool has_writes = program.has_address_writes;
+	if (program.has_address_writes) {
+		return true;
+	}
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		if (!program.info.buffers[i].written) {
 			continue;
@@ -70,9 +72,11 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 		const auto&          value = resources.buffers[i];
 		ShaderBufferResource descriptor;
 		std::memcpy(descriptor.fields, value.dwords.data(), sizeof(descriptor.fields));
-		has_writes |= descriptor.Base48() != 0 && descriptor.NumRecords() != 0;
+		if (descriptor.Base48() != 0 && descriptor.NumRecords() != 0) {
+			return true;
+		}
 	}
-	return has_writes;
+	return false;
 }
 
 void ShaderAccessBarrier(CommandRecorder vk_buffer, vk::PipelineStageFlags source_stages) {

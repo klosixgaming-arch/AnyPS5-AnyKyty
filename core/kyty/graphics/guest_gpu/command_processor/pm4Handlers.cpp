@@ -276,9 +276,7 @@ static void HwCtxSetPolyOffsetRegister(CommandProcessor& cp, uint32_t cmd_offset
 	cp.GetCtx().SetPolyOffset(offset);
 }
 
-static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_t value) {
-	auto cs_regs = cp.GetShCtx().GetCs().cs_regs;
-
+static void ApplyCsRegister(HW::CsStageRegisters& cs_regs, uint32_t cmd_offset, uint32_t value) {
 	switch (cmd_offset) {
 		case Pm4::COMPUTE_PGM_LO:
 			cs_regs.data_addr &= 0xFFFFFF00000000FFull;
@@ -345,17 +343,25 @@ static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_
 			EXIT("unsupported compute SH register 0x%08" PRIx32 " = 0x%08" PRIx32 "\n", cmd_offset,
 			     value);
 	}
+}
 
-	cp.GetShCtx().SetCsShader(cs_regs);
+static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_t value) {
+	auto& sh_ctx  = cp.GetShCtx();
+	auto  cs_regs = sh_ctx.GetCs().cs_regs;
+	ApplyCsRegister(cs_regs, cmd_offset, value);
+	sh_ctx.SetCsShader(cs_regs);
 }
 
 KYTY_HW_SH_PARSER(HwShSetCsRegisters) {
 	auto reg_num = (cmd_id >> 16u) & 0x3fffu;
 	EXIT_NOT_IMPLEMENTED(reg_num == 0);
 
+	auto& sh_ctx  = cp.GetShCtx();
+	auto  cs_regs = sh_ctx.GetCs().cs_regs;
 	for (uint32_t i = 0; i < reg_num; i++) {
-		HwShSetCsRegister(cp, cmd_offset + i, buffer[i]);
+		ApplyCsRegister(cs_regs, cmd_offset + i, buffer[i]);
 	}
+	sh_ctx.SetCsShader(cs_regs);
 
 	return reg_num;
 }
@@ -366,8 +372,9 @@ KYTY_HW_SH_PARSER(HwShSetCsUserSgpr) {
 	auto reg_num = (cmd_id >> 16u) & 0x3fffu;
 	EXIT_NOT_IMPLEMENTED(reg_num > 16u - slot);
 
+	auto& sh_ctx = cp.GetShCtx();
 	for (uint32_t i = 0; i < reg_num; i++) {
-		cp.GetShCtx().SetCsUserSgpr(slot + i, buffer[i]);
+		sh_ctx.SetCsUserSgpr(slot + i, buffer[i]);
 	}
 
 	return reg_num;
@@ -379,8 +386,9 @@ KYTY_HW_SH_PARSER(HwShSetPsUserSgpr) {
 	auto reg_num = (cmd_id >> 16u) & 0x3fffu;
 	EXIT_NOT_IMPLEMENTED(reg_num > 32u - slot);
 
+	auto& sh_ctx = cp.GetShCtx();
 	for (uint32_t i = 0; i < reg_num; i++) {
-		cp.GetShCtx().SetPsUserSgpr(slot + i, buffer[i]);
+		sh_ctx.SetPsUserSgpr(slot + i, buffer[i]);
 	}
 
 	return reg_num;
@@ -392,8 +400,9 @@ KYTY_HW_SH_PARSER(HwShSetGsUserSgpr) {
 	auto reg_num = (cmd_id >> 16u) & 0x3fffu;
 	EXIT_NOT_IMPLEMENTED(reg_num > 32u - slot);
 
+	auto& sh_ctx = cp.GetShCtx();
 	for (uint32_t i = 0; i < reg_num; i++) {
-		cp.GetShCtx().SetGsUserSgpr(slot + i, buffer[i]);
+		sh_ctx.SetGsUserSgpr(slot + i, buffer[i]);
 	}
 
 	return reg_num;
@@ -405,8 +414,9 @@ KYTY_HW_SH_PARSER(HwShSetHsUserSgpr) {
 	auto reg_num = (cmd_id >> 16u) & 0x3fffu;
 	EXIT_NOT_IMPLEMENTED(reg_num > 32u - slot);
 
+	auto& sh_ctx = cp.GetShCtx();
 	for (uint32_t i = 0; i < reg_num; i++) {
-		cp.GetShCtx().SetHsUserSgpr(slot + i, buffer[i]);
+		sh_ctx.SetHsUserSgpr(slot + i, buffer[i]);
 	}
 
 	return reg_num;
@@ -1262,6 +1272,19 @@ template <typename Table>
 static uint32_t SetRegisters(CommandProcessor& cp, const Table& table, uint32_t cmd_id,
                              uint32_t cmd_offset, const uint32_t* values, uint32_t position) {
 	const auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
+	if (cmd_offset < std::size(table) && num_values <= std::size(table) - cmd_offset) {
+		const auto* fns = table.data() + cmd_offset;
+		for (uint32_t i = 0; i < num_values; i++) {
+			const auto fn = fns[i];
+			if (fn == nullptr) {
+				EXIT("unknown register\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32
+				     "\n\tcmd_offset = %08" PRIx32 "\n",
+				     position, cmd_id, cmd_offset + i);
+			}
+			fn(cp, cmd_offset + i, values[i]);
+		}
+		return num_values + 1u;
+	}
 	for (uint32_t i = 0; i < num_values; i++) {
 		const auto offset = cmd_offset + i;
 		if (offset >= std::size(table) || table[offset] == nullptr) {
@@ -1283,7 +1306,42 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
-	return SetRegisters(cp, g_hw_ctx_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
+	const auto      num_values = KYTY_PM4_LEN(cmd_id) - 2u;
+	const uint32_t* values     = buffer + 1;
+	if (cmd_offset >= Pm4::SPI_PS_INPUT_CNTL_0 && cmd_offset <= Pm4::SPI_PS_INPUT_CNTL_31 &&
+	    num_values <= (Pm4::SPI_PS_INPUT_CNTL_31 - cmd_offset + 1u)) {
+		auto&          ctx  = cp.GetCtx();
+		const uint32_t base = cmd_offset - Pm4::SPI_PS_INPUT_CNTL_0;
+		for (uint32_t i = 0; i < num_values; i++) {
+			ctx.SetPsInputSettings(base + i, values[i]);
+		}
+		return num_values + 1u;
+	}
+	if (cmd_offset >= Pm4::PA_CL_UCP_0_X && cmd_offset <= Pm4::PA_CL_UCP_5_W &&
+	    num_values <= (Pm4::PA_CL_UCP_5_W - cmd_offset + 1u)) {
+		auto&          ctx  = cp.GetCtx();
+		const uint32_t base = cmd_offset - Pm4::PA_CL_UCP_0_X;
+		for (uint32_t i = 0; i < num_values; i++) {
+			ctx.SetUserClipPlane(base + i, values[i]);
+		}
+		return num_values + 1u;
+	}
+	if (cmd_offset >= Pm4::PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 &&
+	    cmd_offset < Pm4::PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 + 16u &&
+	    num_values <= (Pm4::PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 + 16u - cmd_offset)) {
+		if (num_values > 0u) {
+			auto&          ctx  = cp.GetCtx();
+			auto           r    = ctx.GetAaSampleControl();
+			const uint32_t base = cmd_offset - Pm4::PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0;
+			for (uint32_t i = 0; i < num_values; i++) {
+				r.locations[base + i] = values[i];
+			}
+			ctx.SetAaSampleControl(r);
+		}
+		return num_values + 1u;
+	}
+
+	return SetRegisters(cp, g_hw_ctx_indirect_func, cmd_id, cmd_offset, values, num_dw - dw);
 }
 
 KYTY_CP_OP_PARSER(CpOpSetShaderReg) {

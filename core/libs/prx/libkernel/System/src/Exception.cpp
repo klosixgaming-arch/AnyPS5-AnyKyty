@@ -1157,37 +1157,6 @@ bool DeliverHostFault(void* exceptionPointers) noexcept {
     return true;
 }
 
-LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
-    constexpr DWORD TrapFlag = 0x100u;
-    auto& context = *info->ContextRecord;
-    const DWORD self = GetCurrentThreadId();
-    for (auto& entry : ReturnBreaks()) {
-        if (entry.thread.load(std::memory_order_acquire) != self) continue;
-        if ((context.EFlags & TrapFlag) != 0) break;
-        const DWORD64 image = ImageBase(context.Rip);
-        const auto kind = CachedKind(image);
-        if (kind == CodeKind::Unknown) UnclassifiedFaultImage().store(image, std::memory_order_release);
-        if (kind != CodeKind::Guest) break;
-        auto& pending = pendingFault;
-        if (pending.handler != nullptr || pending.siginfo) break;
-        auto* queued = ClaimOwnReturn(entry, self);
-        if (queued == nullptr) continue;
-        if (entry.at.load(std::memory_order_acquire) != FaultReturn) ClearReturnBreak(context);
-        const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
-        if (claimed) {
-            pending.handler = queued->handler;
-            pending.raised = true;
-            pending.signum = queued->signum;
-            pending.code = 0;
-            pending.trap = {};
-            EnterPendingFault(pending, context);
-        }
-        ReleaseQueued(queued);
-        if (claimed) break;
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
 [[noreturn]] void FaultEntry(const void* vectors) {
     const PendingFault pending = pendingFault;
     pendingFault.handler = nullptr;

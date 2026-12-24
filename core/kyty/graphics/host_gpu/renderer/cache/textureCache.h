@@ -532,7 +532,9 @@ private:
 
 	private:
 		struct Leaf {
+			static constexpr size_t                      kOccupiedWords = kLeafSize / 64;
 			std::atomic<uint32_t>                        active {0};
+			std::array<std::atomic<uint64_t>, kOccupiedWords> occupied {};
 			std::array<std::atomic<uint32_t>, kLeafSize> pages {};
 		};
 		using Mid = std::array<std::atomic<Leaf*>, kMidSize>;

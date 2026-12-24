@@ -260,9 +260,10 @@ private:
 		vk::DeviceMemory      memory     = nullptr;
 		VmaAllocator          allocator  = nullptr;
 		VmaAllocation         allocation = nullptr;
-		uint32_t              used       = 0;
-		uint32_t              next       = 0;
-		bool                  local      = true;
+		uint32_t              used        = 0;
+		uint32_t              next        = 0;
+		uint32_t              partial_pos = UINT32_MAX;
+		bool                  local       = true;
 		std::vector<uint32_t> free_slots;
 	};
 	struct Slot {
@@ -291,6 +292,7 @@ private:
 	[[nodiscard]] Grant Recover(uint64_t wanted, const Command& command);
 	uint64_t           RunQueuedUnbinds();
 	void               Spoil(uint64_t first, uint64_t count);
+	void               RemoveFromPartial(uint32_t chunk_index) noexcept;
 	void               Free(Slot slot);
 	void               Post(Command&& command);
 	[[nodiscard]] bool AllSet(const std::atomic<uint64_t>* bits, uint32_t shift, uint64_t vaddr, uint64_t size) const noexcept;
@@ -362,6 +364,7 @@ private:
 	std::vector<Chunk>                 m_chunks;
 	uint32_t                           m_current_chunk = UINT32_MAX;
 	std::vector<uint32_t>              m_free_chunks;
+	std::array<std::vector<uint32_t>, 2> m_partial_chunks;
 	uint64_t                           m_live_slots = 0;
 	VkResult                           m_last_failure = VK_SUCCESS;
 	std::unordered_map<uint64_t, Slot> m_block_slots;

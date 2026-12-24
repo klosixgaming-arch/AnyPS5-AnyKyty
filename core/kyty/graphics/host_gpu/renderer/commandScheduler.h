@@ -22,6 +22,7 @@
 #include <source_location>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -71,23 +72,26 @@ public:
 	void DeferOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
 	                    uint64_t size = UINT64_MAX);
 	uint64_t DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
-	                                uint64_t size = UINT64_MAX,
-	                                std::shared_ptr<std::atomic_bool> superseded = {});
+	                                uint64_t size = UINT64_MAX, bool can_supersede = false);
 	enum class LabelProducer : uint8_t { ReleaseMem, WriteData, DmaData };
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address, uint64_t size,
 	                     uint64_t value, LabelProducer producer = LabelProducer::ReleaseMem,
-	                     bool gpu_ordered = false,
-	                     std::shared_ptr<std::atomic_bool> superseded = {});
+	                     bool gpu_ordered = false, bool can_supersede = false);
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
 	                     std::span<const uint32_t> words, LabelProducer producer,
-	                     std::shared_ptr<std::atomic_bool> superseded = {});
+	                     bool can_supersede = false);
 	struct PendingLabel {
 		uint64_t      tick;
 		uint64_t      value;
 		LabelProducer producer;
 		bool          gpu_ordered = false;
 	};
+	struct PendingWaitInfo {
+		uint64_t                    pending_tick = 0;
+		std::optional<PendingLabel> label {};
+	};
 	[[nodiscard]] std::optional<PendingLabel> FindPendingLabel(uint64_t address, uint32_t size);
+	[[nodiscard]] PendingWaitInfo             FindPendingWaitLabel(uint64_t address, uint32_t size);
 	[[nodiscard]] bool HasGpuOrderedLabels() const noexcept {
 		return m_gpu_ordered_labels.load(std::memory_order_acquire) != 0;
 	}
@@ -106,8 +110,10 @@ public:
 		return m_priority_notifies.load(std::memory_order_relaxed);
 	}
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
+	[[nodiscard]] static bool CurrentOperationSuperseded() noexcept;
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
+	[[nodiscard]] bool NeedsBegin() const noexcept { return m_command.IsInvalid() || m_command.m_registers == nullptr; }
 	[[nodiscard]] bool Recording() const noexcept { return !m_command.IsInvalid(); }
 	void                           CheckActive() const;
 	CommandBuffer& Current() {
@@ -134,16 +140,16 @@ public:
 
 private:
 	friend struct VramBudgetTestAccess;
+	struct PendingOperation {
+		Common::UniqueFunction<void> callback;
+		uint64_t                     tick             = 0;
+		uint32_t                     guest_write_slot = UINT32_MAX;
+		bool                         can_supersede    = false;
+	};
+	void QueueOperation(PendingOperation&& operation);
 	void QueueOperation(Common::UniqueFunction<void>&& operation);
+	uint64_t QueuePriorityOperation(PendingOperation&& operation);
 	uint64_t QueuePriorityOperation(Common::UniqueFunction<void>&& operation);
-	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&& operation,
-	                                                 uint64_t address, uint64_t size,
-	                                                 std::optional<uint64_t> label = std::nullopt,
-	                                                 bool priority = false,
-	                                                 LabelProducer producer = LabelProducer::ReleaseMem,
-	                                                 std::span<const uint32_t> words = {},
-	                                                 bool gpu_ordered = false,
-	                                                 std::shared_ptr<std::atomic_bool> superseded = {});
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&&                     operation,
 	                                                 const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 
@@ -175,11 +181,6 @@ private:
 
 	enum class OperationState { Open, Draining, Closed };
 
-	struct PendingOperation {
-		Common::UniqueFunction<void> callback;
-		uint64_t                     tick = 0;
-	};
-
 	struct RecordedSubmit {
 		SubmitInfo info;
 		uint64_t   tick            = 0;
@@ -209,7 +210,8 @@ private:
 	void PriorityOperationsThread(std::stop_token stop);
 	void UpdateOldestPriorityTick() noexcept KYTY_REQUIRES(m_operation_mutex);
 	[[nodiscard]] bool PriorityPendingThroughLocked(uint64_t tick) const noexcept KYTY_REQUIRES(m_operation_mutex);
-	void RunOperation(Common::UniqueFunction<void>&& operation);
+	void RunOperation(const Common::UniqueFunction<void>& operation);
+	void RunPendingOperation(PendingOperation&& operation);
 #if defined(ANYPS5_KYTY)
 	struct FlipCompletion {
 		Common::UniqueFunction<void> complete;
@@ -247,6 +249,8 @@ private:
 	std::atomic<uint64_t>        m_oldest_priority_tick {UINT64_MAX};
 	std::atomic<uint64_t>        m_priority_enqueued {0};
 	std::jthread                 m_priority_thread;
+	static constexpr uint32_t GuestWritePageShift      = 12;
+	static constexpr uint64_t MaxIndexedGuestWritePages = 16;
 	struct GuestWrite {
 		uint64_t tick  = 0;
 		uint64_t id    = 0;
@@ -256,18 +260,40 @@ private:
 		bool priority = false;
 		LabelProducer producer = LabelProducer::ReleaseMem;
 		std::span<const uint32_t> words {};
-		bool gpu_ordered = false;
-		bool gpu_only    = false;
-		bool active      = false;
-		bool cancelled   = false;
-		std::shared_ptr<std::atomic_bool> superseded {};
+		bool gpu_ordered   = false;
+		bool gpu_only      = false;
+		bool active        = false;
+		bool cancelled     = false;
+		bool can_supersede = false;
 	};
-	Common::AnnotatedMutex       m_guest_writes_mutex;
-	std::condition_variable      m_guest_writes_changed;
-	std::deque<GuestWrite>       m_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);
-	uint64_t                     m_next_guest_write KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
-	uint32_t                     m_guest_writes_waiters KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
-	std::atomic<size_t>          m_guest_write_count {0};
+	struct GuestWriteSlot {
+		GuestWrite write;
+		uint32_t   prev  = UINT32_MAX;
+		uint32_t   next  = UINT32_MAX;
+		bool       alive = false;
+		bool       large = false;
+	};
+	uint32_t InsertGuestWriteLocked(GuestWrite&& write) KYTY_REQUIRES(m_guest_writes_mutex);
+	void     EraseGuestWriteLocked(uint32_t slot) KYTY_REQUIRES(m_guest_writes_mutex);
+	uint32_t AllocateGuestWriteSlot(uint64_t address, uint64_t size,
+	                                std::optional<uint64_t> label = std::nullopt,
+	                                bool priority = false,
+	                                LabelProducer producer = LabelProducer::ReleaseMem,
+	                                std::span<const uint32_t> words = {},
+	                                bool gpu_ordered = false, bool can_supersede = false);
+	Common::AnnotatedMutex                             m_guest_writes_mutex;
+	std::condition_variable                            m_guest_writes_changed;
+	std::vector<GuestWriteSlot>                        m_guest_write_slots KYTY_GUARDED_BY(m_guest_writes_mutex);
+	std::vector<uint32_t>                              m_guest_write_free_slots KYTY_GUARDED_BY(m_guest_writes_mutex);
+	std::unordered_map<uint64_t, std::vector<uint32_t>> m_guest_write_pages KYTY_GUARDED_BY(m_guest_writes_mutex);
+	std::vector<uint32_t>                              m_large_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);
+	uint32_t                                           m_guest_write_head KYTY_GUARDED_BY(m_guest_writes_mutex) = UINT32_MAX;
+	uint32_t                                           m_guest_write_tail KYTY_GUARDED_BY(m_guest_writes_mutex) = UINT32_MAX;
+	size_t                                             m_guest_write_live KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
+	uint32_t                                           m_non_priority_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
+	uint64_t                                           m_next_guest_write KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
+	uint32_t                                           m_guest_writes_waiters KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
+	std::atomic<size_t>                                m_guest_write_count {0};
 	std::unique_ptr<HostCopyQueue> m_host_copies;
 	SubmitHook                     m_submit_hook      = nullptr;
 	void*                          m_submit_hook_data = nullptr;

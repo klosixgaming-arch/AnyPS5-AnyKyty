@@ -432,6 +432,95 @@ void TestCrossBlockAndCombinedBarycentricInterpolation() {
 	}
 }
 
+void TestObjectPrimitiveIdEndProgramOnly() {
+	constexpr std::array<uint32_t, 1> EndProgram {0xbf810000u};
+	ShaderPixelInputInfo pixel {};
+	pixel.object_primitive_id = true;
+	Recompiler::CompileOptions options {};
+	options.stage            = ShaderType::Pixel;
+	options.wave_size        = pixel.wave_size;
+	options.shader_hash      = 0x28990001ull;
+	options.input_info.pixel = &pixel;
+	const auto source     = Recompiler::PrepareShaderSource(EndProgram, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const IR::ResourceSpecialization specialization;
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+	std::string text;
+	ValidateAndDisassemble(compiled.spirv, "ObjectPrimitiveIdEndProgramOnly", text);
+	Check(text.find("BuiltIn PrimitiveId") != std::string::npos,
+	      "END_PROGRAM object_primitive_id missing BuiltIn PrimitiveId");
+	Check(text.find("Location 7") != std::string::npos,
+	      "END_PROGRAM object_primitive_id missing Location 7 output");
+	const auto loc_pos = text.find(" Location 7");
+	std::string loc_var;
+	if (loc_pos != std::string::npos) {
+		const auto line_start = text.rfind('\n', loc_pos);
+		const auto prefix     = std::string("OpDecorate ");
+		const auto var_start  = text.find(prefix, line_start == std::string::npos ? 0u : line_start + 1u);
+		if (var_start != std::string::npos && var_start < loc_pos) {
+			loc_var = text.substr(var_start + prefix.size(), loc_pos - (var_start + prefix.size()));
+		}
+	}
+	Check(!loc_var.empty() && text.find("OpStore " + loc_var + " ") != std::string::npos,
+	      "END_PROGRAM object_primitive_id missing OpStore to Location 7 output");
+	Check(text.find("OpKill") == std::string::npos &&
+	          text.find("OpDemoteToHelperInvocation") == std::string::npos,
+	      "END_PROGRAM object_primitive_id unexpectedly emitted kill/demote");
+}
+
+void TestDegenerateConditionalBranchLowersToBranch() {
+	IR::Program program;
+	program.stage     = ShaderType::Pixel;
+	program.wave_size = 64u;
+	std::array<IR::Block*, 2> blocks {};
+	for (uint32_t i = 0; i < 2u; ++i) {
+		program.block_storage.push_back(std::make_unique<IR::Block>());
+		blocks[i]     = program.block_storage.back().get();
+		blocks[i]->id = i;
+		program.blocks.push_back(blocks[i]);
+	}
+	blocks[0]->AddBranch(blocks[1]);
+	auto& ff = blocks[0]->AppendNewInst(
+	    IR::ValueOpcode::GetBuiltin,
+	    {IR::Value(static_cast<uint32_t>(IR::StageInputKind::FrontFacing)), IR::Value(0u)});
+	auto& cond = blocks[0]->AppendNewInst(
+	    IR::ValueOpcode::INotEqual32, {IR::Value(&ff), IR::Value(0u)});
+	blocks[0]->condition              = IR::Value(&cond);
+	blocks[0]->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+	blocks[0]->terminator.true_block  = blocks[1];
+	blocks[0]->terminator.false_block = blocks[1];
+	blocks[0]->terminator.merge_block = blocks[1];
+
+	blocks[1]->terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+	auto& out = blocks[1]->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(0x3f800000u), IR::Value(0u), IR::Value(0u), IR::Value(0x3f800000u)});
+	program.export_info.push_back({IR::ExportTargetKind::Mrt, 0u, 0xfu, false, false});
+	blocks[1]->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out), IR::Value(true)},
+	                         std::bit_cast<uint64_t>(IR::ExportFlags {.index = 0u}));
+
+	ShaderPixelInputInfo pixel {};
+	pixel.wave_size              = 64u;
+	pixel.target_shader_mask     = 0xfu;
+	pixel.target_output_mode[0]  = 9u;
+	pixel.ps_front_face_all_bits = true;
+	pixel.target_export_mapping.fill(Prospero::ColorComponentMapping {});
+	program.srt_plan_complete          = true;
+	program.resource_tracking_complete = true;
+	IR::CollectShaderInfo(program, {.pixel = &pixel});
+	const Recompiler::Spirv::Profile profile {};
+	const auto spirv = Recompiler::Spirv::EmitProgram(program, {.pixel = &pixel},
+	                                                  IR::PushData::PixelStart, profile);
+	std::string text;
+	ValidateAndDisassemble(spirv, "DegenerateConditionalBranch", text);
+	Check(text.find("OpBranchConditional") == std::string::npos,
+	      "identical-target conditional branch emitted OpBranchConditional");
+	Check(text.find("OpSelectionMerge") == std::string::npos,
+	      "identical-target conditional branch emitted OpSelectionMerge");
+	Check(text.find("OpBranch ") != std::string::npos,
+	      "identical-target conditional branch missing OpBranch");
+}
+
 }
 
 int main() {
@@ -441,6 +530,8 @@ int main() {
 	TestConstantTessellationIndices();
 	TestSharedBarycentricInterpolation();
 	TestCrossBlockAndCombinedBarycentricInterpolation();
+	TestObjectPrimitiveIdEndProgramOnly();
+	TestDegenerateConditionalBranchLowersToBranch();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
 		return 1;
