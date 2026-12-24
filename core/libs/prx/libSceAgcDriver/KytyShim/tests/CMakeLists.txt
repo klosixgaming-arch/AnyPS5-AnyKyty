@@ -2593,6 +2593,19 @@ add_test(NAME kyty_shim_select_forwarding COMMAND kyty_shim_select_forwarding_te
 set_tests_properties(kyty_shim_select_forwarding PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "kyty_shim_select_forwarding: ok"
         FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_ssa_forward_join_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/SsaForwardJoin.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_ssa_forward_join_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_ssa_forward_join_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_ssa_forward_join_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_ssa_forward_join_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_ssa_forward_join COMMAND kyty_shim_ssa_forward_join_tests)
+set_tests_properties(kyty_shim_ssa_forward_join PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_ssa_forward_join: ok"
+        FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
