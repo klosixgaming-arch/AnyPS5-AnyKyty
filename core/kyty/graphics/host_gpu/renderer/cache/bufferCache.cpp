@@ -2486,8 +2486,14 @@ void BufferCache::ImportGuestMemory(uint64_t vaddr, uint64_t size) {
 	m_host_view->Import(vaddr, size);
 }
 
-void BufferCache::PrepareFaultBuffer(bool may_write) {
-	MaterializeWaitLabels(0, UINT64_MAX);
+void BufferCache::PrepareHackMarksBuffer() {
+	m_fault_manager.PrepareFaultBuffer();
+}
+
+void BufferCache::PrepareFaultBuffer(bool may_write, bool materialize_all_labels) {
+	if (materialize_all_labels) {
+		MaterializeWaitLabels(0, UINT64_MAX);
+	}
 	m_fault_manager.PrepareFaultBuffer();
 	m_host_view->Publish();
 	m_host_view->NoteReach();
@@ -2495,8 +2501,8 @@ void BufferCache::PrepareFaultBuffer(bool may_write) {
 	m_guest_stores = m_guest_stores || (may_write && m_host_view->Enabled());
 }
 
-void BufferCache::PrepareBdaFaultBuffer(bool may_write) {
-	PrepareFaultBuffer(may_write);
+void BufferCache::PrepareBdaFaultBuffer(bool may_write, bool materialize_all_labels) {
+	PrepareFaultBuffer(may_write, materialize_all_labels);
 	m_tracks_bda_uses = true;
 }
 
@@ -3479,23 +3485,63 @@ void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
 	}
 }
 
+void BufferCache::MaterializeWaitLabelsInSpans(std::span<const std::pair<uint64_t, uint64_t>> spans) {
+	if (m_wait_labels.empty() || spans.empty()) {
+		return;
+	}
+	uint64_t min_lbl = m_wait_labels.begin()->first;
+	uint64_t max_lbl = m_wait_labels.rbegin()->first + sizeof(uint32_t);
+	for (const auto& [begin, end]: spans) {
+		if (end <= begin || end <= min_lbl || begin >= max_lbl) {
+			continue;
+		}
+		MaterializeWaitLabels(begin, end - begin);
+		if (m_wait_labels.empty()) {
+			return;
+		}
+		min_lbl = m_wait_labels.begin()->first;
+		max_lbl = m_wait_labels.rbegin()->first + sizeof(uint32_t);
+	}
+}
+
+void BufferCache::MaterializeWaitLabelsInSet(const RangeSet& set) {
+	if (m_wait_labels.empty() || set.Empty()) {
+		return;
+	}
+	const uint64_t first = m_wait_labels.begin()->first;
+	const uint64_t last  = m_wait_labels.rbegin()->first + sizeof(uint32_t);
+	if (!set.Intersects(first, last - first)) {
+		return;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	set.ForEachInRange(first, last - first, [&](uint64_t start, uint64_t stop) {
+		ranges.emplace_back(start, stop);
+	});
+	MaterializeWaitLabelsInSpans(ranges);
+}
+
 bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 	if (m_wait_labels.empty() || bytes == 0) return false;
 	const auto end   = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
 	const auto begin = Common::AlignDown(address, sizeof(uint32_t));
 	bool       any   = false;
-	uint64_t   run_addr = 0;
-	std::vector<uint32_t> run_words;
-	const auto flush_run = [&] {
-		if (run_words.empty()) return;
-		WriteStreamLabel(run_addr, run_words.data(), run_words.size() * sizeof(uint32_t));
-		run_words.clear();
-		run_addr = 0;
+	std::vector<StreamLabelRun> runs;
+	std::vector<uint32_t>       words;
+	const auto flush_runs = [&] {
+		if (runs.empty()) return;
+		if (runs.size() == 1) {
+			WriteStreamLabel(runs[0].address, words.data() + runs[0].word_offset,
+			                 runs[0].word_count * sizeof(uint32_t));
+		} else {
+			WriteStreamLabels(runs, words);
+		}
+		runs.clear();
+		words.clear();
 	};
 	for (;;) {
 		const auto it = m_wait_labels.lower_bound(begin);
 		if (it == m_wait_labels.end() || it->first >= end) {
-			flush_run();
+			flush_runs();
 			return any;
 		}
 		any = true;
@@ -3504,16 +3550,15 @@ bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 		if (const auto label = m_scheduler.FindPendingLabel(word_address, sizeof(uint32_t))) {
 			if (!label->gpu_ordered) {
 				const auto word = static_cast<uint32_t>(label->value);
-				if (!run_words.empty() && word_address == run_addr + run_words.size() * sizeof(uint32_t)) {
-					run_words.push_back(word);
+				if (!runs.empty() && word_address == runs.back().address + runs.back().word_count * sizeof(uint32_t)) {
+					++runs.back().word_count;
 				} else {
-					flush_run();
-					run_addr = word_address;
-					run_words.push_back(word);
+					runs.push_back({.address = word_address, .word_offset = words.size(), .word_count = 1});
 				}
+				words.push_back(word);
 			}
 		} else if (const auto tick = m_scheduler.PendingGuestTick(word_address, sizeof(uint32_t)); tick != 0) {
-			flush_run();
+			flush_runs();
 			KYTY_FRAME_STAGE(Label);
 			if (tick == m_scheduler.CurrentTick()) {
 				Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitPending);
@@ -3535,6 +3580,84 @@ void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t 
 	const auto source_offset = StreamUpload(data, size, sizeof(uint32_t));
 	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, size);
 	m_texture_cache.ApplyPartialBufferCopy(address, size, *buffer, offset);
+}
+
+void BufferCache::WriteStreamLabels(std::span<const StreamLabelRun> runs, std::span<const uint32_t> words) {
+	const uint64_t total_bytes = words.size() * sizeof(uint32_t);
+	if (runs.empty() || total_bytes == 0) {
+		return;
+	}
+	if (runs.size() == 1 || total_bytes > m_stream_buffer.Size() / 4) {
+		for (const auto& run: runs) {
+			WriteStreamLabel(run.address, words.data() + run.word_offset, run.word_count * sizeof(uint32_t));
+		}
+		return;
+	}
+	struct PreparedLabel {
+		Buffer*  buffer      = nullptr;
+		uint64_t dst_offset  = 0;
+		uint64_t address     = 0;
+		uint64_t size        = 0;
+		size_t   word_offset = 0;
+	};
+	std::vector<PreparedLabel> prepared;
+	prepared.reserve(runs.size());
+	const bool apply_replayed = m_resources != nullptr && m_resources->HasReplayedWrites();
+	for (const auto& run: runs) {
+		const uint64_t run_bytes = run.word_count * sizeof(uint32_t);
+		if (apply_replayed) {
+			m_resources->ApplyReplayedWrites(run.address, run_bytes);
+		}
+		m_scheduler.Context().CollectHotPageWrites(run.address, run_bytes);
+		m_texture_cache.InvalidateMemoryFromGPU(run.address, run_bytes);
+		const auto [buffer, offset] = ObtainSynchronizedRange(run.address, run_bytes, true, true);
+		prepared.push_back({buffer, offset, run.address, run_bytes, run.word_offset});
+	}
+	if (m_upload_batching) FlushUploadBatch();
+	for (const auto& entry: prepared) {
+		m_texture_cache.ProtectPendingImageWriteBacks(entry.address, entry.size);
+	}
+	const auto base_stream = StreamUpload(words.data(), total_bytes, sizeof(uint32_t));
+	auto&      command     = m_scheduler.Current();
+	command.EndRendering();
+	const auto native = command.Handle();
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+	                       1, &before, 0, nullptr, 0, nullptr);
+	const auto src_handle = m_stream_buffer.Handle();
+	vk::Buffer dst_handle = nullptr;
+	std::vector<vk::BufferCopy> copies;
+	copies.reserve(prepared.size());
+	const auto flush_copies = [&] {
+		if (!copies.empty()) {
+			native.copyBuffer(src_handle, dst_handle, static_cast<uint32_t>(copies.size()), copies.data());
+			copies.clear();
+		}
+	};
+	for (const auto& entry: prepared) {
+		const uint64_t src_offset = base_stream + entry.word_offset * sizeof(uint32_t);
+		EXIT_IF(!m_stream_buffer.HoldsOffsets(src_offset, entry.size) ||
+		        !entry.buffer->HoldsOffsets(entry.dst_offset, entry.size) ||
+		        entry.buffer->Handle() == src_handle);
+		if (entry.buffer->Handle() != dst_handle) {
+			flush_copies();
+			dst_handle = entry.buffer->Handle();
+		}
+		copies.push_back({src_offset, entry.dst_offset, entry.size});
+	}
+	flush_copies();
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlagBits::eByRegion,
+	                       1, &after, 0, nullptr, 0, nullptr);
+	for (const auto& entry: prepared) {
+		m_texture_cache.ApplyPartialBufferCopy(entry.address, entry.size, *entry.buffer, entry.dst_offset);
+	}
 }
 
 void BufferCache::InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size) {
