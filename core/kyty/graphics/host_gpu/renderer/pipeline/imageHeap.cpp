@@ -3897,8 +3897,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			process_dcc_entry(i);
 		}
 	} else if (!m_dcc_active.empty()) {
+		bool any_evicting = false;
 		if (m_dcc_active_needs_sweep) {
-			bool any_evicting = false;
 			for (size_t i = m_dcc_active_meta.size(); i-- > 0;) {
 				const auto& meta = m_dcc_active_meta[i];
 				const auto& el   = m_elements[meta.index];
@@ -3920,7 +3920,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				}
 			}
 		}
-		if (any_active_list && !any_active_table) {
+		if (any_active_list && !any_active_table && !any_evicting) {
 			m_dcc_work_elements.clear();
 			for (const auto* list: m_active_lists) {
 				if (list->dcc_active_count == 0u) continue;
@@ -3939,21 +3939,23 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 					process_dcc_entry(pos);
 				}
 			}
-		} else if (any_active_table) {
+		} else if (any_active_table || any_evicting) {
 			uint64_t active_profile_mask = 0;
 			bool     profile_overflow    = false;
-			for (const View* view: m_active) {
-				if (view->shape.profile < 64u) {
-					active_profile_mask |= uint64_t {1} << view->shape.profile;
-				} else {
-					profile_overflow = true;
+			if (any_active_table) {
+				for (const View* view: m_active) {
+					if (view->shape.profile < 64u) {
+						active_profile_mask |= uint64_t {1} << view->shape.profile;
+					} else {
+						profile_overflow = true;
+					}
 				}
 			}
 			for (size_t i = m_dcc_active_meta.size(); i-- > 0;) {
 				const auto& meta    = m_dcc_active_meta[i];
 				const auto& element = m_elements[meta.index];
 				bool        needed  = element.evicting;
-				if (!needed && element.table) {
+				if (!needed && any_active_table && element.table) {
 					if (element.table_profiles.empty()) {
 						needed = true;
 					} else if (!profile_overflow) {
