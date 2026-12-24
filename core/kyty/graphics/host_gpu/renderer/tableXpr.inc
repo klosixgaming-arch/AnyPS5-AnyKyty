@@ -309,6 +309,7 @@ struct RenderExecutor::TableXpr {
 	Pair*                     last_pair    = nullptr;
 	size_t                    last_variant = 0;
 	const NativeXprDrawState* last_state   = nullptr;
+	bool                      last_indexed = true;
 	const TableImageSet*      last_set     = nullptr;
 	struct Memo {
 		const Pair*               pair    = nullptr;
@@ -684,7 +685,9 @@ bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64
 	auto& table = OwnTable();
 	Spec::Refuse("continue: tried");
 	if (table.last_pair == nullptr) return Spec::Refuse("continue: no last pair"), false;
-	if (buffer.IsInvalid() || index_base == 0 || index_bytes == 0 || commands.size() > 64)
+	const bool indexed = direct == nullptr || direct->indexed;
+	if (buffer.IsInvalid() || indexed != table.last_indexed ||
+	    (indexed && (index_base == 0 || index_bytes == 0)) || commands.size() > 64)
 		return Spec::Refuse("continue: draw shape"), false;
 	if (table.last_pair->Generation(Role()) != ShaderMapGeneration())
 		return Spec::Refuse("continue: shader map generation"), false;
@@ -965,8 +968,18 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 	for (auto& dep: set.images) {
 		auto* image = textures.m_slot_images.try_get(dep.id);
 		if (image == nullptr || image->serial != dep.serial) return false;
-		const bool meta_ok = dep.target || dep.desc.info.metadata.kind != ImageMetadataKind::Dcc ||
-		                     dep.clear_memo == textures.ColorClearEpoch();
+		const bool is_depth = dep.desc.info.IsDepth() || image->info.IsDepth();
+		const bool meta_ok  = dep.target ||
+		                     (is_depth
+		                          ? !image->is_depth_copy && !image->is_stencil_copy &&
+		                                !image->HasPendingHtileClear() &&
+		                                (dep.desc.info.metadata.kind != ImageMetadataKind::Htile ||
+		                                 !textures.IsMetaCleared(dep.desc.info.metadata.range.address,
+		                                                         dep.desc.view_info.base_layer,
+		                                                         dep.desc.view_info.layer_count))
+		                          : (dep.desc.info.metadata.kind != ImageMetadataKind::Dcc &&
+		                             dep.desc.info.metadata.kind != ImageMetadataKind::Cmask) ||
+		                                dep.clear_memo == textures.ColorClearEpoch());
 		const bool held = !full && dep.proven && meta_ok && TableValidity(*image) == dep.validity &&
 		                  (!moved || !textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
 		                                                          set.resolution_epoch));
@@ -994,9 +1007,10 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 			continue;
 		}
 		auto       clear_epoch = textures.ColorClearEpoch();
-		bool       sampled     = textures.IsSampledImageCurrent(dep.id, dep.desc, true);
-		bool       dcc_settled = false;
-		bool       current     = sampled || textures.IsSampledDepthCurrent(dep.id, dep.desc, set.ResolutionEpoch(Role()));
+		bool       sampled       = textures.IsSampledImageCurrent(dep.id, dep.desc, true);
+		bool       dcc_settled   = false;
+		bool       depth_settled = false;
+		bool       current       = sampled || textures.IsSampledDepthCurrent(dep.id, dep.desc, set.ResolutionEpoch(Role()));
 		const bool texture     = dep.desc.type == TextureCache::BindingType::Texture;
 		if (!current && own && (texture || dep.desc.type == TextureCache::BindingType::Storage) &&
 		    !m_context.GetCommandScheduler().Current().IsInvalid()) {
@@ -1015,7 +1029,40 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 			    !image->binding.needs_rebind) {
 				if (texture && (dep.desc.info.IsDepth() || image->info.IsDepth())) {
 					current = textures.IsSampledDepthCurrent(dep.id, dep.desc, textures.ResolutionEpoch());
+					if (!current) {
+						if (image->IsCpuDirty() &&
+						    !Libs::LibKernel::Memory::IsBackingOrZeroReadable(dep.desc.info.data.address,
+						                                                      dep.desc.info.data.size)) {
+							return false;
+						}
+						if (image->info.HasStencil() && !image->info.stencil.Empty() &&
+						    dep.desc.info.data.address >= image->info.stencil.address &&
+						    dep.desc.info.data.End() <= image->info.stencil.End() &&
+						    !Libs::LibKernel::Memory::IsBackingOrZeroReadable(image->info.stencil.address,
+						                                                      image->info.stencil.size)) {
+							return false;
+						}
+						const auto view = textures.FindTexture(dep.id, dep.desc);
+						image           = textures.m_slot_images.try_get(dep.id);
+						if (image == nullptr || image->serial != dep.serial || !image->registered ||
+						    image->depth_id || image->binding.needs_rebind) {
+							return false;
+						}
+						if (view && !TableRefreshPending(*image, dep.desc) && !image->HasPendingHtileClear() &&
+						    (dep.desc.info.metadata.kind != ImageMetadataKind::Htile ||
+						     !textures.IsMetaCleared(dep.desc.info.metadata.range.address,
+						                             dep.desc.view_info.base_layer,
+						                             dep.desc.view_info.layer_count))) {
+							current       = true;
+							depth_settled = !image->is_depth_copy && !image->is_stencil_copy;
+						}
+					}
 				} else {
+					if (image->IsCpuDirty() &&
+					    !Libs::LibKernel::Memory::IsBackingOrZeroReadable(dep.desc.info.data.address,
+					                                                      dep.desc.info.data.size)) {
+						return false;
+					}
 					const auto view = textures.FindTexture(dep.id, dep.desc);
 					image = textures.m_slot_images.try_get(dep.id);
 					if (image == nullptr || image->serial != dep.serial || !image->registered ||
@@ -1025,7 +1072,8 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 					clear_epoch = textures.ColorClearEpoch();
 					sampled     = textures.IsSampledImageCurrent(dep.id, dep.desc, true);
 					const auto& want = dep.desc.info.metadata;
-					if (!sampled && view && want.kind == ImageMetadataKind::Dcc &&
+					if (!sampled && view &&
+					    (want.kind == ImageMetadataKind::Dcc || want.kind == ImageMetadataKind::Cmask) &&
 					    CoversColorMetadataSurface(image->info, image->color_metadata_base, dep.desc.info) &&
 					    !dep.desc.info.HasStencil() && !image->info.HasStencil() && !image->info.IsDepth() &&
 					    !TableRefreshPending(*image, dep.desc) &&
@@ -1040,10 +1088,12 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 			return false;
 		}
 		if (own) {
-			if (sampled && dep.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+			if ((sampled || dcc_settled) &&
+			    (dep.desc.info.metadata.kind == ImageMetadataKind::Dcc ||
+			     dep.desc.info.metadata.kind == ImageMetadataKind::Cmask)) {
 				dep.clear_memo = clear_epoch;
 			}
-			dep.proven   = sampled || dcc_settled;
+			dep.proven   = sampled || dcc_settled || depth_settled;
 			dep.validity = TableValidity(*image);
 		}
 	}
@@ -2225,6 +2275,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	table.last_variant = static_cast<size_t>(&variant - pair.variants.data());
 	table.last_state   = &draw_state;
 	table.last_set     = set;
+	table.last_indexed = indexed;
 	table.images_epoch = texture_cache.ImagesEpoch();
 	LiveCounters::Add(LiveCounters::TableDraws, std::max<size_t>(commands.size(), 1));
 	return TableResult::Drawn;
