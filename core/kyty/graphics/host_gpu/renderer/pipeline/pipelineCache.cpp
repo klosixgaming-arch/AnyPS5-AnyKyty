@@ -3531,7 +3531,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 	auto&       pixel_info        = state.ps_input_info;
 	const bool  object_primitive_id = context.HasObjectPrimitiveIdOutput();
 	const auto  write_mask          = context.GetRenderTargetMask() & sh.m_cbShaderMask;
-	uint32_t    color_output_mask   = object_primitive_id ? 1u << 7u : 0;
+	uint32_t    color_output_mask   = 0;
 	uint32_t    sx_active_targets   = 0;
 	for (uint32_t index = 0; index < RENDER_COLOR_ATTACHMENTS_MAX; index++) {
 		const auto slot = ShaderPixelExportTarget(sh.m_cbShaderMask, index);
@@ -3546,12 +3546,16 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		}
 	}
 	const auto& db = sh.db_shader_control;
-	const bool pixel_active =
+	const bool guest_pixel_active =
 	    pixel_regs.ps_regs.data_addr != 0 &&
 	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
 	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
 	     db.shader_execute_on_noop || sh.AlphaToMask());
-	if (pixel_active) {
+	const bool pixel_active = guest_pixel_active || object_primitive_id;
+	if (object_primitive_id) {
+		color_output_mask |= 1u << 7u;
+	}
+	if (guest_pixel_active) {
 		const auto& sx = context.GetSxDownconvert();
 		const auto unsupported = sx.UnsupportedManualTargets(sx_active_targets);
 		if (unsupported != 0u) {
@@ -3668,7 +3672,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 	}
 	if (object_primitive_id) {
 		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || mesh_active || tess_active ||
-		                     !pixel_active || (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
+		                     (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
 		                     user_config.GetPrimType() != Prospero::PrimitiveType::kTriList);
 		const auto& target = context.GetRenderTarget(7);
 		EXIT_NOT_IMPLEMENTED(Prospero::ResolveRenderTargetFormat(target.info.format,
@@ -3711,166 +3715,172 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 	}
 	ShaderParams pixel_params;
 	if (pixel_active) {
-		std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
-		    target_export_mapping {};
-		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
-			const auto& rt = context.GetRenderTarget(slot);
-			if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
-				target_export_mapping[slot] =
-				    TextureGetRenderTargetFormat(m_graphics, rt.info.format, rt.info.channel_type,
-				                                 rt.info.channel_order)
-				        .export_mapping;
-			}
-		}
-#if defined(ANYPS5_KYTY)
-		if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared", "PipelineCache::ResolveGraphicsPrograms",
-		                           0, pixel_regs.ps_regs.data_addr, ahead != nullptr,
-		                           [&] { pixel_params = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info); })) {
-			Common::SkipLog::Fail(Common::SkipLog::Cause::StageNotPrepared);
-			vertex_info[0].stage = {};
-			if (ahead != nullptr) ahead->reads.Fail(AheadRefusal::Stage);
-			return ahead == nullptr;
-		}
-#else
-		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
-#endif
-		pixel_info.object_primitive_id = object_primitive_id;
-		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
-			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
-			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
-			const auto& rt = context.GetRenderTarget(slot);
-			const auto target_mask = render_target_mask_slot(context.GetRenderTargetMask(), slot);
-			if (rt.base.addr == 0 || target_mask == 0u) continue;
-			if (rt.info.channel_type == Prospero::ChannelType::kUInt) {
-				pixel_info.target_uint_mask |= 1u << export_index;
-			} else if (rt.info.channel_type == Prospero::ChannelType::kSInt) {
-				pixel_info.target_sint_mask |= 1u << export_index;
-			}
-			const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
-			if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
-			const auto mapping = pixel_info.target_export_mapping[export_index];
-			const auto shader_mask = render_target_mask_slot(pixel_info.target_shader_mask, slot);
-#if defined(ANYPS5_KYTY)
-			const auto& blend_control = context.GetBlendControl(slot);
-			const bool  replace       = blend_control.color_srcblend == 1u && blend_control.color_destblend == 0u &&
-			                            blend_control.color_comb_fcn == 0u;
-			const bool  blend         = blend_control.enable && !rt.info.blend_bypass && !replace;
-			const auto  write_mask    = mapping.ApplyMask(target_mask) & mapping.ApplyMask(shader_mask) & 7u;
-			if (write_mask == 0u || pixel_info.target_output_mode[export_index] != 9u) {
-				EXIT("unsupported packed UNorm render-target export: slot=%u export=%u mode=%u "
-				     "target_mask=0x%x shader_mask=0x%x mapping=0x%02x blend=%u src=%u dst=%u fcn=%u\n",
-				     slot, export_index, pixel_info.target_output_mode[export_index], target_mask,
-				     shader_mask, mapping.packed, static_cast<uint32_t>(blend), blend_control.color_srcblend,
-				     blend_control.color_destblend, blend_control.color_comb_fcn);
-			}
-			if (blend || write_mask != 7u) {
-				const auto& depth       = context.GetDepthControl();
-				const auto& stencil     = context.GetStencilMask();
-				const bool  ds_tests    = depth.z_enable || depth.stencil_enable || depth.depth_bounds_enable;
-				const bool  ds_writes   = (depth.z_enable && depth.z_write_enable) ||
-				                          (depth.stencil_enable &&
-				                           (stencil.stencil_writemask != 0u || stencil.stencil_writemask_bf != 0u));
-				const auto  unsupported = [&](uint8_t factor) {
-					return factor > static_cast<uint8_t>(Prospero::BlendFactor::kSrcAlphaSaturate);
-				};
-				const char* refusal = nullptr;
-				if (!m_graphics.fragment_shader_pixel_interlock_enabled) {
-					refusal = "the device lacks fragmentShaderPixelInterlock";
-				} else if (rt.attrib.num_samples != 0u || rt.attrib.num_fragments != 0u) {
-					refusal = "the target is multisampled";
-				} else if (blend && (unsupported(blend_control.color_srcblend) ||
-				                     unsupported(blend_control.color_destblend) ||
-				                     blend_control.color_comb_fcn > 4u)) {
-					refusal = "the blend uses a constant or second-source factor";
-				} else if (pixel_info.ps_depth_export_enable || pixel_info.ps_sample_mask_export_enable ||
-				           sh.AlphaToMask()) {
-					refusal = "the pixel shader exports depth or coverage";
-				} else if (pixel_info.ps_pixel_kill_enable && !pixel_info.ps_early_z && ds_writes) {
-					refusal = "the pixel shader kills pixels under late tests of a draw writing depth or stencil";
+		if (guest_pixel_active) {
+			std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
+			    target_export_mapping {};
+			for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+				const auto& rt = context.GetRenderTarget(slot);
+				if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
+					target_export_mapping[slot] =
+					    TextureGetRenderTargetFormat(m_graphics, rt.info.format, rt.info.channel_type,
+					                                 rt.info.channel_order)
+					        .export_mapping;
 				}
-				if (refusal != nullptr) {
-					EXIT("unsupported packed UNorm render-target blend: slot=%u export=%u write_mask=0x%x "
-					     "blend=%u src=%u dst=%u fcn=%u: %s\n",
-					     slot, export_index, write_mask, static_cast<uint32_t>(blend),
-					     blend_control.color_srcblend, blend_control.color_destblend,
-					     blend_control.color_comb_fcn, refusal);
-				}
-				const ShaderPackedBlend packed {
-				    .src_factor = static_cast<uint8_t>(blend ? blend_control.color_srcblend : 1u),
-				    .dst_factor = static_cast<uint8_t>(blend ? blend_control.color_destblend : 0u),
-				    .op         = static_cast<uint8_t>(blend ? blend_control.color_comb_fcn : 0u),
-				    .write_mask = static_cast<uint8_t>(write_mask),
-				    .blend      = blend,
-				    .clamp      = rt.info.blend_clamp};
-				pixel_info.target_packed_blend_mask |= 1u << export_index;
-				pixel_info.target_packed_blend[export_index] = packed.Encode();
-				pixel_info.target_packed_blend_tests |= ds_tests;
+			}
+#if defined(ANYPS5_KYTY)
+			if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared", "PipelineCache::ResolveGraphicsPrograms",
+			                           0, pixel_regs.ps_regs.data_addr, ahead != nullptr,
+			                           [&] { pixel_params = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info); })) {
+				Common::SkipLog::Fail(Common::SkipLog::Cause::StageNotPrepared);
+				vertex_info[0].stage = {};
+				if (ahead != nullptr) ahead->reads.Fail(AheadRefusal::Stage);
+				return ahead == nullptr;
 			}
 #else
-			const bool blend = context.GetBlendControl(slot).enable && !rt.info.blend_bypass;
-			if (blend || (mapping.ApplyMask(target_mask) & 7u) != 7u ||
-			    (mapping.ApplyMask(shader_mask) & 7u) != 7u ||
-			    pixel_info.target_output_mode[export_index] != 9u) {
-				EXIT("unsupported packed UNorm render-target export: slot=%u export=%u mode=%u "
-				     "target_mask=0x%x shader_mask=0x%x mapping=0x%02x blend=%u\n",
-				     slot, export_index, pixel_info.target_output_mode[export_index], target_mask,
-				     shader_mask, mapping.packed, static_cast<uint32_t>(blend));
-			}
+			pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 #endif
-			pixel_info.target_packed_unorm_mask |= 1u << export_index;
-			pixel_info.target_round_mode |= static_cast<uint8_t>(rt.info.round_mode) << export_index;
-		}
-		if (!mesh_active && !tess_active && Prospero::IsRectList(user_config.GetPrimType())) {
-			pixel_info.parameter_mode = ShaderPixelParameterMode::Rectangle;
-		} else if (context.GetModeControl().provoking_vtx_last) {
-			pixel_info.parameter_mode = ShaderPixelParameterMode::LastVertex;
-		} else {
-			pixel_info.parameter_mode = ShaderPixelParameterMode::FirstVertex;
-		}
-		const auto& blend = context.GetBlendControl(0);
-		pixel_info.dual_source_blending =
-		    blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
-		    (BlendFactorIsDualSource(blend.color_srcblend) ||
-		     BlendFactorIsDualSource(blend.color_destblend) ||
-		     (blend.separate_alpha_blend && (BlendFactorIsDualSource(blend.alpha_srcblend) ||
-		                                     BlendFactorIsDualSource(blend.alpha_destblend))));
-		if (pixel_info.dual_source_blending) {
-			pixel_info.target_output_mode[1]    = pixel_info.target_output_mode[0];
-			pixel_info.target_export_mapping[1] = pixel_info.target_export_mapping[0];
-			pixel_info.target_uint_mask &= ~2u;
-			pixel_info.target_sint_mask &= ~2u;
-		} else if (blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
-		           pixel_info.target_output_mode[0] != 0 && pixel_info.target_output_mode[0] != 7 &&
-		           std::all_of(std::begin(pixel_info.target_output_mode) + 1,
-		                       std::end(pixel_info.target_output_mode),
-		                       [](uint8_t mode) { return mode == 0; })) {
-			switch (ClassifyBlendMapping(blend, pixel_info.target_export_mapping[0])) {
-				case BlendMappingSupport::SourceAlpha:
-					pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlpha;
-					break;
-				case BlendMappingSupport::SourceAlphaOne:
-					pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaOne;
-					break;
-				case BlendMappingSupport::SourceAlphaZero:
-					pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaZero;
-					break;
-				default: break;
+			for (uint32_t export_index = 0; export_index < 8u; export_index++) {
+				const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
+				if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
+				const auto& rt = context.GetRenderTarget(slot);
+				const auto target_mask = render_target_mask_slot(context.GetRenderTargetMask(), slot);
+				if (rt.base.addr == 0 || target_mask == 0u) continue;
+				if (rt.info.channel_type == Prospero::ChannelType::kUInt) {
+					pixel_info.target_uint_mask |= 1u << export_index;
+				} else if (rt.info.channel_type == Prospero::ChannelType::kSInt) {
+					pixel_info.target_sint_mask |= 1u << export_index;
+				}
+				const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
+				if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
+				const auto mapping = pixel_info.target_export_mapping[export_index];
+				const auto shader_mask = render_target_mask_slot(pixel_info.target_shader_mask, slot);
+#if defined(ANYPS5_KYTY)
+				const auto& blend_control = context.GetBlendControl(slot);
+				const bool  replace       = blend_control.color_srcblend == 1u && blend_control.color_destblend == 0u &&
+				                            blend_control.color_comb_fcn == 0u;
+				const bool  blend         = blend_control.enable && !rt.info.blend_bypass && !replace;
+				const auto  write_mask    = mapping.ApplyMask(target_mask) & mapping.ApplyMask(shader_mask) & 7u;
+				if (write_mask == 0u || pixel_info.target_output_mode[export_index] != 9u) {
+					EXIT("unsupported packed UNorm render-target export: slot=%u export=%u mode=%u "
+					     "target_mask=0x%x shader_mask=0x%x mapping=0x%02x blend=%u src=%u dst=%u fcn=%u\n",
+					     slot, export_index, pixel_info.target_output_mode[export_index], target_mask,
+					     shader_mask, mapping.packed, static_cast<uint32_t>(blend), blend_control.color_srcblend,
+					     blend_control.color_destblend, blend_control.color_comb_fcn);
+				}
+				if (blend || write_mask != 7u) {
+					const auto& depth       = context.GetDepthControl();
+					const auto& stencil     = context.GetStencilMask();
+					const bool  ds_tests    = depth.z_enable || depth.stencil_enable || depth.depth_bounds_enable;
+					const bool  ds_writes   = (depth.z_enable && depth.z_write_enable) ||
+					                          (depth.stencil_enable &&
+					                           (stencil.stencil_writemask != 0u || stencil.stencil_writemask_bf != 0u));
+					const auto  unsupported = [&](uint8_t factor) {
+						return factor > static_cast<uint8_t>(Prospero::BlendFactor::kSrcAlphaSaturate);
+					};
+					const char* refusal = nullptr;
+					if (!m_graphics.fragment_shader_pixel_interlock_enabled) {
+						refusal = "the device lacks fragmentShaderPixelInterlock";
+					} else if (rt.attrib.num_samples != 0u || rt.attrib.num_fragments != 0u) {
+						refusal = "the target is multisampled";
+					} else if (blend && (unsupported(blend_control.color_srcblend) ||
+					                     unsupported(blend_control.color_destblend) ||
+					                     blend_control.color_comb_fcn > 4u)) {
+						refusal = "the blend uses a constant or second-source factor";
+					} else if (pixel_info.ps_depth_export_enable || pixel_info.ps_sample_mask_export_enable ||
+					           sh.AlphaToMask()) {
+						refusal = "the pixel shader exports depth or coverage";
+					} else if (pixel_info.ps_pixel_kill_enable && !pixel_info.ps_early_z && ds_writes) {
+						refusal = "the pixel shader kills pixels under late tests of a draw writing depth or stencil";
+					}
+					if (refusal != nullptr) {
+						EXIT("unsupported packed UNorm render-target blend: slot=%u export=%u write_mask=0x%x "
+						     "blend=%u src=%u dst=%u fcn=%u: %s\n",
+						     slot, export_index, write_mask, static_cast<uint32_t>(blend),
+						     blend_control.color_srcblend, blend_control.color_destblend,
+						     blend_control.color_comb_fcn, refusal);
+					}
+					const ShaderPackedBlend packed {
+					    .src_factor = static_cast<uint8_t>(blend ? blend_control.color_srcblend : 1u),
+					    .dst_factor = static_cast<uint8_t>(blend ? blend_control.color_destblend : 0u),
+					    .op         = static_cast<uint8_t>(blend ? blend_control.color_comb_fcn : 0u),
+					    .write_mask = static_cast<uint8_t>(write_mask),
+					    .blend      = blend,
+					    .clamp      = rt.info.blend_clamp};
+					pixel_info.target_packed_blend_mask |= 1u << export_index;
+					pixel_info.target_packed_blend[export_index] = packed.Encode();
+					pixel_info.target_packed_blend_tests |= ds_tests;
+				}
+#else
+				const bool blend = context.GetBlendControl(slot).enable && !rt.info.blend_bypass;
+				if (blend || (mapping.ApplyMask(target_mask) & 7u) != 7u ||
+				    (mapping.ApplyMask(shader_mask) & 7u) != 7u ||
+				    pixel_info.target_output_mode[export_index] != 9u) {
+					EXIT("unsupported packed UNorm render-target export: slot=%u export=%u mode=%u "
+					     "target_mask=0x%x shader_mask=0x%x mapping=0x%02x blend=%u\n",
+					     slot, export_index, pixel_info.target_output_mode[export_index], target_mask,
+					     shader_mask, mapping.packed, static_cast<uint32_t>(blend));
+				}
+#endif
+				pixel_info.target_packed_unorm_mask |= 1u << export_index;
+				pixel_info.target_round_mode |= static_cast<uint8_t>(rt.info.round_mode) << export_index;
 			}
-			if (pixel_info.alpha_blend_source != ShaderAlphaBlendSource::None) {
-				pixel_info.dual_source_blending     = true;
+			if (!mesh_active && !tess_active && Prospero::IsRectList(user_config.GetPrimType())) {
+				pixel_info.parameter_mode = ShaderPixelParameterMode::Rectangle;
+			} else if (context.GetModeControl().provoking_vtx_last) {
+				pixel_info.parameter_mode = ShaderPixelParameterMode::LastVertex;
+			} else {
+				pixel_info.parameter_mode = ShaderPixelParameterMode::FirstVertex;
+			}
+			const auto& blend = context.GetBlendControl(0);
+			pixel_info.dual_source_blending =
+			    blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
+			    (BlendFactorIsDualSource(blend.color_srcblend) ||
+			     BlendFactorIsDualSource(blend.color_destblend) ||
+			     (blend.separate_alpha_blend && (BlendFactorIsDualSource(blend.alpha_srcblend) ||
+			                                     BlendFactorIsDualSource(blend.alpha_destblend))));
+			if (pixel_info.dual_source_blending) {
 				pixel_info.target_output_mode[1]    = pixel_info.target_output_mode[0];
+				pixel_info.target_export_mapping[1] = pixel_info.target_export_mapping[0];
+				pixel_info.target_uint_mask &= ~2u;
+				pixel_info.target_sint_mask &= ~2u;
+			} else if (blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
+			           pixel_info.target_output_mode[0] != 0 && pixel_info.target_output_mode[0] != 7 &&
+			           std::all_of(std::begin(pixel_info.target_output_mode) + 1,
+			                       std::end(pixel_info.target_output_mode),
+			                       [](uint8_t mode) { return mode == 0; })) {
+				switch (ClassifyBlendMapping(blend, pixel_info.target_export_mapping[0])) {
+					case BlendMappingSupport::SourceAlpha:
+						pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlpha;
+						break;
+					case BlendMappingSupport::SourceAlphaOne:
+						pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaOne;
+						break;
+					case BlendMappingSupport::SourceAlphaZero:
+						pixel_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaZero;
+						break;
+					default: break;
+				}
+				if (pixel_info.alpha_blend_source != ShaderAlphaBlendSource::None) {
+					pixel_info.dual_source_blending     = true;
+					pixel_info.target_output_mode[1]    = pixel_info.target_output_mode[0];
+					pixel_info.target_export_mapping[1] = {};
+				}
+			}
+#if defined(ANYPS5_KYTY)
+			if ((pixel_info.target_packed_blend_mask & 1u) != 0u &&
+			    pixel_info.alpha_blend_source != ShaderAlphaBlendSource::None) {
+				pixel_info.alpha_blend_source       = ShaderAlphaBlendSource::None;
+				pixel_info.dual_source_blending     = false;
+				pixel_info.target_output_mode[1]    = 0;
 				pixel_info.target_export_mapping[1] = {};
 			}
-		}
-#if defined(ANYPS5_KYTY)
-		if ((pixel_info.target_packed_blend_mask & 1u) != 0u &&
-		    pixel_info.alpha_blend_source != ShaderAlphaBlendSource::None) {
-			pixel_info.alpha_blend_source       = ShaderAlphaBlendSource::None;
-			pixel_info.dual_source_blending     = false;
-			pixel_info.target_output_mode[1]    = 0;
-			pixel_info.target_export_mapping[1] = {};
-		}
 #endif
+		} else {
+			static constexpr std::array<uint32_t, 1> END_PROGRAM {0xbf810000u};
+			pixel_params.code = END_PROGRAM;
+			pixel_params.hash = XXH3_64bits(END_PROGRAM.data(), sizeof(END_PROGRAM));
+		}
+		pixel_info.object_primitive_id = object_primitive_id;
 	}
 	auto&       last_stage   = vertex_info[tess_active ? 2u : 0u];
 	const auto& clip_control = context.GetClipControl();
