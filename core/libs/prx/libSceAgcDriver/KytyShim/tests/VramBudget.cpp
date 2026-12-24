@@ -205,7 +205,7 @@ struct VramBudgetTestAccess {
 		auto* rt = renderer.GetRayTracing();
 		if (rt == nullptr || !rt->Enabled()) return true;
 		auto& scheduler = renderer.GetCommandScheduler();
-		constexpr uint32_t Batch = 64u;
+		constexpr uint32_t Batch = 500u;
 		const uint64_t     tick_before = scheduler.CurrentTick();
 		const uint64_t     prep_before = rt->m_preparations.load(std::memory_order_acquire);
 		RayTracing::TlasSource source {};
@@ -214,7 +214,10 @@ struct VramBudgetTestAccess {
 			rt->Prepare(scheduler.Current().Handle(), 0, source, {}, 1u, 0u, false, false, 0u);
 		}
 		if (scheduler.CurrentTick() != tick_before) return false;
-		if (rt->m_readbacks.size() < 128u || rt->m_readback_buffer == nullptr) return false;
+		if (rt->m_readbacks.size() < 512u || rt->m_readback_buffer == nullptr ||
+		    rt->m_build_readback_buffer == nullptr) {
+			return false;
+		}
 		scheduler.Wait(tick_before);
 		scheduler.PopPendingOperations(true);
 		for (uint32_t i = 1u; i <= Batch; ++i) {
