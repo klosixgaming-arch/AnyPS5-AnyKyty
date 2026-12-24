@@ -56,8 +56,11 @@ constexpr uint64_t LargeHeapBlockSize        = 64ull << 20u;
 constexpr uint64_t SpillHeapBlockSize        = 8ull << 20u;
 constexpr uint64_t SmallTexturePoolBlockSize = 16ull << 20u;
 constexpr uint64_t SmallTextureMaxBytes      = 128ull << 10u;
-constexpr uint64_t HeapTexturePoolBlockSize  = 16ull << 20u;
-constexpr uint64_t HeapTexturePoolMaxBytes   = 8ull << 20u;
+constexpr uint64_t HeapTexturePoolBlockSize        = 16ull << 20u;
+constexpr uint64_t HeapTexturePoolMaxBytes         = 8ull << 20u;
+constexpr uint64_t LowVramSmallTexturePoolBlockSize = 4ull << 20u;
+constexpr uint64_t LowVramHeapTexturePoolBlockSize  = 8ull << 20u;
+constexpr uint64_t LowVramHeapTexturePoolMaxBytes   = 4ull << 20u;
 
 std::mutex                 g_recycled_mutex;
 std::vector<RecycledImage> g_recycled;
@@ -300,9 +303,10 @@ bool GraphicContext::CreateAllocator() {
 		if (vmaFindMemoryTypeIndexForImageInfo(allocator, &sample_image, &sample_alloc, &memory_type) == VK_SUCCESS &&
 		    memory_type < physical_device_memory_properties.memoryTypeCount &&
 		    IsLocalMemoryType(memory_type)) {
+			const bool low_vram = IsLowVramDiscreteGpu();
 			VmaPoolCreateInfo pool_info {};
 			pool_info.memoryTypeIndex = memory_type;
-			pool_info.blockSize       = SmallTexturePoolBlockSize;
+			pool_info.blockSize       = low_vram ? LowVramSmallTexturePoolBlockSize : SmallTexturePoolBlockSize;
 			pool_info.priority        = memory_priority_ext_enabled ? 0.35f : 0.0f;
 			if (vmaCreatePool(allocator, &pool_info, &small_texture_pool) == VK_SUCCESS) {
 				small_texture_pool_memory_type = memory_type;
@@ -312,7 +316,7 @@ bool GraphicContext::CreateAllocator() {
 			}
 			VmaPoolCreateInfo heap_pool_info {};
 			heap_pool_info.memoryTypeIndex = memory_type;
-			heap_pool_info.blockSize       = HeapTexturePoolBlockSize;
+			heap_pool_info.blockSize       = low_vram ? LowVramHeapTexturePoolBlockSize : HeapTexturePoolBlockSize;
 			heap_pool_info.priority        = memory_priority_ext_enabled ? 0.2f : 0.0f;
 			if (vmaCreatePool(allocator, &heap_pool_info, &heap_texture_pool) == VK_SUCCESS) {
 				heap_texture_pool_memory_type = memory_type;
@@ -564,55 +568,56 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 	return graphics.NonDeviceLocalMemoryTypes();
 }
 
-static bool FitsSmallTexturePool(const GraphicContext& graphics, const vk::ImageCreateInfo& image_info,
-                                 ImageAllocation allocation) {
-	constexpr auto unsupported_flags = vk::ImageCreateFlagBits::eSparseBinding |
-	                                   vk::ImageCreateFlagBits::eSparseResidency |
-	                                   vk::ImageCreateFlagBits::eSparseAliased |
-	                                   vk::ImageCreateFlagBits::eDisjoint |
-	                                   vk::ImageCreateFlagBits::eProtected;
-	if (graphics.small_texture_pool == nullptr || graphics.small_texture_pool_memory_type == UINT32_MAX ||
-	    !graphics.maintenance4_enabled || allocation == ImageAllocation::PreferDevice ||
-	    image_info.pNext != nullptr || image_info.tiling != vk::ImageTiling::eOptimal ||
-	    image_info.samples != vk::SampleCountFlagBits::e1 || (image_info.flags & unsupported_flags) ||
-	    !(image_info.usage & vk::ImageUsageFlagBits::eSampled) ||
-	    (image_info.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment) ||
-	    image_info.extent.width > 512u || image_info.extent.height > 512u ||
-	    image_info.extent.depth > 16u || image_info.arrayLayers > 6u) {
-		return false;
-	}
-	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
-	const auto details = graphics.device.getImageMemoryRequirements<vk::MemoryRequirements2,
-	                                                               vk::MemoryDedicatedRequirements>(query);
-	const auto& requirements = details.get<vk::MemoryRequirements2>().memoryRequirements;
-	const auto& dedicated    = details.get<vk::MemoryDedicatedRequirements>();
-	return !dedicated.requiresDedicatedAllocation && requirements.size <= SmallTextureMaxBytes &&
-	       (requirements.memoryTypeBits & (uint32_t {1} << graphics.small_texture_pool_memory_type)) != 0u;
-}
+struct TexturePoolChoice {
+	bool small_pool = false;
+	bool heap_pool  = false;
+};
 
-static bool FitsHeapTexturePool(const GraphicContext& graphics, const vk::ImageCreateInfo& image_info,
-                                ImageAllocation allocation) {
+static TexturePoolChoice SelectTexturePool(const GraphicContext& graphics,
+                                           const vk::ImageCreateInfo& image_info,
+                                           ImageAllocation allocation) {
 	constexpr auto unsupported_flags = vk::ImageCreateFlagBits::eSparseBinding |
 	                                   vk::ImageCreateFlagBits::eSparseResidency |
 	                                   vk::ImageCreateFlagBits::eSparseAliased |
 	                                   vk::ImageCreateFlagBits::eDisjoint |
 	                                   vk::ImageCreateFlagBits::eProtected;
-	if (allocation != ImageAllocation::HeapTexture || graphics.heap_texture_pool == nullptr ||
-	    graphics.heap_texture_pool_memory_type == UINT32_MAX || !graphics.maintenance4_enabled ||
-	    image_info.pNext != nullptr || image_info.tiling != vk::ImageTiling::eOptimal ||
+	if (!graphics.maintenance4_enabled || image_info.pNext != nullptr ||
+	    image_info.tiling != vk::ImageTiling::eOptimal ||
 	    image_info.samples != vk::SampleCountFlagBits::e1 || (image_info.flags & unsupported_flags) ||
 	    !(image_info.usage & vk::ImageUsageFlagBits::eSampled) ||
 	    (image_info.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment)) {
-		return false;
+		return {};
+	}
+	const bool allow_small =
+	    graphics.small_texture_pool != nullptr && graphics.small_texture_pool_memory_type != UINT32_MAX &&
+	    allocation != ImageAllocation::PreferDevice && image_info.extent.width <= 512u &&
+	    image_info.extent.height <= 512u && image_info.extent.depth <= 16u &&
+	    image_info.arrayLayers <= 6u;
+	const bool allow_heap =
+	    allocation == ImageAllocation::HeapTexture && graphics.heap_texture_pool != nullptr &&
+	    graphics.heap_texture_pool_memory_type != UINT32_MAX;
+	if (!allow_small && !allow_heap) {
+		return {};
 	}
 	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
 	const auto details = graphics.device.getImageMemoryRequirements<vk::MemoryRequirements2,
 	                                                               vk::MemoryDedicatedRequirements>(query);
 	const auto& requirements = details.get<vk::MemoryRequirements2>().memoryRequirements;
 	const auto& dedicated    = details.get<vk::MemoryDedicatedRequirements>();
-	return !dedicated.requiresDedicatedAllocation && requirements.size > SmallTextureMaxBytes &&
-	       requirements.size <= HeapTexturePoolMaxBytes &&
-	       (requirements.memoryTypeBits & (uint32_t {1} << graphics.heap_texture_pool_memory_type)) != 0u;
+	if (dedicated.requiresDedicatedAllocation) {
+		return {};
+	}
+	if (allow_small && requirements.size <= SmallTextureMaxBytes &&
+	    (requirements.memoryTypeBits & (uint32_t {1} << graphics.small_texture_pool_memory_type)) != 0u) {
+		return {.small_pool = true};
+	}
+	const uint64_t heap_max =
+	    graphics.IsLowVramDiscreteGpu() ? LowVramHeapTexturePoolMaxBytes : HeapTexturePoolMaxBytes;
+	if (allow_heap && requirements.size > SmallTextureMaxBytes && requirements.size <= heap_max &&
+	    (requirements.memoryTypeBits & (uint32_t {1} << graphics.heap_texture_pool_memory_type)) != 0u) {
+		return {.heap_pool = true};
+	}
+	return {};
 }
 
 #if defined(_WIN32)
@@ -701,8 +706,9 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	alloc_info.usage    = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	alloc_info.priority = memory_priority_ext_enabled ? main_priority : 0.0f;
 
-	const bool       wants_small_pool = FitsSmallTexturePool(*this, image_info, allocation);
-	const bool       wants_heap_pool  = !wants_small_pool && FitsHeapTexturePool(*this, image_info, allocation);
+	const auto pool_choice      = SelectTexturePool(*this, image_info, allocation);
+	const bool wants_small_pool = pool_choice.small_pool;
+	const bool wants_heap_pool  = pool_choice.heap_pool;
 	bool             from_small_pool  = false;
 	bool             from_heap_pool   = false;
 	vk::Image::CType native_image     = VK_NULL_HANDLE;
