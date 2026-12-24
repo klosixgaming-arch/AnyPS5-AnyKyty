@@ -3,10 +3,12 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "spirv/unified1/GLSL.std.450.h"
 #include "spirv/unified1/spirv.hpp"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -356,6 +358,99 @@ bool HasExecutionMode(const std::vector<uint32_t>& words, uint32_t expected) {
 	return false;
 }
 
+bool F32CompareFlushSkipsNormalImmediate() {
+	namespace Gfx        = KytyFuzz::Gfx;
+	namespace Recompiler = KytyFuzz::Recompiler;
+	namespace IR         = KytyFuzz::IR;
+	struct Variant {
+		const char* name;
+		bool        lhs_imm;
+		uint32_t    lhs_bits;
+		bool        rhs_imm;
+		uint32_t    rhs_bits;
+		bool        flush;
+		size_t      expected_flushes;
+	};
+	const std::array<Variant, 8> variants {{
+	    {"dyn_vs_one", false, 0u, true, 0x3f800000u, true, 0u},
+	    {"dyn_vs_zero", false, 0u, true, 0x00000000u, true, 1u},
+	    {"dyn_vs_dyn", false, 0u, false, 0u, true, 2u},
+	    {"dyn_vs_pos_denorm", false, 0u, true, 0x00400000u, true, 1u},
+	    {"dyn_vs_flt_min", false, 0u, true, 0x00800000u, true, 0u},
+	    {"dyn_vs_neg_denorm", false, 0u, true, 0x80400000u, true, 1u},
+	    {"dyn_vs_dyn_no_flush", false, 0u, false, 0u, false, 0u},
+	    {"one_vs_dyn", true, 0x3f800000u, false, 0u, true, 0u},
+	}};
+	for (const auto& v: variants) {
+		IR::Program program;
+		program.stage     = Gfx::ShaderType::Pixel;
+		program.wave_size = 64u;
+		program.block_storage.push_back(std::make_unique<IR::Block>());
+		auto& block = *program.block_storage.back();
+		program.blocks.push_back(&block);
+		block.terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+
+		auto make_arg = [&](bool is_imm, uint32_t bits, uint32_t comp) -> IR::Value {
+			if (is_imm) {
+				return IR::Value::F32(std::bit_cast<float>(bits));
+			}
+			auto& raw_val = block.AppendNewInst(
+			    IR::ValueOpcode::GetBuiltin,
+			    {IR::Value(static_cast<uint32_t>(IR::StageInputKind::FragCoord)), IR::Value(comp)});
+			return IR::Value(&block.AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&raw_val)}));
+		};
+		const auto lhs = make_arg(v.lhs_imm, v.lhs_bits, 0u);
+		const auto rhs = make_arg(v.rhs_imm, v.rhs_bits, 1u);
+		IR::FPCompareFlags flags {};
+		flags.flush_input_denorms = v.flush;
+		auto& cmp = block.AppendNewInst(IR::ValueOpcode::FPOrdLessThan32, {lhs, rhs});
+		cmp.SetFlags(flags);
+		auto& sel = block.AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                {IR::Value(&cmp), IR::Value(0x3f800000u), IR::Value(0u)});
+		auto& out = block.AppendNewInst(
+		    IR::ValueOpcode::CompositeConstructU32x4,
+		    {IR::Value(&sel), IR::Value(0u), IR::Value(0u), IR::Value(0x3f800000u)});
+		program.export_info.push_back({IR::ExportTargetKind::Mrt, 0u, 0xfu, false, false});
+		block.AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out), IR::Value(true)},
+		                    std::bit_cast<uint64_t>(IR::ExportFlags {.index = 0u}));
+
+		Gfx::ShaderPixelInputInfo pixel {};
+		pixel.wave_size             = 64u;
+		pixel.target_shader_mask    = 0xfu;
+		pixel.target_output_mode[0] = 9u;
+		pixel.target_export_mapping.fill({});
+		program.srt_plan_complete          = true;
+		program.resource_tracking_complete = true;
+		IR::CollectShaderInfo(program, {.pixel = &pixel});
+		const Recompiler::Spirv::Profile profile {};
+		const auto spirv = Recompiler::Spirv::EmitProgram(program, {.pixel = &pixel},
+		                                                  IR::PushData::PixelStart, profile);
+		std::string validation;
+		if (!KytyFuzz::Valid(spirv, validation)) {
+			std::printf("float-mode-bits: FAILED %s invalid SPIR-V: %s\n", v.name, validation.c_str());
+			return false;
+		}
+		size_t fabs_count = 0u;
+		std::set<uint32_t> fabs_operands;
+		for (size_t offset = 5u; offset < spirv.size();) {
+			const uint32_t count = spirv[offset] >> 16u;
+			if (count == 0u || count > spirv.size() - offset) return false;
+			const auto opcode = static_cast<spv::Op>(spirv[offset] & 0xffffu);
+			if (opcode == spv::OpExtInst && count == 6u && spirv[offset + 4u] == GLSLstd450FAbs) {
+				fabs_operands.insert(spirv[offset + 5u]);
+				fabs_count++;
+			}
+			offset += count;
+		}
+		if (fabs_count != v.expected_flushes || fabs_operands.size() != fabs_count) {
+			std::printf("float-mode-bits: FAILED %s expected %zu FAbs flushes, got %zu (unique %zu)\n",
+			            v.name, v.expected_flushes, fabs_count, fabs_operands.size());
+			return false;
+		}
+	}
+	return true;
+}
+
 bool FloatModeBits() {
 	namespace Decoder = Libs::Graphics::ShaderRecompiler::Decoder;
 	bool ok = true;
@@ -369,8 +464,10 @@ bool FloatModeBits() {
 			ok = false;
 		}
 	}
+	if (!F32CompareFlushSkipsNormalImmediate()) ok = false;
 	return ok;
 }
+
 
 bool PortedOpcodes() {
 	const auto validate = [](const char* name, std::vector<uint32_t> code, uint8_t mode) {
