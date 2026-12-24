@@ -648,6 +648,7 @@ private:
 	void                      UpdatePendingMetaBoundsLocked() KYTY_REQUIRES(m_pending_meta_lock);
 	void                      UpdateSurfaceMetaBoundsLocked() KYTY_REQUIRES(m_lock);
 	[[nodiscard]] bool        MaybeSurfaceMeta(uint64_t address, uint64_t end) const;
+	[[nodiscard]] bool        MayOverlapSurfaceMeta(uint64_t address, uint64_t size) const noexcept;
 	void                      ErasePendingMetaClearsLocked(PendingMetaClears::iterator first, PendingMetaClears::iterator last)
 	    KYTY_REQUIRES(m_pending_meta_lock);
 	void HoldPendingMetaPagesLocked(uint64_t address, uint64_t size, bool hold) KYTY_REQUIRES(m_pending_meta_lock);

@@ -4782,6 +4782,9 @@ void TextureCache::UpdateImages(std::span<const ImageId> ids, bool include_stenc
 }
 
 ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool ensure_valid) {
+	if (!GuestRange {address, 1}.Valid() || !MayHoldRegisteredPages(address, 1)) {
+		return {};
+	}
 	Common::ScopedLock lock {m_lock};
 	Common::SmallVector<ImageId, 4> matches;
 	ForEachImageWithAddress(address, [&](ImageId id, Image& image) {
@@ -5783,6 +5786,9 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::ProtectPendingImageWriteBacks(uint64_t address, uint64_t size) {
+	if (size == 0 || !m_has_write_backs.load(std::memory_order_acquire)) {
+		return;
+	}
 	std::vector<std::shared_ptr<WriteBack>> overlaps;
 	const auto end = address + size;
 	{
@@ -5827,11 +5833,11 @@ void TextureCache::NoteCompletionWrite(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	DropPendingMetaClears(address, size);
+	if (size == 0 || !GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, 1)) {
+		return;
+	}
 	Common::ScopedLock lock {m_lock};
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
-		if (image.info.data.address != address) {
-			return;
-		}
+	ForEachImageWithAddress(address, [&](ImageId, Image& image) {
 		image.ClearGpuModified();
 		SyncGpuModifiedPages(image);
 		image.MarkBufferModified();
@@ -5970,7 +5976,8 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 }
 
 bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases) {
-	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size)) {
+	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size) ||
+	    (!include_depth_aliases && !MayHoldGpuModifiedImages(address, size))) {
 		return false;
 	}
 	Common::ScopedLock lock {m_lock};
@@ -5985,7 +5992,8 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool inc
 
 bool TextureCache::IsRegionGpuModifiedAllowLocked(uint64_t address, uint64_t size,
                                                   bool include_depth_aliases) KYTY_NO_THREAD_SAFETY_ANALYSIS {
-	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size)) {
+	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size) ||
+	    (!include_depth_aliases && !MayHoldGpuModifiedImages(address, size))) {
 		return false;
 	}
 	const bool       held = m_lock.OwnedByCurrentThread();
@@ -6004,7 +6012,8 @@ bool TextureCache::IsRegionGpuModifiedAllowLocked(uint64_t address, uint64_t siz
 
 std::optional<bool> TextureCache::TryIsRegionGpuModified(uint64_t address, uint64_t size,
                                                          bool include_depth_aliases) KYTY_NO_THREAD_SAFETY_ANALYSIS {
-	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size)) {
+	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size) ||
+	    (!include_depth_aliases && !MayHoldGpuModifiedImages(address, size))) {
 		return false;
 	}
 	if (!m_lock.TryLockSpinning()) {
@@ -6094,11 +6103,13 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
 }
 
 bool TextureCache::IsMeta(uint64_t address) {
-	Common::ScopedLock lock {m_lock};
-	return OverlapsSurfaceMetaLocked(address, 1);
+	return OverlapsSurfaceMeta(address, 1);
 }
 
 bool TextureCache::IsMetaCleared(uint64_t address, uint32_t first, uint32_t count) {
+	if (count == 0 || !MayOverlapSurfaceMeta(address, 1)) {
+		return false;
+	}
 	Common::ScopedLock lock {m_lock};
 	const auto found = m_surface_metas.find(address);
 	if (found == m_surface_metas.end()) {
@@ -6162,6 +6173,9 @@ void TextureCache::SyncPendingHtileClear(Image& image, const MetaDataInfo& meta)
 }
 
 bool TextureCache::ClearMeta(GuestRange written) {
+	if (!written.Valid() || !MayOverlapSurfaceMeta(written.address, written.size)) {
+		return false;
+	}
 	Common::ScopedLock lock {m_lock};
 	const auto [meta, first, count] = FindMetaSlices(written);
 	if (meta == nullptr) {
@@ -6255,8 +6269,11 @@ void TextureCache::MaterializeHtileClear(ImageId id, uint32_t first_layer, uint3
 }
 
 bool TextureCache::CoversMeta(uint64_t address, uint64_t size) {
-	Common::ScopedLock lock {m_lock};
 	const GuestRange written {address, size};
+	if (!written.Valid() || !MayOverlapSurfaceMeta(address, size)) {
+		return false;
+	}
+	Common::ScopedLock lock {m_lock};
 	const auto slices = FindMetaSlices(written);
 	return slices.meta != nullptr &&
 	       written.End() <= m_slot_images[slices.meta->owner].info.metadata.range.End();
@@ -6601,14 +6618,17 @@ bool TextureCache::MaybeSurfaceMeta(uint64_t address, uint64_t end) const {
 	return false;
 }
 
-bool TextureCache::OverlapsSurfaceMeta(uint64_t address, uint64_t size) {
+bool TextureCache::MayOverlapSurfaceMeta(uint64_t address, uint64_t size) const noexcept {
 	if (size == 0 || m_surface_meta_count.load(std::memory_order_acquire) == 0) {
 		return false;
 	}
 	const uint64_t end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
-	if (end <= m_surface_meta_begin.load(std::memory_order_relaxed) ||
-	    address >= m_surface_meta_end.load(std::memory_order_relaxed) ||
-	    !MaybeSurfaceMeta(address, end)) {
+	return end > m_surface_meta_begin.load(std::memory_order_relaxed) &&
+	       address < m_surface_meta_end.load(std::memory_order_relaxed) && MaybeSurfaceMeta(address, end);
+}
+
+bool TextureCache::OverlapsSurfaceMeta(uint64_t address, uint64_t size) {
+	if (!MayOverlapSurfaceMeta(address, size)) {
 		return false;
 	}
 	Common::ScopedLock lock {m_lock};
