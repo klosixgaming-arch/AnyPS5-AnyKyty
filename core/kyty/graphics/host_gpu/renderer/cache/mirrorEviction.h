@@ -18,11 +18,11 @@ struct MirrorEviction {
 	static constexpr uint64_t MaxBytes   = 512 * MiB;
 	static constexpr uint64_t RushBytes  = 64 * MiB;
 	static constexpr uint32_t YoungMs     = 3'000;
-	static constexpr uint32_t IdleLocalMs = 20'000;
+	static constexpr uint32_t IdleLocalMs = 10'000;
 	static constexpr uint32_t YoungFolds  = 3;
 	static constexpr int64_t  CheckNs     = 1'000'000'000;
-	static constexpr int64_t  IdleCheckNs = 5'000'000'000;
-	static constexpr uint64_t IdleMaxBytes = 32 * MiB;
+	static constexpr int64_t  IdleCheckNs = 2'000'000'000;
+	static constexpr uint64_t IdleMaxBytes = 64 * MiB;
 	static constexpr int64_t  RushNs      = 100'000'000;
 	static constexpr int64_t  HorizonNs  = 1'000'000'000;
 	static constexpr uint32_t NoChunk    = UINT32_MAX;
