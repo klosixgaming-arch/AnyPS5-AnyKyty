@@ -46,12 +46,14 @@ struct GuestMap {
 	};
 	std::unordered_map<uint64_t, Entry> pages;
 	uint64_t                            dirty_line_mask = 0;
+	uint32_t                            page_calls      = 0;
 	uint32_t                            read_line_calls = 0;
 };
 
 GuestMap g_guest_map;
 
 IR::SrtWalkerPage TestPage(uint64_t address, bool, const uint8_t*& backing) {
+	++g_guest_map.page_calls;
 	const uint64_t page = address & ~(uint64_t {PageBytes} - 1u);
 	const auto     it   = g_guest_map.pages.find(page);
 	if (it == g_guest_map.pages.end()) {
@@ -325,6 +327,60 @@ void RunPerLoadLineCacheTest(const IR::ResourcePlan& plan) {
 	g_guest_map.pages.clear();
 }
 
+void RunStridedPowerOfTwoAliasingTest(const IR::ResourcePlan& plan) {
+	constexpr uint64_t StrideBytes = 32u * PageBytes;
+	PageArena          arena(PageCount);
+	const uintptr_t    common_hi  = 0x14u;
+	const uint64_t     guest_base = (uint64_t {common_hi} << 32u) | 0x30000000ull;
+
+	for (size_t i = 0; i < PageCount; ++i) {
+		const uint64_t page_addr = guest_base + i * StrideBytes;
+		g_guest_map.pages[page_addr] = {IR::SrtWalkerPage::Backing, arena.PagePtr(i)};
+		if (i + 1u < PageCount) {
+			arena.WriteU32(i, 0u, static_cast<uint32_t>(page_addr + StrideBytes));
+		}
+		arena.WriteU32(i, 16u, 0x4100u + static_cast<uint32_t>(i));
+		arena.WriteU32(i, 32u, 0x5200u + static_cast<uint32_t>(i));
+	}
+	arena.WriteU32(5u, 8u, 0x13579bdfu);
+	arena.WriteU32(5u, 12u, 0x2468ace0u);
+
+	const std::array<uint32_t, 8> ud {
+	    static_cast<uint32_t>(guest_base), static_cast<uint32_t>(common_hi), 0u, 0u,
+	    0x200000u, 4u << 16u, 1u, 0u};
+	IR::SrtRuntime            runtime {.user_data = ud};
+	IR::ResourceSnapshot      snapshot;
+	IR::ResourceSpecialization specialization;
+
+	g_guest_map.page_calls = 0u;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "MaterializeResources failed for 128 KiB strided Backing test");
+	const uint32_t expected = 0x4100u ^ 0x13579bdfu ^ 0x2468ace0u ^ 0x5200u;
+	Check(snapshot.buffers.size() == 1u && snapshot.buffers[0].dwords[2] == expected,
+	      "128 KiB strided Backing chain mismatch");
+	Check(g_guest_map.page_calls == PageCount,
+	      "128 KiB strided Backing chain suffered page-cache aliasing eviction");
+
+	for (size_t i = 0; i < PageCount; ++i) {
+		g_guest_map.pages[guest_base + i * StrideBytes].kind = IR::SrtWalkerPage::PerLoad;
+	}
+	g_guest_map.dirty_line_mask = 0u;
+	g_guest_map.page_calls      = 0u;
+	g_guest_map.read_line_calls = 0u;
+	snapshot                    = {};
+	specialization              = {};
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "MaterializeResources failed for 128 KiB strided PerLoad test");
+	Check(snapshot.buffers.size() == 1u && snapshot.buffers[0].dwords[2] == expected,
+	      "128 KiB strided PerLoad chain mismatch");
+	Check(g_guest_map.page_calls == PageCount,
+	      "128 KiB strided PerLoad chain evicted page_answers entries");
+	Check(g_guest_map.read_line_calls == PageCount,
+	      "128 KiB strided PerLoad chain evicted clean_lines cache entries");
+
+	g_guest_map.pages.clear();
+}
+
 }
 
 int main() {
@@ -336,6 +392,7 @@ int main() {
 		RunBackingEvictionAndSwapTest(plan);
 		RunDirectHostPagesTest(plan);
 		RunPerLoadLineCacheTest(plan);
+		RunStridedPowerOfTwoAliasingTest(plan);
 	}
 	if (g_failures != 0) {
 		return 1;
