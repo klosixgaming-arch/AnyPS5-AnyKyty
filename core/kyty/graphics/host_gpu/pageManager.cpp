@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdarg>
 #include <cstdio>
 #include <cinttypes>
@@ -56,6 +57,8 @@ constexpr uint64_t REGION_COUNT = ADDRESS_SIZE / REGION_SIZE;
 constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
 constexpr uint64_t READ_GRANULE_SIZE  = 64 * 1024;
 constexpr uint64_t READ_GRANULE_PAGES = READ_GRANULE_SIZE / PAGE_SIZE;
+static_assert(REGION_PAGES % READ_GRANULE_PAGES == 0u);
+static_assert(REGION_PAGES / READ_GRANULE_PAGES == 64u);
 
 constexpr uint8_t  HOT_COLD           = 0;
 constexpr uint8_t  HOT_ON             = 1;
@@ -309,6 +312,7 @@ struct PageManager::Impl {
 		};
 
 		constexpr int delta = track ? 1 : -1;
+		uint64_t read_cleared_granules = 0;
 		for (size_t page_index = first; page_index < last; page_index++) {
 			auto&      page    = region.pages[page_index];
 			const auto address = base_addr + page_index * PAGE_SIZE;
@@ -319,9 +323,19 @@ struct PageManager::Impl {
 			                              : page.AddDelta<0, is_read>(address);
 			const auto new_perms = page.Perms();
 			if constexpr (is_read) {
-				const bool faults = page.access_watchers != 0;
-				if (faults) MarkReadGranule(address);
-				region.read_hint[page_index].store(faults, std::memory_order_release);
+				if (update) {
+					if constexpr (track) {
+						if (new_count == 1) {
+							MarkReadGranule(address);
+							region.read_hint[page_index].store(1, std::memory_order_release);
+						}
+					} else {
+						if (new_count == 0) {
+							region.read_hint[page_index].store(0, std::memory_order_release);
+							read_cleared_granules |= uint64_t {1} << (page_index / READ_GRANULE_PAGES);
+						}
+					}
+				}
 			}
 
 			if (new_perms != perms) [[unlikely]] {
@@ -346,11 +360,14 @@ struct PageManager::Impl {
 		}
 
 		release_pending();
-		if constexpr (is_read) SyncReadGranules(region, base_addr, first, last);
+		if constexpr (is_read && !track) {
+			if (read_cleared_granules != 0) SyncClearedReadGranules(region, base_addr, read_cleared_granules);
+		}
 	}
 
-	void UntrackReadAndWriteRegion(Region& region, uint64_t base_addr, size_t first, size_t last, size_t read_first,
-	                               size_t read_last, const RegionBits& read_mask, const RegionBits& write_mask) {
+	void UntrackReadAndWriteRegion(Region& region, uint64_t base_addr, size_t first, size_t last,
+	                               [[maybe_unused]] size_t read_first, [[maybe_unused]] size_t read_last,
+	                               const RegionBits& read_mask, const RegionBits& write_mask) {
 		SpinGuard lock(region.lock);
 		auto      perms                 = region.pages[first].Perms();
 		uint64_t  range_begin           = 0;
@@ -365,6 +382,7 @@ struct PageManager::Impl {
 			}
 		};
 
+		uint64_t read_cleared_granules = 0;
 		for (size_t page_index = first; page_index < last; page_index++) {
 			auto&      page          = region.pages[page_index];
 			const auto address       = base_addr + page_index * PAGE_SIZE;
@@ -376,7 +394,10 @@ struct PageManager::Impl {
 			uint32_t   new_write = page.write_watchers;
 			if (untrack_read) {
 				new_read = page.AddDelta<-1, true>(address);
-				region.read_hint[page_index].store(page.access_watchers != 0, std::memory_order_release);
+				if (new_read == 0) {
+					region.read_hint[page_index].store(0, std::memory_order_release);
+					read_cleared_granules |= uint64_t {1} << (page_index / READ_GRANULE_PAGES);
+				}
 			}
 			if (untrack_write) {
 				new_write = page.AddDelta<-1, false>(address);
@@ -405,37 +426,61 @@ struct PageManager::Impl {
 		}
 
 		release_pending();
-		SyncReadGranules(region, base_addr, read_first, read_last);
+		if (read_cleared_granules != 0) SyncClearedReadGranules(region, base_addr, read_cleared_granules);
 	}
 
 	std::unique_ptr<std::atomic<uint64_t>[]> read_granules =
 	    std::make_unique<std::atomic<uint64_t>[]>(ADDRESS_SIZE / READ_GRANULE_SIZE / 64);
 
-	void MarkReadGranule(uint64_t address) noexcept {
-		const auto granule = address / READ_GRANULE_SIZE;
-		read_granules[granule / 64].fetch_or(uint64_t {1} << (granule % 64), std::memory_order_release);
+	[[nodiscard]] static bool AnyBitSet(const std::atomic<uint64_t>* bits, uint64_t first_g, uint64_t last_g) noexcept {
+		const auto first_word = first_g / 64;
+		const auto last_word  = last_g / 64;
+		const auto first_mask = ~uint64_t {0} << (first_g % 64);
+		const auto last_mask  = ~uint64_t {0} >> (63 - (last_g % 64));
+		if (first_word == last_word) {
+			return (bits[first_word].load(std::memory_order_acquire) & (first_mask & last_mask)) != 0;
+		}
+		if ((bits[first_word].load(std::memory_order_acquire) & first_mask) != 0) return true;
+		for (auto w = first_word + 1; w < last_word; ++w) {
+			if (bits[w].load(std::memory_order_acquire) != 0) return true;
+		}
+		return (bits[last_word].load(std::memory_order_acquire) & last_mask) != 0;
 	}
 
-	void SyncReadGranules(const Region& region, uint64_t base_addr, size_t first, size_t last) noexcept {
-		if (first >= last) return;
-		for (size_t g = first / READ_GRANULE_PAGES; g <= (last - 1) / READ_GRANULE_PAGES; ++g) {
+	void MarkReadGranule(uint64_t address) noexcept {
+		const auto granule = address / READ_GRANULE_SIZE;
+		const auto bit     = uint64_t {1} << (granule % 64);
+		auto&      word    = read_granules[granule / 64];
+		if ((word.load(std::memory_order_relaxed) & bit) == 0) {
+			word.fetch_or(bit, std::memory_order_release);
+		}
+	}
+
+	void SyncClearedReadGranules(const Region& region, uint64_t base_addr, uint64_t cleared_mask) noexcept {
+		uint64_t clear_local = 0;
+		for (uint64_t remaining = cleared_mask; remaining != 0; remaining &= remaining - 1u) {
+			const auto g = static_cast<size_t>(std::countr_zero(remaining));
 			bool any = false;
-			for (size_t p = g * READ_GRANULE_PAGES; p < (g + 1) * READ_GRANULE_PAGES; ++p)
-				any |= region.read_hint[p].load(std::memory_order_relaxed) != 0;
-			const auto granule = base_addr / READ_GRANULE_SIZE + g;
-			const auto bit     = uint64_t {1} << (granule % 64);
-			if (any)
-				read_granules[granule / 64].fetch_or(bit, std::memory_order_release);
-			else if ((read_granules[granule / 64].load(std::memory_order_relaxed) & bit) != 0)
-				read_granules[granule / 64].fetch_and(~bit, std::memory_order_release);
+			for (size_t p = g * READ_GRANULE_PAGES; p < (g + 1) * READ_GRANULE_PAGES; ++p) {
+				if (region.read_hint[p].load(std::memory_order_relaxed) != 0) {
+					any = true;
+					break;
+				}
+			}
+			if (!any) {
+				clear_local |= uint64_t {1} << g;
+			}
+		}
+		if (clear_local == 0) return;
+		const auto word_idx = (base_addr / READ_GRANULE_SIZE) / 64;
+		if ((read_granules[word_idx].load(std::memory_order_relaxed) & clear_local) != 0) {
+			read_granules[word_idx].fetch_and(~clear_local, std::memory_order_release);
 		}
 	}
 
 	[[nodiscard]] bool MayHaveReadWatchers(uint64_t vaddr, uint64_t last_byte) const noexcept {
 		if (last_byte >= ADDRESS_SIZE) return true;
-		for (auto g = vaddr / READ_GRANULE_SIZE; g <= last_byte / READ_GRANULE_SIZE; ++g)
-			if (((read_granules[g / 64].load(std::memory_order_acquire) >> (g % 64)) & 1u) != 0) return true;
-		return false;
+		return AnyBitSet(read_granules.get(), vaddr / READ_GRANULE_SIZE, last_byte / READ_GRANULE_SIZE);
 	}
 
 	void ReapplyProtection(uint64_t vaddr, uint64_t size) {
@@ -498,10 +543,7 @@ struct PageManager::Impl {
 	[[nodiscard]] bool MayHaveHotPages(uint64_t vaddr, uint64_t size) const noexcept {
 		if (size == 0 || vaddr >= ADDRESS_SIZE) return false;
 		const auto last = std::min(vaddr + size - 1, ADDRESS_SIZE - 1);
-		for (auto g = vaddr / HOT_GRANULE_SIZE; g <= last / HOT_GRANULE_SIZE; ++g) {
-			if (((hot_granules[g / 64].load(std::memory_order_acquire) >> (g % 64)) & 1u) != 0) return true;
-		}
-		return false;
+		return AnyBitSet(hot_granules.get(), vaddr / HOT_GRANULE_SIZE, last / HOT_GRANULE_SIZE);
 	}
 
 	PageState* FindPage(uint64_t page, Region** region) const noexcept KYTY_NO_THREAD_SAFETY_ANALYSIS {
