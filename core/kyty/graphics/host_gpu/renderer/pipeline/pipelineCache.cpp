@@ -5081,16 +5081,31 @@ void PipelineCache::LogPipelineUse() {
 }
 
 #if defined(ANYPS5_KYTY)
+static bool LowVramPipelineCap(const GraphicContext& graphics) {
+	if (graphics.physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) {
+		return false;
+	}
+	uint64_t    largest_local = 0;
+	const auto& heaps         = graphics.physical_device_memory_properties;
+	for (uint32_t heap = 0; heap < heaps.memoryHeapCount; ++heap) {
+		if (heaps.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			largest_local = std::max<uint64_t>(largest_local, heaps.memoryHeaps[heap].size);
+		}
+	}
+	return largest_local != 0 && largest_local <= (8ull << 30u);
+}
+
 void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 	auto* const render = m_render.load(std::memory_order_acquire);
 	if (render == nullptr || !m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
-	constexpr uint64_t SoftPipelineBytes = 300ull << 20u;
-	constexpr uint64_t HardPipelineBytes = 350ull << 20u;
-	const uint64_t     driver_pipeline   = m_graphics.DriverPipelineBytes();
-	const bool         pipeline_soft     = driver_pipeline >= SoftPipelineBytes;
-	const bool         pipeline_hard     = driver_pipeline >= HardPipelineBytes;
+	const bool     low_vram            = LowVramPipelineCap(m_graphics);
+	const uint64_t soft_pipeline_bytes = low_vram ? (150ull << 20u) : (300ull << 20u);
+	const uint64_t hard_pipeline_bytes = low_vram ? (192ull << 20u) : (350ull << 20u);
+	const uint64_t driver_pipeline     = m_graphics.DriverPipelineBytes();
+	const bool     pipeline_soft       = driver_pipeline >= soft_pipeline_bytes;
+	const bool     pipeline_hard       = driver_pipeline >= hard_pipeline_bytes;
 	const auto         now               = std::chrono::steady_clock::now();
 	const auto         trim_period =
 	    pipeline_hard ? std::chrono::seconds(1) : (pipeline_soft ? std::chrono::seconds(2) : std::chrono::seconds(8));
@@ -5113,7 +5128,7 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 	if (!crowded) {
 		return;
 	}
-	if (pipeline_soft) {
+	if (pipeline_soft || m_graphics.LocalMemoryCrowded()) {
 		(void)ReleaseCachedReadyPipelines();
 		if (m_libraries != nullptr) {
 			(void)m_libraries->ReleaseUnused(
@@ -5134,8 +5149,8 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 	const auto is_restorable   = [&](const Pipeline& pipeline) {
 		return pipeline.cache_restorable || (pipeline.stored && (binaries_usable || cache_lookup));
 	};
-	constexpr uint64_t CriticalPipelineBytes = 400ull << 20u;
-	const bool         pipeline_critical     = driver_pipeline >= CriticalPipelineBytes;
+	const uint64_t critical_pipeline_bytes = low_vram ? (256ull << 20u) : (400ull << 20u);
+	const bool     pipeline_critical       = driver_pipeline >= critical_pipeline_bytes;
 	const bool         severe                = pipeline_soft ||
 	                                           (local.budget != 0 &&
 	                                            (local.usage * 100u >= local.budget * 95u ||
@@ -5362,8 +5377,8 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 			job = m_rehydrate_jobs.front();
 			m_rehydrate_jobs.pop_front();
 		}
-		constexpr uint64_t RehydrateWorkerStopBytes = 310ull << 20u;
-		if (m_graphics.DriverPipelineBytes() >= RehydrateWorkerStopBytes) {
+		const uint64_t rehydrate_stop_bytes = LowVramPipelineCap(m_graphics) ? (160ull << 20u) : (310ull << 20u);
+		if (m_graphics.DriverPipelineBytes() >= rehydrate_stop_bytes) {
 			{
 				std::lock_guard lock(m_async_mutex);
 				if (job.compute) {
@@ -5614,10 +5629,10 @@ void PipelineCache::CreateComputePipelineAhead(const ShaderModule& module) {
 	{
 		std::lock_guard lock(m_async_mutex);
 #if defined(ANYPS5_KYTY)
-		constexpr uint64_t AheadRehydrateBytes = 280ull << 20u;
-		const bool released = m_released_compute.contains(module.id);
+		const uint64_t ahead_rehydrate_bytes = LowVramPipelineCap(m_graphics) ? (130ull << 20u) : (280ull << 20u);
+		const bool     released              = m_released_compute.contains(module.id);
 		if (released && (m_rehydrate_jobs.size() >= MaxQueuedRehydrates ||
-		                 m_graphics.DriverPipelineBytes() >= AheadRehydrateBytes)) {
+		                 m_graphics.DriverPipelineBytes() >= ahead_rehydrate_bytes)) {
 			return;
 		}
 		if (m_async_ready_compute.contains(module.id) ||
@@ -5665,9 +5680,9 @@ void PipelineCache::CreateComputePipelineAhead(const ShaderModule& module) {
 
 #if defined(ANYPS5_KYTY)
 void PipelineCache::RehydrateReleasedComputeAhead(std::span<const ShaderModule* const> modules) {
-	constexpr uint64_t AheadRehydrateBytes = 280ull << 20u;
+	const uint64_t ahead_rehydrate_bytes = LowVramPipelineCap(m_graphics) ? (130ull << 20u) : (280ull << 20u);
 	if (m_rehydrate_threads.empty() || modules.empty() ||
-	    m_graphics.DriverPipelineBytes() >= AheadRehydrateBytes) {
+	    m_graphics.DriverPipelineBytes() >= ahead_rehydrate_bytes) {
 		return;
 	}
 	size_t queued = 0;
@@ -5699,9 +5714,9 @@ void PipelineCache::RehydrateReleasedComputeAhead(std::span<const ShaderModule* 
 }
 
 void PipelineCache::RehydrateReleasedGraphicsAhead(uint64_t stage_module_id) {
-	constexpr uint64_t AheadRehydrateBytes = 280ull << 20u;
+	const uint64_t ahead_rehydrate_bytes = LowVramPipelineCap(m_graphics) ? (130ull << 20u) : (280ull << 20u);
 	if (m_rehydrate_threads.empty() || stage_module_id == 0u ||
-	    m_graphics.DriverPipelineBytes() >= AheadRehydrateBytes) {
+	    m_graphics.DriverPipelineBytes() >= ahead_rehydrate_bytes) {
 		return;
 	}
 	size_t queued = 0;
@@ -5735,10 +5750,10 @@ size_t PipelineCache::QueueReleasedGraphicsRehydrates(uint64_t stage_module_id, 
 }
 
 void PipelineCache::PreRehydrateWarmPipelines(bool has_headroom) {
-	constexpr uint64_t AheadRehydrateBytes = 280ull << 20u;
+	const uint64_t ahead_rehydrate_bytes = LowVramPipelineCap(m_graphics) ? (130ull << 20u) : (280ull << 20u);
 	auto* const render = m_render.load(std::memory_order_acquire);
 	if (!has_headroom || m_rehydrate_threads.empty() || render == nullptr || render->FlipNumber() < 60u ||
-	    m_graphics.DriverPipelineBytes() >= AheadRehydrateBytes) {
+	    m_graphics.DriverPipelineBytes() >= ahead_rehydrate_bytes) {
 		return;
 	}
 	size_t queued = 0;
