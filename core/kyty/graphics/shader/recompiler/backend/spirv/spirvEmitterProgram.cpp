@@ -837,6 +837,8 @@ void EmitDispatcherInstruction(ValueEmitContext& ctx, const DispatcherFunctionSt
 template <typename EmitInstruction>
 void EmitBlockInstructions(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
+	ctx.state.centroid_barycentrics = 0;
+	ctx.state.sample_barycentrics   = 0;
 	ctx.state.block_epoch++;
 	bool emitted_non_phi = false;
 	for (const auto& inst: *block) {
