@@ -912,7 +912,11 @@ bool CheckLocalMemoryTarget() {
 	       target(14 * GiB) == 10752 * MiB && target(9 * GiB) == 11776 * MiB &&
 	       LocalMemoryBudget::Target(12277 * MiB, 9918 * MiB, size, BoardMemory {16376 * MiB, 13583 * MiB}) == 10741 * MiB &&
 	       LocalMemoryBudget::Target(13 * GiB, 0, size, BoardMemory {size, size}) == 0 &&
-	       LocalMemoryBudget::Target(13 * GiB, 10 * GiB, size, std::nullopt) == 11776 * MiB;
+	       LocalMemoryBudget::Target(13 * GiB, 10 * GiB, size, std::nullopt) == 11776 * MiB &&
+	       GraphicContext::TextureSpillThreshold(6 * GiB) == 3 * GiB &&
+	       GraphicContext::TextureSpillThreshold(10 * GiB) == 5 * GiB &&
+	       GraphicContext::TextureSpillThreshold(12 * GiB) == 9 * GiB &&
+	       GraphicContext::TextureSpillThreshold(28 * GiB) == 21 * GiB;
 }
 
 PFN_vkGetPhysicalDeviceMemoryProperties2 g_spill_test_properties = nullptr;
