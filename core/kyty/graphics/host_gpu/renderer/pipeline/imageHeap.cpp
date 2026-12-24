@@ -1015,10 +1015,15 @@ void ImageHeap::Invalidate(uint32_t profile) {
 
 bool ImageHeap::SelectTableListVictims(const ListKey& keep, size_t slots, std::vector<ListKey>& victims) {
 	constexpr size_t MaxTableListSlots = 4u * 1024u * 1024u;
+	size_t           keep_table_cap    = 0;
 	if (const auto held = m_lists.find(keep); held != m_lists.end()) {
 		slots = std::max(slots, held->second.slots.capacity());
+		if (held->second.shape != nullptr && m_table_profiles[held->second.shape->profile]) {
+			keep_table_cap = held->second.slots.capacity();
+		}
 	}
 	if (slots > MaxTableListSlots) return false;
+	if (slots + (m_table_list_slots - keep_table_cap) <= MaxTableListSlots) return true;
 
 	const auto table_list = [&](const auto& item) {
 		return item.first != keep && item.second.shape != nullptr && m_table_profiles[item.second.shape->profile];
@@ -1113,6 +1118,9 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	for (const auto& victim_key: victims) {
 		const auto found = m_lists.find(victim_key);
 		auto& victim = found->second;
+		if (victim.shape != nullptr && m_table_profiles[victim.shape->profile]) {
+			m_table_list_slots -= victim.slots.capacity();
+		}
 		for (size_t slot = 0; slot < victim.slots.size(); ++slot) Assign(victim, slot, 0u);
 		if (victim.buffer != nullptr && scheduler.Active()) {
 			scheduler.DeferOperation([buffer = std::move(victim.buffer)] {});
@@ -1123,7 +1131,13 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		for (const auto pending: m_scratch) Release(pending);
 		return Declined(Decline::ListSlots, 0u, slots, FreeSlots(0u));
 	}
-	auto& held = m_lists[key];
+	const auto [list_it, list_inserted] = m_lists.try_emplace(key);
+	auto&      held                     = list_it->second;
+	if (list_inserted) {
+		held.order = ++m_next_list_order;
+	}
+	const size_t old_table_cap =
+	    held.shape != nullptr && m_table_profiles[held.shape->profile] ? held.slots.capacity() : 0u;
 	held.shape = &shape;
 	held.draw  = m_draw;
 	for (auto slot = slots - 1u; slot < held.slots.size(); ++slot) Assign(held, slot, 0u);
@@ -1134,6 +1148,9 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	}
 	held.slots.resize(slots, 0u);
 	held.uses.resize(slots);
+	const size_t new_table_cap =
+	    held.shape != nullptr && m_table_profiles[held.shape->profile] ? held.slots.capacity() : 0u;
+	m_table_list_slots = m_table_list_slots - old_table_cap + new_table_cap;
 	if (previous < slots) Widen(held.dirty_begin, held.dirty_end, previous, slots);
 	held.dirty_end   = std::min(held.dirty_end, slots);
 	held.dirty_begin = std::min(held.dirty_begin, held.dirty_end);
@@ -1477,8 +1494,10 @@ bool ImageHeap::ForEachChanged(Fn&& fn) {
 }
 
 void ImageHeap::Repoint() {
-	std::ranges::sort(m_marked);
-	m_marked.erase(std::ranges::unique(m_marked).begin(), m_marked.end());
+	if (m_marked.size() > 1u) {
+		std::ranges::sort(m_marked);
+		m_marked.erase(std::ranges::unique(m_marked).begin(), m_marked.end());
+	}
 	m_visits.clear();
 	for (const auto index: m_marked) {
 		if (m_elements[index].state == State::Live) continue;
@@ -1486,9 +1505,9 @@ void ImageHeap::Repoint() {
 	}
 	m_marked.clear();
 	if (m_visits.empty()) return;
-	size_t order = 0;
-	for (auto& [owner, list]: m_lists) list.order = order++;
-	std::ranges::sort(m_visits, {}, [](const Use& use) { return std::pair {use.list->order, use.slot}; });
+	if (m_visits.size() > 1u) {
+		std::ranges::sort(m_visits, {}, [](const Use& use) { return std::pair {use.list->order, use.slot}; });
+	}
 	for (const auto& use: m_visits) {
 		auto&       list    = *use.list;
 		const auto& element = m_elements[list.slots[use.slot] & ElementMask];
