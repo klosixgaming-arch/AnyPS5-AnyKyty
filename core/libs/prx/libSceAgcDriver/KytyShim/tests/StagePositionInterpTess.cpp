@@ -432,6 +432,42 @@ void TestCrossBlockAndCombinedBarycentricInterpolation() {
 	}
 }
 
+void TestObjectPrimitiveIdEndProgramOnly() {
+	constexpr std::array<uint32_t, 1> EndProgram {0xbf810000u};
+	ShaderPixelInputInfo pixel {};
+	pixel.object_primitive_id = true;
+	Recompiler::CompileOptions options {};
+	options.stage            = ShaderType::Pixel;
+	options.wave_size        = pixel.wave_size;
+	options.shader_hash      = 0x28990001ull;
+	options.input_info.pixel = &pixel;
+	const auto source     = Recompiler::PrepareShaderSource(EndProgram, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const IR::ResourceSpecialization specialization;
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+	std::string text;
+	ValidateAndDisassemble(compiled.spirv, "ObjectPrimitiveIdEndProgramOnly", text);
+	Check(text.find("BuiltIn PrimitiveId") != std::string::npos,
+	      "END_PROGRAM object_primitive_id missing BuiltIn PrimitiveId");
+	Check(text.find("Location 7") != std::string::npos,
+	      "END_PROGRAM object_primitive_id missing Location 7 output");
+	const auto loc_pos = text.find(" Location 7");
+	std::string loc_var;
+	if (loc_pos != std::string::npos) {
+		const auto line_start = text.rfind('\n', loc_pos);
+		const auto prefix     = std::string("OpDecorate ");
+		const auto var_start  = text.find(prefix, line_start == std::string::npos ? 0u : line_start + 1u);
+		if (var_start != std::string::npos && var_start < loc_pos) {
+			loc_var = text.substr(var_start + prefix.size(), loc_pos - (var_start + prefix.size()));
+		}
+	}
+	Check(!loc_var.empty() && text.find("OpStore " + loc_var + " ") != std::string::npos,
+	      "END_PROGRAM object_primitive_id missing OpStore to Location 7 output");
+	Check(text.find("OpKill") == std::string::npos &&
+	          text.find("OpDemoteToHelperInvocation") == std::string::npos,
+	      "END_PROGRAM object_primitive_id unexpectedly emitted kill/demote");
+}
+
 }
 
 int main() {
@@ -441,6 +477,7 @@ int main() {
 	TestConstantTessellationIndices();
 	TestSharedBarycentricInterpolation();
 	TestCrossBlockAndCombinedBarycentricInterpolation();
+	TestObjectPrimitiveIdEndProgramOnly();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
 		return 1;
