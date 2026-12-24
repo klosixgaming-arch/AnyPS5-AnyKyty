@@ -6,6 +6,7 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include <algorithm>
+#include <compare>
 #include <cstdlib>
 #include <fmt/format.h>
 #include <optional>
@@ -19,13 +20,28 @@ constexpr uint32_t UnsetRayQuerySlot = 0xfffffffeu;
 	EXIT("shader info collection failed: %s", std::string(message).c_str());
 }
 
-void AddInput(ShaderInfo& info, StageInputKind kind, uint32_t location, uint32_t components,
-              std::string name, bool per_vertex = false) {
+StageInput* FindInput(ShaderInfo& info, StageInputKind kind, uint32_t location) {
 	const auto input = std::find_if(info.inputs.begin(), info.inputs.end(), [=](const auto& value) {
 		return value.kind == kind && value.location == location;
 	});
-	if (input == info.inputs.end()) {
-		info.inputs.push_back({kind, location, components, std::move(name), per_vertex});
+	return input == info.inputs.end() ? nullptr : &*input;
+}
+
+void AddInput(ShaderInfo& info, StageInputKind kind, uint32_t location, uint32_t components,
+              std::string_view name, bool per_vertex = false) {
+	if (auto* input = FindInput(info, kind, location); input == nullptr) {
+		info.inputs.push_back({kind, location, components, std::string(name), per_vertex});
+	} else {
+		input->component_count = std::max(input->component_count, components);
+		input->per_vertex      = input->per_vertex || per_vertex;
+	}
+}
+
+template <typename MakeName>
+void AddInputLazy(ShaderInfo& info, StageInputKind kind, uint32_t location, uint32_t components,
+                  MakeName&& make_name, bool per_vertex = false) {
+	if (auto* input = FindInput(info, kind, location); input == nullptr) {
+		info.inputs.push_back({kind, location, components, make_name(), per_vertex});
 	} else {
 		input->component_count = std::max(input->component_count, components);
 		input->per_vertex      = input->per_vertex || per_vertex;
@@ -39,9 +55,17 @@ bool HasOutput(const ShaderInfo& info, StageOutputKind kind, uint32_t index) {
 }
 
 void AddOutput(ShaderInfo& info, StageOutputKind kind, uint32_t index, uint32_t location,
-               std::string name) {
+               std::string_view name) {
 	if (!HasOutput(info, kind, index)) {
-		info.outputs.push_back({kind, index, location, std::move(name)});
+		info.outputs.push_back({kind, index, location, std::string(name)});
+	}
+}
+
+template <typename MakeName>
+void AddOutputLazy(ShaderInfo& info, StageOutputKind kind, uint32_t index, uint32_t location,
+                   MakeName&& make_name) {
+	if (!HasOutput(info, kind, index)) {
+		info.outputs.push_back({kind, index, location, make_name()});
 	}
 }
 
@@ -78,8 +102,8 @@ void CollectVertexInputs(const ShaderVertexInputInfo* vertex, ShaderInfo& info,
 	AddInput(info, StageInputKind::InstanceIndex, 0, 1, "gl_InstanceIndex");
 	for (uint32_t attr = 0; attr < static_cast<uint32_t>(vertex->resources_num); attr++) {
 		if (used_components[attr] != 0) {
-			AddInput(info, StageInputKind::Parameter, attr, used_components[attr],
-			         fmt::format("in_attr_{}", attr));
+			AddInputLazy(info, StageInputKind::Parameter, attr, used_components[attr],
+			             [attr] { return fmt::format("in_attr_{}", attr); });
 		}
 	}
 }
@@ -93,24 +117,31 @@ void CollectPixelInputs(const ShaderPixelInputInfo* pixel, ShaderInfo& info,
 	if (pixel->ps_front_face) {
 		AddInput(info, StageInputKind::FrontFacing, 0, 1, "gl_FrontFacing");
 	}
+	std::array<uint32_t, 32> mapped_loc {};
+	std::array<bool, 32>     is_flat {};
 	for (uint32_t input = 0; input < pixel->input_num; input++) {
-		for (uint32_t alias = 0; alias < pixel->input_num; alias++) {
-			const bool same_mode = ShaderPixelParameterIsFlat(*pixel, input) ==
-			                       ShaderPixelParameterIsFlat(*pixel, alias);
-			if (ShaderPixelParameterMappedLocation(*pixel, input) ==
-			        ShaderPixelParameterMappedLocation(*pixel, alias) &&
-			    (pixel->parameter_mode != ShaderPixelParameterMode::Rectangle || same_mode)) {
-				per_vertex[input] = per_vertex[input] || per_vertex[alias] || !same_mode;
+		mapped_loc[input] = ShaderPixelParameterMappedLocation(*pixel, input);
+		is_flat[input]    = ShaderPixelParameterIsFlat(*pixel, input);
+	}
+	if (pixel->input_num > 1u) {
+		const bool is_rect = pixel->parameter_mode == ShaderPixelParameterMode::Rectangle;
+		for (uint32_t input = 0; input < pixel->input_num; input++) {
+			const uint32_t loc_i  = mapped_loc[input];
+			const bool     flat_i = is_flat[input];
+			for (uint32_t alias = 0; alias < pixel->input_num; alias++) {
+				const bool same_mode = flat_i == is_flat[alias];
+				if (loc_i == mapped_loc[alias] && (!is_rect || same_mode)) {
+					per_vertex[input] = per_vertex[input] || per_vertex[alias] || !same_mode;
+				}
 			}
 		}
 	}
 	for (uint32_t input = 0; input < pixel->input_num; input++) {
-		AddInput(info, StageInputKind::Parameter, input, 4, fmt::format("in_param_{}", input),
-		         per_vertex[input]);
+		AddInputLazy(info, StageInputKind::Parameter, input, 4,
+		             [input] { return fmt::format("in_param_{}", input); }, per_vertex[input]);
 	}
 	for (uint32_t input = 0; input < pixel->input_num; input++) {
-		if (used_components[input] != 0 && per_vertex[input] &&
-		    !ShaderPixelParameterIsFlat(*pixel, input)) {
+		if (used_components[input] != 0 && per_vertex[input] && !is_flat[input]) {
 			const auto kind = pixel->ps_no_perspective ? StageInputKind::BaryCoordNoPerspective
 			                                           : StageInputKind::BaryCoordSmooth;
 			AddInput(info, kind, 0, 3,
@@ -243,8 +274,8 @@ void CollectOutput(const Program& program, ShaderStageInputInfo input_info,
 			}
 			break;
 		case ExportTargetKind::Parameter:
-			AddOutput(info, StageOutputKind::Parameter, export_info.index,
-			          export_info.index, fmt::format("out_param_{}", export_info.index));
+			AddOutputLazy(info, StageOutputKind::Parameter, export_info.index, export_info.index,
+			              [index = export_info.index] { return fmt::format("out_param_{}", index); });
 			break;
 		case ExportTargetKind::Mrt: {
 			if (alpha_remap && export_info.index != 0) {
@@ -256,8 +287,8 @@ void CollectOutput(const Program& program, ShaderStageInputInfo input_info,
 			if (slot >= 8) {
 				break;
 			}
-			AddOutput(info, StageOutputKind::Mrt, export_info.index, slot,
-			          fmt::format("out_mrt_{}", export_info.index));
+			AddOutputLazy(info, StageOutputKind::Mrt, export_info.index, slot,
+			              [index = export_info.index] { return fmt::format("out_mrt_{}", index); });
 			if (alpha_remap) {
 				AddOutput(info, StageOutputKind::Mrt, 1, 0, "out_mrt_1");
 			}
@@ -355,7 +386,7 @@ struct InputUsage {
 	std::array<StageInputKind, static_cast<size_t>(StageInputKind::Parameter)> builtins {};
 	uint32_t builtin_mask = 0;
 	uint32_t builtin_count = 0;
-	std::vector<bool> not_constant;
+	std::vector<uint8_t> not_constant;
 	std::vector<const Inst*> buffer_insts;
 
 	void AddBuiltin(StageInputKind kind) {
@@ -424,14 +455,14 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				    (static_cast<uint64_t>(offset.U32() & ~3u) + (memory.offset & ~3u) + sizeof(uint32_t) <=
 				     UniformBufferBytes - UniformBufferBaseSlack);
 				if (!constant) {
-					inputs.not_constant[memory.resource] = true;
+					inputs.not_constant[memory.resource] = 1u;
 				}
 				for (const auto child: info.buffers[memory.resource].indirect_resources) {
 					if (child >= info.buffers.size()) {
 						return Fail("indirect buffer operation has invalid resource metadata");
 					}
 					info.buffers[child].live = true;
-					inputs.not_constant[child] = true;
+					inputs.not_constant[child] = 1u;
 				}
 			}
 		}
@@ -936,12 +967,21 @@ static std::optional<BufferReachTerm> BufferReachOf(const Inst& inst, const Memo
 	return term;
 }
 
+static std::strong_ordering CompareReachShape(const BufferReachTerm& a, const BufferReachTerm& b) noexcept {
+	if (const auto c = a.index <=> b.index; c != 0) return c;
+	if (const auto c = a.bytes.local <=> b.bytes.local; c != 0) return c;
+	if (const auto c = a.bytes.group <=> b.bytes.group; c != 0) return c;
+	if (const auto c = a.bytes.global <=> b.bytes.global; c != 0) return c;
+	if (const auto c = a.bytes.user <=> b.bytes.user; c != 0) return c;
+	return a.user_registers <=> b.user_registers;
+}
+
 static void CollectBufferReach(Program& program, const ShaderComputeInputInfo& input,
                                const std::vector<const Inst*>& buffer_insts,
                                bool saw_non_buffer_resource_arg) {
 	auto& buffers = program.info.buffers;
 	for (auto& buffer: buffers) buffer.reach.clear();
-	if (program.table_mode || program.dispatcher_fallback || program.has_address_writes ||
+	if (buffers.empty() || program.table_mode || program.dispatcher_fallback || program.has_address_writes ||
 	    saw_non_buffer_resource_arg || buffer_insts.empty()) return;
 	std::vector<std::vector<BufferReachTerm>> terms(buffers.size());
 	std::vector<uint8_t>                      unbounded(buffers.size(), 0u);
@@ -963,21 +1003,18 @@ static void CollectBufferReach(Program& program, const ShaderComputeInputInfo& i
 		}
 		terms[mem.resource].push_back(*term);
 	}
-	const auto shape = [](BufferReachTerm term) {
-		term.bytes.constant = 0u;
-		term.width          = 0u;
-		return term;
-	};
 	for (size_t i = 0; i < buffers.size(); ++i) {
 		if (unbounded[i] != 0u || terms[i].empty()) continue;
 		auto& list = terms[i];
-		std::ranges::sort(list, [&](const BufferReachTerm& a, const BufferReachTerm& b) {
-			return shape(a) < shape(b) || (shape(a) == shape(b) && a.bytes.constant < b.bytes.constant);
+		std::ranges::sort(list, [](const BufferReachTerm& a, const BufferReachTerm& b) {
+			const auto cmp = CompareReachShape(a, b);
+			return cmp != 0 ? cmp < 0 : a.bytes.constant < b.bytes.constant;
 		});
 		std::vector<BufferReachTerm> merged;
-		bool                         fits = true;
+		merged.reserve(std::min(list.size(), MaxBufferReachTerms + 1u));
+		bool fits = true;
 		for (const auto& term: list) {
-			if (merged.empty() || shape(merged.back()) != shape(term)) {
+			if (merged.empty() || CompareReachShape(merged.back(), term) != 0) {
 				merged.push_back(term);
 				continue;
 			}
@@ -1017,7 +1054,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	InputUsage inputs;
 	inputs.track_buffer_insts = program.stage == ShaderType::Compute && !program.table_mode &&
 	                            !program.dispatcher_fallback && !program.has_address_writes;
-	inputs.not_constant.assign(info.buffers.size(), false);
+	inputs.not_constant.assign(info.buffers.size(), 0u);
 	const auto& table = GetInfoOpcodeTable();
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
@@ -1040,7 +1077,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	}
 	for (uint32_t index = 0; index < info.buffers.size(); index++) {
 		auto& buffer         = info.buffers[index];
-		buffer.constant_only = buffer.live && !inputs.not_constant[index] &&
+		buffer.constant_only = buffer.live && inputs.not_constant[index] == 0u &&
 		                       !buffer.written && !buffer.atomic && !buffer.formatted &&
 		                       buffer.indirect_root == BufferResource::NoIndirectBuffer &&
 		                       buffer.indirect_resources.empty() && !buffer.indirect_write_table;
@@ -1048,16 +1085,18 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	const auto uses_mapping = [](const auto& resource) {
 		return resource.indirect_root != UINT32_MAX;
 	};
-	info.uses_flattened_srt |= std::ranges::any_of(info.buffers, uses_mapping) ||
-	                           (!program.generic_graphics && std::ranges::any_of(info.images, [&](const ImageResource& image) {
-		                           return uses_mapping(image) && image.indirect_mapping_offset != RuntimeImageBank;
-	                           })) ||
-	                           std::ranges::any_of(info.images, &ImageResource::heap) ||
-	                           std::ranges::any_of(info.samplers, uses_mapping) ||
-	                           std::ranges::any_of(info.images, [](const ImageResource& image) {
-		                           return image.table_capacity != 0u;
-	                           });
-	info.uses_image_heap = std::ranges::any_of(info.images, &ImageResource::heap);
+	bool image_heap      = false;
+	bool image_flattened = false;
+	for (const auto& image: info.images) {
+		image_heap |= image.heap;
+		image_flattened |= image.heap || image.table_capacity != 0u ||
+		                   (!program.generic_graphics && uses_mapping(image) &&
+		                    image.indirect_mapping_offset != RuntimeImageBank);
+	}
+	info.uses_image_heap = image_heap;
+	info.uses_flattened_srt |= image_flattened ||
+	                           std::ranges::any_of(info.buffers, uses_mapping) ||
+	                           std::ranges::any_of(info.samplers, uses_mapping);
 	switch (program.stage) {
 		case ShaderType::Vertex:
 		case ShaderType::Local: CollectVertexInputs(input_info.vertex, info, inputs.components); break;
