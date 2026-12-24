@@ -1892,6 +1892,33 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	if (failures == 0) {
 		failures += Report(CheckUnreadMirrorLineExpiration(scheduler, buffers, first));
 	}
+	if (failures == 0) {
+		auto&      watch  = renderer.GetStrictWatch();
+		const auto rangeA = BlockAt(address, 4);
+		const auto rangeB = BlockAt(address, 8);
+		const auto vA     = watch.Watch(rangeA, StrictWatch::MinSize);
+		const auto vB     = watch.Watch(rangeB, StrictWatch::MinSize);
+		if (vA == 0 || vB == 0 || !watch.UnchangedSince(vA) || !watch.UnchangedSince(vB)) {
+			failures += Report("StrictWatch::UnchangedSince failed immediately after arming ranges");
+		} else {
+			watch.InvalidateMemory(rangeA + Page, Page);
+			std::vector<std::pair<uint64_t, uint64_t>> runsA;
+			std::vector<std::pair<uint64_t, uint64_t>> runsB;
+			if (watch.UnchangedSince(vA) || watch.UnchangedSince(vB)) {
+				failures += Report("StrictWatch::UnchangedSince stayed true after invalidation");
+			} else {
+				watch.Changed(rangeA, StrictWatch::MinSize, vA, runsA);
+				watch.Changed(rangeB, StrictWatch::MinSize, vB, runsB);
+				const auto vA2 = watch.Watch(rangeA, StrictWatch::MinSize);
+				if (runsA.size() != 1 || runsA[0] != std::pair<uint64_t, uint64_t> {Page, Page} ||
+				    !runsB.empty() || vA2 <= vA || !watch.UnchangedSince(vA2)) {
+					failures += Report("StrictWatch::Changed or re-armed UnchangedSince mismatch");
+				}
+			}
+		}
+		watch.UnmapMemory(rangeA, StrictWatch::MinSize);
+		watch.UnmapMemory(rangeB, StrictWatch::MinSize);
+	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
 	scheduler.WaitPriorityOperations(last);
