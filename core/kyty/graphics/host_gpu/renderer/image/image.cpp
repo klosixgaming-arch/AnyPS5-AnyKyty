@@ -132,11 +132,9 @@ static bool AttachmentKeepsShaderRead(vk::ImageLayout layout, vk::AccessFlags2 a
 	       (access ^ destination_access) == vk::AccessFlagBits2::eShaderRead;
 }
 
-Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
-                                   vk::AccessFlags2                     destination_access,
-                                   vk::PipelineStageFlags2              destination_stage,
-                                   std::optional<ImageSubresourceRange> range,
-                                   bool                                 from_color_clear) {
+size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
+                             vk::AccessFlags2 destination_access, vk::PipelineStageFlags2 destination_stage,
+                             std::optional<ImageSubresourceRange> range, bool from_color_clear) {
 	constexpr vk::AccessFlags2 WriteAccess =
 	    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
 	    vk::AccessFlagBits2::eColorAttachmentWrite |
@@ -185,7 +183,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		combined.access_mask |= previous.access_mask;
 		return true;
 	};
-	Barriers barriers;
+	const size_t start = out.size();
 	if (partial || has_subresource_states) {
 		if (!has_subresource_states) {
 			const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
@@ -193,7 +191,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 			    ((shared_read && state.access_mask && !(state.access_mask & ~ReaderAccess) &&
 			      (state.pl_stage & destination_stage) == destination_stage) ||
 			     state.access_mask == destination_access)) {
-				return {};
+				return 0;
 			}
 			subresource_states.resize(info.resources.levels * info.resources.layers, state);
 		}
@@ -234,16 +232,16 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 					barrier.subresourceRange.levelCount     = 1;
 					barrier.subresourceRange.baseArrayLayer = layer;
 					barrier.subresourceRange.layerCount     = 1;
-					if (!barriers.empty() &&
-					    barriers.back().subresourceRange.baseMipLevel == level &&
-					    barriers.back().subresourceRange.baseArrayLayer +
-					            barriers.back().subresourceRange.layerCount == layer &&
-					    barriers.back().oldLayout == barrier.oldLayout &&
-					    barriers.back().srcAccessMask == barrier.srcAccessMask &&
-					    barriers.back().srcStageMask == barrier.srcStageMask) {
-						barriers.back().subresourceRange.layerCount++;
+					if (out.size() > start &&
+					    out.back().subresourceRange.baseMipLevel == level &&
+					    out.back().subresourceRange.baseArrayLayer +
+					            out.back().subresourceRange.layerCount == layer &&
+					    out.back().oldLayout == barrier.oldLayout &&
+					    out.back().srcAccessMask == barrier.srcAccessMask &&
+					    out.back().srcStageMask == barrier.srcStageMask) {
+						out.back().subresourceRange.layerCount++;
 					} else {
-						barriers.push_back(barrier);
+						out.push_back(barrier);
 					}
 					subresource_state   = {destination_stage, destination_access, destination_layout};
 					subresource_changed = true;
@@ -265,21 +263,21 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 				subresource_changed = true;
 			}
 		}
-		if (barriers.empty() && !subresource_changed) {
-			return {};
+		if (out.size() == start && !subresource_changed) {
+			return 0;
 		}
 	} else {
 		const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
-		if (merge_readers(state)) return {};
+		if (merge_readers(state)) return 0;
 		if (state.layout == destination_layout && state.access_mask == destination_access &&
 		    !repeated_write) {
-			return {};
+			return 0;
 		}
 		if (AttachmentKeepsShaderRead(state.layout, state.access_mask, destination_layout,
 		                              destination_access)) {
 			state.access_mask |= destination_access;
 			state.pl_stage |= destination_stage;
-			return {};
+			return 0;
 		}
 
 		vk::ImageMemoryBarrier2 barrier {};
@@ -297,10 +295,11 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		barrier.subresourceRange.levelCount     = VK_REMAINING_MIP_LEVELS;
 		barrier.subresourceRange.baseArrayLayer = 0;
 		barrier.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
-		barriers.push_back(barrier);
+		out.push_back(barrier);
 	}
 
-	if (std::ranges::any_of(barriers, [&](const vk::ImageMemoryBarrier2& barrier) {
+	const auto added = std::span {out}.subspan(start);
+	if (std::ranges::any_of(added, [&](const vk::ImageMemoryBarrier2& barrier) {
 		    return barrier.oldLayout == ReadLayout() &&
 		           (m_graphics.unified_image_layouts_enabled
 		                ? static_cast<bool>(barrier.srcAccessMask & vk::AccessFlagBits2::eShaderRead)
@@ -308,13 +307,23 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	    })) {
 		LayoutChanged(true, true);
 	} else if (state.layout != destination_layout || state.access_mask != destination_access ||
-	           std::ranges::any_of(barriers, [](const vk::ImageMemoryBarrier2& barrier) {
+	           std::ranges::any_of(added, [](const vk::ImageMemoryBarrier2& barrier) {
 		           return barrier.oldLayout != barrier.newLayout ||
 		                  barrier.srcAccessMask != barrier.dstAccessMask;
 	           })) {
 		LayoutChanged(false);
 	}
 	state = combined;
+	return added.size();
+}
+
+Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
+                                   vk::AccessFlags2                     destination_access,
+                                   vk::PipelineStageFlags2              destination_stage,
+                                   std::optional<ImageSubresourceRange> range,
+                                   bool                                 from_color_clear) {
+	Barriers barriers;
+	(void)AppendBarriers(barriers, destination_layout, destination_access, destination_stage, range, from_color_clear);
 	return barriers;
 }
 

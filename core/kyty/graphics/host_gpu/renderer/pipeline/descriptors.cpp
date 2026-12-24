@@ -4162,13 +4162,19 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.tables_reused = false;
 	prepared.table_visits.clear();
 	prepared.table_moved_slots.clear();
-	std::optional<Common::FrameProfile::Scope> tables_stage(std::in_place, Common::FrameProfile::Stage::Tables);
+	const bool has_fixed_tables = std::ranges::any_of(
+	    program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
+		    return image.table_capacity != 0u && image.table_capacity != ShaderRecompiler::IR::RuntimeTableCapacity;
+	    });
+	const bool has_runtime_tables = program.bindings.UsesRuntimeTables();
+	std::optional<Common::FrameProfile::Scope> tables_stage;
+	if (has_fixed_tables || has_runtime_tables) {
+		tables_stage.emplace(Common::FrameProfile::Stage::Tables);
+	}
 	m_table_stats.bindings++;
 	const auto stamp = ++m_table_prepare_stamp;
 	TableBindingState* table_state = nullptr;
-	if (std::ranges::any_of(program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
-		    return image.table_capacity != 0u && image.table_capacity != ShaderRecompiler::IR::RuntimeTableCapacity;
-	    })) {
+	if (has_fixed_tables) {
 		const auto key = FixedTableKey(program, snapshot);
 		if (!m_table_states.contains(key)) {
 			(void)TrimTableBindings();
@@ -4195,10 +4201,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			table_state->elements.clear();
 		}
 	}
+	if (has_fixed_tables && !prepared.tables_reused) {
 	ForEachImageTable(program.info.images, [&](uint32_t root_index, auto ) {
-		if (prepared.tables_reused) {
-			return;
-		}
 		const auto& root  = program.info.images.at(root_index);
 		const auto& table = *snapshot.image_tables.at(root.table);
 		static constexpr ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
@@ -4284,12 +4288,13 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		}
 		values.insert(values.end(), padding, null_value);
 	});
+	}
 	prepared.runtime_table_images.clear();
 	prepared.runtime_table_sources.clear();
 	prepared.runtime_table_slots.clear();
 	prepared.runtime_state = nullptr;
 	m_runtime_table_ranges.clear();
-	if (program.bindings.UsesRuntimeTables()) {
+	if (has_runtime_tables) {
 		const auto total = LayoutRuntimeTableRanges(program, snapshot);
 		EXIT_IF(total > m_context.GetGraphics().runtime_table_limit);
 	}
@@ -5055,17 +5060,20 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	const auto stale = [&](const TextureBinding& binding) {
 		return TableTextureStale(binding, binding.TableImage().Get(texture_cache.m_slot_images));
 	};
-	std::vector<uint8_t> stale_tables(prepared.table_images.size());
-	const auto check_range = [&](size_t first, size_t last) {
-		for (size_t k = first; k < last; ++k) {
-			stale_tables[k] = stale(*prepared.table_images[k]);
+	m_rebind_stale_tables.clear();
+	if (!prepared.table_images.empty()) {
+		m_rebind_stale_tables.resize(prepared.table_images.size());
+		const auto check_range = [&](size_t first, size_t last) {
+			for (size_t k = first; k < last; ++k) {
+				m_rebind_stale_tables[k] = stale(*prepared.table_images[k]);
+			}
+		};
+		if (m_rebind_stale_tables.size() < 8192 || m_rebind_stale_tables.size() > UINT32_MAX) {
+			check_range(0, m_rebind_stale_tables.size());
+		} else {
+			GetExecHelpers().ParallelFor(static_cast<uint32_t>(m_rebind_stale_tables.size()), 1024,
+			                             [&](uint32_t first, uint32_t last) { check_range(first, last); });
 		}
-	};
-	if (stale_tables.size() < 8192 || stale_tables.size() > UINT32_MAX) {
-		check_range(0, stale_tables.size());
-	} else {
-		GetExecHelpers().ParallelFor(static_cast<uint32_t>(stale_tables.size()), 1024,
-		                            [&](uint32_t first, uint32_t last) { check_range(first, last); });
 	}
 	ShaderRecompiler::IR::ImageResource skipping;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
@@ -5152,7 +5160,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		element_changed(source.version);
 	};
 	for (size_t k = 0; k < prepared.table_images.size(); k++) {
-		rebind_table(*prepared.table_images[k], prepared.table_sources[k], stale_tables[k] != 0u);
+		rebind_table(*prepared.table_images[k], prepared.table_sources[k], m_rebind_stale_tables[k] != 0u);
 	}
 	EXIT_IF(prepared.runtime_table_sources.size() != prepared.runtime_table_images.size());
 	for (size_t k = 0; k < prepared.runtime_table_images.size(); k++) {
@@ -5649,24 +5657,14 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 	size_t image_cursor = 0;
 	vk::DescriptorBufferInfo address_buffer {};
 	vk::DescriptorBufferInfo                mip_stats_view;
-	struct TableRange {
-		TableBindingState* state;
-		BindingKind        kind;
-		uint32_t           binding;
-		uint32_t           base;
-		uint32_t           capacity;
-		uint32_t           first_slot;
-		bool               copied;
-		uint32_t           source_base;
-	};
 	const auto append_coalesced_writes = [&](std::span<const uint32_t>                sorted_slots,
-	                                         std::span<const TableRange>              ranges,
+	                                         std::span<const CommitTableRange>        ranges,
 	                                         std::span<const vk::DescriptorImageInfo> slot_infos,
 	                                         vk::DescriptorSet dst_set, bool use_source_base,
 	                                         std::vector<vk::WriteDescriptorSet>& out) {
 		for (size_t i = 0; i < sorted_slots.size();) {
 			const uint32_t start = sorted_slots[i];
-			const auto     table = std::ranges::find_if(ranges, [&](const TableRange& range) {
+			const auto     table = std::ranges::find_if(ranges, [&](const CommitTableRange& range) {
 				return start >= range.first_slot && start - range.first_slot < range.capacity;
 			});
 			EXIT_IF(table == ranges.end());
@@ -5687,8 +5685,9 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			i = end;
 		}
 	};
-	std::vector<TableRange> table_ranges;
-	bool                    has_stream_upload = false;
+	auto& table_ranges = m_commit_table_ranges;
+	table_ranges.clear();
+	bool has_stream_upload = false;
 
 	for (auto* prepared: bindings) {
 		const auto& program     = prepared->runtime->module->info;
@@ -5709,44 +5708,69 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			    shader_stages, vk::DependencyFlags {}, 0, nullptr, 1, &barrier, 0, nullptr);
 		}
 
-		struct Use {
-			vk::ImageLayout layout;
-			vk::AccessFlags2 access;
-			std::optional<ImageSubresourceRange> range;
-			bool operator==(const Use&) const = default;
-		};
-		Image::Barriers pending;
-		std::unordered_map<vk::Image, Use> uses;
+		auto& pending = m_commit_pending_barriers;
+		auto& scratch = m_commit_scratch_barriers;
+		auto& uses_inline = m_commit_image_uses;
+		auto& uses_map    = m_commit_image_uses_map;
+		pending.clear();
+		uses_inline.clear();
+		bool uses_hashed     = false;
 		bool counting_tables = false;
+		constexpr size_t InlineUseLimit = 32;
 		const auto flush_images = [&] {
 			if (!pending.empty()) {
 				vk::DependencyInfo dependency {};
 				dependency.setImageMemoryBarriers(pending);
 				vk_buffer.pipelineBarrier2(dependency);
 				pending.clear();
-				uses.clear();
+				uses_inline.clear();
+				if (uses_hashed) {
+					uses_map.clear();
+					uses_hashed = false;
+				}
 			}
 		};
 		const auto prepare_image = [&](Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
 		                               std::optional<ImageSubresourceRange> range) {
 			constexpr auto stages = vk::PipelineStageFlagBits2::eAllGraphics |
 			                        vk::PipelineStageFlagBits2::eComputeShader;
-			auto barriers = image.GetBarriers(layout, access, stages, range);
-			if (barriers.empty()) return;
-			m_runtime_stats.image_barriers += barriers.size();
-			m_runtime_stats.table_barriers += counting_tables ? barriers.size() : 0u;
-			const Use use {layout, access, range};
-			if (const auto found = uses.find(image.backing.image); found != uses.end()) {
-				if (found->second == use) return;
+			scratch.clear();
+			const size_t added = image.AppendBarriers(scratch, layout, access, stages, range);
+			if (added == 0) return;
+			m_runtime_stats.image_barriers += added;
+			m_runtime_stats.table_barriers += counting_tables ? added : 0u;
+			const CommitImageUse use {image.backing.image, layout, access, range};
+			if (!uses_hashed) {
+				for (const auto& existing: uses_inline) {
+					if (existing.image == use.image) {
+						if (existing.SameUse(use)) return;
+						flush_images();
+						break;
+					}
+				}
+			} else if (const auto found = uses_map.find(use.image); found != uses_map.end()) {
+				if (found->second.SameUse(use)) return;
 				flush_images();
 			}
 			if (pending.empty()) {
 				buffer.EndRendering();
-				pending = std::move(barriers);
-			} else {
-				pending.insert(pending.end(), barriers.begin(), barriers.end());
 			}
-			uses.emplace(image.backing.image, use);
+			pending.insert(pending.end(), scratch.begin(), scratch.end());
+			if (!uses_hashed) {
+				if (uses_inline.size() < InlineUseLimit) {
+					uses_inline.push_back(use);
+				} else {
+					uses_map.clear();
+					for (const auto& existing: uses_inline) {
+						uses_map.emplace(existing.image, existing);
+					}
+					uses_inline.clear();
+					uses_map.emplace(use.image, use);
+					uses_hashed = true;
+				}
+			} else {
+				uses_map.emplace(use.image, use);
+			}
 		};
 		const auto transit = [&](TextureBinding& binding) {
 			if (!binding.image_id) return;
@@ -5840,7 +5864,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				table_state->slot_log_floor = ++table_state->slot_version;
 			}
 		}
-		const std::span<const TableRange> stage_tables =
+		const std::span<const CommitTableRange> stage_tables =
 		    std::span {table_ranges}.subspan(stage_ranges);
 
 		std::array<size_t, ShaderRecompiler::IR::ImageBindingCount> image_starts {};
