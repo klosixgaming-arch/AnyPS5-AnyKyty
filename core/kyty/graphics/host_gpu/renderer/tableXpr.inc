@@ -2782,6 +2782,10 @@ void RenderExecutor::TableNoteNormalDraw(const DrawIndirectArgs& indirect, bool 
 }
 
 namespace {
+constexpr uint64_t TableConfidenceMax         = 32;
+constexpr uint64_t TableConfidenceThreshold   = 8;
+constexpr uint64_t TableConfidenceMissPenalty = 6;
+
 uint64_t TableLikelyTag(const HW::Shader& shaders) noexcept {
 	return ((shaders.GetVs().es_regs.data_addr * 0x9e3779b97f4a7c15ull) ^ (shaders.GetPs().ps_regs.data_addr * 0xc2b2ae3d27d4eb4full)) | 1ull;
 }
@@ -2792,7 +2796,7 @@ uint32_t RenderExecutor::TableHint(const HW::Shader& shaders) const noexcept {
 	const auto tag  = TableLikelyTag(shaders);
 	const auto slot = (tag >> 40u) & (m_table_drawn.size() - 1);
 	if (m_table_drawn[slot].load(std::memory_order_relaxed) != tag) return 0;
-	return m_table_mixed_until[slot].load(std::memory_order_relaxed) < m_context.FrameNumber() ? 1u : 3u;
+	return m_table_mixed_until[slot].load(std::memory_order_relaxed) >= TableConfidenceThreshold ? 1u : 3u;
 }
 
 bool RenderExecutor::TableLikely(const HW::Shader& shaders) const noexcept {
@@ -2800,7 +2804,7 @@ bool RenderExecutor::TableLikely(const HW::Shader& shaders) const noexcept {
 	const auto tag  = TableLikelyTag(shaders);
 	const auto slot = (tag >> 40u) & (m_table_drawn.size() - 1);
 	return m_table_drawn[slot].load(std::memory_order_relaxed) == tag &&
-	       m_table_mixed_until[slot].load(std::memory_order_relaxed) < m_context.FrameNumber();
+	       m_table_mixed_until[slot].load(std::memory_order_relaxed) >= TableConfidenceThreshold;
 }
 
 bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint32_t count, uint32_t stride,
@@ -2808,22 +2812,30 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
                                  const DrawIndexArgs* direct, bool clean, const ShaderIndirectOffsets& offsets,
                                  const uint32_t* run_offsets) {
 	bool drawn = false;
-	static constexpr uint64_t TableMixedFrames = 120;
 	struct DrawnHint {
 		std::atomic<uint64_t>& slot;
 		std::atomic<uint64_t>& mixed;
 		const uint64_t         tag;
-		const uint64_t         frame;
 		const bool&            drawn;
 		~DrawnHint() {
 			const bool was = slot.load(std::memory_order_relaxed) == tag;
-			if (was && !drawn) mixed.store(frame + TableMixedFrames, std::memory_order_relaxed);
-			if (!was && drawn) slot.store(tag, std::memory_order_relaxed);
+			if (was) {
+				const auto score = mixed.load(std::memory_order_relaxed);
+				if (drawn) {
+					if (score < TableConfidenceMax) mixed.store(score + 1u, std::memory_order_relaxed);
+				} else {
+					mixed.store(score > TableConfidenceMissPenalty ? score - TableConfidenceMissPenalty : 0u,
+					            std::memory_order_relaxed);
+				}
+			} else if (drawn) {
+				mixed.store(TableConfidenceThreshold, std::memory_order_relaxed);
+				slot.store(tag, std::memory_order_relaxed);
+			}
 		}
 	};
 	const auto      likely_tag  = TableLikelyTag(buffer.GetShaders());
 	const auto      likely_slot = (likely_tag >> 40u) & (m_table_drawn.size() - 1);
-	const DrawnHint hint {m_table_drawn[likely_slot], m_table_mixed_until[likely_slot], likely_tag, m_context.FrameNumber(), drawn};
+	const DrawnHint hint {m_table_drawn[likely_slot], m_table_mixed_until[likely_slot], likely_tag, drawn};
 	struct Timed {
 		const uint64_t started;
 		const bool&    drawn;
