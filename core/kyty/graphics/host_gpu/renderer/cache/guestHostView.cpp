@@ -1872,40 +1872,135 @@ void GuestHostView::WriteEntriesBatch(std::span<const Imported> batch) {
 		WriteEntries(batch[0], true);
 		return;
 	}
-	uint64_t run_chunk = UINT64_MAX;
-	uint64_t run_first = 0;
-	uint64_t run_end   = 0;
-	m_words.clear();
-	const auto flush = [&] {
-		if (m_words.empty()) return;
-		auto&      chunk  = Chunk(run_chunk);
-		const auto bytes  = m_words.size() * sizeof(uint64_t);
-		const auto source = m_staging.Copy(m_words.data(), bytes, sizeof(uint64_t));
-		chunk.CopyFrom(m_scheduler.Current(), m_staging, source, run_first * sizeof(uint64_t), bytes);
-		m_words.clear();
+	struct EntryRun {
+		uint64_t chunk_idx   = 0;
+		uint64_t first       = 0;
+		size_t   word_offset = 0;
+		uint64_t word_count  = 0;
 	};
+	const uint64_t max_batch_words =
+	    std::max<uint64_t>(1, m_staging.Size() / (4 * sizeof(uint64_t)));
+	std::vector<EntryRun> runs;
+	runs.reserve(batch.size());
+	m_words.clear();
+	uint64_t run_end = 0;
 	for (const auto& import: batch) {
 		const auto end = import.guest + import.bytes;
 		for (auto at = import.guest; at < end;) {
-			const auto offset     = at - m_base;
-			const auto chunk_idx  = offset >> ChunkBits;
-			const auto first      = (offset >> PageBits) & (EntriesPerChunk - 1);
-			const auto count      = std::min<uint64_t>(EntriesPerChunk - first, (end - at) >> PageBits);
-			if (chunk_idx != run_chunk || at != run_end) {
-				flush();
-				run_chunk = chunk_idx;
-				run_first = first;
-			}
+			const auto offset    = at - m_base;
+			const auto chunk_idx = offset >> ChunkBits;
+			const auto first     = (offset >> PageBits) & (EntriesPerChunk - 1);
+			const auto count     = std::min<uint64_t>(EntriesPerChunk - first, (end - at) >> PageBits);
+			(void)Chunk(chunk_idx);
 			const auto base_words = m_words.size();
 			m_words.resize(base_words + count);
 			for (uint64_t index = 0; index < count; index++) {
 				m_words[base_words + index] = import.address + (at - import.guest) + (index << PageBits);
 			}
+			if (!runs.empty() && runs.back().chunk_idx == chunk_idx && at == run_end &&
+			    runs.back().word_count + count <= max_batch_words) {
+				runs.back().word_count += count;
+			} else {
+				uint64_t done = 0;
+				while (done < count) {
+					const auto step = std::min<uint64_t>(count - done, max_batch_words);
+					runs.push_back({.chunk_idx   = chunk_idx,
+					                .first       = first + done,
+					                .word_offset = base_words + done,
+					                .word_count  = step});
+					done += step;
+				}
+			}
 			at += count << PageBits;
 			run_end = at;
 		}
 	}
-	flush();
+	if (runs.empty()) return;
+	if (runs.size() == 1) {
+		auto&      chunk  = Chunk(runs[0].chunk_idx);
+		const auto bytes  = runs[0].word_count * sizeof(uint64_t);
+		const auto source = m_staging.Copy(m_words.data() + runs[0].word_offset, bytes, sizeof(uint64_t));
+		chunk.CopyFrom(m_scheduler.Current(), m_staging, source, runs[0].first * sizeof(uint64_t), bytes);
+		m_words.clear();
+		return;
+	}
+	constexpr vk::AccessFlags all_access = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	std::vector<vk::BufferMemoryBarrier> before;
+	std::vector<vk::BufferMemoryBarrier> after;
+	std::vector<vk::BufferCopy>          copies;
+	for (size_t begin = 0; begin < runs.size();) {
+		size_t   end_run     = begin;
+		uint64_t batch_words = 0;
+		while (end_run < runs.size() && batch_words + runs[end_run].word_count <= max_batch_words) {
+			batch_words += runs[end_run].word_count;
+			++end_run;
+		}
+		const auto total_bytes = batch_words * sizeof(uint64_t);
+		const auto source =
+		    m_staging.Copy(m_words.data() + runs[begin].word_offset, total_bytes, sizeof(uint64_t));
+		auto& command = m_scheduler.Current();
+		command.EndRendering();
+		before.clear();
+		after.clear();
+		before.reserve(1 + (end_run - begin));
+		after.reserve(1 + (end_run - begin));
+		before.push_back({.srcAccessMask       = vk::AccessFlagBits::eMemoryWrite,
+		                  .dstAccessMask       = vk::AccessFlagBits::eTransferRead,
+		                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		                  .buffer              = m_staging.Handle(),
+		                  .offset              = source,
+		                  .size                = total_bytes});
+		after.push_back({.srcAccessMask       = vk::AccessFlagBits::eTransferRead,
+		                 .dstAccessMask       = all_access,
+		                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		                 .buffer              = m_staging.Handle(),
+		                 .offset              = source,
+		                 .size                = total_bytes});
+		for (size_t i = begin; i < end_run; ++i) {
+			auto&      chunk      = Chunk(runs[i].chunk_idx);
+			const auto dst_offset = runs[i].first * sizeof(uint64_t);
+			const auto copy_bytes = runs[i].word_count * sizeof(uint64_t);
+			before.push_back({.srcAccessMask       = all_access,
+			                  .dstAccessMask       = vk::AccessFlagBits::eTransferWrite,
+			                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			                  .buffer              = chunk.Handle(),
+			                  .offset              = dst_offset,
+			                  .size                = copy_bytes});
+			after.push_back({.srcAccessMask       = vk::AccessFlagBits::eTransferWrite,
+			                 .dstAccessMask       = all_access,
+			                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			                 .buffer              = chunk.Handle(),
+			                 .offset              = dst_offset,
+			                 .size                = copy_bytes});
+		}
+		const auto native = command.Handle();
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
+		                       vk::DependencyFlagBits::eByRegion, 0, nullptr,
+		                       static_cast<uint32_t>(before.size()), before.data(), 0, nullptr);
+		uint64_t src_cursor = source;
+		for (size_t i = begin; i < end_run;) {
+			const auto chunk_idx = runs[i].chunk_idx;
+			auto&      chunk     = Chunk(chunk_idx);
+			copies.clear();
+			while (i < end_run && runs[i].chunk_idx == chunk_idx) {
+				const auto copy_bytes = runs[i].word_count * sizeof(uint64_t);
+				copies.push_back({src_cursor, runs[i].first * sizeof(uint64_t), copy_bytes});
+				src_cursor += copy_bytes;
+				++i;
+			}
+			native.copyBuffer(m_staging.Handle(), chunk.Handle(), static_cast<uint32_t>(copies.size()),
+			                  copies.data());
+		}
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::DependencyFlagBits::eByRegion, 0, nullptr,
+		                       static_cast<uint32_t>(after.size()), after.data(), 0, nullptr);
+		begin = end_run;
+	}
+	m_words.clear();
 }
 
 void GuestHostView::Publish() {
