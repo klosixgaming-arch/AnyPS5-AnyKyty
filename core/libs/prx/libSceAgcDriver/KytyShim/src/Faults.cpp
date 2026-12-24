@@ -154,19 +154,22 @@ bool StepAddressOnlyRead(FaultContext& context, std::uint64_t address) {
     });
 }
 
-bool TryReplayWriteOnBacking(FaultContext& context, std::uint64_t address) {
-    namespace Memory = Libs::LibKernel::Memory;
-    if (!ReplayReady() || Libs::Graphics::GuestGpu::IsCommandProcessorThread()) return false;
-    const auto replayable = [](std::uint64_t ea, std::uint64_t size) { return Memory::ReplayableGpuWrite(ea, size); };
-    const auto backing    = [](std::uint64_t ea, std::uint64_t size) { return Memory::FindBackingPointer(ea, size); };
-    return FaultReplay::StartStore(context, address, replayable, backing);
-}
-
 void PublishReplayedWrite(const FaultReplay::StoreRange& stored) {
     if (stored.size == 0) return;
     const int saved_errno = errno;
     Libs::LibKernel::Memory::PublishReplayedGpuWrite(stored.begin, stored.size);
     errno = saved_errno;
+}
+
+bool TryReplayWriteOnBacking(FaultContext& context, std::uint64_t address) {
+    namespace Memory = Libs::LibKernel::Memory;
+    if (!ReplayReady() || Libs::Graphics::GuestGpu::IsCommandProcessorThread()) return false;
+    const auto replayable = [](std::uint64_t ea, std::uint64_t size) { return Memory::ReplayableGpuWrite(ea, size); };
+    const auto backing    = [](std::uint64_t ea, std::uint64_t size) { return Memory::FindBackingPointer(ea, size); };
+    FaultReplay::StoreRange emulated;
+    if (!FaultReplay::StartStore(context, address, replayable, backing, &emulated)) return false;
+    PublishReplayedWrite(emulated);
+    return true;
 }
 
 bool ReplayAfterReadbackEnabled() {
