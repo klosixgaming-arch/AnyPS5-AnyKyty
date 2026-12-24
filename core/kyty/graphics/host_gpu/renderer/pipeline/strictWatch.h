@@ -23,6 +23,9 @@ public:
 	static constexpr uint64_t MinSize = 256 * 1024;
 
 	[[nodiscard]] uint64_t Watch(uint64_t address, uint64_t size);
+	[[nodiscard]] bool UnchangedSince(uint64_t version) const noexcept {
+		return version != 0 && m_last_invalidation_version.load(std::memory_order_acquire) < version;
+	}
 	void Changed(uint64_t address, uint64_t size, uint64_t version,
 	             std::vector<std::pair<uint64_t, uint64_t>>& runs);
 	void InvalidateMemory(uint64_t address, uint64_t size) {
@@ -53,6 +56,7 @@ private:
 	std::vector<std::unique_ptr<Range>> m_ranges;
 	uint64_t                            m_version = 0;
 	uint64_t                            m_uses    = 0;
+	std::atomic<uint64_t>               m_last_invalidation_version {0};
 	std::atomic<uint64_t> m_begin {UINT64_MAX};
 	std::atomic<uint64_t> m_end {0};
 };
