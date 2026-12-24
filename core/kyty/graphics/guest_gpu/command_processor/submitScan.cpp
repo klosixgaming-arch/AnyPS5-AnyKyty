@@ -7,24 +7,72 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
-#include <vector>
+#include <memory>
 
 namespace Libs::Graphics {
 
 namespace {
 
-constexpr uint32_t MaxDepth = 4;
-constexpr uint64_t BudgetDw = uint64_t {1} << 22u;
+constexpr uint32_t MaxDepth        = 4;
+constexpr uint64_t BudgetDw        = uint64_t {1} << 22u;
+constexpr size_t   MaxKeepDwords   = 262144;
+
+struct RawDwordBuffer {
+	std::unique_ptr<uint32_t[]> data;
+	size_t                      capacity = 0;
+
+	uint32_t* Ensure(size_t count) {
+		if (count > capacity) {
+			const size_t new_cap = std::max(count, std::max<size_t>(256, capacity * 2));
+			data.reset(new uint32_t[new_cap]);
+			capacity = new_cap;
+		}
+		return data.get();
+	}
+
+	void Trim(size_t max_keep) {
+		if (capacity > max_keep) {
+			data.reset();
+			capacity = 0;
+		}
+	}
+};
+
+struct ScanScratch {
+	std::array<RawDwordBuffer, MaxDepth + 1> chained;
+	std::array<RawDwordBuffer, MaxDepth + 1> indirect;
+	bool                                     in_use = false;
+
+	void Trim(size_t max_keep) {
+		for (auto& buffer: chained) buffer.Trim(max_keep);
+		for (auto& buffer: indirect) buffer.Trim(max_keep);
+	}
+};
+
+struct ScanScratchGuard {
+	ScanScratch* scratch = nullptr;
+	bool         pooled  = false;
+
+	~ScanScratchGuard() {
+		if (pooled && scratch != nullptr) {
+			scratch->Trim(MaxKeepDwords);
+			scratch->in_use = false;
+		}
+	}
+};
 
 class Scan {
 public:
-	Scan(CommandProcessor& shadow, const RenderContext& renderer, SubmitScanSink& sink)
-	    : m_shadow(shadow), m_renderer(renderer), m_sink(sink) {}
+	Scan(CommandProcessor& shadow, const RenderContext& renderer, SubmitScanSink& sink,
+	     ScanScratch& scratch)
+	    : m_shadow(shadow), m_renderer(renderer), m_sink(sink), m_scratch(scratch) {}
 
 	void Walk(std::span<const uint32_t> commands, uint32_t depth) {
-		std::vector<uint32_t> chained;
-		bool copied = depth != 0;
+		auto& chained = m_scratch.chained[depth];
+		bool  copied  = depth != 0;
 		for (size_t position = 0; position < commands.size() && Running();) {
 			const uint32_t header = commands[position];
 			if (header == 0x80000000u || Pm4::PacketSizeDw(header) == 1u) {
@@ -58,7 +106,7 @@ public:
 				continue;
 			}
 			if (opcode != Pm4::IT_INDIRECT_BUFFER) {
-				Packet(header, body);
+				Packet(header, opcode, body);
 				continue;
 			}
 			if (body.size() == 13) {
@@ -93,11 +141,10 @@ private:
 	[[nodiscard]] bool Running() const { return m_result.end == SubmitScanEnd::Complete; }
 
 	void WalkIndirect(std::span<const uint32_t> body, uint32_t depth) {
-		std::vector<uint32_t> words;
-		Walk(Buffer(body, words), depth);
+		Walk(Buffer(body, m_scratch.indirect[depth]), depth);
 	}
 
-	[[nodiscard]] std::span<const uint32_t> Buffer(std::span<const uint32_t> body, std::vector<uint32_t>& words) {
+	[[nodiscard]] std::span<const uint32_t> Buffer(std::span<const uint32_t> body, RawDwordBuffer& words) {
 		const uint64_t address = (body[0] & ~0x3u) | (static_cast<uint64_t>(body[1]) << 32u);
 		const uint32_t dwords  = body[2] & 0xfffffu;
 		if (address == 0 || dwords == 0) return {};
@@ -114,12 +161,12 @@ private:
 			Stop(SubmitScanEnd::Unreadable);
 			return {};
 		}
-		words.resize(dwords);
-		if (!LibKernel::Memory::TryReadBacking(address, words.data(), bytes) || !cpu_visible()) {
+		uint32_t* dst = words.Ensure(dwords);
+		if (!LibKernel::Memory::TryReadBacking(address, dst, bytes) || !cpu_visible()) {
 			Stop(SubmitScanEnd::Unreadable);
 			return {};
 		}
-		return words;
+		return {dst, dwords};
 	}
 
 	[[nodiscard]] bool IndirectRegistersReadable(std::span<const uint32_t> body) const {
@@ -134,8 +181,7 @@ private:
 		(void)handler(m_shadow, header & ~1u, body.data(), size, size);
 	}
 
-	void Packet(uint32_t header, std::span<const uint32_t> body) {
-		const uint32_t opcode = (header >> 8u) & 0xffu;
+	void Packet(uint32_t header, uint32_t opcode, std::span<const uint32_t> body) {
 		if (body.empty()) return;
 		switch (opcode) {
 			case Pm4::IT_SET_CONTEXT_REG:
@@ -227,6 +273,7 @@ private:
 	CommandProcessor&    m_shadow;
 	const RenderContext& m_renderer;
 	SubmitScanSink&      m_sink;
+	ScanScratch&         m_scratch;
 	SubmitScanResult     m_result;
 	uint64_t             m_budget = BudgetDw;
 };
@@ -235,7 +282,15 @@ private:
 
 SubmitScanResult ScanSubmission(std::span<const uint32_t> commands, CommandProcessor& shadow,
                                 const RenderContext& renderer, SubmitScanSink& sink) {
-	Scan scan(shadow, renderer, sink);
+	static thread_local ScanScratch tls_scratch;
+	ScanScratch                     fallback;
+	const bool                      pooled = !tls_scratch.in_use;
+	if (pooled) {
+		tls_scratch.in_use = true;
+	}
+	ScanScratch&     scratch = pooled ? tls_scratch : fallback;
+	ScanScratchGuard guard {&scratch, pooled};
+	Scan             scan(shadow, renderer, sink, scratch);
 	if (!Common::Fallback::Run("submission scan stopped: the shadow command processor refused a packet",
 	                           "ScanSubmission", 0, 0, true, [&] { scan.Walk(commands, 0); })) {
 		scan.Stop(SubmitScanEnd::Error);
