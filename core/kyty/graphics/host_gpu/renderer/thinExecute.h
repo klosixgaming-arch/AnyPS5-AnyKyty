@@ -314,17 +314,31 @@ public:
 	static constexpr size_t   MaxEntries     = 1u << 16u;
 	static constexpr uint64_t RelearnFrames  = 64;
 
+	DispatchTable()                                = default;
+	DispatchTable(const DispatchTable&)            = delete;
+	DispatchTable& operator=(const DispatchTable&) = delete;
+	DispatchTable(DispatchTable&&)                 = delete;
+	DispatchTable& operator=(DispatchTable&&)      = delete;
+
 	[[nodiscard]] const DispatchEntry* Find(const DispatchKey& key, uint64_t frame) const;
 	void                               Learn(const DispatchKey& key, const DispatchEntry& entry);
-	void                               Clear() { m_entries.clear(); }
+	void                               Clear() {
+		m_mru_key   = nullptr;
+		m_mru_entry = nullptr;
+		m_entries.clear();
+	}
 	template <typename Predicate>
 	void                               EraseIf(Predicate&& predicate) {
+		m_mru_key   = nullptr;
+		m_mru_entry = nullptr;
 		std::erase_if(m_entries, predicate);
 	}
 	[[nodiscard]] size_t               Size() const { return m_entries.size(); }
 
 private:
 	std::unordered_map<DispatchKey, DispatchEntry, DispatchKeyHash> m_entries;
+	mutable const DispatchKey*                                      m_mru_key   = nullptr;
+	mutable const DispatchEntry*                                    m_mru_entry = nullptr;
 };
 
 struct Counters {

@@ -454,14 +454,26 @@ bool MakeBoundDrawStagePush(const ShaderRecompiler::IR::CompiledShaderInfo& prog
 }
 
 const DispatchEntry* DispatchTable::Find(const DispatchKey& key, uint64_t frame) const {
+	if (m_mru_key != nullptr && *m_mru_key == key) {
+		if (frame < m_mru_entry->learned || frame - m_mru_entry->learned >= RelearnFrames) {
+			m_mru_key   = nullptr;
+			m_mru_entry = nullptr;
+			return nullptr;
+		}
+		return m_mru_entry;
+	}
 	const auto found = m_entries.find(key);
 	if (found == m_entries.end() || frame < found->second.learned || frame - found->second.learned >= RelearnFrames) {
 		return nullptr;
 	}
+	m_mru_key   = &found->first;
+	m_mru_entry = &found->second;
 	return &found->second;
 }
 
 void DispatchTable::Learn(const DispatchKey& key, const DispatchEntry& entry) {
+	m_mru_key   = nullptr;
+	m_mru_entry = nullptr;
 	if (m_entries.size() >= MaxEntries && !m_entries.contains(key)) {
 		m_entries.clear();
 	}

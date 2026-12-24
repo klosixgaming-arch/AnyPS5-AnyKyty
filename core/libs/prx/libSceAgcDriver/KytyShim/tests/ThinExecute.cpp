@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -439,6 +440,8 @@ void PushPacking() {
 }
 
 void Table() {
+	static_assert(!std::is_copy_constructible_v<Thin::DispatchTable> &&
+	              !std::is_move_constructible_v<Thin::DispatchTable>);
 	Thin::DispatchTable table;
 	const auto          key = Thin::MakeDispatchKey(Registers(), 1, 0x41, false, Thin::OperationKind::Direct);
 	Check(table.Find(key, 10) == nullptr, "an unknown key is not served");
@@ -448,13 +451,33 @@ void Table() {
 	table.Learn(key, entry);
 	const auto* found = table.Find(key, 10);
 	Check(found != nullptr && found->plan.shader_hash == 0x1234, "a learned key is found");
-	Check(table.Find(key, 10 + Thin::DispatchTable::RelearnFrames - 1) != nullptr, "a recent entry is kept");
+	Check(table.Find(key, 11) == found, "repeated lookup hits the MRU entry");
+	Check(table.Find(key, 10 + Thin::DispatchTable::RelearnFrames - 1) == found, "a recent entry is kept");
 	Check(table.Find(key, 10 + Thin::DispatchTable::RelearnFrames) == nullptr, "an old entry is learned again");
+	Check(table.Find(key, 10) == found, "valid lookup repopulates MRU");
 	Check(table.Find(key, 9) == nullptr, "a frame counter that went back learns again");
 	entry.refusals = Thin::Bit(Refusal::CpuImages);
 	table.Learn(key, entry);
 	found = table.Find(key, 11);
 	Check(found != nullptr && found->refusals == Thin::Bit(Refusal::CpuImages), "learning again replaces the entry");
+	auto regs_b      = Registers();
+	regs_b.data_addr = 0x2000;
+	const auto key_b = Thin::MakeDispatchKey(regs_b, 1, 0x41, false, Thin::OperationKind::Direct);
+	Thin::DispatchEntry entry_b;
+	entry_b.learned          = 11;
+	entry_b.plan.shader_hash = 0x5678;
+	table.Learn(key_b, entry_b);
+	const auto* found_a = table.Find(key, 12);
+	const auto* found_b = table.Find(key_b, 12);
+	Check(found_a != nullptr && found_a->plan.shader_hash == 0x1234 &&
+	          found_b != nullptr && found_b->plan.shader_hash == 0x5678,
+	      "alternating lookups switch MRU cleanly");
+	Check(table.Find(key, 12) == found_a, "switching back resolves first key");
+	table.EraseIf([&](const auto& item) { return item.first == key; });
+	Check(table.Find(key, 12) == nullptr, "EraseIf invalidates MRU entry");
+	Check(table.Find(key_b, 12) == found_b, "surviving entry remains reachable after EraseIf");
+	table.Clear();
+	Check(table.Find(key_b, 12) == nullptr, "Clear invalidates MRU entry");
 	for (uint64_t i = 0; i < Thin::DispatchTable::MaxEntries; ++i) {
 		auto regs      = Registers();
 		regs.data_addr = 0x1000 + i * 0x100;
