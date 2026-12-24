@@ -243,6 +243,69 @@ void TestConstantTessellationIndices() {
 	      "varying tessellation record offset lost runtime OpUMod");
 }
 
+size_t CountSubstring(const std::string& haystack, const char* needle) {
+	size_t count = 0;
+	size_t pos   = 0;
+	const auto len = std::strlen(needle);
+	while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+		++count;
+		pos += len;
+	}
+	return count;
+}
+
+void TestSharedBarycentricInterpolation() {
+	for (const bool at_sample: {false, true}) {
+		IR::Program program;
+		program.stage     = ShaderType::Pixel;
+		program.wave_size = 64u;
+		program.block_storage.push_back(std::make_unique<IR::Block>());
+		auto& block       = *program.block_storage.back();
+		program.blocks.push_back(&block);
+		block.terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+
+		const auto kind = at_sample ? IR::StageInputKind::BaryCoordSmoothSample
+		                            : IR::StageInputKind::BaryCoordSmoothCentroid;
+		auto& i_val = block.AppendNewInst(
+		    IR::ValueOpcode::GetBuiltin,
+		    {IR::Value(static_cast<uint32_t>(kind)), IR::Value(0u)});
+		auto& j_val = block.AppendNewInst(
+		    IR::ValueOpcode::GetBuiltin,
+		    {IR::Value(static_cast<uint32_t>(kind)), IR::Value(1u)});
+		auto& out = block.AppendNewInst(
+		    IR::ValueOpcode::CompositeConstructU32x4,
+		    {IR::Value(&i_val), IR::Value(&j_val), IR::Value(0u), IR::Value(0x3f800000u)});
+		program.export_info.push_back({IR::ExportTargetKind::Mrt, 0u, 0xfu, false, false});
+		block.AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out), IR::Value(true)},
+		                    std::bit_cast<uint64_t>(IR::ExportFlags {.index = 0u}));
+
+		ShaderPixelInputInfo pixel {};
+		pixel.wave_size             = 64u;
+		pixel.target_shader_mask    = 0xfu;
+		pixel.target_output_mode[0] = 9u;
+		pixel.target_export_mapping.fill(Prospero::ColorComponentMapping {});
+
+		program.srt_plan_complete          = true;
+		program.resource_tracking_complete = true;
+		IR::CollectShaderInfo(program, {.pixel = &pixel});
+		const Recompiler::Spirv::Profile profile {};
+		const auto spirv = Recompiler::Spirv::EmitProgram(program, {.pixel = &pixel},
+		                                                  IR::PushData::PixelStart, profile);
+		std::string text;
+		ValidateAndDisassemble(spirv, at_sample ? "SharedSampleBary" : "SharedCentroidBary", text);
+		const char* op = at_sample ? "InterpolateAtSample"
+		                           : "InterpolateAtCentroid";
+		const auto cnt = CountSubstring(text, op);
+		if (cnt != 1u) {
+			std::fprintf(stderr, "SharedBary(%d) count=%zu disasm:\n%s\n", at_sample ? 1 : 0, cnt, text.c_str());
+		}
+		Check(cnt == 1u,
+		      std::string("expected exactly 1 ") + op + " in pixel block");
+		Check(text.find("OpCompositeExtract") != std::string::npos,
+		      "expected OpCompositeExtract for shared barycentrics");
+	}
+}
+
 }
 
 int main() {
@@ -250,6 +313,7 @@ int main() {
 	TestMeshPositionInvariant();
 	TestPerVertexInterpolationUsesVertexDeltas();
 	TestConstantTessellationIndices();
+	TestSharedBarycentricInterpolation();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
 		return 1;
