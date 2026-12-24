@@ -682,6 +682,8 @@ public:
 		uint32_t                created_at            = 0;
 		bool                    native_bindings       = false;
 		bool                    linked_dispatch_noted = false;
+		bool                    reused_after_evict    = false;
+		bool                    disk_checked          = false;
 		ManifestFloatModes      float_modes {};
 		uint64_t                float_modes_generation = 0;
 	};
@@ -988,9 +990,105 @@ private:
 	bool CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                             const std::array<const ShaderModule*, 4>& stages);
 	CacheMap<uint64_t, Pipeline>                                     m_compute_pipelines;
+#if defined(ANYPS5_KYTY)
+	std::unordered_map<uint64_t, const ShaderModule*>                m_compute_modules;
+#endif
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts KYTY_GUARDED_BY(m_program_lock);
+	static constexpr size_t GraphicsMruSize = 8;
+	static constexpr size_t ComputeMruSize  = 8;
+	struct GraphicsMruEntry {
+		const GraphicsPipelineKey* key      = nullptr;
+		Pipeline*                  pipeline = nullptr;
+	};
+	std::array<uint64_t, GraphicsMruSize>         m_graphics_mru_tags {};
+	std::array<GraphicsMruEntry, GraphicsMruSize> m_graphics_mru {};
+	std::array<uint64_t, ComputeMruSize>          m_compute_mru_ids {};
+	std::array<Pipeline*, ComputeMruSize>         m_compute_mru_pipelines {};
 	GraphicsPipelineKey m_last_graphics_key {};
 	Pipeline*           m_last_graphics_pipeline = nullptr;
+
+	[[nodiscard]] static uint64_t GraphicsMruTag(const GraphicsPipelineKey& key) noexcept {
+		return key.stage_ids[0] ^ (key.stage_ids[3] * 0x9e3779b97f4a7c15ull) ^ (key.stage_ids[1] << 1u) ^
+		       (key.stage_ids[2] << 2u);
+	}
+	[[nodiscard]] Pipeline* FindGraphicsMru(const GraphicsPipelineKey& key) noexcept {
+		const uint64_t tag = GraphicsMruTag(key);
+		for (size_t i = 0; i < GraphicsMruSize; ++i) {
+			if (m_graphics_mru_tags[i] == tag && m_graphics_mru[i].pipeline != nullptr &&
+			    *m_graphics_mru[i].key == key) {
+				auto* hit = m_graphics_mru[i].pipeline;
+				if (i != 0) {
+					const auto hit_entry = m_graphics_mru[i];
+					for (size_t j = i; j > 0; --j) {
+						m_graphics_mru_tags[j] = m_graphics_mru_tags[j - 1];
+						m_graphics_mru[j]      = m_graphics_mru[j - 1];
+					}
+					m_graphics_mru_tags[0] = tag;
+					m_graphics_mru[0]      = hit_entry;
+				}
+				return hit;
+			}
+		}
+		return nullptr;
+	}
+	void RememberGraphicsMru(const GraphicsPipelineKey* key, Pipeline* pipeline) noexcept {
+		const uint64_t tag = GraphicsMruTag(*key);
+		size_t         pos = GraphicsMruSize - 1;
+		for (size_t i = 0; i < GraphicsMruSize; ++i) {
+			if (m_graphics_mru[i].pipeline == pipeline || m_graphics_mru[i].pipeline == nullptr) {
+				pos = i;
+				break;
+			}
+		}
+		for (size_t j = pos; j > 0; --j) {
+			m_graphics_mru_tags[j] = m_graphics_mru_tags[j - 1];
+			m_graphics_mru[j]      = m_graphics_mru[j - 1];
+		}
+		m_graphics_mru_tags[0] = tag;
+		m_graphics_mru[0]      = {key, pipeline};
+	}
+	void ClearGraphicsMru() noexcept {
+		m_last_graphics_key      = {};
+		m_last_graphics_pipeline = nullptr;
+		m_graphics_mru_tags.fill(0);
+		m_graphics_mru.fill({});
+	}
+	[[nodiscard]] Pipeline* FindComputeMru(uint64_t id) noexcept {
+		for (size_t i = 0; i < ComputeMruSize; ++i) {
+			if (m_compute_mru_pipelines[i] != nullptr && m_compute_mru_ids[i] == id) {
+				auto* hit = m_compute_mru_pipelines[i];
+				if (i != 0) {
+					for (size_t j = i; j > 0; --j) {
+						m_compute_mru_ids[j]       = m_compute_mru_ids[j - 1];
+						m_compute_mru_pipelines[j] = m_compute_mru_pipelines[j - 1];
+					}
+					m_compute_mru_ids[0]       = id;
+					m_compute_mru_pipelines[0] = hit;
+				}
+				return hit;
+			}
+		}
+		return nullptr;
+	}
+	void RememberComputeMru(uint64_t id, Pipeline* pipeline) noexcept {
+		size_t pos = ComputeMruSize - 1;
+		for (size_t i = 0; i < ComputeMruSize; ++i) {
+			if (m_compute_mru_pipelines[i] == pipeline || m_compute_mru_pipelines[i] == nullptr) {
+				pos = i;
+				break;
+			}
+		}
+		for (size_t j = pos; j > 0; --j) {
+			m_compute_mru_ids[j]       = m_compute_mru_ids[j - 1];
+			m_compute_mru_pipelines[j] = m_compute_mru_pipelines[j - 1];
+		}
+		m_compute_mru_ids[0]       = id;
+		m_compute_mru_pipelines[0] = pipeline;
+	}
+	void ClearComputeMru() noexcept {
+		m_compute_mru_ids.fill(0);
+		m_compute_mru_pipelines.fill(nullptr);
+	}
 	ProgramSpinLock m_program_lock;
 
 	struct CompileJob;
