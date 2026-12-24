@@ -4,8 +4,10 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
-#include <map>
+#include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -14,6 +16,23 @@ namespace Libs::Graphics {
 namespace {
 
 std::atomic<FrameGpuTimer*> g_active {nullptr};
+
+struct TopKey {
+	uint64_t shader = 0;
+	uint8_t  op     = 0;
+
+	bool operator==(const TopKey&) const = default;
+};
+
+struct TopKeyHash {
+	size_t operator()(const TopKey& key) const noexcept {
+		uint64_t x = key.shader ^ (static_cast<uint64_t>(key.op) * 0x9e3779b97f4a7c15ull);
+		x ^= x >> 33u;
+		x *= 0xff51afd7ed558ccdull;
+		x ^= x >> 33u;
+		return static_cast<size_t>(x);
+	}
+};
 
 void SetGpuOps(bool on) {
 	Common::FrameProfile::Detail::g_gpu_ops.store(on, std::memory_order_release);
@@ -64,12 +83,17 @@ void FrameGpuTimer::Stop() {
 }
 
 bool FrameGpuTimer::Write(const CommandRecorder& command, GpuOp op, uint64_t shader) {
+	static_assert(std::has_single_bit(BlockQueries) && std::has_single_bit(BlocksPerPool));
+	constexpr uint32_t BlockQueriesShift  = std::countr_zero(BlockQueries);
+	constexpr uint32_t BlockQueriesMask   = BlockQueries - 1u;
+	constexpr uint32_t BlocksPerPoolShift = std::countr_zero(BlocksPerPool);
+	constexpr uint32_t BlocksPerPoolMask  = BlocksPerPool - 1u;
 	auto& record = m_records[static_cast<uint32_t>(m_active)];
 	if (record.full) {
 		record.lost++;
 		return false;
 	}
-	if (record.count == record.blocks.size() * BlockQueries) {
+	if (record.count == (record.blocks.size() << BlockQueriesShift)) {
 		std::scoped_lock lock(m_mutex);
 		if (m_free_blocks.empty() && m_pools.size() < MaxPools) {
 			vk::QueryPoolCreateInfo info {.queryType = vk::QueryType::eTimestamp, .queryCount = PoolQueries};
@@ -78,7 +102,7 @@ bool FrameGpuTimer::Write(const CommandRecorder& command, GpuOp op, uint64_t sha
 				m_device.resetQueryPool(pool, 0, PoolQueries);
 				const auto index = static_cast<uint32_t>(m_pools.size());
 				m_pools.push_back(pool);
-				for (uint32_t block = BlocksPerPool; block-- > 0;) m_free_blocks.push_back(index * BlocksPerPool + block);
+				for (uint32_t block = BlocksPerPool; block-- > 0;) m_free_blocks.push_back((index << BlocksPerPoolShift) + block);
 			}
 		}
 		if (m_free_blocks.empty()) {
@@ -90,9 +114,9 @@ bool FrameGpuTimer::Write(const CommandRecorder& command, GpuOp op, uint64_t sha
 		m_free_blocks.pop_back();
 		record.blocks.push_back(block);
 	}
-	const auto block = record.blocks[record.count / BlockQueries];
-	const auto pool  = m_pools[block / BlocksPerPool];
-	const auto query = (block % BlocksPerPool) * BlockQueries + record.count % BlockQueries;
+	const auto block = record.blocks[record.count >> BlockQueriesShift];
+	const auto pool  = m_pools[block >> BlocksPerPoolShift];
+	const auto query = ((block & BlocksPerPoolMask) << BlockQueriesShift) + (record.count & BlockQueriesMask);
 	record.metas.push_back({shader, static_cast<uint32_t>(record.notes.size()), op});
 	record.last_tick = m_master.CurrentTick();
 	record.count++;
@@ -191,16 +215,20 @@ bool FrameGpuTimer::HasCompleted(const Record& record) {
 }
 
 bool FrameGpuTimer::Fetch(Record& record) {
+	static_assert(std::has_single_bit(BlockQueries) && std::has_single_bit(BlocksPerPool));
+	constexpr uint32_t BlockQueriesShift  = std::countr_zero(BlockQueries);
+	constexpr uint32_t BlocksPerPoolShift = std::countr_zero(BlocksPerPool);
+	constexpr uint32_t BlocksPerPoolMask  = BlocksPerPool - 1u;
 	m_results.assign(size_t {record.count} * 2u, 0);
 	std::scoped_lock lock(m_mutex);
 	for (uint32_t index = 0; index < record.blocks.size(); ++index) {
-		const auto first = index * BlockQueries;
+		const auto first = index << BlockQueriesShift;
 		if (first >= record.count) break;
 		const auto count  = std::min(BlockQueries, record.count - first);
 		const auto block  = record.blocks[index];
 		auto*      out    = m_results.data() + size_t {first} * 2u;
 		const auto result = m_device.getQueryPoolResults(
-		    m_pools[block / BlocksPerPool], (block % BlocksPerPool) * BlockQueries, count, sizeof(uint64_t) * 2u * count, out,
+		    m_pools[block >> BlocksPerPoolShift], (block & BlocksPerPoolMask) << BlockQueriesShift, count, sizeof(uint64_t) * 2u * count, out,
 		    sizeof(uint64_t) * 2u, vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
 		if (result != vk::Result::eSuccess && result != vk::Result::eNotReady) return false;
 		for (uint32_t query = 0; query < count; ++query) {
@@ -211,10 +239,14 @@ bool FrameGpuTimer::Fetch(Record& record) {
 }
 
 void FrameGpuTimer::Release(Record& record) {
+	static_assert(std::has_single_bit(BlockQueries) && std::has_single_bit(BlocksPerPool));
+	constexpr uint32_t BlockQueriesShift  = std::countr_zero(BlockQueries);
+	constexpr uint32_t BlocksPerPoolShift = std::countr_zero(BlocksPerPool);
+	constexpr uint32_t BlocksPerPoolMask  = BlocksPerPool - 1u;
 	{
 		std::scoped_lock lock(m_mutex);
 		for (const auto block: record.blocks) {
-			m_device.resetQueryPool(m_pools[block / BlocksPerPool], (block % BlocksPerPool) * BlockQueries, BlockQueries);
+			m_device.resetQueryPool(m_pools[block >> BlocksPerPoolShift], (block & BlocksPerPoolMask) << BlockQueriesShift, BlockQueries);
 			m_free_blocks.push_back(block);
 		}
 	}
@@ -240,18 +272,25 @@ FrameGpuTimer::Result FrameGpuTimer::Read(int32_t slot, Common::FrameProfile::Gp
 		return Result::Lost;
 	}
 	if (!HasCompleted(record) || !Fetch(record)) return Result::Pending;
-	std::array<double, Common::FrameProfile::GpuOpCount> by {};
-	std::vector<std::pair<uint64_t, uint64_t>>             intervals;
-	std::map<std::pair<uint8_t, uint64_t>, std::pair<double, uint32_t>> tops;
+	std::array<double, Common::FrameProfile::GpuOpCount>                 by {};
+	std::vector<std::pair<uint64_t, uint64_t>>                           intervals;
+	intervals.reserve(record.count / 2u + 1u);
+	const bool                                                           detailed = record.detailed;
+	std::unordered_map<TopKey, std::pair<double, uint32_t>, TopKeyHash>  tops;
+	if (detailed) {
+		tops.reserve(256u);
+	}
 	uint64_t begin = 0;
 	uint64_t prev  = 0;
 	uint32_t noted = 0;
 	bool     open  = false;
 	const auto charge = [&](GpuOp op, uint64_t shader, double ticks, uint32_t count) {
 		by[static_cast<size_t>(op)] += ticks;
-		auto& top = tops[{static_cast<uint8_t>(op), shader}];
-		top.first += ticks;
-		top.second += count;
+		if (detailed) {
+			auto& top = tops[TopKey {shader, static_cast<uint8_t>(op)}];
+			top.first += ticks;
+			top.second += count;
+		}
 	};
 	for (uint32_t index = 0; index < record.count; ++index) {
 		const auto  stamp = m_results[size_t {index} * 2u] & m_mask;
@@ -302,13 +341,18 @@ FrameGpuTimer::Result FrameGpuTimer::Read(int32_t slot, Common::FrameProfile::Gp
 	frame.lost     = record.lost;
 	frame.detailed = record.detailed;
 	for (size_t op = 0; op < by.size(); ++op) frame.by[op] = by[op] * m_period_ms;
-	if (record.detailed) {
-		std::vector<std::pair<std::pair<uint8_t, uint64_t>, std::pair<double, uint32_t>>> list(tops.begin(), tops.end());
-		std::ranges::sort(list, [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+	if (detailed) {
+		std::vector<std::pair<TopKey, std::pair<double, uint32_t>>> list(tops.begin(), tops.end());
 		frame.top_count = static_cast<uint32_t>(std::min(list.size(), Common::FrameProfile::GpuFrame::TopCount));
+		std::partial_sort(list.begin(), list.begin() + frame.top_count, list.end(),
+		                  [](const auto& a, const auto& b) {
+			                  return a.second.first > b.second.first ||
+			                         (a.second.first == b.second.first &&
+			                          std::tie(a.first.op, a.first.shader) < std::tie(b.first.op, b.first.shader));
+		                  });
 		for (uint32_t index = 0; index < frame.top_count; ++index) {
 			const auto& [key, value] = list[index];
-			frame.top[index]         = {key.second, value.first * m_period_ms, value.second, static_cast<GpuOp>(key.first)};
+			frame.top[index]         = {key.shader, value.first * m_period_ms, value.second, static_cast<GpuOp>(key.op)};
 		}
 	}
 	Release(record);
