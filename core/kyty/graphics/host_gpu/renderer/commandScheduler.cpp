@@ -246,7 +246,10 @@ void CommandScheduler::Shutdown() {
 		m_flip_thread.join();
 	}
 #endif
-	m_priority_thread.request_stop();
+	{
+		Common::ScopedLock lock(m_operation_mutex);
+		m_priority_thread.request_stop();
+	}
 	m_operation_available.notify_all();
 	if (m_priority_thread.joinable()) {
 		m_priority_thread.join();

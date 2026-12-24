@@ -165,7 +165,7 @@ def package(platform, build, output, version):
         raise RuntimeError(f"Missing patched libraries: {', '.join(sorted(missing))}")
     executable = "relinker.exe" if platform == "windows" else "relinker"
     files = [library for library in libraries if library.name in expected]
-    licenses = []
+    licenses = [(ROOT / "LICENSE", "libs/LICENSE")]
     if "libSceJemspace.prx" in expected:
         licenses.append((ROOT / "3rdparty/jemalloc/COPYING", "libs/licenses/jemalloc.txt"))
     if "libSceAgcDriver.prx" in expected:
@@ -242,7 +242,10 @@ def package(platform, build, output, version):
         if not ffmpeg_notices.is_absolute():
             raise RuntimeError(f"Invalid FFmpeg notice directory in: {ffmpeg_manifest}")
         licenses.extend((ffmpeg_notices / name, "libs/licenses/ffmpeg/" + name) for name in ("copyright", "SOURCE.txt"))
-    files.extend(native_auxiliary_runtimes(platform, build))
+    auxiliary_runtimes = native_auxiliary_runtimes(platform, build)
+    if any(runtime.name.startswith("libTracyClient.") for runtime in auxiliary_runtimes):
+        licenses.append((ROOT / "3rdparty/tracy/LICENSE", "libs/licenses/tracy.txt"))
+    files.extend(auxiliary_runtimes)
     unpatched = [(build / "core/libs/libs/unpatched" / name, "libs/" + name) for name in sorted(expected)]
     unpatched.extend((file, "libs/" + file.name) for file in files if file.suffix != ".prx")
     if platform == "windows":

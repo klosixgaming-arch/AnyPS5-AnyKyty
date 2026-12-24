@@ -1,5 +1,8 @@
 import argparse
+import base64
 import hashlib
+import json
+import math
 import os
 import random
 import statistics
@@ -174,6 +177,8 @@ class Image:
                 begin = self.framed_function(min(400, int(rng.expovariate(1 / 30)) + 2))
             self.functions.append((begin, len(self.code) - begin))
             self.code += b"\xcc" * (align(len(self.code), 16) - len(self.code))
+        if not self.functions:
+            raise ValueError("code size is too small to generate any functions")
         self.plt = len(self.code)
 
     def layout(self):
@@ -324,9 +329,10 @@ class Image:
 
 
 def generate(code_mib, seed=707):
-    if code_mib <= 0:
-        raise ValueError("code size must be positive")
-    return Image(seed, int(code_mib * 1024 * 1024)).build()
+    code_size = code_mib * 1024 * 1024
+    if not math.isfinite(code_size) or code_size <= 0:
+        raise ValueError("code size must be positive and finite")
+    return Image(seed, int(code_size)).build()
 
 
 def describe(image):
@@ -371,16 +377,37 @@ def measure_windows(command):
     return process.returncode, stdout, stderr, wall, (ticks[2] + ticks[3]) / 1e7, counters.PeakWorkingSetSize, counters.PeakPagefileUsage
 
 
+_POSIX_RUNNER = (
+    "import base64,json,os,subprocess,sys,tempfile,time\n"
+    "with tempfile.TemporaryFile() as err:\n"
+    "    start=time.perf_counter()\n"
+    "    proc=subprocess.Popen(sys.argv[1:],stdout=subprocess.DEVNULL,stderr=err)\n"
+    "    _,status,usage=os.wait4(proc.pid,0)\n"
+    "    wall=time.perf_counter()-start\n"
+    "    err.seek(0)\n"
+    "    raw=err.read()\n"
+    "print(json.dumps({"
+    "'code':os.waitstatus_to_exitcode(status),"
+    "'wall':wall,"
+    "'cpu':usage.ru_utime+usage.ru_stime,"
+    "'peak':usage.ru_maxrss,"
+    "'err':base64.b64encode(raw[-8192:]).decode('ascii')"
+    "}))\n"
+)
+
+
 def measure_posix(command):
-    start = time.perf_counter()
-    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    _, status, usage = os.wait4(process.pid, 0)
-    wall = time.perf_counter() - start
-    stderr = process.stderr.read()
-    process.stderr.close()
-    process.returncode = os.waitstatus_to_exitcode(status)
+    completed = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", _POSIX_RUNNER, *command],
+        capture_output=True,
+        check=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    payload = json.loads(completed.stdout)
     scale = 1 if sys.platform == "darwin" else 1024
-    return process.returncode, b"", stderr, wall, usage.ru_utime + usage.ru_stime, usage.ru_maxrss * scale, 0
+    return payload["code"], b"", base64.b64decode(payload["err"]), payload["wall"], payload["cpu"], payload["peak"] * scale, 0
 
 
 def convert(relinker, source, work, arguments):
@@ -436,6 +463,9 @@ def report(relinkers, results, identical):
             print("  " + summary("commit", [value.peak_commit for value in values], "MiB", 2**20))
     for index in range(1, len(relinkers)):
         for name in ("wall", "cpu", "peak_working_set"):
+            if any(getattr(base, name) == 0 for base, _ in zip(results[0], results[index])):
+                print("arm %d / arm 0 %-17s unavailable (zero baseline)" % (index, name))
+                continue
             ratios = [getattr(change, name) / getattr(base, name) for base, change in zip(results[0], results[index])]
             print("arm %d / arm 0 %-17s median x%.3f  min x%.3f  max x%.3f" % (index, name, statistics.median(ratios), min(ratios), max(ratios)))
     for name, digest in sorted(results[0][0].outputs.items()):
@@ -453,14 +483,26 @@ def main(argv=None):
     parser.add_argument("--work", type=Path, help="parent of the temporary directory that holds the input and outputs")
     parser.add_argument("arguments", nargs="*", help="relinker options; default: %s" % " ".join(DEFAULT_ARGS))
     options = parser.parse_args(argv)
+    if options.runs < 1:
+        parser.error("--runs must be at least 1")
+    if not options.write and not options.relinker:
+        parser.error("--relinker or --write is required")
+    if not options.write:
+        for path in options.relinker:
+            if not path.is_file():
+                parser.error("--relinker is not a file: %s" % path)
     started = time.perf_counter()
-    image = generate(options.code_mib, options.seed)
+    try:
+        image = generate(options.code_mib, options.seed)
+    except ValueError as error:
+        parser.error("--code-mib: %s" % error)
     print("input: %.1f MiB, sha256 %s, generated in %.1f s" % (len(image) / 2**20, describe(image), time.perf_counter() - started), flush=True)
     if options.write:
-        options.write.write_bytes(image)
+        try:
+            options.write.write_bytes(image)
+        except OSError as error:
+            parser.error("--write: %s" % error)
         return 0
-    if not options.relinker:
-        parser.error("--relinker or --write is required")
     relinkers = [path.resolve() for path in options.relinker]
     arguments = options.arguments or list(DEFAULT_ARGS)
     if options.work:

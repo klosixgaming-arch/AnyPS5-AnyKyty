@@ -654,6 +654,66 @@ void TestRsqF64(const Gpu& gpu, uint32_t wave_size) {
 	}
 }
 
+void TestVop2DppReversedSource1(const Gpu& gpu, uint32_t wave_size) {
+	constexpr uint32_t threads         = 8u;
+	constexpr uint32_t swap_quads      = 0x164u;
+	constexpr uint32_t dpp16           = 250u;
+	constexpr uint32_t dpp8            = 233u;
+	constexpr uint32_t swap_quads_dpp8 = 0x688facu;
+	const auto         dpp16_ctrl      = [](uint32_t vsrc0, uint32_t ctrl) {
+        return (0xfu << 28u) | (0xfu << 24u) | ((ctrl & 0x1ffu) << 8u) | (vsrc0 & 0xffu);
+    };
+
+	std::vector<uint32_t> code;
+	AppendVop2(code, 0x1au, 10u, 0x83u, 0u);
+	AppendMubuf(code, 0x0cu, 9u, 10u, 0u, 0u);
+	AppendWait(code);
+	AppendVop2(code, 0x25u, 1u, Vgpr(0u), 9u);
+	AppendVop1(code, 0x37u, 2u, Vgpr(1u));
+	AppendSop1(code, 0x04u, 106u, 193u);
+	AppendVop2(code, 0x27u, 3u, dpp16, 1u);
+	code.push_back(dpp16_ctrl(0u, swap_quads));
+	AppendVop2(code, 0x2au, 4u, dpp16, 1u);
+	code.push_back(dpp16_ctrl(0u, swap_quads));
+	AppendVop2(code, 0x1au, 5u, dpp16, 1u);
+	code.push_back(dpp16_ctrl(0u, swap_quads));
+	AppendVop2(code, 0x16u, 6u, dpp16, 1u);
+	code.push_back(dpp16_ctrl(0u, swap_quads));
+	AppendVop2(code, 0x18u, 7u, dpp16, 2u);
+	code.push_back(dpp16_ctrl(0u, swap_quads));
+	AppendVop2(code, 0x1au, 8u, dpp8, 1u);
+	code.push_back(swap_quads_dpp8 << 8u);
+	AppendWait(code);
+	for (uint32_t r = 0; r < 6u; ++r) {
+		AppendMubuf(code, 0x1cu, 3u + r, 10u, 4u, r * 4u);
+	}
+	AppendEnd(code);
+
+	std::vector<uint32_t> input(threads * 8u, 0u);
+	for (uint32_t lane = 0; lane < threads; ++lane) {
+		input[lane * 8u] = 100u;
+	}
+	std::vector<uint32_t> output(threads * 8u, 0xdeadbeefu);
+	CompileAndRun(gpu, "Vop2DppReversedSource1", code, input, output, threads, wave_size);
+	for (uint32_t lane = 0; lane < threads; ++lane) {
+		const uint32_t selected = 100u + (lane ^ 4u);
+		const std::array<uint32_t, 6> expected {
+		    selected - lane,
+		    selected - lane - 1u,
+		    selected << lane,
+		    selected >> lane,
+		    static_cast<uint32_t>(static_cast<int32_t>(~selected) >> lane),
+		    selected << lane,
+		};
+		for (uint32_t r = 0; r < expected.size(); ++r) {
+			Check(output[lane * 8u + r] == expected[r],
+			      "dpp_rev_src1 wave=" + std::to_string(wave_size) + " lane=" + std::to_string(lane) +
+			          " op=" + std::to_string(r) + ": got " + Hex(output[lane * 8u + r]) +
+			          ", expected " + Hex(expected[r]));
+		}
+	}
+}
+
 }
 
 int main() {
@@ -666,6 +726,7 @@ int main() {
 		TestPackedNormNan(gpu, wave);
 		TestMed3TiesAndNans(gpu, wave);
 		TestRsqF64(gpu, wave);
+		TestVop2DppReversedSource1(gpu, wave);
 	}
 	CloseGpu(gpu);
 	if (g_failures != 0) {
