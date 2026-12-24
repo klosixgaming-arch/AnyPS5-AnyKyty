@@ -89,8 +89,10 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	VmaAllocator      used_allocator = graphics.allocator;
 	const bool        device_usage = usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Stream;
+	VmaAllocator      primary_allocator =
+	    !device_usage && graphics.spill_allocator != nullptr ? graphics.spill_allocator : graphics.allocator;
+	VmaAllocator      used_allocator = primary_allocator;
 	const uint32_t    non_device_local_types =
 	    device_usage && graphics.spill_allocator != nullptr ? graphics.NonDeviceLocalMemoryTypes() : 0;
 	bool                 spill_attempted = false;
@@ -203,7 +205,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	}
 	if (result != vk::Result::eSuccess) {
 		result = static_cast<vk::Result>(vmaCreateBuffer(
-		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+		    primary_allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
 		    &native_buffer, &m_allocation, &allocation_result));
 	}
 	if (result == vk::Result::eSuccess && non_device_local_types != 0 &&
@@ -248,11 +250,12 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		graphics.LogMemoryBudget();
 		allocation_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 		result = static_cast<vk::Result>(
-		    vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+		    vmaCreateBuffer(primary_allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
 		                    &allocation_info, &native_buffer, &m_allocation, &allocation_result));
 	}
 	m_allocator = used_allocator;
-	if (result != vk::Result::eSuccess && graphics.spill_allocator != nullptr && !spill_attempted) {
+	if (result != vk::Result::eSuccess && graphics.spill_allocator != nullptr &&
+	    primary_allocator != graphics.spill_allocator && !spill_attempted) {
 		VmaAllocationCreateInfo spill_info = allocation_info;
 		spill_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 		spill_info.requiredFlags = 0;
@@ -282,19 +285,20 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 				log_spill(size);
 			} else {
 				result = static_cast<vk::Result>(
-				    vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+				    vmaCreateBuffer(primary_allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
 				                    &allocation_info, &native_buffer, &m_allocation, &allocation_result));
-				m_allocator = graphics.allocator;
+				m_allocator = primary_allocator;
 			}
 		} else {
 			if (!spill_attempted) {
 				allocation_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 			}
 			result = static_cast<vk::Result>(
-			    vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+			    vmaCreateBuffer(primary_allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
 			                    &native_buffer, &m_allocation, &allocation_result));
-			m_allocator = graphics.allocator;
-			if (result != vk::Result::eSuccess && graphics.spill_allocator != nullptr) {
+			m_allocator = primary_allocator;
+			if (result != vk::Result::eSuccess && graphics.spill_allocator != nullptr &&
+			    primary_allocator != graphics.spill_allocator) {
 				VmaAllocationCreateInfo spill_info = allocation_info;
 				spill_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 				spill_info.requiredFlags           = 0;
