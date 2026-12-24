@@ -669,6 +669,9 @@ class ReleasePackageTests(unittest.TestCase):
         self.compression_license = self.source / "3rdparty/zstd/LICENSE"
         self.compression_license.parent.mkdir(parents=True)
         self.compression_license.write_bytes(b"compression license")
+        tracy_license = self.source / "3rdparty/tracy/LICENSE"
+        tracy_license.parent.mkdir(parents=True, exist_ok=True)
+        tracy_license.write_bytes(b"tracy license")
         self.winpthreads_notice = self.source / "core/libs/Winpthreads-COPYING.txt"
         self.winpthreads_notice.write_bytes(b"winpthreads notice\n")
         (libraries / "unpatched").mkdir()

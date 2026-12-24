@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceGnmDriver/include/Api.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,16 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -378,6 +389,7 @@ void TestFillerSubmit() {
     check(Label[0] == 0x5678, "the WRITE_DATA before a trailing filler packet did not land");
     check(sceGnmSubmitDone() == 0, "sceGnmSubmitDone failed");
 }
+
 #endif
 
 void TestQueries() {
@@ -391,6 +403,24 @@ void TestQueries() {
     check(sceGnmLogicalCuIndexToPhysicalCuIndex(2, 0) == 0, "the CU index with engine 2 was not 0");
     check(sceGnmLogicalCuIndexToPhysicalCuIndex(0, 9) == 0, "the CU index with cuIndex 9 was not 0");
     check(sceGnmLogicalCuIndexToPhysicalCuIndex(0xffffffffu, 0xffffffffu) == 0, "the CU index with engine and cuIndex 0xffffffff was not 0");
+}
+
+
+void TestCaptureState() {
+    constexpr int ValidationNotEnabled = static_cast<int>(0x80d13fffu);
+    constexpr int RazorNotLoaded = static_cast<int>(0x80d15001u);
+    constexpr int CaptureFailedInternal = static_cast<int>(0x80d1500fu);
+    check(sceGnmAreSubmitsAllowed() == 1, "submits are not allowed by default");
+    check(!sceGnmIsUserPaEnabled(), "user PA is enabled by default");
+    check(!sceGnmDriverCaptureInProgress(), "capture is in progress by default");
+    sceGnmFlushGarlic();
+    check(sceGnmDriverTriggerCapture() == RazorNotLoaded, "capture trigger without Razor");
+    check(sceGnmValidateCommandBuffers() == ValidationNotEnabled, "validation without the debug toggle");
+    check(!sceRazorIsLoaded(), "Razor is loaded by default");
+    for (const auto call : {sceRazorCaptureImmediate, sceRazorCaptureSinceLastFlip,
+            sceRazorCaptureCommandBuffersOnlyImmediate, sceRazorCaptureCommandBuffersOnlySinceLastFlip}) {
+        check(call() == CaptureFailedInternal, "Razor capture without Razor");
+    }
 }
 
 void TestResourceRegistration() {
@@ -427,13 +457,26 @@ void TestEmbeddedShaders() {
     check(words[17] == 0xc00a1000u && words[18] == 0, "the fullscreen embedded vertex shader does not end with the NOP packet");
 }
 
+void TestUnwritableBuffers() {
+    static constexpr std::array<std::uint32_t, 0x100> readOnly{0xdeadbeefu};
+    for (auto* cmd : {reinterpret_cast<std::uint32_t*>(0x10), const_cast<std::uint32_t*>(readOnly.data())}) {
+        check(sceGnmInsertPopMarker(cmd, 6) == -1, "an unwritable pop marker buffer was accepted");
+        check(sceGnmInsertDingDongMarker_nid_disambig1(cmd, 4) == -1, "an unwritable ding dong marker buffer was accepted");
+        check(sceGnmSetEmbeddedPsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded pixel shader buffer was accepted");
+        check(sceGnmSetEmbeddedVsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded vertex shader buffer was accepted");
+    }
+    check(readOnly[0] == 0xdeadbeefu, "a read-only command buffer was written");
+}
+
 }
 
 int main() {
     try {
         TestQueries();
+        TestCaptureState();
         TestWriters();
         TestEmbeddedShaders();
+        TestUnwritableBuffers();
         TestResourceRegistration();
         TestSubmitValidation();
         TestWorkloads();

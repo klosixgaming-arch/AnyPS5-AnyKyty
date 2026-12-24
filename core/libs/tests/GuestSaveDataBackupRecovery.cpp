@@ -276,12 +276,18 @@ void ReadSaves(const std::string& operation) {
 }
 
 int Child(int argc, char** argv) {
+    const std::string operation = argv[2];
+    if (operation == "write-transaction") Require(std::filesystem::is_empty(std::filesystem::current_path()));
     AddPathAlias_nid_no_patch("/app0", std::filesystem::current_path().string().c_str());
     Require(sceSaveDataInitialize3(nullptr) == 0);
-    const std::string operation = argv[2];
     if (argc > 7) rollbackCall = std::stoi(argv[7]);
-    if (argc > 4) SetStep(argv[4], argc > 5 ? argv[5] : nullptr, argc > 6 ? std::stoi(argv[6]) : 1);
-    if (operation == "backup") {
+    if (argc > 4 && operation != "read-transaction") SetStep(argv[4], argc > 5 ? argv[5] : nullptr, argc > 6 ? std::stoi(argv[6]) : 1);
+    if (operation == "write-transaction") {
+        WriteTransaction(argv[3]);
+    } else if (operation == "read-transaction") {
+        Require(argc == 5);
+        ReadTransaction(argv[3], argv[4]);
+    } else if (operation == "backup") {
         BackUp(argv[3]);
     } else if (operation == "check") {
         CheckBackup(argv[3]);
@@ -351,6 +357,28 @@ int Run(const std::filesystem::path& executable, std::initializer_list<const cha
     Require(WIFEXITED(status));
     return WEXITSTATUS(status);
 #endif
+}
+
+void CheckTransactionRestart(const std::filesystem::path& executable) {
+    const auto root = std::filesystem::current_path();
+    const auto check = [&](const char* scenario, const char* a, const char* b) {
+        Require(std::filesystem::create_directory(root / scenario));
+        std::filesystem::current_path(root / scenario);
+        Require(Run(executable, {"write-transaction", scenario}) == 0);
+        const auto first = Read("_sd/slotA/state");
+        const auto second = Read("_sd/slotB/state");
+        if (first != a || second != b) {
+            throw std::runtime_error(std::string(scenario) + ": expected " + a + " " + b + ", got " + first + " " + second);
+        }
+        Require(Run(executable, {"read-transaction", a, b}) == 0);
+        std::printf("%s: %s %s\n", scenario, a, b);
+    };
+    check("shared", "first-0", "first-1");
+    check("commit-a", "first-0", "old-1");
+    check("commit-b", "old-0", "first-1");
+    check("discard", "old-0", "old-1");
+    check("unmount", "late-0", "late-1");
+    std::filesystem::current_path(root);
 }
 
 void Clean() {
@@ -798,7 +826,8 @@ int main(int argc, char** argv) {
         Write("sce_sys/param.json", "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Recovery fixture\"}}}");
         const std::string operation = argv[1];
         int result = 0;
-        if (operation == "replacement") InterruptedReplacement(executable);
+        if (operation == "transactions") CheckTransactionRestart(executable);
+        else if (operation == "replacement") InterruptedReplacement(executable);
         else if (operation == "recovery") InterruptedRecovery(executable);
         else if (operation == "failure") RecoveryFailure(executable);
         else if (operation == "retry") Retry(executable);

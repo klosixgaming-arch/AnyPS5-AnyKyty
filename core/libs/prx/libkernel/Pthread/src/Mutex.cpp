@@ -190,9 +190,6 @@ int MutexOperations::LockUntil(PthreadMutex* mutex, std::uint64_t deadlineNanos)
     }
     return acquireMutex(current, [=](auto& native) {
         return TimedWait::AcquireUntil(current, deadlineNanos, [&] { return native.try_lock(); }, [&](std::uint64_t micros) {
-#ifndef _WIN32
-            const TimedWait::SuspendSafeWait safe;
-#endif
             return native.try_lock_for(std::chrono::microseconds(micros));
         });
     }, sceTimedOut, false);

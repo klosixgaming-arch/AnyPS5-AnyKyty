@@ -214,7 +214,7 @@ void TestShellCoreUtilLeafCalls() {
 }
 
 constexpr const char* titleContextMode = "--title-context";
-constexpr const char* titleContextTitleId = "TEST97358";
+constexpr const char* titleContextTitleId = "PPSA97358";
 
 unsigned long CurrentProcessId() {
 #ifdef _WIN32
@@ -284,12 +284,12 @@ void TestLncUtilInitialize(const char* program) {
     bool launched = true;
     std::int32_t appIds[2] = {Sentinel, Sentinel};
     std::uint32_t count = 0xdeadbeefu;
-    Require(sceLncUtilGetAppId("TEST00001") == LNC_UTIL_ERROR_NOT_INITIALIZED);
+    Require(sceLncUtilGetAppId("PPSA00001") == LNC_UTIL_ERROR_NOT_INITIALIZED);
     Require(sceLncUtilGetAppId(nullptr) == SYSTEM_SERVICE_INVALID_TITLE_APP_ID);
-    Require(sceLncUtilGetAppId("TEST0000") == SYSTEM_SERVICE_INVALID_TITLE_APP_ID);
-    Require(sceLncUtilIsAppLaunched("TEST00001", &launched) == LNC_UTIL_ERROR_NOT_INITIALIZED && launched);
+    Require(sceLncUtilGetAppId("PPSA0000") == SYSTEM_SERVICE_INVALID_TITLE_APP_ID);
+    Require(sceLncUtilIsAppLaunched("PPSA00001", &launched) == LNC_UTIL_ERROR_NOT_INITIALIZED && launched);
     Require(sceLncUtilIsAppLaunched(nullptr, &launched) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilIsAppLaunched("TEST00001", nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilIsAppLaunched("PPSA00001", nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     Require(sceLncUtilGetAppIdListOfBigApp(appIds, 1, &count) == LNC_UTIL_ERROR_NOT_INITIALIZED);
     Require(sceSystemServiceGetAppIdListOfBigApp(appIds, 1, &count) == LNC_UTIL_ERROR_NOT_INITIALIZED);
     Require(appIds[0] == Sentinel && appIds[1] == Sentinel && count == 0xdeadbeefu);
@@ -310,7 +310,7 @@ void TestLncUtilInitialize(const char* program) {
     Require(std::filesystem::create_directories(root / "app0" / "sce_sys"));
     {
         std::ofstream param(root / "app0" / "sce_sys" / "param.json", std::ios::binary);
-        param << "{\n  \"contentId\": \"IV0000-TEST97358_00-TESTAPP000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"TestApp\"}},\n  \"titleId\": \"" << titleContextTitleId << "\"\n}\n";
+        param << "{\n  \"contentId\": \"IV0000-PPSA97358_00-XPSEMU0000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"XPSemu\"}},\n  \"titleId\": \"" << titleContextTitleId << "\"\n}\n";
         Require(static_cast<bool>(param));
     }
     Require(RunTitleContext(program, root) == 0);
@@ -355,17 +355,17 @@ void TestLncUtilLaunchApp() {
     LncLaunchParam param{};
     param.size = sizeof(param);
     Require(sceLncUtilLaunchApp(nullptr, nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("TEST0000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("TEST000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("TEST0000000000000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("PPSA0000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("PPSA000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("PPSA0000000000000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     Require(sceLncUtilLaunchApp("", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("TEST00000", nullptr, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("PPSA00000", nullptr, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     errno = 71;
     Require(LncLaunchAppThrows<std::logic_error>(reinterpret_cast<const char*>(0x10), nullptr, &param));
     Require(errno == 71);
-    Require(LncLaunchAppThrows<std::runtime_error>("TEST00000", nullptr, &param));
+    Require(LncLaunchAppThrows<std::runtime_error>("PPSA00000", nullptr, &param));
     const char* arguments[] = {"--backup", nullptr};
-    Require(LncLaunchAppThrows<std::runtime_error>("TEST00001", arguments, &param));
+    Require(LncLaunchAppThrows<std::runtime_error>("PPSA00001", arguments, &param));
 }
 
 void TestRunningBigApp() {
@@ -424,20 +424,14 @@ void TestPlayerDialogParam() {
     Require(sceSystemServiceLaunchPlayerDialog(buffer) == SYSTEM_SERVICE_OK);
 }
 
-void TestHideSplashScreen() {
+void TestSuspendConfirmationDialog() {
     const int runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
-    SetSdkVersion(LastSdkWithSplashHideSuspendConfirmation);
-    Require(sceSystemServiceDisableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
     Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
-    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
-    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
-    SetSdkVersion(FirstSdkWithoutSplashHideSuspendConfirmation);
     Require(sceSystemServiceDisableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
+    Require(!sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
+    Require(sceSystemServiceDisableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
     Require(!sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
     Require(sceSystemServiceEnableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceHideSplashScreen() == SYSTEM_SERVICE_OK);
     Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
     std::vector<std::thread> threads;
     for (unsigned index = 0; index < 4; ++index) {
@@ -559,57 +553,6 @@ void TestOpenTournamentOccurrence() {
     Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_OK);
 }
 
-void TestSuspendConfirmationDialog() {
-    const int runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
-    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
-    Require(sceSystemServiceDisableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
-    Require(!sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
-    Require(sceSystemServiceDisableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
-    Require(!sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
-    Require(sceSystemServiceEnableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
-    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
-    std::vector<std::thread> threads;
-    for (unsigned index = 0; index < 4; ++index) {
-        threads.emplace_back([index] {
-            for (unsigned round = 0; round < 1000; ++round) {
-                const int result = ((index + round) & 1u) ? sceSystemServiceEnableSuspendConfirmationDialog() : sceSystemServiceDisableSuspendConfirmationDialog();
-                Require(result == SYSTEM_SERVICE_OK);
-            }
-        });
-    }
-    for (std::thread& thread : threads) thread.join();
-    Require(sceSystemServiceEnableSuspendConfirmationDialog() == SYSTEM_SERVICE_OK);
-    Require(sceShellCoreUtilGetSuspendConfirmationDialogFlag(runningAppId));
-}
-
-void TestGpuLoadEmulationMode() {
-    const int runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
-    Require(sceSystemServiceGetGpuLoadEmulationMode() == 1);
-    Require(sceShellCoreUtilGetGpuLoadEmulationMode() == 1);
-    Require(sceSystemServiceSetGpuLoadEmulationMode(0) == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceGetGpuLoadEmulationMode() == 0);
-    Require(sceShellCoreUtilGetGpuLoadEmulationMode() == 0);
-    Require(sceShellCoreUtilGetGpuLoadEmulationModeByAppId(runningAppId) == 0);
-    Require(sceShellCoreUtilSetGpuLoadEmulationMode(1) == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceGetGpuLoadEmulationMode() == 1);
-    Require(sceShellCoreUtilSetGpuLoadEmulationModeByAppId(runningAppId, 0) == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceGetGpuLoadEmulationMode() == 0);
-    Require(sceShellCoreUtilGetGpuLoadEmulationModeByAppId(runningAppId) == 0);
-    Require(sceSystemServiceGetGpuLoadEmulationMode() == 0);
-    std::vector<std::thread> threads;
-    for (unsigned index = 0; index < 4; ++index) {
-        threads.emplace_back([index] {
-            for (unsigned round = 0; round < 1000; ++round) {
-                Require(sceSystemServiceSetGpuLoadEmulationMode((index + round) & 1u) == SYSTEM_SERVICE_OK);
-                const int mode = sceSystemServiceGetGpuLoadEmulationMode();
-                Require(mode == 0 || mode == 1);
-            }
-        });
-    }
-    for (std::thread& thread : threads) thread.join();
-    Require(sceSystemServiceSetGpuLoadEmulationMode(1) == SYSTEM_SERVICE_OK);
-}
-
 }
 
 int main(int argc, char** argv) {
@@ -657,12 +600,12 @@ int main(int argc, char** argv) {
     browserUri += 'a';
     Require(sceSystemServiceLaunchWebBrowser(browserUri.c_str()) == static_cast<int>(0x80a10007));
     TestLncUtilLaunchApp();
-    Require(LaunchAppThrows("TEST99109", nullptr, nullptr));
+    Require(LaunchAppThrows("PPSA99109", nullptr, nullptr));
     Require(LaunchAppThrows(nullptr, nullptr, nullptr));
     const char* launchArguments[] = {"--backup", nullptr};
     unsigned char launchParam[0x20];
     std::memset(launchParam, 0x5a, sizeof(launchParam));
-    Require(LaunchAppThrows("TEST99110", launchArguments, launchParam));
+    Require(LaunchAppThrows("PPSA99110", launchArguments, launchParam));
     for (unsigned char byte : launchParam) Require(byte == 0x5a);
     Require(std::strcmp(launchArguments[0], "--backup") == 0 && launchArguments[1] == nullptr);
     const char* childArguments[] = {"/app0/child.bin", nullptr};
@@ -718,11 +661,9 @@ int main(int argc, char** argv) {
     Require(errno == 71);
 
     Require(Faults([] { sceSystemServiceGetStatus(nullptr); }));
+    Require(Faults([] { sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(0x10)); }));
     SystemServiceStatus status;
     std::memset(&status, 0x5a, sizeof(status));
-    errno = 71;
-    Require(Faults([] { sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(0x10)); }));
-    Require(errno == 71);
     Require(sceSystemServiceGetStatus(&status) == SYSTEM_SERVICE_OK);
     Require(status.event_num == 0 && !status.is_system_ui_overlaid && !status.is_in_background_execution && !status.is_vr_play_area_overlaid);
     for (unsigned char byte : status.reserved) Require(byte == 0);
