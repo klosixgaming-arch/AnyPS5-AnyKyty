@@ -1081,7 +1081,9 @@ void RayTracing::CreateBuffers() {
 	m_hle_jobs       = make(HleRefitJobsSize, DataFlags, "HLE refit jobs");
 	m_hle_pool       = make(uint64_t {HleRefitPoolCapacity} * 4, DataFlags, "HLE refit pool");
 	m_hle_state      = make(HleRefitStateSize, DataFlags, "HLE refit state");
-	m_upload = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, UploadSize);
+	m_upload = std::make_unique<StreamBuffer>(
+	    m_graphics, m_scheduler,
+	    m_graphics.IsLowVramDiscreteGpu() ? MemoryUsage::Upload : MemoryUsage::Stream, UploadSize);
 	const uint64_t readback_align =
 	    std::max<uint64_t>(256u, m_graphics.physical_device_properties.limits.nonCoherentAtomSize);
 	m_readback_stride = (ReadbackSize + readback_align - 1u) & ~(readback_align - 1u);
