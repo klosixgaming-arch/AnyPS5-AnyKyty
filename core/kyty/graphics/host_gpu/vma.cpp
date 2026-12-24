@@ -49,8 +49,8 @@ struct RecycledImage {
 	bool                        heap_pool         = false;
 };
 
-constexpr size_t   RecycledImagesMax         = 128;
-constexpr uint64_t RecycledImageBytesMax     = 256ull * 1024 * 1024;
+constexpr size_t   RecycledImagesMax         = 64;
+constexpr uint64_t RecycledImageBytesMax     = 64ull * 1024 * 1024;
 constexpr uint64_t LargeHeap                 = 4ull << 30u;
 constexpr uint64_t LargeHeapBlockSize        = 64ull << 20u;
 constexpr uint64_t SpillHeapBlockSize        = 8ull << 20u;
