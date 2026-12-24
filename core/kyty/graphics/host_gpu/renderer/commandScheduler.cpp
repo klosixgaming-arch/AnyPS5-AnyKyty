@@ -1157,6 +1157,8 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 	Common::Thread::RaiseCurrentPriority();
 	std::vector<PendingOperation> batch;
 	batch.reserve(16);
+	std::vector<uint8_t> cancelled;
+	cancelled.reserve(16);
 	while (!stop.stop_requested()) {
 		uint64_t batch_tick = 0;
 		batch.clear();
@@ -1183,8 +1185,52 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 				m_master.Wait(batch_tick);
 			}
 			if (!stop.stop_requested()) {
-				for (auto& operation: batch) {
-					RunPendingOperation(std::move(operation));
+				if (batch.size() == 1) {
+					RunPendingOperation(std::move(batch[0]));
+				} else if (!batch.empty()) {
+					bool has_supersede = false;
+					bool has_slots     = false;
+					for (const auto& operation: batch) {
+						if (operation.guest_write_slot != UINT32_MAX) {
+							has_slots = true;
+							if (operation.can_supersede) {
+								has_supersede = true;
+							}
+						}
+					}
+					cancelled.assign(batch.size(), 0);
+					if (has_supersede) {
+						Common::ScopedLock lock(m_guest_writes_mutex);
+						for (size_t i = 0; i < batch.size(); ++i) {
+							if (batch[i].guest_write_slot != UINT32_MAX && batch[i].can_supersede) {
+								auto& write = m_guest_write_slots[batch[i].guest_write_slot].write;
+								if (write.cancelled) {
+									cancelled[i] = 1;
+								} else {
+									write.active = true;
+								}
+							}
+						}
+					}
+					const bool prev_superseded = g_current_operation_superseded;
+					for (size_t i = 0; i < batch.size(); ++i) {
+						g_current_operation_superseded = cancelled[i] != 0;
+						RunOperation(batch[i].callback);
+					}
+					g_current_operation_superseded = prev_superseded;
+					if (has_slots) {
+						bool notify = false;
+						{
+							Common::ScopedLock lock(m_guest_writes_mutex);
+							for (const auto& operation: batch) {
+								if (operation.guest_write_slot != UINT32_MAX) {
+									EraseGuestWriteLocked(operation.guest_write_slot);
+								}
+							}
+							notify = m_guest_writes_waiters != 0;
+						}
+						if (notify) m_guest_writes_changed.notify_all();
+					}
 				}
 			}
 			batch.clear();
