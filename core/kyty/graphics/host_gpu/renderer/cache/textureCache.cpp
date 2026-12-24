@@ -5656,9 +5656,6 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::ProtectPendingImageWriteBacks(uint64_t address, uint64_t size) {
-	if (size == 0 || !m_has_write_backs.load(std::memory_order_acquire)) {
-		return;
-	}
 	std::vector<std::shared_ptr<WriteBack>> overlaps;
 	const auto end = address + size;
 	{
