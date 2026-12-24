@@ -77,10 +77,14 @@ public:
 	void unlock() noexcept KYTY_RELEASE() KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != CurrentThread());
 		m_owner.store(0, std::memory_order_relaxed);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		m_state.store(0, std::memory_order_seq_cst);
 		if (m_sleepers.load(std::memory_order_seq_cst) != 0) [[unlikely]] {
 			WakeSleeper();
 		}
+#else
+		m_state.store(0, std::memory_order_release);
+#endif
 	}
 	[[nodiscard]] bool TryLockSpinning() noexcept KYTY_TRY_ACQUIRE(true) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const auto thread = CurrentThread();
@@ -127,9 +131,13 @@ private:
 			if (round < SpinRounds || own_core) {
 				Relax();
 			} else {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 				m_sleepers.fetch_add(1, std::memory_order_seq_cst);
 				SleepWhileHeld();
 				m_sleepers.fetch_sub(1, std::memory_order_relaxed);
+#else
+				SleepWhileHeld();
+#endif
 			}
 			if (m_state.load(std::memory_order_relaxed) == 0 &&
 			    m_state.exchange(1, std::memory_order_acquire) == 0) {
@@ -251,6 +259,25 @@ public:
 		uint64_t sum = m_host_write_epoch.load(std::memory_order_acquire) + 1;
 		for (auto page = start; page < end; ++page) {
 			sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_acquire);
+		}
+		return sum;
+	}
+	[[nodiscard]] uint64_t RangeWrittenModificationEpoch(uint64_t offset, uint64_t size) const {
+		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
+		const auto [start, end] = GetPageRange(offset, size);
+		if (start >= end) return 0;
+		uint64_t sum = m_gpu_clean_epoch.load(std::memory_order_acquire) +
+		               m_host_write_epoch.load(std::memory_order_acquire) + 1;
+		if (end - start <= 64) {
+			for (auto page = start; page < end; ++page) {
+				sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_acquire);
+			}
+			return sum;
+		}
+		const auto first_chunk = start / CPU_DIRTY_CHUNK_PAGES;
+		const auto last_chunk  = (end - 1) / CPU_DIRTY_CHUNK_PAGES;
+		for (auto chunk = first_chunk; chunk <= last_chunk; ++chunk) {
+			sum += m_chunk_cpu_dirty_epoch[chunk].load(std::memory_order_acquire);
 		}
 		return sum;
 	}

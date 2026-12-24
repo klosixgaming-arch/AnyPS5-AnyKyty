@@ -421,7 +421,7 @@ void RenderContext::QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
 		m_replayed_writes_queued.store(total, std::memory_order_seq_cst);
 		if (urgent && !m_replayed_writes_posted &&
 		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size) ||
-		     m_texture_cache.MayHoldImages(vaddr, size))) {
+		     m_texture_cache.MayHoldRegisteredPages(vaddr, size))) {
 			m_replayed_writes_posted = true;
 			post                     = true;
 		}
@@ -450,7 +450,7 @@ void RenderContext::QueueCompletionReplay(uint64_t vaddr, uint64_t size) noexcep
 		m_replayed_writes_queued.store(total, std::memory_order_seq_cst);
 		if (urgent && !m_replayed_writes_posted &&
 		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size) ||
-		     m_texture_cache.MayHoldImages(vaddr, size))) {
+		     m_texture_cache.MayHoldRegisteredPages(vaddr, size))) {
 			m_replayed_writes_posted = true;
 			post                     = true;
 		}
@@ -574,7 +574,7 @@ void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uin
 	if (early) {
 		for (const auto& [range_begin, range_end]: merged) {
 			m_strict_watch.InvalidateMemory(range_begin, range_end - range_begin);
-			if (m_texture_cache.MayHoldImages(range_begin, range_end - range_begin)) {
+			if (m_texture_cache.MayHoldRegisteredPages(range_begin, range_end - range_begin)) {
 				invalidations.emplace_back(range_begin, range_end);
 			}
 		}

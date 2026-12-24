@@ -3161,12 +3161,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 	                       .size                      = size,
 	                       .cpu_epoch                 = RegionManager::CpuDirtyEpoch(),
 	                       .gpu_epoch                 = RegionManager::GpuCleanEpoch(),
-	                       .region_epoch              = CpuModificationEpoch(vaddr, size),
+	                       .region_epoch              = RangeWrittenModificationEpoch(vaddr, size),
 	                       .registration              = RegistrationEpoch(),
 	                       .gpu_modified_remove_epoch = remove_epoch};
-	auto&      memo        = (*m_written_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots];
-	const bool memo_covers = memo.Covers(now);
-	if (pending_labels == 0 && caller_feedback == 0 && memo_covers && memo.gpu_modified_remove_epoch == remove_epoch) {
+	const auto set_idx = ((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots;
+	auto&      set     = (*m_written_memo)[set_idx];
+	WrittenMemo* hit   = nullptr;
+	if (set[0].Covers(now)) {
+		hit = &set[0];
+	} else if (set[1].Covers(now)) {
+		hit = &set[1];
+	}
+	if (pending_labels == 0 && caller_feedback == 0 && hit != nullptr && hit->gpu_modified_remove_epoch == remove_epoch) {
 		if (MirrorCheck()) CheckMirrorRange(vaddr, size);
 	} else {
 		bool     need_sync           = false;
@@ -3179,7 +3185,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 				NoteGpuModifiedChange(vaddr, size, true);
 			}
 			locked_remove_epoch = m_gpu_modified_remove_epoch.load(std::memory_order_relaxed);
-			need_sync           = added || !memo_covers;
+			need_sync           = added || hit == nullptr;
 			if (need_sync && !added) {
 				NoteGpuLines(vaddr, size);
 			}
@@ -3188,10 +3194,20 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 			(void)SynchronizeRange(vaddr, size, true, is_texel_buffer);
 			WrittenMemo updated               = now;
 			updated.gpu_modified_remove_epoch = locked_remove_epoch;
-			memo                              = updated;
+			if (hit != nullptr) {
+				*hit = updated;
+			} else if (set[0].vaddr == vaddr && set[0].size == size) {
+				set[0] = updated;
+			} else if (set[1].vaddr == vaddr && set[1].size == size) {
+				set[1] = updated;
+			} else {
+				const uint8_t way         = m_written_memo_way[set_idx] & 1u;
+				m_written_memo_way[set_idx] = static_cast<uint8_t>(way ^ 1u);
+				set[way]                  = updated;
+			}
 		} else {
 			if (MirrorCheck()) CheckMirrorRange(vaddr, size);
-			memo.gpu_modified_remove_epoch = locked_remove_epoch;
+			hit->gpu_modified_remove_epoch = locked_remove_epoch;
 		}
 	}
 	ForgetColorMetadataChecks(vaddr, size);
@@ -3214,14 +3230,60 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 			InvalidateCopyFeedback(range.address, range.size);
 		}
 		m_scheduler.Context().CollectHotPageWrites(range.address, range.size);
-		{
-			std::lock_guard readback_lock(m_readback_state_mutex);
-			InvalidatePendingGpuLabelsLocked(range.address, range.size);
-			if (m_gpu_modified_ranges.Add(range.address, range.size)) {
-				NoteGpuModifiedChange(range.address, range.size, true);
+		const auto        pending_labels  = m_pending_gpu_label_count.load(std::memory_order_acquire);
+		const auto        caller_feedback = m_caller_feedback_active.load(std::memory_order_acquire);
+		const auto        remove_epoch    = m_gpu_modified_remove_epoch.load(std::memory_order_acquire);
+		const WrittenMemo now {.vaddr                     = range.address,
+		                       .size                      = range.size,
+		                       .cpu_epoch                 = RegionManager::CpuDirtyEpoch(),
+		                       .gpu_epoch                 = RegionManager::GpuCleanEpoch(),
+		                       .region_epoch              = RangeWrittenModificationEpoch(range.address, range.size),
+		                       .registration              = RegistrationEpoch(),
+		                       .gpu_modified_remove_epoch = remove_epoch};
+		const auto   set_idx = ((range.address ^ (range.size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots;
+		auto&        set     = (*m_written_memo)[set_idx];
+		WrittenMemo* hit     = nullptr;
+		if (set[0].Covers(now)) {
+			hit = &set[0];
+		} else if (set[1].Covers(now)) {
+			hit = &set[1];
+		}
+		if (pending_labels == 0 && caller_feedback == 0 && hit != nullptr &&
+		    hit->gpu_modified_remove_epoch == remove_epoch) {
+			if (MirrorCheck()) CheckMirrorRange(range.address, range.size);
+		} else {
+			bool     need_sync           = false;
+			uint64_t locked_remove_epoch = remove_epoch;
+			{
+				std::lock_guard readback_lock(m_readback_state_mutex);
+				InvalidatePendingGpuLabelsLocked(range.address, range.size);
+				const bool added = m_gpu_modified_ranges.Add(range.address, range.size);
+				if (added) {
+					NoteGpuModifiedChange(range.address, range.size, true);
+				}
+				locked_remove_epoch = m_gpu_modified_remove_epoch.load(std::memory_order_relaxed);
+				need_sync           = added || hit == nullptr;
+			}
+			if (need_sync) {
+				(void)SynchronizeRange(range.address, range.size, true, false);
+				WrittenMemo updated               = now;
+				updated.gpu_modified_remove_epoch = locked_remove_epoch;
+				if (hit != nullptr) {
+					*hit = updated;
+				} else if (set[0].vaddr == range.address && set[0].size == range.size) {
+					set[0] = updated;
+				} else if (set[1].vaddr == range.address && set[1].size == range.size) {
+					set[1] = updated;
+				} else {
+					const uint8_t way         = m_written_memo_way[set_idx] & 1u;
+					m_written_memo_way[set_idx] = static_cast<uint8_t>(way ^ 1u);
+					set[way]                  = updated;
+				}
+			} else {
+				if (MirrorCheck()) CheckMirrorRange(range.address, range.size);
+				hit->gpu_modified_remove_epoch = locked_remove_epoch;
 			}
 		}
-		(void)SynchronizeRange(range.address, range.size, true, false);
 		ForgetColorMetadataChecks(range.address, range.size);
 		NoteWrite(range.address, range.size, HeapWriteSource::Shader);
 	}
@@ -3479,14 +3541,21 @@ void BufferCache::NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick)
 			++it;
 		}
 	}
+	NoteWaitLabelFilter(address, bytes);
 }
 
 void BufferCache::DropWaitLabels(uint64_t address, uint64_t bytes) {
 	if (m_wait_labels.empty() || bytes == 0) return;
 	const auto end = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
-	auto it = m_wait_labels.lower_bound(address);
+	if (!MayOverlapWaitLabels(address, end)) return;
+	bool erased = false;
+	auto it     = m_wait_labels.lower_bound(address);
 	while (it != m_wait_labels.end() && it->first + sizeof(uint32_t) <= end) {
-		it = m_wait_labels.erase(it);
+		it     = m_wait_labels.erase(it);
+		erased = true;
+	}
+	if (erased) {
+		RebuildWaitLabelFilter();
 	}
 }
 
@@ -3538,6 +3607,7 @@ bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 	if (m_wait_labels.empty() || bytes == 0) return false;
 	const auto end   = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
 	const auto begin = Common::AlignDown(address, sizeof(uint32_t));
+	if (!MayOverlapWaitLabels(begin, end)) return false;
 	bool       any   = false;
 	std::vector<StreamLabelRun> runs;
 	std::vector<uint32_t>       words;
@@ -3556,6 +3626,7 @@ bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 		const auto it = m_wait_labels.lower_bound(begin);
 		if (it == m_wait_labels.end() || it->first >= end) {
 			flush_runs();
+			if (any) RebuildWaitLabelFilter();
 			return any;
 		}
 		any = true;
@@ -4218,7 +4289,9 @@ void BufferCache::UnmarkPagesWithoutGpuBytes(uint64_t vaddr, uint64_t size) {
 void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 	if (!m_wait_labels.empty()) {
 		const auto oldest = m_scheduler.OldestPriorityTick();
-		std::erase_if(m_wait_labels, [oldest](const auto& word) { return word.second < oldest; });
+		if (std::erase_if(m_wait_labels, [oldest](const auto& word) { return word.second < oldest; }) != 0) {
+			RebuildWaitLabelFilter();
+		}
 	}
 	if (!GuestGpu::IsGpuThread()) {
 		return;

@@ -376,6 +376,22 @@ public:
 		}
 		return sum;
 	}
+	[[nodiscard]] uint64_t RangeWrittenModificationEpoch(uint64_t vaddr, uint64_t size) const {
+		if (size == 0 || !GuestRange {vaddr, size}.Valid()) return 0;
+		constexpr uint64_t MaxRegions = 64;
+		const uint64_t     first      = vaddr / TRACKER_REGION_SIZE;
+		const uint64_t     last       = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+		if (last - first >= MaxRegions) return 0;
+		uint64_t sum = 0;
+		for (uint64_t region = first; region <= last; ++region) {
+			const uint64_t begin = std::max(vaddr, region * TRACKER_REGION_SIZE);
+			const uint64_t end   = std::min(vaddr + size, (region + 1) * TRACKER_REGION_SIZE);
+			const uint64_t epoch = m_memory_tracker.RangeWrittenModificationEpoch(begin, end - begin);
+			if (epoch == 0) return 0;
+			sum += epoch;
+		}
+		return sum;
+	}
 	void NoteHostWrite(uint64_t vaddr, uint64_t size) { m_memory_tracker.NoteHostWrite(vaddr, size); }
 	[[nodiscard]] bool IsRegionCpuDirty(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsRegionCpuModified(vaddr, size); }
 	void               RunGarbageCollector();
@@ -528,8 +544,16 @@ private:
 		InvalidateAheadMirror(vaddr, size);
 		InvalidateGpuOrderedLabels(vaddr, size);
 		if (!m_wait_labels.empty()) {
-			m_wait_labels.erase(m_wait_labels.lower_bound(vaddr & ~uint64_t {3}),
-			                    m_wait_labels.lower_bound(vaddr + size));
+			const uint64_t begin = vaddr & ~uint64_t {3};
+			const uint64_t end   = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+			if (MayOverlapWaitLabels(begin, end)) {
+				const auto first = m_wait_labels.lower_bound(begin);
+				const auto last  = m_wait_labels.lower_bound(end);
+				if (first != last) {
+					m_wait_labels.erase(first, last);
+					RebuildWaitLabelFilter();
+				}
+			}
 		}
 		if (m_trace_writers && size != 0) {
 			std::lock_guard lock(m_readback_state_mutex);
@@ -580,6 +604,51 @@ private:
 	RangeSet                                          m_gpu_modified_ranges;
 	std::atomic<uint64_t>                             m_gpu_modified_remove_epoch {0};
 	std::map<uint64_t, uint64_t> m_wait_labels;
+	uint64_t                     m_wait_label_min = UINT64_MAX;
+	uint64_t                     m_wait_label_max = 0;
+	std::array<uint64_t, 4>      m_wait_label_pages {};
+	static uint32_t WaitLabelPageBit(uint64_t page) noexcept {
+		return static_cast<uint32_t>((page * 0x9e3779b97f4a7c15ull) >> 56u);
+	}
+	void NoteWaitLabelFilter(uint64_t address, uint64_t bytes) noexcept {
+		if (bytes == 0) return;
+		const uint64_t last_word_end = address + ((bytes - 1u) & ~uint64_t {3u}) + sizeof(uint32_t);
+		if (address < m_wait_label_min) m_wait_label_min = address;
+		if (last_word_end > m_wait_label_max) m_wait_label_max = last_word_end;
+		for (auto page = address >> 12u; page <= (last_word_end - 1u) >> 12u; ++page) {
+			const auto bit = WaitLabelPageBit(page);
+			m_wait_label_pages[bit >> 6u] |= uint64_t {1} << (bit & 63u);
+		}
+	}
+	void RebuildWaitLabelFilter() noexcept {
+		m_wait_label_min   = UINT64_MAX;
+		m_wait_label_max   = 0;
+		m_wait_label_pages = {};
+		if (m_wait_labels.empty()) return;
+		m_wait_label_min = m_wait_labels.begin()->first;
+		m_wait_label_max = m_wait_labels.rbegin()->first + sizeof(uint32_t);
+		for (const auto& entry: m_wait_labels) {
+			const auto bit = WaitLabelPageBit(entry.first >> 12u);
+			m_wait_label_pages[bit >> 6u] |= uint64_t {1} << (bit & 63u);
+		}
+	}
+	[[nodiscard]] bool MayOverlapWaitLabels(uint64_t begin, uint64_t end) const noexcept {
+		if (m_wait_labels.empty() || end <= begin || end <= m_wait_label_min || begin >= m_wait_label_max) {
+			return false;
+		}
+		const auto first_page = begin >> 12u;
+		const auto last_page  = (end - 1u) >> 12u;
+		if (last_page - first_page < 8u) {
+			for (auto page = first_page; page <= last_page; ++page) {
+				const auto bit = WaitLabelPageBit(page);
+				if (((m_wait_label_pages[bit >> 6u] >> (bit & 63u)) & 1u) != 0u) {
+					return true;
+				}
+			}
+			return false;
+		}
+		return true;
+	}
 	struct TraceWriters {
 		RangeSet shader;
 		RangeSet immediate;
@@ -896,9 +965,10 @@ private:
 			        (region_epoch != 0 && region_epoch == now.region_epoch));
 		}
 	};
-	static constexpr size_t                                    WrittenMemoSlots = 1024;
-	std::unique_ptr<std::array<WrittenMemo, WrittenMemoSlots>> m_written_memo =
-	    std::make_unique<std::array<WrittenMemo, WrittenMemoSlots>>();
+	static constexpr size_t                                                 WrittenMemoSlots = 1024;
+	std::unique_ptr<std::array<std::array<WrittenMemo, 2>, WrittenMemoSlots>> m_written_memo =
+	    std::make_unique<std::array<std::array<WrittenMemo, 2>, WrittenMemoSlots>>();
+	std::array<uint8_t, WrittenMemoSlots> m_written_memo_way {};
 	static constexpr uint64_t StreamLeap = CACHING_PAGESIZE * 128;
 	std::array<uint64_t, 16>  m_growth_ends {};
 	uint32_t                  m_growth_next = 0;
