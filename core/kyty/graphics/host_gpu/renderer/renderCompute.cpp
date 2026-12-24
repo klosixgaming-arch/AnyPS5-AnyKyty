@@ -1070,9 +1070,6 @@ struct IndirectThreadPass {
 		                              vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eHost,
 		                          {}, 1, &after, 0, nullptr, 0, nullptr);
 		if (schedule_drain) {
-			scheduler.Current().DeferHostReadBarrier(clamps->buffer.Handle(),
-			                                         vk::PipelineStageFlagBits::eComputeShader,
-			                                         vk::AccessFlagBits::eShaderWrite);
 			scheduler.DeferHostOperation([clamps = clamps, tick] { clamps->FinishTick(tick); });
 		}
 	}
