@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -131,19 +132,21 @@ Value InitialValue(Flag flag) {
 	return u1 ? Value(false) : Value(0u);
 }
 
-enum class ReadStep { Start, SetValue, PushPhiArgument };
+enum class ReadStep { Start, SetValue, PushPhiArgument, CollectJoin };
 
 struct ReadState {
 	Block*   block = nullptr;
 	Value    result;
-	Inst*    phi  = nullptr;
-	size_t   pred = 0;
-	ReadStep step = ReadStep::Start;
+	Inst*    phi       = nullptr;
+	size_t   pred      = 0;
+	size_t   join_base = 0;
+	ReadStep step      = ReadStep::Start;
 };
 
 class Pass {
 public:
-	explicit Pass(size_t block_count): incomplete_phis(block_count) {
+	explicit Pass(size_t block_count)
+	    : incomplete_phis(block_count), active_joins(block_count, 0u) {
 		definitions.Init(block_count);
 		stack.reserve(32u);
 	}
@@ -191,9 +194,21 @@ public:
 						incomplete_phis[block->Definition()].emplace_back(Variable(variable), &phi);
 						state.result = Value(&phi);
 					} else if (const auto predecessors = block->ImmPredecessors();
-					           predecessors.size() == 1) {
+					           predecessors.empty()) {
+						state.result = InitialValue(variable);
+					} else if (predecessors.size() == 1) {
 						state.step = ReadStep::SetValue;
 						stack.push_back({.block = predecessors.front()});
+						break;
+					} else if (join_depth < MaxJoinDepth &&
+					           active_joins[block->Definition()] == 0u &&
+					           PredecessorsVisitedFirst(block, predecessors)) {
+						++join_depth;
+						active_joins[block->Definition()] = 1u;
+						state.join_base                   = join_values.size();
+						state.pred                        = 0;
+						state.step                        = ReadStep::CollectJoin;
+						stack.push_back({.block = predecessors[0]});
 						break;
 					} else {
 						auto& phi = *block->PrependNewInst(block->begin(), ValueOpcode::Phi);
@@ -217,6 +232,54 @@ public:
 					state.phi->AddPhiOperand(predecessors[state.pred], state.result);
 					state.pred++;
 					prepare_phi();
+					break;
+				}
+				case ReadStep::CollectJoin: {
+					const auto predecessors = block->ImmPredecessors();
+					if (const auto& existing = definitions.Get(block, variable);
+					    !existing.IsEmpty()) {
+						join_values.resize(state.join_base);
+						active_joins[block->Definition()] = 0u;
+						--join_depth;
+						stack.pop_back();
+						stack.back().result = existing;
+						break;
+					}
+					join_values.push_back(state.result);
+					++state.pred;
+					if (state.pred < predecessors.size()) {
+						stack.push_back({.block = predecessors[state.pred]});
+						break;
+					}
+					const auto base = state.join_base;
+					Value      same;
+					bool       trivial = true;
+					for (size_t index = base; index < join_values.size(); ++index) {
+						const auto value = join_values[index].Resolve();
+						if (value == same) {
+							continue;
+						}
+						if (!same.IsEmpty()) {
+							trivial = false;
+							break;
+						}
+						same = value;
+					}
+					Value result = same;
+					if (!trivial) {
+						auto& phi = *block->PrependNewInst(block->begin(), ValueOpcode::Phi);
+						phi.SetFlags(PhiFlags(variable));
+						for (size_t index = 0; index < predecessors.size(); ++index) {
+							phi.AddPhiOperand(predecessors[index], join_values[base + index]);
+						}
+						result = Value(&phi);
+					}
+					join_values.resize(base);
+					active_joins[block->Definition()] = 0u;
+					--join_depth;
+					Write(variable, block, result);
+					stack.pop_back();
+					stack.back().result = result;
 					break;
 				}
 			}
@@ -290,9 +353,22 @@ private:
 		return same;
 	}
 
+	static constexpr uint32_t MaxJoinDepth = 64u;
+
+	static bool PredecessorsVisitedFirst(const Block*             block,
+	                                     std::span<Block* const> predecessors) {
+		const auto own = block->Definition();
+		return std::ranges::all_of(predecessors, [own](const Block* predecessor) {
+			return predecessor->Definition() < own;
+		});
+	}
+
 	std::vector<std::vector<std::pair<Variable, Inst*>>> incomplete_phis;
 	DefTable                                             definitions;
 	std::vector<ReadState>                               stack;
+	std::vector<Value>                                   join_values;
+	std::vector<uint8_t>                                 active_joins;
+	uint32_t                                             join_depth = 0u;
 };
 
 void VisitInstruction(Pass& pass, Block* block, Inst& inst) {
