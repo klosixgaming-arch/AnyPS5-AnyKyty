@@ -371,8 +371,6 @@ void EliminateDeadCode(const BlockList& blocks) {
 	} while (changed);
 }
 
-namespace {
-
 bool IsLaneLocal(ValueOpcode op) {
 	switch (op) {
 		case ValueOpcode::Identity:
@@ -537,6 +535,7 @@ bool IsLaneLocal(ValueOpcode op) {
 		case ValueOpcode::FPMaxTri32:
 		case ValueOpcode::FPMedTri32:
 		case ValueOpcode::FPRecip32:
+		case ValueOpcode::FPRecipIFlag32:
 		case ValueOpcode::FPRecipSqrt32:
 		case ValueOpcode::FPSqrt:
 		case ValueOpcode::FPSin:
@@ -556,6 +555,8 @@ bool IsLaneLocal(ValueOpcode op) {
 		default: return false;
 	}
 }
+
+namespace {
 
 bool IsPredicatedPerLane(const Inst& inst) {
 	const auto op = inst.GetOpcode();

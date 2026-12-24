@@ -28,7 +28,7 @@ uint32_t CountSelects(const IR::BlockList& blocks) {
 		for (const auto& inst: *block) {
 			const auto op = inst.GetOpcode();
 			if (op == IR::ValueOpcode::SelectU1 || op == IR::ValueOpcode::SelectU32 ||
-			    op == IR::ValueOpcode::SelectF32) {
+			    op == IR::ValueOpcode::SelectF32 || op == IR::ValueOpcode::SelectF64) {
 				++count;
 			}
 		}
@@ -64,7 +64,7 @@ void TestChainedGuardedSelectsForwarded() {
 	(void)sink;
 
 	Check(CountSelects(blocks) == 2u, "expected 2 selects before forwarding");
-	IR::ForwardGuardedSelects(blocks);
+	Check(IR::ForwardGuardedSelects(blocks) == 1u, "expected 1 select forwarded");
 	IR::EliminateDeadCode(blocks);
 	Check(CountSelects(blocks) == 1u, "expected intermediate select to be eliminated");
 	Check(add2.Arg(0).Resolve() == IR::Value(&a), "expected guarded ALU to read true arm directly");
@@ -98,7 +98,7 @@ void TestMismatchedGuardAndNonLaneLocalBlocked() {
 	                                  {IR::Value(&sink_vec), IR::Value(true)});
 	(void)sink;
 
-	IR::ForwardGuardedSelects(blocks);
+	Check(IR::ForwardGuardedSelects(blocks) == 0u, "expected 0 selects forwarded");
 	IR::EliminateDeadCode(blocks);
 	Check(CountSelects(blocks) == 3u, "expected mismatched-guard and non-lane-local selects kept");
 	Check(sel2.Arg(1).Resolve() == IR::Value(&sel1),
@@ -119,12 +119,82 @@ void TestBranchConditionSelectPinned() {
 	                                  {IR::Value(&cond), IR::Value(true), IR::Value(false)});
 	block->condition = IR::Value(&sel);
 
-	IR::ForwardGuardedSelects(blocks);
-	IR::EliminateDeadCode(blocks);
+	Check(IR::ForwardGuardedSelects(blocks) == 0u, "expected pinned branch select not forwarded");
+	Check(block->Instructions().size() == 2u, "expected branch condition instructions kept");
 	Check(sel.GetOpcode() == IR::ValueOpcode::SelectU1,
 	      "expected branch-condition select not invalidated");
 	Check(block->condition.Resolve() == IR::Value(&sel),
 	      "expected branch condition preserved");
+	DestroyBlocks(storage);
+}
+
+void TestPinnedBranchConditionConsumerNotMiscompiled() {
+	std::vector<std::unique_ptr<IR::Block>> storage;
+	storage.push_back(std::make_unique<IR::Block>());
+	auto*         block = storage.back().get();
+	IR::BlockList blocks {block};
+
+	auto& lane    = block->AppendNewInst(IR::ValueOpcode::LaneId, {});
+	auto& cond    = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(0u)});
+	auto& sel1    = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&cond), IR::Value(1u), IR::Value(0u)});
+	auto& cmp     = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&sel1), IR::Value(0u)});
+	auto& sel2    = block->AppendNewInst(IR::ValueOpcode::SelectU1,
+	                                     {IR::Value(&cond), IR::Value(&cmp), IR::Value(false)});
+	auto& out_val = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&sel2), IR::Value(1u), IR::Value(0u)});
+	auto& vec     = block->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&out_val), IR::Value(&out_val), IR::Value(&out_val), IR::Value(&out_val)});
+	block->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&vec), IR::Value(true)});
+	block->condition = IR::Value(&cmp);
+
+	Check(IR::ForwardGuardedSelects(blocks) == 0u,
+	      "expected pinned branch condition consumer to block forwarding");
+	Check(cmp.Arg(0).Resolve() == IR::Value(&sel1),
+	      "expected pinned branch condition operand not rewritten");
+	Check(sel1.GetOpcode() == IR::ValueOpcode::SelectU32,
+	      "expected select feeding pinned branch condition not invalidated");
+	DestroyBlocks(storage);
+}
+
+void TestSelectF64Forwarded() {
+	std::vector<std::unique_ptr<IR::Block>> storage;
+	storage.push_back(std::make_unique<IR::Block>());
+	auto*         block = storage.back().get();
+	IR::BlockList blocks {block};
+
+	auto& cond    = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(1u), IR::Value(0u)});
+	auto& a       = block->AppendNewInst(IR::ValueOpcode::BitCastF64U64, {IR::Value(uint64_t {1})});
+	auto& old_val = block->AppendNewInst(IR::ValueOpcode::BitCastF64U64, {IR::Value(uint64_t {2})});
+	auto& sel1    = block->AppendNewInst(IR::ValueOpcode::SelectF64,
+	                                     {IR::Value(&cond), IR::Value(&a), IR::Value(&old_val)});
+	auto& add2    = block->AppendNewInst(IR::ValueOpcode::FPAdd64, {IR::Value(&sel1), IR::Value(&a)});
+	auto& sel2    = block->AppendNewInst(IR::ValueOpcode::SelectF64,
+	                                     {IR::Value(&cond), IR::Value(&add2), IR::Value(&sel1)});
+	auto& bits    = block->AppendNewInst(IR::ValueOpcode::BitCastU64F64, {IR::Value(&sel2)});
+	auto& lo      = block->AppendNewInst(IR::ValueOpcode::CompositeExtractU64,
+	                                     {IR::Value(&bits), IR::Value(0u)});
+	block->AppendNewInst(IR::ValueOpcode::ReferenceU32, {IR::Value(&lo)});
+
+	Check(IR::ForwardGuardedSelects(blocks) == 1u, "expected 1 SelectF64 forwarded");
+	IR::EliminateDeadCode(blocks);
+	Check(CountSelects(blocks) == 1u, "expected intermediate SelectF64 eliminated");
+	Check(add2.Arg(0).Resolve() == IR::Value(&a), "expected FPAdd64 to read true arm directly");
+	Check(sel2.Arg(2).Resolve() == IR::Value(&old_val),
+	      "expected outer SelectF64 false arm to read inner false arm directly");
+	DestroyBlocks(storage);
+}
+
+void TestZeroSelectFastExit() {
+	std::vector<std::unique_ptr<IR::Block>> storage;
+	storage.push_back(std::make_unique<IR::Block>());
+	auto*         block = storage.back().get();
+	IR::BlockList blocks {block};
+
+	auto& add = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(1u), IR::Value(2u)});
+	block->AppendNewInst(IR::ValueOpcode::ReferenceU32, {IR::Value(&add)});
+	Check(IR::ForwardGuardedSelects(blocks) == 0u, "expected 0 forwarded with no selects");
 	DestroyBlocks(storage);
 }
 
@@ -134,6 +204,9 @@ int main() {
 	TestChainedGuardedSelectsForwarded();
 	TestMismatchedGuardAndNonLaneLocalBlocked();
 	TestBranchConditionSelectPinned();
+	TestPinnedBranchConditionConsumerNotMiscompiled();
+	TestSelectF64Forwarded();
+	TestZeroSelectFastExit();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u failures\n", Name, g_failures);
 		return 1;

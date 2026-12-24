@@ -603,8 +603,9 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
 	}
-	IR::ForwardGuardedSelects(ir.blocks);
-	IR::EliminateDeadCode(ir.blocks);
+	if (IR::ForwardGuardedSelects(ir.blocks) != 0) {
+		IR::EliminateDeadCode(ir.blocks);
+	}
 
 	std::vector<IR::Block*> bounded_walks;
 	if (!options.rt_emulation) {
