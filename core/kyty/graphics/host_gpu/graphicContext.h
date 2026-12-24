@@ -262,6 +262,10 @@ struct GraphicContext {
 		const auto reserve = std::min<uint64_t>(share(15), 2ull << 30u);
 		return share(low ? 80 : 85) - reserve;
 	}
+	[[nodiscard]] static constexpr uint64_t TextureSpillThreshold(uint64_t limit) noexcept {
+		constexpr uint64_t LargeHeapLimit = 10ull << 30u;
+		return limit > LargeHeapLimit ? limit - limit / 4u : limit / 2u;
+	}
 	[[nodiscard]] LocalMemorySample GetLocalMemoryUsage() const;
 	[[nodiscard]] bool      LocalMemoryCrowded() const;
 	[[nodiscard]] uint64_t  LocalBlockSpace() const;
