@@ -1826,6 +1826,39 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	auto&       table  = OwnTable();
 	Spec::State* const spec_state =
 	    ::kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 ? Spec::Current() : nullptr;
+	auto&      texture_cache_early    = m_context.GetTextureCache();
+	const auto images_epoch_early     = texture_cache_early.ImagesEpoch();
+	const bool own_early              = spec_state == nullptr;
+	const bool early_targets_due      = !own_early || draw_state.emitted_epoch != images_epoch_early;
+	const auto settled_epoch_early    = early_targets_due ? texture_cache_early.ColorClearEpoch() : 0u;
+	bool       early_needs_meta_clear = false;
+	if (early_targets_due) {
+		for (const auto& target: draw_state.targets) {
+			auto* image = texture_cache_early.m_slot_images.try_get(target.id);
+			if (image == nullptr || image->serial != target.serial || !image->registered || image->binding.needs_rebind ||
+			    !image->SafeToDownload())
+				return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
+			if (target.metadata != 0 && target.requested.IsDepth() &&
+			    texture_cache_early.IsMetaCleared(target.metadata, target.slice)) {
+				const auto& rc = buffer.GetRegisters().GetRenderControl();
+				if (!own_early || !draw_state.rendering.depth_stencil_attachment.has_depth ||
+				    rc.depth_clear_enable || rc.stencil_clear_enable)
+					return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
+					       TableResult::Native;
+				early_needs_meta_clear = true;
+			}
+			if (!target.requested.IsDepth() &&
+			    (target.requested.metadata.kind == ImageMetadataKind::Dcc ||
+			     target.requested.metadata.kind == ImageMetadataKind::Cmask) &&
+			    !texture_cache_early.ColorClearSettled({target.requested, target.view, TextureCache::BindingType::RenderTarget},
+			                                           target.clear_memo)) {
+				if (!own_early)
+					return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
+					       TableResult::Native;
+				early_needs_meta_clear = true;
+			}
+		}
+	}
 	auto&       cache  = *m_native_xpr;
 	const auto& sh     = buffer.GetShaders();
 	const auto  stages = pair.programs[1] != nullptr ? 2u : 1u;
@@ -1960,10 +1993,61 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	const bool read_after_write = set->read_after_write;
 	const bool in_place      = same_command && emit.state == &draw_state && table.last_set == set &&
 	                      table.images_epoch == images_epoch && own && !read_after_write;
+	const NativeXprDrawState::Target* htile_clear_target = nullptr;
 	if (!in_place) {
 		const bool due_targets = !own || draw_state.emitted_epoch != images_epoch;
-		if (due_targets && !NativeXprEmitTargets(draw_state, vk_buffer))
-			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
+		if (due_targets) {
+			if (early_targets_due && !early_needs_meta_clear && images_epoch == images_epoch_early &&
+			    texture_cache.ColorClearEpoch() == settled_epoch_early) {
+				for (const auto& target: draw_state.targets) {
+					auto& image = texture_cache.GetImage(target.id);
+					image.Transit(target.layout, target.access, target.range, vk_buffer);
+				}
+			} else if (!own) {
+				if (!NativeXprEmitTargets(draw_state, vk_buffer))
+					return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
+					       TableResult::Native;
+			} else {
+				for (const auto& target: draw_state.targets) {
+					auto* image = texture_cache.m_slot_images.try_get(target.id);
+					if (image == nullptr || image->serial != target.serial || !image->registered ||
+					    image->binding.needs_rebind || !image->SafeToDownload())
+						return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
+						       TableResult::Native;
+					if (!target.requested.IsDepth() &&
+					    (target.requested.metadata.kind == ImageMetadataKind::Dcc ||
+					     target.requested.metadata.kind == ImageMetadataKind::Cmask)) {
+						TextureCache::ImageDesc color_desc {target.requested, target.view,
+						                                    TextureCache::BindingType::RenderTarget};
+						if (!texture_cache.ColorClearSettled(color_desc, target.clear_memo)) {
+							const auto found     = texture_cache.FindImage(color_desc);
+							auto*      refreshed = texture_cache.m_slot_images.try_get(target.id);
+							if (found != target.id || refreshed == nullptr || refreshed->serial != target.serial ||
+							    !refreshed->registered || refreshed->binding.needs_rebind ||
+							    !refreshed->SafeToDownload() ||
+							    !texture_cache.ColorClearSettled(
+							        {target.requested, target.view, TextureCache::BindingType::RenderTarget},
+							        target.clear_memo))
+								return LiveCounters::Add(LiveCounters::TableDrawNative),
+								       Spec::Refuse("table: targets"), TableResult::Native;
+						}
+					}
+					if (target.metadata != 0 && target.requested.IsDepth() &&
+					    texture_cache.IsMetaCleared(target.metadata, target.slice)) {
+						const auto& rc = buffer.GetRegisters().GetRenderControl();
+						if (!draw_state.rendering.depth_stencil_attachment.has_depth || rc.depth_clear_enable ||
+						    rc.stencil_clear_enable || htile_clear_target != nullptr)
+							return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
+							       TableResult::Native;
+						htile_clear_target = &target;
+					}
+				}
+				for (const auto& target: draw_state.targets) {
+					auto& image = texture_cache.GetImage(target.id);
+					image.Transit(target.layout, target.access, target.range, vk_buffer);
+				}
+			}
+		}
 		const bool due_transit = !own || set->transit_epoch != images_epoch || set->transit_state != &draw_state ||
 		                         read_after_write;
 		if (due_transit && !TableTransit(*set, vk_buffer, &draw_state))
@@ -1984,7 +2068,31 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			            draw_state.rendering.num_color_attachments);
 		return Spec::Refuse("table: variant colors"), TableResult::Native;
 	}
-	buffer.BeginRendering(draw_state.rendering);
+	if (htile_clear_target != nullptr) {
+		auto clear_view        = htile_clear_target->view;
+		clear_view.layer_count = std::min(clear_view.layer_count, draw_state.rendering.num_layers);
+		if (texture_cache.ConsumeHtileClear(htile_clear_target->id, clear_view)) {
+			RenderState cleared                          = draw_state.rendering;
+			const auto& hw                               = buffer.GetRegisters();
+			cleared.depth_stencil_attachment.depth_clear = true;
+			if (htile_clear_target->requested.metadata.stencil_compressed) {
+				cleared.depth_stencil_attachment.stencil_clear = true;
+			}
+			cleared.depth_stencil_attachment.clear_value[0] = std::bit_cast<uint32_t>(hw.GetDepthClearValue());
+			cleared.depth_stencil_attachment.clear_value[1] = hw.GetStencilClearValue();
+			buffer.BeginRendering(cleared);
+		} else {
+			texture_cache.GetImage(htile_clear_target->id)
+			    .Transit(htile_clear_target->layout, htile_clear_target->access, htile_clear_target->range, vk_buffer);
+			buffer.BeginRendering(draw_state.rendering);
+		}
+		if (own) {
+			draw_state.emitted_epoch = set->transit_epoch = texture_cache.ImagesEpoch();
+			set->transit_state                            = &draw_state;
+		}
+	} else {
+		buffer.BeginRendering(draw_state.rendering);
+	}
 	const bool query_bias = m_context.GetOcclusionQueries().Counting();
 	if (!same_command || emit.state != &draw_state || emit.query_bias != query_bias)
 		NativeXprEmitDynamic(cache, vk_buffer, draw_state, same_command, query_bias);
