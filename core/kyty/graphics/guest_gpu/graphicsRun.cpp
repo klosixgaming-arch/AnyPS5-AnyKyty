@@ -857,7 +857,9 @@ void GuestGpu::ResolveThread() {
 		}
 		PipelineCache::RetireAheadGuestWrites(m_executed.Load());
 		uint32_t table_hint = 0;
-		if (operation->kind == GpuOperationKind::DrawIndex || operation->kind == GpuOperationKind::DrawIndirect) {
+		if (operation->kind == GpuOperationKind::DrawIndex ||
+		    operation->kind == GpuOperationKind::DrawAuto ||
+		    operation->kind == GpuOperationKind::DrawIndirect) {
 			table_hint = executor.TableHint(*operation->state.shaders);
 			if ((table_hint & 1u) != 0 && Scout::Running()) {
 				const auto& shaders = *operation->state.shaders;
@@ -886,6 +888,7 @@ void GuestGpu::ResolveThread() {
 		                              operation->kind == GpuOperationKind::DispatchIndirect;
 		const auto resolve_begin    = Common::SteadyNs();
 		if ((operation->kind == GpuOperationKind::DrawIndex ||
+		     operation->kind == GpuOperationKind::DrawAuto ||
 		     operation->kind == GpuOperationKind::DrawIndirect) &&
 		    table_hint == 1u) {
 			operation->ahead_note = RenderExecutor::AheadNote::TableSkip;
@@ -4794,11 +4797,26 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 }
 
 void CommandProcessor::ExecuteDrawAuto(const GpuOperation& operation, DrawAutoArgs args) {
-
 	if (args.instance_count == 0) {
 		args.instance_count = ResolveNumInstances(operation);
 	}
-	m_renderer.GetRenderExecutor().DrawAuto(CurrentBuffer(), args);
+	auto& executor = m_renderer.GetRenderExecutor();
+	if (args.indirect.address == 0) {
+		DrawIndexArgs table_args {};
+		table_args.index_count    = args.vertex_count;
+		table_args.instance_count = args.instance_count;
+		table_args.base_vertex    = static_cast<int32_t>(args.first_vertex);
+		table_args.first_instance = args.first_instance;
+		table_args.offset_source  = args.offset_source;
+		if (executor.TableXprTry(CurrentBuffer(), 0, 1, 0, 0, 0, vk::IndexType::eUint16, &table_args, false)) {
+			executor.NoteTableServed();
+			return;
+		}
+	}
+	executor.DrawAuto(CurrentBuffer(), args);
+	if (args.indirect.address == 0) {
+		executor.NativeXprEndDraw();
+	}
 }
 
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {

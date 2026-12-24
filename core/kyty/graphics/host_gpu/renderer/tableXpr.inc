@@ -255,6 +255,7 @@ struct RenderExecutor::TablePair {
 	std::vector<TableVariant>                                   variants;
 	uint32_t                                                    variant_hint = 0;
 	uint64_t                                                    store_frame = 0, store_state = 0;
+	uint64_t                                                    draw_auto_first_frame = UINT64_MAX;
 	std::unordered_map<uint64_t, std::unique_ptr<TableImageSet>, HashedKey> sets;
 	TableImageSet*                                              last_set = nullptr;
 	TableImageSet*                                              previous_set = nullptr;
@@ -568,6 +569,15 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		return Spec::Refuse("table: frame generation camera"), TableResult::Native;
 	const auto request_store = [&] {
 		if (Spec::Current() != nullptr) return Spec::Refuse("table store"), TableResult::Native;
+		if (direct != nullptr && !direct->indexed) {
+			if (pair.draw_auto_first_frame == UINT64_MAX) {
+				pair.draw_auto_first_frame = frame;
+				return Spec::Refuse("deferred: DrawAuto first frame"), TableResult::Native;
+			}
+			if (pair.draw_auto_first_frame == frame) {
+				return Spec::Refuse("deferred: DrawAuto first frame"), TableResult::Native;
+			}
+		}
 		if (pair.waiting) {
 			if (!pair.waiting->load(std::memory_order_acquire))
 				return Spec::Refuse("deferred: programs compiling"), LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Deferred;
@@ -991,6 +1001,13 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		if (!current && own && (texture || dep.desc.type == TextureCache::BindingType::Storage) &&
 		    !m_context.GetCommandScheduler().Current().IsInvalid()) {
 			auto       desc  = dep.desc;
+			if ((desc.info.metadata.kind == ImageMetadataKind::Dcc ||
+			     desc.info.metadata.kind == ImageMetadataKind::Cmask) &&
+			    !desc.info.metadata.range.Empty() &&
+			    !Libs::LibKernel::Memory::IsBackingOrZeroReadable(desc.info.metadata.range.address,
+			                                                      desc.info.metadata.range.size)) {
+				return false;
+			}
 			const bool taken = !TextureCache::ViewFitsImage(desc) ||
 			                   (textures.FindImage(desc) == dep.id && desc.view_info == dep.desc.view_info);
 			image            = textures.m_slot_images.try_get(dep.id);
@@ -1835,9 +1852,18 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (early_targets_due) {
 		for (const auto& target: draw_state.targets) {
 			auto* image = texture_cache_early.m_slot_images.try_get(target.id);
-			if (image == nullptr || image->serial != target.serial || !image->registered || image->binding.needs_rebind ||
-			    !image->SafeToDownload())
+			if (image == nullptr || image->serial != target.serial || !image->registered || image->depth_id ||
+			    image->binding.needs_rebind)
 				return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
+			if (!image->SafeToDownload()) {
+				if (!own_early || target.requested.IsDepth() ||
+				    (image->IsCpuDirty() &&
+				     !Libs::LibKernel::Memory::IsBackingOrZeroReadable(
+				         target.requested.data.address, target.requested.data.size)))
+					return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
+					       TableResult::Native;
+				early_needs_meta_clear = true;
+			}
 			if (target.metadata != 0 && target.requested.IsDepth() &&
 			    texture_cache_early.IsMetaCleared(target.metadata, target.slice)) {
 				const auto& rc = buffer.GetRegisters().GetRenderControl();
@@ -1852,7 +1878,9 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			     target.requested.metadata.kind == ImageMetadataKind::Cmask) &&
 			    !texture_cache_early.ColorClearSettled({target.requested, target.view, TextureCache::BindingType::RenderTarget},
 			                                           target.clear_memo)) {
-				if (!own_early)
+				if (!own_early || (!target.requested.metadata.range.Empty() &&
+				                   !Libs::LibKernel::Memory::IsBackingOrZeroReadable(
+				                       target.requested.metadata.range.address, target.requested.metadata.range.size)))
 					return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
 					       TableResult::Native;
 				early_needs_meta_clear = true;
@@ -2010,20 +2038,55 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			} else {
 				for (const auto& target: draw_state.targets) {
 					auto* image = texture_cache.m_slot_images.try_get(target.id);
-					if (image == nullptr || image->serial != target.serial || !image->registered ||
-					    image->binding.needs_rebind || !image->SafeToDownload())
+					if (image == nullptr || image->serial != target.serial || !image->registered || image->depth_id ||
+					    image->binding.needs_rebind)
 						return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
 						       TableResult::Native;
-					if (!target.requested.IsDepth() &&
-					    (target.requested.metadata.kind == ImageMetadataKind::Dcc ||
-					     target.requested.metadata.kind == ImageMetadataKind::Cmask)) {
+					if (target.requested.IsDepth()) {
+						if (!image->SafeToDownload())
+							return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
+							       TableResult::Native;
+						if (target.metadata != 0 && texture_cache.IsMetaCleared(target.metadata, target.slice)) {
+							const auto& rc = buffer.GetRegisters().GetRenderControl();
+							if (!draw_state.rendering.depth_stencil_attachment.has_depth || rc.depth_clear_enable ||
+							    rc.stencil_clear_enable || htile_clear_target != nullptr)
+								return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
+								       TableResult::Native;
+							htile_clear_target = &target;
+						}
+					} else {
 						TextureCache::ImageDesc color_desc {target.requested, target.view,
 						                                    TextureCache::BindingType::RenderTarget};
-						if (!texture_cache.ColorClearSettled(color_desc, target.clear_memo)) {
+						const auto meta_readable = [&] {
+							return (color_desc.info.metadata.kind != ImageMetadataKind::Dcc &&
+							        color_desc.info.metadata.kind != ImageMetadataKind::Cmask) ||
+							       color_desc.info.metadata.range.Empty() ||
+							       Libs::LibKernel::Memory::IsBackingOrZeroReadable(
+							           color_desc.info.metadata.range.address, color_desc.info.metadata.range.size);
+						};
+						if (!image->SafeToDownload()) {
+							if (image->IsCpuDirty() &&
+							    !Libs::LibKernel::Memory::IsBackingOrZeroReadable(
+							        color_desc.info.data.address, color_desc.info.data.size))
+								return LiveCounters::Add(LiveCounters::TableDrawNative),
+								       Spec::Refuse("table: targets"), TableResult::Native;
+							(void)texture_cache.FindRenderTarget(target.id, color_desc);
+							image = texture_cache.m_slot_images.try_get(target.id);
+							if (image == nullptr || image->serial != target.serial || !image->registered ||
+							    image->depth_id || image->binding.needs_rebind || !image->SafeToDownload())
+								return LiveCounters::Add(LiveCounters::TableDrawNative),
+								       Spec::Refuse("table: targets"), TableResult::Native;
+						}
+						if ((target.requested.metadata.kind == ImageMetadataKind::Dcc ||
+						     target.requested.metadata.kind == ImageMetadataKind::Cmask) &&
+						    !texture_cache.ColorClearSettled(color_desc, target.clear_memo)) {
+							if (!meta_readable())
+								return LiveCounters::Add(LiveCounters::TableDrawNative),
+								       Spec::Refuse("table: targets"), TableResult::Native;
 							const auto found     = texture_cache.FindImage(color_desc);
 							auto*      refreshed = texture_cache.m_slot_images.try_get(target.id);
 							if (found != target.id || refreshed == nullptr || refreshed->serial != target.serial ||
-							    !refreshed->registered || refreshed->binding.needs_rebind ||
+							    !refreshed->registered || refreshed->depth_id || refreshed->binding.needs_rebind ||
 							    !refreshed->SafeToDownload() ||
 							    !texture_cache.ColorClearSettled(
 							        {target.requested, target.view, TextureCache::BindingType::RenderTarget},
@@ -2032,15 +2095,6 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 								       Spec::Refuse("table: targets"), TableResult::Native;
 						}
 					}
-					if (target.metadata != 0 && target.requested.IsDepth() &&
-					    texture_cache.IsMetaCleared(target.metadata, target.slice)) {
-						const auto& rc = buffer.GetRegisters().GetRenderControl();
-						if (!draw_state.rendering.depth_stencil_attachment.has_depth || rc.depth_clear_enable ||
-						    rc.stencil_clear_enable || htile_clear_target != nullptr)
-							return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
-							       TableResult::Native;
-						htile_clear_target = &target;
-					}
 				}
 				for (const auto& target: draw_state.targets) {
 					auto& image = texture_cache.GetImage(target.id);
@@ -2048,7 +2102,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 				}
 			}
 		}
-		const bool due_transit = !own || set->transit_epoch != images_epoch || set->transit_state != &draw_state ||
+		const auto post_images_epoch = texture_cache.ImagesEpoch();
+		const bool due_transit = !own || set->transit_epoch != post_images_epoch || set->transit_state != &draw_state ||
 		                         read_after_write;
 		if (due_transit && !TableTransit(*set, vk_buffer, &draw_state))
 			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
@@ -2141,7 +2196,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			vk_buffer.drawIndexed(direct->index_count, direct->instance_count, 0,
 			                      static_cast<int32_t>(vertex_offset) + direct->base_vertex, 0);
 		else
-			vk_buffer.draw(direct->index_count, direct->instance_count, vertex_offset, 0);
+			vk_buffer.draw(direct->index_count, direct->instance_count,
+			               vertex_offset + static_cast<uint32_t>(direct->base_vertex), 0);
 	}
 	for (uint32_t group = 0; group < groups; ++group) {
 		if (vertex_arguments)
@@ -2372,6 +2428,15 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		TableCount::Add(cause, TableCount::PairRefused);
 		Spec::Refuse("store: pair refused");
 	};
+	if (unstorable != nullptr && std::string_view(unstorable) == "unstorable: not indexed") {
+		const bool ancillary = state.ps_active && state.ps_input_info.ps_ancillary;
+		if (ShaderRecompiler::IR::PushData::GraphicsDrawDwords(
+		        false, state.ps_input_info.object_primitive_id, ancillary) != 0)
+			return refuse("unstorable: draw data", "unstorable: draw data");
+		if (state.vertex_info[0].buffers_num != 0)
+			return refuse("unstorable: vertex buffers", "unstorable: vertex buffers");
+		unstorable = nullptr;
+	}
 	if (unstorable != nullptr) return refuse(unstorable, unstorable);
 	if (state.VertexStages().size() != 1 || state.vertex_info[0].stage.module == nullptr ||
 	    state.vertex_info[0].logical_stage == ShaderType::Mesh || state.vertex_info[0].user_clip_planes != 0 ||
@@ -2749,27 +2814,33 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 	}
 	NativeXprDirectDraw direct_draw;
 	if (direct != nullptr) {
+		const bool direct_indexed = direct->index_addr != nullptr;
 		if (direct->indirect.address != 0 || direct->offset_source != DrawOffsetSource::DrawState ||
-		    direct->index_addr == nullptr || direct->index_count == 0 || direct->instance_count == 0 ||
-		    direct->first_instance != 0 || direct->index_type_and_size > 1)
+		    direct->index_count == 0 || direct->instance_count == 0 || direct->first_instance != 0 ||
+		    (direct_indexed && direct->index_type_and_size > 1))
 			return Spec::Refuse(direct->indirect.address != 0                         ? "xpr: direct shape (indirect address)"
 			                    : direct->offset_source != DrawOffsetSource::DrawState ? "xpr: direct shape (offset source)"
-			                    : direct->index_addr == nullptr                        ? "xpr: direct shape (no indices)"
 			                    : direct->index_count == 0 || direct->instance_count == 0 ? "xpr: direct shape (empty)"
 			                    : direct->first_instance != 0                           ? "xpr: direct shape (first instance)"
 			                                                                            : "xpr: direct shape (8-bit indices)"),
 			       false;
-		index_base  = reinterpret_cast<uint64_t>(direct->index_addr);
-		index_bytes = uint64_t {direct->index_count} * (direct->index_type_and_size == 0 ? 2u : 4u);
-		index_type  = direct->index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+		if (direct_indexed) {
+			index_base  = reinterpret_cast<uint64_t>(direct->index_addr);
+			index_bytes = uint64_t {direct->index_count} * (direct->index_type_and_size == 0 ? 2u : 4u);
+			index_type  = direct->index_type_and_size == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+		} else {
+			index_base  = 0;
+			index_bytes = 0;
+		}
 		direct_draw = {.index_address  = index_base,
 		               .index_count    = direct->index_count,
 		               .instance_count = direct->instance_count,
 		               .base_vertex    = direct->base_vertex,
-		               .indexed        = true,
+		               .indexed        = direct_indexed,
 		               .indirect       = false};
 	}
-	if (index_base == 0 || index_bytes == 0) return Spec::Refuse("xpr: no indices"), false;
+	if ((direct == nullptr || direct_draw.indexed) && (index_base == 0 || index_bytes == 0))
+		return Spec::Refuse("xpr: no indices"), false;
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	(void)NativeXprState();
@@ -2793,8 +2864,24 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 	} else {
 		const auto& ucfg = buffer.GetUserConfig();
 		const auto& ctx  = buffer.GetRegisters();
+		bool        depth_control_refused = false;
+		if (direct != nullptr && !direct_draw.indexed) {
+			const auto& rc = ctx.GetRenderControl();
+			const auto& z  = ctx.GetDepthRenderTarget();
+			const auto& ov = ctx.GetDepthRenderOverride();
+			const bool  depth_stencil_copy =
+			    ctx.GetColorControl().mode == 0 &&
+			    ((ov.force_z_dirty && ov.force_z_valid && z.z_info.format != Prospero::DepthFormat::kInvalid &&
+			      z.z_read_base_addr != 0 && z.z_write_base_addr != 0 && z.z_read_base_addr != z.z_write_base_addr) ||
+			     (ov.force_stencil_dirty && ov.force_stencil_valid &&
+			      z.stencil_info.format != Prospero::StencilFormat::kInvalid && z.stencil_read_base_addr != 0 &&
+			      z.stencil_write_base_addr != 0 && z.stencil_read_base_addr != z.stencil_write_base_addr));
+			depth_control_refused =
+			    rc.copy_depth_to_color || rc.depth_clear_enable || rc.stencil_clear_enable || depth_stencil_copy;
+		}
 		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kTriList && !ctx.HasObjectPrimitiveIdOutput() &&
-		    ctx.GetColorControl().mode <= 1u && (ucfg.GetPrimitiveResetControl() & 0x1u) == 0) {
+		    ctx.GetColorControl().mode <= 1u && (ucfg.GetPrimitiveResetControl() & 0x1u) == 0 &&
+		    !depth_control_refused) {
 			m_native_xpr->state_key = NativeXprStateKeyOf(buffer, &m_state_key_cache, m_context_id, m_user_config_id);
 			m_table_try_refused     = false;
 			result = TableTry(buffer, commands, index_base, index_bytes, index_type, direct_ptr);
@@ -2808,6 +2895,7 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 			Spec::Refuse(ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList ? "xpr: plain list (primitive type)"
 			             : ctx.HasObjectPrimitiveIdOutput()                     ? "xpr: plain list (primitive id)"
 			             : ctx.GetColorControl().mode > 1u                      ? "xpr: plain list (color control mode)"
+			             : depth_control_refused                                ? "xpr: plain list (depth control)"
 			                                                                    : "xpr: plain list (primitive reset)");
 		}
 	}
