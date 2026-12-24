@@ -572,6 +572,15 @@ int main() {
 		const auto& picked2 = idle.PickIdle(100);
 		Check(picked2.size() == 4 && picked2.front() == 0 && picked2.back() == 3,
 		      "idle local picks whole unaddressed idle local chunks");
+		Check(MirrorEviction::ShouldEvictIdleLocal(0, 0), "idle local runs when target is unknown");
+		Check(!MirrorEviction::ShouldEvictIdleLocal(18'000 * MiB, 30'000 * MiB),
+		      "idle local skips when local VRAM has ample headroom");
+		Check(!MirrorEviction::ShouldEvictIdleLocal(22'500 * MiB - 1, 30'000 * MiB),
+		      "idle local skips just below 75 percent of target");
+		Check(MirrorEviction::ShouldEvictIdleLocal(22'500 * MiB, 30'000 * MiB),
+		      "idle local runs at 75 percent of target");
+		Check(MirrorEviction::ShouldEvictIdleLocal(31'000 * MiB, 30'000 * MiB),
+		      "idle local runs above target");
 	}
 	std::printf("kyty_shim_mirror_eviction: ok (%u checks)\n", checks);
 	return 0;
