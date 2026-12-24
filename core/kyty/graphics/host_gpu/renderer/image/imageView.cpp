@@ -293,20 +293,26 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info, std::source_locati
 	auto        normalized = view_info;
 	const bool  is_storage = static_cast<bool>(normalized.usage & vk::ImageUsageFlagBits::eStorage);
 	const auto  image_aspect = FullAspectMask(image.format);
-	if (image_aspect & vk::ImageAspectFlagBits::eDepth &&
-	    ImageViewOps::IsFormatDepthCompatible(normalized.format)) {
-		normalized.format = image.format;
-		normalized.aspect = vk::ImageAspectFlagBits::eDepth;
-	}
-	if (image_aspect & vk::ImageAspectFlagBits::eStencil &&
-	    ImageViewOps::IsStencilViewFormat(normalized.format)) {
-		normalized.format = image.format;
-		normalized.aspect = vk::ImageAspectFlagBits::eStencil;
+	if (image_aspect != vk::ImageAspectFlagBits::eColor) [[unlikely]] {
+		if ((image_aspect & vk::ImageAspectFlagBits::eDepth) &&
+		    ImageViewOps::IsFormatDepthCompatible(normalized.format)) {
+			normalized.format = image.format;
+			normalized.aspect = vk::ImageAspectFlagBits::eDepth;
+		}
+		if ((image_aspect & vk::ImageAspectFlagBits::eStencil) &&
+		    ImageViewOps::IsStencilViewFormat(normalized.format)) {
+			normalized.format = image.format;
+			normalized.aspect = vk::ImageAspectFlagBits::eStencil;
+		}
 	}
 	normalized.usage = is_storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags {};
-	for (const auto& cached: views) {
-		if (cached.info == normalized) {
-			return cached.view;
+	for (size_t i = 0; i < views.size(); ++i) {
+		if (views[i].info == normalized) {
+			const auto found = views[i].view;
+			if (i != 0u) {
+				std::swap(views[0], views[i]);
+			}
+			return found;
 		}
 	}
 
