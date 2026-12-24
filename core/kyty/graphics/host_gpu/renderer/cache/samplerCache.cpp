@@ -15,8 +15,14 @@ SamplerCache::~SamplerCache() {
 }
 
 vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool integer_border, bool depth_compare) {
-	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], integer_border, depth_compare};
+	const uint32_t   flags = (static_cast<uint32_t>(integer_border) << 1u) | static_cast<uint32_t>(depth_compare);
+	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], flags};
+	auto&            slot = m_fast_cache[HashKey(key) & (FastCacheSize - 1u)];
+	if (slot.sampler != nullptr && slot.key == key) [[likely]] {
+		return slot.sampler;
+	}
 	if (auto iter = m_samplers.find(key); iter != m_samplers.end()) {
+		slot = {key, iter->second};
 		return iter->second;
 	}
 
@@ -159,6 +165,7 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || vk_sampler == nullptr);
 
 	m_samplers.emplace(key, vk_sampler);
+	slot = {key, vk_sampler};
 	return vk_sampler;
 }
 
