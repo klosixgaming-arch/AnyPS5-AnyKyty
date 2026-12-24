@@ -535,7 +535,7 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 	for (uint32_t heap = 0; heap < limited->memoryHeapCount; ++heap) {
 		const auto limit = limited->memoryHeaps[heap].size;
 		if (limit < physical.memoryHeaps[heap].size &&
-		    budgets[heap].statistics.blockBytes >= limit / 2) {
+		    budgets[heap].statistics.blockBytes >= GraphicContext::TextureSpillThreshold(limit)) {
 			pressure = true;
 			break;
 		}
