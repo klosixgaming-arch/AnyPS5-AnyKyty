@@ -39,6 +39,7 @@ alignas(8) std::uint64_t    g_snapshot_value = 0;
 std::atomic<int>           g_store_replays {0};
 std::atomic<std::uint64_t> g_stored_begin {0};
 std::atomic<std::uint64_t> g_stored_size {0};
+std::atomic<bool>          g_allow_emulate {false};
 Replay::ReplayStormTracker* g_storm = nullptr;
 std::atomic<std::uint64_t>  g_storm_now {0};
 #ifndef _WIN32
@@ -83,21 +84,27 @@ bool ProtectGuest(bool readable, bool writable = false) {
 #endif
 }
 
-bool ReplayWriteFault(Replay::Context& context, std::uint64_t address) {
-    const auto eligible = [](std::uint64_t ea, std::uint64_t size) {
-        const auto guest = reinterpret_cast<std::uint64_t>(g_guest);
-        return g_eligible.load() && ea >= guest && ea + size <= guest + PageSize;
-    };
-    if (!Replay::StartStore(context, address, eligible, Backing)) return false;
-    ++g_replays;
-    return true;
-}
-
 void NoteFinished(const Replay::StoreRange& stored) {
     if (stored.size == 0) return;
     ++g_store_replays;
     g_stored_begin = stored.begin;
     g_stored_size  = stored.size;
+}
+
+bool ReplayWriteFault(Replay::Context& context, std::uint64_t address) {
+    const auto eligible = [](std::uint64_t ea, std::uint64_t size) {
+        const auto guest = reinterpret_cast<std::uint64_t>(g_guest);
+        return g_eligible.load() && ea >= guest && ea + size <= guest + PageSize;
+    };
+    if (g_allow_emulate.load()) {
+        Replay::StoreRange emulated;
+        if (!Replay::StartStore(context, address, eligible, Backing, &emulated)) return false;
+        NoteFinished(emulated);
+    } else if (!Replay::StartStore(context, address, eligible, Backing)) {
+        return false;
+    }
+    ++g_replays;
+    return true;
 }
 
 bool StepReadFault(Replay::Context& context, std::uint64_t address) {
@@ -125,8 +132,8 @@ bool ReplayReadFault(Replay::Context& context, std::uint64_t address) {
         const auto exact = [address](std::uint64_t ea, std::uint64_t size) {
             return ea == address && size == g_snapshot_bytes.load();
         };
-        if (!Replay::Start(context, address, exact, from_copy, true)) return false;
-    } else if (!Replay::Start(context, address, eligible, Backing)) {
+        if (!Replay::Start(context, address, exact, from_copy, true, g_allow_emulate.load())) return false;
+    } else if (!Replay::Start(context, address, eligible, Backing, false, g_allow_emulate.load())) {
         return false;
     }
     ++g_replays;
@@ -200,6 +207,7 @@ void Install(int number, void (*handler)(int, siginfo_t*, void*), int blocked) {
 struct Outcome {
     int replays;
     int fallbacks;
+    int traps;
 };
 
 template <typename Body>
@@ -210,8 +218,10 @@ Outcome Run(Body&& body, bool eligible = true) {
     const int fallbacks = g_fallbacks;
     const int traps     = g_traps;
     body();
-    const Outcome outcome {g_replays - replays, g_fallbacks - fallbacks};
-    Require(g_traps - traps == outcome.replays, "a replay did not receive exactly one single-step event");
+    const Outcome outcome {g_replays - replays, g_fallbacks - fallbacks, g_traps - traps};
+    if (!g_allow_emulate.load()) {
+        Require(outcome.traps == outcome.replays, "a replay did not receive exactly one single-step event");
+    }
     return outcome;
 }
 
@@ -375,6 +385,29 @@ void Decoding() {
     Require(Width({0xD9, 0x02}) == Replay::Span && Width({0x48, 0x0F, 0xA3, 0x02}) == Replay::Span &&
                 Width({0xF2, 0xF3, 0x0F, 0x10, 0x02}) == Replay::Span,
             "unknown or conflicting encoding did not fall back to the cache line span");
+    {
+        const std::array<std::uint8_t, 4> movsx16 {0x66, 0x0F, 0xBF, 0x02};
+        Replay::Operand operand {};
+        Replay::EmulatedLoad load {};
+        Require(Replay::DecodeEmulatableLoad(movsx16.data(), operand, load) && load.size == 2 &&
+                    load.kind == Replay::EmulatedLoadKind::GprLow16 && load.dst == 0,
+                "66 0F BF decoded with wrong emulated load kind or width");
+        std::uint16_t source = 0x1280u;
+#ifdef _WIN32
+        CONTEXT ctx {};
+        ctx.Rax = 0xAABBCCDDEEFF0000ull;
+#else
+        ucontext_t ctx {};
+        ctx.uc_mcontext.gregs[REG_RAX] = static_cast<greg_t>(0xAABBCCDDEEFF0000ull);
+#endif
+        Require(Replay::ApplyEmulatedLoad(ctx, load, 0, &source), "66 0F BF ApplyEmulatedLoad failed");
+#ifdef _WIN32
+        Require(ctx.Rax == 0xAABBCCDDEEFF1280ull, "66 0F BF corrupted destination register");
+#else
+        Require(static_cast<std::uint64_t>(ctx.uc_mcontext.gregs[REG_RAX]) == 0xAABBCCDDEEFF1280ull,
+                "66 0F BF corrupted destination register");
+#endif
+    }
 }
 
 std::uint32_t StoreSize(std::initializer_list<std::uint8_t> bytes, int* shifted = nullptr) {
@@ -619,7 +652,6 @@ void AddressOnly() {
             "monitorx was stepped over on a page the GPU tracking does not protect");
 }
 
-#ifndef _WIN32
 void StoreThrough(std::uint64_t address, std::uint64_t value, std::uint64_t& base_after) {
     std::uint64_t base = address;
     asm volatile("mov %1, (%0)" : "+d"(base) : "c"(value) : "memory");
@@ -634,8 +666,16 @@ void StoreImmediate(std::uint64_t address) {
     asm volatile("movl $0x5a5aa5a5, (%0)" : : "d"(address) : "memory");
 }
 
+void StoreSignedQwordImmediate(std::uint64_t address) {
+    asm volatile("movq $-12345, (%0)" : : "d"(address) : "memory");
+}
+
 void StoreVector(std::uint64_t address, const std::uint8_t* bytes) {
     asm volatile("movups (%1), %%xmm0\n\tmovups %%xmm0, (%0)" : : "d"(address), "r"(bytes) : "xmm0", "memory");
+}
+
+void StoreHighHalf(std::uint64_t address, const std::uint8_t* bytes) {
+    asm volatile("movups (%1), %%xmm0\n\tmovhps %%xmm0, (%0)" : : "d"(address), "r"(bytes) : "xmm0", "memory");
 }
 
 void StoreSelf(std::uint64_t address) {
@@ -652,7 +692,7 @@ Outcome RunStore(Body&& body, bool eligible = true) {
     g_stored_size  = 0;
     const int stores = g_store_replays;
     const auto outcome = Run(std::forward<Body>(body), eligible);
-    Require(g_store_replays - stores == outcome.replays, "a replayed store did not report its range on the single-step event");
+    Require(g_store_replays - stores == outcome.replays, "a replayed store did not report its range");
     return outcome;
 }
 
@@ -696,7 +736,238 @@ void StoreReplaying() {
     result = RunStore([&] { AddInPlace(Address(576), 1); });
     Require(result.replays == 0 && result.fallbacks >= 1 && Backed(576) == Value + 1, "a read-modify-write was replayed as a store");
 }
+
+void LoadLowHalfKeepHi(std::uint64_t address, const std::uint8_t* seed, std::uint8_t* out) {
+    asm volatile("movups (%1), %%xmm0\n\tmovlps (%0), %%xmm0\n\tmovups %%xmm0, (%2)"
+                 :
+                 : "d"(address), "r"(seed), "r"(out)
+                 : "xmm0", "memory");
+}
+
+void LoadHighHalfKeepLow(std::uint64_t address, const std::uint8_t* seed, std::uint8_t* out) {
+    asm volatile("movups (%1), %%xmm0\n\tmovhps (%0), %%xmm0\n\tmovups %%xmm0, (%2)"
+                 :
+                 : "d"(address), "r"(seed), "r"(out)
+                 : "xmm0", "memory");
+}
+
+void LoadDup64(std::uint64_t address, std::uint8_t* out) {
+    asm volatile("movddup (%0), %%xmm0\n\tmovups %%xmm0, (%1)" : : "d"(address), "r"(out) : "xmm0", "memory");
+}
+
+#ifdef _WIN32
+void VexLoad128(std::uint64_t address, const std::uint8_t* seed32, std::uint8_t* out32) {
+    asm volatile(".byte 0xc5, 0xfc, 0x10, 0x01\n\t"
+                 ".byte 0xc5, 0xf8, 0x10, 0x02\n\t"
+                 ".byte 0xc5, 0xfc, 0x11, 0x00\n\t"
+                 ".byte 0xc5, 0xf8, 0x77"
+                 :
+                 : "d"(address), "c"(seed32), "a"(out32)
+                 : "xmm0", "memory");
+}
+
+void VexLoad256(std::uint64_t address, const std::uint8_t* seed32, std::uint8_t* out32) {
+    asm volatile(".byte 0xc5, 0xfc, 0x10, 0x01\n\t"
+                 ".byte 0xc5, 0xfc, 0x10, 0x02\n\t"
+                 ".byte 0xc5, 0xfc, 0x11, 0x00\n\t"
+                 ".byte 0xc5, 0xf8, 0x77"
+                 :
+                 : "d"(address), "c"(seed32), "a"(out32)
+                 : "xmm0", "memory");
+}
+
+void VexBroadcast32To256(std::uint64_t address, const std::uint8_t* seed32, std::uint8_t* out32) {
+    asm volatile(".byte 0xc5, 0xfc, 0x10, 0x01\n\t"
+                 ".byte 0xc4, 0xe2, 0x7d, 0x18, 0x02\n\t"
+                 ".byte 0xc5, 0xfc, 0x11, 0x00\n\t"
+                 ".byte 0xc5, 0xf8, 0x77"
+                 :
+                 : "d"(address), "c"(seed32), "a"(out32)
+                 : "xmm0", "memory");
+}
+
+void VexStore256(std::uint64_t address, const std::uint8_t* src32) {
+    asm volatile(".byte 0xc5, 0xfc, 0x10, 0x01\n\t"
+                 ".byte 0xc5, 0xfc, 0x11, 0x02\n\t"
+                 ".byte 0xc5, 0xf8, 0x77"
+                 :
+                 : "d"(address), "c"(src32)
+                 : "xmm0", "memory");
+}
+
+void VexLoad256AfterVzeroupper(std::uint64_t address, std::uint8_t* out32, std::uint8_t* ymm1_out32) {
+    asm volatile(".byte 0xc5, 0xf8, 0x77\n\t"
+                 ".byte 0xc5, 0xfc, 0x10, 0x02\n\t"
+                 ".byte 0xc5, 0xfc, 0x11, 0x00\n\t"
+                 ".byte 0xc5, 0xfc, 0x11, 0x09\n\t"
+                 ".byte 0xc5, 0xf8, 0x77"
+                 :
+                 : "d"(address), "a"(out32), "c"(ymm1_out32)
+                 : "xmm0", "xmm1", "memory");
+}
+
+void VexLoad128ClearsZmmHi(std::uint64_t address, const std::uint8_t* seed64, std::uint8_t* out64) {
+    asm volatile(".byte 0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x01\n\t"
+                 ".byte 0xc5, 0xf8, 0x10, 0x02\n\t"
+                 ".byte 0x62, 0xf1, 0xfe, 0x48, 0x7f, 0x00\n\t"
+                 ".byte 0xc5, 0xf8, 0x77"
+                 :
+                 : "d"(address), "c"(seed64), "a"(out64)
+                 : "xmm0", "memory");
+}
+
+void VexLoad256ClearsZmmHi(std::uint64_t address, const std::uint8_t* seed64, std::uint8_t* out64) {
+    asm volatile(".byte 0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x01\n\t"
+                 ".byte 0xc5, 0xfc, 0x10, 0x02\n\t"
+                 ".byte 0x62, 0xf1, 0xfe, 0x48, 0x7f, 0x00\n\t"
+                 ".byte 0xc5, 0xf8, 0x77"
+                 :
+                 : "d"(address), "c"(seed64), "a"(out64)
+                 : "xmm0", "memory");
+}
 #endif
+
+void EmulatedLoadAndStoreReplaying() {
+    g_allow_emulate.store(true);
+    std::uint64_t base  = 0;
+    std::uint64_t value = 0;
+    auto          res   = Run([&] { value = LoadThrough(Address(64), base); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 && value == Word && base == Address(64),
+            "emulated 64-bit load did not complete without single-step traps");
+
+    alignas(16) std::uint8_t seed16[16];
+    alignas(16) std::uint8_t out16[16];
+    for (std::size_t i = 0; i < 16; i++) seed16[i] = static_cast<std::uint8_t>(0xA0u + i);
+    res = Run([&] { LoadLowHalfKeepHi(Address(64), seed16, out16); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                std::memcmp(out16, &Word, 8) == 0 && std::memcmp(out16 + 8, seed16 + 8, 8) == 0,
+            "emulated movlps did not preserve upper 64 bits without trapping");
+
+    res = Run([&] { LoadHighHalfKeepLow(Address(64), seed16, out16); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                std::memcmp(out16, seed16, 8) == 0 && std::memcmp(out16 + 8, &Word, 8) == 0,
+            "emulated movhps did not preserve lower 64 bits without trapping");
+
+    res = Run([&] { LoadDup64(Address(64), out16); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                std::memcmp(out16, &Word, 8) == 0 && std::memcmp(out16 + 8, &Word, 8) == 0,
+            "emulated movddup did not duplicate 64 bits without trapping");
+
+    alignas(64) std::uint8_t vec32[32];
+    for (std::size_t i = 0; i < 32; i++) vec32[i] = static_cast<std::uint8_t>(0x30u + i);
+    std::memcpy(g_backing + 768, vec32, 32);
+
+#ifdef _WIN32
+    if (__builtin_cpu_supports("avx")) {
+        alignas(32) std::uint8_t seed32[32];
+        alignas(32) std::uint8_t out32[32];
+        std::memset(seed32, 0xEE, sizeof(seed32));
+        std::memset(out32, 0xCC, sizeof(out32));
+        res = Run([&] { VexLoad128(Address(768), seed32, out32); });
+        std::uint8_t zero16[16] {};
+        Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                    std::memcmp(out32, vec32, 16) == 0 && std::memcmp(out32 + 16, zero16, 16) == 0,
+                "emulated vmovups xmm did not load and zero upper YMM without trapping");
+
+        std::memset(out32, 0xCC, sizeof(out32));
+        res = Run([&] { VexLoad256(Address(768), seed32, out32); });
+        Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                    std::memcmp(out32, vec32, 32) == 0,
+                "emulated vmovups ymm did not load 32 bytes without trapping");
+
+        std::memset(out32, 0xCC, sizeof(out32));
+        alignas(32) std::uint8_t ymm1_out32[32];
+        std::memset(ymm1_out32, 0xCC, sizeof(ymm1_out32));
+        res = Run([&] { VexLoad256AfterVzeroupper(Address(768), out32, ymm1_out32); });
+        Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                    std::memcmp(out32, vec32, 32) == 0 && std::memcmp(ymm1_out32 + 16, zero16, 16) == 0,
+                "emulated vmovups ymm after vzeroupper trapped or failed to keep other upper YMM lanes zeroed");
+
+        std::memset(out32, 0xCC, sizeof(out32));
+        res = Run([&] { VexBroadcast32To256(Address(768), seed32, out32); });
+        bool broadcast_ok = res.replays == 1 && res.fallbacks == 0 && res.traps == 0;
+        for (std::size_t lane = 0; lane < 8 && broadcast_ok; lane++) {
+            broadcast_ok = std::memcmp(out32 + lane * 4, vec32, 4) == 0;
+        }
+        Require(broadcast_ok, "emulated vbroadcastss ymm did not broadcast without trapping");
+
+        if (__builtin_cpu_supports("avx512f")) {
+            alignas(64) std::uint8_t seed64[64];
+            alignas(64) std::uint8_t out64[64];
+            std::uint8_t             zero32[32] {};
+            std::memset(seed64, 0xDD, sizeof(seed64));
+            std::memset(out64, 0xAA, sizeof(out64));
+            res = Run([&] { VexLoad128ClearsZmmHi(Address(768), seed64, out64); });
+            Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                        std::memcmp(out64, vec32, 16) == 0 && std::memcmp(out64 + 16, zero16, 16) == 0 &&
+                        std::memcmp(out64 + 32, zero32, 32) == 0,
+                    "emulated vmovups xmm on AVX-512 host did not zero ZMM upper bits without trapping");
+
+            std::memset(out64, 0xAA, sizeof(out64));
+            res = Run([&] { VexLoad256ClearsZmmHi(Address(768), seed64, out64); });
+            Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                        std::memcmp(out64, vec32, 32) == 0 && std::memcmp(out64 + 32, zero32, 32) == 0,
+                    "emulated vmovups ymm on AVX-512 host did not zero ZMM upper bits without trapping");
+        }
+    }
+#endif
+
+    constexpr std::uint64_t StoreVal = 0xCAFEBABE11223344ull;
+    res = RunStore([&] { StoreThrough(Address(832), StoreVal, base); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                Backed(832) == StoreVal && base == Address(832) &&
+                g_stored_begin == Address(832) && g_stored_size == 8,
+            "emulated 64-bit GPR store trapped or wrote wrong bytes");
+
+    res = RunStore([&] { StoreSelf(Address(848)); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                Backed(848) == Address(848) && g_stored_begin == Address(848) && g_stored_size == 8,
+            "emulated self-storing mov [rdx], rdx trapped or wrote wrong bytes");
+
+    res = RunStore([&] { StoreByte(Address(860), 0x5Du); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                g_backing[860] == 0x5Du && g_stored_begin == Address(860) && g_stored_size == 1,
+            "emulated byte store trapped or wrote wrong bytes");
+
+    res = RunStore([&] { StoreImmediate(Address(864)); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                static_cast<std::uint32_t>(Backed(864)) == 0x5a5aa5a5u &&
+                g_stored_begin == Address(864) && g_stored_size == 4,
+            "emulated 32-bit immediate store trapped or wrote wrong bytes");
+
+    res = RunStore([&] { StoreSignedQwordImmediate(Address(872)); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                Backed(872) == static_cast<std::uint64_t>(std::int64_t {-12345}) &&
+                g_stored_begin == Address(872) && g_stored_size == 8,
+            "emulated 64-bit sign-extended immediate store trapped or wrote wrong bytes");
+
+    alignas(16) std::uint8_t store16[16];
+    for (std::size_t i = 0; i < 16; i++) store16[i] = static_cast<std::uint8_t>(0x70u + i);
+    res = RunStore([&] { StoreVector(Address(896), store16); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                std::memcmp(g_backing + 896, store16, 16) == 0 &&
+                g_stored_begin == Address(896) && g_stored_size == 16,
+            "emulated movups store trapped or wrote wrong bytes");
+
+    res = RunStore([&] { StoreHighHalf(Address(928), store16); });
+    Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                std::memcmp(g_backing + 928, store16 + 8, 8) == 0 &&
+                g_stored_begin == Address(928) && g_stored_size == 8,
+            "emulated movhps store trapped or wrote wrong bytes");
+
+#ifdef _WIN32
+    if (__builtin_cpu_supports("avx")) {
+        alignas(32) std::uint8_t store32[32];
+        for (std::size_t i = 0; i < 32; i++) store32[i] = static_cast<std::uint8_t>(0xB0u + i);
+        res = RunStore([&] { VexStore256(Address(960), store32); });
+        Require(res.replays == 1 && res.fallbacks == 0 && res.traps == 0 &&
+                    std::memcmp(g_backing + 960, store32, 32) == 0 &&
+                    g_stored_begin == Address(960) && g_stored_size == 32,
+                "emulated vmovups ymm store trapped or wrote wrong bytes");
+    }
+#endif
+    g_allow_emulate.store(false);
+}
 
 void StormRetirement() {
     Replay::ReplayStormTracker tracker;
@@ -837,7 +1108,7 @@ int main() {
 #ifdef _WIN32
     const HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, PageSize, nullptr);
     Require(mapping != nullptr, "could not create the page mapping");
-    g_guest   = static_cast<std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, PageSize));
+    g_guest   = static_cast<std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, PageSize));
     g_backing = static_cast<std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, PageSize));
     CloseHandle(mapping);
     Require(g_guest != nullptr && g_backing != nullptr, "could not map both views");
@@ -868,9 +1139,8 @@ int main() {
     Replaying();
     AddressOnly();
     StormRetirement();
-#ifndef _WIN32
     StoreReplaying();
-#endif
+    EmulatedLoadAndStoreReplaying();
     g_snapshot_bytes.store(8);
     g_snapshot_value = reinterpret_cast<std::uint64_t>(&g_snapshot_value);
     std::uint64_t captured = 0;
