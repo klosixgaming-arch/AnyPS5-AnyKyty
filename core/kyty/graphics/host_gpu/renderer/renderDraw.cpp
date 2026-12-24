@@ -313,14 +313,16 @@ void RenderExecutor::UpdateGraphicsDynamicStateValues(const CommandBuffer& buffe
 	const auto&        vp  = ctx.GetScreenViewport();
 	const vk::Extent2D framebuffer_extent {rendering.width, rendering.height};
 	constexpr uint32_t viewport_slots = std::size(HW::ScreenViewport {}.viewports);
-	std::array<vk::Viewport, viewport_slots> viewports {};
-	std::array<vk::Rect2D, viewport_slots>   scissors {};
+	std::array<vk::Viewport, viewport_slots> viewports;
+	std::array<vk::Rect2D, viewport_slots>   scissors;
 	const uint32_t viewport_count = indexed_viewports ? viewport_slots : 1;
 	for (uint32_t i = 0; i < viewport_count; i++) {
 		const auto& guest    = vp.viewports[i];
 		auto&       viewport = viewports[i];
 		if (ctx.GetClipControl().clip_disable) {
 			const auto& limits = buffer.GetGraphics().GetPhysicalDeviceProperties().limits;
+			viewport.x      = 0.0f;
+			viewport.y      = 0.0f;
 			viewport.width  = static_cast<float>(std::min(limits.maxViewportDimensions[0], 16384u));
 			viewport.height = static_cast<float>(std::min(limits.maxViewportDimensions[1], 16384u));
 		} else {
@@ -1458,6 +1460,10 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
                                  PreparedVertexBuffers& prepared) {
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
+	if (vs_input_info.buffers_num == 0) {
+		prepared.count = 0;
+		return;
+	}
 
 	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX>          sizes;
 	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> ranges;
@@ -1476,20 +1482,23 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		ranges[range_count++] = {.base_address = vertex.addr, .requested_end = vertex.addr + size};
 	}
 
-	std::sort(ranges.begin(), ranges.begin() + range_count,
-	          [](const VertexBufferRange& left, const VertexBufferRange& right) {
-		          return left.base_address < right.base_address;
-	          });
+	uint32_t merged_count = range_count;
+	if (range_count > 1u) {
+		std::sort(ranges.begin(), ranges.begin() + range_count,
+		          [](const VertexBufferRange& left, const VertexBufferRange& right) {
+			          return left.base_address < right.base_address;
+		          });
 
-	uint32_t merged_count = 0;
-	for (uint32_t i = 0; i < range_count; i++) {
-		const auto& range = ranges[i];
-		if (merged_count != 0 && ranges[merged_count - 1].requested_end >= range.base_address) {
-			auto& merged         = ranges[merged_count - 1];
-			merged.requested_end = std::max(merged.requested_end, range.requested_end);
-			continue;
+		merged_count = 0;
+		for (uint32_t i = 0; i < range_count; i++) {
+			const auto& range = ranges[i];
+			if (merged_count != 0 && ranges[merged_count - 1].requested_end >= range.base_address) {
+				auto& merged         = ranges[merged_count - 1];
+				merged.requested_end = std::max(merged.requested_end, range.requested_end);
+				continue;
+			}
+			ranges[merged_count++] = range;
 		}
-		ranges[merged_count++] = range;
 	}
 	const auto merged_ranges = std::span(ranges).first(merged_count);
 
@@ -1516,17 +1525,28 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			continue;
 		}
 
-		const auto range = std::ranges::find_if(merged_ranges, [&](const VertexBufferRange& value) {
-			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
-		});
-		if (range == merged_ranges.end()) {
+		const VertexBufferRange* range_ptr = nullptr;
+		if (merged_count == 1u) {
+			if (vertex.addr >= merged_ranges[0].base_address &&
+			    vertex.addr < merged_ranges[0].acquired_end) {
+				range_ptr = &merged_ranges[0];
+			}
+		} else {
+			const auto range = std::ranges::find_if(merged_ranges, [&](const VertexBufferRange& value) {
+				return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
+			});
+			if (range != merged_ranges.end()) {
+				range_ptr = &(*range);
+			}
+		}
+		if (range_ptr == nullptr) {
 			EXIT("vertex buffer address is outside the acquired range: addr=0x%016" PRIx64 "\n",
 			     vertex.addr);
 		}
 
-		prepared.buffers[i] = range->buffer->Handle();
-		prepared.offsets[i] = range->offset + vertex.addr - range->base_address;
-		prepared.sizes[i]   = std::min(size, range->acquired_end - vertex.addr);
+		prepared.buffers[i] = range_ptr->buffer->Handle();
+		prepared.offsets[i] = range_ptr->offset + vertex.addr - range_ptr->base_address;
+		prepared.sizes[i]   = std::min(size, range_ptr->acquired_end - vertex.addr);
 	}
 }
 
@@ -2399,35 +2419,40 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	                        [](const auto& output) {
 		                        return output.kind == ShaderRecompiler::IR::StageOutputKind::Layer;
 	                        });
-	uint32_t render_layers = std::numeric_limits<uint32_t>::max();
-	for (uint32_t i = 0; i < m_draw_targets->color_count; i++) {
-		render_layers = std::min(render_layers, m_draw_targets->colors[i].desc.view_info.layer_count);
-	}
-	if (m_draw_targets->depth.image_id) {
-		render_layers = std::min(render_layers, m_draw_targets->depth.desc.view_info.layer_count);
-	}
-	if (render_layers == std::numeric_limits<uint32_t>::max()) {
-		render_layers = 1u;
-	}
-	const uint32_t max_mesh_layers   = limits.maxMeshOutputLayers;
-	bool           split_mesh_layers = mesh_exports_layer && render_layers > max_mesh_layers;
-	if (split_mesh_layers) {
-		EXIT_IF(max_mesh_layers == 0u);
-		const auto& mesh_program = state.vertex_info[0].stage.module->info;
-		const bool  mesh_writes_memory =
-		    mesh_program.has_address_writes || mesh_program.info.uses_gds ||
-		    std::ranges::any_of(mesh_program.info.buffers, [](const auto& b) { return b.written; }) ||
-		    std::ranges::any_of(mesh_program.info.images, [](const auto& img) { return img.written; });
-		const char* whole = m_draw_targets->depth.image_id ? "it has a depth target"
-		                    : mesh_writes_memory          ? "its mesh shader writes memory"
-		                                                  : nullptr;
-		if (whole != nullptr) {
-			split_mesh_layers = false;
-			static std::atomic_bool logged = false;
-			if (!logged.exchange(true, std::memory_order_relaxed)) {
-				std::printf("mesh layer windows: a draw of %u layers above the host limit of %u runs whole, since %s "
-				            "(hash=0x%016" PRIx64 ")\n",
-				            render_layers, max_mesh_layers, whole, mesh_program.shader_hash);
+	uint32_t render_layers     = 1u;
+	uint32_t max_mesh_layers   = 1u;
+	bool     split_mesh_layers = false;
+	if (mesh_exports_layer) {
+		render_layers = std::numeric_limits<uint32_t>::max();
+		for (uint32_t i = 0; i < m_draw_targets->color_count; i++) {
+			render_layers = std::min(render_layers, m_draw_targets->colors[i].desc.view_info.layer_count);
+		}
+		if (m_draw_targets->depth.image_id) {
+			render_layers = std::min(render_layers, m_draw_targets->depth.desc.view_info.layer_count);
+		}
+		if (render_layers == std::numeric_limits<uint32_t>::max()) {
+			render_layers = 1u;
+		}
+		max_mesh_layers   = limits.maxMeshOutputLayers;
+		split_mesh_layers = render_layers > max_mesh_layers;
+		if (split_mesh_layers) {
+			EXIT_IF(max_mesh_layers == 0u);
+			const auto& mesh_program = state.vertex_info[0].stage.module->info;
+			const bool  mesh_writes_memory =
+			    mesh_program.has_address_writes || mesh_program.info.uses_gds ||
+			    std::ranges::any_of(mesh_program.info.buffers, [](const auto& b) { return b.written; }) ||
+			    std::ranges::any_of(mesh_program.info.images, [](const auto& img) { return img.written; });
+			const char* whole = m_draw_targets->depth.image_id ? "it has a depth target"
+			                    : mesh_writes_memory          ? "its mesh shader writes memory"
+			                                                  : nullptr;
+			if (whole != nullptr) {
+				split_mesh_layers = false;
+				static std::atomic_bool logged = false;
+				if (!logged.exchange(true, std::memory_order_relaxed)) {
+					std::printf("mesh layer windows: a draw of %u layers above the host limit of %u runs whole, since %s "
+					            "(hash=0x%016" PRIx64 ")\n",
+					            render_layers, max_mesh_layers, whole, mesh_program.shader_hash);
+				}
 			}
 		}
 	}
