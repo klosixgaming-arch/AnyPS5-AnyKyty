@@ -558,6 +558,8 @@ private:
 	std::unordered_map<uint32_t, std::unique_ptr<Shape>>               m_list_shapes;
 	std::unordered_map<uint32_t, std::unique_ptr<Shape>>               m_fixed_list_shapes;
 	std::unordered_map<ListKey, List, ListKeyHash>                      m_lists;
+	size_t                                                              m_next_list_order  = 0;
+	size_t                                                              m_table_list_slots = 0;
 	std::vector<View*>                                                  m_active;
 	std::vector<List*>                                                  m_active_lists;
 	uint64_t                                                            m_draw         = 1;
