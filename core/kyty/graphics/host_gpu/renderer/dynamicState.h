@@ -46,6 +46,10 @@ struct DynamicState {
 	static constexpr uint32_t DirtyStencilBackReference    = 1u << 15;
 	static constexpr uint32_t DirtyStencilBackWriteMask    = 1u << 16;
 	static constexpr uint32_t DirtyStencilBackCompareMask  = 1u << 17;
+	static constexpr uint32_t DirtyStencilState =
+	    DirtyStencilFrontOps | DirtyStencilFrontReference | DirtyStencilFrontWriteMask |
+	    DirtyStencilFrontCompareMask | DirtyStencilBackOps | DirtyStencilBackReference |
+	    DirtyStencilBackWriteMask | DirtyStencilBackCompareMask;
 	static constexpr uint32_t DirtyCullMode                = 1u << 18;
 	static constexpr uint32_t DirtyFrontFace               = 1u << 19;
 	static constexpr uint32_t DirtyBlendConstants          = 1u << 20;
@@ -109,7 +113,9 @@ struct DynamicState {
 		}
 		const uint32_t active =
 		    dirty_mask & ~((depth_test_enabled ? 0u : DirtyDepthCompareOp) |
-		                   (depth_bounds_test_enabled ? 0u : DirtyDepthBounds));
+		                   (depth_bounds_test_enabled ? 0u : DirtyDepthBounds) |
+		                   (depth_bias_enabled ? 0u : DirtyDepthBias) |
+		                   (stencil_test_enabled ? 0u : DirtyStencilState));
 		if (active == 0) {
 			return;
 		}
