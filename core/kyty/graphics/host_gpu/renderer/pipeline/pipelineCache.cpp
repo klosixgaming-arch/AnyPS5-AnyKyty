@@ -3531,7 +3531,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 	auto&       pixel_info        = state.ps_input_info;
 	const bool  object_primitive_id = context.HasObjectPrimitiveIdOutput();
 	const auto  write_mask          = context.GetRenderTargetMask() & sh.m_cbShaderMask;
-	uint32_t    color_output_mask   = object_primitive_id ? 1u << 7u : 0;
+	uint32_t    color_output_mask   = 0;
 	uint32_t    sx_active_targets   = 0;
 	for (uint32_t index = 0; index < RENDER_COLOR_ATTACHMENTS_MAX; index++) {
 		const auto slot = ShaderPixelExportTarget(sh.m_cbShaderMask, index);
@@ -3546,12 +3546,16 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		}
 	}
 	const auto& db = sh.db_shader_control;
-	const bool pixel_active =
+	const bool guest_pixel_active =
 	    pixel_regs.ps_regs.data_addr != 0 &&
 	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
 	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
 	     db.shader_execute_on_noop || sh.AlphaToMask());
-	if (pixel_active) {
+	const bool pixel_active = guest_pixel_active || object_primitive_id;
+	if (object_primitive_id) {
+		color_output_mask |= 1u << 7u;
+	}
+	if (guest_pixel_active) {
 		const auto& sx = context.GetSxDownconvert();
 		const auto unsupported = sx.UnsupportedManualTargets(sx_active_targets);
 		if (unsupported != 0u) {
@@ -3668,7 +3672,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 	}
 	if (object_primitive_id) {
 		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || mesh_active || tess_active ||
-		                     !pixel_active || (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
+		                     (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
 		                     user_config.GetPrimType() != Prospero::PrimitiveType::kTriList);
 		const auto& target = context.GetRenderTarget(7);
 		EXIT_NOT_IMPLEMENTED(Prospero::ResolveRenderTargetFormat(target.info.format,
@@ -3722,18 +3726,24 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 				        .export_mapping;
 			}
 		}
+		if (guest_pixel_active) {
 #if defined(ANYPS5_KYTY)
-		if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared", "PipelineCache::ResolveGraphicsPrograms",
-		                           0, pixel_regs.ps_regs.data_addr, ahead != nullptr,
-		                           [&] { pixel_params = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info); })) {
-			Common::SkipLog::Fail(Common::SkipLog::Cause::StageNotPrepared);
-			vertex_info[0].stage = {};
-			if (ahead != nullptr) ahead->reads.Fail(AheadRefusal::Stage);
-			return ahead == nullptr;
-		}
+			if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared", "PipelineCache::ResolveGraphicsPrograms",
+			                           0, pixel_regs.ps_regs.data_addr, ahead != nullptr,
+			                           [&] { pixel_params = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info); })) {
+				Common::SkipLog::Fail(Common::SkipLog::Cause::StageNotPrepared);
+				vertex_info[0].stage = {};
+				if (ahead != nullptr) ahead->reads.Fail(AheadRefusal::Stage);
+				return ahead == nullptr;
+			}
 #else
-		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
+			pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 #endif
+		} else {
+			static constexpr std::array<uint32_t, 1> END_PROGRAM {0xbf810000u};
+			pixel_params.code = END_PROGRAM;
+			pixel_params.hash = XXH3_64bits(END_PROGRAM.data(), sizeof(END_PROGRAM));
+		}
 		pixel_info.object_primitive_id = object_primitive_id;
 		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
 			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
