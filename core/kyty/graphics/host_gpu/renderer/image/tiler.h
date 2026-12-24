@@ -160,6 +160,7 @@ private:
 	StreamBuffer&                           m_stream_buffer;
 	std::array<std::unique_ptr<Buffer>, 2>   m_scratch;
 	std::array<uint64_t, 2>                  m_scratch_peak {};
+	std::array<uint32_t, 2>                  m_scratch_idle_windows {};
 	uint32_t                                m_scratch_frames = 0;
 	vk::DescriptorSetLayout                 m_descriptor_layout = nullptr;
 	vk::PipelineLayout                      m_pipeline_layout   = nullptr;
