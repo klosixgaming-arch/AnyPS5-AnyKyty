@@ -39,8 +39,10 @@ public:
 
 	static constexpr uint32_t MaxSampledImages      = 262144;
 	static constexpr uint32_t MaxRuntimeTableImages = 262144;
-	static constexpr size_t   SparePools            = 4;
-	static constexpr uint64_t SpareIdleTrims        = 120;
+	static constexpr size_t   SparePools             = 4;
+	static constexpr size_t   CrowdedSparePools      = 1;
+	static constexpr size_t   CrowdedSpareTablePools = 1;
+	static constexpr uint64_t SpareIdleTrims         = 30;
 
 private:
 	friend struct DescriptorPoolOversizeTestAccess;
