@@ -1454,10 +1454,13 @@ const char* ProbeNoopEventsAndRedundantWritebacksSkipCallbacks(GraphicContext& g
 const char* ProbeDmaDataGpuOrderedAfterWaitAndTracked(GraphicContext& graphics) {
 	constexpr uint64_t Page         = 0x4000;
 	constexpr int      CpuReadWrite = 0x03;
-	constexpr uint64_t MapSize      = 3 * Page;
+	constexpr uint64_t MapSize      = 5 * Page;
 	constexpr uint32_t CopyWords    = 16u;
 	constexpr uint32_t CopyBytes    = CopyWords * sizeof(uint32_t);
+	constexpr uint32_t BigWords     = 256u;
+	constexpr uint32_t BigBytes     = BigWords * sizeof(uint32_t);
 	constexpr uint32_t LabelValue   = 0x55667788u;
+	constexpr uint32_t UpdatedVal   = 0x99AABBCCu;
 	void* mapped = nullptr;
 	Require(sceKernelMapFlexibleMemory(&mapped, MapSize, CpuReadWrite, 0) == 0 && mapped != nullptr,
 	        "could not map memory for DmaData GPU-ordered probe");
@@ -1466,8 +1469,12 @@ const char* ProbeDmaDataGpuOrderedAfterWaitAndTracked(GraphicContext& graphics) 
 	const auto label2    = base + 0x080u;
 	const auto src_label = base + 0x0c0u;
 	const auto src       = base + 0x200u;
+	const auto big_src   = base + 0x400u;
 	const auto dst       = base + Page + 0x200u;
 	const auto dst2      = base + 2 * Page + 0x200u;
+	const auto big_dst   = base + 3 * Page + 0x200u;
+	const auto mod_src   = base + 4 * Page + 0x200u;
+	const auto mod_dst   = base + 4 * Page + 0x800u;
 	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, MapSize); }};
 
 	const std::vector<uint8_t> zeros(MapSize, 0u);
@@ -1477,6 +1484,11 @@ const char* ProbeDmaDataGpuOrderedAfterWaitAndTracked(GraphicContext& graphics) 
 		pattern[i] = 0x11110000u + i;
 	}
 	Libs::LibKernel::Memory::WriteBacking(src, pattern.data(), CopyBytes);
+	std::array<uint32_t, BigWords> big_pattern {};
+	for (uint32_t i = 0; i < BigWords; ++i) {
+		big_pattern[i] = 0x22220000u + i;
+	}
+	Libs::LibKernel::Memory::WriteBacking(big_src, big_pattern.data(), BigBytes);
 
 	const char* failure = nullptr;
 	{
@@ -1503,6 +1515,16 @@ const char* ProbeDmaDataGpuOrderedAfterWaitAndTracked(GraphicContext& graphics) 
 			cmd.push_back(High32(dst_addr));
 			cmd.push_back(bytes);
 		};
+		const auto append_dma_fill = [](std::vector<uint32_t>& cmd, uint64_t dst_addr, uint32_t value,
+		                                uint32_t bytes) {
+			cmd.push_back(KYTY_PM4(7, Pm4::IT_DMA_DATA, 0));
+			cmd.push_back(2u << 29u);
+			cmd.push_back(value);
+			cmd.push_back(0u);
+			cmd.push_back(Low32(dst_addr));
+			cmd.push_back(High32(dst_addr));
+			cmd.push_back(bytes);
+		};
 
 		std::vector<uint32_t> cmd;
 		AppendReleaseMem32(cmd, label1, 1u);
@@ -1519,15 +1541,64 @@ const char* ProbeDmaDataGpuOrderedAfterWaitAndTracked(GraphicContext& graphics) 
 			scheduler.Finish();
 			buffers.ReadMemory(dst, CopyBytes);
 		});
-		if (!dst_gpu_modified) {
-			failure = "DMA_DATA copy after WAIT_REG_MEM did not execute on GPU when force_gpu was active";
+		if (dst_gpu_modified) {
+			failure = "small clean-source DMA_DATA copy marked destination GPU-modified instead of deferring";
 		}
 		if (failure == nullptr) {
 			std::array<uint32_t, CopyWords> actual {};
 			Require(Libs::LibKernel::Memory::TryReadBacking(dst, actual.data(), CopyBytes),
-			        "could not read DMA_DATA destination backing");
+			        "could not read small DMA_DATA destination backing");
 			if (actual != pattern) {
-				failure = "GPU-ordered DMA_DATA copy bytes mismatch";
+				failure = "deferred small DMA_DATA copy bytes mismatch";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_big;
+			AppendReleaseMem32(cmd_big, label1, 3u);
+			AppendReleaseMem32(cmd_big, label2, 4u);
+			AppendWaitRegMem32Equal(cmd_big, label1, 3u);
+			append_dma_copy(cmd_big, big_dst, big_src, BigBytes);
+			AppendWaitRegMem32Equal(cmd_big, label2, 4u);
+			gpu.Submit(cmd_big);
+			gpu.WaitForIdle();
+
+			bool big_gpu_modified = false;
+			gpu.SendCommandSync([&] {
+				big_gpu_modified = buffers.IsRegionGpuModified(big_dst, BigBytes);
+				scheduler.Finish();
+				buffers.ReadMemory(big_dst, BigBytes);
+			});
+			if (!big_gpu_modified) {
+				failure = "large DMA_DATA copy after WAIT_REG_MEM did not execute on GPU when force_gpu was active";
+			}
+			if (failure == nullptr) {
+				std::array<uint32_t, BigWords> actual_big {};
+				Require(Libs::LibKernel::Memory::TryReadBacking(big_dst, actual_big.data(), BigBytes),
+				        "could not read large DMA_DATA destination backing");
+				if (actual_big != big_pattern) {
+					failure = "GPU-ordered large DMA_DATA copy bytes mismatch";
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_mod;
+			AppendReleaseMem32(cmd_mod, label1, 5u);
+			AppendWaitRegMem32Equal(cmd_mod, label1, 5u);
+			append_dma_fill(cmd_mod, mod_src, UpdatedVal, 1024u);
+			append_dma_copy(cmd_mod, mod_dst, mod_src, CopyBytes);
+			gpu.Submit(cmd_mod);
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] {
+				scheduler.Finish();
+				buffers.ReadMemory(mod_dst, CopyBytes);
+			});
+			std::array<uint32_t, CopyWords> actual_mod {};
+			Require(Libs::LibKernel::Memory::TryReadBacking(mod_dst, actual_mod.data(), CopyBytes),
+			        "could not read GPU-modified-source DMA_DATA destination backing");
+			if (std::ranges::any_of(actual_mod, [&](uint32_t word) { return word != UpdatedVal; })) {
+				failure = "DMA_DATA copy from GPU-modified source returned stale bytes";
 			}
 		}
 

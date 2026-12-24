@@ -3481,20 +3481,39 @@ void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
 
 bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 	if (m_wait_labels.empty() || bytes == 0) return false;
-	const auto end = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
+	const auto end   = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
 	const auto begin = Common::AlignDown(address, sizeof(uint32_t));
 	bool       any   = false;
+	uint64_t   run_addr = 0;
+	std::vector<uint32_t> run_words;
+	const auto flush_run = [&] {
+		if (run_words.empty()) return;
+		WriteStreamLabel(run_addr, run_words.data(), run_words.size() * sizeof(uint32_t));
+		run_words.clear();
+		run_addr = 0;
+	};
 	for (;;) {
 		const auto it = m_wait_labels.lower_bound(begin);
-		if (it == m_wait_labels.end() || it->first >= end) return any;
+		if (it == m_wait_labels.end() || it->first >= end) {
+			flush_run();
+			return any;
+		}
 		any = true;
 		const auto word_address = it->first;
 		m_wait_labels.erase(it);
 		if (const auto label = m_scheduler.FindPendingLabel(word_address, sizeof(uint32_t))) {
 			if (!label->gpu_ordered) {
-				WriteWaitLabel(word_address, static_cast<uint32_t>(label->value));
+				const auto word = static_cast<uint32_t>(label->value);
+				if (!run_words.empty() && word_address == run_addr + run_words.size() * sizeof(uint32_t)) {
+					run_words.push_back(word);
+				} else {
+					flush_run();
+					run_addr = word_address;
+					run_words.push_back(word);
+				}
 			}
 		} else if (const auto tick = m_scheduler.PendingGuestTick(word_address, sizeof(uint32_t)); tick != 0) {
+			flush_run();
 			KYTY_FRAME_STAGE(Label);
 			if (tick == m_scheduler.CurrentTick()) {
 				Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitPending);
