@@ -45,6 +45,8 @@ struct GuestMap {
 		const uint8_t*    backing = nullptr;
 	};
 	std::unordered_map<uint64_t, Entry> pages;
+	uint64_t                            dirty_line_mask = 0;
+	uint32_t                            read_line_calls = 0;
 };
 
 GuestMap g_guest_map;
@@ -62,6 +64,19 @@ IR::SrtWalkerPage TestPage(uint64_t address, bool, const uint8_t*& backing) {
 
 bool TestRead(uint64_t, uint32_t&, bool, const uint8_t*) {
 	return false;
+}
+
+bool TestReadLine(uint64_t address, uint32_t& value, bool, const uint8_t* backing, bool& line_clean) {
+	++g_guest_map.read_line_calls;
+	if (backing == nullptr) {
+		line_clean = false;
+		return false;
+	}
+	const uint64_t offset = address & (uint64_t {PageBytes} - 1u);
+	const uint64_t bit    = uint64_t {1} << (offset >> 6u);
+	line_clean            = (g_guest_map.dirty_line_mask & bit) == 0u;
+	std::memcpy(&value, backing + offset, sizeof(value));
+	return true;
 }
 
 struct PageArena {
@@ -258,16 +273,69 @@ void RunDirectHostPagesTest(const IR::ResourcePlan& plan) {
 	g_guest_map.pages.clear();
 }
 
+void RunPerLoadLineCacheTest(const IR::ResourcePlan& plan) {
+	PageArena arena(PageCount);
+	const uintptr_t common_hi  = 0x13u;
+	const uint64_t  guest_base = (uint64_t {common_hi} << 32u) | 0x20000000ull;
+
+	for (size_t i = 0; i < PageCount; ++i) {
+		const uint64_t page_addr = guest_base + i * PageBytes;
+		g_guest_map.pages[page_addr] = {IR::SrtWalkerPage::PerLoad, arena.PagePtr(i)};
+		if (i + 1u < PageCount) {
+			arena.WriteU32(i, 0u, static_cast<uint32_t>(page_addr + PageBytes));
+		}
+		arena.WriteU32(i, 16u, 0x2100u + static_cast<uint32_t>(i));
+		arena.WriteU32(i, 32u, 0x3200u + static_cast<uint32_t>(i));
+	}
+	arena.WriteU32(5u, 8u, 0x12345678u);
+	arena.WriteU32(5u, 12u, 0x87654321u);
+
+	const std::array<uint32_t, 8> ud {
+	    static_cast<uint32_t>(guest_base), static_cast<uint32_t>(common_hi), 0u, 0u,
+	    0x200000u, 4u << 16u, 1u, 0u};
+	IR::SrtRuntime            runtime {.user_data = ud};
+	IR::ResourceSnapshot      snapshot;
+	IR::ResourceSpecialization specialization;
+
+	g_guest_map.dirty_line_mask = 0u;
+	g_guest_map.read_line_calls = 0u;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "MaterializeResources failed for PerLoad clean-line cache test");
+	const uint32_t expected1 = 0x2100u ^ 0x12345678u ^ 0x87654321u ^ 0x3200u;
+	Check(snapshot.buffers.size() == 1u && snapshot.buffers[0].dwords[2] == expected1,
+	      "PerLoad clean-line cache mismatch");
+	const uint32_t clean_calls = g_guest_map.read_line_calls;
+	Check(clean_calls == PageCount,
+	      "PerLoad clean-line cache did not coalesce same-line loads to one call per page");
+
+	g_guest_map.dirty_line_mask = 1u;
+	g_guest_map.read_line_calls = 0u;
+	arena.WriteU32(5u, 8u, 0x11112222u);
+	snapshot       = {};
+	specialization = {};
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "MaterializeResources failed for PerLoad dirty-line test");
+	const uint32_t expected2 = 0x2100u ^ 0x11112222u ^ 0x87654321u ^ 0x3200u;
+	Check(snapshot.buffers.size() == 1u && snapshot.buffers[0].dwords[2] == expected2,
+	      "PerLoad dirty-line test returned stale data");
+	Check(g_guest_map.read_line_calls > clean_calls,
+	      "PerLoad dirty line was erroneously cached across loads");
+
+	g_guest_map.dirty_line_mask = 0u;
+	g_guest_map.pages.clear();
+}
+
 }
 
 int main() {
-	IR::SetSrtWalkerGuestMemory({.page = TestPage, .read = TestRead});
+	IR::SetSrtWalkerGuestMemory({.page = TestPage, .read = TestRead, .read_line = TestReadLine});
 	const auto plan = BuildEvictionPlan();
 	Check(plan.info.buffers.size() == 1u && plan.info.buffers[0].written,
 	      "eviction plan did not track target buffer");
 	if (g_failures == 0) {
 		RunBackingEvictionAndSwapTest(plan);
 		RunDirectHostPagesTest(plan);
+		RunPerLoadLineCacheTest(plan);
 	}
 	if (g_failures != 0) {
 		return 1;
