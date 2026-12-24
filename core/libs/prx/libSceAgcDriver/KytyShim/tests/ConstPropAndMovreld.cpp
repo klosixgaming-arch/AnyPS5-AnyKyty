@@ -157,11 +157,50 @@ void TestConstantPropagationStress() {
 	      "multi-use non-constant chain was lost during constant propagation");
 }
 
+void TestUnreachableEqualityFold() {
+	IR::Program program;
+	program.stage     = ShaderType::Compute;
+	program.wave_size = 64u;
+	program.block_storage.push_back(std::make_unique<IR::Block>());
+	auto* block = program.block_storage.back().get();
+	program.blocks.push_back(block);
+	block->terminator.kind = CFG::TerminatorKind::Return;
+
+	auto& lane    = block->AppendNewInst(IR::ValueOpcode::LaneId);
+	auto& masked  = block->AppendNewInst(IR::ValueOpcode::BitwiseAnd32,
+	                                     {IR::Value(&lane), IR::Value(0x3u)});
+	auto& eq_bad  = block->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                     {IR::Value(&masked), IR::Value(0x7u)});
+	auto& neq_bad = block->AppendNewInst(IR::ValueOpcode::INotEqual32,
+	                                     {IR::Value(&masked), IR::Value(0x7u)});
+	auto& eq_ok   = block->AppendNewInst(IR::ValueOpcode::IEqual32,
+	                                     {IR::Value(&masked), IR::Value(0x2u)});
+	auto& sel1    = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&eq_bad), IR::Value(11u), IR::Value(22u)});
+	auto& sel2    = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&neq_bad), IR::Value(33u), IR::Value(44u)});
+	auto& sel3    = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&eq_ok), IR::Value(55u), IR::Value(66u)});
+	auto& vec     = block->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&sel1), IR::Value(&sel2), IR::Value(&sel3), IR::Value(0u)});
+	block->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&vec), IR::Value(true)});
+
+	IR::ConstantPropagationPass(program.blocks, 64u);
+	Check(sel1.Arg(0).Resolve() == IR::Value(false) || vec.Arg(0).Resolve() == IR::Value(22u),
+	      "impossible equality did not fold to false");
+	Check(sel2.Arg(0).Resolve() == IR::Value(true) || vec.Arg(1).Resolve() == IR::Value(33u),
+	      "impossible inequality did not fold to true");
+	Check(!vec.Arg(2).Resolve().IsImmediate(),
+	      "reachable equality was incorrectly folded");
+}
+
 }
 
 int main() {
 	TestMoveRelDestinationReadsExecOnce();
 	TestConstantPropagationStress();
+	TestUnreachableEqualityFold();
 	if (g_failures != 0u) {
 		std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
 		return 1;
