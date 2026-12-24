@@ -95,7 +95,7 @@ struct RenderExecutor::BoundSetSpec {
 };
 
 struct RenderExecutor::BoundDispatchEntry {
-	static constexpr size_t MaxEntries = 4096;
+	static constexpr size_t MaxEntries = 8192;
 
 	uint64_t                                     learned           = 0;
 	uint64_t                                     args_addr         = 0;
@@ -119,7 +119,7 @@ struct RenderExecutor::BoundDispatchEntry {
 };
 
 struct RenderExecutor::BoundDrawEntry {
-	static constexpr size_t MaxEntries = 4096;
+	static constexpr size_t MaxEntries = 8192;
 
 	struct BoundVertexRange {
 		uint64_t base_address = 0;
@@ -190,6 +190,10 @@ struct RenderExecutor::ThinDispatches {
 	uint64_t            log_frame  = 0;
 	uint64_t            open_ns    = 0;
 	uint64_t            open_frame = 0;
+	std::array<std::vector<uint32_t>, 2>                 scratch_shader_data;
+	std::array<std::vector<vk::DescriptorBufferInfo>, 2> scratch_buffers;
+	std::array<std::vector<vk::DescriptorBufferInfo>, 2> scratch_uniforms;
+	std::vector<std::pair<uint64_t, uint64_t>>           scratch_written_ranges;
 };
 
 static constexpr uint64_t ThinSummaryNs     = 10'000'000'000ull;
@@ -750,10 +754,14 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 		m_context.PrepareHackMarks();
 	}
 
-	std::vector<uint32_t>                    local_shader_data;
-	std::vector<vk::DescriptorBufferInfo>    stage_buffers;
-	std::vector<vk::DescriptorBufferInfo>    stage_uniforms;
-	std::vector<std::pair<uint64_t, uint64_t>> written_ranges;
+	auto& local_shader_data = thin.scratch_shader_data[0];
+	auto& stage_buffers     = thin.scratch_buffers[0];
+	auto& stage_uniforms    = thin.scratch_uniforms[0];
+	auto& written_ranges    = thin.scratch_written_ranges;
+	local_shader_data.clear();
+	stage_buffers.clear();
+	stage_uniforms.clear();
+	written_ranges.clear();
 	const std::span<const uint32_t> threads =
 	    input_info.dispatch_thread_dimensions ? std::span<const uint32_t> {input_info.dispatch_threads_num}
 	                                          : std::span<const uint32_t> {};
@@ -1396,9 +1404,8 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 		vk_buffer.pushDescriptorSetKHR(bind_point, layout, set.set_index, static_cast<uint32_t>(vk_writes.size()),
 		                               vk_writes.data());
 	} else {
-		m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(vk_writes.size()), vk_writes.data(),
-		                                                    0, nullptr);
-		vk_buffer.bindDescriptorSets(bind_point, layout, set.set_index, 1, &dst_set, 0, nullptr);
+		vk_buffer.updateAndBindDescriptorSet(m_context.GetGraphics().device, bind_point, layout, set.set_index,
+		                                     dst_set, static_cast<uint32_t>(vk_writes.size()), vk_writes.data());
 	}
 }
 
@@ -1830,14 +1837,15 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 
 	auto&                                                 buffer_cache = m_context.GetBufferCache();
-	std::array<std::vector<uint32_t>, 2>                  local_shader_data;
+	auto&                                                 local_shader_data = thin.scratch_shader_data;
 	std::array<std::span<const uint32_t>, 2>              stage_data_spans {};
 	std::array<std::span<const uint32_t>, 2>              stage_srt_overrides {};
-	std::array<std::vector<vk::DescriptorBufferInfo>, 2>  stage_buffers;
-	std::array<std::vector<vk::DescriptorBufferInfo>, 2>  stage_uniforms;
+	auto&                                                 stage_buffers = thin.scratch_buffers;
+	auto&                                                 stage_uniforms = thin.scratch_uniforms;
 	std::array<std::span<const vk::DescriptorBufferInfo>, 2> stage_buffer_overrides {};
 	std::array<std::span<const vk::DescriptorBufferInfo>, 2> stage_uniform_overrides {};
-	std::vector<std::pair<uint64_t, uint64_t>>            written_ranges;
+	auto&                                                 written_ranges = thin.scratch_written_ranges;
+	written_ranges.clear();
 	const auto                                            draw_words =
 	    ShaderDrawWords::Of(state.ps_active ? &state.ps_input_info : nullptr, &vs_info);
 
@@ -1854,6 +1862,9 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 			return false;
 		}
 		stage_srt_overrides[s] = snapshot.flattened_srt;
+		local_shader_data[s].clear();
+		stage_buffers[s].clear();
+		stage_uniforms[s].clear();
 		if (!PrepareThinStageResources(runtime, hw.GetUserClipPlanes(), bound.stage_push[s].clip_plane_dwords,
 		                               bound.stage_push[s].clip_plane_dword, draw_words, {}, local_shader_data[s],
 		                               stage_buffers[s], stage_uniforms[s], written_ranges) ||
