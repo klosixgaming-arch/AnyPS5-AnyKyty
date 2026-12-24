@@ -170,7 +170,7 @@ struct GraphicContext {
 				largest_local = std::max<uint64_t>(largest_local, heaps.memoryHeaps[heap].size);
 			}
 		}
-		return largest_local != 0 && largest_local <= (7ull << 30u);
+		return largest_local != 0 && largest_local <= (8ull << 30u);
 	}
 
 	[[nodiscard]] bool ImageCountsAgainstLocalBudget(const VulkanImage& image) const;
