@@ -704,15 +704,16 @@ private:
 	uint32_t                       m_draw_buffer_view_count = 0;
 	bool                           m_draw_buffer_views_on   = false;
 	struct ComputeBufferView {
-		uint64_t                 address       = 0;
-		uint64_t                 size          = 0;
-		uint64_t                 reach_address = 0;
-		uint64_t                 reach_size    = 0;
-		uint64_t                 gpu_epoch     = 0;
-		uint64_t                 cpu_epoch     = 0;
-		uint32_t                 generation    = 0;
-		uint32_t                 flags         = 0;
-		uint32_t                 offset        = 0;
+		uint64_t                 address          = 0;
+		uint64_t                 size             = 0;
+		uint64_t                 reach_address    = 0;
+		uint64_t                 reach_size       = 0;
+		uint64_t                 gpu_epoch        = 0;
+		uint64_t                 cpu_epoch        = 0;
+		uint64_t                 global_cpu_epoch = 0;
+		uint32_t                 generation       = 0;
+		uint32_t                 flags            = 0;
+		uint32_t                 offset           = 0;
 		vk::DescriptorBufferInfo view;
 	};
 	static constexpr size_t                           ComputeBufferViewSets = 256;
