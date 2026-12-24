@@ -4660,6 +4660,9 @@ void TextureCache::UpdateImage(ImageId id) {
 }
 
 ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool ensure_valid) {
+	if (!GuestRange {address, 1}.Valid() || !MayHoldRegisteredPages(address, 1)) {
+		return {};
+	}
 	Common::ScopedLock lock {m_lock};
 	Common::SmallVector<ImageId, 4> matches;
 	ForEachImageWithAddress(address, [&](ImageId id, Image& image) {
@@ -5653,6 +5656,9 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::ProtectPendingImageWriteBacks(uint64_t address, uint64_t size) {
+	if (size == 0 || !m_has_write_backs.load(std::memory_order_acquire)) {
+		return;
+	}
 	std::vector<std::shared_ptr<WriteBack>> overlaps;
 	const auto end = address + size;
 	{
@@ -5697,11 +5703,11 @@ void TextureCache::NoteCompletionWrite(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	DropPendingMetaClears(address, size);
+	if (size == 0 || !GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, 1)) {
+		return;
+	}
 	Common::ScopedLock lock {m_lock};
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
-		if (image.info.data.address != address) {
-			return;
-		}
+	ForEachImageWithAddress(address, [&](ImageId, Image& image) {
 		image.ClearGpuModified();
 		SyncGpuModifiedPages(image);
 		image.MarkBufferModified();
@@ -5840,7 +5846,8 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 }
 
 bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases) {
-	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size)) {
+	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size) ||
+	    (!include_depth_aliases && !MayHoldGpuModifiedImages(address, size))) {
 		return false;
 	}
 	Common::ScopedLock lock {m_lock};
@@ -5855,7 +5862,8 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool inc
 
 std::optional<bool> TextureCache::TryIsRegionGpuModified(uint64_t address, uint64_t size,
                                                          bool include_depth_aliases) KYTY_NO_THREAD_SAFETY_ANALYSIS {
-	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size)) {
+	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size) ||
+	    (!include_depth_aliases && !MayHoldGpuModifiedImages(address, size))) {
 		return false;
 	}
 	if (!m_lock.TryLockSpinning()) {
