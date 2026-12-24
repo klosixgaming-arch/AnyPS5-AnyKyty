@@ -228,7 +228,7 @@ bool ResolveFault(FaultContext& context, GpuAccess access, std::uint64_t address
     if (access == GpuAccess::Read) {
         if (const auto length = Walker::SrtWalkerLoadLength(rip); length != 0) {
             std::uint32_t value = 0;
-            if (Memory::MayFaultOnGpuRead(address, sizeof(value)) && Memory::TryReadAroundGpuWrites(address, &value, sizeof(value))) {
+            if (Memory::TryReadAroundGpuWrites(address, &value, sizeof(value))) {
                 CompleteWalkerLoad(context, length, value);
                 return true;
             }

@@ -367,7 +367,7 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 bool WalkerGuestRead(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing) {
 	if (ahead) return TryReadAroundGpuWritesAhead(address, &value, sizeof(value), backing);
 	if (Graphics::PipelineCache::ReadExecuteGuestWord(address, value)) return true;
-	return MayFaultOnGpuRead(address, sizeof(value)) && TryReadAroundGpuWrites(address, &value, sizeof(value));
+	return TryReadAroundGpuWrites(address, &value, sizeof(value));
 }
 
 }
