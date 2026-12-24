@@ -63,7 +63,7 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 constexpr size_t   MaxParkedImages  = 256;
 constexpr uint64_t MaxParkedBytes   = uint64_t {128} << 20;
-constexpr uint64_t ParkedImageTicks = 2048;
+constexpr uint64_t ParkedImageTicks = 512;
 constexpr uint64_t LazyReadbackBytes = 256 * 1024;
 constexpr uint64_t PartialDirtyMinSize = uint64_t {8} << 20;
 constexpr uint64_t PartialDirtyGranule = uint64_t {256} << 10;
@@ -72,8 +72,8 @@ constexpr uint64_t PartialUploadChunk = uint64_t {64} << 20;
 constexpr uint64_t GcDownloadAge = 80;
 constexpr uint64_t GcCriticalAge = 2;
 constexpr uint64_t GcPressuredAge = 8;
-constexpr uint64_t GcIdleAge      = 150;
-constexpr uint64_t SoftIdleFloorBytes = uint64_t {768} << 20u;
+constexpr uint64_t GcIdleAge      = 90;
+constexpr uint64_t SoftIdleFloorBytes = uint64_t {512} << 20u;
 
 [[nodiscard]] bool BaseTrimEnabled() {
 	static const bool enabled = [] {
@@ -3996,10 +3996,11 @@ void TextureCache::DiscardParkedImage(ImageId id) {
 
 void TextureCache::DiscardParkedImages(uint64_t address, uint64_t size) {
 	const auto tick = m_scheduler.CurrentTick();
+	const bool crowded = size == 0 && m_graphics.LocalMemoryCrowded();
 	std::erase_if(m_parked_images, [&](const ParkedImage& parked) KYTY_REQUIRES(m_lock) {
 		const auto& data = m_slot_images[parked.id].info.data;
 		const bool  discard =
-		    size == 0 ? tick - std::min(tick, parked.tick) > ParkedImageTicks
+		    size == 0 ? (crowded || tick - std::min(tick, parked.tick) > ParkedImageTicks)
 		              : data.address < address + size && address < data.End();
 		if (discard) {
 			m_parked_bytes -= parked.bytes;
@@ -6761,9 +6762,9 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 	}
 	EvictUnreadImages(used);
 	if (local.budget != 0 && !m_collecting) {
-		if (used > SoftIdleFloorBytes && (tick % 60u) == 0u) {
+		if (used > SoftIdleFloorBytes && (tick % 30u) == 0u) {
 			if (const auto cutoff = m_gc_history.Cutoff<GcIdleAge>(tick)) {
-				size_t               deletions = 8;
+				size_t               deletions = 16;
 				std::vector<ImageId> candidates;
 				m_lru_cache.ForEachItemBelow(*cutoff, [&](ImageId id) { candidates.push_back(id); });
 				for (const auto id: candidates) {
@@ -6775,7 +6776,7 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 					FreeImage(id);
 					Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 				}
-				if (deletions < 8) m_graphics.TrimRecycledImages();
+				if (deletions < 16) m_graphics.TrimRecycledImages();
 			}
 		}
 		return;
