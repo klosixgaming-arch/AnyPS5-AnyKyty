@@ -455,8 +455,11 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		}
 	}
 	if (entry == nullptr) {
-		const auto slot_idx = memo.next;
-		memo.next           = (slot_idx + 1u) % DepthTargetMemo::Ways;
+		auto slot_idx = memo.next;
+		if (slot_idx == memo.last) {
+			slot_idx = (slot_idx + 1u) % DepthTargetMemo::Ways;
+		}
+		memo.next = (slot_idx + 1u) % DepthTargetMemo::Ways;
 		memo.last           = slot_idx;
 		entry               = &memo.entries[slot_idx];
 		entry->valid        = false;
