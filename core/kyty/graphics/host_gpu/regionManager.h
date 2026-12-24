@@ -824,9 +824,9 @@ private:
 	std::array<std::atomic<uint64_t>, CPU_DIRTY_CHUNKS>     m_chunk_cpu_dirty_epoch {};
 	std::atomic<uint32_t> m_deferred_protects {0};
 
-	inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};
-	inline static std::atomic<uint64_t> s_gpu_clean_epoch {0};
-	inline static std::atomic<uint64_t> s_opened_upload_bytes {0};
+	alignas(64) inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};
+	alignas(64) inline static std::atomic<uint64_t> s_gpu_clean_epoch {0};
+	alignas(64) inline static std::atomic<uint64_t> s_opened_upload_bytes {0};
 };
 
 }

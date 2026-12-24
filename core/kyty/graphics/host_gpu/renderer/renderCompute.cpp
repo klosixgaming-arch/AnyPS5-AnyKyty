@@ -873,7 +873,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 }
 
 struct IndirectThreadClamps {
-	static constexpr uint32_t Slots = 1024;
+	static constexpr uint32_t Slots = 4096;
+	static_assert((Slots & (Slots - 1u)) == 0u);
 
 	struct PendingEntry {
 		uint32_t slot        = 0;
@@ -888,7 +889,7 @@ struct IndirectThreadClamps {
 		Common::LockGuard lock(mutex);
 		uint32_t acquired = Slots;
 		for (uint32_t tries = 0; tries < Slots; ++tries) {
-			const auto slot = next++ % Slots;
+			const auto slot = next++ & (Slots - 1u);
 			if (!pending[slot]) {
 				pending[slot] = true;
 				acquired      = slot;
@@ -904,7 +905,13 @@ struct IndirectThreadClamps {
 			schedule_drain = false;
 		} else {
 			std::vector<PendingEntry> entries;
-			entries.reserve(32);
+			if (!free_batches.empty()) {
+				entries = std::move(free_batches.back());
+				free_batches.pop_back();
+				entries.clear();
+			} else {
+				entries.reserve(64);
+			}
 			entries.push_back({acquired, shader_hash});
 			batches.emplace_back(tick, std::move(entries));
 			schedule_drain = true;
@@ -950,6 +957,10 @@ struct IndirectThreadClamps {
 		for (const auto& entry: entries) {
 			pending[entry.slot] = false;
 		}
+		entries.clear();
+		if (free_batches.size() < 16) {
+			free_batches.push_back(std::move(entries));
+		}
 	}
 
 	uint64_t                                                  stride;
@@ -957,6 +968,7 @@ struct IndirectThreadClamps {
 	Common::Mutex                                             mutex;
 	std::array<bool, Slots>                                   pending {};
 	std::deque<std::pair<uint64_t, std::vector<PendingEntry>>> batches;
+	std::vector<std::vector<PendingEntry>>                    free_batches;
 	uint32_t                                                  next = 0;
 };
 
@@ -1064,10 +1076,10 @@ struct IndirectThreadPass {
 		                          vk::PipelineStageFlagBits::eDrawIndirect |
 		                              vk::PipelineStageFlagBits::eComputeShader,
 		                          {}, 1, &after, 0, nullptr, 0, nullptr);
-		scheduler.Current().DeferHostReadBarrier(clamps->buffer.Handle(),
-		                                         vk::PipelineStageFlagBits::eComputeShader,
-		                                         vk::AccessFlagBits::eShaderWrite);
 		if (schedule_drain) {
+			scheduler.Current().DeferHostReadBarrier(clamps->buffer.Handle(),
+			                                         vk::PipelineStageFlagBits::eComputeShader,
+			                                         vk::AccessFlagBits::eShaderWrite);
 			scheduler.DeferHostOperation([clamps = clamps, tick] { clamps->FinishTick(tick); });
 		}
 	}

@@ -281,11 +281,30 @@ void Probe(GraphicContext& graphics) {
 		scheduler.PopPendingOperations();
 		const auto batched_count = ReadCounter(cache, output);
 		Require(batched_count == 43, "batched same-tick GPU indirect dispatches produced the wrong count");
+		constexpr uint32_t BurstDispatches = 1100;
+		const auto         burst_tick      = scheduler.CurrentTick();
+		Dispatch(processor, dimensions_code, args, sizeof(cpu_dimensions));
+		for (uint32_t i = 0; i < BurstDispatches; ++i) {
+			Dispatch(processor, counter_code, output, sizeof(uint32_t), args);
+		}
+		Require(scheduler.CurrentTick() == burst_tick, "burst indirect dispatches crossed a submission tick");
+		Complete(scheduler);
+		scheduler.PopPendingOperations();
+		const auto burst_count = ReadCounter(cache, output);
+		Require(burst_count == batched_count + BurstDispatches * 12u,
+		        "burst same-tick GPU indirect dispatches produced the wrong count");
+		Dispatch(processor, dimensions_code, args, sizeof(cpu_dimensions));
+		Dispatch(processor, counter_code, output, sizeof(uint32_t), args);
+		Complete(scheduler);
+		scheduler.PopPendingOperations();
+		const auto reuse_count = ReadCounter(cache, output);
+		Require(reuse_count == burst_count + 12u,
+		        "post-burst GPU indirect dispatch produced the wrong count");
 		std::printf(
-		    "CPU dispatch readbacks %llu -> %llu; counter direct 1, CPU %u, zero 7, GPU %u, batched %u; indirect barriers %llu\n",
+		    "CPU dispatch readbacks %llu -> %llu; counter direct 1, CPU %u, zero 7, GPU %u, batched %u, burst %u, reuse %u; indirect barriers %llu\n",
 		    static_cast<unsigned long long>(readbacks_before),
-		    static_cast<unsigned long long>(readbacks_after), cpu_count, gpu_count, batched_count,
-		    static_cast<unsigned long long>(gpu_indirect_barriers));
+		    static_cast<unsigned long long>(readbacks_after), cpu_count, gpu_count, batched_count, burst_count,
+		    reuse_count, static_cast<unsigned long long>(gpu_indirect_barriers));
 	}
 	Require(sceKernelMunmap(code, 3 * Page) == 0, "could not unmap synthetic guest memory");
 }

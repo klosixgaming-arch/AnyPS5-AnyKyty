@@ -899,6 +899,31 @@ private:
 	std::vector<vk::WriteDescriptorSet>   m_table_writes;
 	std::vector<uint8_t>                  m_table_element_live;
 	std::vector<uint8_t>                  m_table_slot_live;
+	std::vector<uint8_t>                  m_rebind_stale_tables;
+	struct CommitTableRange {
+		TableBindingState*                           state       = nullptr;
+		ShaderRecompiler::IR::DescriptorBindingKind  kind {};
+		uint32_t                                     binding     = 0;
+		uint32_t                                     base        = 0;
+		uint32_t                                     capacity    = 0;
+		uint32_t                                     first_slot  = 0;
+		bool                                         copied      = false;
+		uint32_t                                     source_base = 0;
+	};
+	struct CommitImageUse {
+		vk::Image                            image  = nullptr;
+		vk::ImageLayout                      layout = vk::ImageLayout::eUndefined;
+		vk::AccessFlags2                     access;
+		std::optional<ImageSubresourceRange> range;
+		[[nodiscard]] bool SameUse(const CommitImageUse& other) const noexcept {
+			return layout == other.layout && access == other.access && range == other.range;
+		}
+	};
+	std::vector<CommitTableRange>                 m_commit_table_ranges;
+	Image::Barriers                               m_commit_pending_barriers;
+	Image::Barriers                               m_commit_scratch_barriers;
+	std::vector<CommitImageUse>                   m_commit_image_uses;
+	std::unordered_map<vk::Image, CommitImageUse> m_commit_image_uses_map;
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;

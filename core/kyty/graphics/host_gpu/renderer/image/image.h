@@ -84,6 +84,9 @@ public:
 	    const ImageViewInfo& view_info,
 	    std::source_location caller = std::source_location::current());
 	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
+	size_t                 AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
+	                                      vk::AccessFlags2 destination_access, vk::PipelineStageFlags2 destination_stage,
+	                                      std::optional<ImageSubresourceRange> range, bool from_color_clear = false);
 	[[nodiscard]] Barriers GetBarriers(vk::ImageLayout                      destination_layout,
 	                                   vk::AccessFlags2                     destination_access,
 	                                   vk::PipelineStageFlags2              destination_stage,
