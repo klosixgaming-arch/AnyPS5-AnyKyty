@@ -5569,6 +5569,7 @@ public:
 	explicit operator bool() const noexcept { return m_data != nullptr; }
 
 	static PooledBytes Acquire(uint64_t size);
+	static void        Trim(uint64_t limit) noexcept;
 
 private:
 	struct Free {
@@ -5614,15 +5615,32 @@ PooledBytes PooledBytes::Acquire(uint64_t size) {
 	return {std::move(data), size};
 }
 
+void PooledBytes::Trim(uint64_t limit) noexcept {
+	auto&            pool = Shared();
+	std::scoped_lock lock {pool.mutex};
+	while (pool.bytes > limit && !pool.free.empty()) {
+		const auto largest = std::ranges::max_element(pool.free, {}, &Free::capacity);
+		pool.bytes -= largest->capacity;
+		MemoryTelemetry::cpu_copies.fetch_sub(largest->capacity, std::memory_order_relaxed);
+		pool.free.erase(largest);
+	}
+}
+
 void PooledBytes::Return() noexcept {
-	if (!m_data || m_capacity > MaxPooledBytes) {
+	if (!m_data) {
+		return;
+	}
+	if (m_capacity > MaxPooledBytes) {
+		MemoryTelemetry::cpu_copies.fetch_sub(m_capacity, std::memory_order_relaxed);
 		m_data.reset();
+		m_capacity = 0;
 		return;
 	}
 	auto&            pool = Shared();
 	std::scoped_lock lock {pool.mutex};
 	pool.bytes += m_capacity;
 	pool.free.push_back({std::move(m_data), m_capacity});
+	m_capacity = 0;
 	while (pool.bytes > MaxPooledBytes) {
 		const auto smallest = std::ranges::min_element(pool.free, {}, &Free::capacity);
 		pool.bytes -= smallest->capacity;
@@ -6719,6 +6737,13 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 	const uint64_t tick = m_gc_tick++;
 	m_gc_history.FinishPass(tick, now);
 	m_tiler.TrimScratch();
+#if defined(ANYPS5_KYTY)
+	if (m_graphics.LocalMemoryCrowded()) {
+		PooledBytes::Trim(0);
+	} else if (m_graphics.IsLowVramDiscreteGpu() && (tick % 30u) == 0u) {
+		PooledBytes::Trim(16ull * 1024 * 1024);
+	}
+#endif
 	{
 		Common::ScopedLock pending {m_pending_meta_lock};
 		for (auto it = m_pending_meta_clears.begin(); it != m_pending_meta_clears.end();) {
