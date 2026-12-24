@@ -795,11 +795,16 @@ struct Depth64KBTables {
 
 static constexpr Depth64KBTables DEPTH_64KB_TABLES;
 
-static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 1) == 0u);
-static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 2) == 0u);
-static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 4) == 0u);
-static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 8) == 0u);
-static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 16) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0u, 1) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0u, 0xffffff00u, 1) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0u, 2) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0u, 0xffffff00u, 2) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0u, 4) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0u, 0xffffff00u, 4) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0u, 8) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0u, 0xffffff00u, 8) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0u, 16) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0u, 0xffffff00u, 16) == 0u);
 static_assert(Depth64KB64XOffsetBytes(0xffffff00u) == 0u);
 static_assert(Depth64KB64YOffsetBytes(0xffffff00u) == 0u);
 static_assert((RENDER_TARGET_64KB_TABLES.x[2][3] ^ RENDER_TARGET_64KB_TABLES.y[2][5]) ==
