@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/gpu_format.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 
 namespace Libs::Graphics {
@@ -231,6 +232,31 @@ static uint32_t FirstTailLevel(const MipTailLayout& tail, uint32_t width, uint32
 }
 
 bool TileGetTextureElementLayout(Prospero::BufferFormat format, TileTextureElementLayout& out) {
+	struct Entry {
+		TileTextureElementLayout layout {};
+		bool                     valid = false;
+	};
+	static const auto table = [] {
+		std::array<Entry, 256> entries {};
+		for (uint32_t i = 0; i < 256u; ++i) {
+			const auto fmt = static_cast<Prospero::BufferFormat>(i);
+			if (const auto bytes = Prospero::NumBytesPerElement(fmt); std::has_single_bit(bytes)) {
+				entries[i] = {{bytes, 1, 1}, true};
+			} else if (const auto bc_bytes = Prospero::BlockCompressedBytesPerBlock(fmt);
+			           bc_bytes != 0) {
+				entries[i] = {{bc_bytes, 4, 4}, true};
+			}
+		}
+		return entries;
+	}();
+	const auto raw = static_cast<uint32_t>(format);
+	if (raw < table.size()) {
+		if (!table[raw].valid) {
+			return false;
+		}
+		out = table[raw].layout;
+		return true;
+	}
 	if (const auto bytes = Prospero::NumBytesPerElement(format); std::has_single_bit(bytes)) {
 		out = {bytes, 1, 1};
 		return true;
@@ -300,9 +326,11 @@ bool TileGetTiledTextureLayout(const TileSurfaceDescription& description, TileSu
 	if (!TileGetTextureBlockLayout(description.format, description.tile_mode, volume, texture)) {
 		return false;
 	}
-	const auto& block   = texture.block;
-	const auto  width0  = (description.width + texture.texel_width - 1u) / texture.texel_width;
-	const auto  height0 = (description.height + texture.texel_height - 1u) / texture.texel_height;
+	const auto& block         = texture.block;
+	const auto  texel_w_shift = std::countr_zero(texture.texel_width);
+	const auto  texel_h_shift = std::countr_zero(texture.texel_height);
+	const auto  width0        = ShiftCeil(description.width, texel_w_shift);
+	const auto  height0       = ShiftCeil(description.height, texel_h_shift);
 
 	TileSurfaceLayout result {};
 	result.description      = description;
@@ -318,11 +346,9 @@ bool TileGetTiledTextureLayout(const TileSurfaceDescription& description, TileSu
 
 	uint64_t offset = result.first_tail_level < description.levels ? block.block_size : 0;
 	for (uint32_t level = description.levels; level-- > 0;) {
-		auto& mip = result.mips[level];
-		mip.width = std::max(
-		    ((description.width >> level) + texture.texel_width - 1u) / texture.texel_width, 1u);
-		mip.height = std::max(
-		    ((description.height >> level) + texture.texel_height - 1u) / texture.texel_height, 1u);
+		auto& mip  = result.mips[level];
+		mip.width  = std::max(ShiftCeil(description.width >> level, texel_w_shift), 1u);
+		mip.height = std::max(ShiftCeil(description.height >> level, texel_h_shift), 1u);
 		if (level >= result.first_tail_level) {
 			mip.padded_width  = block.block_width;
 			mip.padded_height = block.block_height;
@@ -514,9 +540,19 @@ static uint32_t Gen5Standard64KBVolumeOffsetInBlock(uint32_t x, uint32_t y, uint
 	       Bit(z, bits[1], 13) ^ Bit(y, bits[2], 14) ^ Bit(x, bits[3], 15);
 }
 
-static uint32_t Gen5Standard256BOffsetInBlock(uint32_t x, uint32_t y, uint32_t bytes_per_element) {
-	return Gen5Standard4KBOffsetInBlock(x, y, bytes_per_element) & 0xffu;
-}
+struct Standard4KBTables {
+	uint16_t x[5][64] {};
+	uint16_t y[5][64] {};
+
+	constexpr Standard4KBTables() {
+		for (uint32_t log2 = 0; log2 < 5; log2++) {
+			for (uint32_t i = 0; i < 64; i++) {
+				x[log2][i] = static_cast<uint16_t>(Gen5Standard4KBOffsetInBlock(i, 0, 1u << log2));
+				y[log2][i] = static_cast<uint16_t>(Gen5Standard4KBOffsetInBlock(0, i, 1u << log2));
+			}
+		}
+	}
+};
 
 struct Standard64KBTables {
 	uint32_t x[5][256] {};
@@ -537,9 +573,32 @@ struct Standard64KBTables {
 	}
 };
 
+static constexpr Standard4KBTables  STANDARD_4KB_TABLES;
 static constexpr Standard64KBTables STANDARD_64KB_TABLES;
 
-static uint32_t Gen5RenderTargetOffsetInBlock(uint32_t x, uint32_t y, uint32_t bytes_per_element) {
+struct Prt64KBTables {
+	uint16_t x[5][256] {};
+	uint16_t y[5][256] {};
+
+	constexpr Prt64KBTables() {
+		constexpr uint8_t SOURCES[5][4] = {
+		    {7, 7, 6, 6}, {7, 6, 6, 5}, {6, 6, 5, 5}, {6, 5, 5, 4}, {5, 5, 4, 4}};
+		for (uint32_t log2 = 0; log2 < 5; log2++) {
+			const auto* bits = SOURCES[log2];
+			for (uint32_t i = 0; i < 256; i++) {
+				x[log2][i] = static_cast<uint16_t>(
+				    STANDARD_64KB_TABLES.x[log2][i] ^ Bit(i, bits[0], 8) ^ Bit(i, bits[2], 10));
+				y[log2][i] = static_cast<uint16_t>(
+				    STANDARD_64KB_TABLES.y[log2][i] ^ Bit(i, bits[1], 9) ^ Bit(i, bits[3], 11));
+			}
+		}
+	}
+};
+
+static constexpr Prt64KBTables PRT_64KB_TABLES;
+
+static constexpr uint32_t Gen5RenderTargetOffsetInBlockConstexpr(uint32_t x, uint32_t y,
+                                                                 uint32_t bytes_per_element) {
 	uint32_t offset = 0;
 
 	switch (bytes_per_element) {
@@ -607,139 +666,26 @@ static uint32_t Gen5RenderTargetOffsetInBlock(uint32_t x, uint32_t y, uint32_t b
 			offset ^= (y << 10u) & 0x1000u;
 			offset ^= (y << 11u) & 0x4000u;
 			return offset;
-		default: EXIT("unsupported render-target element size: %u\n", bytes_per_element);
+		default: return 0;
 	}
-	return 0;
 }
 
-static constexpr uint32_t Depth64KB8XOffsetBytes(uint32_t x);
-static constexpr uint32_t Depth64KB8YOffsetBytes(uint32_t y);
-static constexpr uint32_t Depth64KB16XOffsetBytes(uint32_t x);
-static constexpr uint32_t Depth64KB16YOffsetBytes(uint32_t y);
-static constexpr uint32_t Depth64KB32XOffsetBytes(uint32_t x);
-static constexpr uint32_t Depth64KB32YOffsetBytes(uint32_t y);
-static constexpr uint32_t Depth64KB64XOffsetBytes(uint32_t x);
-static constexpr uint32_t Depth64KB64YOffsetBytes(uint32_t y);
+struct RenderTarget64KBTables {
+	uint16_t x[5][256] {};
+	uint16_t y[5][256] {};
 
-bool TileGetBlockLayout(TileBlockFamily family, uint32_t bytes_per_element,
-                        TileBlockLayout& layout) {
-	const auto family_index = static_cast<size_t>(family);
-	if (family_index >= std::size(BLOCK_FAMILIES) || !std::has_single_bit(bytes_per_element)) {
-		return false;
-	}
-	const auto& info = BLOCK_FAMILIES[family_index];
-	if (bytes_per_element > info.max_bytes_per_element) {
-		return false;
-	}
-
-	layout = {family, bytes_per_element, info.block_size, 0, 0, 1};
-	SetBlockDimensions(info.dimensions[std::countr_zero(bytes_per_element)], &layout.block_width,
-	                   &layout.block_height, &layout.block_depth);
-	return true;
-}
-
-bool TileGetBlockOffset(const TileBlockLayout& layout, uint32_t x, uint32_t y, uint32_t z,
-                        uint32_t& byte_offset) {
-	TileBlockLayout expected {};
-	if (!TileGetBlockLayout(layout.family, layout.bytes_per_element, expected) ||
-	    layout.block_size != expected.block_size || layout.block_width != expected.block_width ||
-	    layout.block_height != expected.block_height ||
-	    layout.block_depth != expected.block_depth || x >= layout.block_width ||
-	    y >= layout.block_height || z >= layout.block_depth) {
-		return false;
-	}
-
-	uint32_t offset = 0;
-	switch (layout.family) {
-		case TileBlockFamily::Standard256B:
-			offset = Gen5Standard256BOffsetInBlock(x, y, layout.bytes_per_element);
-			break;
-		case TileBlockFamily::Standard4KB:
-			offset = Gen5Standard4KBOffsetInBlock(x, y, layout.bytes_per_element);
-			break;
-		case TileBlockFamily::Standard4KB3D:
-			offset = Gen5Standard4KBVolumeOffsetInBlock(x, y, z, layout.bytes_per_element);
-			break;
-		case TileBlockFamily::Standard64KB3D:
-		case TileBlockFamily::Prt64KB3D: {
-			offset = Gen5Standard64KBVolumeOffsetInBlock(x, y, z, layout.bytes_per_element);
-			if (layout.family == TileBlockFamily::Prt64KB3D) {
-				static constexpr uint8_t SOURCES[5][4] = {
-				    {4, 5, 4, 4}, {4, 4, 3, 4}, {4, 4, 3, 3}, {3, 4, 3, 3}, {3, 3, 2, 3}};
-				const auto* bits = SOURCES[std::countr_zero(layout.bytes_per_element)];
-				offset ^= Bit(y, bits[0], 10) ^ Bit(x, bits[1], 10) ^ Bit(x, bits[2], 11) ^
-				          Bit(z, bits[3], 11);
+	constexpr RenderTarget64KBTables() {
+		for (uint32_t log2 = 0; log2 < 5; log2++) {
+			const uint32_t bpe = 1u << log2;
+			for (uint32_t i = 0; i < 256; i++) {
+				x[log2][i] = static_cast<uint16_t>(Gen5RenderTargetOffsetInBlockConstexpr(i, 0, bpe));
+				y[log2][i] = static_cast<uint16_t>(Gen5RenderTargetOffsetInBlockConstexpr(0, i, bpe));
 			}
-			break;
 		}
-		case TileBlockFamily::Standard64KB:
-		case TileBlockFamily::Prt64KB: {
-			const auto log2 = std::countr_zero(layout.bytes_per_element);
-			offset          = STANDARD_64KB_TABLES.x[log2][x] ^ STANDARD_64KB_TABLES.y[log2][y];
-			if (layout.family == TileBlockFamily::Prt64KB) {
-				static constexpr uint8_t SOURCES[5][4] = {
-				    {7, 7, 6, 6}, {7, 6, 6, 5}, {6, 6, 5, 5}, {6, 5, 5, 4}, {5, 5, 4, 4}};
-				const auto* bits = SOURCES[log2];
-				offset ^= Bit(x, bits[0], 8) ^ Bit(y, bits[1], 9) ^ Bit(x, bits[2], 10) ^
-				          Bit(y, bits[3], 11);
-			}
-			break;
-		}
-		case TileBlockFamily::RenderTarget64KB:
-			offset = Gen5RenderTargetOffsetInBlock(x, y, layout.bytes_per_element);
-			break;
-		case TileBlockFamily::Depth64KB:
-			switch (layout.bytes_per_element) {
-				case 1: offset = Depth64KB8XOffsetBytes(x) ^ Depth64KB8YOffsetBytes(y); break;
-				case 2: offset = Depth64KB16XOffsetBytes(x) ^ Depth64KB16YOffsetBytes(y); break;
-				case 4: offset = Depth64KB32XOffsetBytes(x) ^ Depth64KB32YOffsetBytes(y); break;
-				case 8: offset = Depth64KB64XOffsetBytes(x) ^ Depth64KB64YOffsetBytes(y); break;
-				default: return false;
-			}
-			break;
-		case TileBlockFamily::Count: return false;
 	}
+};
 
-	if (offset >= layout.block_size || offset % layout.bytes_per_element != 0) {
-		return false;
-	}
-	byte_offset = offset;
-	return true;
-}
-
-bool TileGetBlockXor(const TileBlockLayout& layout, uint32_t block_x, uint32_t block_y,
-                     uint32_t block_z, uint32_t& byte_offset) {
-	TileBlockLayout expected {};
-	if (!TileGetBlockLayout(layout.family, layout.bytes_per_element, expected) ||
-	    layout.block_size != expected.block_size || layout.block_width != expected.block_width ||
-	    layout.block_height != expected.block_height ||
-	    layout.block_depth != expected.block_depth) {
-		return false;
-	}
-	if (layout.family == TileBlockFamily::Depth64KB && layout.bytes_per_element == 8) {
-		if (block_x > UINT32_MAX / layout.block_width ||
-		    block_y > UINT32_MAX / layout.block_height) {
-			return false;
-		}
-		byte_offset = Depth64KB64XOffsetBytes(block_x * layout.block_width) ^
-		              Depth64KB64YOffsetBytes(block_y * layout.block_height);
-	} else if (layout.family == TileBlockFamily::RenderTarget64KB) {
-		if (block_x > UINT32_MAX / layout.block_width ||
-		    block_y > UINT32_MAX / layout.block_height) {
-			return false;
-		}
-		byte_offset = Gen5RenderTargetOffsetInBlock(
-		    block_x * layout.block_width, block_y * layout.block_height, layout.bytes_per_element);
-	} else {
-		byte_offset = 0;
-	}
-	if (layout.family == TileBlockFamily::RenderTarget64KB ||
-	    layout.family == TileBlockFamily::Depth64KB) {
-		byte_offset ^= ((block_z & 8u) << 5u) ^ ((block_z & 4u) << 7u) ^ ((block_z & 2u) << 9u) ^
-		               ((block_z & 1u) << 11u);
-	}
-	return byte_offset < layout.block_size && byte_offset % layout.bytes_per_element == 0;
-}
+static constexpr RenderTarget64KBTables RENDER_TARGET_64KB_TABLES;
 
 static constexpr uint32_t Depth64KB8XOffsetBytes(uint32_t x) {
 	uint32_t offset = 0;
@@ -828,6 +774,163 @@ static_assert((Depth64KB16XOffsetBytes(3) ^ Depth64KB16YOffsetBytes(5)) == 0x004
 static_assert(Depth64KB32XOffsetBytes(2) == 0x0010u);
 static_assert(Depth64KB32YOffsetBytes(1) == 0x0008u);
 static_assert((Depth64KB32XOffsetBytes(3) ^ Depth64KB32YOffsetBytes(5)) == 0x009cu);
+
+struct Depth64KBTables {
+	uint16_t x[4][256] {};
+	uint16_t y[4][256] {};
+
+	constexpr Depth64KBTables() {
+		for (uint32_t i = 0; i < 256; i++) {
+			x[0][i] = static_cast<uint16_t>(Depth64KB8XOffsetBytes(i));
+			y[0][i] = static_cast<uint16_t>(Depth64KB8YOffsetBytes(i));
+			x[1][i] = static_cast<uint16_t>(Depth64KB16XOffsetBytes(i));
+			y[1][i] = static_cast<uint16_t>(Depth64KB16YOffsetBytes(i));
+			x[2][i] = static_cast<uint16_t>(Depth64KB32XOffsetBytes(i));
+			y[2][i] = static_cast<uint16_t>(Depth64KB32YOffsetBytes(i));
+			x[3][i] = static_cast<uint16_t>(Depth64KB64XOffsetBytes(i));
+			y[3][i] = static_cast<uint16_t>(Depth64KB64YOffsetBytes(i));
+		}
+	}
+};
+
+static constexpr Depth64KBTables DEPTH_64KB_TABLES;
+
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 1) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 2) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 4) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 8) == 0u);
+static_assert(Gen5RenderTargetOffsetInBlockConstexpr(0xffffff00u, 0xffffff00u, 16) == 0u);
+static_assert(Depth64KB64XOffsetBytes(0xffffff00u) == 0u);
+static_assert(Depth64KB64YOffsetBytes(0xffffff00u) == 0u);
+static_assert((RENDER_TARGET_64KB_TABLES.x[2][3] ^ RENDER_TARGET_64KB_TABLES.y[2][5]) ==
+              Gen5RenderTargetOffsetInBlockConstexpr(3, 5, 4));
+static_assert((DEPTH_64KB_TABLES.x[3][3] ^ DEPTH_64KB_TABLES.y[3][5]) ==
+              (Depth64KB64XOffsetBytes(3) ^ Depth64KB64YOffsetBytes(5)));
+static_assert((STANDARD_4KB_TABLES.x[2][3] ^ STANDARD_4KB_TABLES.y[2][5]) ==
+              Gen5Standard4KBOffsetInBlock(3, 5, 4));
+
+static bool IsValidBlockLayout(const TileBlockLayout& layout, uint32_t& bytes_log2,
+                               Log2BlockDimensions& dim) {
+	const auto family_index = static_cast<size_t>(layout.family);
+	if (family_index >= std::size(BLOCK_FAMILIES) ||
+	    !std::has_single_bit(layout.bytes_per_element)) {
+		return false;
+	}
+	const auto& info = BLOCK_FAMILIES[family_index];
+	if (layout.bytes_per_element > info.max_bytes_per_element) {
+		return false;
+	}
+	bytes_log2 = std::countr_zero(layout.bytes_per_element);
+	dim        = info.dimensions[bytes_log2];
+	return layout.block_size == info.block_size && layout.block_width == (1u << dim.width) &&
+	       layout.block_height == (1u << dim.height) && layout.block_depth == (1u << dim.depth);
+}
+
+bool TileGetBlockLayout(TileBlockFamily family, uint32_t bytes_per_element,
+                        TileBlockLayout& layout) {
+	const auto family_index = static_cast<size_t>(family);
+	if (family_index >= std::size(BLOCK_FAMILIES) || !std::has_single_bit(bytes_per_element)) {
+		return false;
+	}
+	const auto& info = BLOCK_FAMILIES[family_index];
+	if (bytes_per_element > info.max_bytes_per_element) {
+		return false;
+	}
+
+	layout = {family, bytes_per_element, info.block_size, 0, 0, 1};
+	SetBlockDimensions(info.dimensions[std::countr_zero(bytes_per_element)], &layout.block_width,
+	                   &layout.block_height, &layout.block_depth);
+	return true;
+}
+
+bool TileGetBlockOffset(const TileBlockLayout& layout, uint32_t x, uint32_t y, uint32_t z,
+                        uint32_t& byte_offset) {
+	uint32_t            bytes_log2 = 0;
+	Log2BlockDimensions dim {};
+	if (!IsValidBlockLayout(layout, bytes_log2, dim) || x >= layout.block_width ||
+	    y >= layout.block_height || z >= layout.block_depth) {
+		return false;
+	}
+
+	uint32_t offset = 0;
+	switch (layout.family) {
+		case TileBlockFamily::Standard256B:
+			offset = (STANDARD_4KB_TABLES.x[bytes_log2][x] ^ STANDARD_4KB_TABLES.y[bytes_log2][y]) &
+			         0xffu;
+			break;
+		case TileBlockFamily::Standard4KB:
+			offset = STANDARD_4KB_TABLES.x[bytes_log2][x] ^ STANDARD_4KB_TABLES.y[bytes_log2][y];
+			break;
+		case TileBlockFamily::Standard4KB3D:
+			offset = Gen5Standard4KBVolumeOffsetInBlock(x, y, z, layout.bytes_per_element);
+			break;
+		case TileBlockFamily::Standard64KB3D:
+		case TileBlockFamily::Prt64KB3D: {
+			offset = Gen5Standard64KBVolumeOffsetInBlock(x, y, z, layout.bytes_per_element);
+			if (layout.family == TileBlockFamily::Prt64KB3D) {
+				static constexpr uint8_t SOURCES[5][4] = {
+				    {4, 5, 4, 4}, {4, 4, 3, 4}, {4, 4, 3, 3}, {3, 4, 3, 3}, {3, 3, 2, 3}};
+				const auto* bits = SOURCES[bytes_log2];
+				offset ^= Bit(y, bits[0], 10) ^ Bit(x, bits[1], 10) ^ Bit(x, bits[2], 11) ^
+				          Bit(z, bits[3], 11);
+			}
+			break;
+		}
+		case TileBlockFamily::Standard64KB:
+			offset = STANDARD_64KB_TABLES.x[bytes_log2][x] ^ STANDARD_64KB_TABLES.y[bytes_log2][y];
+			break;
+		case TileBlockFamily::Prt64KB:
+			offset = PRT_64KB_TABLES.x[bytes_log2][x] ^ PRT_64KB_TABLES.y[bytes_log2][y];
+			break;
+		case TileBlockFamily::RenderTarget64KB:
+			offset = RENDER_TARGET_64KB_TABLES.x[bytes_log2][x] ^
+			         RENDER_TARGET_64KB_TABLES.y[bytes_log2][y];
+			break;
+		case TileBlockFamily::Depth64KB:
+			if (bytes_log2 >= 4u) {
+				return false;
+			}
+			offset = DEPTH_64KB_TABLES.x[bytes_log2][x] ^ DEPTH_64KB_TABLES.y[bytes_log2][y];
+			break;
+		case TileBlockFamily::Count: return false;
+	}
+
+	if (offset >= layout.block_size || (offset & (layout.bytes_per_element - 1u)) != 0) {
+		return false;
+	}
+	byte_offset = offset;
+	return true;
+}
+
+bool TileGetBlockXor(const TileBlockLayout& layout, uint32_t block_x, uint32_t block_y,
+                     uint32_t block_z, uint32_t& byte_offset) {
+	uint32_t            bytes_log2 = 0;
+	Log2BlockDimensions dim {};
+	if (!IsValidBlockLayout(layout, bytes_log2, dim)) {
+		return false;
+	}
+	if (layout.family == TileBlockFamily::Depth64KB && bytes_log2 == 3u) {
+		if (block_x > (UINT32_MAX >> dim.width) || block_y > (UINT32_MAX >> dim.height)) {
+			return false;
+		}
+		byte_offset = DEPTH_64KB_TABLES.x[3][(block_x << dim.width) & 0xffu] ^
+		              DEPTH_64KB_TABLES.y[3][(block_y << dim.height) & 0xffu];
+	} else if (layout.family == TileBlockFamily::RenderTarget64KB) {
+		if (block_x > (UINT32_MAX >> dim.width) || block_y > (UINT32_MAX >> dim.height)) {
+			return false;
+		}
+		byte_offset = RENDER_TARGET_64KB_TABLES.x[bytes_log2][(block_x << dim.width) & 0xffu] ^
+		              RENDER_TARGET_64KB_TABLES.y[bytes_log2][(block_y << dim.height) & 0xffu];
+	} else {
+		byte_offset = 0;
+	}
+	if (layout.family == TileBlockFamily::RenderTarget64KB ||
+	    layout.family == TileBlockFamily::Depth64KB) {
+		byte_offset ^= ((block_z & 8u) << 5u) ^ ((block_z & 4u) << 7u) ^ ((block_z & 2u) << 9u) ^
+		               ((block_z & 1u) << 11u);
+	}
+	return byte_offset < layout.block_size && (byte_offset & (layout.bytes_per_element - 1u)) == 0;
+}
 
 static bool TileGetHtileSize(uint32_t width, uint32_t height, TileSizeAlign& htile_size) {
 	htile_size = {};
