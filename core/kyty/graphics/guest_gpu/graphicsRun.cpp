@@ -1246,7 +1246,8 @@ GpuOperation CommandProcessor::MakeOperation(GpuOperationKind kind) {
 	operation.after_wait    = std::exchange(m_wait_since_operation, false);
 	operation.guest_sync    = std::exchange(m_acquire_since_operation, false) || operation.after_wait;
 	operation.clean         = m_draw_observer != nullptr &&
-	                          (kind == GpuOperationKind::DrawIndex || kind == GpuOperationKind::DrawIndirect) &&
+	                          (kind == GpuOperationKind::DrawIndex || kind == GpuOperationKind::DrawAuto ||
+	                           kind == GpuOperationKind::DrawIndirect) &&
 	                          m_draw_observer->LastClean();
 	if (m_scout_sequence != 0 && (kind == GpuOperationKind::DrawIndex || kind == GpuOperationKind::DrawAuto ||
 	                              kind == GpuOperationKind::DrawIndirect)) {
@@ -4808,7 +4809,7 @@ void CommandProcessor::ExecuteDrawAuto(const GpuOperation& operation, DrawAutoAr
 		table_args.base_vertex    = static_cast<int32_t>(args.first_vertex);
 		table_args.first_instance = args.first_instance;
 		table_args.offset_source  = args.offset_source;
-		if (executor.TableXprTry(CurrentBuffer(), 0, 1, 0, 0, 0, vk::IndexType::eUint16, &table_args, false)) {
+		if (executor.TableXprTry(CurrentBuffer(), 0, 1, 0, 0, 0, vk::IndexType::eUint16, &table_args, operation.clean)) {
 			executor.NoteTableServed();
 			return;
 		}

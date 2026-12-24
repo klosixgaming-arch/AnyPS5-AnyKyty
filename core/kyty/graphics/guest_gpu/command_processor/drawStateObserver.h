@@ -57,6 +57,7 @@ public:
 			case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
 			case Pm4::IT_DRAW_INDEX_2:
 			case Pm4::IT_DRAW_INDEX_OFFSET_2:
+			case Pm4::IT_DRAW_INDEX_AUTO:
 				m_last_clean = m_chain && !m_dirty;
 				if (m_log_enabled) [[unlikely]] {
 					CountDrawSlow(m_last_clean);
