@@ -205,6 +205,20 @@ void MergeRanges(std::vector<Range>& ranges, std::vector<Range>& merged, uint64_
 	}
 }
 
+uint32_t HashProbeKey(const ImageHeapSlots::KeyWordArray& key, uint32_t key_words) {
+	uint64_t hash = 0xcbf29ce484222325ull;
+	for (uint32_t i = 0; i < key_words; ++i) {
+		hash ^= key[i];
+		hash *= 0x100000001b3ull;
+	}
+	hash ^= hash >> 30u;
+	hash *= 0xbf58476d1ce4e5b9ull;
+	hash ^= hash >> 27u;
+	hash *= 0x94d049bb133111ebull;
+	hash ^= hash >> 31u;
+	return static_cast<uint32_t>(hash ^ (hash >> 32u));
+}
+
 template <typename Range>
 void PushPendingRange(std::vector<Range>& pending, Range range, std::vector<Range>& scratch) {
 	if (range.begin >= range.end) return;
@@ -1774,7 +1788,8 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 		view->full  = true;
 		view->pending.clear();
 		view->pending_gpu_version = 0;
-		view->probe_index.clear();
+		view->probe_groups.clear();
+		view->probe_ranges.clear();
 		view->probe_index_dirty = true;
 		view->found.clear();
 		view->demand = {};
@@ -1871,10 +1886,25 @@ void ImageHeap::FlushRepends() {
 	std::ranges::sort(m_repends);
 	m_repends.erase(std::ranges::unique(m_repends).begin(), m_repends.end());
 	using Repended = std::pair<uint32_t, Slots::KeyWordArray>;
+	std::vector<std::pair<uint32_t, uint32_t>> sorted_probes;
+	std::vector<Range>                         group_ranges;
+	std::vector<uint32_t>                      bucket_probes;
+	std::vector<uint32_t>                      next_bucket;
 	for (const auto& memory: m_memories) {
 		const std::span<const uint32_t> words {memory->words};
 		for (const auto& view: memory->views) {
-			if (view->full) continue;
+			if (view->full || view->count == 0u) continue;
+			const auto mark_full_if_covered = [&]() {
+				if (view->pending.size() == 1u && view->pending.front().begin == 0u &&
+				    view->pending.front().end >= view->count) {
+					view->full = true;
+					view->pending.clear();
+					view->pending_gpu_version = 0;
+					return true;
+				}
+				return false;
+			};
+			if (mark_full_if_covered()) continue;
 			const auto profile = view->shape.profile;
 			const auto keys    = std::ranges::equal_range(m_repends, profile, {}, &Repended::first);
 			if (keys.empty()) continue;
@@ -1883,15 +1913,22 @@ void ImageHeap::FlushRepends() {
 					AddBytes(*view, begin - memory->base, end - memory->base, false);
 				});
 				view->pending_gpu_version = memory->gpu_bytes_version;
+				if (mark_full_if_covered()) continue;
 			}
-			const auto key_words = m_profiles[profile].r128 ? 4u : 8u;
-			const auto first     = view->shape.first / 4u;
-			const auto step      = view->shape.step / 4u;
+			const uint32_t cover_begin = view->pending.size() == 1u ? view->pending.front().begin : UINT32_MAX;
+			const uint32_t cover_end   = view->pending.size() == 1u ? view->pending.front().end : 0u;
+			const auto     key_words   = m_profiles[profile].r128 ? 4u : 8u;
+			const auto     first       = view->shape.first / 4u;
+			const auto     step        = view->shape.step / 4u;
 			if (view->probe_index_dirty && keys.size() <= 8u && view->probe_scans++ < ProbeScansBeforeIndex) {
 				if (keys.size() == 1u) {
 					const auto&    target_key = keys[0].second;
 					const uint32_t lead       = target_key[0];
 					for (uint32_t probe = 0; probe < view->count; ++probe) {
+						if (probe >= cover_begin && probe < cover_end) {
+							probe = cover_end - 1u;
+							continue;
+						}
 						const auto at = first + uint64_t {probe} * step;
 						if (at < words.size() && words[at] == lead &&
 						    Slots::ReadKey(words, at, key_words) == target_key) {
@@ -1900,6 +1937,10 @@ void ImageHeap::FlushRepends() {
 					}
 				} else {
 					for (uint32_t probe = 0; probe < view->count; ++probe) {
+						if (probe >= cover_begin && probe < cover_end) {
+							probe = cover_end - 1u;
+							continue;
+						}
 						const auto at = first + uint64_t {probe} * step;
 						if (at >= words.size()) continue;
 						const uint32_t word = words[at];
@@ -1915,37 +1956,114 @@ void ImageHeap::FlushRepends() {
 				continue;
 			}
 			if (view->probe_index_dirty) {
-				view->probe_index.clear();
+				view->probe_groups.clear();
+				view->probe_ranges.clear();
+				sorted_probes.clear();
+				sorted_probes.reserve(view->count);
 				for (uint32_t probe = 0; probe < view->count; ++probe) {
 					const auto at = first + uint64_t {probe} * step;
-					if (at < words.size() && words[at] != 0u) {
-						view->probe_index.emplace_back(words[at], probe);
-					}
+					if (at >= words.size()) continue;
+					const auto entry = Slots::ReadKey(words, at, key_words);
+					if (Slots::NullKey(entry)) continue;
+					sorted_probes.emplace_back(HashProbeKey(entry, key_words), probe);
 				}
-				std::ranges::sort(view->probe_index, {}, &std::pair<uint32_t, uint32_t>::first);
+				std::ranges::sort(sorted_probes);
+				const auto emit_group = [&](uint32_t hash, const std::vector<uint32_t>& probes) {
+					group_ranges.clear();
+					bool collapsed = false;
+					for (const uint32_t probe: probes) {
+						if (!group_ranges.empty() && probe == group_ranges.back().end) {
+							group_ranges.back().end = probe + 1u;
+							continue;
+						}
+						if (group_ranges.size() >= MaxRangesPerView) {
+							collapsed = true;
+							break;
+						}
+						group_ranges.push_back({probe, probe + 1u});
+					}
+					View::ProbeGroup group {
+					    .hash         = hash,
+					    .sample_probe = probes.front(),
+					    .min_probe    = probes.front(),
+					    .max_probe    = probes.back(),
+					};
+					if (!collapsed && group_ranges.size() > 1u) {
+						group.range_begin = static_cast<uint32_t>(view->probe_ranges.size());
+						view->probe_ranges.insert(view->probe_ranges.end(), group_ranges.begin(), group_ranges.end());
+						group.range_end = static_cast<uint32_t>(view->probe_ranges.size());
+					}
+					view->probe_groups.push_back(group);
+				};
+				for (size_t i = 0; i < sorted_probes.size();) {
+					const uint32_t hash = sorted_probes[i].first;
+					size_t         end  = i + 1u;
+					while (end < sorted_probes.size() && sorted_probes[end].first == hash) ++end;
+					if (end - i == 1u) {
+						const uint32_t probe = sorted_probes[i].second;
+						view->probe_groups.push_back({
+						    .hash         = hash,
+						    .sample_probe = probe,
+						    .min_probe    = probe,
+						    .max_probe    = probe,
+						});
+					} else {
+						bucket_probes.clear();
+						for (size_t j = i; j < end; ++j) bucket_probes.push_back(sorted_probes[j].second);
+						while (!bucket_probes.empty()) {
+							const auto first_at  = first + uint64_t {bucket_probes.front()} * step;
+							const auto first_key = Slots::ReadKey(words, first_at, key_words);
+							size_t     same_end  = 1u;
+							next_bucket.clear();
+							for (size_t k = 1u; k < bucket_probes.size(); ++k) {
+								const uint32_t probe = bucket_probes[k];
+								const auto     at    = first + uint64_t {probe} * step;
+								if (Slots::ReadKey(words, at, key_words) == first_key) {
+									bucket_probes[same_end++] = probe;
+								} else {
+									next_bucket.push_back(probe);
+								}
+							}
+							bucket_probes.resize(same_end);
+							emit_group(hash, bucket_probes);
+							bucket_probes.swap(next_bucket);
+						}
+					}
+					i = end;
+				}
 				view->probe_index_dirty = false;
 				view->probe_scans       = 0;
 			}
 			for (const auto& repended: keys) {
-				const uint32_t lead = repended.second[0];
-				if (lead == 0u) {
+				if (Slots::NullKey(repended.second)) {
 					for (uint32_t probe = 0; probe < view->count; ++probe) {
+						if (probe >= cover_begin && probe < cover_end) {
+							probe = cover_end - 1u;
+							continue;
+						}
 						const auto at = first + uint64_t {probe} * step;
-						if (at < words.size() && words[at] == 0u &&
-						    Slots::ReadKey(words, at, key_words) == repended.second) {
+						if (at < words.size() && Slots::ReadKey(words, at, key_words) == repended.second) {
 							PushPendingRange(view->pending, {probe, probe + 1u}, m_ranges);
 						}
 					}
 					continue;
 				}
-				const auto found =
-				    std::ranges::equal_range(view->probe_index, lead, {}, &std::pair<uint32_t, uint32_t>::first);
-				for (const auto& [entry_lead, probe]: found) {
-					const auto at = first + uint64_t {probe} * step;
-					if (at < words.size() && Slots::ReadKey(words, at, key_words) == repended.second) {
-						PushPendingRange(view->pending, {probe, probe + 1u}, m_ranges);
+				const uint32_t target_hash = HashProbeKey(repended.second, key_words);
+				const auto     found =
+				    std::ranges::equal_range(view->probe_groups, target_hash, {}, &View::ProbeGroup::hash);
+				for (const auto& group: found) {
+					const auto at = first + uint64_t {group.sample_probe} * step;
+					if (at >= words.size() || Slots::ReadKey(words, at, key_words) != repended.second) continue;
+					if (group.range_begin != UINT32_MAX) {
+						for (uint32_t ri = group.range_begin; ri < group.range_end; ++ri) {
+							PushPendingRange(view->pending, view->probe_ranges[ri], m_ranges);
+						}
+					} else {
+						PushPendingRange(view->pending, {group.min_probe, group.max_probe + 1u}, m_ranges);
 					}
+					if (mark_full_if_covered()) break;
 				}
+				if (view->full) break;
 			}
 		}
 	}

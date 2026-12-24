@@ -364,8 +364,17 @@ private:
 		std::vector<Range>      pending;
 		std::vector<Range>      found;
 		SlotDemand              demand;
-		std::vector<std::pair<uint32_t, uint32_t>> probe_index;
-		bool                                       probe_index_dirty = true;
+		struct ProbeGroup {
+			uint32_t hash         = 0;
+			uint32_t sample_probe = 0;
+			uint32_t min_probe    = 0;
+			uint32_t max_probe    = 0;
+			uint32_t range_begin  = UINT32_MAX;
+			uint32_t range_end    = 0;
+		};
+		std::vector<ProbeGroup> probe_groups;
+		std::vector<Range>      probe_ranges;
+		bool                    probe_index_dirty = true;
 		uint32_t                                   probe_scans       = 0;
 		bool                    full         = true;
 		bool                    clear        = true;
