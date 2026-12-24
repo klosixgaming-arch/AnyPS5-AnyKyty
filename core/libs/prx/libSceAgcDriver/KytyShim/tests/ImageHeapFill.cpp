@@ -61,6 +61,10 @@ Slots::KeyWordArray KeyOf(uint32_t index, uint32_t salt) {
 
 const char* CheckDirectory() {
 	Slots::Directory                                         directory;
+	if (directory.Allocated()) return "a new directory allocated storage before use";
+	if (directory.Find(KeyOf(0u, 7u), 0u) != nullptr || directory.Erase(KeyOf(0u, 7u), 0u) || directory.Allocated()) {
+		return "lookup or erase allocated storage on an empty directory";
+	}
 	std::map<std::pair<Slots::KeyWordArray, uint32_t>, uint32_t> reference;
 	Random                                                   random(12345u);
 	for (uint32_t step = 0; step < 300000u; ++step) {
@@ -69,6 +73,7 @@ const char* CheckDirectory() {
 		if (random.Next() % 3u != 0u) {
 			const auto value = random.Next();
 			if (!directory.Insert(key, profile, value, 0u)) return "an insertion found no bucket in a half empty directory";
+			if (!directory.Allocated()) return "directory storage was not allocated after insert";
 			reference[{key, profile}] = value;
 		} else {
 			const bool erased = directory.Erase(key, profile);
