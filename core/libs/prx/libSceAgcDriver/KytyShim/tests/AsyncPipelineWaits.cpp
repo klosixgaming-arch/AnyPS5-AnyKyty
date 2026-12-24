@@ -405,8 +405,41 @@ struct PipelineCacheTestAccess {
 	                                                       PipelineCache::Pipeline pipeline) {
 		return &cache.m_graphics_pipelines.insert_or_assign(key, std::move(pipeline)).first->second;
 	}
+	static std::pair<const GraphicsPipelineKey*, PipelineCache::Pipeline*> InsertGraphicsPipelineEntry(
+	    PipelineCache& cache, const GraphicsPipelineKey& key, PipelineCache::Pipeline pipeline) {
+		const auto [it, _] = cache.m_graphics_pipelines.insert_or_assign(key, std::move(pipeline));
+		return {&it->first, &it->second};
+	}
+	static PipelineCache::Pipeline* InsertComputePipeline(PipelineCache& cache, uint64_t id,
+	                                                      PipelineCache::Pipeline pipeline) {
+		return &cache.m_compute_pipelines.insert_or_assign(id, std::move(pipeline)).first->second;
+	}
 	static bool HasGraphicsPipeline(const PipelineCache& cache, const GraphicsPipelineKey& key) {
 		return cache.m_graphics_pipelines.contains(key);
+	}
+	static bool HasComputePipeline(const PipelineCache& cache, uint64_t id) {
+		return cache.m_compute_pipelines.contains(id);
+	}
+	static void SetAvgFrameMs(PipelineCache& cache, uint64_t avg_ms) {
+#if defined(ANYPS5_KYTY)
+		cache.m_avg_frame_ms = avg_ms;
+#else
+		(void)cache;
+		(void)avg_ms;
+#endif
+	}
+	static PipelineCache::Pipeline* LookupGraphicsMru(PipelineCache& cache, const GraphicsPipelineKey& key) {
+		return cache.FindGraphicsMru(key);
+	}
+	static void RememberGraphicsMruForTest(PipelineCache& cache, const GraphicsPipelineKey* key,
+	                                       PipelineCache::Pipeline* pipeline) {
+		cache.RememberGraphicsMru(key, pipeline);
+	}
+	static PipelineCache::Pipeline* LookupComputeMru(PipelineCache& cache, uint64_t id) {
+		return cache.FindComputeMru(id);
+	}
+	static void RememberComputeMruForTest(PipelineCache& cache, uint64_t id, PipelineCache::Pipeline* pipeline) {
+		cache.RememberComputeMru(id, pipeline);
 	}
 	static bool HasReleasedGraphics(PipelineCache& cache, const GraphicsPipelineKey& key) {
 		std::lock_guard lock(cache.m_async_mutex);
@@ -2503,6 +2536,60 @@ void CheckPipelineLruEviction() {
 	      "evicted graphics pipeline A was not restored on next use");
 	Check(DriverPipelineCompileCount() == compiles_before,
 	      "restoring evicted graphics pipeline A triggered a driver compile");
+
+	while (PipelineCache::UseClock() <= 7u) {
+		std::this_thread::sleep_for(50ms);
+	}
+	GraphicsPipelineKey key_c    = key_a;
+	key_c.static_params.topology = vk::PrimitiveTopology::ePointList;
+	PipelineCache::Pipeline pipe_c;
+	Require(Access::CompileGraphics(cache, pipe_c, key_c, draw_a.stages),
+	        "could not compile restorable graphics pipeline C");
+	pipe_c.stored     = true;
+	pipe_c.last_use   = 1u;
+	pipe_c.created_at = 1u;
+	const auto [key_c_ptr, ptr_c] = Access::InsertGraphicsPipelineEntry(cache, key_c, pipe_c);
+	Access::RememberGraphicsMruForTest(cache, key_c_ptr, ptr_c);
+	Check(Access::LookupGraphicsMru(cache, key_c) == ptr_c, "graphics MRU missed inserted pipeline C");
+
+	PipelineCache::Pipeline comp_pipe;
+	CreateGraphicsPipelineLayout(graphics, comp_pipe, key_c, draw_a.stages);
+	Require(CreateGraphicsPipelineWhole(graphics, comp_pipe, key_c, draw_a.stages, nullptr, {}, comp_pipe.pipeline) ==
+	                vk::Result::eSuccess &&
+	            comp_pipe.pipeline != nullptr,
+	        "could not compile synthetic compute-slot pipeline");
+	comp_pipe.stored           = true;
+	comp_pipe.cache_restorable = true;
+	comp_pipe.last_use         = 1u;
+	comp_pipe.created_at       = 1u;
+	constexpr uint64_t CompId  = 0x9988776655443322ull;
+	auto*              comp_ptr = Access::InsertComputePipeline(cache, CompId, comp_pipe);
+	Access::RememberComputeMruForTest(cache, CompId, comp_ptr);
+	Check(Access::LookupComputeMru(cache, CompId) == comp_ptr, "compute MRU missed inserted pipeline");
+
+	Access::ResetTrimTimers(cache);
+	Access::SetAvgFrameMs(cache, 900u);
+	(void)Access::SetSimulatedPressure(graphics, 6ull << 30u, 5ull << 30u, 450ull << 20u);
+	render.RunGarbageCollector();
+	Check(Access::HasGraphicsPipeline(cache, key_c),
+	      "slow-frame critical pressure prematurely evicted working-set graphics pipeline C");
+	Check(Access::HasComputePipeline(cache, CompId),
+	      "slow-frame critical pressure prematurely evicted working-set compute pipeline");
+	Check(Access::LookupGraphicsMru(cache, key_c) == ptr_c, "graphics MRU was cleared without eviction");
+	Check(Access::LookupComputeMru(cache, CompId) == comp_ptr, "compute MRU was cleared without eviction");
+
+	Access::ResetTrimTimers(cache);
+	Access::SetAvgFrameMs(cache, 900u);
+	(void)Access::SetSimulatedPressure(graphics, 6ull << 30u, 5ull << 30u, 485ull << 20u);
+	render.RunGarbageCollector();
+	Check(!Access::HasGraphicsPipeline(cache, key_c),
+	      "emergency pressure did not evict idle graphics pipeline C");
+	Check(!Access::HasComputePipeline(cache, CompId),
+	      "emergency pressure did not evict idle compute pipeline");
+	Check(Access::LookupGraphicsMru(cache, key_c) == nullptr, "graphics MRU was not cleared on eviction");
+	Check(Access::LookupComputeMru(cache, CompId) == nullptr, "compute MRU was not cleared on eviction");
+	scheduler.Flush();
+	scheduler.Wait(scheduler.CurrentTick());
 }
 
 struct GatedImageHeap final: ShaderRecompiler::IR::ImageHeapSource {

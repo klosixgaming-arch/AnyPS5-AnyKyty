@@ -5344,11 +5344,13 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 	if (render == nullptr || !m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
-	constexpr uint64_t SoftPipelineBytes = 300ull << 20u;
-	constexpr uint64_t HardPipelineBytes = 350ull << 20u;
-	const uint64_t     driver_pipeline   = m_graphics.DriverPipelineBytes();
-	const bool         pipeline_soft     = driver_pipeline >= SoftPipelineBytes;
-	const bool         pipeline_hard     = driver_pipeline >= HardPipelineBytes;
+	constexpr uint64_t SoftPipelineBytes      = 300ull << 20u;
+	constexpr uint64_t HardPipelineBytes      = 350ull << 20u;
+	constexpr uint64_t CriticalPipelineBytes  = 400ull << 20u;
+	constexpr uint64_t EmergencyPipelineBytes = 480ull << 20u;
+	const uint64_t     driver_pipeline        = m_graphics.DriverPipelineBytes();
+	const bool         pipeline_soft          = driver_pipeline >= SoftPipelineBytes;
+	const bool         pipeline_hard          = driver_pipeline >= HardPipelineBytes;
 	const auto         now               = std::chrono::steady_clock::now();
 	const auto         trim_period =
 	    pipeline_hard ? std::chrono::seconds(1) : (pipeline_soft ? std::chrono::seconds(2) : std::chrono::seconds(8));
@@ -5392,15 +5394,16 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 	const auto is_restorable   = [&](const Pipeline& pipeline) {
 		return pipeline.cache_restorable || (pipeline.stored && (binaries_usable || cache_lookup));
 	};
-	constexpr uint64_t CriticalPipelineBytes = 400ull << 20u;
-	const bool         pipeline_critical     = driver_pipeline >= CriticalPipelineBytes;
-	const bool         severe                = pipeline_soft ||
-	                                           (local.budget != 0 &&
-	                                            (local.usage * 100u >= local.budget * 95u ||
-	                                             (local.target != 0 && local.usage >= local.target + (local.target / 16u))));
+	const uint64_t post_lib_pipeline  = m_graphics.DriverPipelineBytes();
+	const bool     pipeline_critical  = post_lib_pipeline >= CriticalPipelineBytes;
+	const bool     pipeline_emergency = post_lib_pipeline >= EmergencyPipelineBytes;
+	const bool     severe             = pipeline_soft ||
+	                                    (local.budget != 0 &&
+	                                     (local.usage * 100u >= local.budget * 95u ||
+	                                      (local.target != 0 && local.usage >= local.target + (local.target / 16u))));
 	const uint32_t base_idle_s     = pipeline_critical ? 3u : (pipeline_hard ? 6u : (pipeline_soft ? 12u : (severe ? 20u : 45u)));
-	const uint32_t max_idle_s      = pipeline_critical ? 6u : (pipeline_hard ? 15u : (pipeline_soft ? 30u : (severe ? 90u : 150u)));
-	const uint32_t min_idle_frames = pipeline_critical ? 3u : (pipeline_hard ? 8u : (pipeline_soft ? 15u : (severe ? 30u : 60u)));
+	const uint32_t max_idle_s      = pipeline_emergency ? 6u : (pipeline_critical ? 16u : (pipeline_hard ? 20u : (pipeline_soft ? 30u : (severe ? 90u : 150u))));
+	const uint32_t min_idle_frames = pipeline_emergency ? 3u : (pipeline_critical ? 12u : (pipeline_hard ? 12u : (pipeline_soft ? 15u : (severe ? 30u : 60u))));
 	const uint32_t frame_idle_s    = static_cast<uint32_t>((m_avg_frame_ms * min_idle_frames + 999u) / 1000u);
 	const uint32_t min_idle        = std::clamp(std::max(base_idle_s, frame_idle_s), base_idle_s, max_idle_s);
 	const size_t   max_evict       = pipeline_hard ? 256u : (pipeline_soft ? 192u : 128u);
@@ -5410,10 +5413,13 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 			return optimized.native == native && optimized.key == key;
 		});
 	};
+	constexpr uint32_t GraphicsEvictGraceSec = 8u;
+	constexpr uint32_t ReusedEvictGraceSec   = 12u;
 	enum class CandidateKind : uint8_t { Graphics, Compute };
 	struct Candidate {
-		uint32_t            last_use = 0;
-		CandidateKind       kind     = CandidateKind::Compute;
+		uint32_t            priority_last_use = 0;
+		uint32_t            last_use          = 0;
+		CandidateKind       kind              = CandidateKind::Compute;
 		GraphicsPipelineKey graphics_key {};
 		uint64_t            compute_id = 0;
 	};
@@ -5441,9 +5447,15 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 		if ((m_libraries != nullptr && m_libraries->HasPendingOptimized(key)) || has_deferred_optimized(key, false)) {
 			continue;
 		}
-		candidates.push_back({.last_use = effective_last, .kind = CandidateKind::Graphics, .graphics_key = key});
+		const uint32_t priority = effective_last + GraphicsEvictGraceSec +
+		                          (pipeline.reused_after_evict ? ReusedEvictGraceSec : 0u);
+		candidates.push_back(
+		    {.priority_last_use = priority, .last_use = effective_last, .kind = CandidateKind::Graphics, .graphics_key = key});
 	}
 	const auto find_compute_module = [this](uint64_t id) -> const ShaderModule* {
+		if (const auto cached = m_compute_modules.find(id); cached != m_compute_modules.end()) {
+			return cached->second;
+		}
 		LockPrograms();
 		const ShaderModule* found = nullptr;
 		for (const auto& [prog_key, program]: m_program_cache) {
@@ -5457,13 +5469,17 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 			if (found != nullptr) break;
 		}
 		UnlockPrograms();
+		if (found != nullptr) {
+			m_compute_modules.emplace(id, found);
+		}
 		return found;
 	};
 	for (auto& [id, pipeline]: m_compute_pipelines) {
 		uint32_t effective_last = 0;
 		if (!consider(pipeline, effective_last)) continue;
 		bool restorable = is_restorable(pipeline);
-		if (!restorable && binaries_usable) {
+		if (!restorable && binaries_usable && !pipeline.disk_checked) {
+			pipeline.disk_checked = true;
 			if (const auto* module = find_compute_module(id);
 			    module != nullptr && ComputePipelineOnDisk(m_graphics, *module)) {
 				pipeline.cache_restorable = true;
@@ -5471,7 +5487,9 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 			}
 		}
 		if (!restorable) continue;
-		candidates.push_back({.last_use = effective_last, .kind = CandidateKind::Compute, .compute_id = id});
+		const uint32_t priority = effective_last + (pipeline.reused_after_evict ? ReusedEvictGraceSec : 0u);
+		candidates.push_back(
+		    {.priority_last_use = priority, .last_use = effective_last, .kind = CandidateKind::Compute, .compute_id = id});
 	}
 	if (candidates.empty()) {
 		return;
@@ -5484,7 +5502,11 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 	}
 	const size_t evict_count = std::min(candidates.size(), max_evict);
 	std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(evict_count), candidates.end(),
-	                  [](const Candidate& a, const Candidate& b) { return a.last_use < b.last_use; });
+	                  [](const Candidate& a, const Candidate& b) {
+		                  if (a.priority_last_use != b.priority_last_use) return a.priority_last_use < b.priority_last_use;
+		                  if (a.kind != b.kind) return a.kind == CandidateKind::Compute;
+		                  return a.last_use < b.last_use;
+	                  });
 	candidates.resize(evict_count);
 	std::vector<Pipeline>            retired_pipelines;
 	std::vector<vk::Pipeline>        retired_handles;
@@ -5517,8 +5539,10 @@ void PipelineCache::TrimIdlePipelinesUnderPressure(uint64_t frame_number) {
 		return;
 	}
 	if (evicted_graphics != 0) {
-		m_last_graphics_key      = {};
-		m_last_graphics_pipeline = nullptr;
+		ClearGraphicsMru();
+	}
+	if (evicted_compute != 0) {
+		ClearComputeMru();
 	}
 	{
 		std::lock_guard lock(m_async_mutex);
@@ -6849,13 +6873,20 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 		StoreNativePipeline(key, stages);
 		return &cached;
 	}
-	if (m_last_graphics_pipeline != nullptr && key == m_last_graphics_key) {
+	if (auto* mru = FindGraphicsMru(key); mru != nullptr) {
+		if (!mru->use_noted) {
+			NoteUse(*mru, stages);
+		}
+		NoteFloatModes(*mru, key, command.GetShaders());
+		return mru;
+	}
+	if (m_last_graphics_pipeline != nullptr && m_last_graphics_key.stage_ids == key.stage_ids &&
+	    key == m_last_graphics_key) {
 		NoteFloatModes(*m_last_graphics_pipeline, key, command.GetShaders());
 		return m_last_graphics_pipeline;
 	}
 	if (const auto found = m_graphics_pipelines.find(key); found != m_graphics_pipelines.end()) {
-		m_last_graphics_key      = key;
-		m_last_graphics_pipeline = &found->second;
+		RememberGraphicsMru(&found->first, &found->second);
 		if (!found->second.use_noted) {
 			NoteUse(found->second, stages);
 		}
@@ -6868,12 +6899,13 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 		const bool reused = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::CachedLibraries);
 		NoteReleasedReuse(reused, "graphics", GraphicsPipelineKeyHash {}(key));
 		if (reused) {
-			created.stored           = true;
-			created.cache_restorable = true;
-			auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+			created.stored             = true;
+			created.cache_restorable   = true;
+			created.reused_after_evict = true;
+			const auto [it, _]         = m_graphics_pipelines.try_emplace(key, created);
+			auto& ready                = it->second;
 			NoteGraphicsPipelineReady(stages);
-			m_last_graphics_key      = key;
-			m_last_graphics_pipeline = &ready;
+			RememberGraphicsMru(&it->first, &ready);
 			NoteUse(ready, stages);
 			NoteFloatModes(ready, key, command.GetShaders());
 			return &ready;
@@ -6937,10 +6969,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 					NoteFirstWait(wait_from, true);
 				}
 #endif
-				auto& ready              = m_graphics_pipelines.insert(std::move(node)).position->second;
+				const auto it = m_graphics_pipelines.insert(std::move(node)).position;
+				auto&      ready = it->second;
 				NoteGraphicsPipelineReady(stages);
-				m_last_graphics_key      = key;
-				m_last_graphics_pipeline = &ready;
+				RememberGraphicsMru(&it->first, &ready);
 				if (!ready.stored) {
 					StorePipeline(key);
 				}
@@ -7052,10 +7084,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 						QueueSiblingPipeline(key, stages, ps_active ? ps_input_info.stage.module : nullptr);
 						lock.unlock();
 						m_async_created_now.fetch_add(1, std::memory_order_relaxed);
-						auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+						const auto [it, _] = m_graphics_pipelines.try_emplace(key, created);
+						auto&      ready   = it->second;
 						NoteGraphicsPipelineReady(stages);
-						m_last_graphics_key      = key;
-						m_last_graphics_pipeline = &ready;
+						RememberGraphicsMru(&it->first, &ready);
 						StorePipeline(key);
 						NoteCreatedPipeline(probe_started);
 						NoteUse(ready, stages);
@@ -7142,7 +7174,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 			WaitGraphicsPipeline(lock, key, std::nullopt);
 		}
 	}
-	auto& pipeline = m_graphics_pipelines[key];
+	const auto it = m_graphics_pipelines.try_emplace(key).first;
+	auto&      pipeline = it->second;
 
 	if (graphics_debug_dump_enabled()) {
 		ShaderDbgDumpInputInfo(vs_input_info);
@@ -7179,8 +7212,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 	NoteUse(pipeline, stages);
 	NoteFloatModes(pipeline, key, command.GetShaders());
 	NoteGraphicsPipelineReady(stages);
-	m_last_graphics_key      = key;
-	m_last_graphics_pipeline = &pipeline;
+	RememberGraphicsMru(&it->first, &pipeline);
 
 	return &pipeline;
 }
@@ -7347,12 +7379,13 @@ PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const Graphi
 	m_async_finished.notify_all();
 	if (!made) return nullptr;
 	NoteStartupFirstUseLoad();
-	created.stored           = true;
-	created.cache_restorable = true;
-	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+	created.stored             = true;
+	created.cache_restorable   = true;
+	created.reused_after_evict = released;
+	const auto [it, _]         = m_graphics_pipelines.try_emplace(key, created);
+	auto& ready                = it->second;
 	NoteGraphicsPipelineReady(stages);
-	m_last_graphics_key      = key;
-	m_last_graphics_pipeline = &ready;
+	RememberGraphicsMru(&it->first, &ready);
 	if (!released) StorePipeline(key);
 	NoteUse(ready, stages);
 	NoteFloatModes(ready, key, shaders);
@@ -7388,10 +7421,10 @@ PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const Graphics
 		return nullptr;
 	}
 	m_libraries->QueueOptimized(created, key, stages);
-	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+	const auto [it, _] = m_graphics_pipelines.try_emplace(key, created);
+	auto&      ready   = it->second;
 	NoteGraphicsPipelineReady(stages);
-	m_last_graphics_key      = key;
-	m_last_graphics_pipeline = &ready;
+	RememberGraphicsMru(&it->first, &ready);
 	StorePipeline(key);
 	NoteCreatedPipeline(started);
 	NoteUse(ready, stages);
@@ -7531,7 +7564,14 @@ PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComput
 		return nullptr;
 	}
 	const auto& module = *input_info.stage.module;
+	if (auto* mru = FindComputeMru(module.id); mru != nullptr) {
+		return mru;
+	}
 	if (const auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
+		RememberComputeMru(module.id, &found->second);
+#if defined(ANYPS5_KYTY)
+		m_compute_modules.emplace(module.id, &module);
+#endif
 		return &found->second;
 	}
 	if (m_async_threads.empty()) {
@@ -7579,7 +7619,17 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	const auto& module = *input_info.stage.module;
 
 	const ShaderModule* const stages[] = {&module};
+	if (auto* mru = FindComputeMru(module.id); mru != nullptr) {
+		if (!mru->use_noted) {
+			NoteUse(*mru, stages);
+		}
+		return mru;
+	}
 	if (const auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
+		RememberComputeMru(module.id, &found->second);
+#if defined(ANYPS5_KYTY)
+		m_compute_modules.emplace(module.id, &module);
+#endif
 		if (!found->second.use_noted) {
 			NoteUse(found->second, stages);
 		}
@@ -7606,7 +7656,9 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 #endif
 				lock.unlock();
 				auto& ready = m_compute_pipelines.insert(std::move(node)).position->second;
+				RememberComputeMru(module.id, &ready);
 #if defined(ANYPS5_KYTY)
+				m_compute_modules.emplace(module.id, &module);
 				if (ShaderVariantLog()) {
 					PipelineCacheLog("[kyty-variant] ready-pipeline stage=CS module={:016x}", module.id);
 				}
@@ -7665,8 +7717,11 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			if (ShaderVariantLog()) {
 				PipelineCacheLog("[kyty-variant] ready-pipeline stage=CS module={:016x} from=cache", module.id);
 			}
-			pipeline.stored           = true;
-			pipeline.cache_restorable = true;
+			pipeline.stored             = true;
+			pipeline.cache_restorable   = true;
+			pipeline.reused_after_evict = true;
+			m_compute_modules.emplace(module.id, &module);
+			RememberComputeMru(module.id, &pipeline);
 			NoteInstalledComputeReady(module.id, pipeline);
 			NoteUse(pipeline, stages);
 			complete_manifest(false);
@@ -7676,6 +7731,8 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	if ((module.linked_prepared || PipelineBinariesUsable(m_graphics)) &&
 	    FindComputePipeline(m_graphics, pipeline, module, m_driver_cache)) {
 		pipeline.cache_restorable = true;
+		m_compute_modules.emplace(module.id, &module);
+		RememberComputeMru(module.id, &pipeline);
 		NoteInstalledComputeReady(module.id, pipeline);
 		NoteUse(pipeline, stages);
 		complete_manifest(false);
@@ -7730,8 +7787,10 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		pipeline = std::move(compiled->pipeline);
 	}
 #if defined(ANYPS5_KYTY)
+	m_compute_modules.emplace(module.id, &module);
 	NoteInstalledComputeReady(module.id, pipeline);
 #endif
+	RememberComputeMru(module.id, &pipeline);
 	NoteCreatedPipeline(started);
 	NoteUse(pipeline, stages);
 	complete_manifest(pipeline.pipeline != nullptr);
