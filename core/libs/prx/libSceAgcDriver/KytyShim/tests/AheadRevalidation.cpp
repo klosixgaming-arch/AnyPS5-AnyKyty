@@ -704,6 +704,70 @@ void DeferredHeapRequestStorage() {
 	      "DeferredHeapRequest spills multi-descriptor values cleanly");
 }
 
+void ExactRayQueryFlatLoadDeferralAndCoalescing() {
+	struct alignas(64) Blob {
+		std::array<uint32_t, 0x100 / 4> header {};
+	};
+	static Blob blob;
+	blob.header[0x10 / 4] = 10u;
+	blob.header[0x24 / 4] = 20u;
+	blob.header[0x28 / 4] = 30u;
+	blob.header[0x2c / 4] = 40u;
+	blob.header[0x30 / 4] = 50u;
+	blob.header[0x34 / 4] = 60u;
+	const auto base       = reinterpret_cast<uint64_t>(&blob);
+
+	IR::CompiledShaderInfo info;
+	info.user_data_base = 0u;
+	info.bindings.descriptor_counts[static_cast<size_t>(IR::DescriptorBindingKind::FlattenedSrt)] = 1u;
+	info.bindings.ray_query_dword = 0u;
+	info.info.self_sized_buffers.push_back({.base_low_register = 0u, .base_high_register = 1u, .written = false});
+	info.info.ray_query              = true;
+	info.info.ray_query_header_slots = {1u, 2u};
+	info.info.ray_query_tlas         = {3u, 4u};
+	info.info.ray_query_reach        = {1u, 0u, IR::ShaderInfo::RayQuerySrtVsharp | 6u};
+
+	Libs::Graphics::ProgramResolution res;
+	res.Reset();
+	res.stages                     = 1u;
+	res.stage_infos[0]             = &info;
+	res.resources[0].user_data     = {static_cast<uint32_t>(base), static_cast<uint32_t>(base >> 32u)};
+	res.resources[0].flattened_srt.assign(16u, 0u);
+	res.reads.SetStage(0u);
+	res.reads.RecordLoad(base + 0x10, 10u, 0u);
+	res.reads.RecordLoad(base + 0x24, 20u, 1u);
+	res.reads.RecordLoad(base + 0x28, 30u, 3u);
+	res.reads.RecordLoad(base + 0x2c, 40u, 7u);
+	res.reads.RecordLoad(base + 0x30, 50u, 10u | IR::UnreadFlatSlotFlag);
+	res.reads.RecordLoad(base + 0x34, 60u, 11u);
+
+	blob.header[0x10 / 4] = 101u;
+	blob.header[0x24 / 4] = 202u;
+	blob.header[0x28 / 4] = 303u;
+	blob.header[0x2c / 4] = 404u;
+	blob.header[0x30 / 4] = 505u;
+	blob.header[0x34 / 4] = 606u;
+
+	Check(res.Revalidate(true), "ray query flat load revalidation succeeds");
+	const auto& loads = res.resources[0].gpu_flat_loads;
+	Check(loads.size() == 2u &&
+	          loads[0].address == base + 0x10 && loads[0].slot == 0u && loads[0].count == 1u &&
+	          loads[1].address == base + 0x30 && loads[1].slot == 10u && loads[1].count == 2u,
+	      "non-CPU ray query flat slots defer and coalesce contiguous runs");
+	Check(res.resources[0].flattened_srt[1] == 202u &&
+	          res.resources[0].flattened_srt[3] == 303u &&
+	          res.resources[0].flattened_srt[7] == 404u,
+	      "ray query header, tlas, and SRT V# flat slots stay on CPU");
+
+	info.info.ray_query_reach = {2u, 0u};
+	Check(res.Revalidate(true), "malformed ray_query_reach revalidation succeeds");
+	Check(res.resources[0].gpu_flat_loads.empty() &&
+	          res.resources[0].flattened_srt[0] == 101u &&
+	          res.resources[0].flattened_srt[10] == 505u &&
+	          res.resources[0].flattened_srt[11] == 606u,
+	      "malformed ray_query_reach falls back conservatively to CPU reads");
+}
+
 }
 
 extern "C" int RunKytyAheadRevalidationTest() {
@@ -720,6 +784,7 @@ extern "C" int RunKytyAheadRevalidationTest() {
 	MultiStageGraphicsFlatLoadRevalidation();
 	AroundPagesMarkReads();
 	DeferredHeapRequestStorage();
+	ExactRayQueryFlatLoadDeferralAndCoalescing();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_ahead_revalidation: %d failures\n", g_failures);
 		return 1;
