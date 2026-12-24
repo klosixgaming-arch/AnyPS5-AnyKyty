@@ -133,9 +133,35 @@ static vk::StencilOpState ConvertStencilState(
 	return vk::Format::eUndefined;
 }
 
+struct DepthFormatCache {
+	struct Entry {
+		Prospero::DepthFormat z_format {};
+		uint32_t              samples     = 0;
+		bool                  has_stencil = false;
+		vk::Format            format      = vk::Format::eUndefined;
+	};
+	static constexpr uint32_t Capacity = 16;
+	std::array<Entry, Capacity> entries {};
+	uint32_t                    count = 0;
+};
+
+struct RenderExecutor::DepthTargetMemo {
+	struct Entry {
+		HW::DepthRenderTarget   registers {};
+		TextureCache::ImageDesc desc;
+		bool                    valid = false;
+	};
+	static constexpr uint32_t Ways = 4;
+	std::array<Entry, Ways>   entries {};
+	DepthFormatCache          format_cache {};
+	uint32_t                  next = 0;
+	uint32_t                  last = 0;
+};
+
 static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
                                                   const HW::DepthRenderTarget& z,
-                                                  bool write_buffer = false) {
+                                                  bool write_buffer = false,
+                                                  DepthFormatCache* format_cache = nullptr) {
 	const bool has_stencil = z.stencil_info.format != Prospero::StencilFormat::kInvalid;
 	const auto depth_address = write_buffer ? z.z_write_base_addr : z.z_read_base_addr;
 	const auto stencil_address =
@@ -214,7 +240,26 @@ static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
 		DepthFatal("unsupported depth/stencil format pair");
 	}
 	const auto ideal_format = DepthAttachmentFormat(*policy, has_stencil);
-	const auto format = ResolveHostDepthAttachmentFormat(buffer, *policy, has_stencil, samples);
+	vk::Format format       = vk::Format::eUndefined;
+	bool       cached       = false;
+	if (format_cache != nullptr) {
+		for (uint32_t i = 0; i < format_cache->count; ++i) {
+			const auto& item = format_cache->entries[i];
+			if (item.z_format == z.z_info.format && item.samples == samples &&
+			    item.has_stencil == has_stencil) {
+				format = item.format;
+				cached = true;
+				break;
+			}
+		}
+	}
+	if (!cached) {
+		format = ResolveHostDepthAttachmentFormat(buffer, *policy, has_stencil, samples);
+		if (format_cache != nullptr && format_cache->count < DepthFormatCache::Capacity) {
+			format_cache->entries[format_cache->count++] = {
+			    z.z_info.format, samples, has_stencil, format};
+		}
+	}
 	if (format == vk::Format::eUndefined) {
 		DepthFatal("no host depth/stencil format supports required usage for %s",
 		           vk::to_string(ideal_format).c_str());
@@ -276,17 +321,6 @@ static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
 	desc.view_info.usage       = vk::ImageUsageFlagBits::eDepthStencilAttachment;
 	return desc;
 }
-
-struct RenderExecutor::DepthTargetMemo {
-	struct Entry {
-		HW::DepthRenderTarget   registers {};
-		TextureCache::ImageDesc desc;
-		bool                    valid = false;
-	};
-	static constexpr uint32_t Ways = 2;
-	std::array<Entry, Ways>   entries {};
-	uint32_t                  next = 0;
-};
 
 bool DepthStencilTargetWanted(const HW::Context& hw) {
 	const auto& z           = hw.GetDepthRenderTarget();
@@ -401,17 +435,32 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 	}
 	auto&                   memo  = *m_depth_target_memo;
 	DepthTargetMemo::Entry* entry = nullptr;
-	for (auto& candidate: memo.entries) {
-		if (candidate.valid && std::memcmp(&candidate.registers, &z, sizeof(z)) == 0) {
-			entry = &candidate;
-			break;
+	const auto              first = memo.last;
+	if (auto& mru = memo.entries[first];
+	    mru.valid && mru.registers.z_read_base_addr == z.z_read_base_addr &&
+	    std::memcmp(&mru.registers, &z, sizeof(z)) == 0) [[likely]] {
+		entry = &mru;
+	} else {
+		for (uint32_t i = 0; i < DepthTargetMemo::Ways; ++i) {
+			if (i == first) {
+				continue;
+			}
+			auto& candidate = memo.entries[i];
+			if (candidate.valid && candidate.registers.z_read_base_addr == z.z_read_base_addr &&
+			    std::memcmp(&candidate.registers, &z, sizeof(z)) == 0) {
+				memo.last = i;
+				entry     = &candidate;
+				break;
+			}
 		}
 	}
 	if (entry == nullptr) {
-		entry        = &memo.entries[memo.next];
-		memo.next    = (memo.next + 1u) % DepthTargetMemo::Ways;
-		entry->valid = false;
-		entry->desc  = MakeDepthTargetDesc(buffer, z);
+		const auto slot_idx = memo.next;
+		memo.next           = (slot_idx + 1u) % DepthTargetMemo::Ways;
+		memo.last           = slot_idx;
+		entry               = &memo.entries[slot_idx];
+		entry->valid        = false;
+		entry->desc         = MakeDepthTargetDesc(buffer, z, false, &memo.format_cache);
 		std::memcpy(&entry->registers, &z, sizeof(z));
 		entry->valid = true;
 	}
@@ -455,8 +504,9 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 		return false;
 	}
 
-	auto  read_desc  = MakeDepthTargetDesc(buffer, z);
-	auto  write_desc = MakeDepthTargetDesc(buffer, z, true);
+	auto* format_cache = m_depth_target_memo != nullptr ? &m_depth_target_memo->format_cache : nullptr;
+	auto  read_desc    = MakeDepthTargetDesc(buffer, z, false, format_cache);
+	auto  write_desc   = MakeDepthTargetDesc(buffer, z, true, format_cache);
 	auto& cache      = m_context.GetTextureCache();
 	const auto read_id = cache.FindImage(read_desc);
 	BindRenderTarget(read_id);
