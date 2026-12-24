@@ -1189,13 +1189,10 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 					RunPendingOperation(std::move(batch[0]));
 				} else if (!batch.empty()) {
 					bool has_supersede = false;
-					bool has_slots     = false;
 					for (const auto& operation: batch) {
-						if (operation.guest_write_slot != UINT32_MAX) {
-							has_slots = true;
-							if (operation.can_supersede) {
-								has_supersede = true;
-							}
+						if (operation.guest_write_slot != UINT32_MAX && operation.can_supersede) {
+							has_supersede = true;
+							break;
 						}
 					}
 					cancelled.assign(batch.size(), 0);
@@ -1216,21 +1213,17 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 					for (size_t i = 0; i < batch.size(); ++i) {
 						g_current_operation_superseded = cancelled[i] != 0;
 						RunOperation(batch[i].callback);
+						if (batch[i].guest_write_slot != UINT32_MAX) {
+							bool notify = false;
+							{
+								Common::ScopedLock lock(m_guest_writes_mutex);
+								EraseGuestWriteLocked(batch[i].guest_write_slot);
+								notify = m_guest_writes_waiters != 0;
+							}
+							if (notify) m_guest_writes_changed.notify_all();
+						}
 					}
 					g_current_operation_superseded = prev_superseded;
-					if (has_slots) {
-						bool notify = false;
-						{
-							Common::ScopedLock lock(m_guest_writes_mutex);
-							for (const auto& operation: batch) {
-								if (operation.guest_write_slot != UINT32_MAX) {
-									EraseGuestWriteLocked(operation.guest_write_slot);
-								}
-							}
-							notify = m_guest_writes_waiters != 0;
-						}
-						if (notify) m_guest_writes_changed.notify_all();
-					}
 				}
 			}
 			batch.clear();
