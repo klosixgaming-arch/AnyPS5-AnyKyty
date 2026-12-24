@@ -594,7 +594,8 @@ void CommandScheduler::EraseGuestWriteLocked(uint32_t slot) {
 	if (entry.large) {
 		if (const auto it = std::find(m_large_guest_writes.begin(), m_large_guest_writes.end(), slot);
 		    it != m_large_guest_writes.end()) {
-			m_large_guest_writes.erase(it);
+			*it = m_large_guest_writes.back();
+			m_large_guest_writes.pop_back();
 		}
 	} else {
 		const auto first_page = entry.write.begin >> GuestWritePageShift;
@@ -604,7 +605,8 @@ void CommandScheduler::EraseGuestWriteLocked(uint32_t slot) {
 			if (pit == m_guest_write_pages.end()) continue;
 			auto& bucket = pit->second;
 			if (const auto it = std::find(bucket.begin(), bucket.end(), slot); it != bucket.end()) {
-				bucket.erase(it);
+				*it = bucket.back();
+				bucket.pop_back();
 			}
 			if (bucket.empty()) {
 				m_guest_write_pages.erase(pit);

@@ -3251,8 +3251,22 @@ void BufferCache::NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick)
 	if (m_resources != nullptr && bytes != 0 && m_resources->HasReplayedWrites()) {
 		m_resources->ApplyReplayedWrites(address, bytes);
 	}
+	if (bytes == 0) {
+		return;
+	}
+	auto it = m_wait_labels.lower_bound(address);
 	for (uint32_t offset = 0; offset < bytes; offset += sizeof(uint32_t)) {
-		m_wait_labels.insert_or_assign(address + offset, tick);
+		const uint64_t addr = address + offset;
+		while (it != m_wait_labels.end() && it->first < addr) {
+			++it;
+		}
+		if (it != m_wait_labels.end() && it->first == addr) {
+			it->second = tick;
+			++it;
+		} else {
+			it = m_wait_labels.emplace_hint(it, addr, tick);
+			++it;
+		}
 	}
 }
 

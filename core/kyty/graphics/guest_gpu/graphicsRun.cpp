@@ -2810,13 +2810,17 @@ void GuestGpu::Enqueue(Submission submission) {
 }
 
 void GuestGpu::NotifyLabelProgress() {
-	m_label_progress_flag.exchange(true, std::memory_order_seq_cst);
+	if (m_label_progress_flag.exchange(true, std::memory_order_seq_cst)) {
+		return;
+	}
 	if (!m_label_waiter.load(std::memory_order_seq_cst)) {
 		return;
 	}
 	Common::LockGuard lock(m_queue_mutex);
-	m_label_progress = true;
-	m_work_available.Signal();
+	if (!m_label_progress) {
+		m_label_progress = true;
+		m_work_available.Signal();
+	}
 }
 
 void GuestGpu::WaitForIdle() {
