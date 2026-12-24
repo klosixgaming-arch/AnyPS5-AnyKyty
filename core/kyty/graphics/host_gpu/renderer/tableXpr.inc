@@ -255,6 +255,7 @@ struct RenderExecutor::TablePair {
 	std::vector<TableVariant>                                   variants;
 	uint32_t                                                    variant_hint = 0;
 	uint64_t                                                    store_frame = 0, store_state = 0;
+	uint64_t                                                    draw_auto_first_frame = UINT64_MAX;
 	std::unordered_map<uint64_t, std::unique_ptr<TableImageSet>, HashedKey> sets;
 	TableImageSet*                                              last_set = nullptr;
 	TableImageSet*                                              previous_set = nullptr;
@@ -568,6 +569,15 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		return Spec::Refuse("table: frame generation camera"), TableResult::Native;
 	const auto request_store = [&] {
 		if (Spec::Current() != nullptr) return Spec::Refuse("table store"), TableResult::Native;
+		if (direct != nullptr && !direct->indexed) {
+			if (pair.draw_auto_first_frame == UINT64_MAX) {
+				pair.draw_auto_first_frame = frame;
+				return Spec::Refuse("deferred: DrawAuto first frame"), TableResult::Native;
+			}
+			if (pair.draw_auto_first_frame == frame) {
+				return Spec::Refuse("deferred: DrawAuto first frame"), TableResult::Native;
+			}
+		}
 		if (pair.waiting) {
 			if (!pair.waiting->load(std::memory_order_acquire))
 				return Spec::Refuse("deferred: programs compiling"), LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Deferred;
