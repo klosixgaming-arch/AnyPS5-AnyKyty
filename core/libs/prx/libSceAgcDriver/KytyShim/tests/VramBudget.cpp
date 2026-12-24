@@ -51,6 +51,12 @@ struct VramBudgetTestAccess {
 		graphics.m_memory_usage_override   = usage;
 	}
 
+	static void ClearReportedMemory(GraphicContext& graphics) {
+		graphics.m_memory_override_enabled = false;
+		graphics.m_memory_budget_override  = 0;
+		graphics.m_memory_usage_override   = 0;
+	}
+
 	static bool Collecting(const TextureCache& cache) { return cache.m_collecting; }
 
 	static bool CheckParkedDepth(TextureCache& cache, uint64_t address) {
@@ -356,6 +362,7 @@ constexpr uint64_t SpillGuestBytes = LazyCaseOffset + 3 * 256 * 256 * sizeof(uin
 constexpr int      CpuReadWrite = 0x03;
 
 const char* CheckDescriptorPoolRetirement(GraphicContext& graphics) {
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 0);
 	MasterSemaphore timeline(graphics);
 	DescriptorHeap heap(graphics, timeline);
 	const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageBuffer, 1,
@@ -397,6 +404,10 @@ const char* CheckDescriptorPoolRetirement(GraphicContext& graphics) {
 	EXIT_IF(graphics.device.signalSemaphore(&signal) != vk::Result::eSuccess);
 	heap.TrimCompletedPools();
 	const auto ready = VramBudgetTestAccess::PendingDescriptorPools(heap);
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 6 * GiB);
+	heap.TrimCompletedPools();
+	const auto crowded = VramBudgetTestAccess::PendingDescriptorPools(heap);
+	VramBudgetTestAccess::ClearReportedMemory(graphics);
 	graphics.device.destroyDescriptorSetLayout(layout, nullptr);
 
 	if (pending.size() != Spare + 3 || in_flight != pending) {
@@ -408,6 +419,10 @@ const char* CheckDescriptorPoolRetirement(GraphicContext& graphics) {
 	if (!std::ranges::equal(partial, std::span {pending}.subspan(2)) ||
 	    !std::ranges::equal(ready, std::span {pending}.subspan(3))) {
 		return "descriptor trimming failed to retain the spare completed pools and all pending pools";
+	}
+	if (crowded.size() != DescriptorHeap::CrowdedSparePools ||
+	    !std::ranges::equal(crowded, std::span {pending}.last(DescriptorHeap::CrowdedSparePools))) {
+		return "descriptor trimming under memory pressure failed to reclaim excess spare completed pools";
 	}
 	return nullptr;
 }
