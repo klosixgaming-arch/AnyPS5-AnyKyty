@@ -68,6 +68,9 @@ const char*& PipelineRouteNote() {
 
 void PlaceBackgroundCompileThread(bool low_priority) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#if defined(ANYPS5_KYTY)
+	Common::Thread::KeepCurrentOffLargestCache();
+#endif
 	if (low_priority) {
 		Common::Thread::LowerCurrentPriority();
 	}

@@ -206,8 +206,18 @@ struct AroundBackingPage {
 	bool           gpu_clean = false;
 	const uint8_t* backing   = nullptr;
 };
-[[nodiscard]] const uint8_t*    FindAroundBackingPage(uint64_t vaddr);
-[[nodiscard]] AroundBackingPage QueryAroundBackingPage(uint64_t vaddr);
+struct AroundBackingEpoch {
+	uint64_t backing         = 0;
+	uint64_t gpu_write       = 0;
+	uint64_t gpu_clean       = 0;
+	uint64_t texture_gpu_mod = 0;
+	bool     valid           = false;
+
+	bool operator==(const AroundBackingEpoch&) const = default;
+};
+[[nodiscard]] const uint8_t*     FindAroundBackingPage(uint64_t vaddr);
+[[nodiscard]] AroundBackingPage  QueryAroundBackingPage(uint64_t vaddr);
+[[nodiscard]] AroundBackingEpoch CurrentAroundBackingEpoch() noexcept;
 bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size,
                                   const uint8_t* page_backing);
 bool TryReadAroundGpuWritesOnPageLine(uint64_t vaddr, void* data, uint64_t size,

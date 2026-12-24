@@ -213,6 +213,9 @@ public:
 	[[nodiscard]] bool WriteBackImages();
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t ImageSetEpoch() const { return m_image_set_epoch; }
+	[[nodiscard]] uint64_t GpuModifiedEpoch() const noexcept {
+		return m_gpu_modified_epoch.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] bool     Collecting() const noexcept { return m_collecting; }
 	[[nodiscard]] uint64_t MemoryBudget() const noexcept { return m_memory_budget; }
 	[[nodiscard]] bool     CriticalPressure() const noexcept { return m_critical_pressure; }
@@ -880,7 +883,8 @@ private:
 	std::atomic<uint32_t> m_partial_candidates {0};
 	static constexpr uint64_t SurfaceMetaInsertHistory = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, SurfaceMetaInsertHistory> m_surface_meta_inserts {};
-	uint64_t         m_image_set_epoch        = 0;
+	uint64_t                       m_image_set_epoch = 0;
+	alignas(64) std::atomic<uint64_t> m_gpu_modified_epoch {0};
 	static constexpr uint64_t ImageSetChangeHistory = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, ImageSetChangeHistory> m_image_set_changes {};
 	bool             m_readback_storage_images = false;
