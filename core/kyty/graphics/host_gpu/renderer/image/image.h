@@ -414,6 +414,13 @@ public:
 private:
 	friend struct ImageTestAccess;
 
+	[[nodiscard]] bool TryWholeImageBarrier(vk::ImageLayout destination_layout,
+	                                        vk::AccessFlags2 destination_access,
+	                                        vk::PipelineStageFlags2 destination_stage,
+	                                        std::optional<ImageSubresourceRange> range,
+	                                        bool from_color_clear,
+	                                        vk::ImageMemoryBarrier2& out_barrier,
+	                                        bool& emitted);
 	[[nodiscard]] static vk::ImageAspectFlags FullAspectMask(vk::Format format) noexcept;
 	[[nodiscard]] static uint32_t             CopyRows(uint64_t row_size, uint32_t rows,
 	                                                   uint64_t capacity) noexcept;

@@ -132,11 +132,112 @@ static bool AttachmentKeepsShaderRead(vk::ImageLayout layout, vk::AccessFlags2 a
 	       (access ^ destination_access) == vk::AccessFlagBits2::eShaderRead;
 }
 
+bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
+                                 vk::AccessFlags2 destination_access,
+                                 vk::PipelineStageFlags2 destination_stage,
+                                 std::optional<ImageSubresourceRange> range,
+                                 bool from_color_clear,
+                                 vk::ImageMemoryBarrier2& out_barrier,
+                                 bool& emitted) {
+	if (range && info.IsVolume()) {
+		range->base_layer  = 0;
+		range->layer_count = 1;
+	}
+	const bool partial =
+	    range && (range->base_level != 0 || range->level_count != info.resources.levels ||
+	              range->base_layer != 0 || range->layer_count != info.resources.layers);
+	if (partial || !backing.subresource_states.empty()) {
+		return false;
+	}
+	constexpr vk::AccessFlags2 WriteAccess =
+	    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
+	    vk::AccessFlagBits2::eColorAttachmentWrite |
+	    vk::AccessFlagBits2::eDepthStencilAttachmentWrite | vk::AccessFlagBits2::eTransferWrite |
+	    vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eMemoryWrite;
+	if (destination_access & WriteAccess) {
+		write_count++;
+		if (!from_color_clear) {
+			ContentChanged();
+		}
+		NotifyDepthCopies();
+	}
+	auto& state = backing.state;
+	const vk::AccessFlags2 repeated_writes =
+	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eMemoryWrite |
+	    (m_graphics.unified_image_layouts_enabled ? vk::AccessFlagBits2::eShaderStorageWrite : vk::AccessFlagBits2::eNone);
+	const bool shared_read = m_graphics.unified_image_layouts_enabled &&
+	                         destination_layout == vk::ImageLayout::eGeneral && destination_access &&
+	                         !(destination_access & ~ReaderAccess);
+	if (shared_read && state.layout == destination_layout && state.access_mask &&
+	    !(state.access_mask & ~ReaderAccess)) {
+		state.pl_stage |= destination_stage;
+		state.access_mask |= destination_access;
+		emitted = false;
+		return true;
+	}
+	const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
+	if (state.layout == destination_layout && state.access_mask == destination_access &&
+	    !repeated_write) {
+		emitted = false;
+		return true;
+	}
+	if (AttachmentKeepsShaderRead(state.layout, state.access_mask, destination_layout,
+	                              destination_access)) {
+		state.access_mask |= destination_access;
+		state.pl_stage |= destination_stage;
+		emitted = false;
+		return true;
+	}
+	const vk::PipelineStageFlags2 barrier_stage =
+	    shared_read ? vk::PipelineStageFlagBits2::eAllCommands : destination_stage;
+	const vk::AccessFlags2 barrier_access =
+	    shared_read ? vk::AccessFlagBits2::eMemoryRead : destination_access;
+	out_barrier                                 = {};
+	out_barrier.srcStageMask                    = state.pl_stage;
+	out_barrier.srcAccessMask                   = state.access_mask;
+	out_barrier.dstStageMask                    = barrier_stage;
+	out_barrier.dstAccessMask                   = barrier_access;
+	out_barrier.oldLayout                       = state.layout;
+	out_barrier.newLayout                       = destination_layout;
+	out_barrier.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+	out_barrier.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+	out_barrier.image                           = backing.image;
+	out_barrier.subresourceRange.aspectMask     = FullAspectMask(backing.format);
+	out_barrier.subresourceRange.baseMipLevel   = 0;
+	out_barrier.subresourceRange.levelCount     = VK_REMAINING_MIP_LEVELS;
+	out_barrier.subresourceRange.baseArrayLayer = 0;
+	out_barrier.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
+	const bool from_shader_read =
+	    out_barrier.oldLayout == ReadLayout() &&
+	    (m_graphics.unified_image_layouts_enabled
+	         ? static_cast<bool>(out_barrier.srcAccessMask & vk::AccessFlagBits2::eShaderRead)
+	         : out_barrier.srcAccessMask == vk::AccessFlagBits2::eShaderRead);
+	if (from_shader_read) {
+		LayoutChanged(true, true);
+	} else if (state.layout != destination_layout || state.access_mask != destination_access ||
+	           out_barrier.oldLayout != out_barrier.newLayout ||
+	           out_barrier.srcAccessMask != out_barrier.dstAccessMask) {
+		LayoutChanged(false);
+	}
+	state   = {destination_stage, destination_access, destination_layout};
+	emitted = true;
+	return true;
+}
+
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
                                    vk::AccessFlags2                     destination_access,
                                    vk::PipelineStageFlags2              destination_stage,
                                    std::optional<ImageSubresourceRange> range,
                                    bool                                 from_color_clear) {
+	vk::ImageMemoryBarrier2 single {};
+	bool                    emitted = false;
+	if (TryWholeImageBarrier(destination_layout, destination_access, destination_stage, range,
+	                         from_color_clear, single, emitted)) {
+		if (emitted) {
+			return {single};
+		}
+		return {};
+	}
 	constexpr vk::AccessFlags2 WriteAccess =
 	    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
 	    vk::AccessFlagBits2::eColorAttachmentWrite |
@@ -332,7 +433,22 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 		destination_stage |=
 		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
 	}
-	const auto barriers =
+	vk::ImageMemoryBarrier2 single {};
+	bool                    emitted = false;
+	Barriers                barriers;
+	if (TryWholeImageBarrier(destination_layout, destination_access, destination_stage, range,
+	                         from_color_clear, single, emitted)) {
+		if (!emitted) {
+			return;
+		}
+		m_scheduler.EndRendering();
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = 1u;
+		dependency.pImageMemoryBarriers    = &single;
+		command_buffer.pipelineBarrier2(dependency);
+		return;
+	}
+	barriers =
 	    GetBarriers(destination_layout, destination_access, destination_stage, range, from_color_clear);
 	if (barriers.empty()) {
 		return;
@@ -359,15 +475,22 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	buffer_barrier.buffer              = buffer;
 	buffer_barrier.offset              = offset;
 	buffer_barrier.size                = size;
-	const auto image_barriers =
-	    GetBarriers(TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
-	                vk::PipelineStageFlagBits2::eCopy, {});
+	vk::ImageMemoryBarrier2 single {};
+	bool                    emitted = false;
+	Barriers                image_barriers;
+	if (!TryWholeImageBarrier(TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+	                          vk::PipelineStageFlagBits2::eCopy, {}, false, single, emitted)) {
+		image_barriers =
+		    GetBarriers(TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+		                vk::PipelineStageFlagBits2::eCopy, {});
+	}
 	vk::DependencyInfo dependency {};
 	dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
 	dependency.bufferMemoryBarrierCount = 1;
 	dependency.pBufferMemoryBarriers    = &buffer_barrier;
-	dependency.imageMemoryBarrierCount  = static_cast<uint32_t>(image_barriers.size());
-	dependency.pImageMemoryBarriers     = image_barriers.data();
+	dependency.imageMemoryBarrierCount =
+	    emitted ? 1u : static_cast<uint32_t>(image_barriers.size());
+	dependency.pImageMemoryBarriers = emitted ? &single : image_barriers.data();
 	auto command                        = m_scheduler.Current().Handle();
 	command.pipelineBarrier2(dependency);
 	command.copyBufferToImage(buffer, backing.image, TransferDstLayout(),
@@ -397,15 +520,22 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
 	buffer_barrier.buffer              = buffer;
 	buffer_barrier.offset              = offset;
 	buffer_barrier.size                = size;
-	const auto image_barriers =
-	    GetBarriers(TransferSrcLayout(), vk::AccessFlagBits2::eTransferRead,
-	                vk::PipelineStageFlagBits2::eTransfer, {});
+	vk::ImageMemoryBarrier2 single {};
+	bool                    emitted = false;
+	Barriers                image_barriers;
+	if (!TryWholeImageBarrier(TransferSrcLayout(), vk::AccessFlagBits2::eTransferRead,
+	                          vk::PipelineStageFlagBits2::eTransfer, {}, false, single, emitted)) {
+		image_barriers =
+		    GetBarriers(TransferSrcLayout(), vk::AccessFlagBits2::eTransferRead,
+		                vk::PipelineStageFlagBits2::eTransfer, {});
+	}
 	vk::DependencyInfo dependency {};
 	dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
 	dependency.bufferMemoryBarrierCount = 1;
 	dependency.pBufferMemoryBarriers    = &buffer_barrier;
-	dependency.imageMemoryBarrierCount  = static_cast<uint32_t>(image_barriers.size());
-	dependency.pImageMemoryBarriers     = image_barriers.data();
+	dependency.imageMemoryBarrierCount =
+	    emitted ? 1u : static_cast<uint32_t>(image_barriers.size());
+	dependency.pImageMemoryBarriers = emitted ? &single : image_barriers.data();
 	auto command                        = m_scheduler.Current().Handle();
 	command.pipelineBarrier2(dependency);
 	command.copyImageToBuffer(backing.image, TransferSrcLayout(), buffer,
@@ -444,23 +574,59 @@ std::pair<uint32_t, uint32_t> Image::SanitizeCopyLayers(const Image& source,
 
 void Image::PrepareTransfer(CommandRecorder command, Image& source, ImageSubresourceRange source_range,
                             ImageSubresourceRange destination_range, vk::PipelineStageFlagBits2 stage) {
-	auto reads = source.GetBarriers(source.TransferSrcLayout(), vk::AccessFlagBits2::eTransferRead,
-	                                vk::PipelineStageFlagBits2::eTransfer, source_range);
-	auto writes = GetBarriers(TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
-	                          stage, destination_range);
-	const auto submit = [&](const Barriers& barriers) {
+	vk::ImageMemoryBarrier2 read_single {};
+	bool                    read_emitted = false;
+	Barriers                reads;
+	const bool              read_whole = source.TryWholeImageBarrier(
+        source.TransferSrcLayout(), vk::AccessFlagBits2::eTransferRead,
+        vk::PipelineStageFlagBits2::eTransfer, source_range, false, read_single, read_emitted);
+	if (!read_whole) {
+		reads = source.GetBarriers(source.TransferSrcLayout(), vk::AccessFlagBits2::eTransferRead,
+		                           vk::PipelineStageFlagBits2::eTransfer, source_range);
+	}
+	vk::ImageMemoryBarrier2 write_single {};
+	bool                    write_emitted = false;
+	Barriers                writes;
+	const bool              write_whole = TryWholeImageBarrier(
+        TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite, stage, destination_range, false,
+        write_single, write_emitted);
+	if (!write_whole) {
+		writes = GetBarriers(TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite, stage,
+		                     destination_range);
+	}
+	const auto submit_span = [&](std::span<const vk::ImageMemoryBarrier2> barriers) {
 		if (!barriers.empty()) {
 			vk::DependencyInfo dependency {};
 			dependency.setImageMemoryBarriers(barriers);
 			command.pipelineBarrier2(dependency);
 		}
 	};
-	if (source.backing.image == backing.image || reads.empty()) {
-		submit(reads);
-		submit(writes);
+	const uint32_t read_count =
+	    read_whole ? (read_emitted ? 1u : 0u) : static_cast<uint32_t>(reads.size());
+	if (source.backing.image == backing.image || read_count == 0u) {
+		if (read_whole) {
+			if (read_emitted) submit_span({&read_single, 1});
+		} else {
+			submit_span(reads);
+		}
+		if (write_whole) {
+			if (write_emitted) submit_span({&write_single, 1});
+		} else {
+			submit_span(writes);
+		}
+	} else if (read_whole && write_whole) {
+		const std::array<vk::ImageMemoryBarrier2, 2> both {read_single, write_single};
+		submit_span(std::span<const vk::ImageMemoryBarrier2>(both.data(), write_emitted ? 2u : 1u));
 	} else {
-		reads.insert(reads.end(), writes.begin(), writes.end());
-		submit(reads);
+		if (read_whole) {
+			reads.push_back(read_single);
+		}
+		if (write_whole) {
+			if (write_emitted) reads.push_back(write_single);
+		} else {
+			reads.insert(reads.end(), writes.begin(), writes.end());
+		}
+		submit_span(reads);
 	}
 }
 
