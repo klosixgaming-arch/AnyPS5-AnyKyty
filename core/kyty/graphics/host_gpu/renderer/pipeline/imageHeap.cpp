@@ -51,6 +51,7 @@ constexpr uint32_t SweepFrames              = 32;
 constexpr uint32_t CheckReportFrames        = 300;
 constexpr size_t   MaxChecks                = 256;
 constexpr size_t   MaxRangesPerView         = 32;
+constexpr size_t   PendingCompactLimit      = 64;
 constexpr uint32_t DirectoryGap             = 16;
 constexpr size_t   MaxGpuRuns               = 64;
 constexpr size_t   MaxFoundRanges           = 64;
@@ -201,6 +202,30 @@ void MergeRanges(std::vector<Range>& ranges, std::vector<Range>& merged, uint64_
 		} else {
 			merged.push_back({range.begin, end});
 		}
+	}
+}
+
+template <typename Range>
+void PushPendingRange(std::vector<Range>& pending, Range range, std::vector<Range>& scratch) {
+	if (range.begin >= range.end) return;
+	if (!pending.empty()) {
+		auto& last = pending.back();
+		if (range.begin >= last.begin && range.end <= last.end) return;
+		if (range.begin <= last.end && range.end >= last.begin) {
+			last.begin = std::min(last.begin, range.begin);
+			last.end   = std::max(last.end, range.end);
+			return;
+		}
+	}
+	pending.push_back(range);
+	if (pending.size() >= PendingCompactLimit) {
+		MergeRanges(pending, scratch, UINT32_MAX);
+		if (scratch.size() > MaxRangesPerView) {
+			scratch.front().end = scratch.back().end;
+			scratch.resize(1u);
+		}
+		pending.swap(scratch);
+		scratch.clear();
 	}
 }
 
@@ -843,7 +868,7 @@ void ImageHeap::AdmitLate(const Slots::Miss& miss) {
 			if (refusal != Refusal::None) {
 				Refuse(*view, refusal);
 			} else if (!view->full) {
-				view->pending.push_back({probe, probe + 1u});
+				PushPendingRange(view->pending, {probe, probe + 1u}, m_ranges);
 			}
 		}
 	}
@@ -1740,6 +1765,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	memory.gpu_written.clear();
 	memory.unread.clear();
 	memory.gpu_bytes.Clear();
+	++memory.gpu_bytes_version;
 	memory.words.assign(size / 4u, 0u);
 	memory.fallback_draw = 0;
 	auto& scheduler = m_context.GetCommandScheduler();
@@ -1747,6 +1773,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 		view->count = std::min(view->limit, Probes(size, view->shape.first, view->shape.step));
 		view->full  = true;
 		view->pending.clear();
+		view->pending_gpu_version = 0;
 		view->probe_index.clear();
 		view->probe_index_dirty = true;
 		view->found.clear();
@@ -1803,7 +1830,7 @@ void ImageHeap::AddBytes(View& view, uint64_t begin, uint64_t end, bool discover
 	                                                               view.count);
 	if (first >= last) return;
 	const Range range {static_cast<uint32_t>(first), static_cast<uint32_t>(last)};
-	if (!view.full) view.pending.push_back(range);
+	if (!view.full) PushPendingRange(view.pending, range, m_ranges);
 	if (!discover) return;
 	view.discover = true;
 	view.demand   = {};
@@ -1820,16 +1847,19 @@ void ImageHeap::Repend(const Key& key, uint32_t profile) {
 		const std::span<const uint32_t> words {memory->words};
 		for (const auto& view: memory->views) {
 			if (view->shape.profile != profile || view->full) continue;
-			memory->gpu_bytes.ForEach([&](uint64_t begin, uint64_t end) {
-				AddBytes(*view, begin - memory->base, end - memory->base, false);
-			});
+			if (view->pending_gpu_version != memory->gpu_bytes_version) {
+				memory->gpu_bytes.ForEach([&](uint64_t begin, uint64_t end) {
+					AddBytes(*view, begin - memory->base, end - memory->base, false);
+				});
+				view->pending_gpu_version = memory->gpu_bytes_version;
+			}
 			const auto first = view->shape.first / 4u;
 			const auto step  = view->shape.step / 4u;
 			for (uint32_t probe = 0; probe < view->count; ++probe) {
 				const auto at = first + uint64_t {probe} * step;
 				if (at < words.size() && words[at] == key.value.dwords[0] &&
 				    Slots::ReadKey(words, at, key_words) == key.value.dwords) {
-					view->pending.push_back({probe, probe + 1u});
+					PushPendingRange(view->pending, {probe, probe + 1u}, m_ranges);
 				}
 			}
 		}
@@ -1848,9 +1878,12 @@ void ImageHeap::FlushRepends() {
 			const auto profile = view->shape.profile;
 			const auto keys    = std::ranges::equal_range(m_repends, profile, {}, &Repended::first);
 			if (keys.empty()) continue;
-			memory->gpu_bytes.ForEach([&](uint64_t begin, uint64_t end) {
-				AddBytes(*view, begin - memory->base, end - memory->base, false);
-			});
+			if (view->pending_gpu_version != memory->gpu_bytes_version) {
+				memory->gpu_bytes.ForEach([&](uint64_t begin, uint64_t end) {
+					AddBytes(*view, begin - memory->base, end - memory->base, false);
+				});
+				view->pending_gpu_version = memory->gpu_bytes_version;
+			}
 			const auto key_words = m_profiles[profile].r128 ? 4u : 8u;
 			const auto first     = view->shape.first / 4u;
 			const auto step      = view->shape.step / 4u;
@@ -1862,7 +1895,7 @@ void ImageHeap::FlushRepends() {
 						const auto at = first + uint64_t {probe} * step;
 						if (at < words.size() && words[at] == lead &&
 						    Slots::ReadKey(words, at, key_words) == target_key) {
-							view->pending.push_back({probe, probe + 1u});
+							PushPendingRange(view->pending, {probe, probe + 1u}, m_ranges);
 						}
 					}
 				} else {
@@ -1873,7 +1906,7 @@ void ImageHeap::FlushRepends() {
 						for (const auto& repended: keys) {
 							if (repended.second[0] == word &&
 							    Slots::ReadKey(words, at, key_words) == repended.second) {
-								view->pending.push_back({probe, probe + 1u});
+								PushPendingRange(view->pending, {probe, probe + 1u}, m_ranges);
 								break;
 							}
 						}
@@ -1900,7 +1933,7 @@ void ImageHeap::FlushRepends() {
 						const auto at = first + uint64_t {probe} * step;
 						if (at < words.size() && words[at] == 0u &&
 						    Slots::ReadKey(words, at, key_words) == repended.second) {
-							view->pending.push_back({probe, probe + 1u});
+							PushPendingRange(view->pending, {probe, probe + 1u}, m_ranges);
 						}
 					}
 					continue;
@@ -1910,7 +1943,7 @@ void ImageHeap::FlushRepends() {
 				for (const auto& [entry_lead, probe]: found) {
 					const auto at = first + uint64_t {probe} * step;
 					if (at < words.size() && Slots::ReadKey(words, at, key_words) == repended.second) {
-						view->pending.push_back({probe, probe + 1u});
+						PushPendingRange(view->pending, {probe, probe + 1u}, m_ranges);
 					}
 				}
 			}
@@ -1988,7 +2021,10 @@ void ImageHeap::ReadStable(Memory& memory, uint64_t begin, uint64_t end) {
 	cache.FinishHostCopies();
 	m_bytes.resize(size);
 	if (!LibKernel::Memory::TryReadBacking(begin, m_bytes.data(), size)) return;
-	if (cache.MayBeGpuModified(begin, size) && cache.HasGpuDirtyBytes(begin, size)) memory.gpu_bytes.Add(begin, size);
+	if (cache.MayBeGpuModified(begin, size) && cache.HasGpuDirtyBytes(begin, size)) {
+		memory.gpu_bytes.Add(begin, size);
+		++memory.gpu_bytes_version;
+	}
 	ApplyBytes(memory, begin, m_bytes, false);
 	m_context.CollectHotPageWrites(begin, size);
 	if (!cache.IsRegionCpuModified(begin, size)) return;
@@ -2122,6 +2158,7 @@ void ImageHeap::RecordFills(CommandBuffer& buffer) {
 		}
 		view->full = false;
 		view->pending.clear();
+		view->pending_gpu_version = 0;
 	}
 	if (std::exchange(m_reads_clear, false)) m_reads->Fill(0u, m_reads_bytes, 0u);
 	if (std::exchange(m_null_clear, false)) m_null_slots->Fill(0u, m_null_slots->Size(), 0u);
@@ -4821,6 +4858,7 @@ void ImageHeap::ApplyGpuWrite(uint64_t begin, uint64_t end) {
 		if (first >= last) continue;
 		memory->synced = 0;
 		memory->gpu_bytes.Add(first, last - first);
+		++memory->gpu_bytes_version;
 		if (memory->gpu_all) continue;
 		if (memory->gpu_written.size() >= MaxGpuRuns) {
 			memory->gpu_all = true;

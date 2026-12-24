@@ -359,6 +359,7 @@ private:
 		uint32_t                filled  = 0;
 		uint32_t                checked = 0;
 		uint32_t                overflow_epoch = 0;
+		uint64_t                pending_gpu_version = 0;
 		std::unique_ptr<Buffer> buffer;
 		std::vector<Range>      pending;
 		std::vector<Range>      found;
@@ -387,6 +388,7 @@ private:
 		bool                                       fresh    = true;
 		std::vector<uint32_t>                      words;
 		RangeSet                                   gpu_bytes;
+		uint64_t                                   gpu_bytes_version = 1;
 		std::vector<std::pair<uint64_t, uint64_t>> unread;
 		std::vector<std::pair<uint64_t, uint64_t>> written;
 		std::vector<std::pair<uint64_t, uint64_t>> gpu_written;
