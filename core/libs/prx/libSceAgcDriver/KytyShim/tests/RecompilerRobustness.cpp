@@ -3,6 +3,7 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 #include "spirv/unified1/GLSL.std.450.h"
 #include "spirv/unified1/spirv.hpp"
 
@@ -1002,6 +1003,110 @@ bool CorrelatedPhi() {
 	return true;
 }
 
+bool RowXmaskButterflyWaveReductions() {
+	namespace IR = KytyFuzz::IR;
+	enum class Case {
+		Ok,
+		SameHalf,
+		Wave32SameRow,
+		RowShrNonEndpoint,
+		DynamicEndpoint,
+		BoundControl,
+		RowMask,
+		BankMask,
+		FetchInactive,
+		Dpp8,
+		UnsupportedOp,
+	};
+	struct Spec {
+		const char*     name;
+		uint32_t        wave_size;
+		uint32_t        row_base;
+		IR::ValueOpcode op;
+		uint32_t        low_lane;
+		uint32_t        high_lane;
+		Case            kind;
+		bool            expect_match;
+		IR::ValueOpcode expect_op;
+	};
+	const std::array<Spec, 15> specs {{
+	    {"w32_xmask_umin", 32u, 0x160u, IR::ValueOpcode::UMin32, 5u, 24u, Case::Ok, true, IR::ValueOpcode::SubgroupUMinU32},
+	    {"w32_xmask_umax", 32u, 0x160u, IR::ValueOpcode::UMax32, 5u, 24u, Case::Ok, true, IR::ValueOpcode::SubgroupUMaxU32},
+	    {"w32_xmask_or", 32u, 0x160u, IR::ValueOpcode::BitwiseOr32, 5u, 24u, Case::Ok, true, IR::ValueOpcode::SubgroupOrU32},
+	    {"w64_xmask_umin", 64u, 0x160u, IR::ValueOpcode::UMin32, 5u, 56u, Case::Ok, true, IR::ValueOpcode::SubgroupUMinU32},
+	    {"w64_shr_endpoints", 64u, 0x110u, IR::ValueOpcode::UMin32, 31u, 63u, Case::Ok, true, IR::ValueOpcode::SubgroupUMinU32},
+	    {"w64_same_half", 64u, 0x160u, IR::ValueOpcode::UMin32, 32u, 56u, Case::SameHalf, false, IR::ValueOpcode::SubgroupUMinU32},
+	    {"w32_same_row", 32u, 0x160u, IR::ValueOpcode::UMin32, 23u, 24u, Case::Wave32SameRow, false, IR::ValueOpcode::SubgroupUMinU32},
+	    {"w64_shr_non_endpoint", 64u, 0x110u, IR::ValueOpcode::UMin32, 30u, 63u, Case::RowShrNonEndpoint, false, IR::ValueOpcode::SubgroupUMinU32},
+	    {"dynamic_endpoint", 64u, 0x160u, IR::ValueOpcode::UMin32, 5u, 56u, Case::DynamicEndpoint, false, IR::ValueOpcode::SubgroupUMinU32},
+	    {"bound_control", 64u, 0x160u, IR::ValueOpcode::UMin32, 5u, 56u, Case::BoundControl, false, IR::ValueOpcode::SubgroupUMinU32},
+	    {"row_mask", 64u, 0x160u, IR::ValueOpcode::UMin32, 5u, 56u, Case::RowMask, false, IR::ValueOpcode::SubgroupUMinU32},
+	    {"bank_mask", 64u, 0x160u, IR::ValueOpcode::UMin32, 5u, 56u, Case::BankMask, false, IR::ValueOpcode::SubgroupUMinU32},
+	    {"fetch_inactive", 64u, 0x160u, IR::ValueOpcode::UMin32, 5u, 56u, Case::FetchInactive, false, IR::ValueOpcode::SubgroupUMinU32},
+	    {"dpp8", 64u, 0x160u, IR::ValueOpcode::UMin32, 5u, 56u, Case::Dpp8, false, IR::ValueOpcode::SubgroupUMinU32},
+	    {"unsupported_iadd", 64u, 0x160u, IR::ValueOpcode::IAdd32, 5u, 56u, Case::UnsupportedOp, false, IR::ValueOpcode::SubgroupUMinU32},
+	}};
+	for (const auto& s: specs) {
+		IR::Program program;
+		program.stage     = KytyFuzz::Gfx::ShaderType::Compute;
+		program.wave_size = s.wave_size;
+		program.block_storage.push_back(std::make_unique<IR::Block>());
+		auto& block = *program.block_storage.back();
+		program.blocks.push_back(&block);
+		block.terminator.kind = KytyFuzz::Recompiler::CFG::TerminatorKind::Return;
+
+		auto& lane = block.AppendNewInst(IR::ValueOpcode::LaneId);
+		IR::Value cur(&lane);
+		for (const uint32_t shift: {1u, 2u, 4u, 8u}) {
+			IR::DppMoveFlags flags {};
+			flags.control = s.row_base + shift;
+			if (shift == 2u) {
+				if (s.kind == Case::BoundControl) flags.bound_control = true;
+				if (s.kind == Case::RowMask) flags.row_mask = 7u;
+				if (s.kind == Case::BankMask) flags.bank_mask = 7u;
+				if (s.kind == Case::FetchInactive) flags.fetch_inactive = true;
+				if (s.kind == Case::Dpp8) flags.dpp8 = true;
+			}
+			auto& moved = block.AppendNewInst(IR::ValueOpcode::DppMoveU32, {cur, IR::Value(true)});
+			moved.SetFlags(flags);
+			auto& combined = block.AppendNewInst(s.op, {cur, IR::Value(&moved)});
+			auto& updated  = block.AppendNewInst(IR::ValueOpcode::DppUpdateU32,
+			                                     {IR::Value(&combined), cur, IR::Value(true)});
+			updated.SetFlags(flags);
+			cur = IR::Value(&updated);
+		}
+		if (s.wave_size == 64u) {
+			IR::PermlaneFlags pflags {.x16 = true, .fetch_inactive = false, .bound_control = true};
+			auto& cross = block.AppendNewInst(
+			    IR::ValueOpcode::Permlane16U32,
+			    {cur, IR::Value(UINT32_MAX), IR::Value(UINT32_MAX), IR::Value(true), cur});
+			cross.SetFlags(pflags);
+			auto& joined = block.AppendNewInst(s.op, {cur, IR::Value(&cross)});
+			cur          = IR::Value(&joined);
+		}
+		const auto low_idx  = s.kind == Case::DynamicEndpoint ? IR::Value(&lane) : IR::Value(s.low_lane);
+		auto&      low_read = block.AppendNewInst(IR::ValueOpcode::ReadLane, {cur, low_idx});
+		auto&      hi_read  = block.AppendNewInst(IR::ValueOpcode::ReadLane, {cur, IR::Value(s.high_lane)});
+		auto&      reduced  = block.AppendNewInst(s.op, {IR::Value(&low_read), IR::Value(&hi_read)});
+		auto&      ref      = block.AppendNewInst(IR::ValueOpcode::ReferenceU32, {IR::Value(&reduced)});
+		const auto stats    = IR::EliminateReadLane(program, s.wave_size);
+		const uint32_t want = s.expect_match ? 1u : 0u;
+		if (stats.rewritten_reductions != want) {
+			std::printf("dpp-row-shift-bitfield-insert: FAILED %s expected %u rewrites, got %u\n",
+			            s.name, want, stats.rewritten_reductions);
+			return false;
+		}
+		if (s.expect_match) {
+			const auto* inst = ref.Arg(0).Resolve().TryInstruction();
+			if (inst == nullptr || inst->GetOpcode() != s.expect_op) {
+				std::printf("dpp-row-shift-bitfield-insert: FAILED %s wrong reduced opcode\n", s.name);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 bool DppRowShiftBitFieldInsert() {
 	struct WaveCase {
 		uint8_t  mode;
@@ -1067,7 +1172,7 @@ bool DppRowShiftBitFieldInsert() {
 			}
 		}
 	}
-	return true;
+	return RowXmaskButterflyWaveReductions();
 }
 
 bool UniformImageQuery() {
