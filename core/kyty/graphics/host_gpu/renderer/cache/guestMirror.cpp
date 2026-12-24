@@ -916,18 +916,35 @@ void GuestMirror::Release(const Runs& runs) {
 	std::vector<Run> blocks;
 	for (const auto& [begin, end]: runs) {
 		if (begin >= end || !Holds(begin, end - begin)) continue;
-		const auto first = (begin - m_base) >> m_block_bits;
-		const auto last  = (end - m_base - 1) >> m_block_bits;
-		for (auto block = first; block <= last; block++) {
-			const auto bit = uint64_t {1} << (block % 64);
-			if ((m_bound[block / 64].load(std::memory_order_relaxed) & bit) == 0) continue;
-			m_ready[block / 64].fetch_and(~bit, std::memory_order_acq_rel);
-			m_bound[block / 64].fetch_and(~bit, std::memory_order_relaxed);
-			m_device[block / 64] &= ~bit;
-			if (!blocks.empty() && blocks.back().first + blocks.back().count == block) {
-				blocks.back().count++;
-			} else {
-				blocks.push_back({block, 1});
+		const auto first      = (begin - m_base) >> m_block_bits;
+		const auto last       = (end - m_base - 1) >> m_block_bits;
+		const auto first_word = first / 64;
+		const auto last_word  = last / 64;
+		for (auto word = first_word; word <= last_word; word++) {
+			const auto     lo      = (word == first_word) ? (first % 64) : 0;
+			const auto     hi      = (word == last_word) ? (last % 64) : 63;
+			const uint64_t hi_mask = (hi == 63) ? ~uint64_t {0} : ((uint64_t {2} << hi) - 1);
+			const uint64_t mask    = hi_mask & ~((uint64_t {1} << lo) - 1);
+			const uint64_t active  = m_bound[word].load(std::memory_order_relaxed) & mask;
+			if (active == 0) continue;
+			m_ready[word].fetch_and(~active, std::memory_order_acq_rel);
+			m_bound[word].fetch_and(~active, std::memory_order_relaxed);
+			m_device[word] &= ~active;
+			uint64_t remaining = active;
+			while (remaining != 0) {
+				const auto run_start = static_cast<uint64_t>(std::countr_zero(remaining));
+				const auto shifted   = remaining >> run_start;
+				const auto run_len   = static_cast<uint64_t>(std::countr_one(shifted));
+				const auto block     = word * 64 + run_start;
+				if (!blocks.empty() && blocks.back().first + blocks.back().count == block) {
+					blocks.back().count += run_len;
+				} else {
+					blocks.push_back({block, run_len});
+				}
+				if (run_len == 64) {
+					break;
+				}
+				remaining &= ~(((uint64_t {1} << run_len) - 1) << run_start);
 			}
 		}
 	}
@@ -944,8 +961,8 @@ void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh) {
 		size -= m_base - vaddr;
 		vaddr = m_base;
 	}
-	const uint64_t first  = (vaddr - m_base) >> m_block_bits;
-	uint64_t       last   = (vaddr - m_base + size - 1) >> m_block_bits;
+	const uint64_t first = (vaddr - m_base) >> m_block_bits;
+	uint64_t       last  = (vaddr - m_base + size - 1) >> m_block_bits;
 	if (first >= blocks) {
 		m_outside_blocks += last - first + 1;
 		return;
@@ -954,27 +971,49 @@ void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh) {
 		m_outside_blocks += last - blocks + 1;
 		last = blocks - 1;
 	}
-	for (auto block = first; block <= last; block++) {
-		auto&      word  = m_bound[block / 64];
-		const auto bit   = uint64_t {1} << (block % 64);
-		const auto value = word.load(std::memory_order_relaxed);
-		if ((value & bit) != 0) continue;
-		word.store(value | bit, std::memory_order_relaxed);
-		if (fresh != nullptr) {
-			const auto begin = m_base + (block << m_block_bits);
-			if (!fresh->empty() && fresh->back().second == begin) {
-				fresh->back().second += BlockSize();
-			} else {
-				fresh->emplace_back(begin, begin + BlockSize());
-			}
-		}
+	const auto first_word  = first / 64;
+	const auto last_word   = last / 64;
+	uint64_t   total_added = 0;
+	for (auto word = first_word; word <= last_word; word++) {
+		const auto     lo      = (word == first_word) ? (first % 64) : 0;
+		const auto     hi      = (word == last_word) ? (last % 64) : 63;
+		const uint64_t hi_mask = (hi == 63) ? ~uint64_t {0} : ((uint64_t {2} << hi) - 1);
+		const uint64_t mask    = hi_mask & ~((uint64_t {1} << lo) - 1);
+		auto&          cell    = m_bound[word];
+		const uint64_t value   = cell.load(std::memory_order_relaxed);
+		const uint64_t newly   = mask & ~value;
+		if (newly == 0) continue;
+		cell.store(value | newly, std::memory_order_relaxed);
+		total_added += static_cast<uint64_t>(std::popcount(newly));
 		if (m_pending.empty()) m_first_pending.store(Now(), std::memory_order_relaxed);
-		m_pending_blocks.fetch_add(1, std::memory_order_relaxed);
-		if (!m_pending.empty() && m_pending.back().first + m_pending.back().count == block) {
-			m_pending.back().count++;
-		} else {
-			m_pending.push_back({block, 1});
+		uint64_t remaining = newly;
+		while (remaining != 0) {
+			const auto run_start = static_cast<uint64_t>(std::countr_zero(remaining));
+			const auto shifted   = remaining >> run_start;
+			const auto run_len   = static_cast<uint64_t>(std::countr_one(shifted));
+			const auto block     = word * 64 + run_start;
+			if (fresh != nullptr) {
+				const auto run_begin = m_base + (block << m_block_bits);
+				const auto run_bytes = run_len << m_block_bits;
+				if (!fresh->empty() && fresh->back().second == run_begin) {
+					fresh->back().second += run_bytes;
+				} else {
+					fresh->emplace_back(run_begin, run_begin + run_bytes);
+				}
+			}
+			if (!m_pending.empty() && m_pending.back().first + m_pending.back().count == block) {
+				m_pending.back().count += run_len;
+			} else {
+				m_pending.push_back({block, run_len});
+			}
+			if (run_len == 64) {
+				break;
+			}
+			remaining &= ~(((uint64_t {1} << run_len) - 1) << run_start);
 		}
+	}
+	if (total_added != 0) {
+		m_pending_blocks.fetch_add(total_added, std::memory_order_relaxed);
 	}
 }
 
@@ -1115,12 +1154,12 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		return {m_current_chunk, first, count};
 	}
 	const auto take = [this](bool want_local) -> Grant {
-		uint32_t best      = UINT32_MAX;
-		uint32_t best_used = 0;
-		for (uint32_t i = 0; i < m_chunks.size(); i++) {
+		const auto& partials  = m_partial_chunks[want_local ? 1 : 0];
+		uint32_t    best      = UINT32_MAX;
+		uint32_t    best_used = 0;
+		for (const auto i: partials) {
 			const auto& chunk = m_chunks[i];
-			if (chunk.memory && chunk.local == want_local && !chunk.free_slots.empty() &&
-			    (best == UINT32_MAX || chunk.used > best_used)) {
+			if (best == UINT32_MAX || chunk.used > best_used) {
 				best      = i;
 				best_used = chunk.used;
 			}
@@ -1129,6 +1168,9 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		auto&      chunk = m_chunks[best];
 		const auto index = chunk.free_slots.back();
 		chunk.free_slots.pop_back();
+		if (chunk.free_slots.empty()) {
+			RemoveFromPartial(best);
+		}
 		chunk.used++;
 		m_live_slots++;
 		return {best, index, 1};
@@ -1557,12 +1599,17 @@ void GuestMirror::Unbind(const Command& command) {
 	}
 	Execute(m_binds, "unbind", 0);
 	Enter(Stage::Bookkeeping);
+	std::vector<uint32_t> empty_chunks;
 	for (const auto& run: command.runs) {
 		for (auto block = run.first; block < run.first + run.count; block++) {
 			const auto found = m_block_slots.find(block);
 			if (found == m_block_slots.end()) continue;
 			m_host[block / 64].fetch_and(~(uint64_t {1} << (block % 64)), std::memory_order_release);
-			Free(found->second);
+			const auto slot = found->second;
+			Free(slot);
+			if (m_chunks[slot.chunk].used == 0) {
+				empty_chunks.push_back(slot.chunk);
+			}
 			m_block_slots.erase(found);
 			ranges.Add(block, 1);
 			blocks++;
@@ -1571,7 +1618,7 @@ void GuestMirror::Unbind(const Command& command) {
 	const auto        chunk_bytes = std::max<uint64_t>(ChunkBytes >> m_block_bits, 1) << m_block_bits;
 	uint64_t          freed       = 0;
 	uint64_t          host_freed  = 0;
-	for (uint32_t index = 0; index < m_chunks.size(); index++) {
+	for (const auto index: empty_chunks) {
 		auto& chunk = m_chunks[index];
 		if (chunk.memory && chunk.used == 0) {
 			vmaFreeMemory(chunk.allocator, chunk.allocation);
@@ -1582,6 +1629,7 @@ void GuestMirror::Unbind(const Command& command) {
 				m_spilled_chunks.fetch_sub(1, std::memory_order_relaxed);
 				host_freed += chunk_bytes;
 			}
+			RemoveFromPartial(index);
 			chunk = {};
 			m_free_chunks.push_back(index);
 			m_chunk_count.fetch_sub(1, std::memory_order_relaxed);
@@ -1603,11 +1651,28 @@ void GuestMirror::Unbind(const Command& command) {
 	}
 }
 
+void GuestMirror::RemoveFromPartial(uint32_t chunk_index) noexcept {
+	auto& chunk = m_chunks[chunk_index];
+	if (chunk.partial_pos == UINT32_MAX) return;
+	auto&      partials       = m_partial_chunks[chunk.local ? 1 : 0];
+	const auto pos            = chunk.partial_pos;
+	const auto back           = partials.back();
+	partials[pos]             = back;
+	m_chunks[back].partial_pos = pos;
+	partials.pop_back();
+	chunk.partial_pos = UINT32_MAX;
+}
+
 void GuestMirror::Free(Slot slot) {
 	auto& chunk = m_chunks[slot.chunk];
 	chunk.used--;
 	m_live_slots--;
 	chunk.free_slots.push_back(slot.index);
+	if (chunk.partial_pos == UINT32_MAX) {
+		auto& partials    = m_partial_chunks[chunk.local ? 1 : 0];
+		chunk.partial_pos = static_cast<uint32_t>(partials.size());
+		partials.push_back(slot.chunk);
+	}
 }
 
 void GuestMirror::Execute(std::span<const vk::SparseMemoryBind> binds, const char* what, uint64_t signal) {
@@ -1739,6 +1804,8 @@ GuestMirror::TeardownStats GuestMirror::Teardown() {
 	stats.blocks    = blocks.size();
 	m_block_slots.clear();
 	m_free_chunks.clear();
+	m_partial_chunks[0].clear();
+	m_partial_chunks[1].clear();
 	m_current_chunk = UINT32_MAX;
 	const auto free_start = Now();
 	for (auto& chunk: m_chunks) {
