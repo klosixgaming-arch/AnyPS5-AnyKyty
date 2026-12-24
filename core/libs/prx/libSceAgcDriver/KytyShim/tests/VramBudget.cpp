@@ -1456,6 +1456,64 @@ extern "C" int RunKytyBufferBudgetPreflightTest() {
 		}
 		if (!recyclable) (void)graphics.TrimRecycledImages();
 	}
+	constexpr uint64_t TestMiB = 1024ull * 1024ull;
+	graphics.AdvanceFrame(200u);
+	if (graphics.CreateImage(image_info, image)) {
+		const bool recyclable = image.recyclable;
+		graphics.DeleteImage(image);
+		if (recyclable) {
+			if (graphics.RecycledImageCount() != 1u) {
+				std::fprintf(stderr, "%s: FAILED: expected 1 recycled image after delete\n", Name);
+				return 1;
+			}
+			graphics.AdvanceFrame(10u);
+			if (graphics.RecycledImageCount() != 1u) {
+				std::fprintf(stderr, "%s: FAILED: backward AdvanceFrame trimmed a recycled image\n", Name);
+				return 1;
+			}
+			graphics.AdvanceFrame(379u);
+			if (graphics.RecycledImageCount() != 1u) {
+				std::fprintf(stderr, "%s: FAILED: recycled image trimmed before normal idle threshold\n", Name);
+				return 1;
+			}
+			graphics.AdvanceFrame(380u);
+			if (graphics.RecycledImageCount() != 0u) {
+				std::fprintf(stderr, "%s: FAILED: recycled image not trimmed at normal idle threshold\n", Name);
+				return 1;
+			}
+			(void)graphics.TrimRecycledImages();
+		} else {
+			(void)graphics.TrimRecycledImages();
+		}
+	}
+	graphics.AdvanceFrame(400u);
+	if (graphics.CreateImage(image_info, image)) {
+		const bool recyclable = image.recyclable;
+		graphics.DeleteImage(image);
+		if (recyclable) {
+			if (graphics.RecycledImageCount() != 1u) {
+				std::fprintf(stderr, "%s: FAILED: expected 1 recycled image for crowded trim check\n", Name);
+				return 1;
+			}
+			VramBudgetTestAccess::SetReportedMemory(graphics, 1024ull * TestMiB, 900ull * TestMiB);
+			graphics.AdvanceFrame(459u);
+			const bool kept_before_crowded = graphics.RecycledImageCount() == 1u;
+			graphics.AdvanceFrame(460u);
+			const bool trimmed_at_crowded = graphics.RecycledImageCount() == 0u;
+			VramBudgetTestAccess::ClearReportedMemory(graphics);
+			(void)graphics.TrimRecycledImages();
+			if (!kept_before_crowded) {
+				std::fprintf(stderr, "%s: FAILED: recycled image trimmed before crowded idle threshold\n", Name);
+				return 1;
+			}
+			if (!trimmed_at_crowded) {
+				std::fprintf(stderr, "%s: FAILED: recycled image not trimmed at crowded idle threshold\n", Name);
+				return 1;
+			}
+		} else {
+			(void)graphics.TrimRecycledImages();
+		}
+	}
 	std::printf("%s: ok\n", Name);
 	return 0;
 }
