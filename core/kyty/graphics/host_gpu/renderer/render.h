@@ -129,7 +129,7 @@ struct DrawAutoArgs {
 };
 
 struct StateKeyCache {
-	uint64_t context_id = 0, user_config_id = 0, hash = 0;
+	uint64_t context_id = 0, user_config_id = 0, context_hash = 0, hash = 0;
 };
 
 struct SubmitInfo {

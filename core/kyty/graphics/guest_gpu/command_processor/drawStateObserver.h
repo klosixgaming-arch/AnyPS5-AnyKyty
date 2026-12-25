@@ -31,6 +31,10 @@ constexpr auto MakeShFreeLut() {
 
 inline constexpr auto kShFreeLut = MakeShFreeLut();
 
+[[nodiscard]] constexpr bool UcFreeOffset(uint32_t offset) noexcept {
+	return offset == Pm4::GE_INDX_OFFSET || offset == Pm4::VGT_OBJECT_ID;
+}
+
 }
 
 class DrawStateObserver {
@@ -138,6 +142,10 @@ private:
 			if (!m_dirty && Detail::kShFreeLut[offset] != 0u) {
 				return;
 			}
+		} else if constexpr (Space == 2u) {
+			if (!m_dirty && Detail::UcFreeOffset(offset)) {
+				return;
+			}
 		}
 		const uint64_t entry = m_generation | value;
 		if (m_dirty) {
@@ -162,6 +170,10 @@ private:
 					const uint32_t idx = base + k;
 					if constexpr (Space == 1u) {
 						if (Detail::kShFreeLut[idx] != 0u) {
+							continue;
+						}
+					} else if constexpr (Space == 2u) {
+						if (Detail::UcFreeOffset(idx)) {
 							continue;
 						}
 					}

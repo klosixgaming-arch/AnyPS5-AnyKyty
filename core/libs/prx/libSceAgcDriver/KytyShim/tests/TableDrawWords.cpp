@@ -44,6 +44,9 @@ constexpr std::uint32_t IndexCount = 3;
 constexpr std::uint32_t PairsPerFrame = 16;
 constexpr std::uint32_t ControlFrames = 2;
 constexpr std::uint32_t TableFrames = 1200;
+constexpr std::uint64_t ShiftedIndices = Indices + 0x100;
+constexpr std::uint32_t VgtObjectIdReg = 0x248;
+constexpr std::uint32_t GeIndxOffsetReg = 0x24a;
 
 constexpr std::array<std::uint32_t, 16> VertexWords{
     0x7e000d05, 0x080200f4, 0x10020300, 0x100202f6, 0x060202f3, 0x060400f3, 0x10040500, 0x100404f4,
@@ -125,8 +128,14 @@ std::vector<std::uint32_t> drawWords() {
             append(words, 0x69, {0x31c, ColorInfo | (draw.reversed_swap ? ReversedAlternateSwap : 0u)});
             append(words, 0x69, {0x90, 0x80000000u | draw.left});
             append(words, 0x69, {0x91, (Height << 16u) | draw.right});
+            append(words, 0x79, {VgtObjectIdReg, pair * 4u + (draw.provoking_last ? 2u : 0u)});
+            append(words, 0x79, {GeIndxOffsetReg, 0u});
             append(words, 0x27, {IndexCount, static_cast<std::uint32_t>(Indices), static_cast<std::uint32_t>(Indices >> 32u),
                                  IndexCount, 0});
+            append(words, 0x79, {VgtObjectIdReg, pair * 4u + (draw.provoking_last ? 3u : 1u)});
+            append(words, 0x79, {GeIndxOffsetReg, static_cast<std::uint32_t>(-3)});
+            append(words, 0x27, {IndexCount, static_cast<std::uint32_t>(ShiftedIndices),
+                                 static_cast<std::uint32_t>(ShiftedIndices >> 32u), IndexCount, 0});
         }
     }
     return words;
@@ -176,8 +185,10 @@ void makeCapture(const std::filesystem::path& path) {
     write(memory, Depth, std::span<const std::uint32_t>(depth));
     const std::vector<std::byte> pattern(Width * Height * 4u, std::byte{0xa5});
     write(memory, Color, std::span(pattern));
-    const std::array<std::uint16_t, IndexCount> indices{0, 1, 2};
+    const std::array<std::uint16_t, IndexCount> indices{0, 0, 0};
     write(memory, Indices, std::span<const std::uint16_t>(indices));
+    const std::array<std::uint16_t, IndexCount> shifted_indices{3, 4, 5};
+    write(memory, ShiftedIndices, std::span<const std::uint16_t>(shifted_indices));
 
     AgcDriver::FrameCaptureWriter writer(path);
     writer.WriteRange(GuestBase, memory.size(), AgcDriver::FrameRangeKind::Watched, 0, 7);
@@ -318,21 +329,25 @@ std::string texelAt(const Replay& result, std::uint32_t x) {
 struct Summary {
     std::uint64_t normal = 0;
     std::uint64_t table = 0;
+    std::uint64_t continued = 0;
     std::uint64_t lines = 0;
     std::uint64_t last_frames = 0;
     std::uint64_t last_normal = 0;
     std::uint64_t last_table = 0;
+    std::uint64_t last_continued = 0;
 };
 
 Summary tableSummary(const std::string& log) {
-    const std::regex line(R"((\d+) frames: draws: normal path (\d+) .*?drawn by the table (\d+))");
+    const std::regex line(R"((\d+) frames: draws: normal path (\d+) .*?drawn by the table (\d+) \(continued (\d+))");
     Summary summary;
     for (auto match = std::sregex_iterator(log.begin(), log.end(), line); match != std::sregex_iterator(); ++match) {
         summary.last_frames = std::stoull((*match)[1].str());
         summary.last_normal = std::stoull((*match)[2].str());
         summary.last_table = std::stoull((*match)[3].str());
+        summary.last_continued = std::stoull((*match)[4].str());
         summary.normal += summary.last_normal;
         summary.table += summary.last_table;
+        summary.continued += summary.last_continued;
         ++summary.lines;
     }
     return summary;
@@ -376,8 +391,11 @@ int main(int argc, char** argv) {
         require(table.completed, "the table replay must complete", table);
         const auto summary = tableSummary(table.log);
         require(summary.lines != 0 && summary.last_frames != 0 &&
-                    summary.last_table * 4u >= summary.last_frames * 2u * PairsPerFrame * 3u,
+                    summary.last_table * 4u >= summary.last_frames * 4u * PairsPerFrame * 3u,
                 "both draws of the pair must be served by the table once it has learnt them", table);
+        require(summary.last_continued * 4u >= summary.last_frames * 2u * PairsPerFrame * 3u,
+                "draws that change only GE_INDX_OFFSET and VGT_OBJECT_ID must stay clean and continue on the table",
+                table);
         require(halfIs(table, 0, Half, FirstVertexStandard),
                 "the table draw of the first variant reads the first vertex and the standard order from its draw words",
                 table);
