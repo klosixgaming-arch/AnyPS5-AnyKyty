@@ -4901,7 +4901,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	} else if (data_sel == 5) {
 		write.bytes = (static_cast<uint32_t>(data) >> 16u) * sizeof(uint32_t);
 	}
-	const auto cb_mode  = (data_sel == 1 || data_sel == 2) ? CallbackMode::LabelDeferred : CallbackMode::Full;
+	const auto cb_mode  = (data_sel >= 1 && data_sel <= 3) ? CallbackMode::LabelDeferred : CallbackMode::Full;
 	auto       cb       = [this, address, data, publication, data_sel, interrupt_context_id, interrupt] {
 		ExecuteReleaseMem(data_sel, interrupt, address, data, interrupt_context_id, publication);
 	};
@@ -5121,13 +5121,19 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			NoteLabelAddress(vaddr);
 #endif
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
-			auto write_deferred = [this, address, data, data_sel, publication] {
+			CommandScheduler::ClockTimestamp clock_ts;
+			if (data_sel == 3 && !interrupt) {
+				clock_ts = GetScheduler().RecordClockTimestamp();
+			}
+			auto write_deferred = [this, address, data, data_sel, publication, clock_ts] {
+				const uint64_t clock_value =
+				    data_sel == 3 ? GetScheduler().ResolveClockTimestamp(clock_ts) : 0u;
 				if (!CommandScheduler::CurrentOperationSuperseded()) {
 					if (data_sel == 1) {
 						const auto value = static_cast<uint32_t>(data);
 						m_renderer.WriteFromCompletion(address, &value, sizeof(value));
 					} else {
-						const uint64_t value = data_sel == 3 ? Sync::ReadReferenceClock() : data;
+						const uint64_t value = data_sel == 3 ? clock_value : data;
 						m_renderer.WriteFromCompletion(address, &value, sizeof(value));
 					}
 				}
@@ -5147,10 +5153,10 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			if (interrupt) {
 				DeferEopInterrupt(interrupt_context_id);
 			}
-			if (data_sel == 3) GetScheduler().Flush();
+			if (data_sel == 3 && !clock_ts) GetScheduler().Flush();
 			return;
 		}
-		if (data_sel == 1 || data_sel == 2) {
+		if (data_sel >= 1 && data_sel <= 3) {
 			PrepareFullCallback();
 		}
 #if defined(ANYPS5_KYTY)

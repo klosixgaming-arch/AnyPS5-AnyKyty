@@ -101,6 +101,21 @@ public:
 	void DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
 	                            const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 	void DeferHostOperation(Common::UniqueFunction<void>&& operation, bool priority = false);
+	struct ClockBatch {
+		std::vector<uint32_t> blocks;
+		std::vector<uint64_t> refs;
+		uint32_t              count        = 0;
+		uint32_t              anchor_index = UINT32_MAX;
+		bool                  resolved     = false;
+	};
+	struct ClockTimestamp {
+		std::shared_ptr<ClockBatch> batch;
+		uint32_t                    index = 0;
+
+		[[nodiscard]] explicit operator bool() const noexcept { return batch != nullptr; }
+	};
+	[[nodiscard]] ClockTimestamp RecordClockTimestamp();
+	[[nodiscard]] uint64_t       ResolveClockTimestamp(const ClockTimestamp& timestamp);
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] uint64_t NewestPendingGuestOperation(uint64_t address, uint64_t size, uint64_t after);
 	void DeferFlipCompletion(Common::UniqueFunction<void>&& complete);
@@ -212,6 +227,14 @@ private:
 	[[nodiscard]] bool PriorityPendingThroughLocked(uint64_t tick) const noexcept KYTY_REQUIRES(m_operation_mutex);
 	void RunOperation(const Common::UniqueFunction<void>& operation);
 	void RunPendingOperation(PendingOperation&& operation);
+	static constexpr uint32_t ClockBlockShift   = 6;
+	static constexpr uint32_t ClockBlockQueries = uint32_t {1} << ClockBlockShift;
+	static constexpr uint32_t ClockBlockMask    = ClockBlockQueries - 1u;
+	static constexpr uint32_t ClockPoolBlocks   = 64;
+	static constexpr uint32_t ClockPoolQueries  = ClockPoolBlocks * ClockBlockQueries;
+	bool EnsureClockQueryPool();
+	bool AllocateClockQuery(ClockBatch& batch, uint32_t& query_out);
+	void ReleaseClockBlocks(ClockBatch& batch);
 #if defined(ANYPS5_KYTY)
 	struct FlipCompletion {
 		Common::UniqueFunction<void> complete;
@@ -317,6 +340,14 @@ private:
 	std::atomic<uint64_t> m_submit_tick {0};
 	std::atomic<uint64_t> m_submit_since {0};
 	std::atomic<uint32_t> m_gpu_ordered_labels {0};
+	Common::AnnotatedMutex      m_clock_mutex;
+	vk::QueryPool               m_clock_pool        = nullptr;
+	bool                        m_clock_pool_probed = false;
+	uint64_t                    m_clock_mask        = 0;
+	double                      m_clock_period_ns   = 0.0;
+	uint64_t                    m_last_clock_ref    = 0;
+	std::vector<uint32_t>       m_free_clock_blocks KYTY_GUARDED_BY(m_clock_mutex);
+	std::shared_ptr<ClockBatch> m_tick_clock_batch;
 	std::jthread m_recording_thread;
 };
 

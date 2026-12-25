@@ -13,6 +13,8 @@ class RenderContext;
 
 namespace Sync {
 
+inline constexpr uint64_t GRAPHICS_REFERENCE_CLOCK_FREQUENCY = 100000000;
+
 [[nodiscard]] bool     ScaleReferenceClock(uint64_t host_ticks, uint64_t host_frequency,
                                            uint64_t& value);
 [[nodiscard]] uint64_t ReadReferenceClock();
