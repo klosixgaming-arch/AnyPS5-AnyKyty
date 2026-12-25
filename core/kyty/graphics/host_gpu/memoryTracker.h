@@ -62,9 +62,6 @@ public:
 					return true;
 				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, &unprotect);
-				if (!unprotect.empty()) {
-					manager->BeginPendingUnprotect(unprotect);
-				}
 				return false;
 			}();
 			ApplyDeferredUnprotects(manager, unprotect);
@@ -146,9 +143,6 @@ public:
 		{
 			Common::ScopedLock lock(manager->lock);
 			probe = manager->OpenWriteBlock(vaddr % TRACKER_REGION_SIZE, block_size, open_block, &unprotect);
-			if (!unprotect.empty()) {
-				manager->BeginPendingUnprotect(unprotect);
-			}
 		}
 		ApplyDeferredUnprotects(manager, unprotect);
 		unprotect.clear();
@@ -176,9 +170,6 @@ public:
 		{
 			Common::ScopedLock lock(manager->lock);
 			probe = manager->FaultWrite(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size, &unprotect);
-			if (!unprotect.empty()) {
-				manager->BeginPendingUnprotect(unprotect);
-			}
 		}
 		ApplyDeferredUnprotects(manager, unprotect);
 		unprotect.clear();
@@ -207,7 +198,7 @@ public:
 		}
 		manager->NoteCpuWriteOnOpenPage(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size);
 		if (manager->PendingUnprotect(vaddr % TRACKER_REGION_SIZE)) [[unlikely]] {
-			m_page_manager.WaitBand(vaddr);
+			m_page_manager.ReapplyWritable(vaddr & ~(TRACKER_PAGE_SIZE - 1), TRACKER_PAGE_SIZE);
 		}
 		trace.Result(true, *gpu);
 		return true;
@@ -509,9 +500,6 @@ public:
 			{
 				Common::ScopedLock lock(manager->lock);
 				manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes, [](uint64_t, uint64_t) {}, &unprotect);
-				if (!unprotect.empty()) {
-					manager->BeginPendingUnprotect(unprotect);
-				}
 			}
 			ApplyDeferredUnprotects(manager, unprotect);
 		});
@@ -535,9 +523,6 @@ public:
 						runs.emplace_back(address, length);
 					}
 				}, &unprotect);
-				if (!unprotect.empty()) {
-					manager->BeginPendingUnprotect(unprotect);
-				}
 			}
 			ApplyDeferredUnprotects(manager, unprotect);
 		});
@@ -765,10 +750,14 @@ private:
 		if (ranges.empty()) {
 			return;
 		}
+		struct PendingGuard {
+			RegionManager*                       manager;
+			const RegionManager::DeferredRanges& ranges;
+			~PendingGuard() { manager->EndPendingUnprotect(ranges); }
+		} guard {manager, ranges};
 		for (const auto& range: ranges) {
 			m_page_manager.ReapplyWritable(range.address, range.size);
 		}
-		manager->EndPendingUnprotect(ranges);
 	}
 	struct DeferScope {
 		RegionManager*                          manager = nullptr;

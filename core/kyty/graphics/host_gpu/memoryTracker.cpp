@@ -170,9 +170,6 @@ void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 		{
 			Common::ScopedLock lock(manager->lock);
 			manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, &unprotect);
-			if (!unprotect.empty()) {
-				manager->BeginPendingUnprotect(unprotect);
-			}
 		}
 		ApplyDeferredUnprotects(manager, unprotect);
 	});

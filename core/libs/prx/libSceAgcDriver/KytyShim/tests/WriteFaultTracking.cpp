@@ -512,6 +512,50 @@ void HandOverGpuToCpuTransitions(PageManager& pages) {
 	tracker.MarkRegionAsCpuModified(base4, 3 * TRACKER_PAGE_SIZE);
 }
 
+void PendingUnprotectIsolatesPagesAndChunksBatches(PageManager& pages) {
+	const uint64_t base = RegionBase + 71 * TRACKER_REGION_SIZE;
+	RegionManager  region(pages, base);
+	{
+		Libs::Graphics::RegionManager::DeferredRanges deferred;
+		Common::ScopedLock                            lock(region.lock);
+		region.ChangeState<DirtySource::Cpu, false>(0, 2 * TRACKER_PAGE_SIZE);
+		region.ChangeState<DirtySource::Cpu, true>(0, TRACKER_PAGE_SIZE, &deferred);
+		region.ChangeState<DirtySource::Cpu, true>(TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+		Check(!deferred.empty(), "pending-unprotect: expected deferred unprotect on page 0");
+		Check(region.PendingUnprotect(0), "pending-unprotect: page 0 missing pending flag");
+		Check(!region.PendingUnprotect(TRACKER_PAGE_SIZE), "pending-unprotect: sibling page 1 marked pending");
+		Libs::Graphics::RegionManager::DeferredRanges protect_sink;
+		region.ForEachModifiedRange<DirtySource::Cpu, true>(
+		    0, 2 * TRACKER_PAGE_SIZE, [](uint64_t, uint64_t) noexcept {}, &protect_sink);
+		Check(region.IsModified<DirtySource::Cpu>(0, TRACKER_PAGE_SIZE),
+		      "pending-unprotect: page 0 cleaned while unprotect pending");
+		Check(!region.IsModified<DirtySource::Cpu>(TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE),
+		      "pending-unprotect: sibling page 1 in same 64 KiB band stayed dirty");
+		region.EndPendingUnprotect(deferred);
+		Check(!region.PendingUnprotect(0), "pending-unprotect: pending flag leaked after EndPendingUnprotect");
+		region.ChangeState<DirtySource::Cpu, true>(TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+	}
+
+	const uint64_t batch_base = RegionBase + 72 * TRACKER_REGION_SIZE;
+	RegionBits     checker;
+	for (size_t page = 0; page < 96; page += 2) {
+		checker.Set(page);
+	}
+	pages.UpdatePageWatchersForRegion<true, false>(batch_base, checker);
+	for (size_t page = 0; page < 96; ++page) {
+		const bool expected = (page % 2) == 0;
+		Check(pages.IsWatched(batch_base + page * TRACKER_PAGE_SIZE) == expected,
+		      "pending-batch: checkerboard track mismatch");
+	}
+	pages.ReapplyProtection(batch_base, 96 * TRACKER_PAGE_SIZE);
+	pages.ReapplyWritable(batch_base, 96 * TRACKER_PAGE_SIZE);
+	pages.UpdatePageWatchersForRegion<false, false>(batch_base, checker);
+	for (size_t page = 0; page < 96; ++page) {
+		Check(!pages.IsWatched(batch_base + page * TRACKER_PAGE_SIZE),
+		      "pending-batch: checkerboard untrack left watcher");
+	}
+}
+
 }
 
 extern "C" int RunKytyWriteFaultTrackingTest() {
@@ -529,6 +573,7 @@ extern "C" int RunKytyWriteFaultTrackingTest() {
 	OpenPageFaultStillSignalsTheWrite(pages);
 	OpenPageFaultCountsForBusyPages(pages);
 	HandOverGpuToCpuTransitions(pages);
+	PendingUnprotectIsolatesPagesAndChunksBatches(pages);
 	AtomicBitsLoseNoConcurrentWrite();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_write_fault_tracking: %d failure(s)\n", g_failures);

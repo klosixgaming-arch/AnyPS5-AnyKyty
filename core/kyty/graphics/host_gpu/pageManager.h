@@ -31,7 +31,6 @@ public:
 	};
 	void ReapplyProtection(uint64_t vaddr, uint64_t size);
 	void ReapplyWritable(uint64_t vaddr, uint64_t size);
-	void WaitBand(uint64_t vaddr) const noexcept;
 
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
