@@ -30,6 +30,7 @@ struct UniformFill {
 	uint32_t                 source           = 0;
 	uint32_t                 pattern_elements = 0;
 	std::array<uint32_t, 4>  color_values {};
+	std::array<uint32_t, 2>  image_offset {};
 
 	bool operator==(const UniformFill&) const = default;
 };

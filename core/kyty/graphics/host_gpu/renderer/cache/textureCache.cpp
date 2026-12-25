@@ -5382,11 +5382,47 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	}
 }
 
+bool TextureCache::ClearImageRect(CommandBuffer& command, ImageId id, vk::Format format,
+                                  uint32_t level, uint32_t layer, vk::Rect2D rect,
+                                  const vk::ClearValue& clear) {
+	auto& image = m_slot_images[id];
+	if (command.IsInvalid() || image.backing.image == nullptr || image.info.IsDepth() ||
+	    image.info.IsVolume() || image.depth_id || level >= image.info.resources.levels ||
+	    layer >= image.backing.layers ||
+	    !(image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) ||
+	    !(m_graphics.GetFormatProperties(format).optimalTilingFeatures &
+	      vk::FormatFeatureFlagBits::eColorAttachment)) {
+		return false;
+	}
+	const uint32_t mip_w = std::max(image.info.extent.width >> level, 1u);
+	const uint32_t mip_h = std::max(image.info.extent.height >> level, 1u);
+	if (rect.offset.x < 0 || rect.offset.y < 0 || rect.extent.width == 0u ||
+	    rect.extent.height == 0u ||
+	    static_cast<uint64_t>(rect.offset.x) + rect.extent.width > mip_w ||
+	    static_cast<uint64_t>(rect.offset.y) + rect.extent.height > mip_h) {
+		return false;
+	}
+	TrackImage(id);
+	if (image.IsBufferModified() || image.IsCpuDirty()) {
+		InitializeImage(id);
+		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
+			EXIT("TextureCache: image rect clear retained guest ownership\n");
+		}
+	}
+	command.EndRendering();
+	const auto native = command.Handle();
+	(void)BeginColorRendering(image, format, level, layer, 1u, &clear, native, false, rect);
+	native.endRendering();
+	CommitGpuWrite(image);
+	return true;
+}
+
 vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, uint32_t level,
                                              uint32_t layer, uint32_t layers,
                                              const vk::ClearValue* clear,
                                              const CommandRecorder& command,
-                                             bool from_color_clear) {
+                                             bool from_color_clear,
+                                             std::optional<vk::Rect2D> render_area) {
 	ImageViewInfo view {};
 	view.format      = format;
 	view.type        = layers == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
@@ -5408,8 +5444,10 @@ vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, ui
 		attachment.clearValue = *clear;
 	}
 	vk::RenderingInfo rendering {};
-	rendering.renderArea.extent    = {std::max(image.info.extent.width >> level, 1u),
-	                                  std::max(image.info.extent.height >> level, 1u)};
+	rendering.renderArea = render_area.value_or(vk::Rect2D {
+	    {0, 0},
+	    {std::max(image.info.extent.width >> level, 1u),
+	     std::max(image.info.extent.height >> level, 1u)}});
 	rendering.layerCount           = layers;
 	rendering.colorAttachmentCount = 1;
 	rendering.pColorAttachments    = &attachment;

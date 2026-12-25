@@ -4762,11 +4762,12 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			ok = ok && WalkedValue(program, fill.image_extents[1], height) && height != 0;
 		}
 		for (uint32_t i = 0; i < 4 && ok; ++i) ok = WalkedValue(program, fill.values[i], color[i]);
-		if (ok && off_x == 0 && off_y == 0) {
+		if (ok) {
 			snapshot.uniform_fill                  = fill.fill;
 			snapshot.uniform_fill.color_values     = color;
 			snapshot.uniform_fill.bounded_elements = width;
 			snapshot.uniform_fill.pattern_elements = height;
+			snapshot.uniform_fill.image_offset     = {off_x, off_y};
 		}
 	} else if (fill.fill.kind == UniformFillKind::Replicate) {
 		uint32_t count = 0;

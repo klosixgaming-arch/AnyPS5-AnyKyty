@@ -486,10 +486,20 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		const uint32_t mip_w = std::max(1u, (descriptor.Width5() + 1u) >> descriptor.BaseLevel());
 		const uint32_t mip_h = std::max(1u, (descriptor.Height5() + 1u) >> descriptor.BaseLevel());
+		const uint32_t off_x = fill.image_offset[0];
+		const uint32_t off_y = fill.image_offset[1];
+		if (off_x >= mip_w || off_y >= mip_h) return false;
+		uint64_t cov_x = inv_x;
+		uint64_t cov_y = inv_y;
 		if (fill.bounded_elements != 0) {
-			if (fill.bounded_elements != mip_w || fill.pattern_elements != mip_h) return false;
+			cov_x = std::min<uint64_t>(cov_x, fill.bounded_elements);
+			cov_y = std::min<uint64_t>(cov_y, fill.pattern_elements);
 		}
-		if (inv_x < mip_w || inv_y < mip_h) return false;
+		const uint32_t clear_w = static_cast<uint32_t>(std::min<uint64_t>(cov_x, mip_w - off_x));
+		const uint32_t clear_h = static_cast<uint32_t>(std::min<uint64_t>(cov_y, mip_h - off_y));
+		if (clear_w == 0u || clear_h == 0u) return false;
+		const bool full_mip =
+		    off_x == 0u && off_y == 0u && clear_w == mip_w && clear_h == mip_h;
 		const auto binding = ResolveTexture(resource, resources.images[slot]);
 		if (!binding.image_id || binding.declined) return false;
 		if (!FillSourcesDisjoint(resources.buffers, binding.desc.info.data)) return false;
@@ -528,16 +538,25 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		if (image.backing.image == nullptr || image.info.IsDepth() || image.info.IsVolume() ||
 		    image.depth_id || image.is_depth_copy || image.is_stencil_copy ||
 		    image.info.samples != 1 || view.format != image.backing.format ||
-		    !(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst) ||
 		    view.base_level >= image.backing.mip_levels || view.base_layer >= image.backing.layers ||
 		    view.layer_count != 1 ||
 		    std::max(1u, image.info.extent.width >> view.base_level) != mip_w ||
 		    std::max(1u, image.info.extent.height >> view.base_level) != mip_h) {
 			return false;
 		}
-		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
-		                                       view.base_layer, 1};
-		cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
+		if (full_mip) {
+			if (!(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) return false;
+			const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
+			                                       view.base_layer, 1};
+			cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
+		} else {
+			const vk::Rect2D rect {{static_cast<int32_t>(off_x), static_cast<int32_t>(off_y)},
+			                       {clear_w, clear_h}};
+			if (!cache.ClearImageRect(command, binding.image_id, image.backing.format,
+			                          view.base_level, view.base_layer, rect, clear)) {
+				return false;
+			}
+		}
 		cache.TrackImageDownload(binding.image_id, image);
 		return true;
 	}
