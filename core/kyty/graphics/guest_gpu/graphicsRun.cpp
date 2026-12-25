@@ -84,7 +84,7 @@ void SupersedeHostPendingLabels(CommandScheduler& scheduler, BufferCache& buffer
 
 
 constexpr size_t OperationQueueSize = 4096;
-constexpr size_t ResolvedQueueSize = 256;
+constexpr size_t ResolvedQueueSize = 512;
 constexpr uint32_t ExternalLabelPollUs    = 1000;
 constexpr uint32_t MinExternalLabelPollUs = 50;
 
@@ -852,7 +852,10 @@ void GuestGpu::ResolveThread() {
 			if (operation->guest_write.bytes != 0) {
 				PipelineCache::NoteAheadGuestWrite(operation->sequence, operation->guest_write);
 			}
-			m_resolved.Push(std::move(*operation));
+			if (!m_resolved.TryPush(*operation)) {
+				KYTY_FRAME_STAGE(Idle);
+				m_resolved.Push(std::move(*operation));
+			}
 			continue;
 		}
 		PipelineCache::RetireAheadGuestWrites(m_executed.Load());
@@ -932,7 +935,10 @@ void GuestGpu::ResolveThread() {
 		RenderExecutor::NoteAhead(resolve_dispatch, operation->ahead_note, Common::SteadyNs() - resolve_begin);
 		const auto* next = m_operations.TryPeek();
 		operation->stream_in_place = next != nullptr && !IsDrawOperation(next->kind);
-		m_resolved.Push(std::move(*operation));
+		if (!m_resolved.TryPush(*operation)) {
+			KYTY_FRAME_STAGE(Idle);
+			m_resolved.Push(std::move(*operation));
+		}
 	}
 	m_resolved.Stop();
 }

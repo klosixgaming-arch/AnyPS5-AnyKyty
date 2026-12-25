@@ -518,7 +518,7 @@ struct RenderExecutor::ResolvedDraw {
 };
 
 struct RenderExecutor::ResolvedDrawRing {
-	static constexpr size_t Size = 320;
+	static constexpr size_t Size = 576;
 
 	std::array<ResolvedDraw, Size> draws;
 	size_t                         next = 0;
@@ -1707,9 +1707,12 @@ RenderExecutor::ResolvedDraw& RenderExecutor::NextResolvedDraw() {
 	}
 	auto& ring = *m_resolved_ring;
 	auto& draw = ring.draws[ring.next];
-	for (Common::SpinWait wait; draw.busy.load(std::memory_order_acquire);) {
-		if (!wait.Spin()) {
-			std::this_thread::yield();
+	if (draw.busy.load(std::memory_order_acquire)) {
+		KYTY_FRAME_STAGE(Idle);
+		for (Common::SpinWait wait; draw.busy.load(std::memory_order_acquire);) {
+			if (!wait.Spin()) {
+				std::this_thread::yield();
+			}
 		}
 	}
 	ring.next = (ring.next + 1) % ResolvedDrawRing::Size;
