@@ -2795,7 +2795,7 @@ uint32_t RenderExecutor::TableHint(const HW::Shader& shaders) const noexcept {
 	if (TableXprMode() == 0) return 0;
 	const auto tag  = TableLikelyTag(shaders);
 	const auto slot = (tag >> 40u) & (m_table_drawn.size() - 1);
-	if (m_table_drawn[slot].load(std::memory_order_relaxed) != tag) return 0;
+	if (m_table_drawn[slot].load(std::memory_order_acquire) != tag) return 0;
 	return m_table_mixed_until[slot].load(std::memory_order_relaxed) >= TableConfidenceThreshold ? 1u : 3u;
 }
 
@@ -2803,7 +2803,7 @@ bool RenderExecutor::TableLikely(const HW::Shader& shaders) const noexcept {
 	if (TableXprMode() == 0) return false;
 	const auto tag  = TableLikelyTag(shaders);
 	const auto slot = (tag >> 40u) & (m_table_drawn.size() - 1);
-	return m_table_drawn[slot].load(std::memory_order_relaxed) == tag &&
+	return m_table_drawn[slot].load(std::memory_order_acquire) == tag &&
 	       m_table_mixed_until[slot].load(std::memory_order_relaxed) >= TableConfidenceThreshold;
 }
 
@@ -2829,7 +2829,7 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 				}
 			} else if (drawn) {
 				mixed.store(TableConfidenceThreshold, std::memory_order_relaxed);
-				slot.store(tag, std::memory_order_relaxed);
+				slot.store(tag, std::memory_order_release);
 			}
 		}
 	};
