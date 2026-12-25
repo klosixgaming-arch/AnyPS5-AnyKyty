@@ -512,13 +512,15 @@ void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const 
 			}
 		}
 	} else if (m_file.Open(path, Common::File::Mode::ReadWrite)) {
-		m_file.Truncate(kept);
-		m_file.Seek(kept);
-		m_index                = std::make_unique<IndexState>();
-		m_index->path          = path;
-		m_index->header.assign(header.begin(), header.end());
-		m_index->base_kept     = kept;
-		m_index->written_bytes = kept;
+		if (m_file.Truncate(kept) && m_file.Seek(kept)) {
+			m_index                = std::make_unique<IndexState>();
+			m_index->path          = path;
+			m_index->header.assign(header.begin(), header.end());
+			m_index->base_kept     = kept;
+			m_index->written_bytes = kept;
+		} else {
+			m_file.Close();
+		}
 	}
 	m_open.store(!m_file.IsInvalid(), std::memory_order_release);
 }
@@ -536,6 +538,7 @@ void ShaderStoreWriter::SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys) {
 void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
 	MemoryTelemetry::PipelineBytes queued(record.capacity());
 	Post([this, record = std::move(record), queued = std::move(queued)] {
+		if (!m_index || m_index->write_failed) return;
 		std::vector<uint8_t>           bytes;
 		uint64_t                       frame_checksum = 0;
 		const bool                     encoded        = EncodeStoreFrame(record, bytes, &frame_checksum);
@@ -544,7 +547,6 @@ void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
 		const auto total_size = static_cast<uint32_t>(bytes.size());
 		uint32_t   written    = 0;
 		m_file.Write(bytes.data(), total_size, &written);
-		if (!m_index || m_index->write_failed) return;
 		if (written != total_size) {
 			m_index->write_failed = true;
 			return;
@@ -980,6 +982,8 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 					}
 					delta_kept = restore_span(delta, parsed_index.kept_bytes, &delta_entries);
 					kept += delta_kept;
+				} else {
+					read_failed = true;
 				}
 			}
 			file.Close();

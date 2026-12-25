@@ -3269,12 +3269,7 @@ void PipelineCache::StopCompileWorkers() {
 	m_cancel_on_stop.reset();
 	CancelCompileWaits();
 	m_foreground_compile.Join();
-	for (const auto& abandoned: m_foreground_compile.TakeAbandoned()) {
-		MemoryTelemetry::Destroy(m_graphics.device, abandoned.pipeline.pipeline);
-		m_graphics.device.destroyPipelineLayout(abandoned.pipeline.pipeline_layout, nullptr);
-		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.descriptor_set_layout, nullptr);
-		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.fragment_set_layout, nullptr);
-	}
+	auto abandoned_pipelines = m_foreground_compile.TakeAbandoned();
 	m_precompile = {};
 #if defined(ANYPS5_KYTY)
 	StopChains();
@@ -3285,6 +3280,12 @@ void PipelineCache::StopCompileWorkers() {
 #if defined(ANYPS5_KYTY)
 	if (m_libraries != nullptr) m_libraries->Stop();
 #endif
+	for (const auto& abandoned: abandoned_pipelines) {
+		MemoryTelemetry::Destroy(m_graphics.device, abandoned.pipeline.pipeline);
+		m_graphics.device.destroyPipelineLayout(abandoned.pipeline.pipeline_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.descriptor_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.fragment_set_layout, nullptr);
+	}
 	m_compile_workers_stopped = true;
 }
 

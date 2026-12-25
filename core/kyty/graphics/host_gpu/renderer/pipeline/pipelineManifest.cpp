@@ -2211,10 +2211,12 @@ struct CodeRecord {
 };
 
 bool ReadCodeRecord(const CodeRecord& record, const uint8_t* compressed, std::vector<uint32_t>& words) {
+	const auto bytes = uint64_t {record.words} * sizeof(uint32_t);
+	if (ZSTD_getFrameContentSize(compressed, record.compressed_bytes) != bytes) {
+		return false;
+	}
 	words.resize(record.words);
-	const auto bytes = words.size() * sizeof(uint32_t);
-	return ZSTD_getFrameContentSize(compressed, record.compressed_bytes) == bytes &&
-	       ZSTD_decompress(words.data(), bytes, compressed, record.compressed_bytes) == bytes;
+	return ZSTD_decompress(words.data(), bytes, compressed, record.compressed_bytes) == bytes;
 }
 
 constexpr std::string_view ShaderFooterMagic = "barefoot";
@@ -2368,7 +2370,7 @@ struct SpanReader {
 	bool                     ok = true;
 
 	bool Skip(uint64_t bytes) {
-		if (data.size() - at < bytes) {
+		if (at > data.size() || data.size() - at < bytes) {
 			ok = false;
 			at = data.size();
 		} else {
@@ -2450,6 +2452,9 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 		if (std::memcmp(data.data() + at, &Magic, 4) == 0) {
 			magic = at;
 		}
+	}
+	if (magic == 0) {
+		return false;
 	}
 	SpanReader footer {data, magic + 4};
 	const auto version      = footer.Get<uint32_t>();
@@ -2719,8 +2724,8 @@ void ForEachUnityShaderFile(uint64_t size, Read&& read, Found&& found) {
 		data_at = Common::AlignUp(data_at, 16);
 	}
 	std::vector<uint8_t> stored;
-	if (!reader.ok || table_at > size || table_stored > size - table_at || table_size > (64u << 20u) ||
-	    !read(table_at, table_stored, stored)) {
+	if (!reader.ok || table_at > size || table_stored > size - table_at || data_at > size ||
+	    table_size > (64u << 20u) || !read(table_at, table_stored, stored)) {
 		return;
 	}
 	std::vector<uint8_t> table(table_size);
@@ -3834,7 +3839,7 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 			read             = read_run(file, begin, window, RunQuiet, size, RunPiece, 0).end;
 			for (uint64_t end = begin, silent = 0; known() != before_known && end > floor &&
 			                                       silent < RunQuiet && !stop.stop_requested();) {
-				const auto back = std::max(floor, end - RunPiece);
+				const auto back = end > RunPiece ? std::max(floor, end - RunPiece) : floor;
 				const auto run  = read_run(file, back, 0, 0, std::min(size, end + Overlap),
 				                           RunPiece + Overlap, 0);
 				silent          = run.shaders != 0 ? 0 : silent + (end - back);

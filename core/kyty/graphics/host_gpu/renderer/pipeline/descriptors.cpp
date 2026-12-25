@@ -1105,7 +1105,8 @@ RenderExecutor::MakeTextureDescKey(const ShaderRecompiler::IR::ImageResource&   
 	    (static_cast<uint32_t>(resource.atomic) << 2u) |
 	    (static_cast<uint32_t>(resource.depth_compare) << 3u) |
 	    (static_cast<uint32_t>(resource.cube) << 4u) | (static_cast<uint32_t>(resource.r128) << 5u) |
-	    (static_cast<uint32_t>(resource.heap) << 6u) | (static_cast<uint32_t>(resource.skip_degamma) << 7u);
+	    (static_cast<uint32_t>(resource.heap) << 6u) | (static_cast<uint32_t>(resource.skip_degamma) << 7u) |
+	    (static_cast<uint32_t>(resource.atomic64) << 8u);
 	return key;
 }
 
@@ -1355,6 +1356,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		ValidateStorageColorView(texture_cache.GetImage(id).info.pixel_format, view_format,
 		                         descriptor.DstSelXYZW());
 	} else if (stencil_association) {
+		if (storage) {
+			EXIT("depth target cannot be bound as a storage image\n");
+		}
 		id    = image->depth_id;
 		image = &texture_cache.GetImage(id);
 	} else if (image->info.IsDepth()) {
@@ -3637,6 +3641,10 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 			if (state.watched_dirty || pre_snap.has_hot || !WatchedEpochsMatch(state, pre_snap)) {
 				std::erase_if(state.always_watched, [&](RuntimeTableState::WatchedAlways& entry) {
 					const auto slot  = entry.slot;
+					if (slot >= state.flags.size() || slot >= state.elements.size() ||
+					    slot >= state.pinned.size() || state.elements[slot] == nullptr) {
+						return true;
+					}
 					auto&      flags = state.flags[slot];
 					if ((flags & RuntimeTableState::AlwaysWatched) == 0) {
 						flags &= ~RuntimeTableState::AlwaysWatchedListed;
