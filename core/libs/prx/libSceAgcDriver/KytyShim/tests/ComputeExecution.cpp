@@ -464,6 +464,7 @@ struct Dispatch {
 	bool*                              runtime_format = nullptr;
 	const std::array<uint32_t, UserDataDwords>* fallback_from = nullptr;
 	bool                               class_textures = false;
+	bool                               compute_bank   = false;
 	uint32_t*                          bank           = nullptr;
 	std::vector<std::pair<uint32_t, uint32_t>>* storage_texels = nullptr;
 	bool*                              refused        = nullptr;
@@ -558,9 +559,11 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		}
 		Require(std::ranges::count(plan.buffer_feeds_descriptors, 1u) == 1, what + ": one buffer feeds a descriptor");
 	}
-	for (uint32_t image = 0; image < plan.info.images.size(); ++image) {
-		if (Recompiler::IR::ComputeHeapImage(plan, image) || Recompiler::IR::ComputeBankImage(plan, image))
-			plan.stage = ShaderType::Pixel;
+	if (!dispatch.compute_bank) {
+		for (uint32_t image = 0; image < plan.info.images.size(); ++image) {
+			if (Recompiler::IR::ComputeHeapImage(plan, image) || Recompiler::IR::ComputeBankImage(plan, image))
+				plan.stage = ShaderType::Pixel;
+		}
 	}
 	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data,
 	                                                .read_specialization_memory = dispatch.read_memory ? ReadHostMemory : nullptr,
@@ -1126,8 +1129,25 @@ void DispatchModesShareOneModule(const Gpu& gpu) {
 		}
 	}
 	Check(spirv[0] == spirv[1] && spirv[0] == spirv[2], std::string(Test) + ": the three modes compile to different modules");
-	std::printf("%s: one module of %zu words ran %u, %u and %u threads\n", Test, spirv[0].size(), modes[0].extent,
-	            modes[1].extent, modes[2].extent);
+	uint32_t marker_constant = 0u;
+	uint32_t marker_compares = 0u;
+	for (size_t offset = 5u; offset < spirv[0].size();) {
+		const uint32_t word  = spirv[0][offset];
+		const auto     op    = static_cast<spv::Op>(word & 0xffffu);
+		const uint32_t count = word >> 16u;
+		Require(count > 0u && offset + count <= spirv[0].size(), std::string(Test) + ": malformed SPIR-V word stream");
+		if (op == spv::OpConstant && count == 4u && spirv[0][offset + 3u] == Recompiler::IR::DispatchExtentAddressMarker) {
+			marker_constant = spirv[0][offset + 2u];
+		} else if (op == spv::OpIEqual && count == 5u && marker_constant != 0u &&
+		           (spirv[0][offset + 3u] == marker_constant || spirv[0][offset + 4u] == marker_constant)) {
+			++marker_compares;
+		}
+		offset += count;
+	}
+	Check(marker_compares == 1u,
+	      std::string(Test) + ": expected 1 dispatch-extent marker compare, got " + std::to_string(marker_compares));
+	std::printf("%s: one module of %zu words ran %u, %u and %u threads (%u marker compare)\n", Test, spirv[0].size(),
+	            modes[0].extent, modes[1].extent, modes[2].extent, marker_compares);
 }
 
 constexpr uint32_t LerpLiteral = 0x01fe01feu;
@@ -2901,8 +2921,9 @@ void DirectImageBanks(const Gpu& gpu) {
 	                                          0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbf810000u};
 	alignas(256) static std::array<uint32_t, 4> natural_output {};
 	alignas(256) static std::array<uint32_t, 4> fallback_output {};
-	const auto texture = [](F format, uint32_t type = 9u) {
-		std::array<uint32_t, 8> words {0x100u, (static_cast<uint32_t>(format) << 20u) | (3u << 30u), 15u, 0xfacu | (type << 28u)};
+	const auto texture = [](F format, uint32_t type = 9u, uint32_t swizzle = Recompiler::IR::ShaderImageIdentitySwizzle) {
+		std::array<uint32_t, 8> words {0x100u, (static_cast<uint32_t>(format) << 20u) | (3u << 30u), 15u,
+		                               (swizzle & 0xfffu) | (type << 28u)};
 		return words;
 	};
 	const auto user_data = [&](F format, std::array<uint32_t, 4>& output, uint32_t type = 9u) {
@@ -3024,48 +3045,92 @@ void DirectImageBanks(const Gpu& gpu) {
 	}
 	constexpr std::array<uint32_t, 10> store {0x7e000280u, 0x7e020280u, 0x7e0402ffu, 0x40490fdbu, 0x7e060280u,
 	                                          0x7e080280u, 0x7e0a02f2u, 0xf0201f08u, 0x00000200u, 0xbf810000u};
-	const auto storage_data = [&](F format) {
+	const auto storage_data = [&](F format, uint32_t swizzle = Recompiler::IR::ShaderImageIdentitySwizzle) {
 		std::array<uint32_t, UserDataDwords> words {};
-		const auto image = texture(format);
+		const auto image = texture(format, 9u, swizzle);
 		std::copy(image.begin(), image.end(), words.begin());
 		return words;
 	};
+	constexpr uint32_t SwapAlphaToRedSwizzle = 7u | (5u << 3u) | (6u << 6u) | (4u << 9u);
+	bool               checked_storage_spirv = false;
 	for (const auto first_format: {F::k32Float, F::k32UInt}) {
 		const auto first_storage = storage_data(first_format);
-		for (const auto& [format, arm]: std::array<std::pair<F, uint32_t>, 2> {{{F::k32Float, 0u}, {F::k32UInt, 1u}}}) {
-			const auto name = std::string("direct storage image bank, format ") + std::to_string(static_cast<uint32_t>(format)) +
-			                  " on a fallback built from " + std::to_string(static_cast<uint32_t>(first_format));
-			std::vector<std::pair<uint32_t, uint32_t>> natural_texels;
-			std::vector<std::pair<uint32_t, uint32_t>> fallback_texels;
-			Dispatch natural;
-			natural.name           = name.c_str();
-			natural.code           = store;
-			natural.threads        = WaveSize;
-			natural.class_textures = true;
-			natural.user_data      = storage_data(format);
-			natural.storage_texels = &natural_texels;
-			Require(Run(gpu, natural), name + ": the natural variant did not run");
-			uint32_t bank     = UINT32_MAX;
-			auto     fallback = natural;
-			fallback.fallback_from  = &first_storage;
-			fallback.bank           = &bank;
-			fallback.storage_texels = &fallback_texels;
-			Require(Run(gpu, fallback), name + ": the fallback variant did not run");
-			const auto word = arm | (Recompiler::IR::ShaderImageIdentitySwizzle << Recompiler::IR::ImageBankSwizzleShift);
-			Check(bank == word, name + ": the dispatch takes bank word " + std::to_string(word) + ", not " + std::to_string(bank));
-			Check(natural_texels.size() == 1u && fallback_texels.size() == 2u, name + ": one storage image per class");
-			if (natural_texels.size() != 1u) continue;
-			uint32_t written = 0;
-			for (const auto& [kind, texel]: fallback_texels) {
-				if (kind == natural_texels.front().first) {
-					Check(texel == natural_texels.front().second && texel == 0x40490fdbu,
-					      name + ": natural " + Hex(natural_texels.front().second) + " fallback " + Hex(texel));
-					++written;
+		for (const auto& [swizzle, expected_texel]:
+		     std::array<std::pair<uint32_t, uint32_t>, 2> {{{Recompiler::IR::ShaderImageIdentitySwizzle, 0x40490fdbu},
+		                                                    {SwapAlphaToRedSwizzle, 0x3f800000u}}}) {
+			for (const auto& [format, arm]: std::array<std::pair<F, uint32_t>, 2> {{{F::k32Float, 0u}, {F::k32UInt, 1u}}}) {
+				const auto name = std::string("direct storage image bank, format ") +
+				                  std::to_string(static_cast<uint32_t>(format)) + " swizzle " + Hex(swizzle) +
+				                  " on a fallback built from " + std::to_string(static_cast<uint32_t>(first_format));
+				std::vector<std::pair<uint32_t, uint32_t>> natural_texels;
+				std::vector<std::pair<uint32_t, uint32_t>> fallback_texels;
+				std::vector<uint32_t>                      fallback_spirv;
+				Dispatch natural;
+				natural.name           = name.c_str();
+				natural.code           = store;
+				natural.threads        = WaveSize;
+				natural.class_textures = true;
+				natural.user_data      = storage_data(format, swizzle);
+				natural.storage_texels = &natural_texels;
+				Require(Run(gpu, natural), name + ": the natural variant did not run");
+				uint32_t bank     = UINT32_MAX;
+				auto     fallback = natural;
+				if (swizzle == Recompiler::IR::ShaderImageIdentitySwizzle) {
+					fallback.fallback_from = &first_storage;
 				} else {
-					Check(texel == 0u, name + ": the arm of the other class was written: " + Hex(texel));
+					fallback.compute_bank = true;
 				}
+				fallback.bank           = &bank;
+				fallback.storage_texels = &fallback_texels;
+				fallback.spirv          = &fallback_spirv;
+				Require(Run(gpu, fallback), name + ": the fallback variant did not run");
+				if (!checked_storage_spirv) {
+					checked_storage_spirv = true;
+					constexpr uint32_t IdentityShifted =
+					    Recompiler::IR::ShaderImageIdentitySwizzle << Recompiler::IR::ImageBankSwizzleShift;
+					uint32_t identity_const_id = 0u;
+					uint32_t identity_compares = 0u;
+					uint32_t bitfield_extracts = 0u;
+					for (size_t offset = 5u; offset < fallback_spirv.size();) {
+						const uint32_t word  = fallback_spirv[offset];
+						const auto     op    = static_cast<spv::Op>(word & 0xffffu);
+						const uint32_t count = word >> 16u;
+						Require(count > 0u && offset + count <= fallback_spirv.size(),
+						        name + ": malformed SPIR-V word stream");
+						if (op == spv::OpConstant && count == 4u && fallback_spirv[offset + 3u] == IdentityShifted) {
+							identity_const_id = fallback_spirv[offset + 2u];
+						} else if (op == spv::OpIEqual && count == 5u && identity_const_id != 0u &&
+						           (fallback_spirv[offset + 3u] == identity_const_id ||
+						            fallback_spirv[offset + 4u] == identity_const_id)) {
+							++identity_compares;
+						} else if (op == spv::OpBitFieldUExtract) {
+							++bitfield_extracts;
+						}
+						offset += count;
+					}
+					Check(identity_compares == 2u,
+					      name + ": expected 2 identity-swizzle fast-path checks, got " +
+					          std::to_string(identity_compares));
+					Check(bitfield_extracts <= 8u,
+					      name + ": expected hoisted banked swizzle extracts (<= 8), got " +
+					          std::to_string(bitfield_extracts));
+				}
+				const auto word = arm | (swizzle << Recompiler::IR::ImageBankSwizzleShift);
+				Check(bank == word, name + ": the dispatch takes bank word " + std::to_string(word) + ", not " + std::to_string(bank));
+				Check(natural_texels.size() == 1u && fallback_texels.size() == 2u, name + ": one storage image per class");
+				if (natural_texels.size() != 1u) continue;
+				uint32_t written = 0;
+				for (const auto& [kind, texel]: fallback_texels) {
+					if (kind == natural_texels.front().first) {
+						Check(texel == natural_texels.front().second && texel == expected_texel,
+						      name + ": natural " + Hex(natural_texels.front().second) + " fallback " + Hex(texel));
+						++written;
+					} else {
+						Check(texel == 0u, name + ": the arm of the other class was written: " + Hex(texel));
+					}
+				}
+				Check(written == 1u, name + ": the fallback wrote the image of the dispatch's class");
 			}
-			Check(written == 1u, name + ": the fallback wrote the image of the dispatch's class");
 		}
 	}
 }

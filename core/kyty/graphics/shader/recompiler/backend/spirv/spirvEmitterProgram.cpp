@@ -959,7 +959,8 @@ void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structu
 	}
 }
 
-void EmitFunctionEntryValues(EmitterState& state) {
+void EmitFunctionEntryValues(EmitterState& state, bool preload_dispatch_extents = false) {
+	state.dispatch_thread_extents = {};
 	if (state.gds_variable != 0) {
 		state.gds_length = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), state.gds_length,
@@ -975,6 +976,9 @@ void EmitFunctionEntryValues(EmitterState& state) {
 		const auto index = EmitAddU32(state, group_x, EmitBinaryU32(state, spv::OpIMul, row, count_x));
 		state.lds_base_dwords = EmitBinaryU32(state, spv::OpIMul, index,
 		                                     ConstantU32(state, LdsDwordCount(state)));
+	}
+	if (preload_dispatch_extents) {
+		EmitDispatchThreadExtents(state);
 	}
 }
 
@@ -1001,7 +1005,7 @@ void EmitOutlinedFunction(ValueEmitContext& ctx, OutlinedRegion& region) {
 	if (parameter != 0u) state.builder.AddFunction(spv::OpFunctionParameter, region.input_type, parameter);
 	state.current_block = nullptr;
 	EmitLabel(state, state.builder.AllocateId());
-	EmitFunctionEntryValues(state);
+	EmitFunctionEntryValues(state, false);
 	EmitMemoryBindings(state);
 	std::vector<const IR::Block*> region_blocks;
 	for (const auto* block: program.blocks) {
@@ -2069,7 +2073,7 @@ void EmitProgram(EmitterState& state) {
 			    lane.relative_vgpr_variable, spv::StorageClassFunction);
 		}
 	}
-	EmitFunctionEntryValues(state);
+	EmitFunctionEntryValues(state, true);
 	StoreMirrorMetadata(state);
 	if (state.pixel_valid_mask_variable != 0) {
 		state.builder.AddFunction(spv::OpStore, state.pixel_valid_mask_variable,
