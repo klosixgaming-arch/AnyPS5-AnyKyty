@@ -711,6 +711,8 @@ private:
 	void CommitGpuWrite(Image& image);
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) KYTY_REQUIRES(m_lock);
+	bool ClearImageRect(CommandBuffer& command, ImageId id, vk::Format format, uint32_t level,
+	                    uint32_t layer, vk::Rect2D rect, const vk::ClearValue& clear) KYTY_REQUIRES(m_lock);
 	struct ClearLayers {
 		uint32_t first, count;
 		vk::ClearValue clear;
@@ -720,7 +722,8 @@ private:
 	                      bool preserve_clear_content = false) KYTY_REQUIRES(m_lock);
 	vk::Rect2D BeginColorRendering(Image& image, vk::Format format, uint32_t level,
 	                               uint32_t layer, uint32_t layers, const vk::ClearValue* clear,
-	                               const CommandRecorder& command, bool from_color_clear = false);
+	                               const CommandRecorder& command, bool from_color_clear = false,
+	                               std::optional<vk::Rect2D> render_area = std::nullopt);
 	void RefreshCopySource(ImageId id) KYTY_REQUIRES(m_lock);
 	void MaterializeHtileClear(ImageId id, uint32_t first = 0, uint32_t count = UINT32_MAX)
 	    KYTY_REQUIRES(m_lock);

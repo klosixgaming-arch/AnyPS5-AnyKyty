@@ -646,15 +646,52 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 		}
 
 		const std::array<uint32_t, 4> sub_color {0x00000000u, 0x00000000u, 0x3f800000u, 0x3f800000u};
+		const auto work_before_offset_sub = CommandRecorder::RecordedWorkOps();
 		dispatch_clear(processor, unorm_desc, sub_color, 4u, 4u, 8u, 8u, 1u, 1u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_offset_sub,
+		        "offset sub-rect 2D color clear fell back to compute dispatch");
 		renderer.GetTextureCache().ProcessDownloadImages();
 		Complete(scheduler);
 		Require(Libs::LibKernel::Memory::TryReadBacking(img_unorm, unorm_obs.data(), sizeof(unorm_obs)),
-		        "could not read back sub-rect fallback 2D clear image");
-		Require((unorm_obs[0] & 0xffu) == 0xffu && ((unorm_obs[0] >> 16u) & 0xffu) == 0u,
-		        "sub-rect fallback clear modified outside border");
-		Require(unorm_obs[4u * Width + 4u] == 0xffff0000u,
-		        "sub-rect fallback clear did not update interior pixel");
+		        "could not read back offset sub-rect 2D clear image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const uint32_t p      = unorm_obs[y * Width + x];
+				const bool     inside = x >= 4u && x < 12u && y >= 4u && y < 12u;
+				if (inside) {
+					Require(p == 0xffff0000u, "offset sub-rect clear produced wrong interior texel");
+				} else {
+					const uint32_t g = (p >> 8u) & 0xffu;
+					Require((p & 0xffu) == 0xffu && (g == 0x7fu || g == 0x80u) &&
+					            ((p >> 16u) & 0xffu) == 0u && ((p >> 24u) & 0xffu) == 0xffu,
+					        "offset sub-rect clear modified exterior texel");
+				}
+			}
+		}
+
+		const std::array<uint32_t, 4> sub_color2 {0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u};
+		const auto work_before_unaligned_sub = CommandRecorder::RecordedWorkOps();
+		dispatch_clear(processor, unorm_desc, sub_color2, 0u, 0u, 26u, Height, 4u, Height / 8u,
+		               DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_unaligned_sub,
+		        "unaligned sub-rect 2D color clear fell back to compute dispatch");
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_unorm, unorm_obs.data(), sizeof(unorm_obs)),
+		        "could not read back unaligned sub-rect 2D clear image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const uint32_t p = unorm_obs[y * Width + x];
+				if (x < 26u) {
+					Require(p == 0xff00ff00u, "unaligned sub-rect clear produced wrong interior texel");
+				} else {
+					const uint32_t g = (p >> 8u) & 0xffu;
+					Require((p & 0xffu) == 0xffu && (g == 0x7fu || g == 0x80u) &&
+					            ((p >> 16u) & 0xffu) == 0u && ((p >> 24u) & 0xffu) == 0xffu,
+					        "unaligned sub-rect clear modified exterior texel");
+				}
+			}
+		}
 	}
 	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap 2D-color-clear memory");
 }
