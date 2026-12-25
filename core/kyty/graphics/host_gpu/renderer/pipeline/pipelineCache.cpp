@@ -4185,6 +4185,25 @@ public:
 			view = {.slots = idx, .slot_count = DeferredImageHeap::Slots, .kinds = stored};
 			return true;
 		}
+		if (!request.fixed_kinds.empty()) {
+			auto& stored = m_kind_storage.emplace_back();
+			stored.reserve(request.fixed_kinds.size());
+			for (const auto kind_key: request.fixed_kinds) {
+				const auto res = ShaderRecompiler::IR::ImageHeapResource(*request.root, kind_key);
+				stored.push_back(SynthesizeExactHeapDescriptor(
+				    res.dimension, res.cube, res.numeric_class, res.skip_degamma));
+			}
+			const auto idx = m_requests.size();
+			auto& entry    = m_requests.emplace_back();
+			entry.kind     = DeferredHeapRequest::Kind::Table;
+			entry.root     = *request.root;
+			entry.SetFixedKinds(request.fixed_kinds);
+			entry.table             = request;
+			entry.table.root        = nullptr;
+			entry.table.fixed_kinds = {};
+			view                    = {.slots = idx, .slot_count = DeferredImageHeap::Slots, .kinds = stored};
+			return true;
+		}
 		if (request.root < m_plan_images.data() || request.root >= m_plan_images.data() + m_plan_images.size()) {
 			m_refused = true;
 			return false;
@@ -4195,25 +4214,34 @@ public:
 			m_refused = true;
 			return false;
 		}
-		std::vector<uint32_t> fixed_kinds;
+		std::vector<uint32_t> expected_kinds;
 		std::vector<ShaderRecompiler::IR::DescriptorValue> kinds;
 		for (size_t c = 0; c < m_exact_specs.size(); ++c) {
 			if (c == res_idx || m_exact_specs[c].indirect_root != res_idx) continue;
 			const auto& spec = m_exact_specs[c];
-			fixed_kinds.push_back(1u + static_cast<uint32_t>(spec.numeric_class) * 2u + (spec.cube ? 1u : 0u));
+			if (!spec.heap || spec.dimension != request.root->dimension) {
+				m_refused = true;
+				return false;
+			}
+			const auto kind_key = 1u + static_cast<uint32_t>(spec.numeric_class) * 2u + (spec.cube ? 1u : 0u);
+			if (std::ranges::find(expected_kinds, kind_key) != expected_kinds.end()) {
+				m_refused = true;
+				return false;
+			}
+			expected_kinds.push_back(kind_key);
 			kinds.push_back(SynthesizeExactHeapDescriptor(
 			    spec.dimension, spec.cube, spec.numeric_class, spec.skip_degamma));
 		}
-		if (fixed_kinds.empty()) {
+		if (expected_kinds.empty()) {
 			m_refused = true;
 			return false;
 		}
 		auto& stored = m_kind_storage.emplace_back(std::move(kinds));
 		const auto idx = m_requests.size();
 		auto& entry    = m_requests.emplace_back();
-		entry.kind     = DeferredHeapRequest::Kind::Table;
+		entry.kind     = DeferredHeapRequest::Kind::ExactTable;
 		entry.root     = *request.root;
-		entry.SetFixedKinds(fixed_kinds);
+		entry.SetFixedKinds(expected_kinds);
 		entry.table             = request;
 		entry.table.root        = nullptr;
 		entry.table.fixed_kinds = {};
@@ -4278,6 +4306,21 @@ bool ProgramResolution::AcquireDeferredHeap(ShaderRecompiler::IR::ImageHeapSourc
 				                             .values      = request.Values(),
 				                             .fixed_kinds = request.FixedKinds()},
 				                            view);
+			} else if (request.kind == DeferredHeapRequest::Kind::ExactTable) {
+				auto table          = request.table;
+				table.root          = &request.root;
+				table.fixed_kinds   = {};
+				const auto expected = request.FixedKinds();
+				if (heap.Acquire(table, view) && view.kinds.size() == expected.size()) {
+					acquired = true;
+					for (size_t i = 0; i < expected.size(); ++i) {
+						auto probe = view.kinds[i];
+						if (ShaderRecompiler::IR::ImageHeapKind(request.root, probe) != expected[i]) {
+							acquired = false;
+							break;
+						}
+					}
+				}
 			} else {
 				auto table        = request.table;
 				table.root        = &request.root;
