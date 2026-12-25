@@ -5,6 +5,7 @@
 #include <io/BufferUtils.hpp>
 #include <io/NativePath.hpp>
 #include <algorithm>
+#include <map>
 
 namespace Elfpatcher {
 
@@ -83,23 +84,39 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteMacOs(const Relinker::GuestIma
     apply(guest.Dynamic.RelaData);
     apply(guest.Dynamic.RelaPltData);
 
+    std::map<std::string, std::uint64_t> emittedExports;
+    std::map<std::string, std::uint64_t> emittedTlsExports;
     for (std::size_t index = 1; index < guest.Symbols.size(); ++index) {
         const auto& symbol = guest.Symbols[index];
         if (symbol.Section == 0 || symbol.Section == Relinker::AbsoluteSection || (symbol.Info >> 4) == 0 || symbol.Visibility == 1 || symbol.Visibility == 2) continue;
         const auto name = "_" + DynamicName(guest, index);
         const auto flags = (symbol.Info >> 4) == 2 ? ExportWeakDefinition : std::uint64_t{0};
         if ((symbol.Info & 15) == 6) {
+            const auto [it, inserted] = emittedTlsExports.emplace(name, symbol.Value);
+            if (!inserted && it->second == symbol.Value) continue;
             input.TlsExports.push_back({name, symbol.Value, flags});
             continue;
         }
-        input.Exports.push_back({name, image.GetRva(symbol.Value, guest.FunctionSymbolRoots && (symbol.Info & 15) == 2 ? 1 : std::max<std::uint64_t>(symbol.Size, 1)), flags});
+        const auto rva = image.GetRva(symbol.Value, guest.FunctionSymbolRoots && (symbol.Info & 15) == 2 ? 1 : std::max<std::uint64_t>(symbol.Size, 1));
+        const auto [it, inserted] = emittedExports.emplace(name, rva);
+        if (!inserted && it->second == rva) continue;
+        input.Exports.push_back({name, rva, flags});
     }
 
     for (const auto& [index, alias] : guest.BindingAliases) {
         const auto& symbol = guest.Symbols.at(index);
+        const auto name = "_" + alias;
         const auto flags = (symbol.Info >> 4) == 2 ? ExportWeakDefinition : std::uint64_t{0};
-        if ((symbol.Info & 15) == 6) input.TlsExports.push_back({"_" + alias, symbol.Value, flags});
-        else input.Exports.push_back({"_" + alias, image.GetRva(symbol.Value, guest.FunctionSymbolRoots && (symbol.Info & 15) == 2 ? 1 : std::max<std::uint64_t>(symbol.Size, 1)), flags});
+        if ((symbol.Info & 15) == 6) {
+            const auto [it, inserted] = emittedTlsExports.emplace(name, symbol.Value);
+            if (!inserted && it->second == symbol.Value) continue;
+            input.TlsExports.push_back({name, symbol.Value, flags});
+        } else {
+            const auto rva = image.GetRva(symbol.Value, guest.FunctionSymbolRoots && (symbol.Info & 15) == 2 ? 1 : std::max<std::uint64_t>(symbol.Size, 1));
+            const auto [it, inserted] = emittedExports.emplace(name, rva);
+            if (!inserted && it->second == rva) continue;
+            input.Exports.push_back({name, rva, flags});
+        }
     }
 
     for (const auto& dependency : dependencies) input.Dylibs.push_back(MachODependency(dependency, "@loader_path"));
