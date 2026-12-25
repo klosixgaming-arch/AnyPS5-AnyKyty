@@ -105,6 +105,7 @@ struct TableRoleSide {
 struct RenderExecutor::TableVariant {
 	uint64_t                       state          = 0;
 	const PipelineCache::Pipeline* pipeline       = nullptr;
+	TablePair*                     owner          = nullptr;
 	bool                           refused        = false;
 	uint32_t                       colors         = 0;
 	bool                           has_depth      = false;
@@ -260,6 +261,7 @@ struct RenderExecutor::TablePair {
 	const std::byte*                packed_at    = nullptr;
 	uint32_t                        packed_bytes = 0;
 	std::vector<TableVariant>                                   variants;
+	std::vector<std::unique_ptr<TablePair>>                     static_siblings;
 	uint32_t                                                    variant_hint = 0;
 	uint64_t                                                    store_frame = 0, store_state = 0;
 	uint64_t                                                    draw_auto_first_frame = UINT64_MAX;
@@ -404,9 +406,17 @@ void RenderExecutor::TableReset(TablePair& pair) {
 	auto& table = *m_table_xpr;
 	EXIT_IF(Role() != 0);
 	++table.memo_epoch;
+	if (table.gathered == &pair) table.gathered = nullptr;
 	for (auto& [words, set]: pair.sets) {
 		NativeXprRetireSet(set->pool, set->set);
 		NativeXprRetireSet(set->fragment_pool, set->fragment_set);
+	}
+	for (auto& sibling: pair.static_siblings) {
+		if (table.gathered == sibling.get()) table.gathered = nullptr;
+		for (auto& [words, set]: sibling->sets) {
+			NativeXprRetireSet(set->pool, set->set);
+			NativeXprRetireSet(set->fragment_pool, set->fragment_set);
+		}
 	}
 	if (table.store == &pair) table.store = nullptr;
 	if (table.last_pair == &pair) table.last_pair = nullptr;
@@ -425,12 +435,17 @@ void RenderExecutor::TableForgetStates() {
 	table->last_state = nullptr;
 	table->last_set   = nullptr;
 	++table->epoch;
-	for (auto& [key, pair]: table->pairs)
-		for (auto& [words, set]: pair.sets)
+	const auto clear_sets = [](TablePair& held) {
+		for (auto& [words, set]: held.sets)
 			if (set->transit_state != nullptr) {
-				set->transit_state   = nullptr;
-				set->transit_epoch   = UINT64_MAX;
+				set->transit_state = nullptr;
+				set->transit_epoch = UINT64_MAX;
 			}
+	};
+	for (auto& [key, pair]: table->pairs) {
+		clear_sets(pair);
+		for (auto& sibling: pair.static_siblings) clear_sets(*sibling);
+	}
 }
 
 void RenderExecutor::TableSweepPairs() {
@@ -454,6 +469,12 @@ void RenderExecutor::TableSweepPairs() {
 		for (auto& [words, set]: pair.sets) {
 			NativeXprRetireSet(set->pool, set->set);
 			NativeXprRetireSet(set->fragment_pool, set->fragment_set);
+		}
+		for (auto& sibling: pair.static_siblings) {
+			for (auto& [words, set]: sibling->sets) {
+				NativeXprRetireSet(set->pool, set->set);
+				NativeXprRetireSet(set->fragment_pool, set->fragment_set);
+			}
 		}
 		return true;
 	});
@@ -550,9 +571,18 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	if (pair.vs != vs_address || pair.ps != ps_address || pair.start_instance != TableStartInstance(vs))
 		return Spec::Refuse("table: pair key"), TableResult::Native;
 	if (const auto generation = ShaderMapGeneration(); generation != pair.Generation(Role())) {
-		if (pair.programs[0] != nullptr &&
-		    (ShaderHashAt(vs_address) != pair.programs[0]->shader_hash ||
-		     (pair.programs[1] != nullptr && ShaderHashAt(ps_address) != pair.programs[1]->shader_hash))) {
+		bool changed = pair.programs[0] != nullptr &&
+		               (ShaderHashAt(vs_address) != pair.programs[0]->shader_hash ||
+		                (pair.programs[1] != nullptr && ShaderHashAt(ps_address) != pair.programs[1]->shader_hash));
+		if (!changed) {
+			for (const auto& sibling: pair.static_siblings) {
+				if (sibling->programs[1] != nullptr && ShaderHashAt(ps_address) != sibling->programs[1]->shader_hash) {
+					changed = true;
+					break;
+				}
+			}
+		}
+		if (changed) {
 			if (Role() != 0) return Spec::Refuse("table: shaders changed"), TableResult::Native;
 			const auto write = CatalogWrite();
 			pair.portable    = {};
@@ -566,6 +596,37 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		const auto write = CatalogWrite();
 		Spec::Refuse("reset: respecialize");
 		TableReset(pair);
+	} else {
+		for (auto& sibling: pair.static_siblings) {
+			if (!sibling->respecialize) continue;
+			if (Role() != 0) return Spec::Refuse("table: shaders changed"), TableResult::Native;
+			const auto write = CatalogWrite();
+			Spec::Refuse("reset: respecialize");
+			++table.memo_epoch;
+			++table.epoch;
+			if (table.last_pair == &pair) table.last_pair = nullptr;
+			table.last_set = nullptr;
+			if (table.gathered == sibling.get()) table.gathered = nullptr;
+			for (auto& [words, set]: sibling->sets) {
+				NativeXprRetireSet(set->pool, set->set);
+				NativeXprRetireSet(set->fragment_pool, set->fragment_set);
+			}
+			for (auto& v: pair.variants) {
+				if (v.owner == sibling.get()) {
+					v.pipeline = nullptr;
+					v.refused  = false;
+				}
+			}
+			*sibling = {.vs             = sibling->vs,
+			            .ps             = sibling->ps,
+			            .start_instance = sibling->start_instance,
+			            .static_key     = sibling->static_key,
+			            .has_pixel      = sibling->has_pixel,
+			            .generation     = sibling->generation,
+			            .roles          = std::move(sibling->roles),
+			            .portable       = sibling->portable};
+			sibling->ClearSets();
+		}
 	}
 	if (pair.refused) {
 		m_table_try_refused     = true;
@@ -645,7 +706,8 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 			    !memo_variant.refused) {
 				const auto& memo_state = *entry.state;
 				pair.variant_hint      = entry.variant;
-				TablePrefetchArrays(pair, pair.LastSet(Role()));
+				auto& active = memo_variant.owner != nullptr ? *memo_variant.owner : pair;
+				TablePrefetchArrays(active, active.LastSet(Role()));
 				if (!NativeXprTargetsCurrent(memo_state))
 					return LiveCounters::Add(LiveCounters::TableStoreTargets), request_store();
 				LiveCounters::Add(LiveCounters::TableMemoHits);
@@ -677,7 +739,8 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		cache.last_state     = state_it->second.get();
 	}
 	const auto& draw_state = *cache.last_state;
-	TablePrefetchArrays(pair, pair.LastSet(Role()));
+	auto& active = variant->owner != nullptr ? *variant->owner : pair;
+	TablePrefetchArrays(active, active.LastSet(Role()));
 	if (!NativeXprTargetsCurrent(draw_state)) return LiveCounters::Add(LiveCounters::TableStoreTargets), request_store();
 	const auto result = TableDraw(buffer, pair, *variant, draw_state, commands, index_base, index_bytes, index_type, direct);
 	if (memo && result == TableResult::Drawn)
@@ -1398,7 +1461,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 	if (Role() == 0 && frame >= table.collected + 60) {
 		const auto write = CatalogWrite();
 		table.collected  = frame;
-		for (auto& [key, held]: table.pairs)
+		const auto sweep_sets = [&](TablePair& held) {
 			std::erase_if(held.sets, [&](auto& item) {
 				if (item.second->used_frame.load(std::memory_order_relaxed) + 60 >= frame) return false;
 				held.ClearSets();
@@ -1408,6 +1471,11 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 				NativeXprRetireSet(item.second->fragment_pool, item.second->fragment_set);
 				return true;
 			});
+		};
+		for (auto& [key, held]: table.pairs) {
+			sweep_sets(held);
+			for (auto& sibling: held.static_siblings) sweep_sets(*sibling);
+		}
 	}
 	return set;
 }
@@ -2021,7 +2089,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	auto&       cache  = *m_native_xpr;
 	const auto& sh     = buffer.GetShaders();
-	const auto  stages = pair.programs[1] != nullptr ? 2u : 1u;
+	auto&       active = variant.owner != nullptr ? *variant.owner : pair;
+	const auto  stages = active.programs[1] != nullptr ? 2u : 1u;
 	const std::array<std::span<const uint32_t>, 2> user_data {
 	    std::span<const uint32_t>(sh.GetVs().gs_user_sgpr.value,
 	                              std::min<uint32_t>(sh.GetVs().gs_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)),
@@ -2034,25 +2103,25 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	std::optional<LiveCensus::Scope> phase;
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 1);
-	const auto* scout = Scout::Running() && spec_state == nullptr
-	                        ? TableScoutTicket(pair, user_data, stages, m_context, static_cast<const Scout::Ticket*>(m_table_ticket))
+	const auto* scout = Scout::Running() && spec_state == nullptr && active.scout_version != 0
+	                        ? TableScoutTicket(active, user_data, stages, m_context, static_cast<const Scout::Ticket*>(m_table_ticket))
 	                        : nullptr;
-	if (spec_state != nullptr && std::ranges::any_of(pair.programs, [](const auto* program) {
+	if (spec_state != nullptr && std::ranges::any_of(active.programs, [](const auto* program) {
 		    return program != nullptr && !program->info.indexed_buffer_reads.empty();
 	    })) {
 		return Spec::Refuse("table: indexed buffer reads"), TableResult::Native;
 	}
 	if (scout != nullptr) {
-		TableScoutApply(table, pair, *scout, stages);
+		TableScoutApply(table, active, *scout, stages);
 	} else {
-		const bool evaluated = TableEvaluate(pair, user_data);
-		if (evaluated) TableGather(pair, user_data);
+		const bool evaluated = TableEvaluate(active, user_data);
+		if (evaluated) TableGather(active, user_data);
 		if (!evaluated)
 			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: evaluation"), TableResult::Native;
 	}
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 2);
-	auto* set = TableSet(buffer, pair, &variant, &draw_state);
+	auto* set = TableSet(buffer, active, &variant, &draw_state);
 	if (spec_state != nullptr && set != nullptr)
 		spec_state->NoteSet(reinterpret_cast<uint64_t>(static_cast<VkDescriptorSet>(set->set)));
 	if (set == nullptr) return LiveCounters::Add(LiveCounters::TableNoSet), Spec::Refuse("table: no set"), TableResult::Native;
@@ -2114,9 +2183,9 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	};
 	std::array<vk::DeviceAddress, 2> blocks {};
 	bool                             writes = false;
-	TablePrepareBda(pair, user_data);
+	TablePrepareBda(active, user_data);
 	const auto registration = buffer_cache.RegistrationEpoch();
-	if (!TableBlocks(pair, user_data, blocks, &writes))
+	if (!TableBlocks(active, user_data, blocks, &writes))
 		return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: blocks"), TableResult::Native;
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 9);
@@ -2308,7 +2377,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	auto draw_words = variant.draw_words;
 	if (direct == nullptr || direct->indirect) draw_words[ShaderDrawWords::Flags] |= ShaderDrawWords::Indirect;
 	for (uint32_t st = 0; st < stages; ++st) {
-		const auto& program  = *pair.programs[st];
+		const auto& program  = *active.programs[st];
 		const auto& bindings = program.bindings;
 		if (!bindings.UsesPushData()) continue;
 		push_dwords = std::max(push_dwords, bindings.push_data_start_dword + bindings.ShaderDataDwords());
@@ -2328,7 +2397,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, push_dwords * sizeof(uint32_t),
 		                        push_data.dwords.data());
 	if (GpuBreadcrumbs::PerOperation()) {
-		for (uint32_t st = 0; st < stages; ++st) GpuBreadcrumbs::NoteProgram(*pair.tables[st]);
+		for (uint32_t st = 0; st < stages; ++st) GpuBreadcrumbs::NoteProgram(*active.tables[st]);
 	}
 	if (!same_index) vk_buffer.bindIndexBuffer(indices.first->Handle(), indices.second, index_type);
 	if (direct != nullptr && !vertex_arguments) {
@@ -2603,7 +2672,21 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 	    key.data(), key.size() * sizeof(uint32_t),
 	    state.vertex_info[0].stage.module->info.shader_hash * 31u +
 	        (state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0u));
-	if (pair->programs[0] == nullptr) {
+	enum class CompileStatus { Ready, Pending, Refused };
+	const auto compile_programs = [&](TablePair& target, bool is_primary, bool published) -> CompileStatus {
+		const auto fail = [&](const char* reason, const char* cause) {
+			if (is_primary) {
+				refuse(reason, cause);
+			} else if (published) {
+				const auto write = CatalogWrite();
+				target.refused   = true;
+				target.refusal   = cause;
+			} else {
+				target.refused = true;
+				target.refusal = cause;
+			}
+			return CompileStatus::Refused;
+		};
 		ShaderVertexInputInfo vertex_scratch {};
 		ShaderPixelInputInfo  pixel_scratch {};
 		const auto vertex_params = PrepareProgram(sh.GetVs(), ctx, buffer.GetUserConfig(), vertex_scratch);
@@ -2624,13 +2707,13 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			              static_cast<unsigned long long>(state.vertex_info[0].stage.module->id),
 			              static_cast<const void*>(pixel_plan),
 			              static_cast<unsigned long long>(state.ps_active ? state.ps_input_info.stage.module->id : 0));
-			return refuse(why, "no resource plan");
+			return fail(why, "no resource plan");
 		}
 		const auto has_snapshot = [](const ShaderStageRuntime& stage) {
 			return stage.resources != nullptr && stage.module->specialization.buffers.size() == stage.resources->buffers.size();
 		};
 		if (!has_snapshot(state.vertex_info[0].stage) || (state.ps_active && !has_snapshot(state.ps_input_info.stage)))
-			return refuse("missing buffer descriptors", "no resource plan");
+			return fail("missing buffer descriptors", "no resource plan");
 		const auto portable = [&](const ShaderStageRuntime& stage, const ShaderRecompiler::IR::ResourcePlan& plan,
 		                          const ShaderParams& params, uint32_t mask) {
 			using namespace ShaderRecompiler::IR;
@@ -2664,9 +2747,9 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			}
 			return result;
 		};
-		const auto vertex_portable = portable(state.vertex_info[0].stage, *vertex_plan, vertex_params, pair->portable[0]);
+		const auto vertex_portable = portable(state.vertex_info[0].stage, *vertex_plan, vertex_params, target.portable[0]);
 		const auto pixel_portable  = state.ps_active
-		                                 ? portable(state.ps_input_info.stage, *pixel_plan, pixel_params, pair->portable[1])
+		                                 ? portable(state.ps_input_info.stage, *pixel_plan, pixel_params, target.portable[1])
 		                                 : ShaderRecompiler::IR::ResourceSpecialization {};
 		using ShaderRecompiler::IR::PushData;
 		auto pixel_cursor = PushData::GraphicsStageCursor(ShaderType::Pixel);
@@ -2681,13 +2764,13 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			const auto  text = std::string(vertex.status == Status::Refused ? "program refused (vertex): "
 			                                                                : "program refused (pixel): ") +
 			                  (why != nullptr ? *why : std::string("table mode cannot serve it"));
-			return refuse(text.c_str(), TableIntern(text));
+			return fail(text.c_str(), TableIntern(text));
 		}
 		if (vertex.status == Status::Pending || (state.ps_active && pixel.status == Status::Pending)) {
-			pair->pending = true;
-			pair->waiting = vertex.status == Status::Pending ? vertex.waiting : pixel.waiting;
+			target.pending = true;
+			pair->waiting  = vertex.status == Status::Pending ? vertex.waiting : pixel.waiting;
 			Spec::Refuse("store: programs pending");
-			return;
+			return CompileStatus::Pending;
 		}
 		const auto serves = [](const ShaderModule* module) {
 			return module != nullptr && module->info.table_mode && module->info.bindings.UsesPushData() &&
@@ -2700,29 +2783,85 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			                     : !module->info.bindings.UsesPushData() ? "program cannot draw: no push data"
 			                     : module->info.has_address_writes       ? "program cannot draw: writes by address"
 			                                                             : "program cannot draw: GDS";
-			return refuse("a program table mode cannot draw", cause);
+			return fail("a program table mode cannot draw", cause);
 		}
-		pair->pending     = false;
-		Spec::Refuse("store: programs set");
-		pair->tables      = {vertex.module, state.ps_active ? pixel.module : nullptr};
-		pair->programs    = {&vertex.module->info, state.ps_active ? &pixel.module->info : nullptr};
-		pair->plans       = {vertex_plan, pixel_plan};
-		pair->static_key  = static_key;
-		pair->has_pixel   = state.ps_active;
-		pair->code_hashes = {ShaderHashAt(pair->vs), state.ps_active ? ShaderHashAt(pair->ps) : 0};
-		TableRuns(*pair);
-		TableScoutPublish(*pair);
-	}
+		const auto commit = [&] {
+			target.pending     = false;
+			Spec::Refuse("store: programs set");
+			target.tables      = {vertex.module, state.ps_active ? pixel.module : nullptr};
+			target.programs    = {&vertex.module->info, state.ps_active ? &pixel.module->info : nullptr};
+			target.plans       = {vertex_plan, pixel_plan};
+			target.static_key  = static_key;
+			target.has_pixel   = state.ps_active;
+			target.code_hashes = {ShaderHashAt(target.vs), state.ps_active ? ShaderHashAt(target.ps) : 0};
+			TableRuns(target);
+			if (is_primary) TableScoutPublish(target);
+		};
+		if (!is_primary && published) {
+			const auto write = CatalogWrite();
+			commit();
+		} else {
+			commit();
+		}
+		return CompileStatus::Ready;
+	};
+	if (pair->programs[0] == nullptr && compile_programs(*pair, true, true) != CompileStatus::Ready) return;
 	auto variant = std::ranges::find(pair->variants, table.store_state, &TableVariant::state);
 	if (variant == pair->variants.end()) variant = pair->variants.insert(variant, {.state = table.store_state});
+	TablePair* target = pair;
 	if (static_key != pair->static_key || state.ps_active != pair->has_pixel) {
-		variant->refused = true;
-		Spec::Refuse("store: variant refused (static key)");
-		return;
+		auto found = std::ranges::find_if(pair->static_siblings, [&](const auto& sibling) {
+			return sibling->static_key == static_key && sibling->has_pixel == state.ps_active;
+		});
+		if (found == pair->static_siblings.end()) {
+			if (pair->static_siblings.size() >= 16) {
+				variant->refused = true;
+				Spec::Refuse("store: variant refused (static key)");
+				return;
+			}
+			auto fresh            = std::make_unique<TablePair>();
+			fresh->vs             = pair->vs;
+			fresh->ps             = pair->ps;
+			fresh->start_instance = pair->start_instance;
+			fresh->static_key     = static_key;
+			fresh->has_pixel      = state.ps_active;
+			fresh->generation     = pair->generation;
+			const auto status     = compile_programs(*fresh, false, false);
+			if (status == CompileStatus::Pending) return;
+			{
+				const auto write = CatalogWrite();
+				pair->static_siblings.push_back(std::move(fresh));
+				target = pair->static_siblings.back().get();
+			}
+			if (status == CompileStatus::Refused) {
+				variant->refused = true;
+				Spec::Refuse("store: variant refused (static key)");
+				return;
+			}
+		} else {
+			target = found->get();
+			if (target->refused) {
+				variant->refused = true;
+				Spec::Refuse("store: variant refused (static key)");
+				return;
+			}
+			if (target->programs[0] == nullptr) {
+				const auto status = compile_programs(*target, false, true);
+				if (status == CompileStatus::Refused) {
+					variant->refused = true;
+					Spec::Refuse("store: variant refused (static key)");
+					return;
+				}
+				if (status == CompileStatus::Pending) return;
+			}
+		}
+		variant->owner = target;
+	} else {
+		variant->owner = nullptr;
 	}
 	DrawRenderState table_state = state;
-	table_state.vertex_info[0].stage = {.module = pair->tables[0], .resources = &g_table_no_resources};
-	if (state.ps_active) table_state.ps_input_info.stage = {.module = pair->tables[1], .resources = &g_table_no_resources};
+	table_state.vertex_info[0].stage = {.module = target->tables[0], .resources = &g_table_no_resources};
+	if (state.ps_active) table_state.ps_input_info.stage = {.module = target->tables[1], .resources = &g_table_no_resources};
 	const auto* pipeline = pipelines.GetGraphicsPipeline(buffer, table_state, *m_draw_targets, true, true);
 	if (pipeline != nullptr && (!pipeline->native_bindings || pipeline->uses_push_descriptors)) {
 		variant->refused = true;
