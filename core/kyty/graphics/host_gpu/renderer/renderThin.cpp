@@ -172,13 +172,53 @@ struct RenderExecutor::BoundDrawEntry {
 	std::array<vk::AccessFlags2, RENDER_COLOR_ATTACHMENTS_MAX + 1>    target_access {};
 };
 
+namespace {
+
+struct DrawClassifyEntry {
+	const ShaderModule* module          = nullptr;
+	uint32_t            flags           = 0;
+	uint32_t            user_data_size  = 0;
+	bool                needs_push_test = false;
+	Thin::RefusalMask   refusals        = 0;
+};
+
+constexpr uint64_t DrawShaderBloomHash(uint64_t es_addr, uint64_t ps_addr) noexcept {
+	const uint64_t h = (es_addr * 0x9e3779b97f4a7c15ull) ^ (ps_addr * 0xc2b2ae3d27d4eb4full);
+	return h ^ (h >> 32u);
+}
+
+uint64_t ResolvedDrawModuleBloomHash(const ShaderModule* vs, const ShaderModule* ps) noexcept {
+	const uint64_t h = (reinterpret_cast<uintptr_t>(vs) * 0x9e3779b97f4a7c15ull) ^
+	                   (reinterpret_cast<uintptr_t>(ps) * 0xc2b2ae3d27d4eb4full);
+	return h ^ (h >> 32u);
+}
+
+constexpr void BloomSet(std::array<uint64_t, 16>& bits, uint64_t h) noexcept {
+	const uint32_t b0 = static_cast<uint32_t>(h & 1023u);
+	const uint32_t b1 = static_cast<uint32_t>((h >> 10u) & 1023u);
+	bits[b0 >> 6u] |= uint64_t {1} << (b0 & 63u);
+	bits[b1 >> 6u] |= uint64_t {1} << (b1 & 63u);
+}
+
+constexpr bool BloomMayContain(const std::array<uint64_t, 16>& bits, uint64_t h) noexcept {
+	const uint32_t b0 = static_cast<uint32_t>(h & 1023u);
+	const uint32_t b1 = static_cast<uint32_t>((h >> 10u) & 1023u);
+	return ((bits[b0 >> 6u] >> (b0 & 63u)) & 1u) != 0u && ((bits[b1 >> 6u] >> (b1 & 63u)) & 1u) != 0u;
+}
+
+}
+
 struct RenderExecutor::ThinDispatches {
+	static constexpr size_t DrawClassifyEntries = 1024;
 	Thin::DispatchTable table;
 	std::unordered_map<Thin::BoundDispatchKey, BoundDispatchEntry, Thin::BoundDispatchKeyHash> bound_table;
 	std::unordered_map<Thin::ResolvedDispatchKey, BoundDispatchEntry, Thin::ResolvedDispatchKeyHash>
 	                                                                                             resolved_dispatch_table;
 	std::unordered_map<Thin::BoundDrawKey, BoundDrawEntry, Thin::BoundDrawKeyHash>               draw_table;
 	std::unordered_map<Thin::ResolvedDrawKey, BoundDrawEntry, Thin::ResolvedDrawKeyHash>         resolved_draw_table;
+	std::array<uint64_t, 16>                           draw_shader_bloom {};
+	std::array<uint64_t, 16>                           resolved_draw_module_bloom {};
+	std::array<DrawClassifyEntry, DrawClassifyEntries> draw_classify_cache {};
 	const Thin::BoundDispatchKey*    last_bound_key             = nullptr;
 	BoundDispatchEntry*              last_bound_entry           = nullptr;
 	const Thin::ResolvedDispatchKey* last_resolved_dispatch_key = nullptr;
@@ -248,6 +288,8 @@ void RenderExecutor::ReportThin() {
 void RenderExecutor::InvalidatePipelines(std::span<const vk::Pipeline> retired, bool invalidate_graphics_pointers) {
 	if (invalidate_graphics_pointers) {
 		m_prepared_graphics_pipeline = nullptr;
+		m_prepared_draw_template_key = 0;
+		m_prepared_draw_template     = nullptr;
 		if (m_draw_templates != nullptr) {
 			m_draw_templates->Clear();
 		}
@@ -294,6 +336,16 @@ void RenderExecutor::InvalidatePipelines(std::span<const vk::Pipeline> retired, 
 	std::erase_if(thin.resolved_dispatch_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
 	std::erase_if(thin.draw_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
 	std::erase_if(thin.resolved_draw_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
+	thin.draw_shader_bloom.fill(0);
+	for (const auto& [key, entry]: thin.draw_table) {
+		BloomSet(thin.draw_shader_bloom, DrawShaderBloomHash(key.es_data_addr, key.ps_data_addr));
+	}
+	thin.resolved_draw_module_bloom.fill(0);
+	for (const auto& [key, entry]: thin.resolved_draw_table) {
+		BloomSet(thin.resolved_draw_module_bloom,
+		         ResolvedDrawModuleBloomHash(entry.modules[0], entry.ps_active ? entry.modules[1] : nullptr));
+	}
+	thin.draw_classify_cache.fill({});
 	thin.ClearMru();
 }
 
@@ -303,6 +355,7 @@ void RenderExecutor::BindThinDrawForTest(vk::Pipeline pipeline, uint32_t* last_u
 	BoundDrawEntry     entry {};
 	entry.pipeline = pipeline;
 	entry.last_use = last_use;
+	BloomSet(thin.draw_shader_bloom, DrawShaderBloomHash(key.es_data_addr, key.ps_data_addr));
 	thin.draw_table.insert_or_assign(key, std::move(entry));
 }
 
@@ -375,14 +428,15 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 	    cs_regs.cs_user_sgpr.value, std::min<size_t>(cs_regs.cs_regs.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)};
 	if (entry->refusals != 0) {
 		if (!entry->bound_eligible) {
-			op->m_refusals = entry->refusals;
+			op->m_dispatch_bound_ineligible = true;
+			op->m_refusals                  = entry->refusals;
 			return false;
 		}
-		op->m_bound_key = Thin::MakeBoundDispatchKey(op->m_key, user_sgprs);
+		op->m_bound_key.emplace(Thin::MakeBoundDispatchKey(op->m_key, user_sgprs));
 		BoundDispatchEntry* entry_ptr = nullptr;
-		if (thin.last_bound_key != nullptr && *thin.last_bound_key == op->m_bound_key) {
+		if (thin.last_bound_key != nullptr && *thin.last_bound_key == *op->m_bound_key) {
 			entry_ptr = thin.last_bound_entry;
-		} else if (const auto found = thin.bound_table.find(op->m_bound_key); found != thin.bound_table.end()) {
+		} else if (const auto found = thin.bound_table.find(*op->m_bound_key); found != thin.bound_table.end()) {
 			thin.last_bound_key   = &found->first;
 			thin.last_bound_entry = &found->second;
 			entry_ptr             = &found->second;
@@ -725,9 +779,10 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
                                              const vk::DispatchIndirectCommand& indirect_args) {
 	auto& thin = OwnThin();
 	auto* op   = thin.current;
-	if (op == nullptr || m_dispatch_resource_key == 0 || m_resolved_reads == nullptr ||
-	    m_resolved_reads->MayHaveReadGpuWrites() || m_resolved_reads->ReadAroundGpuWrites() ||
-	    m_resolved_reads->HasDescriptorRefresh() || m_context.GetOcclusionQueries().Counting()) {
+	if (op == nullptr || op->m_dispatch_bound_ineligible || m_dispatch_resource_key == 0 ||
+	    m_resolved_reads == nullptr || m_resolved_reads->MayHaveReadGpuWrites() ||
+	    m_resolved_reads->ReadAroundGpuWrites() || m_resolved_reads->HasDescriptorRefresh() ||
+	    m_context.GetOcclusionQueries().Counting()) {
 		return false;
 	}
 	op->m_resolved_dispatch_key =
@@ -1702,18 +1757,25 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	     (indirect.count == 0 || ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy))) {
 		return false;
 	}
+	op->m_draw_offset_source = static_cast<uint8_t>(offset_source);
+	op->m_draw_restart       = primitive_restart_enable;
+	if (thin.draw_table.empty() ||
+	    !BloomMayContain(thin.draw_shader_bloom, DrawShaderBloomHash(vs.es_regs.data_addr, sh.GetPs().ps_regs.data_addr))) {
+		op->m_learning_bound_draw = true;
+		return false;
+	}
 	const auto ctx_key  = CachedContextKey(m_context_id, hw, thin.last_context_id, thin.last_context_key);
 	const auto ucfg_key = CachedUserConfigKey(m_user_config_id, ucfg, thin.last_user_config_id, thin.last_user_config_key);
-	op->m_draw_key      = Thin::MakeBoundDrawKey(sh, ShaderMapGeneration(), ctx_key, ucfg_key,
-	                                             static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed,
-	                                             index_source.guest_element_size, primitive_restart_enable,
-	                                             static_cast<uint32_t>(offset_source), indirect.address != 0,
-	                                             indirect.offsets);
+	op->m_draw_key.emplace(Thin::MakeBoundDrawKey(sh, ShaderMapGeneration(), ctx_key, ucfg_key,
+	                                              static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed,
+	                                              index_source.guest_element_size, primitive_restart_enable,
+	                                              static_cast<uint32_t>(offset_source), indirect.address != 0,
+	                                              indirect.offsets));
 	const auto      frame     = m_context.FrameNumber();
 	BoundDrawEntry* entry_ptr = nullptr;
-	if (thin.last_draw_key != nullptr && *thin.last_draw_key == op->m_draw_key) {
+	if (thin.last_draw_key != nullptr && *thin.last_draw_key == *op->m_draw_key) {
 		entry_ptr = thin.last_draw_entry;
-	} else if (const auto found = thin.draw_table.find(op->m_draw_key); found != thin.draw_table.end()) {
+	} else if (const auto found = thin.draw_table.find(*op->m_draw_key); found != thin.draw_table.end()) {
 		thin.last_draw_key   = &found->first;
 		thin.last_draw_entry = &found->second;
 		entry_ptr            = &found->second;
@@ -1889,19 +1951,28 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 	     (indirect.count == 0 || ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy))) {
 		return false;
 	}
+	op->m_draw_offset_source = static_cast<uint8_t>(offset_source);
+	op->m_draw_restart       = primitive_restart_enable;
+	const auto* vs_mod       = state.vertex_info[0].stage.module;
+	const auto* ps_mod       = state.ps_active ? state.ps_input_info.stage.module : nullptr;
+	if (thin.resolved_draw_table.empty() ||
+	    !BloomMayContain(thin.resolved_draw_module_bloom, ResolvedDrawModuleBloomHash(vs_mod, ps_mod))) {
+		op->m_learning_resolved_draw = true;
+		return false;
+	}
 	const auto ctx_key            = CachedContextKey(m_context_id, hw, thin.last_context_id, thin.last_context_key);
 	const auto ucfg_key           = CachedUserConfigKey(m_user_config_id, ucfg, thin.last_user_config_id,
 	                                                    thin.last_user_config_key);
 	const auto vertex_layout_hash = ComputeVertexLayoutHash(state.vertex_info[0]);
-	op->m_resolved_draw_key       = Thin::MakeResolvedDrawKey(
-        m_draw_resource_key, ctx_key, ucfg_key, vertex_layout_hash, static_cast<uint32_t>(ucfg.GetPrimType()),
-        draw.indexed, index_source.guest_element_size, primitive_restart_enable,
-        static_cast<uint32_t>(offset_source), state.ps_active, indirect.address != 0, indirect.offsets);
+	op->m_resolved_draw_key.emplace(Thin::MakeResolvedDrawKey(
+	    m_draw_resource_key, ctx_key, ucfg_key, vertex_layout_hash, static_cast<uint32_t>(ucfg.GetPrimType()),
+	    draw.indexed, index_source.guest_element_size, primitive_restart_enable,
+	    static_cast<uint32_t>(offset_source), state.ps_active, indirect.address != 0, indirect.offsets));
 	const auto      frame     = m_context.FrameNumber();
 	BoundDrawEntry* entry_ptr = nullptr;
-	if (thin.last_resolved_draw_key != nullptr && *thin.last_resolved_draw_key == op->m_resolved_draw_key) {
+	if (thin.last_resolved_draw_key != nullptr && *thin.last_resolved_draw_key == *op->m_resolved_draw_key) {
 		entry_ptr = thin.last_resolved_draw;
-	} else if (const auto found = thin.resolved_draw_table.find(op->m_resolved_draw_key);
+	} else if (const auto found = thin.resolved_draw_table.find(*op->m_resolved_draw_key);
 	           found != thin.resolved_draw_table.end()) {
 		thin.last_resolved_draw_key = &found->first;
 		thin.last_resolved_draw     = &found->second;
@@ -2289,28 +2360,55 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 		}
 	}
 
-	const bool store_resolved = learn_resolved && m_draw_resource_key != 0 &&
-	                            m_draw_resource_key == op->m_resolved_draw_key.resource_key;
+	if (learn_bound && !bound.uses_dma && !op->m_draw_key.has_value()) {
+		const auto& hw       = buffer.GetRegisters();
+		const auto& sh       = buffer.GetShaders();
+		const auto  ctx_key  = CachedContextKey(m_context_id, hw, thin.last_context_id, thin.last_context_key);
+		const auto  ucfg_key = CachedUserConfigKey(m_user_config_id, ucfg, thin.last_user_config_id, thin.last_user_config_key);
+		op->m_draw_key.emplace(Thin::MakeBoundDrawKey(
+		    sh, ShaderMapGeneration(), ctx_key, ucfg_key, static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed,
+		    index_source.guest_element_size, op->m_draw_restart, op->m_draw_offset_source, indirect.address != 0,
+		    indirect.offsets));
+	}
+	if (learn_resolved && m_draw_resource_key != 0 && !op->m_resolved_draw_key.has_value()) {
+		const auto& hw       = buffer.GetRegisters();
+		const auto  ctx_key  = CachedContextKey(m_context_id, hw, thin.last_context_id, thin.last_context_key);
+		const auto  ucfg_key = CachedUserConfigKey(m_user_config_id, ucfg, thin.last_user_config_id, thin.last_user_config_key);
+		const auto  vtx_hash = ComputeVertexLayoutHash(vs_info);
+		op->m_resolved_draw_key.emplace(Thin::MakeResolvedDrawKey(
+		    m_draw_resource_key, ctx_key, ucfg_key, vtx_hash, static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed,
+		    index_source.guest_element_size, op->m_draw_restart, op->m_draw_offset_source, state.ps_active,
+		    indirect.address != 0, indirect.offsets));
+	}
+	const bool store_resolved = learn_resolved && m_draw_resource_key != 0 && op->m_resolved_draw_key.has_value() &&
+	                            m_draw_resource_key == op->m_resolved_draw_key->resource_key;
+	const auto* const vs_mod = bound.modules[0];
+	const auto* const ps_mod = bound.ps_active ? bound.modules[1] : nullptr;
 	if (learn_bound && !bound.uses_dma) {
-		if (thin.draw_table.size() >= BoundDrawEntry::MaxEntries && !thin.draw_table.contains(op->m_draw_key)) {
+		if (thin.draw_table.size() >= BoundDrawEntry::MaxEntries && !thin.draw_table.contains(*op->m_draw_key)) {
 			thin.last_draw_key   = nullptr;
 			thin.last_draw_entry = nullptr;
 			thin.draw_table.clear();
+			thin.draw_shader_bloom.fill(0);
 		}
+		BloomSet(thin.draw_shader_bloom,
+		         DrawShaderBloomHash(op->m_draw_key->es_data_addr, op->m_draw_key->ps_data_addr));
 		if (store_resolved) {
-			thin.draw_table.insert_or_assign(op->m_draw_key, bound);
+			thin.draw_table.insert_or_assign(*op->m_draw_key, bound);
 		} else {
-			thin.draw_table.insert_or_assign(op->m_draw_key, std::move(bound));
+			thin.draw_table.insert_or_assign(*op->m_draw_key, std::move(bound));
 		}
 	}
 	if (store_resolved) {
 		if (thin.resolved_draw_table.size() >= BoundDrawEntry::MaxEntries &&
-		    !thin.resolved_draw_table.contains(op->m_resolved_draw_key)) {
+		    !thin.resolved_draw_table.contains(*op->m_resolved_draw_key)) {
 			thin.last_resolved_draw_key = nullptr;
 			thin.last_resolved_draw     = nullptr;
 			thin.resolved_draw_table.clear();
+			thin.resolved_draw_module_bloom.fill(0);
 		}
-		thin.resolved_draw_table.insert_or_assign(op->m_resolved_draw_key, std::move(bound));
+		BloomSet(thin.resolved_draw_module_bloom, ResolvedDrawModuleBloomHash(vs_mod, ps_mod));
+		thin.resolved_draw_table.insert_or_assign(*op->m_resolved_draw_key, std::move(bound));
 	}
 }
 
@@ -2333,26 +2431,69 @@ void RenderExecutor::NoteThinRefused(Thin::Refusal refusal, bool remember) {
 
 void RenderExecutor::ClassifyThinDraw(std::span<PreparedBindings* const> stages, const PipelineCache::Pipeline& pipeline,
                                       Thin::RefusalMask draw_refusals) {
-	auto* op = OwnThin().current;
+	auto& thin = OwnThin();
+	auto* op   = thin.current;
 	if (op == nullptr) {
 		return;
 	}
 	const uint32_t    no_threads[3] {};
 	Thin::RefusalMask refusals = draw_refusals;
 	for (const auto* prepared: stages) {
-		const auto& runtime  = *prepared->runtime;
-		const auto& program  = runtime.module->info;
-		auto        facts    = Thin::DescribeProgram(program, *runtime.resources, runtime.module->specialization);
-		facts.gpu_flat_loads =
-		    facts.gpu_flat_loads ||
-		    (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0 &&
-		     !prepared->flattened_srt_known);
+		const auto&    runtime        = *prepared->runtime;
+		const auto&    program        = runtime.module->info;
+		const auto&    snapshot       = *runtime.resources;
+		const bool     gpu_flat       = !snapshot.gpu_flat_loads.empty() ||
+		                                (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0 &&
+		                                 !prepared->flattened_srt_known);
+		const bool     lds            = prepared->shared_memory.buffer != nullptr;
+		const bool     indirect       = op->m_kind == Thin::OperationKind::IndirectDraw;
+		const uint32_t user_data_size = static_cast<uint32_t>(snapshot.user_data.size());
+		const uint32_t flags          = (pipeline.pipeline != nullptr ? 1u : 0u) |
+		                                (pipeline.uses_image_heap ? 2u : 0u) |
+		                                (gpu_flat ? 4u : 0u) |
+		                                (lds ? 8u : 0u) |
+		                                (indirect ? 16u : 0u) |
+		                                (!snapshot.buffers.empty() ? 32u : 0u) |
+		                                (!snapshot.samplers.empty() ? 64u : 0u) |
+		                                (!snapshot.flattened_srt.empty() ? 128u : 0u) |
+		                                (!snapshot.specialization_reads.empty() ? 256u : 0u) |
+		                                (!snapshot.image_tables.empty() ? 512u : 0u) |
+		                                (snapshot.uniform_fill.kind != ShaderRecompiler::IR::UniformFillKind::None ? 1024u : 0u);
+		const size_t slot = ((reinterpret_cast<uintptr_t>(runtime.module) * 0x9e3779b97f4a7c15ull) ^
+		                     (uint64_t {flags} * 0xc2b2ae3d27d4eb4full) ^
+		                     (uint64_t {user_data_size} * 0x165667b19e3779f9ull)) >>
+		                    54u;
+		auto& cached = thin.draw_classify_cache[slot];
+		if (cached.module == runtime.module && cached.flags == flags && cached.user_data_size == user_data_size) {
+			if (cached.needs_push_test) {
+				Thin::PushPlan plan;
+				if (!ThinPushLayout(program, snapshot.user_data, no_threads, prepared->shader_data, 0u, plan)) {
+					refusals |= Thin::Bit(Thin::Refusal::PushLayout);
+				}
+			}
+			refusals |= cached.refusals;
+			continue;
+		}
+		auto facts                 = Thin::DescribeProgram(program, snapshot, runtime.module->specialization);
+		facts.gpu_flat_loads       = gpu_flat;
 		Thin::NotePipeline(facts, pipeline.pipeline != nullptr, pipeline.uses_image_heap);
-		facts.lds_storage    = prepared->shared_memory.buffer != nullptr;
-		facts.indirect_args_on_cpu = op->m_kind == Thin::OperationKind::IndirectDraw;
+		facts.lds_storage          = lds;
+		facts.indirect_args_on_cpu = indirect;
+		const bool     has_shader_data = (program.bindings.descriptor_mask & (uint64_t {1} << static_cast<uint32_t>(BindingKind::ShaderData))) != 0;
 		Thin::PushPlan plan;
-		facts.push_layout = ThinPushLayout(program, runtime.resources->user_data, no_threads, prepared->shader_data, 0u, plan);
-		refusals |= Thin::Classify(facts);
+		const bool     plan_ok = !has_shader_data && Thin::MakePushPlan(program, user_data_size, plan);
+		facts.push_layout      = plan_ok;
+		const auto base        = Thin::Classify(facts);
+		cached                 = {runtime.module, flags, user_data_size, plan_ok, base};
+		if (plan_ok) {
+			plan.extent_address = 0u;
+			ShaderRecompiler::IR::PushData packed;
+			Thin::PackPushData(plan, snapshot.user_data, no_threads, packed);
+			if (!Thin::SamePushData(plan, prepared->shader_data, packed)) {
+				refusals |= Thin::Bit(Thin::Refusal::PushLayout);
+			}
+		}
+		refusals |= base;
 	}
 	op->m_refusals = refusals;
 }
