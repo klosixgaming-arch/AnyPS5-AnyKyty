@@ -63,6 +63,13 @@ constexpr std::array<uint32_t, 8> RawCopyX4Shader {
 	0x8f088608u, 0x4a000008u, 0xe0382000u, 0x80000100u,
 	0xbf8c3f70u, 0xe0782000u, 0x80010100u, 0xbf810000u,
 };
+constexpr std::array<uint32_t, 20> ColorImage2DClearShader {
+	0x8f108310u, 0x8f118311u, 0x4a000010u, 0x4a020211u,
+	0x9392ff0fu, 0x00100010u, 0x7d880212u, 0x87fe6a7eu,
+	0x7d88000eu, 0x87fe6a7eu, 0xbf880008u, 0x4a04000cu,
+	0x4a06020du, 0x7e080208u, 0x7e0a0209u, 0x7e0c020au,
+	0x7e0e020bu, 0xf0201f08u, 0x00000402u, 0xbf810000u,
+};
 
 struct GpuWritesCleanup {
 	BufferCache& cache;
@@ -498,6 +505,160 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap linear-copy memory");
 }
 
+void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
+	namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+	namespace IR         = Recompiler::IR;
+	{
+		ShaderComputeInputInfo info {};
+		info.wave_size          = 64;
+		info.host_subgroup_size = 32;
+		info.threads_num[0]     = 8;
+		info.threads_num[1]     = 8;
+		info.threads_num[2]     = 1;
+		info.thread_ids_num     = 2;
+		info.group_id[0]        = true;
+		info.group_id[1]        = true;
+		info.workgroup_register = 16;
+		std::array<uint32_t, 16> user_data {};
+		Recompiler::CompileOptions options;
+		options.stage              = ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x24601ull;
+		options.user_data          = user_data;
+		options.input_info.compute = &info;
+		const std::vector<uint32_t> code(ColorImage2DClearShader.begin(), ColorImage2DClearShader.end());
+		const auto                  source     = Recompiler::PrepareShaderSource(code, options);
+		auto                        translated = Recompiler::TranslateProgram(source.decoded, options);
+		const auto                  plan       = IR::ExtractResourcePlan(translated.program);
+		const auto&                 fill       = plan.uniform_fill.fill;
+		Require(fill.kind == IR::UniformFillKind::ColorImage2D && fill.words == 4u &&
+		            fill.resource == 0u && fill.group_stride[0] == 8u && fill.group_stride[1] == 8u &&
+		            fill.group_stride[2] == 1u && !plan.uniform_fill.image_offsets[0].IsEmpty() &&
+		            !plan.uniform_fill.image_offsets[1].IsEmpty() &&
+		            !plan.uniform_fill.image_extents[0].IsEmpty() &&
+		            !plan.uniform_fill.image_extents[1].IsEmpty(),
+		        "2D color clear shader was not recognized as UniformFillKind::ColorImage2D");
+		std::vector<uint8_t> serialized;
+		IR::EncodeFailure    failure;
+		IR::ResourcePlan     roundtrip;
+		Require(IR::SaveResourcePlan(plan, serialized, failure) &&
+		            IR::LoadResourcePlan(serialized, roundtrip) &&
+		            roundtrip.uniform_fill.fill == fill,
+		        "UniformFillKind::ColorImage2D did not survive ResourcePlan serialization");
+	}
+
+	constexpr uint32_t Width  = 64u;
+	constexpr uint32_t Height = 16u;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 4 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map synthetic 2D-color-clear guest memory");
+	const auto base      = reinterpret_cast<uint64_t>(guest);
+	const auto code_addr = base;
+	const auto img_unorm = base + Page;
+	const auto img_uint  = base + 2 * Page;
+	std::memcpy(reinterpret_cast<void*>(code_addr), ColorImage2DClearShader.data(),
+	            ColorImage2DClearShader.size() * sizeof(uint32_t));
+	ShaderMapUserData(code_addr,
+	                  {.type = Prospero::ShaderBinaryType::kCs,
+	                   .code_size_bytes =
+	                       static_cast<uint32_t>(ColorImage2DClearShader.size() * sizeof(uint32_t))});
+
+	const auto make_img = [](uint64_t addr, Prospero::BufferFormat fmt, uint32_t swizzle) {
+		const uint32_t w = Width - 1u;
+		const uint32_t h = Height - 1u;
+		std::array<uint32_t, 8> dwords {};
+		dwords[0] = static_cast<uint32_t>(addr >> 8u);
+		dwords[1] = static_cast<uint32_t>((addr >> 40u) & 0xffu) |
+		            (static_cast<uint32_t>(fmt) << 20u) | ((w & 3u) << 30u);
+		dwords[2] = ((w >> 2u) & 0xfffu) | (h << 14u);
+		dwords[3] = (swizzle & 0xfffu) |
+		            (static_cast<uint32_t>(Prospero::TileMode::kLinear) << 20u) |
+		            (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
+		return dwords;
+	};
+	const auto dispatch_clear = [&](CommandProcessor& processor, const std::array<uint32_t, 8>& img_desc,
+	                                const std::array<uint32_t, 4>& rgba, uint32_t ox, uint32_t oy,
+	                                uint32_t w, uint32_t h, uint32_t gx, uint32_t gy, uint32_t mode) {
+		std::vector<uint32_t> commands {
+		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(code_addr >> 8u),
+		    static_cast<uint32_t>(code_addr >> 40u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, (1u << 7u) | (1u << 8u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213, (16u << 1u) | (1u << 7u) | (1u << 8u) | (1u << 11u),
+		    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 8u, 8u, 1u,
+		    KYTY_PM4(18, Pm4::IT_SET_SH_REG, 0), 0x240,
+		    img_desc[0], img_desc[1], img_desc[2], img_desc[3],
+		    img_desc[4], img_desc[5], img_desc[6], img_desc[7],
+		    rgba[0], rgba[1], rgba[2], rgba[3],
+		    ox, oy, w, h << 16u,
+		    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), gx, gy, 1u, mode,
+		};
+		Pm4Execution execution;
+		Require(processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+		        "2D color clear dispatch did not finish recording");
+	};
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& cache = renderer.GetBufferCache();
+		Require(renderer.MapMemory(base, 4 * Page), "could not register 2D-color-clear memory");
+		GpuWritesCleanup cleanup {cache, img_unorm, img_uint};
+
+		std::array<uint32_t, Width * Height> seed {};
+		seed.fill(0x11223344u);
+		Libs::LibKernel::Memory::WriteBacking(img_unorm, seed.data(), sizeof(seed));
+		const auto unorm_desc = make_img(img_unorm, Prospero::BufferFormat::k8_8_8_8UNorm, 0xfacu);
+		const std::array<uint32_t, 4> unorm_color {0x3f800000u, 0x3f000000u, 0x00000000u, 0x3f800000u};
+		dispatch_clear(processor, unorm_desc, unorm_color, 0u, 0u, Width, Height, Width / 8u,
+		               Height / 8u, DispatchMode);
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		std::array<uint32_t, Width * Height> unorm_obs {};
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_unorm, unorm_obs.data(), sizeof(unorm_obs)),
+		        "could not read back UNORM 2D clear image");
+		for (uint32_t i = 0; i < Width * Height; ++i) {
+			const uint32_t p = unorm_obs[i];
+			const uint32_t g = (p >> 8u) & 0xffu;
+			Require((p & 0xffu) == 0xffu && (g == 0x7fu || g == 0x80u) && ((p >> 16u) & 0xffu) == 0u &&
+			            ((p >> 24u) & 0xffu) == 0xffu,
+			        "UNORM 2D color clear produced wrong texel");
+		}
+
+		constexpr uint32_t SwapAlphaToRed = 7u | (5u << 3u) | (6u << 6u) | (4u << 9u);
+		std::array<uint32_t, Width * Height * 4u> uint_seed {};
+		uint_seed.fill(Sentinel);
+		Libs::LibKernel::Memory::WriteBacking(img_uint, uint_seed.data(), sizeof(uint_seed));
+		const auto uint_desc = make_img(img_uint, Prospero::BufferFormat::k32_32_32_32UInt, SwapAlphaToRed);
+		const std::array<uint32_t, 4> uint_color {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+		dispatch_clear(processor, uint_desc, uint_color, 0u, 0u, Width, Height, Width, Height, 0x61u);
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		std::array<uint32_t, Width * Height * 4u> uint_obs {};
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_uint, uint_obs.data(), sizeof(uint_obs)),
+		        "could not read back swizzled UINT 2D clear image");
+		for (uint32_t p = 0; p < Width * Height; ++p) {
+			Require(uint_obs[p * 4u + 0u] == 0x44444444u && uint_obs[p * 4u + 1u] == 0x22222222u &&
+			            uint_obs[p * 4u + 2u] == 0x33333333u && uint_obs[p * 4u + 3u] == 0x11111111u,
+			        "swizzled UINT 2D color clear produced wrong texel");
+		}
+
+		const std::array<uint32_t, 4> sub_color {0x00000000u, 0x00000000u, 0x3f800000u, 0x3f800000u};
+		dispatch_clear(processor, unorm_desc, sub_color, 4u, 4u, 8u, 8u, 1u, 1u, DispatchMode);
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_unorm, unorm_obs.data(), sizeof(unorm_obs)),
+		        "could not read back sub-rect fallback 2D clear image");
+		Require((unorm_obs[0] & 0xffu) == 0xffu && ((unorm_obs[0] >> 16u) & 0xffu) == 0u,
+		        "sub-rect fallback clear modified outside border");
+		Require(unorm_obs[4u * Width + 4u] == 0xffff0000u,
+		        "sub-rect fallback clear did not update interior pixel");
+	}
+	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap 2D-color-clear memory");
+}
+
 }
 
 extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
@@ -517,6 +678,7 @@ extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
 		if (bulk_clear) {
 			ProbeBulkClearReadback(gpu.graphics);
 			ProbeComputeLinearBufferCopy(gpu.graphics);
+			ProbeComputeColorImage2DClear(gpu.graphics);
 		} else {
 			Probe(gpu.graphics);
 		}
