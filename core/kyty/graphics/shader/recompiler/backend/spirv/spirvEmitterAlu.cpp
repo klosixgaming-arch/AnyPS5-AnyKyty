@@ -51,8 +51,10 @@ uint32_t EmitMulHigh(EmitterState& state, uint32_t lhs, uint32_t rhs, bool signe
 	return signed_value ? Unary(state, spv::OpBitcast, TypeU32(state), high) : high;
 }
 
-uint32_t EmitFMinMax3(EmitterState& state, uint32_t a, uint32_t b, uint32_t c, bool max_value) {
-	return EmitMinMaxF32Value(state, EmitMinMaxF32Value(state, a, b, max_value), c, max_value);
+uint32_t EmitFMinMax3(ValueEmitContext& ctx, IR::Value a, IR::Value b, IR::Value c, bool max_value) {
+	const bool ab_non_nan = IsKnownNonNanF32(a) || IsKnownNonNanF32(b);
+	const auto ab         = EmitMinMaxF32Value(ctx.state, ctx.Def(a), ctx.Def(b), max_value, ab_non_nan);
+	return EmitMinMaxF32Value(ctx.state, ab, ctx.Def(c), max_value, ab_non_nan || IsKnownNonNanF32(c));
 }
 
 uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
@@ -517,12 +519,14 @@ uint32_t EmitUMedTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32
 	return EmitUMax32(state, EmitUMin32(state, arg0, arg1), high_min);
 }
 
-uint32_t EmitFPMin32(EmitterState& state, uint32_t arg0, uint32_t arg1) {
-	return EmitMinMaxF32Value(state, arg0, arg1, false);
+uint32_t EmitFPMin32(ValueEmitContext& ctx, IR::Value arg0, IR::Value arg1) {
+	return EmitMinMaxF32Value(ctx.state, ctx.Def(arg0), ctx.Def(arg1), false,
+	                          IsKnownNonNanF32(arg0) || IsKnownNonNanF32(arg1));
 }
 
-uint32_t EmitFPMax32(EmitterState& state, uint32_t arg0, uint32_t arg1) {
-	return EmitMinMaxF32Value(state, arg0, arg1, true);
+uint32_t EmitFPMax32(ValueEmitContext& ctx, IR::Value arg0, IR::Value arg1) {
+	return EmitMinMaxF32Value(ctx.state, ctx.Def(arg0), ctx.Def(arg1), true,
+	                          IsKnownNonNanF32(arg0) || IsKnownNonNanF32(arg1));
 }
 
 namespace {
@@ -596,12 +600,12 @@ uint32_t EmitFPMax64(EmitterState& state, uint32_t arg0, uint32_t arg1) {
 	return EmitMinMaxF64(state, arg0, arg1, true);
 }
 
-uint32_t EmitFPMinTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2) {
-	return EmitFMinMax3(state, arg0, arg1, arg2, false);
+uint32_t EmitFPMinTri32(ValueEmitContext& ctx, IR::Value arg0, IR::Value arg1, IR::Value arg2) {
+	return EmitFMinMax3(ctx, arg0, arg1, arg2, false);
 }
 
-uint32_t EmitFPMaxTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2) {
-	return EmitFMinMax3(state, arg0, arg1, arg2, true);
+uint32_t EmitFPMaxTri32(ValueEmitContext& ctx, IR::Value arg0, IR::Value arg1, IR::Value arg2) {
+	return EmitFMinMax3(ctx, arg0, arg1, arg2, true);
 }
 
 uint32_t EmitFPRecip32(EmitterState& state, uint32_t arg0) {
