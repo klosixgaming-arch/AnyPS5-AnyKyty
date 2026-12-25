@@ -114,7 +114,7 @@ uint32_t GatherMip(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Memory
 	                            LodFixed(ctx.Arg(inst, 3), 8), base);
 	const auto last_view = EmitUMin32(
 	    state, Binary(state, spv::OpISub, TypeU32(state), Extract(ctx.Arg(inst, 4), 16, 4), base_level),
-	    ConstantU32(state, mip_count - 1u));
+	    ConstantU32(state, mip_count > 0u ? mip_count - 1u : 0u));
 	const auto last = Unary(state, spv::OpConvertUToF, TypeF32(state), last_view);
 	auto lod = Binary(state, spv::OpFAdd, TypeF32(state),
 	                  AddressF32(ctx, mem, address, layout.lod),

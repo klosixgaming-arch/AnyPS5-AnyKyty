@@ -20,6 +20,7 @@ bool IsTessellationPatch(IR::TessellationAttribute kind) {
 
 std::optional<uint32_t> ConstantRecordOffset(const IR::Value& address, uint32_t stride,
                                              uint32_t depth = 0) {
+	if (stride == 0u) return std::nullopt;
 	constexpr uint32_t MAX_DEPTH = 16;
 	using Opcode                 = IR::ValueOpcode;
 	const auto resolved          = address.Resolve();
