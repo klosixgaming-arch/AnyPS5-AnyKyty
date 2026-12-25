@@ -2655,10 +2655,14 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 	    state.vertex_info[0].stage.module->info.shader_hash * 31u +
 	        (state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0u));
 	enum class CompileStatus { Ready, Pending, Refused };
-	const auto compile_programs = [&](TablePair& target, bool is_primary) -> CompileStatus {
+	const auto compile_programs = [&](TablePair& target, bool is_primary, bool published) -> CompileStatus {
 		const auto fail = [&](const char* reason, const char* cause) {
 			if (is_primary) {
 				refuse(reason, cause);
+			} else if (published) {
+				const auto write = CatalogWrite();
+				target.refused   = true;
+				target.refusal   = cause;
 			} else {
 				target.refused = true;
 				target.refusal = cause;
@@ -2763,19 +2767,27 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			                                                             : "program cannot draw: GDS";
 			return fail("a program table mode cannot draw", cause);
 		}
-		target.pending     = false;
-		Spec::Refuse("store: programs set");
-		target.tables      = {vertex.module, state.ps_active ? pixel.module : nullptr};
-		target.programs    = {&vertex.module->info, state.ps_active ? &pixel.module->info : nullptr};
-		target.plans       = {vertex_plan, pixel_plan};
-		target.static_key  = static_key;
-		target.has_pixel   = state.ps_active;
-		target.code_hashes = {ShaderHashAt(target.vs), state.ps_active ? ShaderHashAt(target.ps) : 0};
-		TableRuns(target);
-		if (is_primary) TableScoutPublish(target);
+		const auto commit = [&] {
+			target.pending     = false;
+			Spec::Refuse("store: programs set");
+			target.tables      = {vertex.module, state.ps_active ? pixel.module : nullptr};
+			target.programs    = {&vertex.module->info, state.ps_active ? &pixel.module->info : nullptr};
+			target.plans       = {vertex_plan, pixel_plan};
+			target.static_key  = static_key;
+			target.has_pixel   = state.ps_active;
+			target.code_hashes = {ShaderHashAt(target.vs), state.ps_active ? ShaderHashAt(target.ps) : 0};
+			TableRuns(target);
+			if (is_primary) TableScoutPublish(target);
+		};
+		if (!is_primary && published) {
+			const auto write = CatalogWrite();
+			commit();
+		} else {
+			commit();
+		}
 		return CompileStatus::Ready;
 	};
-	if (pair->programs[0] == nullptr && compile_programs(*pair, true) != CompileStatus::Ready) return;
+	if (pair->programs[0] == nullptr && compile_programs(*pair, true, true) != CompileStatus::Ready) return;
 	auto variant = std::ranges::find(pair->variants, table.store_state, &TableVariant::state);
 	if (variant == pair->variants.end()) variant = pair->variants.insert(variant, {.state = table.store_state});
 	TablePair* target = pair;
@@ -2796,25 +2808,34 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			fresh->static_key     = static_key;
 			fresh->has_pixel      = state.ps_active;
 			fresh->generation     = pair->generation;
-			const auto write      = CatalogWrite();
-			pair->static_siblings.push_back(std::move(fresh));
-			target = pair->static_siblings.back().get();
-		} else {
-			target = found->get();
-		}
-		if (target->refused) {
-			variant->refused = true;
-			Spec::Refuse("store: variant refused (static key)");
-			return;
-		}
-		if (target->programs[0] == nullptr) {
-			const auto status = compile_programs(*target, false);
+			const auto status     = compile_programs(*fresh, false, false);
+			if (status == CompileStatus::Pending) return;
+			{
+				const auto write = CatalogWrite();
+				pair->static_siblings.push_back(std::move(fresh));
+				target = pair->static_siblings.back().get();
+			}
 			if (status == CompileStatus::Refused) {
 				variant->refused = true;
 				Spec::Refuse("store: variant refused (static key)");
 				return;
 			}
-			if (status == CompileStatus::Pending) return;
+		} else {
+			target = found->get();
+			if (target->refused) {
+				variant->refused = true;
+				Spec::Refuse("store: variant refused (static key)");
+				return;
+			}
+			if (target->programs[0] == nullptr) {
+				const auto status = compile_programs(*target, false, true);
+				if (status == CompileStatus::Refused) {
+					variant->refused = true;
+					Spec::Refuse("store: variant refused (static key)");
+					return;
+				}
+				if (status == CompileStatus::Pending) return;
+			}
 		}
 		variant->owner = target;
 	} else {
