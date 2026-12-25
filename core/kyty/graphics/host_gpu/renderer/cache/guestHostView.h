@@ -378,7 +378,7 @@ private:
 	std::vector<Imported>                      m_refresh_made;
 	std::vector<HoleRun>                       m_refresh_holes;
 	std::vector<std::pair<uint64_t, uint64_t>> m_refresh_written;
-	std::vector<std::pair<uint64_t, Hole>>     m_refresh_unchanged;
+	std::vector<std::size_t>                   m_refresh_unchanged_idx;
 	bool                  m_refusal_logged = false;
 	uint64_t              m_heap_budget_cap = UINT64_MAX;
 	std::atomic<bool>     m_heap_full_logged {false};
