@@ -28,7 +28,8 @@ struct RenderExecutor::NativeXprDrawState {
 	mutable uint64_t    used_frame    = 0;
 	mutable uint64_t    emitted_epoch = UINT64_MAX;
 	uint64_t            captures   = 0;
-	uint64_t             dynamic_hash = 0;
+	uint64_t            dynamic_hash = 0;
+	vk::Format          depth_format = vk::Format::eUndefined;
 	void                   Use(uint64_t frame) const { used_frame = frame; }
 	[[nodiscard]] uint64_t UsedFrame() const { return used_frame; }
 };
@@ -45,6 +46,7 @@ struct RenderExecutor::NativeXprCache {
 		uint64_t                       index_base = 0, index_bytes = 0;
 		vk::IndexType                  index_type = vk::IndexType::eUint16;
 		bool                           query_bias = false;
+		uint64_t                       context_id = 0;
 	} emit;
 	struct RetiredSet {
 		vk::DescriptorPool pool;
@@ -73,6 +75,25 @@ struct RenderExecutor::NativeXprCache {
 
 namespace {
 
+uint64_t NativeXprContextKey(const HW::Context& ctx) {
+	uint64_t h = DrawContextKey(ctx);
+	const auto& sm = ctx.GetStencilMask();
+	const uint32_t stencil_equiv =
+	    (sm.stencil_writemask != 0u ? 1u : 0u) |
+	    (sm.stencil_mask != 0u ? 2u : 0u) |
+	    ((sm.stencil_writemask & sm.stencil_opval) != 0u ? 4u : 0u) |
+	    (sm.stencil_writemask_bf != 0u ? 8u : 0u) |
+	    (sm.stencil_mask_bf != 0u ? 16u : 0u) |
+	    ((sm.stencil_writemask_bf & sm.stencil_opval_bf) != 0u ? 32u : 0u);
+	h = XXH3_64bits_withSeed(&stencil_equiv, sizeof(stencil_equiv), h);
+	if (ctx.GetClipControl().clip_disable) {
+		const auto& vp0 = ctx.GetScreenViewport().viewports[0];
+		const std::array<float, 4> clip_vp {vp0.xscale, vp0.xoffset, vp0.yscale, vp0.yoffset};
+		h = XXH3_64bits_withSeed(clip_vp.data(), sizeof(clip_vp), h);
+	}
+	return h;
+}
+
 uint64_t NativeXprStateKeyOf(const CommandBuffer& buffer, StateKeyCache* cache = nullptr,
                              uint64_t context_id = 0, uint64_t user_config_id = 0) {
 	const auto& ctx = buffer.GetRegisters();
@@ -87,7 +108,7 @@ uint64_t NativeXprStateKeyOf(const CommandBuffer& buffer, StateKeyCache* cache =
 		const uint64_t context_hash =
 		    cache != nullptr && context_id != 0 && cache->context_id == context_id
 		        ? cache->context_hash
-		        : XXH3_64bits(&ctx, sizeof(ctx));
+		        : NativeXprContextKey(ctx);
 		const auto&                   ge   = cfg.GetGeControl();
 		const auto&                   vgpr = cfg.GetGeUserVgprEn();
 		const std::array<uint32_t, 4> cfg_words {
@@ -269,6 +290,8 @@ void RenderExecutor::NativeXprCaptureState(const DrawRenderState& state, const R
 		                              view});
 	}
 	draw_state.dynamic       = dynamic_state;
+	draw_state.depth_format  = m_draw_targets->depth.image_id ? m_draw_targets->depth.desc.view_info.format
+	                                                          : vk::Format::eUndefined;
 	draw_state.targets_epoch = textures.ImageSetEpoch();
 	draw_state.used_frame    = m_context.FrameNumber();
 	auto& slot               = cache.states[state_key];
@@ -303,10 +326,24 @@ bool RenderExecutor::NativeXprEmitTargets(const NativeXprDrawState& draw_state, 
 	return true;
 }
 
-void RenderExecutor::NativeXprEmitDynamic(NativeXprCache&, CommandRecorder vk_buffer,
+void RenderExecutor::NativeXprEmitDynamic(NativeXprCache&, const CommandBuffer& buffer, CommandRecorder vk_buffer,
                                           const NativeXprDrawState& draw_state, bool, bool query_bias) {
-	auto& dynamic = m_context.GetCommandScheduler().GetDynamicState();
-	dynamic.Assign(draw_state.dynamic);
+	auto&       dynamic = m_context.GetCommandScheduler().GetDynamicState();
+	const auto& values  = draw_state.dynamic;
+	dynamic.SetDepthTestEnabled(values.depth_test_enabled);
+	dynamic.SetDepthWriteEnabled(values.depth_write_enabled);
+	dynamic.SetDepthCompareOp(values.depth_compare_op);
+	dynamic.SetDepthBoundsTestEnabled(values.depth_bounds_test_enabled);
+	dynamic.SetDepthBiasEnabled(values.depth_bias_enabled);
+	dynamic.SetStencilTestEnabled(values.stencil_test_enabled);
+	dynamic.SetCullMode(values.cull_mode);
+	dynamic.SetFrontFace(values.front_face);
+	dynamic.SetLineWidth(values.line_width);
+	dynamic.SetAttachmentFeedbackLoopAspects(values.feedback_loop_aspects);
+	dynamic.SetDepthClipEnabled(values.depth_clip_enabled);
+	ApplyLiveDynamicStateValues(buffer, dynamic, values.num_viewports > 1u, draw_state.depth_format,
+	                            values.depth_bounds_test_enabled, values.depth_bias_enabled,
+	                            values.stencil_test_enabled, draw_state.rendering);
 	if (query_bias) {
 		dynamic.BiasTowardViewer(OcclusionCounters::ProxyBiasUnits, OcclusionCounters::ProxyBiasSlope);
 	}
