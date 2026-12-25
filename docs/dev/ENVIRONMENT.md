@@ -12,7 +12,8 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `ANYPS5_JOB_MANAGER_HOST` | presence | `core/libs/tests/JobManagerReference.cpp` |  | runs the reference adapter against the host fallback instead of the loaded guest module |
 | `ANYPS5_LOADEXEC_PARENT` | string | `core/libs/tests/GuestLoadExecHost.cpp` |  | variable the Windows entry stub reads; its wide name is built in `core/relinker/elfpatcher/src/windows/WindowsEntryStubBuilder.cpp` |
 | `ANYPS5_KERNEL_SYS_EXEC_MODE` | string | `core/libs/tests/GuestExecHost.cpp` |  | selects `_execve` (`ve`) or `_execvpe` (`vpe`) in the exec replacement test fixture; unset tests libkernel `execve` |
-| `ANYPS5_LOADEXEC_TEST_ROOT` | string | `core/libs/tests/GuestLoadExecHost.cpp` |  | directory the load-exec host test reads its guest executable from |
+| `ANYPS5_LOADEXEC_TEST_ROOT` | path | `core/libs/tests/GuestLoadExecHost.cpp` |  | directory the load-exec host test reads its guest executable from |
+| `ANYPS5_NID_PATCHER` | path | `core/libs/nid/tests/test_symbol_versions.py` |  | path of the `nid_patcher` executable the NID symbol-version test runs; read after a `nid_patcher` argument and before `NID_PATCHER` and the build directory |
 | `ANYPS5_POSIX_SPAWN_ROLE` | string | `core/libs/tests/GuestPosixSpawn.cpp` |  | role of the test's own copy spawned as a `posix_spawn` child, which exits or sleeps on it and otherwise fails |
 | `ANYPS5_SUBTITLES` | string | `core/libs/prx/libSceUserService/Export.cpp` | unset | the player's subtitles game preset returned by sceUserServiceGetGamePresets: unset or empty leaves it at 0 (not specified), `on` reports 2 (show subtitles), `off` reports 1 (hide them), in any letter case; any other value throws |
 | `ANYPS5_USER_NAME` | string | `core/libs/prx/libSceUserService/UserService.hpp` | Player | user name returned by sceUserServiceGetUserName, at most 16 bytes |
@@ -28,10 +29,10 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
 | `ANYPS5_AUTORUN_NO_PAUSE` | string | `core/relinker/cli/src/Autorun.cpp` | | exactly `1` skips the exit prompt and stdin read after autorun; unset, empty and other values keep the prompt |
-| `ANYPS5_GUEST_MODULE_ARGS` | string | `core/relinker/elfpatcher/tests/GuestModuleArgsHost.cpp` |  | path of the file the module-argument fixture appends its events to |
+| `ANYPS5_GUEST_MODULE_ARGS` | path | `core/relinker/elfpatcher/tests/GuestModuleArgsHost.cpp` |  | path of the file the module-argument fixture appends its events to |
 | `APS5_RELINK_REDZONE_SKIPS` | presence | `core/relinker/codegen/src/x86/RedZoneFramer.cpp` |  | prints each red-zone leaf the in-place framing refuses and each one relocation refuses, with the reason |
 | `APS5_RELINK_RELOCATE_RANGE` | string | `core/relinker/codegen/src/x86/RedZoneFramer.cpp` |  | `low:high` relocates only the red-zone candidates with those ordinals, for bisecting a relocated leaf |
-| `APS5_RELINK_RELOCATE_RED_ZONE` | presence | `core/relinker/relinker/src/pipeline/Conversion.cpp` |  | with `--frame-red-zone`, relocates the red-zone leaves the in-place framing refuses whole into framed stubs |
+| `APS5_RELINK_RELOCATE_RED_ZONE` | presence | `core/relinker/relinker/src/pipeline/RedZoneFraming.cpp` |  | with `--frame-red-zone`, relocates the red-zone leaves the in-place framing refuses whole into framed stubs, in the executable and its bundled modules |
 | `APS5_RELINK_RELOCATE_TRACE` | integer | `core/relinker/codegen/src/x86/RedZoneFramer.cpp` |  | prints the bytes each instruction of the relocated leaf at this guest address becomes |
 | `APS5_RELINK_STUB_MAP` | presence | `core/relinker/elfpatcher/src/windows/WindowsTrampolineBuilder.cpp` |  | prints the RVA of each stub and of the site it replaces |
 
@@ -111,7 +112,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
-| `ANYPS5_SYSTEM_FONTS` | string | `core/libs/prx/libSceFont/src/SystemFont.cpp` |  | directory holding the system fonts, defaulting to anyps5-fonts beside the executable |
+| `ANYPS5_SYSTEM_FONTS` | path | `core/libs/prx/libSceFont/src/SystemFont.cpp` |  | directory holding the system fonts, defaulting to anyps5-fonts beside the executable |
 
 ### libSceGnmDriver
 
@@ -212,7 +213,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `ANYPS5_AUDIO_DEVICE` | string | `core/libs/prx/libSceAudioOut/src/AudioOut.cpp`<br>`core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp` |  | the exact name of a host output device to play the title's audio on; a name that is not listed is refused with the list of output devices in the log, and the default device is used |
 | `ANYPS5_MOUSE_GYRO` | string | `core/libs/prx/libSceVideoOut/src/PadInput.cpp` |  | `1` turns the mouse's movement into the pad's gyro while the mouse is captured (mouse mode): counts per second times 0.001 rad, so a drag of 1000 counts in a second is 1 rad/s; right and left turn the pad about its y axis, up and down tilt it about its x axis; any other value leaves the gyro alone |
 | `ANYPS5_MOUSE_TOUCHPAD` | string | `core/libs/prx/libSceVideoOut/src/PadInput.cpp` |  | `1` makes a press of the host's left mouse button touch the pad's touchpad at the cursor, scaled to the 1920x1080 touchpad, and a drag move the touch point; only while the mouse is not captured (not in mouse mode); any other value leaves the mouse off the touchpad |
-| `ANYPS5_STORAGE_FOLDER` | string | `core/libs/prx/libSceUsbStorage/src/HostVolumes.cpp` |  | a host folder that appears to the guest as a FAT USB volume at the next free `/mnt/usbN` mount point; the folder must exist and be a directory, otherwise one line is logged and nothing is mounted; with the variable unset nothing changes |
+| `ANYPS5_STORAGE_FOLDER` | path | `core/libs/prx/libSceUsbStorage/src/HostVolumes.cpp` |  | a host folder that appears to the guest as a FAT USB volume at the next free `/mnt/usbN` mount point; the folder must exist and be a directory, otherwise one line is logged and nothing is mounted; with the variable unset nothing changes |
 | `ANYPS5_TIME_FORMAT` | string | `core/libs/prx/libc/src/Time.cpp` | `c` | `host` takes the date and time strings of `%c`, `%x` and `%X` from the host's `LC_TIME` locale (glibc only); any other value keeps the C locale strings |
 | `ANYPS5_INPUT_WATCH` | integer | `core/libs/prx/libSceVideoOut/src/PadInput.cpp` | 0 | `1` checks the input mapping file and the title's profile about once a second on a background thread and reloads them after a change settles; any other value, including unset, leaves reloading to the `ReloadInputMapping` action (F1) |
 | `ANYPS5_IME_COPY` | string | `core/libs/prx/libSceIme/Export.cpp` | `0` | `1` copies the text of an IME session to the host clipboard when the title confirms it (Enter), as UTF-8 through SDL; an empty text is not copied. This is an AnyPS5 choice, not a console behaviour. Any other value, unset or empty copies nothing. Apple builds never copy |
@@ -277,8 +278,8 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_REPORT` | string | `core/libs/prx/libc/src/RunReport.cpp` | 1 | `0` turns the run report (`anyps5-report.json`) off and `1` turns it on, including for a process that is not a converted game; the `--aps5-report=on\|off` launch flag wins over it; any other value is ignored with a warning |
 | `APS5_TRACE_AFFINITY` | presence | `core/libs/prx/libc/include/CpuTopology.hpp` |  | prints a line naming the role, tid and mask of every thread pinning |
 | `APS5_TRACE_CALLS` | string | `core/libs/prx/libc/src/specifics/x86_64/CallTrace.cpp` |  | comma-separated libraries (or all) whose guest calls are traced; an empty import-library label uses the defining host module filename when it can be found |
-| `APS5_TRACE_CALLS_FILE` | string | `core/libs/prx/libc/src/specifics/x86_64/CallTrace.cpp` |  | file rewritten every 10 seconds with each traced import called so far and its number of calls |
-| `APS5_TRACE_CALLS_GRAPH_FILE` | string | `core/libs/prx/libc/src/specifics/x86_64/CallTrace.cpp` |  | optional versioned JSON rewritten every 10 seconds with bounded per-caller-site counts and the loaded consumer/provider image offsets for traced imports |
+| `APS5_TRACE_CALLS_FILE` | path | `core/libs/prx/libc/src/specifics/x86_64/CallTrace.cpp` |  | file rewritten every 10 seconds with each traced import called so far and its number of calls |
+| `APS5_TRACE_CALLS_GRAPH_FILE` | path | `core/libs/prx/libc/src/specifics/x86_64/CallTrace.cpp` |  | optional versioned JSON rewritten every 10 seconds with bounded per-caller-site counts and the loaded consumer/provider image offsets for traced imports |
 | `APS5_TRACE_CLWB` | presence | `core/libs/prx/libc/src/specifics/windows/CrashReport.cpp` |  | prints each emulated `CLWB` instruction once per rip |
 | `APS5_TRACE_EXIT` | presence | `core/libs/prx/libc/src/Process.cpp` |  | prints a backtrace of the caller of exit, _Exit and the process-exit path |
 | `APS5_TRACE_SSE4A` | presence | `core/libs/prx/libc/src/specifics/windows/CrashReport.cpp` |  | prints each emulated SSE4a instruction once per rip |
@@ -321,3 +322,8 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_TRACE_TIMERS` | presence | `core/libs/prx/libkernel/Time/Time.cpp` |  | on Windows, runs a timed-wait selftest at startup and prints mean, p50 and max latencies |
 | `APS5_TRACE_USLEEP` | presence | `core/libs/prx/libkernel/Time/Time.cpp` |  | reports every 2000 `sceKernelUsleep` calls the call sites that sleep most, including calls through `sceNetUsleep` and the `APS5_TRACE_TIMERS` measurement on Windows; guest `usleep` calls are not counted |
 | `APS5_TRACE_WAITS` | presence | `core/libs/prx/libkernel/Time/include/Time.hpp` |  | aggregates blocking waits per guest call site and prints the longest-waiting sites every 3 s |
+### tools
+
+| Name | Kind | Source | Default | Description |
+|------|------|--------|---------|-------------|
+| `ANYPS5_NID_DB` | string | `tools/nid_names.py` | (unset: `aerolib.csv` in `anyps5-nid-db` under the system temp directory, downloaded when missing) | NID database CSV that `tools/nid_names.py` reads when `--db` is not given; see its `--db` help |

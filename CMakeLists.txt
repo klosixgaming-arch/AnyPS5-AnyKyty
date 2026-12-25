@@ -509,8 +509,16 @@ if(BUILD_TESTING)
         set_tests_properties(pr_ready PROPERTIES TIMEOUT 30)
         add_test(NAME pr_unchanged COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_unchanged.py)
-        add_test(NAME progress_history COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py ProgressHistoryTests)
+        foreach(shard RANGE 0 5)
+            if(shard EQUAL 0)
+                set(progress_history_test_name progress_history)
+            else()
+                set(progress_history_test_name progress_history_shard_${shard})
+            endif()
+            add_test(NAME ${progress_history_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py --shard ${shard}/6)
+            set_tests_properties(${progress_history_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME progress_history_csv COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py HistoryCsvTests)
         set_tests_properties(progress_history_csv PROPERTIES TIMEOUT 20)
@@ -519,7 +527,8 @@ if(BUILD_TESTING)
         set_tests_properties(progress_history_output PROPERTIES TIMEOUT 20)
         add_test(NAME progress_history_helpers COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py
-            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests ClosedPipeTests)
+            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests ClosedPipeTests
+            ProgressHistoryShardTests)
         set_tests_properties(progress_history_helpers PROPERTIES TIMEOUT 20)
         add_test(NAME progress_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress.py)
@@ -733,21 +742,40 @@ if(BUILD_TESTING)
         add_test(NAME conventions_doc_links COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_links.py)
         set_tests_properties(conventions_doc_links PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 1 3)
+            add_test(NAME conventions_doc_anchors_shard_${shard} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py --shard ${shard}/4)
+            set_tests_properties(conventions_doc_anchors_shard_${shard} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_doc_anchors COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py --shard 0/4)
         set_tests_properties(conventions_doc_anchors PROPERTIES TIMEOUT 20)
-        add_test(NAME conventions_unknown_nids COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_unknown_nids.py)
-        set_tests_properties(conventions_unknown_nids PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(conventions_unknown_nids_test_name conventions_unknown_nids)
+            else()
+                set(conventions_unknown_nids_test_name conventions_unknown_nids_shard_${shard})
+            endif()
+            add_test(NAME ${conventions_unknown_nids_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_unknown_nids.py --shard ${shard}/4)
+            set_tests_properties(${conventions_unknown_nids_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_duplicate_nids COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_duplicate_nids.py)
         set_tests_properties(conventions_duplicate_nids PROPERTIES TIMEOUT 20)
         add_test(NAME conventions_debt_length COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_length.py)
         set_tests_properties(conventions_debt_length PROPERTIES TIMEOUT 20)
-        add_test(NAME conventions_debt_fragments COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_fragments.py)
-        set_tests_properties(conventions_debt_fragments PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(conventions_debt_fragments_test_name conventions_debt_fragments)
+            else()
+                set(conventions_debt_fragments_test_name conventions_debt_fragments_shard_${shard})
+            endif()
+            add_test(NAME ${conventions_debt_fragments_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_fragments.py --shard ${shard}/4)
+            set_tests_properties(${conventions_debt_fragments_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_debt_labels COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_labels.py)
         set_tests_properties(conventions_debt_labels PROPERTIES TIMEOUT 20)
@@ -1005,8 +1033,15 @@ if(BUILD_TESTING)
         add_test(NAME hardware_oracle_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/hw-oracle/test_compare_results.py)
         set_tests_properties(hardware_oracle_compare PROPERTIES TIMEOUT 120)
-        add_test(NAME pr_overlap_exports COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_exports.py)
+        foreach(shard RANGE 0 4)
+            if(shard EQUAL 0)
+                set(pr_overlap_exports_test_name pr_overlap_exports)
+            else()
+                set(pr_overlap_exports_test_name pr_overlap_exports_shard_${shard})
+            endif()
+            add_test(NAME ${pr_overlap_exports_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_exports.py --shard ${shard}/5)
+        endforeach()
         add_test(NAME pr_overlap_wrapped_exports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_wrapped_exports.py)
         add_test(NAME pr_overlap_own_branch COMMAND ${Python3_EXECUTABLE}

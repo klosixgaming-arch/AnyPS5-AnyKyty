@@ -22,9 +22,7 @@
 #include <relinker/guest/GuestImage.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
 #include <codegen/x86/RedZoneFramer.hpp>
-#include <relinker/pipeline/RedZoneFraming.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
-#include <cstdlib>
 #include <relinker/analysis/SceCodeExtent.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
 #include <map>
@@ -35,6 +33,7 @@
 #include <string>
 #include <vector>
 #include <relinker/pipeline/Conversion.hpp>
+#include <relinker/pipeline/RedZoneFraming.hpp>
 #include <sstream>
 #include <bit>
 #include <domain/InputProgress.hpp>
@@ -81,7 +80,6 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::vector<Codegen::TrampolineSite> trampolines;
     std::optional<std::vector<Domain::CodeRange>> dataTables;
     std::vector<Domain::CodeRange> tables;
-    std::vector<Domain::CodeRange> trailingData;
     {
         Relinker::ElfReader reader(std::move(sourceBytes));
         const auto segments = reader.ReadProgramHeaders();
@@ -100,10 +98,9 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         }
         tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
         if (options.ToIntel) dataTables = tables;
-        trailingData = Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
         auto loweredData = tables;
         if (options.ToIntel)
-            for (const auto& range : trailingData) loweredData.push_back(range);
+            for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;
         if (sceImage)
             for (const auto& function : functions)
@@ -152,17 +149,10 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     }
     const auto intelSites = trampolines.size();
     std::vector<Codegen::RedZoneDisplacement> displacements;
-    std::optional<std::vector<Relinker::RedZoneRvaRange>> redZoneRanges;
-    std::size_t redZoneLeft = 0;
+    RedZoneCoverage redZoneCoverage;
     if (options.FrameRedZone) {
         const auto headers = Relinker::ElfReader(sourceBytes).ReadProgramHeaders();
-        auto framingData = tables;
-        for (const auto& range : trailingData) framingData.push_back(range);
-        auto framing = Relinker::FrameRedZoneImage(sourceBytes, headers, result.DynamicSection.RelaData, trampolines, "Red-zone framing", [&](std::string_view text) { inputProgress.Message(text); }, framingData);
-        if (!framing.HasBounds) inputProgress.Message("Red-zone framing: the executable has no .eh_frame function bounds; all its functions come from splitting\n");
-        redZoneRanges = Relinker::RedZoneRvaRanges(sourceBytes, headers, framing);
-        redZoneLeft = framing.Skipped + framing.Unexamined;
-        displacements = std::move(framing.Displacements);
+        displacements = FrameImageRedZone(sourceBytes, headers, tables, trampolines, redZoneCoverage, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.InputPath.filename()), true);
     }
     GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RelinkPatches = result.Patches, .RelaData = result.DynamicSection.RelaData, .RelaPltData = result.DynamicSection.RelaPltData, .RedZoneSites = std::span<const Codegen::TrampolineSite>(trampolines).subspan(intelSites), .RedZoneDisplacements = displacements});
 
@@ -179,7 +169,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
 
     std::vector<Relinker::GuestArtifact> guestArtifacts;
     if (!input.Modules.empty() || !input.UnavailableModules.empty()) {
-        guestArtifacts = Relinker::GuestModuleBuilder().Build(input.InputPath, input.OutputPath, result.DynamicSection, windows, macos, options.ToIntel, Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), *syscallScanner, options.LazyBinding, options.OmitUnavailableDependencies, options.RunPath, options.ExcludedModules, input.ModuleRoot, input.RuntimeDirectories, std::move(input.Modules), inputProgress, options.FunctionSymbolRoots, options.ExecutableModules, options.ToRosettaReportHostFeatures, input.UnavailableModules, options.FrameRedZone);
+        guestArtifacts = Relinker::GuestModuleBuilder().Build(input.InputPath, input.OutputPath, result.DynamicSection, windows, macos, options.ToIntel, Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), *syscallScanner, options.LazyBinding, options.OmitUnavailableDependencies, options.RunPath, options.ExcludedModules, input.ModuleRoot, input.RuntimeDirectories, std::move(input.Modules), inputProgress, options.FunctionSymbolRoots, options.ExecutableModules, options.ToRosettaReportHostFeatures, input.UnavailableModules, options.FrameRedZone ? &redZoneCoverage : nullptr);
     } else {
         for (const auto& name : options.ExecutableModules) inputProgress.Message("Warning: --executable-module " + name + " matches no needed module");
     }
@@ -217,6 +207,14 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         );
     }
 
+    if (options.FrameRedZone) {
+        std::ostringstream message;
+        message << "Red-zone framing: " << redZoneCoverage.Unframed << " of " << redZoneCoverage.Leaves << " red-zone leaves left unframed";
+        if (redZoneCoverage.ImagesWithoutBounds != 0) message << ", " << redZoneCoverage.ImagesWithoutBounds << " images without function bounds";
+        message << '\n';
+        inputProgress.Message(message.str());
+        std::static_pointer_cast<Elfpatcher::Windows::WindowsPePatcher>(patcher)->SetRedZoneRecord(RedZoneCoverageRecord(redZoneCoverage));
+    }
     if (!windows) inputProgress.Report({Domain::ProgressStage::Image, Io::Utf8Path(input.InputPath), 0, 1});
     std::vector<std::uint8_t> executableBytes;
     try {
@@ -231,14 +229,6 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         throw;
     }
 
-    if (options.FrameRedZone) {
-        const bool marked = windows && redZoneRanges && Relinker::MarkRedZoneFramed(executableBytes, *redZoneRanges);
-        const auto unmarkedModules = static_cast<std::size_t>(std::count_if(guestArtifacts.begin(), guestArtifacts.end(), [](const Relinker::GuestArtifact& artifact) { return !artifact.RedZoneFramed; }));
-        std::ostringstream message;
-        message << "Red-zone framing: the executable is " << (marked ? (redZoneRanges->empty() ? "marked as framed" : "marked as framed except the ranges it lists") : "not marked as framed") << " (" << redZoneLeft << " leaves or code ranges left" << (marked && !redZoneRanges->empty() ? ", " + std::to_string(redZoneRanges->size()) + " listed in the mark" : std::string()) << "); " << unmarkedModules << " of " << guestArtifacts.size() << " guest modules are not marked\n";
-        if (!marked || unmarkedModules != 0) message << "Red-zone framing: the title keeps values below RSP that a fault can overwrite; libc arms no page tracking block and sets no read trap while an unmarked image is loaded\n";
-        inputProgress.Message(message.str());
-    }
     if (!windows) inputProgress.Report({Domain::ProgressStage::Image, Io::Utf8Path(input.InputPath), 1, 1});
     std::string diagnostics;
     if (windows) diagnostics = std::static_pointer_cast<Elfpatcher::Windows::WindowsPePatcher>(patcher)->GetDiagnostics();

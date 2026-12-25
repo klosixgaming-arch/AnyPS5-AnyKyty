@@ -2,7 +2,9 @@ import copy
 from functools import lru_cache
 import io
 import json
+import math
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -875,8 +877,6 @@ class CompareHelperTests(unittest.TestCase):
         self.assertEqual(performance_compare.cell('<x> & y'), '&lt;x&gt; &amp; y')
         self.assertEqual(performance_compare.cell('x\ny'), 'x y')
         self.assertEqual(performance_compare.cell(1.5), '1.5')
-import math
-import struct
 
 
 def write_bmp(path, width, height, rgb_rows, *, bpp=24, top_down=False):
@@ -925,6 +925,12 @@ class FrameIntervalSummaryTests(unittest.TestCase):
         self.assertAlmostEqual(summary["hitches_50ms_per_min"], 3.0 / minutes)
         self.assertAlmostEqual(summary["hitches_100ms_per_min"], 2.0 / minutes)
 
+    def test_p99_9_uses_exact_integer_rank(self):
+        intervals = [float(i) for i in range(1, 1001)]
+        summary = performance_compare.summarize_frame_intervals(intervals)
+        self.assertEqual(summary["p99_9_ms"], 999.0)
+        self.assertEqual(summary["max_ms"], 1000.0)
+
     def test_load_and_compare_frame_intervals_formats(self):
         with tempfile.TemporaryDirectory() as directory:
             base_path = Path(directory) / "base.json"
@@ -936,12 +942,29 @@ class FrameIntervalSummaryTests(unittest.TestCase):
             compared = performance_compare.compare_frame_intervals(base_ms, cand_ms)
             self.assertEqual(compared["deltas"]["hitches_100ms"]["change"], -1)
             self.assertGreater(compared["deltas"]["one_pct_low_fps"]["change"], 0.0)
-            jsonl_multi = Path(directory) / "multi.jsonl"
-            jsonl_multi.write_text('{"frame_ms": 16.5}\n{"interval_ms": 17.25}\n{"ms": 18.0}\n', encoding="utf-8")
-            self.assertEqual(performance_compare.load_frame_intervals(jsonl_multi), [16.5, 17.25, 18.0])
-            jsonl_single = Path(directory) / "single.jsonl"
-            jsonl_single.write_text('{"frame_ms": 16.5}\n', encoding="utf-8")
-            self.assertEqual(performance_compare.load_frame_intervals(jsonl_single), [16.5])
+
+    def test_load_frame_timing_log_and_jsonl_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            timing_log = Path(directory) / "frame-timing.log"
+            timing_log.write_text(
+                "[FrameTiming] frame=1 submissions=1:1 output=1 gpu_busy_ms=4.000\n"
+                "[FrameTiming] frame=2 submissions=2:2 output=1 flip_interval_ms=16.500 gpu_busy_ms=4.200\n"
+                "[FrameTiming] frame=3 submissions=3:3 output=1 flip_interval_ms=33.250 gpu_busy_ms=5.000\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(performance_compare.load_frame_intervals(timing_log), [16.5, 33.25])
+
+            one_jsonl = Path(directory) / "one.jsonl"
+            one_jsonl.write_text('{"frame_ms": 16.6}\n', encoding="utf-8")
+            self.assertEqual(performance_compare.load_frame_intervals(one_jsonl), [16.6])
+
+            many_jsonl = Path(directory) / "many.jsonl"
+            many_jsonl.write_text('{"frame_ms": 16.6}\n{"frame_ms": 33.2}\n', encoding="utf-8")
+            self.assertEqual(performance_compare.load_frame_intervals(many_jsonl), [16.6, 33.2])
+
+            replay_json = Path(directory) / "replay.json"
+            replay_json.write_text(json.dumps({"frame_ms": {"each": [16.0, 17.0, 20.0]}}), encoding="utf-8")
+            self.assertEqual(performance_compare.load_frame_intervals(replay_json), [16.0, 17.0, 20.0])
 
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1029,6 +1052,8 @@ class VisualTripletTests(unittest.TestCase):
             parsed = json.loads(with_json.stdout)
             self.assertIn("frame_intervals", parsed)
             self.assertTrue(parsed["visual_triplet"]["passed"])
+            self.assertNotIn("tile_means", parsed["visual_triplet"]["baseline_noise"])
+            self.assertNotIn("tile_means", parsed["visual_triplet"]["candidate_diff"])
 
             with_md = subprocess.run(
                 [sys.executable, str(Path(performance_compare.__file__)), str(before), str(after),
@@ -1039,6 +1064,41 @@ class VisualTripletTests(unittest.TestCase):
             self.assertEqual(with_md.returncode, 0, with_md.stderr)
             self.assertIn("## Frame interval tails & hitches", with_md.stdout)
             self.assertIn("## Visual triplet gate", with_md.stdout)
+
+    def test_noisy_tile_does_not_hide_regression_in_another_tile_and_cli_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            w, h = 32, 16
+            a = bytearray(b"\x20\x20\x20" * (w * h))
+            a2 = bytearray(a)
+            b = bytearray(a)
+            for y in range(16):
+                for x in range(16):
+                    idx = (y * w + x) * 3
+                    a2[idx:idx + 3] = b"\x80\x80\x80"
+            for y in range(16):
+                for x in range(16, 32):
+                    idx = (y * w + x) * 3
+                    b[idx:idx + 3] = b"\x40\x40\x40"
+            pa, pa2, pb = (Path(directory) / n for n in ("a.ppm", "a2.ppm", "b.ppm"))
+            write_ppm(pa, w, h, bytes(a))
+            write_ppm(pa2, w, h, bytes(a2))
+            write_ppm(pb, w, h, bytes(b))
+            res = performance_compare.evaluate_visual_triplet(pa, pa2, pb, tile_size=16)
+            self.assertFalse(res["passed"])
+            self.assertEqual(res["failed_tile_xy"], [1, 0])
+
+            before = Path(directory) / "before.jsonl"
+            after = Path(directory) / "after.jsonl"
+            for p in (before, after):
+                p.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8")
+            cli = subprocess.run(
+                [sys.executable, str(Path(performance_compare.__file__)), str(before), str(after),
+                 "--visual-triplet", str(pa), str(pa2), str(pb), "--tile-size", "16"],
+                capture_output=True, text=True, encoding="utf-8", timeout=5,
+            )
+            self.assertEqual(cli.returncode, 1, cli.stderr)
+            self.assertIn("Verdict: **FAIL**", cli.stdout)
+            self.assertIn("failed tile (1, 0) diff `32.000` > `1.000`", cli.stdout)
 
 
 class GraphicsEmptyTests(unittest.TestCase):
