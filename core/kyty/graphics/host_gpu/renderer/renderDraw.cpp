@@ -1988,6 +1988,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
                                             const DrawCallInfo& draw,
                                             DrawRenderState&    state, GraphicsProgramMode program_mode) {
 	m_prepared_graphics_pipeline = nullptr;
+	m_prepared_draw_template_key = 0;
+	m_prepared_draw_template     = nullptr;
 	m_context.GetImageHeap().BeginDraw();
 #if defined(ANYPS5_KYTY)
 	if (program_mode == GraphicsProgramMode::PreferExact) PipelineCache::NoteGenericServe(GenericServe::Served);
@@ -2072,9 +2074,11 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 		bool template_ready = false;
 		if (DrawStateTemplatesEnabled() && m_draw_resource_key != 0 && m_draw_templates != nullptr &&
 		    state.vertex_info[0].stage.module->info.stage != ShaderType::Mesh) {
-			const auto template_key = DrawStateTemplateKey(m_draw_resource_key, *m_draw_targets, state);
-			if (auto* const found = m_draw_templates->Find(template_key);
-			    found != nullptr && found->pipeline != nullptr) {
+			const auto  template_key     = DrawStateTemplateKey(m_draw_resource_key, *m_draw_targets, state);
+			auto* const found            = m_draw_templates->Find(template_key);
+			m_prepared_draw_template_key = template_key;
+			m_prepared_draw_template     = found;
+			if (found != nullptr && found->pipeline != nullptr) {
 				template_ready = true;
 			}
 		}
@@ -2500,27 +2504,34 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	DrawTemplate* draw_template   = nullptr;
 	DrawTemplate* state_template  = nullptr;
 	if (state_templates && m_draw_resource_key != 0 && !split_mesh_layers && DrawTemplateEligible(runtimes)) {
-		template_key = DrawStateTemplateKey(m_draw_resource_key, *m_draw_targets, state);
-		if (m_draw_templates != nullptr) {
-			state_template = m_draw_templates->Find(template_key);
-			if (state_template != nullptr && DrawTemplateStagesMatch(*state_template, runtimes)) {
-				draw_template = state_template;
+		if (m_prepared_draw_template_key != 0) {
+			template_key   = m_prepared_draw_template_key;
+			state_template = m_prepared_draw_template;
+		} else {
+			template_key = DrawStateTemplateKey(m_draw_resource_key, *m_draw_targets, state);
+			if (m_draw_templates != nullptr) {
+				state_template = m_draw_templates->Find(template_key);
 			}
+		}
+		if (state_template != nullptr && DrawTemplateStagesMatch(*state_template, runtimes)) {
+			draw_template = state_template;
 		}
 	}
 
-	const bool allow_async =
-	    Config::AsyncPipelinesEnabled() && DrawOnlyChangesPicture(m_context, state, *m_draw_targets, vertex_stages) &&
-	    !SmallColorTargetDraw(buffer.GetRegisters());
+	const auto allow_async = [&] {
+		return Config::AsyncPipelinesEnabled() && DrawOnlyChangesPicture(m_context, state, *m_draw_targets, vertex_stages) &&
+		       !SmallColorTargetDraw(buffer.GetRegisters());
+	};
 	std::vector<PipelineCache::Pipeline*> window_pipelines;
 	PipelineCache::Pipeline*              pipeline_ptr = nullptr;
 	if (split_mesh_layers) {
+		const bool split_allow_async = allow_async();
 		Common::SkipLog::Request(0);
 		bool all_ready = true;
 		for (uint32_t base = 0; base < render_layers; base += max_mesh_layers) {
 			const uint32_t count           = std::min(max_mesh_layers, render_layers - base);
 			auto* const    window_pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(
-			    buffer, state, *m_draw_targets, allow_async, false, false, {base, count});
+			    buffer, state, *m_draw_targets, split_allow_async, false, false, {base, count});
 			if (window_pipeline == nullptr) {
 				all_ready = false;
 			}
@@ -2539,7 +2550,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 		if (pipeline_ptr == nullptr) {
 			Common::SkipLog::Request(0);
-			pipeline_ptr = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, *m_draw_targets, allow_async);
+			pipeline_ptr = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, *m_draw_targets, allow_async());
 		}
 		if (pipeline_ptr == nullptr) {
 			const auto* stage = state.ps_active ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
