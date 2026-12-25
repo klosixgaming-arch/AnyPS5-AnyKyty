@@ -1854,11 +1854,14 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_b
 		if (is_target) continue;
 		if ((dep.storage && !image->SafeToDownload()) || TableRefreshPending(*image, dep.desc)) return false;
 		if (dep.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
-			if (image->info.IsVolume()) return false;
+			if (image->info.IsVolume() &&
+			    (!dep.desc.info.IsVolume() || dep.desc.view_info.type != vk::ImageViewType::e3D))
+				return false;
 			const bool settled = Role() == 0 && Spec::Current() == nullptr
 			                         ? textures.ColorClearSettled(dep.desc, dep.clear_memo)
 			                         : textures.ColorClearSettled(dep.desc);
 			if (!settled) {
+				if (image->info.IsVolume()) return false;
 				const bool own = Role() == 0 && Spec::Current() == nullptr;
 				const bool just_materialized =
 				    own && dep.materialized_draw != 0 &&
