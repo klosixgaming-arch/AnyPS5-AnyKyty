@@ -1169,6 +1169,7 @@ def merge(number, words):
             and latest["base"]["ref"] == target and branch_head(target) == base
             and latest["head"]["sha"] == head and latest["mergeable_state"] in mergeable_states
             and "automerge" in {label["name"] for label in latest["labels"]}
+            and REVIEWED_LABEL in {label["name"] for label in latest["labels"]}
             and approved(number, head)
             and (not pr_ci or latest["base"]["sha"] == base and ci_passed(number, latest))
         )
@@ -1209,6 +1210,9 @@ def run(mode):
             raise RuntimeError("Enter a positive integer thread number")
         review(int(selected), key, words, targeted=bool(selected_pull), dry_run=dry_run)
         return
+    if mode == "merge" and dry_run:
+        note("Dry run: skipped merge execution.")
+        return
     trigger = event.get("comment")
     if mode == "review" and trigger and (maintainer(trigger) or is_bot(trigger)):
         return
@@ -1237,7 +1241,7 @@ def run(mode):
         try:
             if mode == "merge":
                 merge(number, words)
-            elif review(number, key, words, trigger=trigger, deadline=deadline,
+            elif review(number, key, words, trigger=trigger, dry_run=dry_run, deadline=deadline,
                         head=((event.get("pull_request") or {}).get("head") or {}).get("sha")):
                 handled += 1
                 if handled == 4:

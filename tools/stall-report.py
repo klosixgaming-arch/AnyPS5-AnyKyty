@@ -72,11 +72,11 @@ GENERIC_REFUSED = re.compile(r"\[kyty-startup\] generic_refused stage=\d+ progra
 UNRESOLVED_MODULE = re.compile(
     r"\[kyty-startup\] unresolved_module stage=\d+ program=([0-9a-fA-F]{16}) variant=\S+"
     r"(?: generic=(\d))? reason=(\S+)(?: detail=(\S+))?")
-UNRESOLVED_COMPUTE = re.compile(r"\[kyty-startup\] unresolved_compute shader=([0-9a-fA-F]{16}) variant=\S+ reason=(\S+)")
+UNRESOLVED_COMPUTE = re.compile(r"\[kyty-startup\] unresolved_compute shader=([0-9a-fA-F]{16}) (?:variant|module)=\S+ reason=(\S+)")
 MANIFEST_PROGRESS = re.compile(r"Pipeline manifest: (\d+)/(\d+) modules, (\d+)/(\d+) pipelines .* at (\d+\.\d+) s")
 MANIFEST_WRITTEN = "Pipeline manifest: wrote "
-MANIFEST_LOADED = re.compile(r"Pipeline manifest: (\d+) modules, (\d+) pipelines in (\S+) \(loaded")
-CODE_LOADED = re.compile(r"Pipeline manifest: the code of \d+ shaders comes from (\S+) \((\d+) shaders\)")
+MANIFEST_LOADED = re.compile(r"Pipeline manifest: (\d+) modules, (\d+) pipelines in (.+) \(loaded in ")
+CODE_LOADED = re.compile(r"Pipeline manifest: the code of \d+ shaders comes from (.+) \((\d+) shaders\)")
 RUNTIME_DESCRIPTORS = re.compile(r"\[kyty\] (?:compute )?shader 0x([0-9a-fA-F]{16}): its (buffer|sampler) descriptors chosen in memory")
 ROUTE_FIELD = re.compile(r"\b(why|cause|variant)=(\S+)")
 LIBRARY_STATE = re.compile(r"\b(fs|pr)=(queued|building|ready)\b")

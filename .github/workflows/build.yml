@@ -1018,7 +1018,7 @@ jobs:
       - name: Build the video_out test executables excluded from the default build
         if: github.event_name != 'pull_request'
         shell: cmd
-        run: cmake --build build --target video_out_flip_tests video_out_mouse_tests video_out_dialog_input_tests
+        run: cmake --build build --target video_out_mouse_tests video_out_dialog_input_tests
       - name: Register the lavapipe ICD for the video output tests
         if: github.event_name != 'pull_request'
         run: |

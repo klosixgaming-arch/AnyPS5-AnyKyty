@@ -1538,8 +1538,8 @@ def performance_phase(executable, work, env, console, seconds, pad=None, capture
                 result = dict(result, state="invalid", reason="native trace process was not verified as an owned process")
             else:
                 result["process_ownership"] = "verified"
-            if exit_code not in (None, 0):
-                result = dict(result, state="incomplete", reason="native process exited with a failure; trace evidence retained")
+                if exit_code not in (None, 0):
+                    result = dict(result, state="incomplete", reason="native process exited with a failure; trace evidence retained")
             if forced:
                 result["warnings"].append("The owned native process required forced termination after capture.")
     else:

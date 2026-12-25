@@ -19,6 +19,7 @@ OPERATIONS = (
     "map anon",
     "flexible backing",
     "map file",
+    "map host view",
     "map shared",
     "protect",
     "unmap released view",

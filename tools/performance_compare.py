@@ -358,30 +358,37 @@ def summarize_frame_intervals(intervals_ms):
     total_ms = math.fsum(ordered)
     mean_ms = total_ms / count
 
-    def pct(p):
-        rank = min(count - 1, max(0, math.ceil(p / 100.0 * count) - 1))
+    def pct(numerator, denominator):
+        rank = min(count - 1, max(0, (count * numerator + denominator - 1) // denominator - 1))
         return ordered[rank]
 
-    one_pct_count = max(1, math.ceil(count * 0.01))
+    one_pct_count = max(1, (count + 99) // 100)
     slowest_mean_ms = math.fsum(ordered[-one_pct_count:]) / one_pct_count
     hitches_50ms = sum(1 for val in ordered if val >= 50.0)
     hitches_100ms = sum(1 for val in ordered if val >= 100.0)
     minutes = total_ms / 60000.0
+    if minutes <= 0.0 or slowest_mean_ms <= 0.0:
+        raise ValueError("intervals_ms total duration must be positive")
+    one_pct_low_fps = 1000.0 / slowest_mean_ms
+    hitches_50ms_per_min = hitches_50ms / minutes
+    hitches_100ms_per_min = hitches_100ms / minutes
+    if not all(math.isfinite(val) for val in (one_pct_low_fps, hitches_50ms_per_min, hitches_100ms_per_min)):
+        raise ValueError("intervals_ms derived rates must be finite")
     return {
         "count": count,
         "total_ms": total_ms,
         "mean_ms": mean_ms,
-        "p50_ms": pct(50.0),
-        "p90_ms": pct(90.0),
-        "p95_ms": pct(95.0),
-        "p99_ms": pct(99.0),
-        "p99_9_ms": pct(99.9),
+        "p50_ms": pct(50, 100),
+        "p90_ms": pct(90, 100),
+        "p95_ms": pct(95, 100),
+        "p99_ms": pct(99, 100),
+        "p99_9_ms": pct(999, 1000),
         "max_ms": ordered[-1],
-        "one_pct_low_fps": 1000.0 / slowest_mean_ms,
+        "one_pct_low_fps": one_pct_low_fps,
         "hitches_50ms": hitches_50ms,
         "hitches_100ms": hitches_100ms,
-        "hitches_50ms_per_min": hitches_50ms / minutes,
-        "hitches_100ms_per_min": hitches_100ms / minutes,
+        "hitches_50ms_per_min": hitches_50ms_per_min,
+        "hitches_100ms_per_min": hitches_100ms_per_min,
     }
 
 

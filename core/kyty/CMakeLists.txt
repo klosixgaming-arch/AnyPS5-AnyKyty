@@ -375,7 +375,7 @@ set(KYTY_BUNDLE_TARGETS kyty_gpu fmt xxhash TracyClient zarchive libzstd_static 
 if(KYTY_THIN_LTO AND WIN32 AND NOT KYTY_DLL)
     message(FATAL_ERROR "KYTY_THIN_LTO pre-links kyty_gpu with lld -r, which lld cannot do for Windows (COFF) objects: configure AnyPS5 with -DANYPS5_KYTY_THIN_LTO=OFF")
 endif()
-if(KYTY_THIN_LTO)
+if(KYTY_THIN_LTO AND NOT KYTY_DLL)
     string(REGEX MATCH "^[0-9]+" kytyClangMajor "${CMAKE_CXX_COMPILER_VERSION}")
     execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -fuse-ld=lld -Wl,--version RESULT_VARIABLE kytyLldResult OUTPUT_VARIABLE kytyLldVersion ERROR_VARIABLE kytyLldError OUTPUT_STRIP_TRAILING_WHITESPACE)
     set(kytyLldMajor "")

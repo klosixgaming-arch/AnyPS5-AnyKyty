@@ -64,6 +64,8 @@ def imported_from(text):
         match = DLL_NAME.match(line)
         if match:
             dll = match.group(1)
+        elif line and not line[0].isspace():
+            dll = None
         elif dll and LIBGCC.match(dll) and SYMBOL_NAME.search(line):
             return dll
     return None
