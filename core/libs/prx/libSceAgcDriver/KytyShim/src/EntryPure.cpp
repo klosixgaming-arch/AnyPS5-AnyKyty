@@ -167,7 +167,8 @@ void CheckMappedRange(const void* pointer, std::size_t bytes, std::size_t alignm
 #else
     const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
 #endif
-    require(bytes <= std::numeric_limits<std::uintptr_t>::max() - address - page, "address range overflow");
+    require(address <= std::numeric_limits<std::uintptr_t>::max() - page &&
+            bytes <= std::numeric_limits<std::uintptr_t>::max() - address - page, "address range overflow");
     if (bytes == 0) return;
     const auto begin = address & ~(page - 1u);
     const auto end = (address + bytes + page - 1u) & ~(page - 1u);

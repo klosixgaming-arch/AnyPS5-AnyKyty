@@ -564,6 +564,9 @@ struct Request::State {
                 result = ::poll(&entry, 1, 5);
 #endif
             }
+#ifndef _WIN32
+            if (result < 0 && errno == EINTR) continue;
+#endif
             Require(result >= 0, "sceHttp2: host poll failed");
             if (result > 0) { Check(deadline); return; }
         }

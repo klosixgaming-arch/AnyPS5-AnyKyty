@@ -446,6 +446,7 @@ int APS5_VABI sceAudioOut2LoPortGetAttributes(AudioOut2PortHandle port, AudioOut
         errno = savedReadErrno;
         if (!read) return ErrorInvalidParam;
         if (attribute.attribute_id == ATTRIBUTE_VOLUME && attribute.value != nullptr) {
+            if (attribute.value_size < entry->channels * sizeof(float)) return ErrorInvalidParam;
             const int savedWriteErrno = errno;
             const bool written = GuestCopyOut_nid_no_patch(const_cast<void*>(attribute.value), entry->volume, entry->channels * sizeof(float));
             errno = savedWriteErrno;

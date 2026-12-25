@@ -111,6 +111,7 @@ extern "C" {
 int APS5_VABI sceAgcCreateInterpolantMapping_0100(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
     constexpr auto fn = "sceAgcCreateInterpolantMapping_0100";
     NotImplemented(regs == nullptr, fn, "regs == nullptr");
+    NotImplemented(ps != nullptr && ps->num_input_semantics > 32u, fn, "ps->num_input_semantics > 32");
     NotImplemented(ps != nullptr && ps->num_input_semantics != 0 && ps->input_semantics == nullptr, fn, "ps->input_semantics == nullptr");
 
     if (ps == nullptr || ps->num_input_semantics == 0) {
@@ -134,13 +135,16 @@ int APS5_VABI sceAgcCreateInterpolantMapping_0100(ShaderRegister* regs, const Sh
         set_interpolant_register(regs, ps_index, value);
     }
 
-    set_identity_interpolant_registers(regs, ps->num_input_semantics);
+    if (ps->num_input_semantics < 32u) {
+        set_identity_interpolant_registers(regs, ps->num_input_semantics);
+    }
     return OK;
 }
 
 int APS5_VABI sceAgcCreateInterpolantMapping_10000(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
     constexpr auto fn = "sceAgcCreateInterpolantMapping_10000";
     NotImplemented(regs == nullptr, fn, "regs == nullptr");
+    NotImplemented(ps != nullptr && ps->num_input_semantics > 32u, fn, "ps->num_input_semantics > 32");
     NotImplemented(ps != nullptr && ps->num_input_semantics != 0 && ps->input_semantics == nullptr, fn, "ps->input_semantics == nullptr");
 
     if (ps == nullptr || ps->num_input_semantics == 0) {

@@ -190,6 +190,7 @@ static bool QueryHostHasAddress(int family) {
 #else
     ifaddrs* interfaces = nullptr;
     if (getifaddrs(&interfaces) != 0) return false;
+    const std::unique_ptr<ifaddrs, void (*)(ifaddrs*)> guard(interfaces, freeifaddrs);
     bool found = false;
     for (auto* item = interfaces; item && !found; item = item->ifa_next) {
         if (!item->ifa_addr || !(item->ifa_flags & IFF_UP) || (item->ifa_flags & IFF_LOOPBACK)) continue;
@@ -203,7 +204,6 @@ static bool QueryHostHasAddress(int family) {
             found = !IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr) && !IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr);
         }
     }
-    freeifaddrs(interfaces);
     return found;
 #endif
 }
@@ -997,6 +997,7 @@ static void HostTraffic(std::uint64_t& sent, std::uint64_t& received) {
 #elif defined(__linux__)
     ifaddrs* interfaces = nullptr;
     if (getifaddrs(&interfaces) != 0) throw std::runtime_error("sceNetCtlGetIfStat: the host interface list is unavailable");
+    const std::unique_ptr<ifaddrs, void (*)(ifaddrs*)> guard(interfaces, freeifaddrs);
     for (auto* item = interfaces; item; item = item->ifa_next) {
         if (!item->ifa_addr || item->ifa_addr->sa_family != AF_PACKET) continue;
         if (!(item->ifa_flags & IFF_UP) || (item->ifa_flags & IFF_LOOPBACK)) continue;
@@ -1004,10 +1005,10 @@ static void HostTraffic(std::uint64_t& sent, std::uint64_t& received) {
         sent += NetCtlReadByteCounter_nid_no_patch((statistics + "tx_bytes").c_str());
         received += NetCtlReadByteCounter_nid_no_patch((statistics + "rx_bytes").c_str());
     }
-    freeifaddrs(interfaces);
 #elif defined(__APPLE__)
     ifaddrs* interfaces = nullptr;
     if (getifaddrs(&interfaces) != 0) throw std::runtime_error("sceNetCtlGetIfStat: the host interface list is unavailable");
+    const std::unique_ptr<ifaddrs, void (*)(ifaddrs*)> guard(interfaces, freeifaddrs);
     for (auto* item = interfaces; item; item = item->ifa_next) {
         if (!item->ifa_addr || item->ifa_addr->sa_family != AF_LINK || !item->ifa_data) continue;
         if (!(item->ifa_flags & IFF_UP) || (item->ifa_flags & IFF_LOOPBACK)) continue;
@@ -1015,7 +1016,6 @@ static void HostTraffic(std::uint64_t& sent, std::uint64_t& received) {
         sent += statistics->ifi_obytes;
         received += statistics->ifi_ibytes;
     }
-    freeifaddrs(interfaces);
 #else
     throw std::runtime_error("sceNetCtlGetIfStat: host interface byte counters are not implemented on this platform");
 #endif

@@ -59,6 +59,9 @@ int APS5_VABI sceAgcDriverSetSubmitValidationConfig(const void* config) {
 
 int APS5_VABI sceAgcDriverNopDataWritePacket(void* destination, uint32_t address, const void* data, uint32_t bytes) {
     const auto alignedBytes = (static_cast<std::uint64_t>(bytes) + 3) & ~std::uint64_t{3};
+    if (destination == nullptr || (data == nullptr && bytes != 0) || alignedBytes > 0xfff8u) {
+        return DRIVER_NULL_OUTPUT;
+    }
     const auto totalBytes = alignedBytes + 8;
     std::vector<std::byte> packet(static_cast<std::size_t>(totalBytes), std::byte{0});
     const auto header = (static_cast<std::uint32_t>(totalBytes) << 14) + 0x3ffe0000U | 0xc0001000U;

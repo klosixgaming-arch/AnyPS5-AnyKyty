@@ -342,6 +342,7 @@ void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     for (const auto& chunk : reader.Chunks()) {
         if (chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == FrameRangeKind::Host) host.push_back(&chunk);
     }
+    std::sort(host.begin(), host.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
 #ifdef _WIN32
     constexpr std::uint64_t Granularity = 64u * 1024u;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> envelopes;
@@ -363,7 +364,6 @@ void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     }
 #elif defined(__linux__)
     const auto page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
-    std::sort(host.begin(), host.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> envelopes;
     for (const auto* chunk : host) {
         const auto begin = chunk->address & ~(page - 1);
