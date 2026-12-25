@@ -838,7 +838,11 @@ constexpr uint32_t COMPUTE_PGM_RSRC2_LDS_SIZE_SHIFT       = 15;
 constexpr uint32_t COMPUTE_PGM_RSRC2_LDS_SIZE_MASK        = 0x1FF;
 
 constexpr uint32_t COMPUTE_RESOURCE_LIMITS              = 0x215;
+constexpr uint32_t COMPUTE_STATIC_THREAD_MGMT_SE0       = 0x216;
+constexpr uint32_t COMPUTE_STATIC_THREAD_MGMT_SE1       = 0x217;
 constexpr uint32_t COMPUTE_TMPRING_SIZE                 = 0x218;
+constexpr uint32_t COMPUTE_STATIC_THREAD_MGMT_SE2       = 0x219;
+constexpr uint32_t COMPUTE_STATIC_THREAD_MGMT_SE3       = 0x21A;
 constexpr uint32_t COMPUTE_USER_ACCUM_0                 = 0x224;
 constexpr uint32_t COMPUTE_PGM_RSRC3                    = 0x228;
 constexpr uint32_t COMPUTE_PGM_RSRC3_SHARED_VGPRS_SHIFT = 0;

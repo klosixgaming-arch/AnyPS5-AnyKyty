@@ -32,10 +32,14 @@ constexpr auto MakeShaderDispatchTable() {
 	table[Pm4::COMPUTE_NUM_THREAD_X]    = HwShSetCsRegisters;
 	table[Pm4::COMPUTE_NUM_THREAD_Y]    = HwShSetCsRegisters;
 	table[Pm4::COMPUTE_NUM_THREAD_Z]    = HwShSetCsRegisters;
-	table[Pm4::COMPUTE_RESOURCE_LIMITS] = HwShSetCsRegisters;
-	table[Pm4::COMPUTE_TMPRING_SIZE]    = HwShSetCsRegisters;
-	table[Pm4::COMPUTE_PGM_RSRC3]       = HwShSetCsRegisters;
-	table[Pm4::COMPUTE_PACE_ID]         = HwShSetCsRegisters;
+	table[Pm4::COMPUTE_RESOURCE_LIMITS]        = HwShSetCsRegisters;
+	table[Pm4::COMPUTE_STATIC_THREAD_MGMT_SE0] = HwShSetCsRegisters;
+	table[Pm4::COMPUTE_STATIC_THREAD_MGMT_SE1] = HwShSetCsRegisters;
+	table[Pm4::COMPUTE_TMPRING_SIZE]           = HwShSetCsRegisters;
+	table[Pm4::COMPUTE_STATIC_THREAD_MGMT_SE2] = HwShSetCsRegisters;
+	table[Pm4::COMPUTE_STATIC_THREAD_MGMT_SE3] = HwShSetCsRegisters;
+	table[Pm4::COMPUTE_PGM_RSRC3]              = HwShSetCsRegisters;
+	table[Pm4::COMPUTE_PACE_ID]                = HwShSetCsRegisters;
 
 	return table;
 }
