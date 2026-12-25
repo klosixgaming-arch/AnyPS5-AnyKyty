@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <vector>
 #include "SceTypes.hpp"
@@ -270,7 +271,9 @@ int APS5_VABI sceSrcUtilityFlush(void* handle, std::int32_t maxOutputSamples, vo
     if (channels == 0 || channels > SRC_UTILITY_MAX_CHANNELS) return SRC_UTILITY_ERROR_INVALID_HANDLE;
 
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
+    if (static_cast<std::size_t>(maxOutputSamples) > std::numeric_limits<std::size_t>::max() / frameBytes) return SRC_UTILITY_ERROR_INVALID_POINTER;
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
+    if (outBytes > 0 && !GuestWritable_nid_no_patch(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
     std::vector<std::uint8_t> outLocal(outBytes);
     AjmBuffer outAjm{outLocal.data(), outLocal.size()};
 
@@ -388,8 +391,16 @@ int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, con
     if (channels == 0 || channels > SRC_UTILITY_MAX_CHANNELS) return SRC_UTILITY_ERROR_INVALID_HANDLE;
 
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
+    if (static_cast<std::size_t>(inputSamples) > std::numeric_limits<std::size_t>::max() / frameBytes ||
+        static_cast<std::size_t>(maxOutputSamples) > std::numeric_limits<std::size_t>::max() / frameBytes) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
     const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
+    if ((inBytes > 0 && !GuestReadable_nid_no_patch(inputBuffer, inBytes)) ||
+        (outBytes > 0 && !GuestWritable_nid_no_patch(outputBuffer, outBytes))) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
     std::vector<std::uint8_t> inLocal(inBytes);
     if (inBytes > 0 && !CopyInPreserveErrno(inLocal.data(), inputBuffer, inBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;
     std::vector<std::uint8_t> outLocal(outBytes);
