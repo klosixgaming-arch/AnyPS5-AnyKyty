@@ -398,10 +398,10 @@ BoundBufferWrites(const ShaderRecompiler::IR::BufferResource& resource, uint64_t
 static constexpr uint64_t BufferReachMinimum = uint64_t {4} << 20u;
 static constexpr uint64_t BufferReachNotice  = uint64_t {256} << 20u;
 
-static std::optional<GuestRange> BufferReachRange(const ShaderRecompiler::IR::CompiledShaderInfo& program, size_t index,
-                                                  const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
-                                                  const PreparedBindings::BufferSource& source,
-                                                  const ShaderRecompiler::IR::BufferReachDispatch& dispatch) {
+std::optional<GuestRange> ComputeBufferReachRange(const ShaderRecompiler::IR::CompiledShaderInfo& program, size_t index,
+                                                   const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
+                                                   const PreparedBindings::BufferSource& source,
+                                                   const ShaderRecompiler::IR::BufferReachDispatch& dispatch) {
 	namespace IR         = ShaderRecompiler::IR;
 	const auto& resource = program.info.buffers[index];
 	if (resource.reach.empty() || source.address == 0 || source.size < BufferReachMinimum || index >= snapshot.buffers.size()) {
@@ -5001,7 +5001,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		} else {
 			std::optional<GuestRange> reach;
 			if (dispatch != nullptr) {
-				reach = BufferReachRange(program, i, snapshot, source, *dispatch);
+				reach = ComputeBufferReachRange(program, i, snapshot, source, *dispatch);
 				if (reach && source.size >= BufferReachNotice) NoteBufferReach(program, i, source, *reach);
 			}
 			const uint64_t reach_addr = reach ? reach->address : 0u;
