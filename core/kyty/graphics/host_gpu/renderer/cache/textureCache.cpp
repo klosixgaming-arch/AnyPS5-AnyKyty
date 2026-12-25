@@ -2567,13 +2567,19 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (requested.IsBlock() && !cached.info.IsBlock()) {
 			return {ExpandImage(requested, cached_id, desc.Allocation())};
 		}
-		if ((requested.IsVolume() || cached.info.IsVolume()) &&
+		const bool readonly_type_alias =
+		    requested.type != cached.info.type && !BcAlias::Writes(binding) &&
+		    !cached.HasGpuContent() && !cached.binding.is_target && !cached.binding.shader_write &&
+		    !cached.info.HasMetadata() && !requested.HasMetadata() &&
+		    !cached.info.IsDepth() && !requested.IsDepth();
+		if (!readonly_type_alias && (requested.IsVolume() || cached.info.IsVolume()) &&
 		    (requested.data.size == cached.info.data.size ||
 		     (requested.type == cached.info.type && requested.resources == cached.info.resources &&
 		      requested.extent.depth > cached.info.extent.depth))) {
 			return {ExpandImage(requested, cached_id, desc.Allocation())};
 		}
-		if (requested.data.size == cached.info.data.size &&
+		if (!readonly_type_alias &&
+		    requested.data.size == cached.info.data.size &&
 		    requested.resources == cached.info.resources &&
 		    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format) &&
 		    (requested.type != cached.info.type
@@ -4516,6 +4522,24 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 				if (candidate != result && owner.registered && !keep_dirty &&
 				    BcAlias::NeedsResolve(m_slot_images[result].info, desc.type, owner)) {
 					BcAlias::Resolve(*this, candidate, result);
+				}
+			}
+		}
+		if (result && same_backing && BcAlias::Writes(desc.type) && candidates.size() > 1) {
+			const auto& resolved_info = m_slot_images[result].info;
+			for (const auto candidate: candidates) {
+				if (candidate == result) continue;
+				auto& owner = m_slot_images[candidate];
+				if (!owner.registered || owner.depth_id || owner.binding.is_target) continue;
+				if (ImageRangeOverlaps(owner.info.data.address, owner.info.data.size,
+				                       resolved_info.data.address, resolved_info.data.size) &&
+				    owner.info.type != resolved_info.type &&
+				    !owner.HasGpuContent()) {
+					if (owner.binding.is_bound) {
+						owner.binding.needs_rebind = true;
+						owner.StateChanged();
+					}
+					FreeImage(candidate);
 				}
 			}
 		}
