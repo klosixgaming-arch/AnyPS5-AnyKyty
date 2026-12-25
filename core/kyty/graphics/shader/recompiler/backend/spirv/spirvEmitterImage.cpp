@@ -756,21 +756,46 @@ uint32_t StoreBankedTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint
 		                  : mem.data_bits == 16u ? EmitF16BitsToF32(state, raw)
 		                                         : Unary(state, spv::OpBitcast, TypeF32(state), raw);
 	}
-	uint32_t values[4] {zero, zero, zero, zero};
-	for (uint32_t component = 0; component < 4u; component++) {
-		for (uint32_t source = 4u; source-- > 0u;) {
-			if (sources[source] == 0u) continue;
-			const auto selector = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpBitFieldUExtract, u32, selector, bank,
-			                          ConstantU32(state, IR::ImageBankSwizzleShift + source * 3u), ConstantU32(state, 3u));
-			const auto hit = Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 4u + component));
-			values[component] = Select(state, scalar, hit, sources[source], values[component]);
-		}
-	}
-	const auto texel = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpCompositeConstruct, integer ? TypeU32Vector(state, 4) : TypeF32Vector(state, 4),
-	                          texel, values[0], values[1], values[2], values[3]);
-	return texel;
+	const auto vec4_type        = integer ? TypeU32Vector(state, 4) : TypeF32Vector(state, 4);
+	const auto swizzle_mask     = ConstantU32(state, 0xfffu << IR::ImageBankSwizzleShift);
+	const auto identity_swizzle = ConstantU32(state, IR::ShaderImageIdentitySwizzle << IR::ImageBankSwizzleShift);
+	const auto is_identity      = Binary(state, spv::OpIEqual, TypeBool(state),
+	                                     Binary(state, spv::OpBitwiseAnd, u32, bank, swizzle_mask),
+	                                     identity_swizzle);
+	return EmitValueIfElse(
+	    state, is_identity, vec4_type,
+	    [&] {
+		    const auto texel = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpCompositeConstruct, vec4_type, texel,
+		                              sources[0] != 0u ? sources[0] : zero,
+		                              sources[1] != 0u ? sources[1] : zero,
+		                              sources[2] != 0u ? sources[2] : zero,
+		                              sources[3] != 0u ? sources[3] : zero);
+		    return texel;
+	    },
+	    [&] {
+		    std::array<uint32_t, 4> selectors {};
+		    for (uint32_t source = 0; source < 4u; source++) {
+			    if (sources[source] == 0u) continue;
+			    selectors[source] = state.builder.AllocateId();
+			    state.builder.AddFunction(spv::OpBitFieldUExtract, u32, selectors[source], bank,
+			                              ConstantU32(state, IR::ImageBankSwizzleShift + source * 3u),
+			                              ConstantU32(state, 3u));
+		    }
+		    uint32_t values[4] {zero, zero, zero, zero};
+		    for (uint32_t component = 0; component < 4u; component++) {
+			    for (uint32_t source = 4u; source-- > 0u;) {
+				    if (sources[source] == 0u) continue;
+				    const auto hit = Binary(state, spv::OpIEqual, TypeBool(state), selectors[source],
+				                            ConstantU32(state, 4u + component));
+				    values[component] = Select(state, scalar, hit, sources[source], values[component]);
+			    }
+		    }
+		    const auto texel = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpCompositeConstruct, vec4_type, texel, values[0], values[1],
+		                              values[2], values[3]);
+		    return texel;
+	    });
 }
 
 uint32_t StoreTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t data, bool integer) {

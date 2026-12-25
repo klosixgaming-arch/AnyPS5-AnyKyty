@@ -867,13 +867,65 @@ uint32_t EmitGetBuiltin(ValueEmitContext& ctx, IR::Value kind, IR::Value index) 
 	return EmitBuiltinU32(ctx.state, static_cast<IR::StageInputKind>(kind.U32()), index.U32());
 }
 
+void EmitDispatchThreadExtents(EmitterState& state) {
+	state.dispatch_thread_extents = {};
+	if (state.program.stage != ShaderType::Compute || !state.program.info.uses_dispatch_threads ||
+	    state.program.bindings.dispatch_thread_dword == IR::PushData::NoStart) {
+		return;
+	}
+	const auto start    = state.program.bindings.dispatch_thread_dword;
+	const auto u32      = TypeU32(state);
+	const auto v3       = TypeU32Vector(state, 3);
+	const auto marker   = EmitShaderDataDwordLoad(state, start);
+	const auto indirect = Binary(state, spv::OpIEqual, TypeBool(state), marker,
+	                             ConstantU32(state, IR::DispatchExtentAddressMarker));
+	const auto extents  = EmitValueIfElse(
+	    state, indirect, v3,
+	    [&] {
+		    const auto base = PackU64(
+		        state, EmitShaderDataDwordLoad(state, start + IR::DispatchExtentAddressDword),
+		        EmitShaderDataDwordLoad(state, start + IR::DispatchExtentAddressDword + 1u));
+		    std::array<uint32_t, 3> loaded {};
+		    for (uint32_t axis = 0; axis < 3u; ++axis) {
+			    const auto address = axis == 0u ? base
+			                                    : Binary(state, spv::OpIAdd, TypeU64(state), base,
+			                                             ConstantU64(state, axis * 4u));
+			    loaded[axis] = state.builder.AllocateId();
+			    state.builder.AddFunction(
+			        spv::OpLoad, u32, loaded[axis],
+			        Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address),
+			        spv::MemoryAccessAlignedMask, 4u);
+		    }
+		    const auto result = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpCompositeConstruct, v3, result, loaded[0], loaded[1],
+		                              loaded[2]);
+		    return result;
+	    },
+	    [&] {
+		    const auto x      = Unary(state, spv::OpNot, u32, marker);
+		    const auto y      = Unary(state, spv::OpNot, u32, EmitShaderDataDwordLoad(state, start + 1u));
+		    const auto z      = Unary(state, spv::OpNot, u32, EmitShaderDataDwordLoad(state, start + 2u));
+		    const auto result = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpCompositeConstruct, v3, result, x, y, z);
+		    return result;
+	    });
+	for (uint32_t axis = 0; axis < 3u; ++axis) {
+		state.dispatch_thread_extents[axis] = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, u32, state.dispatch_thread_extents[axis],
+		                          extents, axis);
+	}
+}
+
 uint32_t EmitGetDispatchThreadExtent(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto start = state.program.bindings.dispatch_thread_dword;
 	if (start == IR::PushData::NoStart || !inst.Arg(0).IsImmediate() || inst.Arg(0).U32() >= 3u) {
 		ctx.Fail(inst, "invalid dispatch thread extent");
 	}
-	const auto axis     = inst.Arg(0).U32();
+	const auto axis = inst.Arg(0).U32();
+	if (state.dispatch_thread_extents[axis] != 0u) {
+		return state.dispatch_thread_extents[axis];
+	}
 	const auto u32      = TypeU32(state);
 	const auto marker   = EmitShaderDataDwordLoad(state, start);
 	const auto word     = axis == 0u ? marker : EmitShaderDataDwordLoad(state, start + axis);

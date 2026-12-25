@@ -424,6 +424,7 @@ struct EmitterState {
 	spv::StorageClass                                lds_storage_class = spv::StorageClassFunction;
 	spv::StorageClass                                scratch_storage_class = spv::StorageClassFunction;
 	uint32_t                                         lds_base_dwords         = 0;
+	std::array<uint32_t, 3>                          dispatch_thread_extents {};
 	uint32_t                                         lds_variable            = 0;
 	uint32_t                                         lds_u64_variable        = 0;
 	std::array<uint32_t, 2>                          scratch_variable {};
@@ -768,6 +769,7 @@ struct MemoryResourceAccess {
 uint32_t EmitAccessLoad(EmitterState& state, uint32_t type, uint32_t pointer, const MemoryResourceAccess& access);
 void     EmitAccessStore(EmitterState& state, uint32_t pointer, uint32_t value, const MemoryResourceAccess& access);
 void EmitTableMode(EmitterState& state);
+void EmitDispatchThreadExtents(EmitterState& state);
 uint32_t TypePhysicalStorageBufferPointer(EmitterState& state, uint32_t bits);
 
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
