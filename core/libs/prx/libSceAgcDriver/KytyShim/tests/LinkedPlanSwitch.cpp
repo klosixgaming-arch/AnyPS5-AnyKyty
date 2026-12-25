@@ -213,6 +213,8 @@ void PrecookedLinkings() {
 	Check(run.exact == Dispatches, "the resources of a dispatch differ from a fresh translation of its linked code in " +
 	                                   std::to_string(Dispatches - run.exact) + " dispatches");
 	Check(run.watched == Dispatches, "the plan does not watch the leaf the dispatch linked");
+	Check(program.ahead_call_snapshots != nullptr && program.ahead_call_snapshots->size() == 2u,
+	      "the ahead call snapshots keep both alternating leaves");
 
 	Memory memory {{FirstLeaf, FirstCode}, {SecondLeaf, SecondCode}};
 	const auto user_data = UserData(SecondLeaf);

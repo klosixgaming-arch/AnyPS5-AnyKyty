@@ -853,11 +853,14 @@ private:
 			std::vector<uint32_t>                     call_words;
 			std::vector<uint32_t>                     function_code;
 			std::vector<std::pair<uint64_t, uint64_t>> source_reads;
+			std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> resource_plan;
 		};
+		using AheadCallSnapshotList = std::vector<std::shared_ptr<const AheadCallSnapshot>>;
 		const ShaderModule* GenericModule(uint32_t cursor) const;
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
 		std::unique_ptr<ExpandCache>                   expand_cache;
 		std::shared_ptr<const AheadCallSnapshot>       ahead_call_snapshot;
+		std::shared_ptr<const AheadCallSnapshotList>   ahead_call_snapshots;
 		std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> resource_plan =
 		    std::make_shared<const ShaderRecompiler::IR::ResourcePlan>();
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
