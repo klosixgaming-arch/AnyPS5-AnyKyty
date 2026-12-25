@@ -1248,6 +1248,83 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 	return failure;
 }
 
+const char* CheckTexturePoolSelection(GraphicContext& graphics) {
+	if (!graphics.maintenance4_enabled || graphics.small_texture_pool == nullptr ||
+	    graphics.heap_texture_pool == nullptr) {
+		return nullptr;
+	}
+	const auto make_info = [](uint32_t width, uint32_t height) {
+		return vk::ImageCreateInfo {
+		    .imageType     = vk::ImageType::e2D,
+		    .format        = vk::Format::eR8G8B8A8Unorm,
+		    .extent        = {width, height, 1},
+		    .mipLevels     = 1,
+		    .arrayLayers   = 1,
+		    .samples       = vk::SampleCountFlagBits::e1,
+		    .tiling        = vk::ImageTiling::eOptimal,
+		    .usage         = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+		    .sharingMode   = vk::SharingMode::eExclusive,
+		    .initialLayout = vk::ImageLayout::eUndefined};
+	};
+	const auto fits_pool = [&](const vk::ImageCreateInfo& info, uint32_t memory_type,
+	                           uint64_t min_bytes, uint64_t max_bytes) {
+		if (memory_type == UINT32_MAX) {
+			return false;
+		}
+		const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &info};
+		const auto details = graphics.device.getImageMemoryRequirements<vk::MemoryRequirements2,
+		                                                                vk::MemoryDedicatedRequirements>(query);
+		const auto& requirements = details.get<vk::MemoryRequirements2>().memoryRequirements;
+		const auto& dedicated    = details.get<vk::MemoryDedicatedRequirements>();
+		return !dedicated.requiresDedicatedAllocation && requirements.size > min_bytes &&
+		       requirements.size <= max_bytes &&
+		       (requirements.memoryTypeBits & (uint32_t {1} << memory_type)) != 0u;
+	};
+	struct Case {
+		uint32_t        width;
+		uint32_t        height;
+		ImageAllocation allocation;
+		bool            expect_small;
+		bool            expect_heap;
+		bool            check_pool_fit;
+	};
+	const bool low_vram = graphics.IsLowVramDiscreteGpu();
+	const Case cases[] {
+	    {64u, 64u, ImageAllocation::Texture, true, false, false},
+	    {512u, 512u, ImageAllocation::HeapTexture, false, true, false},
+	    {1024u, 512u, ImageAllocation::HeapTexture, false, true, false},
+	    {2048u, 768u, ImageAllocation::HeapTexture, false, !low_vram, true},
+	};
+	const char* failure = nullptr;
+	for (const auto& test: cases) {
+		const auto info = make_info(test.width, test.height);
+		VulkanImage image {};
+		if (!graphics.CreateImage(info, image, test.allocation)) {
+			failure = "texture pool selection image creation failed";
+			break;
+		}
+		const bool eligible = !test.check_pool_fit ||
+		                      fits_pool(info, graphics.heap_texture_pool_memory_type,
+		                                128ull << 10u, 8ull << 20u);
+		if (!image.spilled && eligible) {
+			if (test.expect_small && (!image.small_pool || image.heap_pool)) {
+				failure = "small texture did not use small texture pool";
+			} else if (test.expect_heap && (image.small_pool || !image.heap_pool)) {
+				failure = "heap texture did not use heap texture pool";
+			} else if (!test.expect_small && !test.expect_heap &&
+			           (image.small_pool || image.heap_pool)) {
+				failure = "oversized low-VRAM heap texture unexpectedly used texture pool";
+			}
+		}
+		graphics.DeleteImage(image);
+		if (failure != nullptr) {
+			break;
+		}
+	}
+	(void)graphics.TrimRecycledImages();
+	return failure;
+}
+
 int RunVramTest(bool mapped, bool wait_for_minute, bool spill_content) {
 	const uint64_t guest_bytes = spill_content ? SpillGuestBytes : GuestBytes;
 	const char* name = spill_content ? "kyty_shim_texture_spill_content" :
@@ -1279,6 +1356,9 @@ int RunVramTest(bool mapped, bool wait_for_minute, bool spill_content) {
 	const bool invalid_range = mapped && !GuestRange {address, guest_bytes}.Valid();
 	gpu.graphics.StartMemoryMinutes();
 	const char* failure = invalid_range ? nullptr : CheckVramCase(gpu.graphics, address, gpu.acceleration_storage, spill_content);
+	if (failure == nullptr && !mapped && !spill_content) {
+		failure = CheckTexturePoolSelection(gpu.graphics);
+	}
 	gpu.graphics.TrimRecycledImages();
 	if (wait_for_minute) std::this_thread::sleep_for(std::chrono::seconds(61));
 	gpu.graphics.StopMemoryMinutes();
