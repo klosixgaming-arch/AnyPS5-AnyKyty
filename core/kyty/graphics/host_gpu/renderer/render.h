@@ -217,7 +217,8 @@ public:
 	void FlushDeferredHostReadBarriers() const;
 
 	[[nodiscard]] CommandRecorder Handle() const {
-		return m_stream != nullptr ? CommandRecorder(m_stream) : CommandRecorder(m_buffer);
+		return m_stream != nullptr ? CommandRecorder(m_stream, &m_image_heap_bind)
+		                           : CommandRecorder(m_buffer, &m_image_heap_bind);
 	}
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
@@ -253,8 +254,9 @@ private:
 
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
-	mutable vk::PipelineStageFlags m_pending_shader_writes;
+	mutable vk::PipelineStageFlags               m_pending_shader_writes;
 	mutable std::vector<DeferredHostReadBarrier> m_deferred_host_read_barriers;
+	mutable CommandRecorder::ImageHeapBindState  m_image_heap_bind;
 	const HW::Context*    m_registers   = nullptr;
 	const HW::UserConfig* m_user_config = nullptr;
 	const HW::Shader*     m_shaders     = nullptr;

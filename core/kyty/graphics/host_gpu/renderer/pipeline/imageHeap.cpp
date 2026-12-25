@@ -4655,13 +4655,12 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 			    image->binding.force_general) {
 				return false;
 			}
-			auto barriers = image->GetBarriers(
-			    image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+			const size_t added = image->AppendBarriers(
+			    m_commit_barriers, image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
 			    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
 			    std::nullopt);
-			if (!barriers.empty()) {
+			if (added != 0u) {
 				++cost.transits;
-				m_commit_barriers.insert(m_commit_barriers.end(), barriers.begin(), barriers.end());
 			}
 			return true;
 		});
@@ -4673,6 +4672,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		}
 	}
 	lap(cost.transit_barriers);
+	static_assert(CommandRecorder::ImageHeapBindState::SetIndex == IR::ImageHeapSet);
 	buffer.Handle().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
 }

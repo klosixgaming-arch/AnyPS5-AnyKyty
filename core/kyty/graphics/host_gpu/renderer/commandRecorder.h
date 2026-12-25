@@ -7,6 +7,7 @@
 #include "common/spscQueue.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -261,15 +262,39 @@ private:
 
 class CommandRecorder {
 public:
+	struct ImageHeapBindState {
+		static constexpr uint32_t SetIndex = 1u;
+
+		struct Slot {
+			vk::PipelineLayout layout = nullptr;
+			vk::DescriptorSet  set    = nullptr;
+		};
+
+		std::array<Slot, 2> slots {};
+
+		void Reset() noexcept { slots = {}; }
+
+		[[nodiscard]] static int SlotIndex(vk::PipelineBindPoint bind_point) noexcept {
+			if (bind_point == vk::PipelineBindPoint::eGraphics) return 0;
+			if (bind_point == vk::PipelineBindPoint::eCompute) return 1;
+			return -1;
+		}
+	};
+
 	CommandRecorder() = default;
-	explicit CommandRecorder(vk::CommandBuffer direct) noexcept: m_direct(direct) {}
-	explicit CommandRecorder(CommandStream* stream) noexcept: m_stream(stream) {}
+	explicit CommandRecorder(vk::CommandBuffer direct, ImageHeapBindState* image_heap_bind = nullptr) noexcept
+	    : m_direct(direct), m_image_heap_bind(image_heap_bind) {}
+	explicit CommandRecorder(CommandStream* stream, ImageHeapBindState* image_heap_bind = nullptr) noexcept
+	    : m_stream(stream), m_image_heap_bind(image_heap_bind) {}
 
 	[[nodiscard]] bool operator==(std::nullptr_t) const noexcept {
 		return m_stream == nullptr && m_direct == nullptr;
 	}
 	[[nodiscard]] vk::CommandBuffer Direct() const {
 		EXIT_IF(m_stream != nullptr || m_direct == nullptr);
+		if (m_image_heap_bind != nullptr) {
+			m_image_heap_bind->Reset();
+		}
 		return m_direct;
 	}
 	[[nodiscard]] const void* Identity() const noexcept {
@@ -768,8 +793,9 @@ private:
 	static void NoteRecordedWorkOp() noexcept;
 	void        StampGpu(Common::FrameProfile::GpuOp op) const;
 
-	vk::CommandBuffer m_direct = nullptr;
-	CommandStream*    m_stream = nullptr;
+	vk::CommandBuffer   m_direct          = nullptr;
+	CommandStream*      m_stream          = nullptr;
+	ImageHeapBindState* m_image_heap_bind = nullptr;
 };
 
 }

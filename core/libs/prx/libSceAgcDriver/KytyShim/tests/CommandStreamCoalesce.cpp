@@ -159,12 +159,78 @@ void ChunkBoundaryBreaksCoalescing() {
 	Require(stream.CommandCount() == before + 1, "barrier after chunk roll records fresh command");
 }
 
+void DeduplicatesImageHeapBinds() {
+	CommandStream                       stream;
+	CommandRecorder::ImageHeapBindState bind_state;
+	CommandRecorder                     recorder(&stream, &bind_state);
+
+	const vk::PipelineLayout layout_a {reinterpret_cast<VkPipelineLayout>(uintptr_t {0x1001})};
+	const vk::PipelineLayout layout_b {reinterpret_cast<VkPipelineLayout>(uintptr_t {0x1002})};
+	const vk::PipelineLayout layout_c {reinterpret_cast<VkPipelineLayout>(uintptr_t {0x1003})};
+	const vk::DescriptorSet  heap_a {reinterpret_cast<VkDescriptorSet>(uintptr_t {0x2001})};
+	const vk::DescriptorSet  heap_b {reinterpret_cast<VkDescriptorSet>(uintptr_t {0x2002})};
+	const vk::DescriptorSet  set0 {reinterpret_cast<VkDescriptorSet>(uintptr_t {0x2003})};
+
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout_a, 1u, 1u, &heap_a, 0u, nullptr);
+	Require(stream.CommandCount() == 1u, "first graphics set-1 bind records");
+
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout_a, 1u, 1u, &heap_a, 0u, nullptr);
+	Require(stream.CommandCount() == 1u, "duplicate graphics set-1 bind is skipped");
+
+	const std::array<uint32_t, 4> push_words {1u, 2u, 3u, 4u};
+	recorder.pushConstants(layout_a, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0u,
+	                       sizeof(push_words), push_words.data());
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout_a, 0u, 1u, &set0, 0u, nullptr);
+	vk::DescriptorBufferInfo buf_info {vk::Buffer {}, 0u, 64u};
+	vk::WriteDescriptorSet   write {};
+	write.dstSet          = set0;
+	write.dstBinding      = 0u;
+	write.descriptorCount = 1u;
+	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
+	write.pBufferInfo     = &buf_info;
+	recorder.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout_a, 0u, 1u, &write);
+	const auto after_same_layout = stream.CommandCount();
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout_a, 1u, 1u, &heap_a, 0u, nullptr);
+	Require(stream.CommandCount() == after_same_layout,
+	        "same-layout set-0 and push-constant updates preserve graphics set-1 bind");
+
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout_c, 1u, 1u, &heap_a, 0u, nullptr);
+	recorder.pushConstants(layout_c, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push_words), push_words.data());
+	const auto after_compute = stream.CommandCount();
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout_a, 1u, 1u, &heap_a, 0u, nullptr);
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout_c, 1u, 1u, &heap_a, 0u, nullptr);
+	Require(stream.CommandCount() == after_compute,
+	        "compute bind and compute push constants do not disturb graphics set-1 bind");
+
+	recorder.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout_b, 0u, 1u, &write);
+	const auto after_other_layout = stream.CommandCount();
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout_a, 1u, 1u, &heap_a, 0u, nullptr);
+	Require(stream.CommandCount() == after_other_layout + 1u,
+	        "different-layout set-0 push invalidates cached graphics set-1 bind");
+
+	recorder.pushConstants(layout_b, vk::ShaderStageFlagBits::eFragment, 0u, sizeof(push_words), push_words.data());
+	const auto after_other_push = stream.CommandCount();
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout_a, 1u, 1u, &heap_a, 0u, nullptr);
+	Require(stream.CommandCount() == after_other_push + 1u,
+	        "different-layout graphics push constants invalidate cached graphics set-1 bind");
+
+	const auto before_new_set = stream.CommandCount();
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout_a, 1u, 1u, &heap_b, 0u, nullptr);
+	Require(stream.CommandCount() == before_new_set + 1u, "different descriptor set handle rebinds set 1");
+
+	bind_state.Reset();
+	const auto before_reset = stream.CommandCount();
+	recorder.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout_a, 1u, 1u, &heap_b, 0u, nullptr);
+	Require(stream.CommandCount() == before_reset + 1u, "Reset clears cached set-1 bindings");
+}
+
 }
 
 int main() {
 	CoalescesAcrossStateCommands();
 	ActionAndRenderPassBreakCoalescing();
 	ChunkBoundaryBreaksCoalescing();
+	DeduplicatesImageHeapBinds();
 	std::printf("kyty_shim_command_stream_coalesce: ok\n");
 	return 0;
 }
