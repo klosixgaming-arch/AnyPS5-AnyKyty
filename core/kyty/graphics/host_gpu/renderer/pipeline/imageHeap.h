@@ -125,16 +125,20 @@ private:
 	};
 
 	struct ShapeKey {
-		uint64_t              step    = 0;
-		uint64_t              first   = 0;
-		uint32_t              profile = 0;
-		std::vector<uint32_t> fixed;
-		bool                  operator==(const ShapeKey&) const = default;
+		static constexpr size_t InlineFixed = 8;
+		uint64_t                          step         = 0;
+		uint64_t                          first        = 0;
+		uint32_t                          profile      = 0;
+		uint32_t                          inline_count = 0;
+		std::array<uint32_t, InlineFixed> inline_fixed {};
+		std::vector<uint32_t>             extra_fixed;
+		bool                              operator==(const ShapeKey&) const = default;
 	};
 	struct ShapeKeyHash {
 		size_t operator()(const ShapeKey& key) const noexcept {
 			size_t hash = (key.step * 0x9e3779b97f4a7c15ull) ^ (key.first * 0xc2b2ae3d27d4eb4full) ^ key.profile;
-			for (const auto kind: key.fixed) hash = hash * 31u + kind;
+			for (uint32_t i = 0; i < key.inline_count; ++i) hash = hash * 31u + key.inline_fixed[i];
+			for (const auto kind: key.extra_fixed) hash = hash * 31u + kind;
 			return hash;
 		}
 	};
@@ -391,7 +395,10 @@ private:
 		uint64_t                                   synced   = 0;
 		uint64_t                                   prepared = 0;
 		uint64_t                                   fallback_draw = 0;
-		uint32_t                                   idle     = 0;
+		uint64_t                                   owned_reg_epoch = 0;
+		uint32_t                                   owned_frame     = 0;
+		uint32_t                                   idle            = 0;
+		bool                                       owned_cached    = false;
 		bool                                       gpu_all  = false;
 		bool                                       cpu_all  = false;
 		bool                                       fresh    = true;
@@ -498,6 +505,7 @@ private:
 	    const ShaderRecompiler::IR::ImageResource& root);
 	[[nodiscard]] uint32_t KeyProfileFor(uint32_t profile, const ImageHeapSlots::KeyWordArray& words) const;
 	uint32_t Profile(const ShaderRecompiler::IR::ImageResource& root, bool table, bool bounded = false, bool fixed = false);
+	[[nodiscard]] uint32_t HeapProfile(const ShaderRecompiler::IR::ImageResource& root, bool bounded, bool fixed);
 	Shape&   FindShape(uint64_t step, uint64_t first, uint32_t profile, std::span<const uint32_t> fixed = {});
 	Shape&   ListShape(uint32_t profile, std::span<const uint32_t> fixed = {});
 	void     Discover(View& view);
@@ -516,8 +524,9 @@ private:
 	void     Report();
 	void     AppendJobs(View& view);
 	void     AdvanceSweep();
-	uint32_t InternList(Shape& shape, uint32_t kind, const Key& key);
-	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative);
+	uint32_t InternList(Shape& shape, uint32_t kind, const Key& key, bool unpark = false, bool* unparked = nullptr);
+	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative,
+	               bool unpark = false, bool* unparked = nullptr);
 	bool     Arm(Shape& shape, uint32_t kind, const DescriptorValue& value, uint32_t limit, uint32_t& arm);
 	void     Hash(uint32_t index);
 	bool     PublishProfile(uint32_t index, uint32_t profile);
@@ -625,6 +634,8 @@ private:
 	std::vector<View*>                                                  m_active;
 	std::vector<List*>                                                  m_active_lists;
 	uint64_t                                                            m_draw         = 1;
+	uint32_t                                                            m_draw_stamp   = 0;
+	bool                                                                m_draw_stamp_valid = false;
 	uint64_t                                                            m_admission_draw = 0;
 	uint64_t                                                            m_suspend_draw = 0;
 	uint32_t                                                            m_frame        = 1;
@@ -635,6 +646,7 @@ private:
 	std::vector<bool>                                                   m_bounded_profiles;
 	std::vector<bool>                                                   m_fixed_profiles;
 	std::vector<KeyProfiles>                                            m_key_profiles;
+	std::array<uint32_t, 1024>                                          m_heap_profile_cache {};
 	std::vector<Element>                                                m_elements;
 	std::vector<std::vector<Use>>                                       m_uses;
 	std::vector<uint32_t>                                               m_marked;
