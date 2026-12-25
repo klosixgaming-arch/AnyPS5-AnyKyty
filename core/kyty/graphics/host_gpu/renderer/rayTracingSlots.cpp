@@ -658,7 +658,7 @@ uint64_t RayTracing::UserPointer(const TlasSource& source, std::span<const uint3
 static_assert(ShaderRecompiler::IR::MaxRayQuerySources <= RayTracing::MaxContexts);
 
 void RayTracing::InvalidateContext(const CommandRecorder& command, uint32_t context) {
-	if (!m_enabled || !m_slots_initialized.load(std::memory_order_acquire) || context == 0 || context >= MaxContexts || m_context_table == nullptr) {
+	if (!m_enabled || !m_slots_initialized.load(std::memory_order_acquire) || context >= MaxContexts || m_context_table == nullptr) {
 		return;
 	}
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eAllCommands,
@@ -1729,11 +1729,6 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 		                     .root        = slot.root,
 		                     .leaf_count  = slot.leaf_count};
 		UpdateBuffer(command, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride, &info, sizeof(info));
-		if (slot.capacity1 != 0) {
-			command.fillBuffer(slot.entries.buffer->Handle(),
-			                   slot.entries.offset + AlphaRecordsOffset(slot.capacity0, slot.capacity1),
-			                   uint64_t {slot.capacity1} * 32, 0);
-		}
 		if (slot.table_index != UINT32_MAX) {
 			const uint32_t encoded = index + 1;
 			UpdateBuffer(command, *m_upload, m_table->Handle(), uint64_t {slot.table_index} * TableStride + 8,
@@ -1750,6 +1745,15 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 			}
 			command.fillBuffer(slot.entries.buffer->Handle(), slot.entries.offset, slot.entries.size,
 			                   0xffffffffu);
+		}
+		if (slot.capacity1 != 0) {
+			if (!slot.layout.empty()) {
+				MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+				              vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+			}
+			command.fillBuffer(slot.entries.buffer->Handle(),
+			                   slot.entries.offset + AlphaRecordsOffset(slot.capacity0, slot.capacity1),
+			                   uint64_t {slot.capacity1} * 32, 0);
 		}
 	}
 	for (size_t done = 0; done < layouts.size();) {
@@ -2347,7 +2351,8 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	}
 	MemoryBarrier(command, AsBuildStage | vk::PipelineStageFlagBits2::eComputeShader,
 	              vk::AccessFlagBits2::eAccelerationStructureWriteKHR | vk::AccessFlagBits2::eShaderWrite,
-	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer,
+	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eAllGraphics |
+	                  vk::PipelineStageFlagBits2::eTransfer,
 	              vk::AccessFlagBits2::eAccelerationStructureReadKHR | vk::AccessFlagBits2::eShaderRead |
 	                  vk::AccessFlagBits2::eTransferRead);
 	StampPhase(command, 3);

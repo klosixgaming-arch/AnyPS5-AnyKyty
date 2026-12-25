@@ -680,10 +680,17 @@ void Swapchain::Create() {
 	    surface.capabilities.supportedTransforms & vk::SurfaceTransformFlagBitsKHR::eIdentity
 	        ? vk::SurfaceTransformFlagBitsKHR::eIdentity
 	        : surface.capabilities.currentTransform;
-	const auto composite =
-	    surface.capabilities.supportedCompositeAlpha & vk::CompositeAlphaFlagBitsKHR::eOpaque
-	        ? vk::CompositeAlphaFlagBitsKHR::eOpaque
-	        : vk::CompositeAlphaFlagBitsKHR::eInherit;
+	auto composite = vk::CompositeAlphaFlagBitsKHR::eOpaque;
+	if (!(surface.capabilities.supportedCompositeAlpha & composite)) {
+		for (const auto candidate: {vk::CompositeAlphaFlagBitsKHR::ePreMultiplied,
+		                            vk::CompositeAlphaFlagBitsKHR::ePostMultiplied,
+		                            vk::CompositeAlphaFlagBitsKHR::eInherit}) {
+			if (surface.capabilities.supportedCompositeAlpha & candidate) {
+				composite = candidate;
+				break;
+			}
+		}
+	}
 
 	const auto format = SelectFormat();
 	m_format                      = format.format;
@@ -818,7 +825,7 @@ void Swapchain::ReleaseRetired() {
 
 void Swapchain::Destroy(bool wait_queue) {
 	if (m_handle == nullptr && m_image_acquired.empty() && m_render_complete.empty() &&
-	    m_image_views.empty()) {
+	    m_image_views.empty() && m_retired.empty()) {
 		return;
 	}
 	auto& graphics = m_window.graphic_ctx;
@@ -1318,7 +1325,7 @@ void Swapchain::DrawFsr(vk::CommandBuffer command, Presenter::Frame* source,
 	to_upscale_read.subresourceRange.layerCount     = 1;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
 	                        vk::PipelineStageFlagBits::eFragmentShader,
-	                        vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
+	                        vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1,
 	                        &to_upscale_read);
 
 	vk::RenderingAttachmentInfo rcas_attachment {};

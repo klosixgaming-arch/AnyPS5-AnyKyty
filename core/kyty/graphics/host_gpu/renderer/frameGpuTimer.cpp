@@ -179,10 +179,10 @@ void FrameGpuTimer::Close() {
 	auto& record = m_records[static_cast<uint32_t>(m_active)];
 	SetGpuOps(false);
 	m_identity.store(nullptr, std::memory_order_relaxed);
-	record.state.store(Closed, std::memory_order_release);
-	if (record.abandon.load(std::memory_order_acquire)) {
+	record.state.store(Closed, std::memory_order_seq_cst);
+	if (record.abandon.load(std::memory_order_seq_cst)) {
 		uint32_t expected = Closed;
-		record.state.compare_exchange_strong(expected, Abandoned, std::memory_order_acq_rel);
+		record.state.compare_exchange_strong(expected, Abandoned, std::memory_order_seq_cst);
 	}
 	m_active  = -1;
 	m_closing = false;
@@ -203,9 +203,9 @@ int32_t FrameGpuTimer::OnFlip(uint64_t ending_frame, uint32_t every) {
 void FrameGpuTimer::Abandon(int32_t slot) {
 	if (slot < 0 || static_cast<uint32_t>(slot) >= Records) return;
 	auto& record = m_records[static_cast<uint32_t>(slot)];
-	record.abandon.store(true, std::memory_order_release);
+	record.abandon.store(true, std::memory_order_seq_cst);
 	uint32_t expected = Closed;
-	record.state.compare_exchange_strong(expected, Abandoned, std::memory_order_acq_rel);
+	record.state.compare_exchange_strong(expected, Abandoned, std::memory_order_seq_cst);
 }
 
 bool FrameGpuTimer::HasCompleted(const Record& record) {

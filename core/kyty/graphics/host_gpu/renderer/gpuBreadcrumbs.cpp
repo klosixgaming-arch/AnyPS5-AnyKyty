@@ -209,9 +209,13 @@ void History::Report(GraphicContext& graphics, vk::Result result, const char* ca
 		std::fflush(file);
 		if (graphics.checkpoints_enabled && graphics.queue) {
 			uint32_t count = 0;
-			graphics.queue.getCheckpointDataNV(&count, nullptr);
-			std::vector<vk::CheckpointDataNV> data(count);
-			if (count) graphics.queue.getCheckpointDataNV(&count, data.data());
+			std::vector<vk::CheckpointDataNV> data;
+			{
+				Common::LockGuard queue_lock(graphics.queue_mutex);
+				graphics.queue.getCheckpointDataNV(&count, nullptr);
+				data.resize(count);
+				if (count) graphics.queue.getCheckpointDataNV(&count, data.data());
+			}
 			std::fprintf(file, "VK_NV_device_diagnostic_checkpoints: %u\n", count);
 			uintptr_t top = 0;
 			uintptr_t bottom = 0;

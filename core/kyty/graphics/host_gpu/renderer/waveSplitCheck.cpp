@@ -69,7 +69,8 @@ bool WaveSplitCheck::Prepare() {
 		if (graphics.queue_family < count) m_timestamp_bits = families[graphics.queue_family].timestampValidBits;
 		vk::QueryPoolCreateInfo info {.queryType = vk::QueryType::eTimestamp,
 		                              .queryCount = static_cast<uint32_t>(4 * m_pending.size())};
-		if (m_timestamp_bits != 0 && graphics.device.createQueryPool(&info, nullptr, &m_timestamps) != vk::Result::eSuccess) {
+		if (m_timestamp_bits != 0 && graphics.occlusion_queries_enabled &&
+		    graphics.device.createQueryPool(&info, nullptr, &m_timestamps) != vk::Result::eSuccess) {
 			m_timestamps = nullptr;
 		}
 		return true;
@@ -265,9 +266,17 @@ void WaveSplitCheck::AfterPairs(const PreparedBindings& bindings) {
 		place.at    = output.at;
 	}
 	if (!same) {
-		std::lock_guard lock(m_mutex);
-		Refuse(m_hash, reason.empty() ? std::string("the lane pair variant writes other outputs") : reason);
-		m_pending[m_slot].busy = false;
+		{
+			std::lock_guard lock(m_mutex);
+			Refuse(m_hash, reason.empty() ? std::string("the lane pair variant writes other outputs") : reason);
+		}
+		const auto slot = m_slot;
+		m_context.GetCommandScheduler().DeferHostOperation([weak = weak_from_this(), slot] {
+			if (const auto self = weak.lock()) {
+				std::lock_guard lock(self->m_mutex);
+				self->m_pending[slot].busy = false;
+			}
+		});
 		return;
 	}
 	auto& scheduler = m_context.GetCommandScheduler();
