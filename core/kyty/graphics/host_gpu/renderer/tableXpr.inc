@@ -1604,7 +1604,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			if (current && (held.registration & TableXpr::RingCopyMark) != 0) {
 				if (Role() == 0 && spec == nullptr &&
 				    held.registration == (TableXpr::RingCopyMark | DrawWindow()) &&
-				    cpu_epoch(held.address, held.size) == held.cpu_epoch &&
+				    mirror_cpu_epoch(held.address, held.size) == held.cpu_epoch &&
 				    !buffer_cache.IsRegionGpuModified(held.address, held.size)) {
 					LiveCounters::Add(LiveCounters::TableRingShared);
 					LiveCounters::Add(LiveCounters::TableRingSharedBytes, held.size);
@@ -1652,7 +1652,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						                         : nullptr;
 						const auto observation = DrawWindow();
 						const auto tick        = m_context.GetCommandScheduler().CurrentTick();
-						const auto cpu         = buffer_cache.CpuModificationEpoch(address, size);
+						const auto cpu         = spec == nullptr ? mirror_cpu_epoch(address, size)
+						                                         : buffer_cache.CpuModificationEpoch(address, size);
 						vk::DeviceAddress device = 0;
 						if (shared != nullptr && cpu != 0 && shared->address == address && shared->size == size &&
 						    shared->observation == observation && shared->tick == tick && shared->cpu_epoch == cpu) {
@@ -1698,14 +1699,16 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					const auto [owner, offset] = buffer_cache.ObtainRange(address, size, false, formatted);
 					registration = buffer_cache.RegistrationEpoch();
 					region_epochs.fill({UINT64_MAX, 0});
-					fresh.cpu_epoch = spec == nullptr ? mirror_cpu_epoch(address, size) : buffer_cache.CpuModificationEpoch(address, size);
 					const bool still_cpu_modified = buffer_cache.IsRegionCpuModified(address, size);
-					if (!buffer_cache.InMirror(owner) || still_cpu_modified)
+					if (!buffer_cache.InMirror(owner) || (spec != nullptr && still_cpu_modified))
 						return Spec::Refuse(owner == nullptr ? "blocks: read no owner"
 						                    : still_cpu_modified ? "blocks: read still CPU-modified"
 						                                         : "blocks: read not from the mirror"),
 						       false;
-					if (spec != nullptr && buffer_cache.IsRegionCpuDirty(address, size)) fresh.cpu_epoch = 0;
+					fresh.cpu_epoch = still_cpu_modified || (spec != nullptr && buffer_cache.IsRegionCpuDirty(address, size))
+					                      ? 0u
+					                      : (spec == nullptr ? mirror_cpu_epoch(address, size)
+					                                         : buffer_cache.CpuModificationEpoch(address, size));
 					fresh.device       = owner->BufferDeviceAddress() + offset;
 					fresh.dwords       = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
 					fresh.address      = address;
@@ -2062,12 +2065,19 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		if (known.first != region) known = {region, buffer_cache.CpuModificationEpoch(address, size)};
 		return known.second;
 	};
+	const auto mirror_cpu_epoch = [&](uint64_t address, uint64_t size) {
+		if (address / TRACKER_REGION_SIZE == (address + size - 1) / TRACKER_REGION_SIZE) {
+			return buffer_cache.RangeWrittenModificationEpoch(address, size);
+		}
+		return cpu_epoch(address, size);
+	};
 	const auto obtain = [&](TableXpr::HeldBuffer& held, uint64_t address, uint64_t size,
 	                        auto&& prepare) -> std::pair<Buffer*, uint64_t> {
 		const auto* spec = spec_state;
 		if (held.buffer != nullptr && address >= held.begin && address + size <= held.end &&
 		    held.registration == buffer_cache.RegistrationEpoch() && held.cpu_epoch != 0 &&
-		    cpu_epoch(held.begin, held.end - held.begin) == held.cpu_epoch &&
+		    (spec == nullptr ? mirror_cpu_epoch(held.begin, held.end - held.begin)
+		                     : cpu_epoch(held.begin, held.end - held.begin)) == held.cpu_epoch &&
 		    (spec == nullptr || !spec->JournalIntersects(address, size))) {
 			if (spec != nullptr) spec_state->NoteBufferRange(address, size);
 			return {held.buffer, held.buffer->Offset(address)};
@@ -2082,12 +2092,14 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			const auto region = address & ~(TRACKER_REGION_SIZE - 1);
 			auto [begin, end] = buffer_cache.OwnedRun(address, size, region, region + TRACKER_REGION_SIZE);
 			if (address + size <= end) {
-				const auto epoch = buffer_cache.CpuModificationEpoch(begin, end - begin);
-				if (buffer_cache.IsRegionCpuModified(begin, end - begin)) {
+				const bool modified = buffer_cache.IsRegionCpuModified(begin, end - begin);
+				if (modified) {
 					begin = address;
 					end   = address + size;
 				}
-				if (epoch != 0 && !buffer_cache.IsRegionCpuDirty(begin, end - begin))
+				const auto epoch = spec == nullptr ? mirror_cpu_epoch(begin, end - begin)
+				                                   : buffer_cache.CpuModificationEpoch(begin, end - begin);
+				if (epoch != 0 && (!modified || !buffer_cache.IsRegionCpuDirty(begin, end - begin)))
 					held = {begin, end, epoch, spec_state != nullptr ? registration_before : buffer_cache.RegistrationEpoch(),
 					        result.first};
 			}
