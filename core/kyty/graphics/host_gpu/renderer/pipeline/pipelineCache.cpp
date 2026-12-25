@@ -745,6 +745,24 @@ bool GuestReadLog::ReadCallBytes(uint64_t address, std::span<uint32_t> values) {
 	return Read(address, values.data(), values.size_bytes(), true);
 }
 
+bool GuestReadLog::PeekCallBytes(uint64_t address, std::span<uint32_t> values) const {
+	if (values.empty() || values.size_bytes() > UINT32_MAX ||
+	    Libs::LibKernel::Memory::MayBeGpuWritten(address, values.size_bytes()) ||
+	    Libs::LibKernel::Memory::MayHaveGpuBytesAhead(address, values.size_bytes())) {
+		return false;
+	}
+	if (!WaitUnknownGuestWrites(address, values.size_bytes(), false)) {
+		return false;
+	}
+	if (!Libs::LibKernel::Memory::TryReadBacking(address, values.data(), values.size_bytes())) {
+		return false;
+	}
+	if (t_pipeline_scratch) {
+		(void)t_pipeline_scratch->ahead_guest_writes.Apply(address, values.data(), values.size_bytes());
+	}
+	return true;
+}
+
 void GuestReadLog::RecordLoad(uint64_t address, uint32_t value, uint32_t flat_slot) {
 	if (flat_slot == ShaderRecompiler::IR::ZeroTestSlot) {
 		Append(address, &value, sizeof(value), false, true);
@@ -1580,14 +1598,26 @@ void PipelineCache::Program::PublishAheadCallSnapshot() {
 		return;
 	}
 	const auto code = FunctionCode();
-	if (!call_source->expand_calls && ahead_call_snapshot && !ahead_call_snapshot->expand_calls &&
+	if (!call_source->expand_calls && ahead_call_snapshot && ahead_call_snapshots &&
+	    !ahead_call_snapshot->expand_calls &&
 	    ahead_call_snapshot->resource_plan == resource_plan &&
+	    ahead_call_snapshot->call_targets == &call_source->call_targets &&
 	    ahead_call_snapshot->call_words == call_source->call_words &&
 	    ahead_call_snapshot->source_reads == call_source->reads &&
 	    ahead_call_snapshot->function_code.size() == code.size() &&
 	    std::ranges::equal(ahead_call_snapshot->function_code, code) &&
 	    ahead_call_snapshot->call_sites.size() == call_source->calls.size()) {
-		return;
+		bool sites_match = true;
+		for (size_t i = 0; i < call_source->calls.size(); ++i) {
+			const auto& function = call_source->linked->functions[i];
+			const auto  expected = std::span(call_source->linked->code).subspan(function.offset, function.size);
+			if (ahead_call_snapshot->call_sites[i].target != call_source->calls[i].target ||
+			    !std::ranges::equal(ahead_call_snapshot->call_sites[i].expected, expected)) {
+				sites_match = false;
+				break;
+			}
+		}
+		if (sites_match) return;
 	}
 	auto snapshot          = std::make_shared<AheadCallSnapshot>();
 	snapshot->expand_calls = call_source->expand_calls;
@@ -4676,26 +4706,12 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		const auto pending_write = (t_pipeline_scratch && !t_pipeline_scratch->ahead_guest_writes.writes.empty())
 		                               ? AheadPendingWrite
 		                               : nullptr;
-		auto&             heap_requests = ahead.heap_requests[stage_index];
-		DeferredImageHeap deferred_heap(heap_requests, generic != nullptr);
-		std::optional<ExactDeferredImageHeap> exact_deferred_heap;
-		if (exact_heap_mod != nullptr && generic == nullptr) {
-			exact_deferred_heap.emplace(heap_requests, active_plan->info.images, exact_heap_mod->specialization.images);
-		}
-		heap_requests.clear();
-		ShaderRecompiler::IR::ImageHeapSource* heap_source = nullptr;
-		if (exact_deferred_heap.has_value()) {
-			heap_source = &*exact_deferred_heap;
-		} else if (std::is_same_v<InputInfo, ShaderComputeInputInfo> ||
-		           (generic != nullptr && generic->info.info.uses_image_heap)) {
-			heap_source = &deferred_heap;
-		}
 		ShaderRecompiler::IR::SrtRuntime runtime {
 		    .user_data                  = std::span(params.user_data).first(params.user_data_count),
 		    .shader_base                = params.Base(),
 		    .userdata                   = &ahead.reads,
 		    .read_specialization_memory = ReadAheadStrict,
-		    .image_heap                 = heap_source,
+		    .image_heap                 = nullptr,
 		    .record_load                = RecordAheadLoad,
 		    .record_loads               = RecordAheadLoads,
 		    .gpu_produced               = AheadGpuProduced,
@@ -4724,10 +4740,77 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 					ahead.reads.Fail(AheadRefusal::Calls);
 					return nullptr;
 				}
-				const size_t walk_reads = call_scratch.call_reads.size();
-				bool matched = true;
-				for (size_t s = 0; s < call_snapshot->call_sites.size(); ++s) {
-					const auto& site = call_snapshot->call_sites[s];
+				const size_t walk_reads      = call_scratch.call_reads.size();
+				const bool   multi_snapshots = call_snapshots && call_snapshots->size() > 1u;
+				if (multi_snapshots) {
+					struct ObservedSite {
+						uint64_t              address = 0;
+						std::vector<uint32_t> words;
+					};
+					std::vector<ObservedSite> observed_cache;
+					const auto peek_cached = [&](uint64_t addr, size_t word_count) -> std::span<const uint32_t> {
+						for (auto& entry: observed_cache) {
+							if (entry.address == addr && entry.words.size() == word_count) {
+								return entry.words;
+							}
+						}
+						std::vector<uint32_t> buf(word_count);
+						if (!ahead.reads.PeekCallBytes(addr, buf)) {
+							return {};
+						}
+						observed_cache.push_back({addr, std::move(buf)});
+						return observed_cache.back().words;
+					};
+					const auto probe_snapshot = [&](const Program::AheadCallSnapshot& candidate) {
+						for (const auto& site: candidate.call_sites) {
+							uint32_t low  = 0;
+							uint32_t high = 0;
+							if (!ShaderRecompiler::IR::WalkedValue(*candidate.call_targets, site.target[0], low) ||
+							    !ShaderRecompiler::IR::WalkedValue(*candidate.call_targets, site.target[1], high)) {
+								return false;
+							}
+							const auto addr = ((uint64_t {high} << 32u) | low) & ~uint64_t {3};
+							if (addr == 0u) {
+								return false;
+							}
+							const auto bytes = peek_cached(addr, site.expected.size());
+							if (bytes.empty() || !std::ranges::equal(bytes, site.expected)) {
+								return false;
+							}
+						}
+						return true;
+					};
+					bool matched = probe_snapshot(*call_snapshot);
+					std::shared_ptr<const Program::AheadCallSnapshot> fallback;
+					if (!matched) {
+						for (const auto& alt: *call_snapshots) {
+							if (!alt || alt == call_snapshot || alt->expand_calls || !alt->resource_plan ||
+							    alt->call_targets != call_snapshot->call_targets ||
+							    alt->call_sites.size() != call_snapshot->call_sites.size()) {
+								continue;
+							}
+							if (probe_snapshot(*alt)) {
+								fallback = alt;
+								break;
+							}
+						}
+					}
+					if (!matched && !fallback) {
+						ahead.reads.Fail(AheadRefusal::Calls);
+						return nullptr;
+					}
+					if (fallback) {
+						call_snapshot                 = fallback;
+						active_plan                   = call_snapshot->resource_plan.get();
+						ahead.held_plans[stage_index] = call_snapshot->resource_plan;
+						ahead.plans[stage_index]      = active_plan;
+						ahead.reads.SetStage(stage_index, generic ? nullptr : active_plan);
+						runtime.call_words            = call_snapshot->call_words;
+					}
+					call_scratch.call_reads.resize(walk_reads);
+					call_scratch.call_addresses.clear();
+				}
+				for (const auto& site: call_snapshot->call_sites) {
 					uint32_t low  = 0;
 					uint32_t high = 0;
 					if (!ShaderRecompiler::IR::WalkedValue(*call_snapshot->call_targets, site.target[0], low) ||
@@ -4741,93 +4824,43 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 						return nullptr;
 					}
 					call_scratch.call_observed.resize(site.expected.size());
-					if (!ahead.reads.ReadCallBytes(address, call_scratch.call_observed)) {
+					if (!ahead.reads.ReadCallBytes(address, call_scratch.call_observed) ||
+					    call_scratch.call_observed != site.expected) {
 						ahead.reads.Fail(AheadRefusal::Calls);
 						return nullptr;
-					}
-					if (call_scratch.call_observed != site.expected) {
-						matched = false;
-						break;
 					}
 					if (std::ranges::find(call_scratch.call_addresses, address) == call_scratch.call_addresses.end()) {
 						call_scratch.call_addresses.push_back(address);
 						call_scratch.call_reads.emplace_back(address, site.expected.size() * sizeof(uint32_t));
 					}
 				}
-				if (!matched) {
-					std::shared_ptr<const Program::AheadCallSnapshot> fallback;
-					if (call_snapshots && call_snapshots->size() > 1u) {
-						struct ObservedSite {
-							uint64_t              address = 0;
-							std::vector<uint32_t> words;
-						};
-						std::vector<ObservedSite> observed_cache;
-						const auto read_cached = [&](uint64_t addr, size_t word_count) -> std::span<const uint32_t> {
-							for (auto& entry: observed_cache) {
-								if (entry.address == addr && entry.words.size() == word_count) {
-									return entry.words;
-								}
-							}
-							std::vector<uint32_t> buf(word_count);
-							if (!ahead.reads.ReadCallBytes(addr, buf)) {
-								return {};
-							}
-							observed_cache.push_back({addr, std::move(buf)});
-							return observed_cache.back().words;
-						};
-						for (const auto& alt: *call_snapshots) {
-							if (!alt || alt == call_snapshot || alt->expand_calls || !alt->resource_plan ||
-							    alt->call_targets != call_snapshot->call_targets ||
-							    alt->call_sites.size() != call_snapshot->call_sites.size()) {
-								continue;
-							}
-							bool alt_ok = true;
-							call_scratch.call_reads.resize(walk_reads);
-							call_scratch.call_addresses.clear();
-							for (const auto& site: alt->call_sites) {
-								uint32_t low  = 0;
-								uint32_t high = 0;
-								if (!ShaderRecompiler::IR::WalkedValue(*alt->call_targets, site.target[0], low) ||
-								    !ShaderRecompiler::IR::WalkedValue(*alt->call_targets, site.target[1], high)) {
-									alt_ok = false;
-									break;
-								}
-								const auto addr = ((uint64_t {high} << 32u) | low) & ~uint64_t {3};
-								if (addr == 0u) {
-									alt_ok = false;
-									break;
-								}
-								const auto bytes = read_cached(addr, site.expected.size());
-								if (bytes.empty() || !std::ranges::equal(bytes, site.expected)) {
-									alt_ok = false;
-									break;
-								}
-								if (std::ranges::find(call_scratch.call_addresses, addr) ==
-								    call_scratch.call_addresses.end()) {
-									call_scratch.call_addresses.push_back(addr);
-									call_scratch.call_reads.emplace_back(addr, site.expected.size() * sizeof(uint32_t));
-								}
-							}
-							if (alt_ok) {
-								fallback = alt;
-								break;
-							}
-						}
-					}
-					if (!fallback) {
-						ahead.reads.Fail(AheadRefusal::Calls);
-						return nullptr;
-					}
-					call_snapshot               = fallback;
-					active_plan                 = call_snapshot->resource_plan.get();
-					ahead.held_plans[stage_index] = call_snapshot->resource_plan;
-					ahead.plans[stage_index]    = active_plan;
-					ahead.reads.SetStage(stage_index, generic ? nullptr : active_plan);
-					runtime.call_words          = call_snapshot->call_words;
-				}
 				runtime.source_reads = &call_scratch.call_reads;
 			}
 		}
+		if (has_calls && exact_heap_mod != nullptr && generic == nullptr &&
+		    !std::ranges::equal(exact_heap_mod->function_code, call_snapshot->function_code)) {
+			const ProgramLockMaybe lock(m_program_lock, unlocked);
+			const auto it = std::ranges::find_if(program->modules, [&](const ShaderModule& m) {
+				return m.info.info.uses_image_heap &&
+				       std::ranges::equal(m.function_code, call_snapshot->function_code);
+			});
+			exact_heap_mod = it != program->modules.end() ? &*it : nullptr;
+		}
+		auto&                                 heap_requests = ahead.heap_requests[stage_index];
+		DeferredImageHeap                     deferred_heap(heap_requests, generic != nullptr);
+		std::optional<ExactDeferredImageHeap> exact_deferred_heap;
+		if (exact_heap_mod != nullptr && generic == nullptr) {
+			exact_deferred_heap.emplace(heap_requests, active_plan->info.images, exact_heap_mod->specialization.images);
+		}
+		heap_requests.clear();
+		ShaderRecompiler::IR::ImageHeapSource* heap_source = nullptr;
+		if (exact_deferred_heap.has_value()) {
+			heap_source = &*exact_deferred_heap;
+		} else if (std::is_same_v<InputInfo, ShaderComputeInputInfo> ||
+		           (generic != nullptr && generic->info.info.uses_image_heap)) {
+			heap_source = &deferred_heap;
+		}
+		runtime.image_heap = heap_source;
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			runtime.workgroup_counts      = input_info.workgroup_counts;
 			runtime.indirect_args_address = input_info.indirect_args_address;

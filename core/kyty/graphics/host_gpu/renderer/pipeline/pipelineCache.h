@@ -103,6 +103,7 @@ public:
 	}
 	bool               Read(uint64_t address, void* data, uint64_t size, bool strict);
 	bool               ReadCallBytes(uint64_t address, std::span<uint32_t> values);
+	bool               PeekCallBytes(uint64_t address, std::span<uint32_t> values) const;
 	void               RecordLoad(uint64_t address, uint32_t value, uint32_t flat_slot);
 	void               RecordLoads(std::span<const uint64_t> loads);
 	void SetStage(uint32_t stage, const ShaderRecompiler::IR::ResourcePlan* plan = nullptr) {
