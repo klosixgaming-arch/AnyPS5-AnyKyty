@@ -24,7 +24,7 @@ enum class BranchCondition {
 };
 
 struct ConditionExpression {
-	enum class Op { Constant, Variable, Native, Not, Or };
+	enum class Op { Constant, Variable, Native, Not, Or, SelectorIn };
 	Op       op;
 	uint32_t lhs;
 	uint32_t rhs = UINT32_MAX;
@@ -98,6 +98,7 @@ struct StronglyConnectedComponent {
 struct Graph {
 	std::vector<BasicBlock>                 blocks;
 	std::vector<ConditionExpression>        expressions;
+	std::vector<std::vector<uint32_t>>      selector_value_lists;
 	std::vector<BackEdge>                   back_edges;
 	std::vector<NaturalLoop>                natural_loops;
 	std::vector<StronglyConnectedComponent> components;
@@ -123,6 +124,8 @@ constexpr uint32_t AmbiguousScalarDefinition = UINT32_MAX - 1u;
 uint32_t FindScalarDefinition(const Decoder::Program& program, const Graph& graph,
                               uint32_t before, uint32_t code, uint32_t wave_size,
                               std::vector<uint32_t>& crossed_calls);
+bool        HasJumpTable(const Graph& graph);
+void        ForceJumpTableDispatcher(Graph& graph, const std::string& reason);
 Graph       Structurize(const Graph& graph);
 std::string BranchConditionToString(BranchCondition condition);
 std::string FailureKindToString(FailureKind kind);

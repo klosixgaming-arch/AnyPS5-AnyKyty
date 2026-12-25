@@ -1525,6 +1525,128 @@ bool QueuedUserRequeue() {
 	return true;
 }
 
+bool StructuredJumpTables() {
+	namespace Recompiler = KytyFuzz::Recompiler;
+	namespace IR         = KytyFuzz::IR;
+	const auto sop2      = [](uint32_t op, uint32_t sdst, uint32_t ssrc0, uint32_t ssrc1) {
+        return (2u << 30u) | (op << 23u) | (sdst << 16u) | (ssrc1 << 8u) | ssrc0;
+	};
+	const auto sop1 = [](uint32_t op, uint32_t sdst, uint32_t ssrc0) {
+		return 0xbe800000u | (sdst << 16u) | (op << 8u) | ssrc0;
+	};
+	const auto sopp = [](uint32_t op, uint32_t simm16) {
+		return 0xbf800000u | (op << 16u) | (simm16 & 0xffffu);
+	};
+	const auto smem0 = [](uint32_t op, uint32_t sdata, uint32_t sbase_pair) {
+		return 0xf4000000u | (op << 18u) | (sdata << 6u) | sbase_pair;
+	};
+	const auto smem1 = [](uint32_t soffset, uint32_t offset) {
+		return (soffset << 25u) | (offset & 0x1fffffu);
+	};
+	constexpr uint32_t                literal = 255u;
+	constexpr std::array<uint32_t, 5> entry_bodies {0u, 1u, 2u, 1u, 3u};
+	std::vector<uint32_t>             code;
+	code.push_back(sop2(0x07u, 0u, 4u, 0x80u + 4u));
+	code.push_back(sop2(0x1eu, 0u, 0u, 0x80u + 3u));
+	code.push_back(sop1(0x1fu, 8u, 0u));
+	const auto table_base = static_cast<uint32_t>(code.size()) * 4u;
+	code.push_back(sop2(0x00u, 8u, 8u, literal));
+	const auto table_literal = code.size();
+	code.push_back(0u);
+	code.push_back(sop2(0x04u, 9u, 9u, 0x80u));
+	code.push_back(smem0(0x01u, 12u, 4u));
+	code.push_back(smem1(0u, 0u));
+	code.push_back(sopp(0x0cu, 0u));
+	code.push_back(sop1(0x1fu, 10u, 0u));
+	const auto target_base = static_cast<uint32_t>(code.size()) * 4u;
+	code.push_back(sop2(0x00u, 10u, 10u, 12u));
+	code.push_back(sop2(0x04u, 11u, 11u, 13u));
+	code.push_back(sop1(0x20u, 0u, 10u));
+	std::vector<uint32_t> body_pcs;
+	std::vector<size_t>   exits;
+	for (uint32_t body = 0u; body < 4u; ++body) {
+		body_pcs.push_back(static_cast<uint32_t>(code.size()) * 4u);
+		code.push_back(0x7e0202ffu);
+		code.push_back(0x100u + body);
+		if (body + 1u == 4u) continue;
+		exits.push_back(code.size());
+		code.push_back(0u);
+	}
+	for (const auto exit: exits) {
+		code[exit] = sopp(0x02u, static_cast<uint32_t>(code.size() - exit - 1u));
+	}
+	code.push_back(0xe0701000u);
+	code.push_back(0x80000100u);
+	code.push_back(0xbf810000u);
+	code[table_literal] = static_cast<uint32_t>(code.size()) * 4u - table_base;
+	for (const auto body: entry_bodies) {
+		code.push_back(body_pcs[body] - target_base);
+		code.push_back(0u);
+	}
+
+	const auto compile = [&](bool structured) -> bool {
+		auto profile = KytyFuzz::Profile();
+		KytyFuzz::Gfx::ShaderComputeInputInfo compute {};
+		compute.threads_num[0] = 64u;
+		compute.threads_num[1] = 1u;
+		compute.threads_num[2] = 1u;
+		compute.thread_ids_num = 1u;
+		compute.wave_size      = 64u;
+		std::array<uint32_t, 16> user_data {};
+		user_data[0] = 0x00000000u;
+		user_data[1] = 0x00000001u;
+		user_data[2] = 0x00000100u;
+		user_data[3] = 0x00027000u;
+		Recompiler::CompileOptions options;
+		options.stage                  = KytyFuzz::ShaderType::Compute;
+		options.wave_size              = 64u;
+		options.shader_hash            = 0x1978197819781978ull;
+		options.structured_jump_tables = structured;
+		options.profile                = &profile;
+		options.user_data              = user_data;
+		options.input_info.compute     = &compute;
+		const auto source     = Recompiler::PrepareShaderSource(code, options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		IR::ResourceSpecialization specialization;
+		specialization.buffers.resize(translated.program.info.buffers.size());
+		specialization.images.resize(translated.program.info.images.size());
+		specialization.samplers.resize(translated.program.info.samplers.size());
+		if (!IR::ResourceSpecializationFits(translated.program, specialization)) {
+			std::printf("structured-jump-tables: FAILED specialization did not fit (structured=%u)\n",
+			            structured ? 1u : 0u);
+			return false;
+		}
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		std::string validation;
+		if (compiled.spirv.empty() || !KytyFuzz::Valid(compiled.spirv, validation)) {
+			std::printf("structured-jump-tables: FAILED invalid SPIR-V (structured=%u): %s\n",
+			            structured ? 1u : 0u, validation.c_str());
+			return false;
+		}
+		bool has_switch = false;
+		bool has_loop   = false;
+		for (size_t offset = 5u; offset < compiled.spirv.size();) {
+			const uint32_t count = compiled.spirv[offset] >> 16u;
+			if (count == 0u || count > compiled.spirv.size() - offset) return false;
+			const auto opcode = static_cast<spv::Op>(compiled.spirv[offset] & 0xffffu);
+			has_switch |= opcode == spv::OpSwitch;
+			has_loop |= opcode == spv::OpLoopMerge;
+			offset += count;
+		}
+		if (structured && (has_switch || has_loop)) {
+			std::printf("structured-jump-tables: FAILED structured mode emitted switch=%u loop=%u\n",
+			            has_switch ? 1u : 0u, has_loop ? 1u : 0u);
+			return false;
+		}
+		if (!structured && !has_switch) {
+			std::printf("structured-jump-tables: FAILED dispatcher mode missing OpSwitch\n");
+			return false;
+		}
+		return true;
+	};
+	return compile(true) && compile(false);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1665,6 +1787,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!UniformImageQuery()) return 1;
 		std::printf("uniform-image-query: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "structured-jump-tables") {
+		found = true;
+		if (!StructuredJumpTables()) return 1;
+		std::printf("structured-jump-tables: ok\n");
 	}
 	if (!found) {
 		std::printf("kyty_shim_recompiler_robustness: unknown case %s\n", argv[1]);

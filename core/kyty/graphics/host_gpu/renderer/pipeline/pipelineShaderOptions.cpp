@@ -19,6 +19,7 @@ void SetShaderCompileOptions(ShaderRecompiler::CompileOptions& options, uint64_t
 	options.back_code                   = back_code;
 	options.dump_ir                     = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info             = Config::GraphicsDebugDumpEnabled();
+	options.structured_jump_tables      = ShaderRecompiler::StructuredJumpTablesEnabled();
 	options.native_ray_tracing          = native;
 	options.rt_oracle                   = native ? Config::RayTracingOracle() : 0u;
 	options.rt_emulation                = Config::RayTracingEmulation();
