@@ -314,6 +314,24 @@ public:
 	};
 	void SynchronizeBuffersInSet(const RangeSet& set, SetRegions& regions);
 	void AddToSet(RangeSet& set, SetRegions& regions, uint64_t address, uint64_t size);
+	class ScopedUploadBatch {
+	public:
+		explicit ScopedUploadBatch(BufferCache& cache) noexcept: m_cache(&cache) {
+			m_cache->BeginUploadBatch();
+		}
+		~ScopedUploadBatch() {
+			if (m_cache != nullptr) {
+				m_cache->EndUploadBatch();
+			}
+		}
+		ScopedUploadBatch(const ScopedUploadBatch&)            = delete;
+		ScopedUploadBatch& operator=(const ScopedUploadBatch&) = delete;
+
+	private:
+		BufferCache* m_cache = nullptr;
+	};
+	void BeginUploadBatch() noexcept;
+	void EndUploadBatch();
 	void FlushUploadBatch();
 	bool ScatterUploadBatch(const CommandRecorder& native);
 	[[nodiscard]] uint64_t RegisterEpoch() const { return m_register_epoch; }
@@ -926,8 +944,9 @@ private:
 	void InvalidateAheadMirror(uint64_t vaddr, uint64_t size) noexcept;
 	StreamBuffer                                      m_staging_buffer;
 	struct UploadBatch;
-	bool                                              m_upload_batching   = false;
-	uint64_t                                          m_upload_batch_tick = 0;
+	bool                                              m_upload_batching    = false;
+	uint32_t                                          m_upload_batch_depth = 0;
+	uint64_t                                          m_upload_batch_tick  = 0;
 	std::vector<uint32_t>                             m_upload_batch_counts;
 	std::vector<vk::BufferCopy>                       m_upload_batch_copies;
 	vk::DescriptorSetLayout                           m_wait_set_layout = nullptr;

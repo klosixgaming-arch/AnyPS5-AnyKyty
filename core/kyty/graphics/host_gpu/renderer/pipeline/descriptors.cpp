@@ -4929,6 +4929,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 	};
 	auto&       cache            = m_context.GetBufferCache();
 	auto&       queries          = m_context.GetOcclusionQueries();
+	const BufferCache::ScopedUploadBatch upload_batch(cache);
 	const auto  cur_frame        = m_context.FrameNumber();
 	const auto  cur_mapping      = m_context.MappingEpoch();
 	const auto  cur_backing      = LibKernel::Memory::BackingEpoch();
@@ -5341,8 +5342,11 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	}
 	m_draw_buffer_view_count = 0;
 	m_draw_buffer_views_on   = DrawStateTemplatesEnabled();
-	for (auto* stage: stages) {
-		RebindBuffers(*stage);
+	{
+		const BufferCache::ScopedUploadBatch upload_batch(m_context.GetBufferCache());
+		for (auto* stage: stages) {
+			RebindBuffers(*stage);
+		}
 	}
 	m_draw_buffer_views_on   = false;
 	m_draw_stream_read_count = 0;

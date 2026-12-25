@@ -232,6 +232,28 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		}
 	}
 
+	{
+		for (size_t r = 0; r < RegionCount; ++r) {
+			const uint64_t addr = base + r * Region;
+			FillRegion(addr, 6u, r);
+			buffers.InvalidateMemory(addr, Region);
+		}
+		{
+			const BufferCache::ScopedUploadBatch outer(buffers);
+			{
+				const BufferCache::ScopedUploadBatch inner(buffers);
+				(void)buffers.ObtainRange(base, Region, false, false, ObtainFrom::Any);
+				(void)buffers.ObtainRange(base + Region, Region, false, false, ObtainFrom::Any);
+			}
+			scheduler.Flush();
+			(void)buffers.ObtainRange(base + 2 * Region, Region, false, false, ObtainFrom::Any);
+			(void)buffers.ObtainRange(base + 3 * Region, Region, false, false, ObtainFrom::Any);
+		}
+		if (const char* fail = VerifyBuffers(scheduler, buffers, download, base, 6u, RegionCount)) {
+			return fail;
+		}
+	}
+
 	return nullptr;
 }
 
