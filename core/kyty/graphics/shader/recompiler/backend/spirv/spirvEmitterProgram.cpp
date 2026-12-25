@@ -855,6 +855,10 @@ void EmitBlockInstructions(ValueEmitContext& ctx, const IR::Block* block, EmitIn
 	ctx.state.current_block = block;
 	ctx.state.centroid_barycentrics = 0;
 	ctx.state.sample_barycentrics   = 0;
+	ctx.state.block_image_heap_entries.clear();
+	ctx.state.label_image_heap_entries.clear();
+	ctx.state.image_heap_entry_label = 0;
+	ctx.state.block_spine_label      = 0;
 	ctx.state.block_epoch++;
 	bool emitted_non_phi = false;
 	for (const auto& inst: *block) {
@@ -866,8 +870,9 @@ void EmitBlockInstructions(ValueEmitContext& ctx, const IR::Block* block, EmitIn
 			emitted_non_phi = true;
 		}
 		for (uint32_t half = 0; half < ctx.state.lane_count; half++) {
-			auto& lane          = half == 0 ? ctx : *ctx.other_half;
-			ctx.state.lane_half = half;
+			auto& lane                  = half == 0 ? ctx : *ctx.other_half;
+			ctx.state.lane_half         = half;
+			ctx.state.block_spine_label = ctx.state.current_label;
 			if (half == 0 || (inst.GetOpcode() != IR::ValueOpcode::Barrier &&
 			                  inst.GetOpcode() != IR::ValueOpcode::StoreCompletion &&
 			                  inst.GetOpcode() != IR::ValueOpcode::DataCacheInvalidate &&
@@ -877,6 +882,9 @@ void EmitBlockInstructions(ValueEmitContext& ctx, const IR::Block* block, EmitIn
 		}
 		ctx.state.lane_half = 0;
 	}
+	ctx.state.block_spine_label = 0;
+	ctx.state.block_image_heap_entries.clear();
+	ctx.state.label_image_heap_entries.clear();
 }
 
 template <typename EmitInstruction>
@@ -995,6 +1003,11 @@ void EmitOutlinedFunction(ValueEmitContext& ctx, OutlinedRegion& region) {
 	EmitLabel(state, state.builder.AllocateId());
 	EmitFunctionEntryValues(state);
 	EmitMemoryBindings(state);
+	std::vector<const IR::Block*> region_blocks;
+	for (const auto* block: program.blocks) {
+		if (region.blocks.contains(block)) region_blocks.push_back(block);
+	}
+	EmitImageHeapBindings(state, region_blocks);
 	uint32_t member = 0;
 	for (const auto* input: region.inputs) {
 		for (uint32_t half = 0; half < lanes; half++) {
@@ -1081,6 +1094,7 @@ void EmitOutlinedFunction(ValueEmitContext& ctx, OutlinedRegion& region) {
 	state.lds_base_dwords = 0;
 	state.memory_byte_offsets.clear();
 	state.memory_byte_sizes.clear();
+	ClearImageHeapBindings(state);
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
 			if (!region.blocks.contains(block) && inst.Definition(0) != 0u &&
@@ -2064,6 +2078,17 @@ void EmitProgram(EmitterState& state) {
 	InitializeRayQueryVariables(state);
 	EmitTableMode(state);
 	EmitMemoryBindings(state);
+	if (regions.empty()) {
+		EmitImageHeapBindings(state, program.blocks);
+	} else {
+		std::vector<const IR::Block*> main_blocks;
+		for (const auto* block: program.blocks) {
+			const bool outlined = std::ranges::any_of(
+			    regions, [&](const OutlinedRegion& r) { return r.blocks.contains(block); });
+			if (!outlined) main_blocks.push_back(block);
+		}
+		EmitImageHeapBindings(state, main_blocks);
+	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {
@@ -2072,6 +2097,7 @@ void EmitProgram(EmitterState& state) {
 		EmitStructuredFunction(ctx, regions);
 	}
 	state.builder.AddFunction(spv::OpFunctionEnd);
+	ClearImageHeapBindings(state);
 	state.current_block = nullptr;
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);

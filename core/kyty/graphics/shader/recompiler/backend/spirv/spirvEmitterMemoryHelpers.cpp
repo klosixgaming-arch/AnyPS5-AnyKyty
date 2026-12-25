@@ -57,22 +57,136 @@ static uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
 	return value;
 }
 
-uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset) {
-	const auto Mapping = [&](uint32_t word) {
-		return LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + word));
-	};
-	const auto index = EmitUMin32(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), key,
-	                                            ConstantU32(state, 2u)),
-	                              Mapping(0u));
+static EmitterState::ImageHeapHeader LoadImageHeapHeader(EmitterState& state, uint32_t mapping_offset) {
+	if (const auto found = state.image_heap_headers.find(mapping_offset);
+	    found != state.image_heap_headers.end()) {
+		return found->second;
+	}
+	const auto slot_count = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset));
+	const auto slots_lo   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 1u));
+	const auto slots_hi   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 2u));
+	return {.slot_count = slot_count, .base_ptr = PackU64(state, slots_lo, slots_hi)};
+}
+
+static uint32_t LoadImageHeapSlotAt(EmitterState& state, const EmitterState::ImageHeapHeader& header,
+                                    uint32_t slot_index) {
+	const auto index  = EmitUMin32(state, slot_index, header.slot_count);
 	const auto offset = Unary(state, spv::OpUConvert, TypeU64(state),
 	                          Binary(state, spv::OpShiftLeftLogical, TypeU32(state), index,
 	                                 ConstantU32(state, 2u)));
 	const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
-	                           Binary(state, spv::OpIAdd, TypeU64(state),
-	                                  PackU64(state, Mapping(1u), Mapping(2u)), offset));
+	                           Binary(state, spv::OpIAdd, TypeU64(state), header.base_ptr, offset));
 	const auto entry = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), entry, pointer,
 	                          spv::MemoryAccessAlignedMask, 4u);
+	return entry;
+}
+
+static void PreloadImageHeapResource(EmitterState& state, uint32_t resource) {
+	if (resource >= state.program.info.images.size()) return;
+	const auto& image = state.program.info.images[resource];
+	if (!image.heap || image.indirect_root != resource || image.indirect_resources.size() < 2u ||
+	    image.table_capacity != 0u) {
+		return;
+	}
+	const bool direct       = IsDirectHeapImage(state, image);
+	const bool record_table = !direct && IsRecordTableSource(state, image.source);
+	if (record_table && image.indirect_mapping_offset < 3u) return;
+	const uint32_t mapping_offset =
+	    record_table ? image.indirect_mapping_offset - 3u : image.indirect_mapping_offset;
+	auto [it, inserted] = state.image_heap_headers.try_emplace(mapping_offset);
+	if (inserted) {
+		const auto slot_count = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset));
+		const auto slots_lo   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 1u));
+		const auto slots_hi   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 2u));
+		it->second = {.slot_count = slot_count, .base_ptr = PackU64(state, slots_lo, slots_hi)};
+	}
+	if (direct && !state.direct_image_heap_entries.contains(mapping_offset)) {
+		const auto entry = LoadImageHeapSlotAt(state, it->second, ConstantU32(state, 1u));
+		state.direct_image_heap_entries.emplace(mapping_offset, entry);
+	}
+}
+
+void ClearImageHeapBindings(EmitterState& state) {
+	state.image_heap_headers.clear();
+	state.direct_image_heap_entries.clear();
+	state.block_image_heap_entries.clear();
+	state.label_image_heap_entries.clear();
+	state.block_spine_label      = 0;
+	state.image_heap_entry_label = 0;
+}
+
+void EmitImageHeapBindings(EmitterState& state, std::span<const IR::Block* const> blocks) {
+	ClearImageHeapBindings(state);
+	if (state.flattened_srt_variable == 0) return;
+	for (const auto* block: blocks) {
+		for (const auto& inst: *block) {
+			if (IR::ImageOpcodeInfoOf(inst.GetOpcode()).access == IR::ImageAccess::None) continue;
+			const auto& mem = state.program.memory_info.at(inst.Flags<IR::MemoryFlags>().index);
+			PreloadImageHeapResource(state, mem.resource);
+			if (mem.resource < state.program.info.images.size()) {
+				const auto paired = state.program.info.images[mem.resource].paired_view;
+				if (paired != IR::ImageResource::NoIndirectImage) {
+					PreloadImageHeapResource(state, paired);
+				}
+			}
+		}
+	}
+}
+
+uint32_t EmitDirectImageHeapEntry(EmitterState& state, uint32_t mapping_offset) {
+	if (const auto found = state.direct_image_heap_entries.find(mapping_offset);
+	    found != state.direct_image_heap_entries.end()) {
+		return found->second;
+	}
+	if (state.current_label != state.image_heap_entry_label) {
+		state.label_image_heap_entries.clear();
+		state.image_heap_entry_label = state.current_label;
+	}
+	for (const auto& cached: state.block_image_heap_entries) {
+		if (cached.direct && cached.mapping_offset == mapping_offset) return cached.entry;
+	}
+	for (const auto& cached: state.label_image_heap_entries) {
+		if (cached.direct && cached.mapping_offset == mapping_offset) return cached.entry;
+	}
+	const auto header = LoadImageHeapHeader(state, mapping_offset);
+	const auto entry  = LoadImageHeapSlotAt(state, header, ConstantU32(state, 1u));
+	const EmitterState::CachedImageHeapEntry record {
+	    .key = 0u, .mapping_offset = mapping_offset, .entry = entry, .direct = true};
+	if (state.block_spine_label != 0u && state.current_label == state.block_spine_label) {
+		state.block_image_heap_entries.push_back(record);
+	} else {
+		state.label_image_heap_entries.push_back(record);
+	}
+	return entry;
+}
+
+uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset) {
+	if (state.current_label != state.image_heap_entry_label) {
+		state.label_image_heap_entries.clear();
+		state.image_heap_entry_label = state.current_label;
+	}
+	for (const auto& cached: state.block_image_heap_entries) {
+		if (!cached.direct && cached.key == key && cached.mapping_offset == mapping_offset) {
+			return cached.entry;
+		}
+	}
+	for (const auto& cached: state.label_image_heap_entries) {
+		if (!cached.direct && cached.key == key && cached.mapping_offset == mapping_offset) {
+			return cached.entry;
+		}
+	}
+	const auto header = LoadImageHeapHeader(state, mapping_offset);
+	const auto slot   = Binary(state, spv::OpShiftRightLogical, TypeU32(state), key,
+	                           ConstantU32(state, 2u));
+	const auto entry  = LoadImageHeapSlotAt(state, header, slot);
+	const EmitterState::CachedImageHeapEntry record {
+	    .key = key, .mapping_offset = mapping_offset, .entry = entry, .direct = false};
+	if (state.block_spine_label != 0u && state.current_label == state.block_spine_label) {
+		state.block_image_heap_entries.push_back(record);
+	} else {
+		state.label_image_heap_entries.push_back(record);
+	}
 	return entry;
 }
 
