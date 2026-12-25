@@ -433,6 +433,8 @@ struct EmitterState {
 	uint32_t                                         table_block             = 0;
 	std::vector<uint32_t>                            table_slot_values;
 	std::vector<uint32_t>                            table_bases;
+	std::vector<uint32_t>                            table_safe_bases;
+	std::vector<std::array<uint32_t, 4>>             table_pointers;
 	std::vector<uint32_t>                            table_lengths;
 	std::vector<uint32_t>                            table_strides;
 	std::vector<uint32_t>                            table_buffer_words;
@@ -785,6 +787,7 @@ struct MemoryResourceAccess {
 	bool                  non_uniform      = false;
 	spv::MemoryAccessMask memory_access    = spv::MemoryAccessMaskNone;
 	bool                  physical         = false;
+	bool                  speculative_read = false;
 };
 
 uint32_t EmitAccessLoad(EmitterState& state, uint32_t type, uint32_t pointer, const MemoryResourceAccess& access);
