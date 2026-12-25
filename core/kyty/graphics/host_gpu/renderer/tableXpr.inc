@@ -1534,7 +1534,7 @@ void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<con
 }
 
 bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,
-                                 std::array<vk::DeviceAddress, 2>& blocks, bool* writes) {
+                                 std::array<vk::DeviceAddress, 2>& blocks, vk::PipelineStageFlags* write_stages) {
 	auto&      table        = OwnTable();
 	auto&      buffer_cache = m_context.GetBufferCache();
 	auto&      textures     = m_context.GetTextureCache();
@@ -1649,9 +1649,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				return Spec::Refuse("blocks: another V# specialization"), false;
 			}
 			if (resource.written || resource.atomic) {
-				if (writes != nullptr && resource.written && (uint64_t {words4[0]} | (words4[1] & 0xffffu)) != 0 &&
-				    words4[2] != 0)
-					*writes = true;
+				if (write_stages != nullptr && resource.written &&
+				    (uint64_t {words4[0]} | (words4[1] & 0xffffu)) != 0 && words4[2] != 0)
+					*write_stages |= st == 0 ? vk::PipelineStageFlagBits::eVertexShader
+					                         : vk::PipelineStageFlagBits::eFragmentShader;
 				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::WrittenEntries - 1)];
 				if (proof.special != table.special_generation || proof.words != words4) {
 					const auto [clamped_address, clamped_size] = range_of(words4);
@@ -2233,10 +2234,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		return result;
 	};
 	std::array<vk::DeviceAddress, 2> blocks {};
-	bool                             writes = false;
+	vk::PipelineStageFlags           write_stages {};
 	TablePrepareBda(active, user_data);
 	const auto registration = buffer_cache.RegistrationEpoch();
-	if (!TableBlocks(active, user_data, blocks, &writes))
+	if (!TableBlocks(active, user_data, blocks, &write_stages))
 		return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: blocks"), TableResult::Native;
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 9);
@@ -2384,6 +2385,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			            draw_state.rendering.num_color_attachments);
 		return Spec::Refuse("table: variant colors"), TableResult::Native;
 	}
+	if (write_stages && !buffer.HasPendingShaderWrites()) {
+		buffer.EndRendering();
+		ShaderWriteHazardBarrier(vk_buffer, write_stages);
+	}
 	if (htile_clear_target != nullptr) {
 		auto clear_view        = htile_clear_target->view;
 		clear_view.layer_count = std::min(clear_view.layer_count, draw_state.rendering.num_layers);
@@ -2470,9 +2475,15 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			vk_buffer.drawIndexedIndirect(arguments[group].first->Handle(), arguments[group].second, group_sizes[group],
 			                              static_cast<uint32_t>(stride));
 	}
-	if (writes) {
-		m_context.GetCommandScheduler().EndRendering();
-		ShaderWriteBarrier(vk_buffer, vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader);
+	if (write_stages) {
+		if (own) {
+			buffer.DeferShaderWriteBarrier(write_stages);
+			m_shader_write_queue    = m_guest_queue;
+			m_shader_write_deferred = true;
+		} else {
+			buffer.EndRendering();
+			ShaderWriteBarrier(vk_buffer, write_stages);
+		}
 	}
 	emit.generation  = dynamic.Generation();
 	emit.state       = &draw_state;
