@@ -265,7 +265,7 @@ private:
 };
 
 struct DeferredHeapRequest {
-	enum class Kind : uint8_t { Null, Table, List };
+	enum class Kind : uint8_t { Null, Table, ExactTable, List };
 	static constexpr size_t InlineKinds = 6;
 	Kind                                               kind = Kind::Null;
 	ShaderRecompiler::IR::ImageResource                root;
