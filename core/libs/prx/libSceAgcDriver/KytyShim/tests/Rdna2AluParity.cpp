@@ -545,6 +545,11 @@ void TestMed3TiesAndNans(const Gpu& gpu, uint32_t wave_size) {
 	    Row {0x80000001u, 0x80000001u, 0x00000000u, 0x80000001u},
 	    Row {0x7fc01234u, 0x7fa00001u, 0xffc05678u, 0x7fc01234u},
 	    Row {0x7fa00001u, 0xffc05678u, 0x40000000u, 0x40000000u},
+	    Row {0x00000001u, 0x00000002u, 0x00000000u, 0x00000001u},
+	    Row {0x80000001u, 0x80000002u, 0x80000000u, 0x80000001u},
+	    Row {0xff800001u, 0xff800000u, 0x7f7fffffu, 0xff800000u},
+	    Row {0xff800000u, 0x80000001u, 0x00000001u, 0x80000001u},
+	    Row {0xff800001u, 0x00000001u, 0x80000001u, 0x80000001u},
 	};
 	constexpr uint32_t count = 256u;
 	std::vector<uint32_t> input(count * 4u, 0u);
@@ -714,6 +719,94 @@ void TestVop2DppReversedSource1(const Gpu& gpu, uint32_t wave_size) {
 	}
 }
 
+void TestMinMaxAndCmpClassF32F16(const Gpu& gpu, uint32_t wave_size) {
+	constexpr std::array<uint32_t, 10> f32_values {
+	    0x7f800001u, 0x7fc00000u, 0xff800000u, 0xbf800000u, 0x80000001u,
+	    0x80000000u, 0x00000000u, 0x00000001u, 0x3f800000u, 0x7f800000u,
+	};
+	constexpr std::array<uint32_t, 10> f16_values {
+	    0x7c01u, 0x7e00u, 0xfc00u, 0xbc00u, 0x8001u,
+	    0x8000u, 0x0000u, 0x0001u, 0x3c00u, 0x7c00u,
+	};
+	constexpr std::array<uint32_t, 10> masks {
+	    0u, 0x3ffu, 1u, 2u, 3u, 7u, 0x2aau, 0x3c3u, 0xfffffc03u, 0xfffffc07u,
+	};
+	constexpr std::array<uint32_t, 16> minmax_pool {
+	    0x00000000u, 0x80000000u, 0x00000001u, 0x00000002u,
+	    0x80000001u, 0x80000002u, 0x3f800000u, 0xbf800000u,
+	    0x40000000u, 0xc0000000u, 0x7f7fffffu, 0x7f800000u,
+	    0xff800000u, 0x7fa00001u, 0x7fc01234u, 0xffc05678u,
+	};
+
+	std::vector<uint32_t> code;
+	AppendVop2(code, 0x1au, 10u, 0x82u, 0u);
+	AppendMubuf(code, 0x0cu, 1u, 10u, 0u, 0u);
+	AppendMubuf(code, 0x0cu, 2u, 10u, 0u, 4u);
+	AppendMubuf(code, 0x0cu, 3u, 10u, 0u, 8u);
+	AppendMubuf(code, 0x0cu, 12u, 10u, 0u, 12u);
+	AppendWait(code);
+	AppendVop1(code, 0x01u, 11u, 0x81u);
+	AppendVop2(code, 0x0fu, 4u, Vgpr(1u), 12u);
+	AppendVop2(code, 0x10u, 5u, Vgpr(1u), 12u);
+	AppendVop3(code, 0x088u, 106u, Vgpr(1u), Vgpr(3u));
+	AppendVop2(code, 0x01u, 6u, InlineZero, 11u);
+	AppendVop3(code, 0x08fu, 106u, Vgpr(2u), Vgpr(3u));
+	AppendVop2(code, 0x01u, 7u, InlineZero, 11u);
+	AppendVop3(code, 0x088u, 106u, Vgpr(1u), 0x83u);
+	AppendVop2(code, 0x01u, 8u, InlineZero, 11u);
+	AppendVop3(code, 0x08fu, 106u, Vgpr(2u), 0x87u);
+	AppendVop2(code, 0x01u, 9u, InlineZero, 11u);
+	AppendVop2(code, 0x1au, 7u, 0x81u, 7u);
+	AppendVop2(code, 0x1au, 8u, 0x82u, 8u);
+	AppendVop2(code, 0x1au, 9u, 0x83u, 9u);
+	AppendVop2(code, 0x1cu, 6u, Vgpr(6u), 7u);
+	AppendVop2(code, 0x1cu, 8u, Vgpr(8u), 9u);
+	AppendVop2(code, 0x1cu, 6u, Vgpr(6u), 8u);
+	AppendMubuf(code, 0x1cu, 4u, 10u, 4u, 0u);
+	AppendMubuf(code, 0x1cu, 5u, 10u, 4u, 4u);
+	AppendMubuf(code, 0x1cu, 6u, 10u, 4u, 8u);
+	AppendEnd(code);
+
+	constexpr uint32_t count = 256u;
+	std::vector<uint32_t> input(count * 4u, 0u);
+	std::vector<uint32_t> output(count * 4u, 0xdeadbeefu);
+	for (uint32_t i = 0; i < count; i++) {
+		const uint32_t cls  = i % 10u;
+		const uint32_t m_id = (i / 10u) % 10u;
+		input[i * 4u + 0u]  = i < 100u ? f32_values[cls] : minmax_pool[i & 15u];
+		input[i * 4u + 1u]  = f16_values[cls] | ((i & 1u) != 0u ? 0x80000000u : 0x00000000u);
+		input[i * 4u + 2u]  = masks[m_id];
+		input[i * 4u + 3u]  = minmax_pool[(i >> 4u) & 15u];
+	}
+	CompileAndRun(gpu, "MinMaxAndCmpClassF32F16", code, input, output, count, wave_size);
+	const auto is_nan = [](uint32_t v) { return (v & 0x7fffffffu) > 0x7f800000u; };
+	const auto order  = [](uint32_t v) { return (v & 0x80000000u) != 0u ? ~v : (v | 0x80000000u); };
+	for (uint32_t i = 0; i < count; i++) {
+		const uint32_t a       = input[i * 4u + 0u];
+		const uint32_t b       = input[i * 4u + 3u];
+		const uint32_t mask    = input[i * 4u + 2u];
+		const uint32_t cls     = i % 10u;
+		const uint32_t exp_min = is_nan(b) ? a : is_nan(a) ? b : (order(a) < order(b) ? a : b);
+		const uint32_t exp_max = is_nan(b) ? a : is_nan(a) ? b : (order(a) >= order(b) ? a : b);
+		Check(output[i * 4u + 0u] == exp_min,
+		      "min_f32 row " + std::to_string(i) + " wave=" + std::to_string(wave_size) + ": got " +
+		          Hex(output[i * 4u + 0u]) + ", expected " + Hex(exp_min));
+		Check(output[i * 4u + 1u] == exp_max,
+		      "max_f32 row " + std::to_string(i) + " wave=" + std::to_string(wave_size) + ": got " +
+		          Hex(output[i * 4u + 1u]) + ", expected " + Hex(exp_max));
+		if (i < 100u) {
+			const uint32_t bit = 1u << cls;
+			const uint32_t exp_cls = ((mask & bit) != 0u ? 1u : 0u) |
+			                         ((mask & bit) != 0u ? 2u : 0u) |
+			                         ((3u & bit) != 0u ? 4u : 0u) |
+			                         ((7u & bit) != 0u ? 8u : 0u);
+			Check(output[i * 4u + 2u] == exp_cls,
+			      "cmp_class row " + std::to_string(i) + " wave=" + std::to_string(wave_size) + ": got " +
+			          Hex(output[i * 4u + 2u]) + ", expected " + Hex(exp_cls));
+		}
+	}
+}
+
 }
 
 int main() {
@@ -725,6 +818,7 @@ int main() {
 	for (const uint32_t wave: {32u, 64u}) {
 		TestPackedNormNan(gpu, wave);
 		TestMed3TiesAndNans(gpu, wave);
+		TestMinMaxAndCmpClassF32F16(gpu, wave);
 		TestRsqF64(gpu, wave);
 		TestVop2DppReversedSource1(gpu, wave);
 	}
