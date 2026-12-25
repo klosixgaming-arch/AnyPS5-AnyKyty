@@ -4390,12 +4390,17 @@ bool RenderExecutor::DrawTemplateEligible(std::span<const ShaderStageRuntime* co
 	}
 	for (const auto* stage: stages) {
 		const auto& program = stage->module->info;
-		if (program.info.uses_image_heap || program.info.images.size() > 64u) {
+		if (program.info.images.size() > 64u) {
 			return false;
 		}
 		for (const auto& image: program.info.images) {
-			if (image.heap || image.table_capacity != 0u || image.written ||
-			    image.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
+			if (image.table_capacity != 0u || image.written) {
+				return false;
+			}
+			if (!image.heap &&
+			    (image.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic ||
+			     (image.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+			      image.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank))) {
 				return false;
 			}
 		}
@@ -4420,9 +4425,24 @@ bool RenderExecutor::DrawTemplateStagesMatch(const DrawTemplate&                
 	for (uint32_t s = 0; s < found.stage_count; s++) {
 		const auto& stage    = found.stages[s];
 		const auto& snapshot = *stages[s]->resources;
-		if (stage.program != &stages[s]->module->info || stage.image_values != snapshot.images ||
-		    stage.sampler_values != snapshot.samplers) {
+		if (stage.program != &stages[s]->module->info || stage.sampler_values != snapshot.samplers ||
+		    stage.image_values.size() != snapshot.images.size()) {
 			return false;
+		}
+		if (!stages[s]->module->info.info.uses_image_heap) {
+			if (stage.image_values != snapshot.images) {
+				return false;
+			}
+			continue;
+		}
+		const auto& infos = stages[s]->module->info.info.images;
+		for (size_t i = 0; i < snapshot.images.size(); i++) {
+			if (i < infos.size() && infos[i].heap) {
+				continue;
+			}
+			if (stage.image_values[i] != snapshot.images[i]) {
+				return false;
+			}
 		}
 	}
 	return true;
@@ -4580,6 +4600,12 @@ void RenderExecutor::StoreDrawTemplate(uint64_t key, std::span<PreparedBindings*
 		auto&       stage     = stored.stages[stored.stage_count++];
 		stage.program         = &prepared->runtime->module->info;
 		stage.image_values    = snapshot.images;
+		const auto& infos     = prepared->runtime->module->info.info.images;
+		for (size_t i = 0; i < stage.image_values.size() && i < infos.size(); i++) {
+			if (infos[i].heap) {
+				stage.image_values[i] = {};
+			}
+		}
 		stage.sampler_values  = snapshot.samplers;
 		stage.samplers        = prepared->samplers;
 		stage.image_set_epoch = texture_cache.ImageSetEpoch();
@@ -4695,6 +4721,9 @@ void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const Pipelin
                                             std::span<PreparedBindings* const> stages, const DrawTemplate& found) {
 	KYTY_FRAME_STAGE(Commit);
 	auto                           vk_buffer = buffer.Handle();
+	if (pipeline.uses_image_heap) {
+		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, pipeline.pipeline_layout);
+	}
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
 	for (const auto* prepared: stages) {
