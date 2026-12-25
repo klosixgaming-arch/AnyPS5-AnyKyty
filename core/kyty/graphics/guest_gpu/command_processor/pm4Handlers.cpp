@@ -337,7 +337,11 @@ static void ApplyCsRegister(HW::CsStageRegisters& cs_regs, uint32_t cmd_offset, 
 		case Pm4::COMPUTE_START_Y:
 		case Pm4::COMPUTE_START_Z:
 		case Pm4::COMPUTE_RESOURCE_LIMITS:
+		case Pm4::COMPUTE_STATIC_THREAD_MGMT_SE0:
+		case Pm4::COMPUTE_STATIC_THREAD_MGMT_SE1:
 		case Pm4::COMPUTE_TMPRING_SIZE:
+		case Pm4::COMPUTE_STATIC_THREAD_MGMT_SE2:
+		case Pm4::COMPUTE_STATIC_THREAD_MGMT_SE3:
 		case Pm4::COMPUTE_PACE_ID: break;
 		default:
 			EXIT("unsupported compute SH register 0x%08" PRIx32 " = 0x%08" PRIx32 "\n", cmd_offset,
@@ -1344,6 +1348,41 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 	return SetRegisters(cp, g_hw_ctx_indirect_func, cmd_id, cmd_offset, values, num_dw - dw);
 }
 
+static bool CanUseFastShaderRange(hw_sh_parser_func_t pfunc, uint32_t cmd_offset,
+                                  uint32_t reg_num) {
+	if (reg_num == 0u) return true;
+	if (pfunc == HwShIgnoreUserAccumulator) {
+		return HwShIsUserAccumulatorRange(cmd_offset, reg_num, Pm4::SPI_SHADER_USER_ACCUM_PS_0) ||
+		       HwShIsUserAccumulatorRange(cmd_offset, reg_num, Pm4::SPI_SHADER_USER_ACCUM_VS_0) ||
+		       HwShIsUserAccumulatorRange(cmd_offset, reg_num,
+		                                  Pm4::SPI_SHADER_USER_ACCUM_ESGS_0) ||
+		       HwShIsUserAccumulatorRange(cmd_offset, reg_num,
+		                                  Pm4::SPI_SHADER_USER_ACCUM_LSHS_0) ||
+		       HwShIsUserAccumulatorRange(cmd_offset, reg_num, Pm4::COMPUTE_USER_ACCUM_0);
+	}
+	if (pfunc == HwShSetCsUserSgpr) {
+		return reg_num <= 16u - (cmd_offset - Pm4::COMPUTE_USER_DATA_0);
+	}
+	if (pfunc == HwShSetPsUserSgpr) {
+		return reg_num <= 32u - (cmd_offset - Pm4::SPI_SHADER_USER_DATA_PS_0);
+	}
+	if (pfunc == HwShSetGsUserSgpr) {
+		return reg_num <= 32u - (cmd_offset - Pm4::SPI_SHADER_USER_DATA_GS_0);
+	}
+	if (pfunc == HwShSetHsUserSgpr) {
+		return reg_num <= 32u - (cmd_offset - Pm4::SPI_SHADER_USER_DATA_HS_0);
+	}
+	if (pfunc == HwShSetCsRegisters) {
+		if (reg_num == 1u) return true;
+		if (reg_num > Pm4::SH_NUM - cmd_offset) return false;
+		for (uint32_t i = 0; i < reg_num; ++i) {
+			if (g_hw_sh_func[cmd_offset + i] != pfunc) return false;
+		}
+		return true;
+	}
+	return true;
+}
+
 KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -1354,9 +1393,10 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 
 	EXIT_NOT_IMPLEMENTED(cmd_offset >= Pm4::SH_NUM);
 
-	auto pfunc = g_hw_sh_func[cmd_offset];
+	auto       pfunc   = g_hw_sh_func[cmd_offset];
+	const auto reg_num = (cmd_id >> 16u) & 0x3fffu;
 
-	if (pfunc == nullptr) {
+	if (pfunc == nullptr || !CanUseFastShaderRange(pfunc, cmd_offset, reg_num)) {
 		return SetRegisters(cp, g_hw_sh_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
 	}
 
@@ -2331,7 +2371,11 @@ static constexpr auto MakeShaderIndirectTable() {
 		table[cmd_offset] = HwShSetCsRegister;
 	}
 
-	for (const auto cmd_offset: {Pm4::SPI_SHADER_PGM_RSRC4_HS, Pm4::SPI_SHADER_PGM_CHKSUM_HS,
+	for (const auto cmd_offset: {Pm4::COMPUTE_STATIC_THREAD_MGMT_SE0,
+	                             Pm4::COMPUTE_STATIC_THREAD_MGMT_SE1,
+	                             Pm4::COMPUTE_STATIC_THREAD_MGMT_SE2,
+	                             Pm4::COMPUTE_STATIC_THREAD_MGMT_SE3,
+	                             Pm4::SPI_SHADER_PGM_RSRC4_HS, Pm4::SPI_SHADER_PGM_CHKSUM_HS,
 	                             Pm4::SPI_GRAPHICS_SHADER_CONTROL_HS, Pm4::SPI_SHADER_PGM_RSRC4_GS,
 	                             Pm4::SPI_SHADER_PACE_ID_GS, Pm4::SPI_GRAPHICS_SHADER_CONTROL_GS,
 	                             Pm4::SPI_SHADER_PACE_ID_PS, Pm4::SPI_GRAPHICS_SHADER_CONTROL_PS,
@@ -2341,6 +2385,7 @@ static constexpr auto MakeShaderIndirectTable() {
 	}
 	table[0x0ca] = IgnoreRegister;
 	table[0x14a] = IgnoreRegister;
+	table[0x27d] = IgnoreRegister;
 
 	for (uint32_t slot = 0; slot < 16; slot++) {
 		table[Pm4::COMPUTE_USER_DATA_0 + slot] = [](KYTY_HW_REG_ARGS) {

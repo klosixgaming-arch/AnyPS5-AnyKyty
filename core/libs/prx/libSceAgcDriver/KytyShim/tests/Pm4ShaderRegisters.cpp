@@ -72,7 +72,7 @@ extern "C" int RunKytyPm4ShaderRegistersTest() {
 		                                             std::span<const uint32_t> values) {
 			const auto count = static_cast<uint32_t>(values.size());
 			if (mode == PacketMode::Direct) {
-				std::array<uint32_t, 6> packet {0xc0007600u | (count << 16u), offset};
+				std::array<uint32_t, 10> packet {0xc0007600u | (count << 16u), offset};
 				for (uint32_t i = 0; i < count; i++) packet[i + 2] = values[i];
 				if (run(std::span<const uint32_t>(packet).first(count + 2)) != count + 1) {
 					throw std::runtime_error("SET_SH_REG consumed the wrong number of words");
@@ -80,7 +80,7 @@ extern "C" int RunKytyPm4ShaderRegistersTest() {
 			} else if (mode == PacketMode::Consecutive) {
 				run_indirect(values, offset, count);
 			} else {
-				std::array<uint32_t, 8> registers {};
+				std::array<uint32_t, 16> registers {};
 				for (uint32_t i = 0; i < count; i++) {
 					registers[i * 2] = offset + i;
 					registers[i * 2 + 1] = values[i];
@@ -131,8 +131,18 @@ extern "C" int RunKytyPm4ShaderRegistersTest() {
 			}
 			require_rejected(mode, 0x41u, std::array {0xffffffffu, 0u}, "unknown shader register 0x00042");
 			require_rejected(mode, 0x70u, std::array {0xffffffffu, 0u}, "unknown shader register 0x00071");
-			require_rejected(mode, 0x75u, std::array {0x7fu, 0u},
-			                 mode == PacketMode::Direct ? "valid_range" : "unknown shader register 0x00076");
+			require_rejected(mode, 0x75u, std::array {0x7fu, 0u}, "unknown shader register 0x00076");
+			for (const uint32_t offset: {0x216u, 0x217u, 0x219u, 0x21au, 0x27du}) {
+				run_values(mode, offset, std::array {0xffffffffu});
+			}
+			run_values(mode, 0x215u, std::array {0u, 0xffffffffu, 0xffffffffu, 0u, 0xffffffffu, 0xffffffffu});
+			const uint32_t expected_shared = mode == PacketMode::Direct ? 3u : (mode == PacketMode::Consecutive ? 5u : 7u);
+			run_values(mode, 0x224u, std::array {0u, 1u, 0x55u, 0x7fu, expected_shared});
+			if (cp.GetShCtx().GetCs().cs_regs.shared_vgprs != expected_shared) {
+				throw std::runtime_error("cross-group COMPUTE_USER_ACCUM + COMPUTE_PGM_RSRC3 write did not update shared_vgprs");
+			}
+			require_rejected(mode, 0x224u, std::array {0u, 0x80u, 0u, 0u, 1u}, "0x7f");
+			require_rejected(mode, 0x27eu, std::array {0u}, "unknown shader register 0x0027e");
 		}
 		const std::array interleaved {0x1u, 0xffffffffu, 0x72u, 0u, 0x41u, 0x12345678u,
 		                              0x75u, 0x7fu, 0x70u, 1u, 0x73u, 1u, 0x74u, 0x55u};
