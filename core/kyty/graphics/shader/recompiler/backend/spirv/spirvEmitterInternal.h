@@ -412,6 +412,22 @@ struct EmitterState {
 	uint32_t                                         shader_data_storage_variable = 0;
 	uint32_t                                         mip_stats_variable      = 0;
 	bool                                             mip_stats_records       = true;
+	struct ImageHeapHeader {
+		uint32_t slot_count = 0;
+		uint32_t base_ptr   = 0;
+	};
+	struct CachedImageHeapEntry {
+		uint32_t key            = 0;
+		uint32_t mapping_offset = 0;
+		uint32_t entry          = 0;
+		bool     direct         = false;
+	};
+	std::unordered_map<uint32_t, ImageHeapHeader>    image_heap_headers;
+	std::unordered_map<uint32_t, uint32_t>           direct_image_heap_entries;
+	std::vector<CachedImageHeapEntry>                block_image_heap_entries;
+	std::vector<CachedImageHeapEntry>                label_image_heap_entries;
+	uint32_t                                         block_spine_label      = 0;
+	uint32_t                                         image_heap_entry_label = 0;
 	uint32_t                                         flattened_srt_variable  = 0;
 	uint32_t                                         flattened_srt_pointer   = 0;
 	uint32_t                                         table_block             = 0;
@@ -747,6 +763,8 @@ Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::
 uint32_t SharedIndirectBufferResource(const EmitterState& state, uint32_t resource);
 
 void EmitMemoryBindings(EmitterState& state);
+void EmitImageHeapBindings(EmitterState& state, std::span<const IR::Block* const> blocks);
+void ClearImageHeapBindings(EmitterState& state);
 void PrepareLiveFormatBindings(EmitterState& state);
 
 uint32_t LdsDwordCount(const EmitterState& state);
@@ -778,6 +796,7 @@ bool IsRecordTableSource(const EmitterState& state, uint32_t source);
 bool IsImageTableArraySource(const EmitterState& state, uint32_t source);
 bool IsDirectHeapImage(const EmitterState& state, const IR::ImageResource& image);
 uint32_t EmitImageTableHeapKey(EmitterState& state, uint32_t source, uint32_t key);
+uint32_t EmitDirectImageHeapEntry(EmitterState& state, uint32_t mapping_offset);
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset);
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,
                                                  uint32_t array_index = 0u);

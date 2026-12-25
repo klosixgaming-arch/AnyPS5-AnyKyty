@@ -909,7 +909,7 @@ uint32_t ImageHeapEntry(ValueEmitContext& ctx, const IR::Inst& inst, const IR::I
 			ctx.Fail(inst, "has no image heap mapping");
 		}
 		marked = false;
-		return EmitImageHeapEntry(state, ConstantU32(state, 4u), image.indirect_mapping_offset);
+		return EmitDirectImageHeapEntry(state, image.indirect_mapping_offset);
 	}
 	const auto* handle = inst.Arg(0).ResolveInstruction();
 	const auto* source = image.source < state.program.descriptor_sources.size()

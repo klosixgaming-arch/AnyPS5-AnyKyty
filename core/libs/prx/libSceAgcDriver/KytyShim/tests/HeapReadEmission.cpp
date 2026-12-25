@@ -1146,18 +1146,28 @@ void CheckImageHeapOutlining() {
 		}
 	}
 	Check(heap_helper != 0u, "image heap outlining: emits sample_image_heap helper");
-	size_t heap_calls = 0;
-	size_t switches   = 0;
+	size_t   heap_calls  = 0;
+	size_t   switches    = 0;
+	size_t   ptr_convs   = 0;
+	uint32_t first_entry = 0;
+	bool     same_entry  = true;
 	for (const auto& inst: instructions) {
-		if (inst.op == spv::OpFunctionCall && inst.words.size() >= 4u && inst.words[3] == heap_helper) {
+		if (inst.op == spv::OpFunctionCall && inst.words.size() >= 5u && inst.words[3] == heap_helper) {
 			++heap_calls;
+			if (first_entry == 0u) first_entry = inst.words[4];
+			else if (inst.words[4] != first_entry) same_entry = false;
 		}
 		if (inst.op == spv::OpSwitch) ++switches;
+		if (inst.op == spv::OpConvertUToPtr) ++ptr_convs;
 	}
 	Check(heap_calls == 4u, "image heap outlining: calls sample_image_heap 4 times");
 	Check(switches == 1u, "image heap outlining: emits only 1 OpSwitch");
-	std::printf("%s: image heap outlining: calls=%zu switches=%zu words=%zu\n",
-	            g_name, heap_calls, switches, compiled.spirv.size());
+	Check(first_entry != 0u && same_entry,
+	      "image heap outlining: all 4 calls reuse the same image heap entry ID");
+	Check(ptr_convs == 4u,
+	      "image heap outlining: emits only 1 image heap BDA lookup (plus 3 dispatch extents)");
+	std::printf("%s: image heap outlining: calls=%zu switches=%zu ptr_convs=%zu words=%zu\n",
+	            g_name, heap_calls, switches, ptr_convs, compiled.spirv.size());
 }
 
 void CheckLiveFormattedOutliningDualLane() {
@@ -2166,6 +2176,86 @@ void CheckLiveFormattedOutliningStoreBeforeLoadSameBinding() {
 	            g_name, store_helpers.size(), load_calls, compiled.spirv.size());
 }
 
+void CheckDirectImageHeapEntryPreload() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> code {
+	    0x7e020280u,
+	    0x7e040281u,
+	    0x7e060282u,
+	    0xf0001f08u, 0x00000801u,
+	    0xf0001f08u, 0x00000c02u,
+	    0xf0001f08u, 0x00001003u,
+	    0xbf8c3f70u,
+	    0x3a08090cu,
+	    0x3a080910u,
+	    0xe0780000u, 0x80020800u,
+	    0xbf810000u,
+	};
+	std::vector<uint32_t> user(16, 0u);
+	const auto            tex = MakeTexture(TextureA, Format8888);
+	std::ranges::copy(tex, user.begin());
+	user[8]  = static_cast<uint32_t>(TextureB);
+	user[9]  = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[10] = 512u;
+	user[11] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51bau;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = user;
+	options.input_info.compute = &info;
+	options.generic_graphics   = true;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	IR::ResourceSpecialization specialization;
+	plan.stage = ShaderType::Pixel;
+	const char* reason = nullptr;
+	const bool  accepted = IR::GenericGraphicsShape(plan, specialization, &reason);
+	plan.stage = ShaderType::Compute;
+	Check(accepted, std::string("direct image heap preload: generic shape accepted: ") + (reason ? reason : ""));
+	if (!accepted) return;
+	Check(!specialization.images.empty() && specialization.images.front().heap,
+	      "direct image heap preload: image specialized on heap");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "direct image heap preload: compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "direct image heap preload: validates: " + messages);
+	const auto insts = Parse(compiled.spirv);
+	uint32_t   const_4 = 0, const_2 = 0;
+	for (const auto& inst: insts) {
+		if (inst.op == spv::OpConstant && inst.words.size() == 4u) {
+			if (inst.words[3] == 4u) const_4 = inst.words[2];
+			if (inst.words[3] == 2u) const_2 = inst.words[2];
+		}
+	}
+	size_t ptr_convs = 0, c4_shifts = 0, fetches = 0;
+	for (const auto& inst: insts) {
+		if (inst.op == spv::OpConvertUToPtr) ++ptr_convs;
+		if (inst.op == spv::OpImageFetch) ++fetches;
+		if (inst.op == spv::OpShiftRightLogical && inst.words.size() >= 5u &&
+		    const_4 != 0u && const_2 != 0u && inst.words[3] == const_4 && inst.words[4] == const_2) {
+			++c4_shifts;
+		}
+	}
+	Check(fetches >= 3u, "direct image heap preload: emits all 3 ImageRead fetches");
+	Check(ptr_convs == 4u,
+	      "direct image heap preload: 3 guarded ImageReads share 1 preloaded BDA entry (plus 3 dispatch extents)");
+	Check(c4_shifts == 0u, "direct image heap preload: constant 4 >> 2 shift folded away");
+	std::printf("%s: direct image heap preload: fetches=%zu ptr_convs=%zu c4_shifts=%zu words=%zu\n",
+	            g_name, fetches, ptr_convs, c4_shifts, compiled.spirv.size());
+}
+
 }
 
 int main() {
@@ -2195,6 +2285,7 @@ int main() {
 		CheckDirectImageNoCoordHoist();
 		CheckForwardingDoesNotMergeMutableHelperCalls();
 		CheckLiveFormattedOutliningStoreBeforeLoadSameBinding();
+		CheckDirectImageHeapEntryPreload();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}
