@@ -211,6 +211,7 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 }
 
 GuestHostView::~GuestHostView() {
+	StopReaper();
 	for (auto& [guest, import]: m_imports) Destroy(import);
 	for (auto& import: m_arrivals) Destroy(import);
 	for (auto& [tick, import]: m_retired) Destroy(import);
@@ -242,12 +243,14 @@ GuestHostView::TeardownStats GuestHostView::Teardown() {
 		for (auto& [guest, import]: m_imports) doomed.push_back(import);
 		m_imports.clear();
 		m_covered.Clear();
+		m_gap_generation.fetch_add(1, std::memory_order_release);
 		for (auto& [tick, import]: m_retired) doomed.push_back(import);
 		m_retired.clear();
 		m_retired_bytes = 0;
 		m_retiring.store(0, std::memory_order_relaxed);
 		m_stats.bytes = 0;
 	}
+	StopReaper();
 	const auto start = std::chrono::steady_clock::now();
 	for (size_t index = 0; index < doomed.size(); index++) {
 		if (index != 0 && index % TeardownBatch == 0) std::this_thread::sleep_for(std::chrono::nanoseconds(TeardownPauseNs));
@@ -284,7 +287,7 @@ GuestHostView::Stats GuestHostView::Totals() const {
 	auto stats    = m_stats;
 	stats.imports = m_imports.size();
 	std::lock_guard lock(m_mutex);
-	stats.refused  = m_refused;
+	stats.refused  = m_refused.load(std::memory_order_acquire);
 	stats.retiring = m_retired.size();
 	stats.holes    = m_holes.size();
 	for (const auto& [guest, hole]: m_holes) stats.pending += hole.end - guest;
@@ -445,8 +448,9 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end, bool update_fl
 }
 
 void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
+	m_refused.fetch_add(1, std::memory_order_release);
+	m_gap_generation.fetch_add(1, std::memory_order_release);
 	std::lock_guard lock(m_mutex);
-	m_refused++;
 	if (m_refusal_logged) return;
 	m_refusal_logged = true;
 	::Log::WriteToConsoleAndLog(fmt::format(
@@ -554,14 +558,12 @@ void GuestHostView::UntrackHostedHostLocked(const Imported& import) {
 	}
 }
 
-void GuestHostView::Destroy(Imported& import) {
+bool GuestHostView::ReleaseOwnership(Imported& import) {
 	if (!Unshare(import)) {
 		import = {};
-		return;
+		return false;
 	}
-	if (import.buffer) m_graphics.device.destroyBuffer(import.buffer);
 	if (import.memory) {
-		m_graphics.device.freeMemory(import.memory);
 		import.charge.Release();
 		MemoryTelemetry::imported.fetch_sub(import.bytes, std::memory_order_relaxed);
 		if (import.audit != nullptr) {
@@ -570,10 +572,24 @@ void GuestHostView::Destroy(Imported& import) {
 			ReportImportAudit();
 		}
 	}
+	if (!import.buffer && !import.memory && import.alias == nullptr) {
+		import = {};
+		return false;
+	}
+	return true;
+}
+
+void GuestHostView::DestroyResources(Imported& import) {
+	if (import.buffer) m_graphics.device.destroyBuffer(import.buffer);
+	if (import.memory) m_graphics.device.freeMemory(import.memory);
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
 	if (import.alias != nullptr) (void)ReleaseWindowsSparseDirectBackingAlias_nid_no_patch(import.alias);
 #endif
 	import = {};
+}
+
+void GuestHostView::Destroy(Imported& import) {
+	if (ReleaseOwnership(import)) DestroyResources(import);
 }
 
 bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit) {
@@ -698,23 +714,33 @@ bool GuestHostView::FitsHeap(uint32_t type, uint64_t bytes) {
 			return true;
 		}
 	}
-	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budgets {};
-	vk::PhysicalDeviceMemoryProperties2         memory {.pNext = &budgets};
-	m_graphics.physical_device.getMemoryProperties2(&memory);
-	const uint64_t reported = budgets.heapBudget[heap] != 0 ? budgets.heapBudget[heap] : UINT64_MAX;
-	const uint64_t budget   = std::min(reported, m_heap_budget_cap);
-	if (budget == UINT64_MAX) return true;
-	const uint64_t margin = std::max(HeapMargin, budget / HeapMarginShare);
-	const uint64_t limit  = budget > margin ? budget - margin : 0;
-	const uint64_t usage  = budgets.heapUsage[heap];
-	if (usage <= limit && bytes <= limit - usage) {
-		if (heap < VK_MAX_MEMORY_HEAPS) {
-			std::lock_guard lock(m_heap_mutex);
-			auto&           cached = m_heap_budgets[heap];
-			cached.headroom   = limit >= 4 * PieceBytes ? std::min(limit - usage - bytes, PieceBytes) : 0;
-			cached.checked_ms = now_ms;
+	uint64_t budget = UINT64_MAX;
+	uint64_t limit  = 0;
+	uint64_t usage  = 0;
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		vk::PhysicalDeviceMemoryBudgetPropertiesEXT budgets {};
+		vk::PhysicalDeviceMemoryProperties2         memory {.pNext = &budgets};
+		m_graphics.physical_device.getMemoryProperties2(&memory);
+		const uint64_t reported = budgets.heapBudget[heap] != 0 ? budgets.heapBudget[heap] : UINT64_MAX;
+		budget                  = std::min(reported, m_heap_budget_cap);
+		if (budget == UINT64_MAX) return true;
+		const uint64_t margin = std::max(HeapMargin, budget / HeapMarginShare);
+		limit                 = budget > margin ? budget - margin : 0;
+		usage                 = budgets.heapUsage[heap];
+		if (usage <= limit && bytes <= limit - usage) {
+			if (heap < VK_MAX_MEMORY_HEAPS) {
+				std::lock_guard lock(m_heap_mutex);
+				auto&           cached = m_heap_budgets[heap];
+				cached.headroom   = limit >= 4 * PieceBytes ? std::min(limit - usage - bytes, PieceBytes) : 0;
+				cached.checked_ms = now_ms;
+			}
+			return true;
 		}
-		return true;
+		if (attempt == 0 && m_destroy_pending_bytes.load(std::memory_order_acquire) != 0) {
+			DrainReaper();
+			continue;
+		}
+		break;
 	}
 	if (heap < VK_MAX_MEMORY_HEAPS) {
 		std::lock_guard lock(m_heap_mutex);
@@ -1748,7 +1774,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 			m_arrived.store(true, std::memory_order_release);
 		}
 	}
-	Publish();
+	if (!m_refresh_made.empty()) Publish();
 }
 
 void GuestHostView::ClaimSpans(std::span<const std::pair<uint64_t, uint64_t>> spans) {
@@ -1766,7 +1792,7 @@ void GuestHostView::ClaimSpans(std::span<const std::pair<uint64_t, uint64_t>> sp
 	}
 	if (join_windows.empty()) return;
 	if (join_windows.size() > 1) {
-		std::ranges::sort(join_windows);
+		if (!std::ranges::is_sorted(join_windows)) std::ranges::sort(join_windows);
 		size_t merged = 0;
 		for (const auto& window: join_windows) {
 			if (merged != 0 && window.first <= join_windows[merged - 1].second) {
@@ -2592,8 +2618,64 @@ void GuestHostView::Retire(Imported& import, uint64_t tick) {
 	import = {};
 }
 
+void GuestHostView::ReaperLoop() {
+	std::vector<Imported> batch;
+	for (;;) {
+		uint64_t batch_bytes = 0;
+		{
+			std::unique_lock lock(m_destroy_mutex);
+			m_destroy_cv.wait(lock, [&] { return m_reaper_stop || !m_destroy_queue.empty(); });
+			if (m_destroy_queue.empty()) {
+				if (m_reaper_stop) return;
+				continue;
+			}
+			batch.swap(m_destroy_queue);
+			m_reaper_busy = true;
+		}
+		for (auto& import: batch) {
+			batch_bytes += import.bytes;
+			DestroyResources(import);
+		}
+		batch.clear();
+		{
+			std::lock_guard lock(m_destroy_mutex);
+			m_destroy_pending_bytes.fetch_sub(batch_bytes, std::memory_order_release);
+			m_reaper_busy = false;
+			if (m_destroy_queue.empty()) m_destroy_done_cv.notify_all();
+		}
+	}
+}
+
+void GuestHostView::DrainReaper() {
+	std::unique_lock lock(m_destroy_mutex);
+	m_destroy_done_cv.wait(lock, [&] { return m_destroy_queue.empty() && !m_reaper_busy; });
+}
+
+void GuestHostView::StopReaper() {
+	std::thread thread;
+	std::vector<Imported> leftover;
+	uint64_t leftover_bytes = 0;
+	{
+		std::lock_guard lock(m_destroy_mutex);
+		m_reaper_stop = true;
+		if (m_reaper.joinable()) thread = std::move(m_reaper);
+	}
+	m_destroy_cv.notify_all();
+	if (thread.joinable()) thread.join();
+	{
+		std::lock_guard lock(m_destroy_mutex);
+		leftover.swap(m_destroy_queue);
+		for (const auto& import: leftover) leftover_bytes += import.bytes;
+		if (leftover_bytes != 0) m_destroy_pending_bytes.fetch_sub(leftover_bytes, std::memory_order_release);
+		m_destroy_done_cv.notify_all();
+	}
+	for (auto& import: leftover) DestroyResources(import);
+}
+
 void GuestHostView::Reap() {
 	if (m_retiring.load(std::memory_order_acquire) == 0) return;
+	std::lock_guard publish_lock(m_publish_mutex);
+	if (m_closed.load(std::memory_order_acquire)) return;
 	std::vector<Imported> done;
 	{
 		std::lock_guard lock(m_mutex);
@@ -2605,7 +2687,34 @@ void GuestHostView::Reap() {
 	}
 	if (done.empty()) return;
 	m_retiring.fetch_sub(done.size(), std::memory_order_release);
-	for (auto& import: done) Destroy(import);
+	std::vector<Imported> to_destroy;
+	to_destroy.reserve(done.size());
+	uint64_t destroy_bytes = 0;
+	for (auto& import: done) {
+		if (ReleaseOwnership(import)) {
+			destroy_bytes += import.bytes;
+			to_destroy.push_back(import);
+		}
+	}
+	if (to_destroy.empty()) return;
+	bool inline_destroy = false;
+	{
+		std::lock_guard lock(m_destroy_mutex);
+		if (m_reaper_stop || m_closed.load(std::memory_order_acquire)) {
+			inline_destroy = true;
+		} else {
+			m_destroy_queue.insert(m_destroy_queue.end(), to_destroy.begin(), to_destroy.end());
+			m_destroy_pending_bytes.fetch_add(destroy_bytes, std::memory_order_release);
+			if (!m_reaper.joinable()) {
+				m_reaper = std::thread([this] { ReaperLoop(); });
+			}
+		}
+	}
+	if (inline_destroy) {
+		for (auto& import: to_destroy) DestroyResources(import);
+	} else {
+		m_destroy_cv.notify_one();
+	}
 }
 
 bool GuestHostView::WaitTick(uint64_t tick) {
@@ -2623,14 +2732,27 @@ bool GuestHostView::WaitTick(uint64_t tick) {
 void GuestHostView::TrimRetired() {
 	for (;;) {
 		uint64_t oldest = 0;
+		bool     drain  = false;
 		{
 			std::lock_guard lock(m_mutex);
-			if (m_retired_bytes <= RetiredBytesLimit || m_retired.empty()) return;
-			oldest = m_retired.front().first;
+			const auto pending = m_destroy_pending_bytes.load(std::memory_order_acquire);
+			if (m_retired_bytes + pending <= RetiredBytesLimit) return;
+			if (m_retired.empty()) {
+				drain = pending != 0;
+			} else {
+				oldest = m_retired.front().first;
+			}
+		}
+		if (drain) {
+			DrainReaper();
+			return;
 		}
 		const bool freed = WaitTick(oldest);
 		Reap();
-		if (!freed) return;
+		if (!freed) {
+			if (m_destroy_pending_bytes.load(std::memory_order_acquire) != 0) DrainReaper();
+			return;
+		}
 	}
 }
 
@@ -2746,6 +2868,7 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		m_stats.bytes -= import.bytes;
 	}
 	m_generation.fetch_add(1, std::memory_order_release);
+	m_gap_generation.fetch_add(1, std::memory_order_release);
 	if (m_reached.load(std::memory_order_acquire) && m_store_tick != 0 && !m_scheduler.IsFree(m_store_tick)) {
 		(void)WaitTick(m_store_tick);
 		m_stats.waits++;

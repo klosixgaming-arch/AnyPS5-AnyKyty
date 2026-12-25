@@ -2511,12 +2511,17 @@ uint64_t BufferCache::ImportGeneration() {
 	return m_host_view->Generation();
 }
 
+uint64_t BufferCache::ImportGapGeneration() const noexcept {
+	return m_host_view != nullptr ? m_host_view->GapGeneration() : 0;
+}
+
 void BufferCache::RequestUnimportedSpans(std::span<const std::pair<uint64_t, uint64_t>> spans) {
 	if (spans.empty()) return;
 	const auto view_begin = m_guest_mirror->Base();
 	const auto view_end   = view_begin + m_guest_mirror->GuestSpan();
-	std::vector<std::pair<uint64_t, uint64_t>> clamped;
-	clamped.reserve(spans.size());
+	auto&      clamped    = m_request_clamped_spans;
+	clamped.clear();
+	if (clamped.capacity() < spans.size()) clamped.reserve(spans.size());
 	for (const auto& [vaddr, vaddr_end]: spans) {
 		if (vaddr >= vaddr_end) continue;
 		const auto begin = std::max(vaddr, view_begin);
@@ -2525,7 +2530,7 @@ void BufferCache::RequestUnimportedSpans(std::span<const std::pair<uint64_t, uin
 	}
 	if (clamped.empty()) return;
 	if (clamped.size() > 1) {
-		std::ranges::sort(clamped);
+		if (!std::ranges::is_sorted(clamped)) std::ranges::sort(clamped);
 		size_t merged = 0;
 		for (const auto& span: clamped) {
 			if (merged != 0 && span.first <= clamped[merged - 1].second) {
@@ -2569,13 +2574,13 @@ bool BufferCache::SettleInFlightReadbacks(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::HasUnimportedLayout(uint64_t mapping_epoch) const noexcept {
 	if (m_host_view == nullptr || m_host_view->HasRefreshableHoles()) return false;
-	return std::array<uint64_t, 3> {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()} == m_unimported_layout;
+	return std::array<uint64_t, 3> {mapping_epoch, RegistrationEpoch(), m_host_view->GapGeneration()} == m_unimported_layout;
 }
 
 uint64_t BufferCache::RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion) {
 	m_host_view->Refresh(m_guest_mirror->Base(), m_guest_mirror->GuestSpan());
 	m_host_view->Publish();
-	const std::array layout {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()};
+	const std::array layout {mapping_epoch, RegistrationEpoch(), m_host_view->GapGeneration()};
 	if (layout == m_unimported_layout) return 0;
 	uint64_t bytes           = 0;
 	uint64_t newly_requested = 0;
@@ -2808,15 +2813,20 @@ void BufferCache::NoteBlockRegions(uint64_t begin, uint64_t end, bool insert) {
 		const auto to     = std::min(end, (index + 1) * TRACKER_REGION_SIZE);
 		const auto blocks = static_cast<uint32_t>(std::max<uint64_t>((to - from) / block, 1));
 		const auto bit    = uint64_t {1} << (index % 64);
+		const auto word   = index / 64;
 		if (insert) {
 			m_region_buffer_count[index] += blocks;
-			m_buffer_region_bits[index / 64] |= bit;
-			m_forced_region_bits[index / 64] |= bit;
+			m_buffer_region_bits[word] |= bit;
+			m_forced_region_bits[word] |= bit;
+			m_active_word_bits[word / 64] |= uint64_t {1} << (word % 64);
 			m_region_forces[index]++;
 		} else {
 			m_region_buffer_count[index] -= std::min(m_region_buffer_count[index], blocks);
 			if (m_region_buffer_count[index] == 0) {
-				m_buffer_region_bits[index / 64] &= ~bit;
+				m_buffer_region_bits[word] &= ~bit;
+				if (m_buffer_region_bits[word] == 0 && m_forced_region_bits[word] == 0) {
+					m_active_word_bits[word / 64] &= ~(uint64_t {1} << (word % 64));
+				}
 			}
 		}
 	}
@@ -6665,6 +6675,7 @@ void BufferCache::GrowRegionTables(uint64_t region) {
 	m_synced_region_epochs.resize(words * 64, 0);
 	m_buffer_region_bits.resize(words, 0);
 	m_forced_region_bits.resize(words, 0);
+	m_active_word_bits.resize((words + 63) / 64, 0);
 	m_region_forces.resize(words * 64, 0);
 }
 
@@ -6675,7 +6686,9 @@ void BufferCache::ForceSynchronization(uint64_t vaddr, uint64_t size) {
 	const auto first = vaddr / TRACKER_REGION_SIZE;
 	const auto last  = std::min<uint64_t>((vaddr + size - 1) / TRACKER_REGION_SIZE, m_region_buffer_count.size() - 1);
 	for (auto index = first; index <= last; index++) {
-		m_forced_region_bits[index / 64] |= uint64_t {1} << (index % 64);
+		const auto word = index / 64;
+		m_forced_region_bits[word] |= uint64_t {1} << (index % 64);
+		m_active_word_bits[word / 64] |= uint64_t {1} << (word % 64);
 		m_region_forces[index]++;
 	}
 }
@@ -6749,14 +6762,17 @@ void BufferCache::SynchronizeBuffersInSet(const RangeSet& set, SetRegions& state
 	}
 	m_set_visits.clear();
 	size_t covered = 0;
-	for (size_t word = 0; word < m_buffer_region_bits.size(); word++) {
-		for (auto bits = m_buffer_region_bits[word]; bits != 0; bits &= bits - 1) {
-			const auto index = word * 64 + static_cast<uint64_t>(std::countr_zero(bits));
-			while (covered < state.covered.size() && state.covered[covered] < index) {
-				covered++;
-			}
-			if (covered != state.covered.size() && state.covered[covered] == index) {
-				m_set_visits.emplace_back(index, covered);
+	for (size_t sw = 0; sw < m_active_word_bits.size(); sw++) {
+		for (auto wbits = m_active_word_bits[sw]; wbits != 0; wbits &= wbits - 1) {
+			const auto word = sw * 64 + static_cast<size_t>(std::countr_zero(wbits));
+			for (auto bits = m_buffer_region_bits[word]; bits != 0; bits &= bits - 1) {
+				const auto index = word * 64 + static_cast<uint64_t>(std::countr_zero(bits));
+				while (covered < state.covered.size() && state.covered[covered] < index) {
+					covered++;
+				}
+				if (covered != state.covered.size() && state.covered[covered] == index) {
+					m_set_visits.emplace_back(index, covered);
+				}
 			}
 		}
 	}
@@ -6831,19 +6847,28 @@ void BufferCache::SynchronizeBuffersInRanges(const RangeSet& ranges, bool all) {
 		}
 	} end_pass {*this, previous_transient_uploads};
 	m_sync_regions.clear();
-	for (size_t word = 0; word < m_buffer_region_bits.size(); word++) {
-		const auto forced = m_forced_region_bits[word];
-		m_forced_region_bits[word] = 0;
-		for (auto bits = m_buffer_region_bits[word]; bits != 0; bits &= bits - 1) {
-			const auto index = word * 64 + static_cast<uint64_t>(std::countr_zero(bits));
-			const auto epoch = m_memory_tracker.RegionCpuDirtyEpoch(index);
-			const auto kept = m_memory_tracker.RegionKeptSync(index);
-			if (!all && (forced & (uint64_t {1} << (index % 64))) == 0 &&
-			    (epoch == 0 || m_synced_region_epochs[index] == epoch) &&
-			    (kept == 0 || kept < m_device_full_pass)) {
+	for (size_t sw = 0; sw < m_active_word_bits.size(); sw++) {
+		for (auto wbits = m_active_word_bits[sw]; wbits != 0; wbits &= wbits - 1) {
+			const auto wbit = static_cast<uint32_t>(std::countr_zero(wbits));
+			const auto word = sw * 64 + static_cast<size_t>(wbit);
+			const auto forced = m_forced_region_bits[word];
+			m_forced_region_bits[word] = 0;
+			const auto active = m_buffer_region_bits[word];
+			if (active == 0) {
+				m_active_word_bits[sw] &= ~(uint64_t {1} << wbit);
 				continue;
 			}
-			m_sync_regions.emplace_back(index, epoch);
+			for (auto bits = active; bits != 0; bits &= bits - 1) {
+				const auto index = word * 64 + static_cast<uint64_t>(std::countr_zero(bits));
+				const auto epoch = m_memory_tracker.RegionCpuDirtyEpoch(index);
+				const auto kept = m_memory_tracker.RegionKeptSync(index);
+				if (!all && (forced & (uint64_t {1} << (index % 64))) == 0 &&
+				    (epoch == 0 || m_synced_region_epochs[index] == epoch) &&
+				    (kept == 0 || kept < m_device_full_pass)) {
+					continue;
+				}
+				m_sync_regions.emplace_back(index, epoch);
+			}
 		}
 	}
 	for (const auto& [index, epoch]: m_sync_regions) {
