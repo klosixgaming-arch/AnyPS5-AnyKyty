@@ -234,6 +234,8 @@ public:
         request->outputHandle = info.handle;
         request->flipMode = static_cast<int>(info.mode);
         request->flipArg = info.argument;
+        request->submitTsc = sceKernelReadTsc();
+        std::vector<std::shared_ptr<FlipRequest>> held;
         std::lock_guard queueLock(queue->mutex);
         if (queue->failure) std::rethrow_exception(queue->failure);
         if (queue->stopping || cfg->shutdownToken.stop_requested()) throw ProcessShutdown{};
@@ -528,6 +530,7 @@ int VideoOutDriver::Open(int busType) {
         generation = previous->generation + 1;
     }
     auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->handle = handle;
     cfg->generation = generation;
     cfg->busType = busType;
     cfg->opened = true;
@@ -551,26 +554,38 @@ bool VideoOutDriver::close(int handle) {
     AgcDriverUnregisterVideoOutput_nid_postfix(static_cast<uint32_t>(handle), outputs[handle]);
     outputs[handle].reset();
     auto cfg = contexts[handle];
-    std::lock_guard cfgLock(cfg->mutex);
-    cfg->opened = false;
-    cfg->closing = true;
-    const auto removeEvents = [](const auto& events, int kind) {
-        for (const auto& event : events) {
-            const auto result = EqueueDeleteEvent_nid_postfix(event.eq, static_cast<uintptr_t>(kind), EVFILT_VIDEO_OUT);
-            require(result == EQUEUE_OK || result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT, "event removal during close failed");
+    std::list<std::shared_ptr<FlipRequest>> dropped;
+    std::shared_ptr<VideoOutConfig> master;
+    {
+        std::lock_guard cfgLock(cfg->mutex);
+        cfg->opened = false;
+        cfg->closing = true;
+        master = std::move(cfg->flipMaster);
+        const auto removeEvents = [handle](const auto& events, int kind) {
+            for (const auto& event : events) {
+                const auto result = EqueueDeleteEvent_nid_postfix(event.eq, VideoOutEventIdent(kind, handle), EVFILT_VIDEO_OUT);
+                require(result == EQUEUE_OK || result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT, "event removal during close failed");
+            }
+        };
+        removeEvents(cfg->flipEvents, VIDEO_OUT_EVENT_FLIP);
+        removeEvents(cfg->vblankEvents, VIDEO_OUT_EVENT_VBLANK);
+        removeEvents(cfg->preVblankEvents, VIDEO_OUT_EVENT_PRE_VBLANK_START);
+        removeEvents(cfg->outputModeEvents, VIDEO_OUT_EVENT_SET_MODE);
+        removeEvents(cfg->vrrStatusEvents, VIDEO_OUT_EVENT_VRR_STATUS);
+        cfg->flipEvents.clear();
+        cfg->vblankEvents.clear();
+        cfg->preVblankEvents.clear();
+        cfg->outputModeEvents.clear();
+        cfg->vrrStatusEvents.clear();
+        cfg->vblankCond.notify_all();
+    }
+    {
+        std::lock_guard queueLock(flipQueue->mutex);
+        for (auto it = flipQueue->parkedSlaveFlips.begin(); it != flipQueue->parkedSlaveFlips.end();) {
+            if ((*it)->cfg == cfg) dropped.splice(dropped.end(), flipQueue->parkedSlaveFlips, it++);
+            else ++it;
         }
-    };
-    removeEvents(cfg->flipEvents, VIDEO_OUT_EVENT_FLIP);
-    removeEvents(cfg->vblankEvents, VIDEO_OUT_EVENT_VBLANK);
-    removeEvents(cfg->preVblankEvents, VIDEO_OUT_EVENT_PRE_VBLANK_START);
-    removeEvents(cfg->outputModeEvents, VIDEO_OUT_EVENT_SET_MODE);
-    removeEvents(cfg->vrrStatusEvents, VIDEO_OUT_EVENT_VRR_STATUS);
-    cfg->flipEvents.clear();
-    cfg->vblankEvents.clear();
-    cfg->preVblankEvents.clear();
-    cfg->outputModeEvents.clear();
-    cfg->vrrStatusEvents.clear();
-    cfg->vblankCond.notify_all();
+    }
     flipQueue->changed.NotifyAll();
     return true;
 }
@@ -663,7 +678,7 @@ void VideoOutDriver::triggerEvents(VideoOutConfig& cfg, int eventKind, void* tri
     else throw std::runtime_error("VideoOut: unknown event kind");
     for (auto it = events->begin(); it != events->end();) {
         require(it->generation == cfg.generation, "stale event registration");
-        const auto result = EqueueTriggerEvent_nid_postfix(it->eq, static_cast<uintptr_t>(eventKind), EVFILT_VIDEO_OUT, triggerData);
+        const auto result = EqueueTriggerEvent_nid_postfix(it->eq, VideoOutEventIdent(eventKind, cfg.handle), EVFILT_VIDEO_OUT, triggerData);
         if (result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT) it = events->erase(it);
         else {
             require(result == EQUEUE_OK, "event delivery failed");
@@ -838,7 +853,9 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
     const auto processTimeUs = sceKernelGetProcessTime();
     req.cfg->flipStatus.processTime = processTimeUs;
     req.cfg->flipStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
+    req.cfg->flipStatus.tsc = sceKernelReadTsc();
     req.cfg->flipStatus.flipArg = req.flipArg;
+    req.cfg->flipStatus.submitTsc = req.submitTsc;
     const auto previous = req.cfg->flipStatus.currentBuffer;
     if (previous >= 0) {
         auto& label = req.cfg->bufferLabels[previous];

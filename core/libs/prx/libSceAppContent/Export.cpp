@@ -93,8 +93,8 @@ std::atomic<std::uint64_t> download1QuotaBytes{0};
 std::atomic<std::uint64_t> download2QuotaBytes{0};
 
 std::atomic<std::uint64_t>& Download0QuotaMiB() {
-    static std::atomic<std::uint64_t> download0QuotaMiB{GetAppDownloadDataSizeMiB_nid_postfix()};
-    return download0QuotaMiB;
+    static std::atomic<std::uint64_t> quota{GetAppDownloadDataSizeMiB_nid_postfix()};
+    return quota;
 }
 
 int UpdateDownloadQuota(const char* mountPoint, std::atomic<std::uint64_t>& quota, std::uint64_t requested, bool expand) {
