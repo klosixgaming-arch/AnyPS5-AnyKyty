@@ -1092,26 +1092,29 @@ void TileGetTextureSize(Prospero::BufferFormat format, uint32_t width, uint32_t 
 		    std::max((height + element.texel_height - 1u) / element.texel_height, 1u);
 		const uint32_t min_padded =
 		    element.texel_width != 1 || element.texel_height != 1 ? 32u : 0u;
-		uint32_t offset = 0;
+		uint64_t offset = 0;
 		for (uint32_t l = levels; l-- > 0;) {
 			const uint32_t pitch =
 			    Common::AlignUp(ShiftCeil(elements_w0, l), CalcLinearBlockWidth(element.bytes));
 			const uint32_t rows = ShiftCeil(elements_h0, l);
 			const uint64_t size = static_cast<uint64_t>(pitch) * rows * element.bytes;
-			EXIT_NOT_IMPLEMENTED(size > 0xffffffffull);
+			EXIT_NOT_IMPLEMENTED(size > UINT32_MAX || offset > UINT32_MAX);
 			if (level_sizes != nullptr) {
 				level_sizes[l].size   = static_cast<uint32_t>(size);
-				level_sizes[l].offset = offset;
+				level_sizes[l].offset = static_cast<uint32_t>(offset);
 			}
 			if (padded_size != nullptr) {
 				padded_size[l] = {std::max(pitch * element.texel_width, min_padded),
 				                  std::max(rows * element.texel_height, min_padded)};
 			}
-			offset += static_cast<uint32_t>(size);
+			offset += size;
+			EXIT_NOT_IMPLEMENTED(offset > UINT32_MAX);
 		}
 
 		if (total_size != nullptr) {
-			total_size->size  = Common::AlignUp(offset, 256u);
+			const uint64_t aligned_total = Common::AlignUp(offset, uint64_t {256});
+			EXIT_NOT_IMPLEMENTED(aligned_total > UINT32_MAX);
+			total_size->size  = static_cast<uint32_t>(aligned_total);
 			total_size->align = 256;
 		}
 
@@ -1170,6 +1173,7 @@ uint32_t TileGetTexturePitch(Prospero::BufferFormat format, uint32_t width,
 			}
 			break;
 		}
+		case Prospero::TileMode::kStandard256B:
 		case Prospero::TileMode::kStandard4KB:
 		case Prospero::TileMode::kStandard64KB:
 		case Prospero::TileMode::kPrt:

@@ -1207,12 +1207,20 @@ void CommandProcessor::ResetQueue(uint32_t op) {
 	}
 	if ((op & Pm4::ResetQueueOp::CxState) != 0) {
 		m_ctx.Reset();
+		m_ctx_dirty = true;
 	}
 	if ((op & Pm4::ResetQueueOp::ShState) != 0) {
 		m_sh_ctx.Reset();
+		m_sh_ctx_dirty = true;
 	}
 	if ((op & Pm4::ResetQueueOp::UcState) != 0) {
 		m_ucfg.Reset();
+		m_ucfg_dirty = true;
+	}
+	if ((op & (Pm4::ResetQueueOp::PopContext | Pm4::ResetQueueOp::CxState |
+	           Pm4::ResetQueueOp::ShState | Pm4::ResetQueueOp::UcState)) != 0 &&
+	    m_draw_observer != nullptr) {
+		m_draw_observer->Invalidate();
 	}
 }
 
@@ -2578,9 +2586,25 @@ bool CommandProcessor::TryDeferDmaCopy(uint64_t dst_addr, uint8_t src_sel, uint6
 						}
 					}
 					if (!gpu_label_written) {
-						buffers.WriteGpuData(dst_addr, data, bytes);
-						publication->store(true, std::memory_order_release);
-						tick = std::max(required, scheduler.CurrentTick());
+						bool written = buffers.WriteGpuData(dst_addr, data, bytes);
+						if (!written && buffers.SettleInFlightReadbacks(dst_addr, bytes)) {
+							written = buffers.WriteGpuData(dst_addr, data, bytes);
+						}
+						if (written) {
+							publication->store(true, std::memory_order_release);
+							tick = std::max(required, scheduler.CurrentTick());
+						} else {
+							if (required != 0) {
+								KYTY_FRAME_STAGE(Label);
+								if (required == scheduler.CurrentTick()) {
+									Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitCpuWrite);
+								}
+								scheduler.Wait(required);
+								scheduler.WaitPriorityOperations(required);
+							}
+							ExecuteWriteData(dst, data, bytes / sizeof(uint32_t), false);
+							publication->store(true, std::memory_order_release);
+						}
 					}
 				} else {
 					if (required != 0) {
@@ -3231,8 +3255,8 @@ bool GuestGpu::HoldSubmissions(uint32_t timeout_ms) {
 				m_work_available.Signal();
 				return false;
 			}
-			const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
-			m_idle.WaitFor(&m_queue_mutex, static_cast<uint32_t>(std::min<int64_t>(remaining, 50)));
+			const auto remaining = std::chrono::ceil<std::chrono::microseconds>(deadline - now).count();
+			m_idle.WaitFor(&m_queue_mutex, static_cast<uint32_t>(std::min<int64_t>(remaining, 50000)));
 		}
 		target = m_last_submission_sequence;
 	}

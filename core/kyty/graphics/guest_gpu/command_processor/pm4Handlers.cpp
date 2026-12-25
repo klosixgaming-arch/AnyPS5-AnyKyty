@@ -940,7 +940,7 @@ KYTY_CP_OP_PARSER(CpOpPssr) {
 	KYTY_PROFILER_FUNCTION();
 
 	const auto packet_dw = KYTY_PM4_LEN(cmd_id) - 1;
-	EXIT_NOT_IMPLEMENTED(packet_dw < Pssr::RequestDwords || packet_dw > dw);
+	EXIT_NOT_IMPLEMENTED(packet_dw < Pssr::RequestDwords || packet_dw >= dw);
 	Pssr::Request request {};
 	std::memcpy(&request, buffer, sizeof(request));
 	cp.ProcessPssr(request);
@@ -1261,12 +1261,13 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 KYTY_CP_OP_PARSER(CpOpMemSemaphore) {
 	KYTY_PROFILER_FUNCTION();
 
+	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0023900 || dw < 4u);
 	const auto control = buffer[2];
-	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0023900 || (control & ~0xe0110000u) != 0 ||
-	                     (control >> 29u) < 6u);
+	EXIT_NOT_IMPLEMENTED((control & ~0xe0110000u) != 0 || (control >> 29u) < 6u);
 
 	auto* counter = reinterpret_cast<uint64_t*>(
 	    (buffer[0] & ~0x7u) | (static_cast<uint64_t>(buffer[1] & 0x3ffffu) << 32u));
+	EXIT_NOT_IMPLEMENTED(counter == nullptr);
 	cp.MemSemaphore(counter, (control >> 29u) == 6u, ((control >> 20u) & 0x1u) != 0);
 
 	return 3;
@@ -1386,7 +1387,7 @@ static bool CanUseFastShaderRange(hw_sh_parser_func_t pfunc, uint32_t cmd_offset
 KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 	KYTY_PROFILER_FUNCTION();
 
-	auto cmd_offset = buffer[0];
+	auto cmd_offset = NormalizeRegisterOffset(buffer[0]);
 	if (cmd_offset == Pm4::SH_NOP) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
@@ -1395,6 +1396,9 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 
 	auto       pfunc   = g_hw_sh_func[cmd_offset];
 	const auto reg_num = (cmd_id >> 16u) & 0x3fffu;
+	if (reg_num == 0u) {
+		return 1u;
+	}
 
 	if (pfunc == nullptr || !CanUseFastShaderRange(pfunc, cmd_offset, reg_num)) {
 		return SetRegisters(cp, g_hw_sh_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
@@ -1433,7 +1437,7 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	KYTY_PROFILER_FUNCTION();
 
 	if ((KYTY_PM4_R(cmd_id) == 1u || cp.IsAsyncComputeQueue()) &&
-	    buffer[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2) {
+	    buffer[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2 && KYTY_PM4_LEN(cmd_id) >= 3u) {
 		switch (buffer[1] & 0xff000000u) {
 			case Pm4::USERDATA_TAG_FLIP: return CpFlip(cp, KYTY_PM4_R(cmd_id), buffer, dw);
 			case Pm4::USERDATA_TAG_WAIT_FLIP_DONE: return CpWaitFlipDone(cp, buffer, dw);
@@ -1530,6 +1534,7 @@ KYTY_CP_OP_PARSER(CpOpWriteData) {
 	KYTY_PROFILER_FUNCTION();
 
 	auto dw_num = (cmd_id >> 16u) & 0x3fffu;
+	EXIT_NOT_IMPLEMENTED(dw_num < 2u || dw_num + 2u > dw);
 
 	cp.WriteData(buffer[1] | (static_cast<uint64_t>(buffer[2]) << 32u), buffer + 3, dw_num - 2,
 	             buffer[0]);
