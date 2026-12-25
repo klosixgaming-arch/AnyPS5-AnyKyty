@@ -1951,8 +1951,24 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {
 
 uint64_t ClampRangeSizeOrZero(uint64_t vaddr, uint64_t size) {
 	if (!ValidRange(vaddr, size)) return 0;
-	if (IsFullyMapped(vaddr, size)) return size;
+#ifndef _WIN32
+	thread_local std::unique_ptr<std::array<RememberedPrefix, 256>> remembered;
+	const auto probe_epoch = g_probe_epoch.load(std::memory_order_seq_cst);
+	const auto backing_epoch = g_backing_epoch.load(std::memory_order_acquire);
+	if (!remembered) remembered = std::make_unique<std::array<RememberedPrefix, 256>>();
+	auto& slot = (*remembered)[((vaddr >> PageBits) ^ (size * 0x9e3779b97f4a7c15ull >> 56u)) & 255u];
+	const bool stable = (probe_epoch & 1u) == 0u;
+	if (stable && slot.vaddr == vaddr && slot.size == size && slot.probe_epoch == probe_epoch &&
+	    slot.backing_epoch == backing_epoch) return slot.prefix;
+#endif
+	if (Shim::IsBacked(vaddr, size)) return size;
 	const auto clamped = MappedPrefix(vaddr, size);
+#ifndef _WIN32
+	if (stable && clamped != 0 && g_probe_epoch.load(std::memory_order_seq_cst) == probe_epoch &&
+	    g_backing_epoch.load(std::memory_order_acquire) == backing_epoch) {
+		slot = {vaddr, size, clamped, probe_epoch, backing_epoch};
+	}
+#endif
 	if (clamped == 0) {
 		Common::HackNotice::Report("V# outside guest memory bound as a null buffer", "ClampRangeSizeOrZero", 0, 0);
 	}
