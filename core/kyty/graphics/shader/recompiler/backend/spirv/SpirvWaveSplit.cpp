@@ -142,6 +142,7 @@ private:
 		IdFlagStoredPrivate = 1u << 3,
 		IdFlagBit32Type     = 1u << 4,
 		IdFlagMoved         = 1u << 5,
+		IdFlagInt32Type     = 1u << 6,
 	};
 
 	enum InstFlag : uint8_t {
@@ -285,6 +286,11 @@ private:
 			bool has_result = false;
 			bool has_type   = false;
 			spv::HasResultAndType(static_cast<spv::Op>(inst.op), &has_result, &has_type);
+			const uint32_t header_words = 1u + (has_type ? 1u : 0u) + (has_result ? 1u : 0u);
+			if (inst.count < header_words) {
+				refusal = "malformed instruction";
+				return false;
+			}
 			uint32_t at = inst.offset + 1;
 			if (has_type) inst.type = m_in[at++];
 			if (has_result) inst.result = m_in[at++];
@@ -294,7 +300,7 @@ private:
 			switch (inst.op) {
 				case spv::OpTypeInt:
 					if (Word(inst, 0) == 32u) {
-						if (inst.result < m_orig_bound) m_id_flags[inst.result] |= IdFlagBit32Type;
+						if (inst.result < m_orig_bound) m_id_flags[inst.result] |= IdFlagBit32Type | IdFlagInt32Type;
 						if (Word(inst, 1) == 0u) m_u32 = inst.result;
 					}
 					break;
@@ -319,7 +325,7 @@ private:
 					}
 					break;
 				case spv::OpConstant:
-					if (Operands(inst) == 1u && inst.result < m_orig_bound) {
+					if (Operands(inst) == 1u && inst.result < m_orig_bound && HasFlag(inst.type, IdFlagInt32Type)) {
 						m_const[inst.result] = Word(inst, 0);
 						m_id_flags[inst.result] |= IdFlagConst;
 					}
@@ -332,8 +338,9 @@ private:
 					break;
 				case spv::OpCapability: AddCap(Word(inst, 0)); break;
 				case spv::OpExtInstImport:
-					if (std::strncmp(reinterpret_cast<const char*>(&m_in[inst.first]), "GLSL.std.450",
-					                 (inst.count - 2u) * 4u) == 0) {
+					if (Operands(inst) >= 4u &&
+					    std::strncmp(reinterpret_cast<const char*>(&m_in[inst.first]), "GLSL.std.450",
+					                 Operands(inst) * 4u) == 0) {
 						m_glsl = inst.result;
 					}
 					break;

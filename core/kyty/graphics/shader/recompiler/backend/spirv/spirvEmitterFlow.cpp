@@ -75,6 +75,9 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 	if (state.lane_count == 2 && (kind == IR::StageInputKind::LocalInvocationId ||
 	                              kind == IR::StageInputKind::GlobalInvocationId)) {
 		const auto* cs      = ShaderWorkgroupInput(state.program.stage, state.input_info);
+		if (cs == nullptr) {
+			return ConstantU32(state, 0);
+		}
 		uint32_t    divisor = 1;
 		for (uint32_t axis = 0; axis < component; axis++) {
 			divisor *= std::max(cs->threads_num[axis], 1u);
@@ -305,6 +308,9 @@ uint32_t EmitInterpolationParameter(ValueEmitContext& ctx, uint32_t attr, uint32
                                     uint32_t mode) {
 	auto&       state = ctx.state;
 	const auto* input = InputBindingForParameter(state, attr);
+	if (input == nullptr || input->variable_id == 0) {
+		return ConstantU32(state, 0);
+	}
 	if (!input->per_vertex) {
 		return EmitAttribute(ctx.state, attr, chan);
 	}
@@ -1118,8 +1124,12 @@ uint32_t EmitGetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitGetAttributeF16(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto attr = inst.Arg(0).U32();
-	return EmitPixelAttribute(ctx.state, *InputBindingForParameter(ctx.state, attr), attr,
+	const auto attr  = inst.Arg(0).U32();
+	const auto* input = InputBindingForParameter(ctx.state, attr);
+	if (input == nullptr || input->variable_id == 0) {
+		return ConstantF32(ctx.state, 0);
+	}
+	return EmitPixelAttribute(ctx.state, *input, attr,
 	                          inst.Arg(1).U32(), inst.Arg(2).U32());
 }
 

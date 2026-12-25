@@ -143,6 +143,7 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 	constexpr spv::BuiltIn indices[] = {spv::BuiltInPrimitivePointIndicesEXT,
 	                                    spv::BuiltInPrimitiveLineIndicesEXT,
 	                                    spv::BuiltInPrimitiveTriangleIndicesEXT};
+	EXIT_IF(mesh.output_primitive_size == 0u || mesh.output_primitive_size > 3u);
 	state.builder.AddAnnotation(spv::OpDecorate, state.mesh_primitives, spv::DecorationBuiltIn,
 	                            indices[mesh.output_primitive_size - 1u]);
 }

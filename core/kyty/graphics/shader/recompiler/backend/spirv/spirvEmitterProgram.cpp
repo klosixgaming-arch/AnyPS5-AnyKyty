@@ -287,7 +287,9 @@ std::vector<PhiSlot> PhiSlots(const StructuredFunctionState& structured, const I
 		}
 		const auto* region = found->second;
 		if (std::ranges::any_of(slots, [&](const PhiSlot& slot) { return slot.region == region; })) continue;
-		const auto output = std::ranges::find(region->outputs, &phi) - region->outputs.begin();
+		const auto found_output = std::ranges::find(region->outputs, &phi);
+		EXIT_IF(found_output == region->outputs.end());
+		const auto output = found_output - region->outputs.begin();
 		slots.push_back({index, region, static_cast<size_t>(output)});
 	}
 	return slots;
@@ -408,16 +410,22 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 	const auto& term = block->terminator;
 	switch (term.kind) {
 		case CFG::TerminatorKind::Branch:
+			if (term.true_block == nullptr) return ConstantU32(ctx.state, UINT32_MAX);
 			EmitDispatcherTarget(ctx, dispatcher, block, term.true_block);
 			return ConstantU32(ctx.state, term.true_block->id);
 		case CFG::TerminatorKind::ConditionalBranch: {
+			if (term.true_block == nullptr && term.false_block == nullptr) {
+				return ConstantU32(ctx.state, UINT32_MAX);
+			}
 			EmitDispatcherTarget(ctx, dispatcher, block, term.true_block);
 			EmitDispatcherTarget(ctx, dispatcher, block, term.false_block);
+			const auto true_id  = term.true_block != nullptr ? term.true_block->id : UINT32_MAX;
+			const auto false_id = term.false_block != nullptr ? term.false_block->id : UINT32_MAX;
 			const auto selected = ctx.state.builder.AllocateId();
 			ctx.state.builder.AddFunction(spv::OpSelect, TypeU32(ctx.state), selected,
 			                              ctx.Def(block->condition),
-			                              ConstantU32(ctx.state, term.true_block->id),
-			                              ConstantU32(ctx.state, term.false_block->id));
+			                              ConstantU32(ctx.state, true_id),
+			                              ConstantU32(ctx.state, false_id));
 			return selected;
 		}
 		case CFG::TerminatorKind::IndirectBranch: {
@@ -428,6 +436,7 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 			if (!block->indirect_target.IsEmpty()) {
 				const auto selector = ctx.Def(block->indirect_target);
 				for (const auto& branch: term.cases) {
+					if (branch.target == nullptr) continue;
 					const auto match = ctx.state.builder.AllocateId();
 					const auto next  = ctx.state.builder.AllocateId();
 					ctx.state.builder.AddFunction(spv::OpIEqual, TypeBool(ctx.state), match,
