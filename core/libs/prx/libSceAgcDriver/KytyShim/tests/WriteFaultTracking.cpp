@@ -556,6 +556,79 @@ void PendingUnprotectIsolatesPagesAndChunksBatches(PageManager& pages) {
 	}
 }
 
+void SparseMultiBandRegionWatchers(PageManager& pages) {
+	const uint64_t sparse_base = RegionBase + 73 * TRACKER_REGION_SIZE;
+	RegionBits     empty;
+	pages.UpdatePageWatchersForRegion<true, false>(sparse_base, empty);
+	Check(!pages.IsWatched(sparse_base), "sparse-band: empty mask watched page 0");
+
+	RegionBits write_mask;
+	write_mask.SetRange(0, 3);
+	write_mask.SetRange(17, 19);
+	write_mask.SetRange(980, 983);
+
+	std::vector<PageManager::DeferredRange> deferred;
+	pages.UpdatePageWatchersForRegion<true, false>(sparse_base, write_mask, &deferred);
+	Check(deferred.size() == 3, "sparse-band: expected 3 deferred write-protect ranges");
+	uint64_t first = 0;
+	uint64_t end   = 0;
+	Check(pages.WatchedSpan(sparse_base, TRACKER_REGION_SIZE, &first, &end) &&
+	          first == sparse_base && end == sparse_base + 983 * TRACKER_PAGE_SIZE,
+	      "sparse-band: WatchedSpan mismatch after deferred write track");
+	for (size_t page = 0; page < 1024; ++page) {
+		const bool expected = write_mask.Get(page);
+		Check(pages.IsWatched(sparse_base + page * TRACKER_PAGE_SIZE) == expected,
+		      "sparse-band: deferred write track page mismatch");
+	}
+
+	pages.UpdatePageWatchersForRegion<true, false>(sparse_base, write_mask, nullptr);
+
+	RegionBits read_mask;
+	read_mask.SetRange(0, 3);
+	read_mask.SetRange(17, 19);
+	read_mask.SetRange(980, 983);
+	pages.UpdatePageWatchersForRegion<true, true>(sparse_base, read_mask, nullptr);
+	Check(pages.HasReadWatchers(sparse_base + 0 * TRACKER_PAGE_SIZE, 3 * TRACKER_PAGE_SIZE),
+	      "sparse-band: band 0 missing read watcher");
+	Check(pages.HasReadWatchers(sparse_base + 17 * TRACKER_PAGE_SIZE, 2 * TRACKER_PAGE_SIZE),
+	      "sparse-band: band 1 missing read watcher");
+	Check(pages.HasReadWatchers(sparse_base + 980 * TRACKER_PAGE_SIZE, 3 * TRACKER_PAGE_SIZE),
+	      "sparse-band: band 61 missing read watcher");
+	Check(!pages.HasReadWatchers(sparse_base + 32 * TRACKER_PAGE_SIZE, 900 * TRACKER_PAGE_SIZE),
+	      "sparse-band: empty intermediate bands reported read watcher");
+
+	RegionBits untrack_read;
+	untrack_read.SetRange(0, 3);
+	untrack_read.SetRange(17, 19);
+	RegionBits untrack_write;
+	untrack_write.SetRange(0, 3);
+	untrack_write.SetRange(980, 983);
+	pages.UntrackReadAndWriteForRegion(sparse_base, untrack_read, untrack_write);
+	Check(!pages.HasReadWatchers(sparse_base + 0 * TRACKER_PAGE_SIZE, 3 * TRACKER_PAGE_SIZE),
+	      "sparse-band: band 0 kept read watcher after mixed untrack");
+	Check(!pages.HasReadWatchers(sparse_base + 17 * TRACKER_PAGE_SIZE, 2 * TRACKER_PAGE_SIZE),
+	      "sparse-band: band 1 kept read watcher after mixed untrack");
+	Check(pages.HasReadWatchers(sparse_base + 980 * TRACKER_PAGE_SIZE, 3 * TRACKER_PAGE_SIZE),
+	      "sparse-band: band 61 lost read watcher after mixed untrack");
+	for (size_t page : {size_t {0}, size_t {1}, size_t {2}, size_t {17}, size_t {18}, size_t {980}, size_t {981}, size_t {982}}) {
+		Check(pages.IsWatched(sparse_base + page * TRACKER_PAGE_SIZE),
+		      "sparse-band: page lost remaining watcher after mixed untrack");
+	}
+
+	RegionBits final_read;
+	final_read.SetRange(980, 983);
+	RegionBits extra_write;
+	extra_write.SetRange(17, 19);
+	pages.UpdatePageWatchersForRegion<false, false>(sparse_base, extra_write, nullptr);
+	pages.UntrackReadAndWriteForRegion(sparse_base, final_read, write_mask);
+	for (size_t page = 0; page < 1024; ++page) {
+		Check(!pages.IsWatched(sparse_base + page * TRACKER_PAGE_SIZE),
+		      "sparse-band: final mixed untrack left watcher");
+	}
+	Check(!pages.HasReadWatchers(sparse_base, TRACKER_REGION_SIZE),
+	      "sparse-band: final mixed untrack left read watcher");
+}
+
 }
 
 extern "C" int RunKytyWriteFaultTrackingTest() {
@@ -574,6 +647,7 @@ extern "C" int RunKytyWriteFaultTrackingTest() {
 	OpenPageFaultCountsForBusyPages(pages);
 	HandOverGpuToCpuTransitions(pages);
 	PendingUnprotectIsolatesPagesAndChunksBatches(pages);
+	SparseMultiBandRegionWatchers(pages);
 	AtomicBitsLoseNoConcurrentWrite();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_write_fault_tracking: %d failure(s)\n", g_failures);
