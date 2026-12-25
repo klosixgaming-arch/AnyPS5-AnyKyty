@@ -4529,12 +4529,16 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 			const auto& resolved_info = m_slot_images[result].info;
 			for (const auto candidate: candidates) {
 				if (candidate == result) continue;
-				const auto& owner = m_slot_images[candidate];
-				if (!owner.registered || owner.depth_id || owner.binding.is_bound || owner.binding.is_target) continue;
-				if (owner.info.data.address == resolved_info.data.address &&
-				    owner.info.data.size == resolved_info.data.size &&
+				auto& owner = m_slot_images[candidate];
+				if (!owner.registered || owner.depth_id || owner.binding.is_target) continue;
+				if (ImageRangeOverlaps(owner.info.data.address, owner.info.data.size,
+				                       resolved_info.data.address, resolved_info.data.size) &&
 				    owner.info.type != resolved_info.type &&
 				    !owner.HasGpuContent()) {
+					if (owner.binding.is_bound) {
+						owner.binding.needs_rebind = true;
+						owner.StateChanged();
+					}
 					FreeImage(candidate);
 				}
 			}
