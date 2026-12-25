@@ -1310,7 +1310,7 @@ private:
 	bool        TableTransit(const TableImageSet& set, CommandRecorder vk_buffer, const NativeXprDrawState* draw_state);
 	void        TablePrepareBda(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
 	bool        TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,
-	                        std::array<vk::DeviceAddress, 2>& blocks, bool* writes);
+	                        std::array<vk::DeviceAddress, 2>& blocks, vk::PipelineStageFlags* write_stages);
 	void TableStore(CommandBuffer& buffer, const DrawRenderState& state, vk::PrimitiveTopology topology,
 	                bool primitive_restart_enable, const RenderState& rendering, const DynamicState& dynamic_state,
 	                const char* unstorable);
