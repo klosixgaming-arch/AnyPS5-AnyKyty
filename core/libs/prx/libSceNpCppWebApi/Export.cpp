@@ -1317,29 +1317,15 @@ static void ReleaseLibContextArena(LibContextState* state) {
     }
 }
 
-static bool LibContextOwnsObject(const LibContextState* state, const void* object) {
-    if (state == nullptr || state->destroyed || state->mspace == nullptr || state->mapping == nullptr || state->mappingSize == 0 || object == nullptr) return false;
-    const auto base = reinterpret_cast<std::uintptr_t>(state->mapping);
-    const auto address = reinterpret_cast<std::uintptr_t>(object);
-    return address >= base && address - base < state->mappingSize;
-}
-
 static LibContextState* FindLibContextLocked(void* libContext) {
     if (libContext == nullptr) return nullptr;
     void* stored = nullptr;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(&stored, libContext, sizeof(stored));
-    errno = savedErrno;
-    LibContextState* terminatedMatch = nullptr;
+    std::memcpy(&stored, libContext, sizeof(stored));
     for (LibContextState* state : g_libContextStates) {
-        if (state->magic != LibContextMagic || state->destroyed || state->context != libContext) continue;
-        if (!state->terminated) {
-            if (copied && state == stored) return state;
-        } else if (terminatedMatch == nullptr) {
-            terminatedMatch = state;
-        }
+        if (state->magic != LibContextMagic || state->context != libContext) continue;
+        if (state->terminated || state == stored) return state;
     }
-    return terminatedMatch;
+    return nullptr;
 }
 
 static LibContextState* FindLiveLibContextLocked(void* libContext) {
@@ -1353,8 +1339,7 @@ static LibContextState* FindLiveLibContextLocked(void* libContext) {
 
 static LibContextState* AcquireLibContextLocked(void* libContext) {
     LibContextState* state = FindLibContextLocked(libContext);
-    if (state == nullptr || state->destroyed || state->mspace == nullptr) return nullptr;
-    ++state->operations;
+    if (state != nullptr) ++state->operations;
     return state;
 }
 
@@ -1366,7 +1351,7 @@ static LibContextState* AcquireLibContext(void* libContext) {
 static LibContextState* AcquireWritableLibContext(void* libContext) {
     std::lock_guard<std::mutex> lock(g_libContextGuard);
     LibContextState* state = FindLibContextLocked(libContext);
-    if (state == nullptr || state->terminated || state->destroyed || state->mspace == nullptr) return nullptr;
+    if (state == nullptr || state->terminated || state->destroyed) return nullptr;
     ++state->operations;
     return state;
 }
@@ -1602,10 +1587,10 @@ static void LibContextDeallocate(void* libContext, void* object) {
         std::free(object);
         return;
     }
-    LibContextState* state = AcquireDeallocateLibContext(libContext, object);
+    LibContextState* state = AcquireLibContext(libContext);
     if (state == nullptr) return;
-    const LibContextOperationGuard guard{state};
     sceLibcMspaceFree_nid_postfix(state->mspace, object);
+    ReleaseLibContext(state);
 }
 
 static void* AllocateContextOrHost(void* libContext, const std::size_t size, LibContextOperation& operation) {

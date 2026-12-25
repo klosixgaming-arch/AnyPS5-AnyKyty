@@ -782,8 +782,7 @@ int APS5_VABI sceKernelSetVirtualRangeName(const void* addr, uint64_t len, const
 
 int APS5_VABI sceKernelClearVirtualRangeName(const void* addr, uint64_t len) {
  const auto start = reinterpret_cast<uintptr_t>(addr);
- if (!RangeNameBoundsValid(start, len)) return SCE_KERNEL_ERROR_EINVAL;
- if (len == 0) return 0;
+ if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
  GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
  std::lock_guard lock(RangeNames().lock);
  EraseRangeNames(start, start + len);

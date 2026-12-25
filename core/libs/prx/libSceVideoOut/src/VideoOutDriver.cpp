@@ -554,13 +554,10 @@ bool VideoOutDriver::close(int handle) {
     AgcDriverUnregisterVideoOutput_nid_postfix(static_cast<uint32_t>(handle), outputs[handle]);
     outputs[handle].reset();
     auto cfg = contexts[handle];
-    std::list<std::shared_ptr<FlipRequest>> dropped;
-    std::shared_ptr<VideoOutConfig> master;
     {
         std::lock_guard cfgLock(cfg->mutex);
         cfg->opened = false;
         cfg->closing = true;
-        master = std::move(cfg->flipMaster);
         const auto removeEvents = [handle](const auto& events, int kind) {
             for (const auto& event : events) {
                 const auto result = EqueueDeleteEvent_nid_postfix(event.eq, VideoOutEventIdent(kind, handle), EVFILT_VIDEO_OUT);
@@ -578,13 +575,6 @@ bool VideoOutDriver::close(int handle) {
         cfg->outputModeEvents.clear();
         cfg->vrrStatusEvents.clear();
         cfg->vblankCond.notify_all();
-    }
-    {
-        std::lock_guard queueLock(flipQueue->mutex);
-        for (auto it = flipQueue->parkedSlaveFlips.begin(); it != flipQueue->parkedSlaveFlips.end();) {
-            if ((*it)->cfg == cfg) dropped.splice(dropped.end(), flipQueue->parkedSlaveFlips, it++);
-            else ++it;
-        }
     }
     flipQueue->changed.NotifyAll();
     return true;

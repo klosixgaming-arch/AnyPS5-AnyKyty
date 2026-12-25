@@ -2679,10 +2679,9 @@ static void PauseBeforeRetype() {
 }
 
 static int MapHeldDirect(GuestAllocations::Mutation& mutation, void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
-    const auto placement = PlaceMap(mutation, *addr, len, flags, alignment, physStart);
-    if (!placement) return SCE_KERNEL_ERROR_ENOMEM;
-    void* placed = placement->address;
-    flags = placement->flags;
+    if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    void* placed = *addr;
+    flags = PlaceHintInReservation(&placed, len, flags, alignment);
     PendingMapAdmission admission;
     if ((flags & GuestMapFixedFlag) != 0 && !admission.Admit(placed, len)) return SCE_KERNEL_ERROR_ENOMEM;
     if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, physStart)) {
@@ -2783,19 +2782,14 @@ static void PopulateDirectMapping(std::uintptr_t address, std::size_t mappedByte
 #endif
 
 int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
-    const int result = MapDirectRecorded(addr, len, prot, flags, physStart, alignment);
-#if defined(__linux__) && defined(ANYPS5_KYTY)
-    if (result == 0) PopulateDirectMapping(reinterpret_cast<std::uintptr_t>(*addr), len, LinuxProtFromSce(prot));
-#elif defined(_WIN32) && defined(ANYPS5_KYTY)
-    if (result == 0) PopulateDirectMapping(reinterpret_cast<std::uintptr_t>(*addr), len);
-#endif
-    return result;
+    return DoMapDirect(addr, len, prot, flags, physStart, alignment, KeepMemoryType);
 }
 
 int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType) {
     ValidateOutput(addr);
     ValidateAlignment(alignment);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    if (*addr != nullptr) GuestWriteWatch::GuestWriteWatchSettleReads_nid_postfix(*addr, len);
     if (physStart < 0 || (static_cast<std::uint64_t>(physStart) & (PS5_PAGE_SIZE - 1)) != 0 || static_cast<std::uint64_t>(physStart) >= DIRECT_MEMORY_SIZE || len > DIRECT_MEMORY_SIZE - static_cast<std::uint64_t>(physStart)) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
@@ -2806,9 +2800,16 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     auto spares = memoryType == KeepMemoryType ? DirectMemoryBlocks{} : DirectMemoryRetypeSpares();
     GuestAllocations::Mutation mutation;
     const int result = MapHeldDirect(mutation, addr, len, prot, flags, physStart, alignment);
-    if (result != 0 || memoryType == KeepMemoryType) return result;
-    PauseBeforeRetype();
-    DirectMemoryRetypeWithSpares(physStart, len, memoryType, spares);
+    if (result != 0) return result;
+    if (memoryType != KeepMemoryType) {
+        PauseBeforeRetype();
+        DirectMemoryRetypeWithSpares(physStart, len, memoryType, spares);
+    }
+#if defined(__linux__) && defined(ANYPS5_KYTY)
+    PopulateDirectMapping(reinterpret_cast<std::uintptr_t>(*addr), len, LinuxProtFromSce(prot));
+#elif defined(_WIN32) && defined(ANYPS5_KYTY)
+    PopulateDirectMapping(reinterpret_cast<std::uintptr_t>(*addr), len);
+#endif
     return 0;
 }
 

@@ -56,7 +56,7 @@ static LONG CALLBACK RecoverGuardedCopy(EXCEPTION_POINTERS* info) {
     return GuestArena::GuestArenaRecoverRead_nid_no_patch(info) || GuestArena::GuestArenaRecoverWrite_nid_no_patch(info) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
-__attribute__((noinline)) static void CommitStack(std::size_t bytes) {
+[[gnu::noinline]] static void CommitStack(std::size_t bytes) {
     volatile unsigned char page[4096];
     page[0] = 1;
     if (bytes > sizeof(page)) CommitStack(bytes - sizeof(page));
