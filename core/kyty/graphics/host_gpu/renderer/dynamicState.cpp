@@ -43,7 +43,7 @@ void DynamicState::CommitSlow(const GraphicContext& graphics, CommandRecorder cm
 			mask &= ~DirtyDepthBiasEnabled;
 			cmdbuf.setDepthBiasEnable(depth_bias_enabled);
 		}
-		if (mask & DirtyDepthBias) {
+		if (depth_bias_enabled && (mask & DirtyDepthBias)) {
 			mask &= ~DirtyDepthBias;
 			cmdbuf.setDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope);
 		}
@@ -53,74 +53,76 @@ void DynamicState::CommitSlow(const GraphicContext& graphics, CommandRecorder cm
 			mask &= ~DirtyStencilTestEnabled;
 			cmdbuf.setStencilTestEnable(stencil_test_enabled);
 		}
-		if ((mask & DirtyStencilFrontOps) && (mask & DirtyStencilBackOps) &&
-		    stencil_front_ops == stencil_back_ops) {
-			mask &= ~(DirtyStencilFrontOps | DirtyStencilBackOps);
-			cmdbuf.setStencilOp(vk::StencilFaceFlagBits::eFrontAndBack, stencil_front_ops.fail_op,
-			                    stencil_front_ops.pass_op, stencil_front_ops.depth_fail_op,
-			                    stencil_front_ops.compare_op);
-		} else {
-			if (mask & DirtyStencilFrontOps) {
-				mask &= ~DirtyStencilFrontOps;
-				cmdbuf.setStencilOp(vk::StencilFaceFlagBits::eFront, stencil_front_ops.fail_op,
+		if (stencil_test_enabled && (mask & DirtyStencilState)) {
+			if ((mask & DirtyStencilFrontOps) && (mask & DirtyStencilBackOps) &&
+			    stencil_front_ops == stencil_back_ops) {
+				mask &= ~(DirtyStencilFrontOps | DirtyStencilBackOps);
+				cmdbuf.setStencilOp(vk::StencilFaceFlagBits::eFrontAndBack, stencil_front_ops.fail_op,
 				                    stencil_front_ops.pass_op, stencil_front_ops.depth_fail_op,
 				                    stencil_front_ops.compare_op);
+			} else {
+				if (mask & DirtyStencilFrontOps) {
+					mask &= ~DirtyStencilFrontOps;
+					cmdbuf.setStencilOp(vk::StencilFaceFlagBits::eFront, stencil_front_ops.fail_op,
+					                    stencil_front_ops.pass_op, stencil_front_ops.depth_fail_op,
+					                    stencil_front_ops.compare_op);
+				}
+				if (mask & DirtyStencilBackOps) {
+					mask &= ~DirtyStencilBackOps;
+					cmdbuf.setStencilOp(vk::StencilFaceFlagBits::eBack, stencil_back_ops.fail_op,
+					                    stencil_back_ops.pass_op, stencil_back_ops.depth_fail_op,
+					                    stencil_back_ops.compare_op);
+				}
 			}
-			if (mask & DirtyStencilBackOps) {
-				mask &= ~DirtyStencilBackOps;
-				cmdbuf.setStencilOp(vk::StencilFaceFlagBits::eBack, stencil_back_ops.fail_op,
-				                    stencil_back_ops.pass_op, stencil_back_ops.depth_fail_op,
-				                    stencil_back_ops.compare_op);
-			}
-		}
-		if ((mask & DirtyStencilFrontReference) && (mask & DirtyStencilBackReference) &&
-		    stencil_front_reference == stencil_back_reference) {
-			mask &= ~(DirtyStencilFrontReference | DirtyStencilBackReference);
-			cmdbuf.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack,
-			                           stencil_front_reference);
-		} else {
-			if (mask & DirtyStencilFrontReference) {
-				mask &= ~DirtyStencilFrontReference;
-				cmdbuf.setStencilReference(vk::StencilFaceFlagBits::eFront,
+			if ((mask & DirtyStencilFrontReference) && (mask & DirtyStencilBackReference) &&
+			    stencil_front_reference == stencil_back_reference) {
+				mask &= ~(DirtyStencilFrontReference | DirtyStencilBackReference);
+				cmdbuf.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack,
 				                           stencil_front_reference);
+			} else {
+				if (mask & DirtyStencilFrontReference) {
+					mask &= ~DirtyStencilFrontReference;
+					cmdbuf.setStencilReference(vk::StencilFaceFlagBits::eFront,
+					                           stencil_front_reference);
+				}
+				if (mask & DirtyStencilBackReference) {
+					mask &= ~DirtyStencilBackReference;
+					cmdbuf.setStencilReference(vk::StencilFaceFlagBits::eBack, stencil_back_reference);
+				}
 			}
-			if (mask & DirtyStencilBackReference) {
-				mask &= ~DirtyStencilBackReference;
-				cmdbuf.setStencilReference(vk::StencilFaceFlagBits::eBack, stencil_back_reference);
-			}
-		}
-		if ((mask & DirtyStencilFrontWriteMask) && (mask & DirtyStencilBackWriteMask) &&
-		    stencil_front_write_mask == stencil_back_write_mask) {
-			mask &= ~(DirtyStencilFrontWriteMask | DirtyStencilBackWriteMask);
-			cmdbuf.setStencilWriteMask(vk::StencilFaceFlagBits::eFrontAndBack,
-			                           stencil_front_write_mask);
-		} else {
-			if (mask & DirtyStencilFrontWriteMask) {
-				mask &= ~DirtyStencilFrontWriteMask;
-				cmdbuf.setStencilWriteMask(vk::StencilFaceFlagBits::eFront,
+			if ((mask & DirtyStencilFrontWriteMask) && (mask & DirtyStencilBackWriteMask) &&
+			    stencil_front_write_mask == stencil_back_write_mask) {
+				mask &= ~(DirtyStencilFrontWriteMask | DirtyStencilBackWriteMask);
+				cmdbuf.setStencilWriteMask(vk::StencilFaceFlagBits::eFrontAndBack,
 				                           stencil_front_write_mask);
+			} else {
+				if (mask & DirtyStencilFrontWriteMask) {
+					mask &= ~DirtyStencilFrontWriteMask;
+					cmdbuf.setStencilWriteMask(vk::StencilFaceFlagBits::eFront,
+					                           stencil_front_write_mask);
+				}
+				if (mask & DirtyStencilBackWriteMask) {
+					mask &= ~DirtyStencilBackWriteMask;
+					cmdbuf.setStencilWriteMask(vk::StencilFaceFlagBits::eBack, stencil_back_write_mask);
+				}
 			}
-			if (mask & DirtyStencilBackWriteMask) {
-				mask &= ~DirtyStencilBackWriteMask;
-				cmdbuf.setStencilWriteMask(vk::StencilFaceFlagBits::eBack, stencil_back_write_mask);
-			}
-		}
-		if ((mask & DirtyStencilFrontCompareMask) &&
-		    (mask & DirtyStencilBackCompareMask) &&
-		    stencil_front_compare_mask == stencil_back_compare_mask) {
-			mask &= ~(DirtyStencilFrontCompareMask | DirtyStencilBackCompareMask);
-			cmdbuf.setStencilCompareMask(vk::StencilFaceFlagBits::eFrontAndBack,
-			                             stencil_front_compare_mask);
-		} else {
-			if (mask & DirtyStencilFrontCompareMask) {
-				mask &= ~DirtyStencilFrontCompareMask;
-				cmdbuf.setStencilCompareMask(vk::StencilFaceFlagBits::eFront,
+			if ((mask & DirtyStencilFrontCompareMask) &&
+			    (mask & DirtyStencilBackCompareMask) &&
+			    stencil_front_compare_mask == stencil_back_compare_mask) {
+				mask &= ~(DirtyStencilFrontCompareMask | DirtyStencilBackCompareMask);
+				cmdbuf.setStencilCompareMask(vk::StencilFaceFlagBits::eFrontAndBack,
 				                             stencil_front_compare_mask);
-			}
-			if (mask & DirtyStencilBackCompareMask) {
-				mask &= ~DirtyStencilBackCompareMask;
-				cmdbuf.setStencilCompareMask(vk::StencilFaceFlagBits::eBack,
-				                             stencil_back_compare_mask);
+			} else {
+				if (mask & DirtyStencilFrontCompareMask) {
+					mask &= ~DirtyStencilFrontCompareMask;
+					cmdbuf.setStencilCompareMask(vk::StencilFaceFlagBits::eFront,
+					                             stencil_front_compare_mask);
+				}
+				if (mask & DirtyStencilBackCompareMask) {
+					mask &= ~DirtyStencilBackCompareMask;
+					cmdbuf.setStencilCompareMask(vk::StencilFaceFlagBits::eBack,
+					                             stencil_back_compare_mask);
+				}
 			}
 		}
 	}
