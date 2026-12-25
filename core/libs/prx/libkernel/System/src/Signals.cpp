@@ -45,6 +45,7 @@
 #endif
 #endif
 #ifdef __APPLE__
+#include <pthread/introspection.h>
 #include <typeinfo>
 #endif
 #if defined(__linux__) && defined(__x86_64__)
@@ -106,6 +107,21 @@ ThreadSignals& CurrentSignals() {
     if (currentSignals == nullptr) currentSignals = NewThreadSignals();
     return *currentSignals;
 }
+#ifdef __APPLE__
+void AllocateThreadLocals() {
+    __asm__ __volatile__("" : : "r"(&currentSignals) : "memory");
+}
+std::atomic<pthread_introspection_hook_t> previousThreadHook{nullptr};
+void OnThreadEvent(unsigned int event, pthread_t thread, void* address, std::size_t size) {
+    if (event == PTHREAD_INTROSPECTION_THREAD_START) AllocateThreadLocals();
+    if (const auto previous = previousThreadHook.load()) previous(event, thread, address, size);
+}
+[[maybe_unused]] const bool threadHookInstalled = [] {
+    AllocateThreadLocals();
+    previousThreadHook.store(pthread_introspection_hook_install(OnThreadEvent));
+    return true;
+}();
+#endif
 constexpr std::uint64_t HoldCount = 0xffffffffu;
 thread_local std::uint32_t holdReleases[MaxSignal + 1]{};
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
@@ -1670,7 +1686,7 @@ int APS5_VABI pause_nid_postfix(void) {
     return -1;
 }
 
-int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
+static int SuspendWithMask(const GuestSignalSet* set) {
     GuestSignalSet requested{};
     if (set == nullptr || !GuestCopyIn_nid_no_patch(&requested, set, sizeof(requested))) {
         *__error_nid_postfix() = 14;
@@ -1701,8 +1717,13 @@ int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
     return -1;
 }
 
+int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
+    if (set == nullptr) GuestFault_nid_no_patch(__func__);
+    return SuspendWithMask(set);
+}
+
 int APS5_VABI _sigsuspend_nid_postfix(const GuestSignalSet* set) {
-    return sigsuspend_nid_postfix(set);
+    return SuspendWithMask(set);
 }
 
 constexpr std::uintptr_t GuestSigHold = 3;

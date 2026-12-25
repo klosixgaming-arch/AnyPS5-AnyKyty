@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -50,6 +51,13 @@ bool DirectMemoryMapHeld(std::uint64_t first, std::uint64_t last);
 void DirectMemoryRemoveReleaseClaim(std::uint64_t first);
 bool DirectMemoryFind(int64_t offset, bool findNext, int64_t* start, int64_t* end, int* memoryType);
 void DirectMemoryRetype(int64_t start, size_t len, int memoryType);
+struct DirectMemoryBlock {
+    uint64_t end;
+    int type;
+};
+using DirectMemoryBlocks = std::map<uint64_t, DirectMemoryBlock>;
+DirectMemoryBlocks DirectMemoryRetypeSpares();
+void DirectMemoryRetypeWithSpares(int64_t start, size_t len, int memoryType, DirectMemoryBlocks& spares);
 std::unique_lock<std::mutex> DirectMemoryPoolLock();
 void DirectMemoryRetypeLocked(const std::unique_lock<std::mutex>& pool, int64_t start, size_t len, int memoryType);
 void DirectMemoryPauseBeforeRetypeForTest(void (*pause)());
@@ -62,7 +70,8 @@ bool DirectMemoryViewEnabled();
 void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int prot);
 bool FixedReserveValid(const void* addr, size_t len, size_t alignment);
 void RequireProtectTarget(const void* addr, size_t len, int prot);
-int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment);
+constexpr int KeepMemoryType = -1;
+int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType = KeepMemoryType);
 int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment = PS5_PAGE_SIZE, bool exclusive = false, bool allowStackReplacement = false);
 int DoMapFlexibleAnon(void** addr, size_t len, int prot, int flags);
 extern "C" int DoMapZero_nid_no_patch(void** addr, size_t len, int prot, int flags);
