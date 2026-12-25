@@ -28,6 +28,7 @@ void CommandBuffer::InvalidateDynamicState() const {
 
 void CommandBuffer::Begin() {
 	EXIT_IF(m_rendering || m_pending_shader_writes || !m_deferred_host_read_barriers.empty() || IsInvalid());
+	m_image_heap_bind.Reset();
 	if (m_stream != nullptr) {
 		return;
 	}
@@ -79,6 +80,7 @@ void CommandBuffer::FlushDeferredHostReadBarriers() const {
 void CommandBuffer::End() const {
 	EndRendering();
 	FlushDeferredHostReadBarriers();
+	m_image_heap_bind.Reset();
 	if (m_stream != nullptr) {
 		return;
 	}

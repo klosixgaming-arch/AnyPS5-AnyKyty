@@ -199,6 +199,31 @@ void CommandRecorder::bindDescriptorSets(vk::PipelineBindPoint bind_point,
                                          uint32_t set_count, const vk::DescriptorSet* sets,
                                          uint32_t        dynamic_count,
                                          const uint32_t* dynamic_offsets) const {
+	if (m_image_heap_bind != nullptr) {
+		const int slot_index = ImageHeapBindState::SlotIndex(bind_point);
+		if (slot_index < 0) {
+			m_image_heap_bind->Reset();
+		} else {
+			auto& slot = m_image_heap_bind->slots[static_cast<size_t>(slot_index)];
+			if (first_set == ImageHeapBindState::SetIndex && set_count == 1u &&
+			    dynamic_count == 0u && layout != nullptr && sets != nullptr && sets[0] != nullptr) {
+				if (slot.layout == layout && slot.set == sets[0]) {
+					return;
+				}
+				slot = {layout, sets[0]};
+			} else if (first_set <= ImageHeapBindState::SetIndex &&
+			           first_set + set_count > ImageHeapBindState::SetIndex) {
+				if (dynamic_count == 0u && layout != nullptr && sets != nullptr &&
+				    sets[ImageHeapBindState::SetIndex - first_set] != nullptr) {
+					slot = {layout, sets[ImageHeapBindState::SetIndex - first_set]};
+				} else {
+					slot = {};
+				}
+			} else if (slot.layout != layout) {
+				slot = {};
+			}
+		}
+	}
 	if (m_stream == nullptr) {
 		m_direct.bindDescriptorSets(bind_point, layout, first_set, set_count, sets, dynamic_count,
 		                            dynamic_offsets);
@@ -252,6 +277,19 @@ void CommandRecorder::updateAndBindDescriptorSet(vk::Device device, vk::Pipeline
                                                  vk::PipelineLayout layout, uint32_t first_set,
                                                  vk::DescriptorSet set, uint32_t write_count,
                                                  const vk::WriteDescriptorSet* writes) const {
+	if (m_image_heap_bind != nullptr) {
+		const int slot_index = ImageHeapBindState::SlotIndex(bind_point);
+		if (slot_index < 0) {
+			m_image_heap_bind->Reset();
+		} else {
+			auto& slot = m_image_heap_bind->slots[static_cast<size_t>(slot_index)];
+			if (first_set == ImageHeapBindState::SetIndex) {
+				slot = {layout, set};
+			} else if (slot.layout != layout) {
+				slot = {};
+			}
+		}
+	}
 	if (m_stream == nullptr) {
 		device.updateDescriptorSets(write_count, writes, 0, nullptr);
 		m_direct.bindDescriptorSets(bind_point, layout, first_set, 1, &set, 0, nullptr);
@@ -269,6 +307,19 @@ void CommandRecorder::updateWithTemplateAndBindDescriptorSet(vk::Device device,
                                                              vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
                                                              uint32_t first_set, vk::DescriptorSet set, const void* data,
                                                              size_t size) const {
+	if (m_image_heap_bind != nullptr) {
+		const int slot_index = ImageHeapBindState::SlotIndex(bind_point);
+		if (slot_index < 0) {
+			m_image_heap_bind->Reset();
+		} else {
+			auto& slot = m_image_heap_bind->slots[static_cast<size_t>(slot_index)];
+			if (first_set == ImageHeapBindState::SetIndex) {
+				slot = {layout, set};
+			} else if (slot.layout != layout) {
+				slot = {};
+			}
+		}
+	}
 	if (m_stream == nullptr) {
 		device.updateDescriptorSetWithTemplate(set, update_template, data);
 		m_direct.bindDescriptorSets(bind_point, layout, first_set, 1, &set, 0, nullptr);
@@ -286,6 +337,17 @@ void CommandRecorder::pushDescriptorSetKHR(vk::PipelineBindPoint bind_point,
                                            vk::PipelineLayout layout, uint32_t set,
                                            uint32_t                      write_count,
                                            const vk::WriteDescriptorSet* writes) const {
+	if (m_image_heap_bind != nullptr) {
+		const int slot_index = ImageHeapBindState::SlotIndex(bind_point);
+		if (slot_index < 0) {
+			m_image_heap_bind->Reset();
+		} else {
+			auto& slot = m_image_heap_bind->slots[static_cast<size_t>(slot_index)];
+			if (set == ImageHeapBindState::SetIndex || slot.layout != layout) {
+				slot = {};
+			}
+		}
+	}
 	if (m_stream == nullptr) {
 		m_direct.pushDescriptorSetKHR(bind_point, layout, set, write_count, writes);
 		return;
@@ -299,6 +361,13 @@ void CommandRecorder::pushDescriptorSetKHR(vk::PipelineBindPoint bind_point,
 void CommandRecorder::pushDescriptorSetWithTemplateKHR(vk::DescriptorUpdateTemplate update_template,
                                                        vk::PipelineLayout layout, uint32_t set,
                                                        const void* data, size_t size) const {
+	if (m_image_heap_bind != nullptr) {
+		for (auto& slot: m_image_heap_bind->slots) {
+			if (set == ImageHeapBindState::SetIndex || slot.layout != layout) {
+				slot = {};
+			}
+		}
+	}
 	if (m_stream == nullptr) {
 		m_direct.pushDescriptorSetWithTemplateKHR(update_template, layout, set, data);
 		return;
@@ -312,6 +381,16 @@ void CommandRecorder::pushDescriptorSetWithTemplateKHR(vk::DescriptorUpdateTempl
 
 void CommandRecorder::pushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stages,
                                     uint32_t offset, uint32_t size, const void* values) const {
+	if (m_image_heap_bind != nullptr) {
+		const bool affects_compute  = static_cast<bool>(stages & vk::ShaderStageFlagBits::eCompute);
+		const bool affects_graphics = static_cast<bool>(stages & ~vk::ShaderStageFlags {vk::ShaderStageFlagBits::eCompute});
+		if (affects_graphics && m_image_heap_bind->slots[0].layout != layout) {
+			m_image_heap_bind->slots[0] = {};
+		}
+		if (affects_compute && m_image_heap_bind->slots[1].layout != layout) {
+			m_image_heap_bind->slots[1] = {};
+		}
+	}
 	if (m_stream == nullptr) {
 		m_direct.pushConstants(layout, stages, offset, size, values);
 		return;
