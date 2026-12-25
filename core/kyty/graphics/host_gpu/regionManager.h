@@ -369,7 +369,10 @@ public:
 		}
 		const auto dirty_first = m_gpu_dirty.FirstRangeFrom(start).first;
 		const auto clean_end   = std::min(end, dirty_first);
-		return std::min(size, (clean_end - start) * TRACKER_PAGE_SIZE);
+		if (clean_end <= start) {
+			return 0;
+		}
+		return std::min(size, clean_end * TRACKER_PAGE_SIZE - offset);
 	}
 
 	[[nodiscard]] uint64_t CleanGpuPrefixUnlocked(uint64_t offset, uint64_t size) const KYTY_NO_THREAD_SAFETY_ANALYSIS {

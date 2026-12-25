@@ -344,6 +344,12 @@ private:
 		               m_blocks.begin() + static_cast<ptrdiff_t>(last.block));
 		m_heads.erase(m_heads.begin() + static_cast<ptrdiff_t>(first.block + 1),
 		              m_heads.begin() + static_cast<ptrdiff_t>(last.block));
+		if (head_block.empty()) {
+			m_blocks.erase(m_blocks.begin() + static_cast<ptrdiff_t>(first.block));
+			m_heads.erase(m_heads.begin() + static_cast<ptrdiff_t>(first.block));
+			Fix(first.block);
+			return;
+		}
 		Fix(first.block + 1);
 		Fix(first.block);
 	}

@@ -39,7 +39,7 @@ public:
 				case VK_OBJECT_TYPE_IMAGE_VIEW: kind = Image; break;
 				default: kind = Other; break;
 			}
-			if ((m_local_heaps & (1u << event.heapIndex)) == 0) return;
+			if (event.heapIndex >= 32 || (m_local_heaps & (1u << event.heapIndex)) == 0) return;
 			for (auto& slot: bucket) {
 				State empty = Empty;
 				if (slot.state.compare_exchange_strong(empty, Filling, std::memory_order_acq_rel)) {
@@ -56,12 +56,19 @@ public:
 			m_incomplete[kind].store(true, std::memory_order_relaxed);
 		} else {
 			for (auto& slot: bucket) {
-				if (slot.state.load(std::memory_order_acquire) == Live && slot.id.load(std::memory_order_relaxed) == id) {
-					m_bytes[slot.kind].fetch_sub(slot.bytes, std::memory_order_relaxed);
-					if (slot.kind == Other) m_other[slot.type].fetch_sub(slot.bytes, std::memory_order_relaxed);
-					slot.state.store(Empty, std::memory_order_release);
-					return;
+				State live = Live;
+				if (slot.state.load(std::memory_order_acquire) != Live || slot.id.load(std::memory_order_relaxed) != id ||
+				    !slot.state.compare_exchange_strong(live, Freeing, std::memory_order_acq_rel)) {
+					continue;
 				}
+				if (slot.id.load(std::memory_order_relaxed) != id) {
+					slot.state.store(Live, std::memory_order_release);
+					continue;
+				}
+				m_bytes[slot.kind].fetch_sub(slot.bytes, std::memory_order_relaxed);
+				if (slot.kind == Other) m_other[slot.type].fetch_sub(slot.bytes, std::memory_order_relaxed);
+				slot.state.store(Empty, std::memory_order_release);
+				return;
 			}
 		}
 	}
@@ -79,7 +86,7 @@ public:
 	}
 
 private:
-	enum State : uint8_t { Empty, Filling, Live };
+	enum State : uint8_t { Empty, Filling, Live, Freeing };
 	struct Slot {
 		std::atomic<State> state {};
 		std::atomic<uint64_t> id {};

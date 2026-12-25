@@ -48,7 +48,8 @@ void main() {
 	    count < params.primitive_size ? 0 : (count - params.primitive_size) / params.group_step + 1;
 	if (groups > params.max_groups || instances > params.max_instances ||
 	    uint64_t(groups) * instances > params.max_total) {
-		groups = 0;
+		groups    = 0;
+		instances = 0u;
 	}
 	EmitMeshTasksEXT(groups, instances, 1);
 }

@@ -83,7 +83,7 @@ uint SlotOf(TableEntry entry) {
 	return slot == 0 ? kSlotPending : slot - 1;
 }
 
-uint ReportMissing(TableEntry entry, uint index, uint64_t previous, uint64_t blas_va, uint root) {
+uint ReportMissing(TableEntry entry, uint index, uint64_t blas_va, uint root) {
 	const uint missing = atomicAdd(RtState(pc.state).missing_count, 1u);
 	if (missing < kMissingCapacity) {
 		MissingEntry report = MissingEntry(pc.missing + uint64_t(missing) * kMissingStride);
@@ -95,7 +95,7 @@ uint ReportMissing(TableEntry entry, uint index, uint64_t previous, uint64_t bla
 		report.node_limit   = 0;
 		report.flags        = 0;
 	} else {
-		atomicExchange(entry.key, previous);
+		atomicExchange(entry.key, kTombstone);
 	}
 	return kSlotPending;
 }
@@ -138,7 +138,7 @@ uint FindSlot(uint64_t blas_va, uint root) {
 				TableEntry reuse = TableAt(released);
 				const uint64_t taken = atomicCompSwap(reuse.key, kTombstone, key);
 				if (taken == kTombstone) {
-					return ReportMissing(reuse, released, kTombstone, blas_va, root);
+					return ReportMissing(reuse, released, blas_va, root);
 				}
 				if (taken == key) {
 					return SlotOf(reuse);
@@ -146,7 +146,7 @@ uint FindSlot(uint64_t blas_va, uint root) {
 			}
 			found = atomicCompSwap(entry.key, uint64_t(0), key);
 			if (found == 0) {
-				return ReportMissing(entry, index, uint64_t(0), blas_va, root);
+				return ReportMissing(entry, index, blas_va, root);
 			}
 		}
 		if (found == key) {
@@ -157,7 +157,7 @@ uint FindSlot(uint64_t blas_va, uint root) {
 		TableEntry reuse = TableAt(released);
 		const uint64_t taken = atomicCompSwap(reuse.key, kTombstone, key);
 		if (taken == kTombstone) {
-			return ReportMissing(reuse, released, kTombstone, blas_va, root);
+			return ReportMissing(reuse, released, blas_va, root);
 		}
 		if (taken == key) {
 			return SlotOf(reuse);
