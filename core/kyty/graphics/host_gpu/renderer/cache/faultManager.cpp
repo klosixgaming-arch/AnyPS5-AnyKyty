@@ -230,7 +230,7 @@ bool FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&
 	pre_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 	pre_barrier.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
 	pre_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
-	pre_barrier.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+	pre_barrier.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
 	pre_barrier.buffer        = m_fault_buffer.Handle();
 	pre_barrier.offset        = bitmap_offset;
 	pre_barrier.size          = bitmap_size;

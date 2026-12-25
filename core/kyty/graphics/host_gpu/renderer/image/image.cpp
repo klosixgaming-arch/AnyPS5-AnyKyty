@@ -162,9 +162,9 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
 		NotifyDepthCopies();
 	}
 	auto& state = backing.state;
-	const vk::AccessFlags2 repeated_writes =
-	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eMemoryWrite |
-	    (m_graphics.unified_image_layouts_enabled ? vk::AccessFlagBits2::eShaderStorageWrite : vk::AccessFlagBits2::eNone);
+	constexpr vk::AccessFlags2 repeated_writes =
+	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+	    vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eShaderStorageWrite;
 	const bool shared_read = m_graphics.unified_image_layouts_enabled &&
 	                         destination_layout == vk::ImageLayout::eGeneral && destination_access &&
 	                         !(destination_access & ~ReaderAccess);
@@ -261,9 +261,9 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 	              range->base_layer != 0 || range->layer_count != info.resources.layers);
 	const bool has_subresource_states = !subresource_states.empty();
 
-	const vk::AccessFlags2 repeated_writes =
-	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eMemoryWrite |
-	    (m_graphics.unified_image_layouts_enabled ? vk::AccessFlagBits2::eShaderStorageWrite : vk::AccessFlagBits2::eNone);
+	constexpr vk::AccessFlags2 repeated_writes =
+	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+	    vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eShaderStorageWrite;
 	const bool shared_read = m_graphics.unified_image_layouts_enabled &&
 	                         destination_layout == vk::ImageLayout::eGeneral && destination_access &&
 	                         !(destination_access & ~ReaderAccess);
@@ -650,10 +650,13 @@ void Image::CopyImage(Image& source) {
 	} else if (backing.image_type == vk::ImageType::e3D) {
 		base_depth = backing.extent.depth;
 	}
+	const bool same_format = source.backing.format == backing.format;
 	const auto source_aspect =
-	    FullAspectMask(source.backing.format) & ~vk::ImageAspectFlagBits::eStencil;
+	    same_format ? FullAspectMask(source.backing.format)
+	                : FullAspectMask(source.backing.format) & ~vk::ImageAspectFlagBits::eStencil;
 	const auto destination_aspect =
-	    FullAspectMask(backing.format) & ~vk::ImageAspectFlagBits::eStencil;
+	    same_format ? FullAspectMask(backing.format)
+	                : FullAspectMask(backing.format) & ~vk::ImageAspectFlagBits::eStencil;
 	std::array<vk::ImageCopy, std::tuple_size_v<decltype(ImageInfo::mip_layout)>> copies {};
 	for (uint32_t level = 0; level < levels; level++) {
 		const auto width  = std::min(std::max(source.backing.extent.width >> level, 1u),
