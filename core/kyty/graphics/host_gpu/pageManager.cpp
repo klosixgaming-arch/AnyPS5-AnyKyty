@@ -1058,8 +1058,12 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 	record_mask();
 	const auto start_range = mask.FirstRange();
 	const auto end_range   = mask.LastRange();
-	const auto first       = start_range.first;
-	const auto last        = end_range.second;
+	if (start_range.first >= start_range.second) {
+		record_mask();
+		return;
+	}
+	const auto first = start_range.first;
+	const auto last  = end_range.second;
 	if (start_range.second == end_range.second) {
 		m_impl->UpdatePageWatchers<track, is_read>(base_addr + first * PAGE_SIZE, (last - first) * PAGE_SIZE, deferred);
 		record_mask();
@@ -1070,7 +1074,24 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 	if (region == nullptr) {
 		Fatal("untracking unknown region 0x%016" PRIx64, base_addr);
 	}
-	m_impl->UpdateRegionWatchers<track, is_read, true>(*region, base_addr, first, last, &mask, deferred);
+	for (auto it = mask.begin(), end = mask.end(); it != end;) {
+		const auto cluster_first = it->first;
+		auto       cluster_last  = it->second;
+		size_t     cluster_runs  = 1;
+		++it;
+		while (it != end && it->first / BAND_PAGES <= (cluster_last - 1) / BAND_PAGES + 1) {
+			cluster_last = it->second;
+			++cluster_runs;
+			++it;
+		}
+		if (cluster_runs == 1) {
+			m_impl->UpdateRegionWatchers<track, is_read, false>(*region, base_addr, cluster_first, cluster_last, nullptr,
+			                                                    deferred);
+		} else {
+			m_impl->UpdateRegionWatchers<track, is_read, true>(*region, base_addr, cluster_first, cluster_last, &mask,
+			                                                   deferred);
+		}
+	}
 	record_mask();
 }
 
@@ -1093,17 +1114,33 @@ void PageManager::UntrackReadAndWriteForRegion(uint64_t base_addr, const RegionB
 		UpdatePageWatchersForRegion<false, true>(base_addr, const_cast<RegionBits&>(read_mask), nullptr);
 		return;
 	}
-	const auto read_first  = read_mask.FirstRange().first;
-	const auto read_last   = read_mask.LastRange().second;
-	const auto write_first = write_mask.FirstRange().first;
-	const auto write_last  = write_mask.LastRange().second;
-	const auto first       = std::min(read_first, write_first);
-	const auto last        = std::max(read_last, write_last);
-	auto*      region      = m_impl->FindRegion(base_addr);
+	RegionBits combined(read_mask);
+	combined |= write_mask;
+	auto* region = m_impl->FindRegion(base_addr);
 	if (region == nullptr) {
 		Fatal("untracking unknown region 0x%016" PRIx64, base_addr);
 	}
-	m_impl->UntrackReadAndWriteRegion(*region, base_addr, first, last, read_first, read_last, read_mask, write_mask);
+	for (auto it = combined.begin(), end = combined.end(); it != end;) {
+		const auto cluster_first = it->first;
+		auto       cluster_last  = it->second;
+		++it;
+		while (it != end && it->first / BAND_PAGES <= (cluster_last - 1) / BAND_PAGES + 1) {
+			cluster_last = it->second;
+			++it;
+		}
+		const bool has_r = read_mask.Any(cluster_first, cluster_last);
+		const bool has_w = write_mask.Any(cluster_first, cluster_last);
+		if (has_r && has_w) {
+			m_impl->UntrackReadAndWriteRegion(*region, base_addr, cluster_first, cluster_last, cluster_first,
+			                                  cluster_last, read_mask, write_mask);
+		} else if (has_r) {
+			m_impl->UpdateRegionWatchers<false, true, true>(*region, base_addr, cluster_first, cluster_last, &read_mask,
+			                                                nullptr);
+		} else {
+			m_impl->UpdateRegionWatchers<false, false, true>(*region, base_addr, cluster_first, cluster_last,
+			                                                 &write_mask, nullptr);
+		}
+	}
 }
 
 bool PageManager::HotPagesEnabled() noexcept {
