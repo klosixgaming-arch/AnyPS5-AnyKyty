@@ -152,6 +152,7 @@ public:
 	void RequestUnimportedRange(uint64_t vaddr, uint64_t size);
 	void RequestUnimportedSpans(std::span<const std::pair<uint64_t, uint64_t>> spans);
 	[[nodiscard]] uint64_t ImportGeneration();
+	[[nodiscard]] uint64_t ImportGapGeneration() const noexcept;
 	void ImportGuestMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool GuestMemoryImported(uint64_t vaddr, uint64_t size) const { return m_host_view->Overlaps(vaddr, size); }
 	[[nodiscard]] bool SettleInFlightReadbacks(uint64_t vaddr, uint64_t size);
@@ -978,12 +979,14 @@ private:
 	std::vector<uint32_t>                      m_region_buffer_count;
 	std::vector<uint64_t>                      m_buffer_region_bits;
 	std::vector<uint64_t>                      m_forced_region_bits;
+	std::vector<uint64_t>                      m_active_word_bits;
 	std::vector<uint64_t>                      m_region_forces;
 	void NoteUpload(uint64_t address, uint64_t bytes) noexcept {
 		if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) InvalidateCopyFeedback(address, bytes);
 	}
 	std::vector<uint64_t>                      m_synced_region_epochs;
 	std::vector<std::pair<uint64_t, uint64_t>> m_sync_regions;
+	std::vector<std::pair<uint64_t, uint64_t>> m_request_clamped_spans;
 	void CollectSpanRanges(uint64_t span, uint64_t bytes, std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 	std::vector<std::pair<uint64_t, uint64_t>> m_span_ranges;
 	std::vector<std::vector<vk::BufferCopy>>   m_span_copies;

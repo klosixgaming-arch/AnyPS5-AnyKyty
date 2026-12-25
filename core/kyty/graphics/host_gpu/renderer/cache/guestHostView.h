@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <iterator>
@@ -17,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -98,6 +100,8 @@ public:
 	void NoteReach() noexcept { m_reached.store(true, std::memory_order_release); }
 	void NoteStore(uint64_t tick) noexcept { m_store_tick = tick; }
 	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation.load(std::memory_order_acquire); }
+	[[nodiscard]] uint64_t GapGeneration() const noexcept { return m_gap_generation.load(std::memory_order_acquire); }
+	[[nodiscard]] uint64_t Refused() const noexcept { return m_refused.load(std::memory_order_acquire); }
 	[[nodiscard]] bool     HasHoles() const noexcept { return m_has_holes.load(std::memory_order_acquire); }
 	[[nodiscard]] bool     HasRefreshableHoles() const noexcept { return m_has_refreshable_holes.load(std::memory_order_acquire); }
 	void NoteOrderedCopy(uint64_t bytes) noexcept { m_stats.ordered += bytes; }
@@ -278,6 +282,8 @@ private:
 	void               PublishArrivals();
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
 	void               Retire(Imported& import, uint64_t tick);
+	void               StopReaper();
+	void               ReaperLoop();
 	bool               WaitTick(uint64_t tick);
 	void               TrimRetired();
 	void               Refuse(uint64_t guest, uint64_t bytes, const char* why);
@@ -299,6 +305,7 @@ private:
 	RangeSet                             m_covered;
 	std::vector<uint64_t>                m_words;
 	std::atomic<uint64_t>                m_generation {0};
+	std::atomic<uint64_t>                m_gap_generation {0};
 	std::atomic<bool>                    m_reached {false};
 	uint64_t                             m_store_tick = 0;
 	Stats                                m_stats;
@@ -319,7 +326,12 @@ private:
 	std::atomic<bool>     m_arrived {false};
 	std::atomic<bool>     m_publishing {false};
 	std::atomic<bool>     m_closed {false};
-	uint64_t              m_refused       = 0;
+	std::atomic<uint64_t> m_refused {0};
+	std::mutex            m_destroy_mutex;
+	std::condition_variable m_destroy_cv;
+	std::vector<Imported> m_destroy_queue;
+	bool                  m_reaper_stop = false;
+	std::thread           m_reaper;
 	HoleChecks            m_hole_checks;
 	uint64_t              m_holes_version = 0;
 	uint64_t              m_next_hole_id  = 1;

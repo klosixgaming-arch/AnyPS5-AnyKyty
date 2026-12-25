@@ -1480,7 +1480,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		{
 			std::shared_lock relock(m_mapped_ranges_mutex);
 			mapped_version = m_mapped_ranges_version;
-			bound_layout = {mapped_version, m_buffer_cache.RegistrationEpoch(), m_buffer_cache.ImportGeneration()};
+			bound_layout = {mapped_version, m_buffer_cache.RegistrationEpoch(), m_buffer_cache.ImportGapGeneration()};
 			for (auto* table: m_dma_sets) {
 				if (table->bound_in == bound_layout) {
 					continue;
@@ -1499,7 +1499,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			const auto reg_before = m_buffer_cache.RegistrationEpoch();
 			m_buffer_cache.RequestUnimportedSpans(pending.spans);
 			if (m_buffer_cache.RegistrationEpoch() == reg_before) {
-				pending.table->bound_in = {mapped_version, reg_before, m_buffer_cache.ImportGeneration()};
+				pending.table->bound_in = {mapped_version, reg_before, m_buffer_cache.ImportGapGeneration()};
 			} else {
 				pending.table->bound_in = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
 			}
