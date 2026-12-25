@@ -68,6 +68,7 @@ constexpr uint32_t ZeroEntry = ~uint32_t {0} - 1u;
 constexpr uint64_t HostPageSize = 0x1000;
 constexpr uint64_t HostPageMask = HostPageSize - 1u;
 constexpr size_t ProbeBatch = 512;
+constexpr uint64_t DirectCopyMaxBytes = 4096;
 #ifndef _WIN32
 constexpr uint64_t SeekMinBytes = uint64_t {64} << 10u;
 constexpr uint64_t SeekFirstChunk = uint64_t {64} << 10u;
@@ -146,6 +147,16 @@ public:
 
 	[[nodiscard]] uint32_t LoadBacking(uint64_t page) const {
 		const auto entry = Load(page);
+		return entry == PrivateEntry || entry == ZeroEntry ? 0 : entry;
+	}
+
+	[[nodiscard]] uint32_t LoadBacked(uint64_t page) const {
+		if (page / BucketPages >= BucketCount) return 0;
+		const auto* bucket = m_buckets[page / BucketPages].load(std::memory_order_acquire);
+		if (bucket == nullptr) return 0;
+		const auto idx = page % BucketPages;
+		if (((bucket->backed[idx / 64].load(std::memory_order_acquire) >> (idx % 64)) & 1u) == 0) return 0;
+		const auto entry = bucket->pages[idx].load(std::memory_order_relaxed);
 		return entry == PrivateEntry || entry == ZeroEntry ? 0 : entry;
 	}
 
@@ -753,7 +764,7 @@ void CopyFromView(uint8_t* destination, uint64_t offset, uint64_t bytes) {
 #ifdef _WIN32
 	std::memcpy(destination, state.base + offset, bytes);
 #else
-	if (state.guest_file < 0) {
+	if (state.guest_file < 0 || bytes <= DirectCopyMaxBytes) {
 		std::memcpy(destination, state.base + offset, bytes);
 		return;
 	}
@@ -1301,7 +1312,14 @@ uint64_t DirectMappedBytes() {
 }
 
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
-	if (data == nullptr || !Shim::IsBacked(vaddr, size)) return false;
+	if (data == nullptr || !ValidRange(vaddr, size)) return false;
+	if (size <= DirectCopyMaxBytes && ((vaddr ^ (vaddr + size - 1u)) >> PageBits) == 0u && Shim::ViewEnabled()) {
+		const auto entry = Pages().LoadBacked(vaddr >> PageBits);
+		if (entry == 0u) return false;
+		std::memcpy(data, State().base + ((uint64_t {entry - 1u} << PageBits) + (vaddr & PageMask)), size);
+		return true;
+	}
+	if (!Shim::IsBacked(vaddr, size)) return false;
 	auto* destination = static_cast<uint8_t*>(data);
 	ForEachRun(
 	    vaddr, size,
