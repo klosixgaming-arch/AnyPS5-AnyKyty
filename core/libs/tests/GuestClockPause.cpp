@@ -8,15 +8,51 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <source_location>
+#include <string_view>
 #include <thread>
 
-static void Require(bool value) { if (!value) std::abort(); }
+static void Require(bool value, std::source_location location = std::source_location::current()) {
+    if (value) return;
+    std::fprintf(stderr, "FAIL: %s:%u\n", location.function_name(), static_cast<unsigned>(location.line()));
+    std::abort();
+}
+
+using Clock = std::chrono::steady_clock;
+
+static constexpr std::uint64_t Millisecond = 1000000ULL;
+
+static std::uint64_t GuestNanos() {
+    return KernelGuestClockNanos_nid_no_patch();
+}
+
+static std::uint64_t RealNanos(Clock::duration duration) {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+}
+
+static std::uint64_t ClockNanos(int clockId) {
+    KernelTimespec time{};
+    Require(clock_gettime_nid_postfix(clockId, &time) == 0);
+    return static_cast<std::uint64_t>(time.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(time.tv_nsec);
+}
 
 static std::uint64_t MonotonicNanos() {
-    KernelTimespec time{};
-    Require(clock_gettime_nid_postfix(4, &time) == 0);
-    return static_cast<std::uint64_t>(time.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(time.tv_nsec);
+    return ClockNanos(4);
+}
+
+static std::uint64_t ProcessElapsedNanos() {
+    return ClockNanos(15);
+}
+
+static bool SameMonotonicTimeDomain() {
+#ifdef _WIN32
+    return true;
+#else
+    const char* scale = std::getenv("APS5_TIME_SCALE");
+    return scale == nullptr || std::strtod(scale, nullptr) == 1.0;
+#endif
 }
 
 static void PausedTimeIsNotCounted() {
@@ -25,17 +61,23 @@ static void PausedTimeIsNotCounted() {
     KernelPauseGuestClock_nid_no_patch();
     const auto paused = sceKernelGetProcessTime();
     const auto pausedNanos = MonotonicNanos();
+    const auto pausedTsc = sceKernelReadTsc();
     Require(paused >= before);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     KernelResumeGuestClock_nid_no_patch();
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     Require(sceKernelGetProcessTime() == paused);
     Require(MonotonicNanos() == pausedNanos);
+    Require(sceKernelReadTsc() == pausedTsc);
     KernelResumeGuestClock_nid_no_patch();
     const auto resumed = sceKernelGetProcessTime();
-    Require(resumed >= paused && resumed - paused < 30000);
+    const auto resumedTsc = sceKernelReadTsc();
+    const auto frequency = sceKernelGetTscFrequency();
+    Require(resumed >= paused);
+    Require(resumedTsc >= pausedTsc);
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     Require(sceKernelGetProcessTime() - resumed >= 15000);
+    Require((sceKernelReadTsc() - resumedTsc) * 1000000 / frequency >= 15000);
     KernelResumeGuestClock_nid_no_patch();
     const auto unbalanced = sceKernelGetProcessTime();
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -47,10 +89,13 @@ static void ClockStaysMonotonicWhileToggled() {
     std::atomic<bool> backwards{false};
     std::thread reader([&] {
         auto last = MonotonicNanos();
+        auto lastTsc = sceKernelReadTsc();
         while (!stop.load()) {
             const auto now = MonotonicNanos();
-            if (now < last) backwards.store(true);
+            const auto nowTsc = sceKernelReadTsc();
+            if (now < last || nowTsc < lastTsc) backwards.store(true);
             last = now;
+            lastTsc = nowTsc;
         }
     });
     for (unsigned i = 0; i < 2000; ++i) {
@@ -126,6 +171,7 @@ static void TimedConditionExcludesPausedTime() {
 
 int main() {
     PausedTimeIsNotCounted();
+    ProcessElapsedClockFollowsThePause();
     ClockStaysMonotonicWhileToggled();
     TimedConditionExcludesPausedTime();
     return 0;

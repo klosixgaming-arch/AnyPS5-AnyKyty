@@ -3,6 +3,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestTime.hpp"
+#include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <atomic>
@@ -579,6 +581,7 @@ void APS5_VABI _ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratio
     std::int64_t remaining{};
     if (!GuestCopyIn_nid_no_patch(&remaining, nanoseconds, sizeof(remaining))) throw std::invalid_argument("this_thread::sleep_for: unreadable duration");
     constexpr std::int64_t maxChunk = longestSleepSeconds * nanosPerSecond;
+    const auto relativeSleep = registeredRelativeSleep.load(std::memory_order_acquire);
     while (remaining > 0) {
         const auto chunk = std::min(remaining, maxChunk);
         if (const auto sleep = g_sleepSource.load(std::memory_order_acquire)) {
