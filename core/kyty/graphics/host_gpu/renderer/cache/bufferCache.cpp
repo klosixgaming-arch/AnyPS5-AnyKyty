@@ -4133,7 +4133,8 @@ void BufferCache::CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t re
 		                     "create wait label pipeline layout");
 		m_wait_pipeline = CreateComputePipeline(m_graphics.device, WAIT_REG_MEM_SPV, m_wait_layout, "create wait label pipeline");
 	}
-	const auto [buffer, offset] = ObtainRange(address, bytes, false);
+	const auto [buffer, offset] = ObtainRange(address, bytes, false, false, ObtainFrom::Mirror);
+	FinishHostCopies();
 	const auto base = Common::AlignDown(offset, m_graphics.StorageMinAlignment());
 	const vk::DescriptorBufferInfo infos[] {
 	    {buffer->Handle(), base, offset - base + bytes},
