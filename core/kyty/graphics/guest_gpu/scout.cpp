@@ -115,14 +115,7 @@ void RetireView(View* view) {
 	g_retired.push_back(view);
 }
 
-struct Registers {
-	uint64_t                 es = 0, ls = 0, hs = 0, ps = 0;
-	std::array<uint32_t, 32> gs_user {}, ps_user {};
-	int32_t                  start_instance = -1;
-};
-
 struct State {
-	Registers                 registers;
 	std::array<uint64_t, 256> mapped {};
 	uint64_t                  mapping_epoch = UINT64_MAX;
 	uint64_t                  constant      = 0;
@@ -132,13 +125,15 @@ struct State {
 	std::array<std::vector<uint32_t>, 2>           evals;
 	std::vector<uint32_t>                          words, lod_stats;
 	std::vector<std::array<uint64_t, 3>>           ranges;
+	std::vector<std::pair<uint64_t, uint64_t>>     eval_ranges;
 	std::vector<uint64_t>                          pages;
 	std::array<std::vector<std::pair<std::array<uint32_t, 4>, uint32_t>>, 2> entries;
 };
 
 enum class Loss { None, Refused, Short, TooBig };
 
-Loss Evaluate(State& state, const View& view, Ticket& ticket) {
+Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
+              std::span<const uint32_t> ps_user, Ticket& ticket) {
 	auto& resources = *g_resources;
 	const auto epoch = resources.MappingEpoch();
 	if (epoch != state.mapping_epoch) {
@@ -150,16 +145,22 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 	ticket.version       = view.version;
 	ticket.key           = view.key;
 	ticket.stages        = static_cast<uint16_t>(view.stages);
-	ticket.user_data     = {state.registers.gs_user, state.registers.ps_user};
+	const std::array<std::span<const uint32_t>, 2> users {gs_user, ps_user};
+	for (uint32_t st = 0; st < view.stages; ++st) {
+		const uint32_t want = std::min<uint32_t>(view.stage[st].user_words, 32u);
+		const size_t   have = std::min<size_t>(users[st].size(), want);
+		if (have != 0) std::copy_n(users[st].data(), have, ticket.user_data[st].data());
+		if (have < want) std::fill_n(ticket.user_data[st].data() + have, want - have, 0u);
+	}
 	ticket.user_words    = {view.stage[0].user_words, view.stage[1].user_words};
 	ticket.slot_words    = {};
 	ticket.buffers       = {};
 	state.words.clear();
 	state.lod_stats.clear();
 	state.ranges.clear();
+	state.eval_ranges.clear();
 	const auto* granules = resources.ReadGranules();
 	uint32_t    backed   = 0;
-	std::vector<std::pair<uint64_t, uint64_t>> eval_ranges;
 	const auto  locate   = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
                             uint64_t& out, bool bounded, uint32_t records, bool& watched) {
         if (bounded) {
@@ -198,7 +199,7 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 		auto&       evals = state.evals[st];
 		slots.resize(stage.block_dwords);
 		evals.resize(stage.eval_ops.size());
-		const std::array<const uint32_t*, 4> bases {st == 0 ? state.registers.gs_user.data() : state.registers.ps_user.data(),
+		const std::array<const uint32_t*, 4> bases {ticket.user_data[st].data(),
 		                                            slots.data(), stage.constants.data(), evals.data()};
 		const auto get = [&](uint16_t operand) { return bases[operand >> 14u][operand & 0x3fffu]; };
 		uint32_t   begin = 0;
@@ -239,7 +240,7 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 				    loss != Loss::None)
 					return loss;
 				if (watched) return Loss::Refused;
-				eval_ranges.emplace_back(address, 4ull);
+				state.eval_ranges.emplace_back(address, 4ull);
 				if (!Read(&evals[i], address, 4ull))
 					return Loss::Short;
 			} else {
@@ -276,10 +277,22 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 	for (const auto& [address, bytes, watched]: state.ranges)
 		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page)
 			state.pages.push_back(page << 1u | (watched != 0 ? 0u : 1u));
-	for (const auto& [address, bytes]: eval_ranges)
+	for (const auto& [address, bytes]: state.eval_ranges)
 		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page)
 			state.pages.push_back(page << 1u | 1u);
-	std::sort(state.pages.begin(), state.pages.end());
+	if (state.pages.size() <= 16) {
+		for (size_t i = 1; i < state.pages.size(); ++i) {
+			const auto v = state.pages[i];
+			size_t     j = i;
+			while (j > 0 && state.pages[j - 1] > v) {
+				state.pages[j] = state.pages[j - 1];
+				--j;
+			}
+			state.pages[j] = v;
+		}
+	} else {
+		std::sort(state.pages.begin(), state.pages.end());
+	}
 	size_t kept = 0;
 	for (const auto entry: state.pages) {
 		if (kept != 0 && (state.pages[kept - 1] >> 1u) == (entry >> 1u)) state.pages[kept - 1] |= entry & 1u;
@@ -372,12 +385,7 @@ bool EvaluateAhead(const std::array<uint64_t, 3>& key, uint64_t key_hash, std::s
 	bool               made  = false;
 	const auto*        view  = g_directory[key_hash & (DirectoryEntries - 1)].load(std::memory_order_seq_cst);
 	if (view != nullptr && view->key == key) {
-		auto& registers   = state->registers;
-		registers.gs_user = {};
-		registers.ps_user = {};
-		std::copy_n(gs_user.begin(), std::min<size_t>(gs_user.size(), registers.gs_user.size()), registers.gs_user.begin());
-		std::copy_n(ps_user.begin(), std::min<size_t>(ps_user.size(), registers.ps_user.size()), registers.ps_user.begin());
-		made = Evaluate(*state, *view, ticket) == Loss::None;
+		made = Evaluate(*state, *view, gs_user, ps_user, ticket) == Loss::None;
 	}
 	Quiesce();
 	return made;
