@@ -47,12 +47,14 @@ public:
 			ResetGenerationSlow();
 		}
 		m_chain = false;
+		m_last_clean = false;
 		Dirty(0x03000000u | 0xffdu);
 		m_dirty = true;
 	}
 
 	void ObservePacket(uint32_t opcode, const uint32_t* packet, uint32_t packet_dw, bool predicated_skip) noexcept {
 		if (predicated_skip) {
+			m_last_clean = false;
 			Dirty(0x03000000u | 0xfffu);
 			return;
 		}
@@ -115,6 +117,7 @@ public:
 			case Pm4::IT_DMA_DATA: return;
 			default:
 				m_chain = false;
+				m_last_clean = false;
 				Dirty(0x03000000u | opcode);
 				return;
 		}
