@@ -109,6 +109,7 @@ struct GraphicContext {
 #endif
 	bool                                      mesh_shader_enabled                   = false;
 	bool                                      shader_float16_enabled                = false;
+	bool                                      shader_float16_rte_enabled            = false;
 	vk::ShaderStageFlags                      subgroup_supported_stages             = {};
 	vk::SubgroupFeatureFlags                  subgroup_supported_operations         = {};
 	bool                                      native_ray_tracing_enabled            = false;

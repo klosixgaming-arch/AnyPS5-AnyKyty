@@ -67,6 +67,7 @@ struct Gpu {
 	uint32_t                           family = 0;
 	vk::PhysicalDeviceMemoryProperties memory;
 	std::string                        name;
+	bool                               float16_rte = false;
 };
 
 int NoDevice(const char* why) {
@@ -156,10 +157,18 @@ std::optional<Gpu> OpenGpu(const char*& why, bool enable_float16 = false) {
 	gpu.queue  = gpu.device.getQueue(gpu.family, 0);
 	gpu.memory = gpu.physical.getMemoryProperties();
 
-	vk::PhysicalDeviceDriverProperties   driver;
-	vk::PhysicalDeviceProperties2        properties;
+	vk::PhysicalDeviceFloatControlsProperties float_controls;
+	vk::PhysicalDeviceDriverProperties        driver;
+	vk::PhysicalDeviceProperties2             properties;
+	driver.pNext     = &float_controls;
 	properties.pNext = &driver;
 	gpu.physical.getProperties2(&properties);
+	gpu.float16_rte =
+	    enable_float16 && float_controls.shaderRoundingModeRTEFloat16 == VK_TRUE &&
+	    float_controls.shaderDenormPreserveFloat16 == VK_TRUE &&
+	    float_controls.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE &&
+	    float_controls.roundingModeIndependence != vk::ShaderFloatControlsIndependence::eNone &&
+	    float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
 	gpu.name = std::string(properties.properties.deviceName.data()) + " (" + driver.driverName.data() + ", " +
 	           driver.driverInfo.data() + ")";
 	return gpu;
@@ -297,18 +306,23 @@ uint32_t MinMax(uint32_t a, uint32_t b, bool maximum) {
 	return (maximum ? lhs > rhs : lhs < rhs) ? a : b;
 }
 
-std::vector<uint32_t> BuildModule(bool native) {
+std::vector<uint32_t> BuildModule(bool native, bool float16_rte = false) {
 	Recompiler::IR::Program program;
 	program.stage = ShaderType::Compute;
 	const ShaderComputeInputInfo compute {};
 	Recompiler::Spirv::Profile profile;
 	profile.native_float16 = native;
+	profile.float16_rte    = native && float16_rte;
 	Emit::EmitterState state(program, {.compute = &compute}, profile);
 	auto& builder = state.builder;
 	builder.RequireCapability(spv::CapabilityShader);
 	builder.RequireCapability(spv::CapabilitySignedZeroInfNanPreserve);
 	builder.RequireExtension("SPV_KHR_float_controls");
 	if (native) builder.RequireCapability(spv::CapabilityFloat16);
+	if (profile.float16_rte) {
+		builder.RequireCapability(spv::CapabilityRoundingModeRTE);
+		builder.RequireCapability(spv::CapabilityDenormPreserve);
+	}
 	builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
 	const auto function = builder.AllocateId();
 	const auto global_type = Emit::TypeU32Vector(state, 3);
@@ -328,6 +342,13 @@ std::vector<uint32_t> BuildModule(bool native) {
 	builder.AddEntryPoint(spv::ExecutionModelGLCompute, function, "main", {global_id});
 	builder.AddExecutionMode(function, spv::ExecutionModeLocalSize, 64u, 1u, 1u);
 	builder.AddExecutionMode(function, spv::ExecutionModeSignedZeroInfNanPreserve, 32u);
+	if (native) {
+		builder.AddExecutionMode(function, spv::ExecutionModeSignedZeroInfNanPreserve, 16u);
+	}
+	if (profile.float16_rte) {
+		builder.AddExecutionMode(function, spv::ExecutionModeRoundingModeRTE, 16u);
+		builder.AddExecutionMode(function, spv::ExecutionModeDenormPreserve, 16u);
+	}
 	builder.AddFunction(spv::OpFunction, Emit::TypeVoid(state), function, spv::FunctionControlMaskNone, Emit::TypeFunction(state));
 	builder.AddFunction(spv::OpLabel, builder.AllocateId());
 	const auto invocation = Emit::Unary(state, spv::OpLoad, global_type, global_id);
@@ -632,7 +653,7 @@ void Verify(const uint32_t* words, bool native = false, bool check_fma = true) {
 }
 
 void ValidateNativeF16AndDenormCodegen() {
-	const auto compile = [](const std::vector<uint32_t>& code, uint64_t hash) {
+	const auto compile = [](const std::vector<uint32_t>& code, uint64_t hash, bool float16_rte = false) {
 		ShaderComputeInputInfo info {};
 		info.wave_size          = 32;
 		info.host_subgroup_size = 32;
@@ -647,12 +668,15 @@ void ValidateNativeF16AndDenormCodegen() {
 		user[4] = 0x20000000u;
 		user[6] = 1024u;
 		user[7] = 0x00fac000u | (3u << 28u);
+		Recompiler::Spirv::Profile profile = Recompiler::Spirv::DefaultProfile;
+		profile.float16_rte                = float16_rte;
 		Recompiler::CompileOptions options;
 		options.stage              = ShaderType::Compute;
 		options.wave_size          = 32;
 		options.shader_hash        = hash;
 		options.user_data          = user;
 		options.input_info.compute = &info;
+		options.profile            = &profile;
 		const auto source     = Recompiler::PrepareShaderSource(code, options);
 		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
 		Recompiler::IR::ResourceSpecialization specialization;
@@ -725,10 +749,31 @@ void ValidateNativeF16AndDenormCodegen() {
 		append_vop1(code, 0x0au, 2u, 257u);
 		append_mubuf(code, 0x1cu, 2u, 0u, 4u, 0u);
 		code.push_back(0xbf810000u);
-		const auto spirv = compile(code, 0x7102u);
-		Check(count_ext(spirv, GLSLstd450PackHalf2x16) == 1u, "V_CVT_F16_F32 emits 1 PackHalf2x16");
+		const auto spirv = compile(code, 0x7102u, false);
+		Check(count_ext(spirv, GLSLstd450PackHalf2x16) == 1u, "V_CVT_F16_F32 emits 1 PackHalf2x16 without RTE");
 		Check(count_overflow_cmp(spirv) == 1u,
-		      "V_CVT_F16_F32 runs lane-0 overflow fixup only (no dead lane-1 check)");
+		      "V_CVT_F16_F32 runs lane-0 overflow fixup only without RTE");
+		const auto rte_spirv = compile(code, 0x7105u, true);
+		size_t     fconverts = 0;
+		bool       has_rte   = false;
+		bool       has_dp16  = false;
+		for (size_t at = 5; at < rte_spirv.size(); at += rte_spirv[at] >> 16u) {
+			const auto op = static_cast<spv::Op>(rte_spirv[at] & 0xffffu);
+			if (op == spv::OpFConvert) ++fconverts;
+			if (op == spv::OpExecutionMode && (rte_spirv[at] >> 16u) >= 4u) {
+				if (rte_spirv[at + 2] == static_cast<uint32_t>(spv::ExecutionModeRoundingModeRTE) &&
+				    rte_spirv[at + 3] == 16u) {
+					has_rte = true;
+				}
+				if (rte_spirv[at + 2] == static_cast<uint32_t>(spv::ExecutionModeDenormPreserve) &&
+				    rte_spirv[at + 3] == 16u) {
+					has_dp16 = true;
+				}
+			}
+		}
+		Check(count_ext(rte_spirv, GLSLstd450PackHalf2x16) == 0u, "V_CVT_F16_F32 RTE emits zero PackHalf2x16");
+		Check(count_overflow_cmp(rte_spirv) == 0u, "V_CVT_F16_F32 RTE emits zero overflow fixup");
+		Check(fconverts >= 1u && has_rte && has_dp16, "V_CVT_F16_F32 RTE uses OpFConvert with RTE+DenormPreserve 16");
 	}
 	{
 		std::vector<uint32_t> code;
@@ -763,8 +808,9 @@ int main() {
 		for (const bool dispatcher: {false, true}) ValidateIrHalfProgram(native, dispatcher);
 	}
 	ValidateNativeF16AndDenormCodegen();
-	const auto words = BuildModule(false);
-	const auto native_words = BuildModule(true);
+	const auto words = BuildModule(false, false);
+	const auto native_words = BuildModule(true, false);
+	const auto native_rte_words = BuildModule(true, true);
 	const char* why = nullptr;
 	auto opened = OpenGpu(why, false);
 	if (!opened) return NoDevice(why);
@@ -784,6 +830,12 @@ int main() {
 		Fill(static_cast<uint32_t*>(native_buffer.mapped));
 		Execute(*native_gpu, native_words, native_buffer);
 		Verify(static_cast<const uint32_t*>(native_buffer.mapped), true, check_fma);
+		if (native_gpu->float16_rte) {
+			std::printf("%s: %s; shaderFloat16 RTE enabled\n", Name, native_gpu->name.c_str());
+			Fill(static_cast<uint32_t*>(native_buffer.mapped));
+			Execute(*native_gpu, native_rte_words, native_buffer);
+			Verify(static_cast<const uint32_t*>(native_buffer.mapped), true, check_fma);
+		}
 		DestroyHostBuffer(*native_gpu, native_buffer);
 		CloseGpu(*native_gpu);
 	}
