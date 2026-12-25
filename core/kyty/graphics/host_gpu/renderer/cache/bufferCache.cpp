@@ -487,6 +487,9 @@ template <bool async>
 bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace,
                                  InFlightReadback* reserve_inflight) {
 	KYTY_FRAME_STAGE(Readback);
+	if (m_upload_batching) {
+		RecordUploadBatch();
+	}
 	ApplyPendingReplayedWrites();
 	const auto&                 buffer = *m_storage;
 	std::vector<vk::BufferCopy> copies;
@@ -651,6 +654,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_scheduler.SetSubmitHook(
 	    [](void* self, CommandBuffer& command, SubmitInfo& submit) {
 		    auto* cache = static_cast<BufferCache*>(self);
+		    if (cache->m_upload_batching) {
+			    cache->RecordUploadBatch();
+		    }
 		    cache->RecordMirrorCopies(command);
 		    cache->SubmitGuestMirror(submit);
 	    },
@@ -2799,6 +2805,9 @@ void BufferCache::SetResident(uint64_t begin, uint64_t end, bool resident) {
 		}
 	}
 	if (changed == UINT64_MAX) return;
+	if (m_upload_batching && !m_upload_batch_counts.empty()) {
+		RecordUploadBatch();
+	}
 	const auto bytes = (finish - changed) * sizeof(uint32_t);
 	const auto source = m_staging_buffer.Copy(m_residency_words.data() + changed, bytes, sizeof(uint32_t));
 	GetFaultBuffer()->CopyFrom(m_scheduler.Current(), m_staging_buffer, source,
@@ -2840,6 +2849,9 @@ bool BufferCache::NoImageStartsAt(uint64_t vaddr) const noexcept {
 bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer) {
 	if (!is_written && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		if (is_texel_buffer && !NoImageStartsAt(vaddr)) {
+			if (m_upload_batching && !m_upload_batch_counts.empty()) {
+				RecordUploadBatch();
+			}
 			return SynchronizeRangeFromImage(vaddr, size);
 		}
 		return false;
@@ -2861,6 +2873,9 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 	    },
 	    m_device_sync_pass);
 	if (is_texel_buffer && !is_written && !NoImageStartsAt(vaddr)) {
+		if (m_upload_batching && !m_upload_batch_counts.empty()) {
+			RecordUploadBatch();
+		}
 		return SynchronizeRangeFromImage(vaddr, size);
 	}
 	return false;
@@ -2868,6 +2883,9 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 
 void BufferCache::RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffer source) {
 	if (source && m_upload_batching && source == m_staging_buffer.Handle()) {
+		if (m_upload_batch_counts.empty()) {
+			m_upload_batch_tick = m_scheduler.CurrentTick();
+		}
 		m_upload_batch_counts.push_back(static_cast<uint32_t>(copies.size()));
 		m_upload_batch_copies.insert(m_upload_batch_copies.end(), copies.begin(), copies.end());
 	} else if (source) {
@@ -3395,6 +3413,9 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
 	}
+	if (m_upload_batching && !m_upload_batch_counts.empty()) {
+		RecordUploadBatch();
+	}
 	if (is_gds) {
 		if (vaddr > m_gds_buffer.Size() || size > m_gds_buffer.Size() - vaddr) {
 			EXIT("BufferCache: GDS fill range is out of bounds\n");
@@ -3458,6 +3479,9 @@ bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds, bool force_gpu) {
+	if (m_upload_batching && !m_upload_batch_counts.empty()) {
+		RecordUploadBatch();
+	}
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
 	if ((dst_memory && dst_vaddr == 0) || (src_memory && src_vaddr == 0) || size == 0 ||
@@ -3699,7 +3723,7 @@ void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t 
 	m_scheduler.Context().CollectHotPageWrites(address, size);
 	m_texture_cache.InvalidateMemoryFromGPU(address, size);
 	const auto [buffer, offset] = ObtainSynchronizedRange(address, size, true, true);
-	if (m_upload_batching) FlushUploadBatch();
+	if (m_upload_batching) RecordUploadBatch();
 	m_texture_cache.ProtectPendingImageWriteBacks(address, size);
 	const auto source_offset = StreamUpload(data, size, sizeof(uint32_t));
 	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, size);
@@ -3737,7 +3761,7 @@ void BufferCache::WriteStreamLabels(std::span<const StreamLabelRun> runs, std::s
 		const auto [buffer, offset] = ObtainSynchronizedRange(run.address, run_bytes, true, true);
 		prepared.push_back({buffer, offset, run.address, run_bytes, run.word_offset});
 	}
-	if (m_upload_batching) FlushUploadBatch();
+	if (m_upload_batching) RecordUploadBatch();
 	for (const auto& entry: prepared) {
 		m_texture_cache.ProtectPendingImageWriteBacks(entry.address, entry.size);
 	}
@@ -6501,6 +6525,20 @@ void BufferCache::RecordUploadBatch() {
 	m_upload_batch_copies.clear();
 }
 
+void BufferCache::BeginUploadBatch() noexcept {
+	if (m_upload_batch_depth++ == 0u) {
+		m_upload_batching   = true;
+		m_upload_batch_tick = m_scheduler.CurrentTick();
+	}
+}
+
+void BufferCache::EndUploadBatch() {
+	EXIT_IF(m_upload_batch_depth == 0u);
+	if (--m_upload_batch_depth == 0u) {
+		FlushUploadBatch();
+	}
+}
+
 void BufferCache::FlushUploadBatch() {
 	m_upload_batching = false;
 	RecordUploadBatch();
@@ -6603,10 +6641,9 @@ bool BufferCache::ScatterUploadBatch(const CommandRecorder& native) {
 struct BufferCache::UploadBatch {
 	BufferCache& cache;
 	explicit UploadBatch(BufferCache& owner): cache(owner) {
-		cache.m_upload_batching   = true;
-		cache.m_upload_batch_tick = cache.m_scheduler.CurrentTick();
+		cache.BeginUploadBatch();
 	}
-	~UploadBatch() { cache.FlushUploadBatch(); }
+	~UploadBatch() { cache.EndUploadBatch(); }
 	UploadBatch(const UploadBatch&)            = delete;
 	UploadBatch& operator=(const UploadBatch&) = delete;
 };
