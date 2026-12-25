@@ -937,14 +937,18 @@ int APS5_VABI _Thrd_create_nid_postfix(void** thread, void* (APS5_VABI* entry)(v
     }
     StartGate gate{entry, argument, &condition, &mutex, &started};
     int result = threadError;
+    bool locked = false;
     try {
         RequireThrd(_Mtx_lock_nid_postfix(&mutex), "_Thrd_create: _Mtx_lock");
+        locked = true;
         result = StartThread(thread, nullptr, StartGateEntry_nid_no_patch, &gate, nullptr);
         if (result == threadSuccess)
             while (started.load(std::memory_order_acquire) == 0)
                 RequireThrd(_Cnd_wait_nid_postfix(&condition, &mutex), "_Thrd_create: _Cnd_wait");
         RequireThrd(_Mtx_unlock_nid_postfix(&mutex), "_Thrd_create: _Mtx_unlock");
+        locked = false;
     } catch (...) {
+        if (locked) _Mtx_unlock_nid_postfix(&mutex);
         _Cnd_destroy_nid_postfix(&condition);
         _Mtx_destroy_nid_postfix(&mutex);
         throw;

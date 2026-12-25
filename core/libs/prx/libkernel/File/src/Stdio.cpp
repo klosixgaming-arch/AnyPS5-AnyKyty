@@ -383,6 +383,8 @@ bool File::LimitSharedMemoryWrite_nid_no_patch(int descriptor, std::size_t& size
 static int NativeWriteErrno(DWORD error) {
     switch (error) {
         case ERROR_ACCESS_DENIED: return EBADF;
+        case ERROR_NOACCESS:
+        case ERROR_INVALID_USER_BUFFER: return EFAULT;
         case ERROR_DISK_FULL:
         case ERROR_HANDLE_DISK_FULL: return ENOSPC;
         case ERROR_FILE_TOO_LARGE:
@@ -442,7 +444,10 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
     if (error != ERROR_SUCCESS && done == 0) {
         const bool pastLimit = error == ERROR_INVALID_PARAMETER && nbytes > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max() - offset);
         if (!write && (error == ERROR_HANDLE_EOF || pastLimit)) return 0;
-        errno = write ? NativeWriteErrno(error) : error == ERROR_ACCESS_DENIED ? EBADF : EIO;
+        errno = write ? NativeWriteErrno(error)
+                      : error == ERROR_ACCESS_DENIED ? EBADF
+                      : (error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER) ? EFAULT
+                      : EIO;
         return -1;
     }
     return static_cast<std::int64_t>(done);

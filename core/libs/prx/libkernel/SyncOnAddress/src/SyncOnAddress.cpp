@@ -401,13 +401,19 @@ bool WaitOnAddressUntil(TValue* address, TValue expected, std::optional<std::uin
 
 template <class TValue>
 int WaitOnAddress(TValue* address, TValue expected, KernelUseconds* timeout, const void* caller) {
-    if (timeout != nullptr && *timeout == 0) {
-        return SCE_KERNEL_ERROR_ETIMEDOUT;
+    KernelUseconds timeoutValue = 0;
+    if (timeout != nullptr) {
+        if (!GuestCopyIn_nid_no_patch(&timeoutValue, timeout, sizeof(timeoutValue))) {
+            return SCE_KERNEL_ERROR_EFAULT;
+        }
+        if (timeoutValue == 0) {
+            return SCE_KERNEL_ERROR_ETIMEDOUT;
+        }
     }
     if (address == nullptr) {
         return SCE_KERNEL_ERROR_EFAULT;
     }
-    const auto deadline = timeout == nullptr ? std::nullopt : std::optional<std::uint64_t>(TimedWait::DeadlineNanos(*timeout));
+    const auto deadline = timeout == nullptr ? std::nullopt : std::optional<std::uint64_t>(TimedWait::DeadlineNanos(timeoutValue));
     bool differed = false;
     bool faulted = false;
     const bool woken = WaitOnKeyUntil(reinterpret_cast<std::uintptr_t>(address), [&] {
@@ -423,7 +429,10 @@ int WaitOnAddress(TValue* address, TValue expected, KernelUseconds* timeout, con
     }
     if (timeout != nullptr) {
         const std::uint64_t now = TimedWait::ClockNanos();
-        *timeout = woken && *deadline > now ? static_cast<KernelUseconds>((*deadline - now) / 1000) : 0;
+        const KernelUseconds remaining = woken && *deadline > now ? static_cast<KernelUseconds>((*deadline - now) / 1000) : 0;
+        if (!GuestCopyOut_nid_no_patch(timeout, &remaining, sizeof(remaining))) {
+            return SCE_KERNEL_ERROR_EFAULT;
+        }
     }
     return woken ? SYNC_ON_ADDRESS_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
 }
@@ -475,9 +484,13 @@ int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::option
     }
     UmtxTime time{{0, 0}, 0, GUEST_CLOCK_REALTIME};
     if (reinterpret_cast<std::uintptr_t>(sizeArgument) <= sizeof(KernelTimespec)) {
-        time.timeout = *static_cast<const KernelTimespec*>(timeArgument);
+        if (!GuestCopyIn_nid_no_patch(&time.timeout, timeArgument, sizeof(time.timeout))) {
+            return GUEST_EFAULT;
+        }
     } else {
-        time = *static_cast<const UmtxTime*>(timeArgument);
+        if (!GuestCopyIn_nid_no_patch(&time, timeArgument, sizeof(time))) {
+            return GUEST_EFAULT;
+        }
     }
     if (time.timeout.tv_sec < 0 || time.timeout.tv_nsec < 0 || time.timeout.tv_nsec >= NANOS_PER_SECOND) {
         return GUEST_EINVAL;
@@ -895,7 +908,10 @@ int ConditionDeadline(UserCondition* condition, std::uint64_t flags, const void*
     if (timeArgument == nullptr) {
         return 0;
     }
-    const auto timeout = *static_cast<const KernelTimespec*>(timeArgument);
+    KernelTimespec timeout{};
+    if (!GuestCopyIn_nid_no_patch(&timeout, timeArgument, sizeof(timeout))) {
+        return GUEST_EFAULT;
+    }
     if (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= NANOS_PER_SECOND) {
         return GUEST_EINVAL;
     }

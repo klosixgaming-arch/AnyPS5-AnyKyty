@@ -12,6 +12,7 @@
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FileLock.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <algorithm>
@@ -32,7 +33,6 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
-#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #else
 #include <fcntl.h>
@@ -318,9 +318,7 @@ int ProcessRecordLock(int fd, Kind kind, int command, GuestLock& lock, void* poi
     if (const int error = LockRangeError(fd, kind, lock); error != 0) return Fail(error);
     if (command != GetLock) return 0;
     lock.type = Unlock;
-    const GuestArena::HostWrite destination(pointer, size);
-    if (!destination.Open()) return Fail(GuestEfault);
-    std::memcpy(pointer, &lock, size);
+    if (!GuestCopyOut_nid_no_patch(pointer, &lock, size)) return Fail(GuestEfault);
     return 0;
 }
 #else
@@ -493,9 +491,7 @@ int RecordLock(int fd, int command, std::intptr_t argument) {
         lock.pid = host.l_pid;
         lock.system = 0;
     }
-    const GuestArena::HostWrite destination(pointer, size);
-    if (!destination.Open()) return Fail(GuestEfault);
-    std::memcpy(pointer, &lock, size);
+    if (!GuestCopyOut_nid_no_patch(pointer, &lock, size)) return Fail(GuestEfault);
     return 0;
 #endif
 }
