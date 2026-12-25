@@ -745,6 +745,24 @@ bool GuestReadLog::ReadCallBytes(uint64_t address, std::span<uint32_t> values) {
 	return Read(address, values.data(), values.size_bytes(), true);
 }
 
+bool GuestReadLog::PeekCallBytes(uint64_t address, std::span<uint32_t> values) const {
+	if (values.empty() || values.size_bytes() > UINT32_MAX ||
+	    Libs::LibKernel::Memory::MayBeGpuWritten(address, values.size_bytes()) ||
+	    Libs::LibKernel::Memory::MayHaveGpuBytesAhead(address, values.size_bytes())) {
+		return false;
+	}
+	if (!WaitUnknownGuestWrites(address, values.size_bytes(), false)) {
+		return false;
+	}
+	if (!Libs::LibKernel::Memory::TryReadBacking(address, values.data(), values.size_bytes())) {
+		return false;
+	}
+	if (t_pipeline_scratch) {
+		(void)t_pipeline_scratch->ahead_guest_writes.Apply(address, values.data(), values.size_bytes());
+	}
+	return true;
+}
+
 void GuestReadLog::RecordLoad(uint64_t address, uint32_t value, uint32_t flat_slot) {
 	if (flat_slot == ShaderRecompiler::IR::ZeroTestSlot) {
 		Append(address, &value, sizeof(value), false, true);
@@ -1576,13 +1594,37 @@ bool PipelineCache::Program::RestoreLinkedPlan() {
 void PipelineCache::Program::PublishAheadCallSnapshot() {
 	if (!call_source || call_source->refresh_failed || !call_source->linked.has_value()) {
 		ahead_call_snapshot.reset();
+		ahead_call_snapshots.reset();
 		return;
+	}
+	const auto code = FunctionCode();
+	if (!call_source->expand_calls && ahead_call_snapshot && ahead_call_snapshots &&
+	    !ahead_call_snapshot->expand_calls &&
+	    ahead_call_snapshot->resource_plan == resource_plan &&
+	    ahead_call_snapshot->call_targets == &call_source->call_targets &&
+	    ahead_call_snapshot->call_words == call_source->call_words &&
+	    ahead_call_snapshot->source_reads == call_source->reads &&
+	    ahead_call_snapshot->function_code.size() == code.size() &&
+	    std::ranges::equal(ahead_call_snapshot->function_code, code) &&
+	    ahead_call_snapshot->call_sites.size() == call_source->calls.size()) {
+		bool sites_match = true;
+		for (size_t i = 0; i < call_source->calls.size(); ++i) {
+			const auto& function = call_source->linked->functions[i];
+			const auto  expected = std::span(call_source->linked->code).subspan(function.offset, function.size);
+			if (ahead_call_snapshot->call_sites[i].target != call_source->calls[i].target ||
+			    !std::ranges::equal(ahead_call_snapshot->call_sites[i].expected, expected)) {
+				sites_match = false;
+				break;
+			}
+		}
+		if (sites_match) return;
 	}
 	auto snapshot          = std::make_shared<AheadCallSnapshot>();
 	snapshot->expand_calls = call_source->expand_calls;
 	if (call_source->expand_calls) {
 		if (!expand_cache) {
 			ahead_call_snapshot.reset();
+			ahead_call_snapshots.reset();
 			return;
 		}
 		snapshot->expand_base      = expand_cache->base;
@@ -1597,11 +1639,27 @@ void PipelineCache::Program::PublishAheadCallSnapshot() {
 			snapshot->call_sites.push_back({.target   = call_source->calls[i].target,
 			                                .expected = {expected.begin(), expected.end()}});
 		}
+		snapshot->resource_plan = resource_plan;
 	}
 	snapshot->call_words = call_source->call_words;
 	snapshot->source_reads = call_source->reads;
-	const auto code      = FunctionCode();
 	snapshot->function_code.assign(code.begin(), code.end());
+	if (call_source->expand_calls) {
+		ahead_call_snapshots.reset();
+	} else {
+		auto list = std::make_shared<AheadCallSnapshotList>();
+		list->reserve(std::min<size_t>(LinkedPlanCap, ahead_call_snapshots ? ahead_call_snapshots->size() + 1u : 1u));
+		list->push_back(snapshot);
+		if (ahead_call_snapshots) {
+			for (const auto& prev: *ahead_call_snapshots) {
+				if (list->size() >= LinkedPlanCap) break;
+				if (!prev || prev->expand_calls || prev->call_targets != snapshot->call_targets) continue;
+				if (std::ranges::equal(prev->function_code, snapshot->function_code)) continue;
+				list->push_back(prev);
+			}
+		}
+		ahead_call_snapshots = std::move(list);
+	}
 	ahead_call_snapshot = std::move(snapshot);
 }
 
@@ -4368,6 +4426,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		Program*                                                  program           = nullptr;
 		const ShaderModule*                                       generic           = nullptr;
 		std::shared_ptr<const Program::AheadCallSnapshot>         call_snapshot;
+		std::shared_ptr<const Program::AheadCallSnapshotList>     call_snapshots;
 		std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> call_plan;
 		Program*                                                  generic_program = nullptr;
 		const ShaderModule*                                       generic_module  = nullptr;
@@ -4437,8 +4496,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 								if (!snapshot.expand_calls ||
 								    (snapshot.expand_base == params.Base() &&
 								     std::ranges::equal(snapshot.expand_user_data, user))) {
-									preloaded.has_calls     = true;
-									preloaded.call_snapshot = exact_entry->second.ahead_call_snapshot;
+									preloaded.has_calls      = true;
+									preloaded.call_snapshot  = exact_entry->second.ahead_call_snapshot;
+									preloaded.call_snapshots = exact_entry->second.ahead_call_snapshots;
 								}
 							}
 							if (!preloaded.has_calls) {
@@ -4486,8 +4546,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 									if (!snapshot.expand_calls ||
 									    (snapshot.expand_base == params.Base() &&
 									     std::ranges::equal(snapshot.expand_user_data, user))) {
-										preloaded.has_calls     = true;
-										preloaded.call_snapshot = exact_entry->second.ahead_call_snapshot;
+										preloaded.has_calls      = true;
+										preloaded.call_snapshot  = exact_entry->second.ahead_call_snapshot;
+										preloaded.call_snapshots = exact_entry->second.ahead_call_snapshots;
 									}
 								}
 								if (!preloaded.has_calls) {
@@ -4521,6 +4582,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		const ShaderModule* exact_heap_mod = nullptr;
 		bool                has_calls      = false;
 		std::shared_ptr<const Program::AheadCallSnapshot>         call_snapshot;
+		std::shared_ptr<const Program::AheadCallSnapshotList>     call_snapshots;
 		std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> call_plan;
 		if (cached != nullptr && cached->valid &&
 		    ((!allow_generic && cached->program != nullptr && cached->generic == nullptr) ||
@@ -4551,6 +4613,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 				exact_heap_mod = cached->exact_heap_module;
 				has_calls      = cached->has_calls;
 				call_snapshot  = cached->call_snapshot;
+				call_snapshots = cached->call_snapshots;
 				call_plan      = cached->call_plan;
 			}
 		} else {
@@ -4617,8 +4680,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 					if (!snapshot.expand_calls ||
 					    (snapshot.expand_base == params.Base() &&
 					     std::ranges::equal(snapshot.expand_user_data, user))) {
-						has_calls     = true;
-						call_snapshot = entry->second.ahead_call_snapshot;
+						has_calls      = true;
+						call_snapshot  = entry->second.ahead_call_snapshot;
+						call_snapshots = entry->second.ahead_call_snapshots;
 					}
 				}
 				if (!has_calls) {
@@ -4642,26 +4706,12 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		const auto pending_write = (t_pipeline_scratch && !t_pipeline_scratch->ahead_guest_writes.writes.empty())
 		                               ? AheadPendingWrite
 		                               : nullptr;
-		auto&             heap_requests = ahead.heap_requests[stage_index];
-		DeferredImageHeap deferred_heap(heap_requests, generic != nullptr);
-		std::optional<ExactDeferredImageHeap> exact_deferred_heap;
-		if (exact_heap_mod != nullptr && generic == nullptr) {
-			exact_deferred_heap.emplace(heap_requests, active_plan->info.images, exact_heap_mod->specialization.images);
-		}
-		heap_requests.clear();
-		ShaderRecompiler::IR::ImageHeapSource* heap_source = nullptr;
-		if (exact_deferred_heap.has_value()) {
-			heap_source = &*exact_deferred_heap;
-		} else if (std::is_same_v<InputInfo, ShaderComputeInputInfo> ||
-		           (generic != nullptr && generic->info.info.uses_image_heap)) {
-			heap_source = &deferred_heap;
-		}
 		ShaderRecompiler::IR::SrtRuntime runtime {
 		    .user_data                  = std::span(params.user_data).first(params.user_data_count),
 		    .shader_base                = params.Base(),
 		    .userdata                   = &ahead.reads,
 		    .read_specialization_memory = ReadAheadStrict,
-		    .image_heap                 = heap_source,
+		    .image_heap                 = nullptr,
 		    .record_load                = RecordAheadLoad,
 		    .record_loads               = RecordAheadLoads,
 		    .gpu_produced               = AheadGpuProduced,
@@ -4690,6 +4740,76 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 					ahead.reads.Fail(AheadRefusal::Calls);
 					return nullptr;
 				}
+				const size_t walk_reads      = call_scratch.call_reads.size();
+				const bool   multi_snapshots = call_snapshots && call_snapshots->size() > 1u;
+				if (multi_snapshots) {
+					struct ObservedSite {
+						uint64_t              address = 0;
+						std::vector<uint32_t> words;
+					};
+					std::vector<ObservedSite> observed_cache;
+					const auto peek_cached = [&](uint64_t addr, size_t word_count) -> std::span<const uint32_t> {
+						for (auto& entry: observed_cache) {
+							if (entry.address == addr && entry.words.size() == word_count) {
+								return entry.words;
+							}
+						}
+						std::vector<uint32_t> buf(word_count);
+						if (!ahead.reads.PeekCallBytes(addr, buf)) {
+							return {};
+						}
+						observed_cache.push_back({addr, std::move(buf)});
+						return observed_cache.back().words;
+					};
+					const auto probe_snapshot = [&](const Program::AheadCallSnapshot& candidate) {
+						for (const auto& site: candidate.call_sites) {
+							uint32_t low  = 0;
+							uint32_t high = 0;
+							if (!ShaderRecompiler::IR::WalkedValue(*candidate.call_targets, site.target[0], low) ||
+							    !ShaderRecompiler::IR::WalkedValue(*candidate.call_targets, site.target[1], high)) {
+								return false;
+							}
+							const auto addr = ((uint64_t {high} << 32u) | low) & ~uint64_t {3};
+							if (addr == 0u) {
+								return false;
+							}
+							const auto bytes = peek_cached(addr, site.expected.size());
+							if (bytes.empty() || !std::ranges::equal(bytes, site.expected)) {
+								return false;
+							}
+						}
+						return true;
+					};
+					bool matched = probe_snapshot(*call_snapshot);
+					std::shared_ptr<const Program::AheadCallSnapshot> fallback;
+					if (!matched) {
+						for (const auto& alt: *call_snapshots) {
+							if (!alt || alt == call_snapshot || alt->expand_calls || !alt->resource_plan ||
+							    alt->call_targets != call_snapshot->call_targets ||
+							    alt->call_sites.size() != call_snapshot->call_sites.size()) {
+								continue;
+							}
+							if (probe_snapshot(*alt)) {
+								fallback = alt;
+								break;
+							}
+						}
+					}
+					if (!matched && !fallback) {
+						ahead.reads.Fail(AheadRefusal::Calls);
+						return nullptr;
+					}
+					if (fallback) {
+						call_snapshot                 = fallback;
+						active_plan                   = call_snapshot->resource_plan.get();
+						ahead.held_plans[stage_index] = call_snapshot->resource_plan;
+						ahead.plans[stage_index]      = active_plan;
+						ahead.reads.SetStage(stage_index, generic ? nullptr : active_plan);
+						runtime.call_words            = call_snapshot->call_words;
+					}
+					call_scratch.call_reads.resize(walk_reads);
+					call_scratch.call_addresses.clear();
+				}
 				for (const auto& site: call_snapshot->call_sites) {
 					uint32_t low  = 0;
 					uint32_t high = 0;
@@ -4717,6 +4837,30 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 				runtime.source_reads = &call_scratch.call_reads;
 			}
 		}
+		if (has_calls && exact_heap_mod != nullptr && generic == nullptr &&
+		    !std::ranges::equal(exact_heap_mod->function_code, call_snapshot->function_code)) {
+			const ProgramLockMaybe lock(m_program_lock, unlocked);
+			const auto it = std::ranges::find_if(program->modules, [&](const ShaderModule& m) {
+				return m.info.info.uses_image_heap &&
+				       std::ranges::equal(m.function_code, call_snapshot->function_code);
+			});
+			exact_heap_mod = it != program->modules.end() ? &*it : nullptr;
+		}
+		auto&                                 heap_requests = ahead.heap_requests[stage_index];
+		DeferredImageHeap                     deferred_heap(heap_requests, generic != nullptr);
+		std::optional<ExactDeferredImageHeap> exact_deferred_heap;
+		if (exact_heap_mod != nullptr && generic == nullptr) {
+			exact_deferred_heap.emplace(heap_requests, active_plan->info.images, exact_heap_mod->specialization.images);
+		}
+		heap_requests.clear();
+		ShaderRecompiler::IR::ImageHeapSource* heap_source = nullptr;
+		if (exact_deferred_heap.has_value()) {
+			heap_source = &*exact_deferred_heap;
+		} else if (std::is_same_v<InputInfo, ShaderComputeInputInfo> ||
+		           (generic != nullptr && generic->info.info.uses_image_heap)) {
+			heap_source = &deferred_heap;
+		}
+		runtime.image_heap = heap_source;
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			runtime.workgroup_counts      = input_info.workgroup_counts;
 			runtime.indirect_args_address = input_info.indirect_args_address;

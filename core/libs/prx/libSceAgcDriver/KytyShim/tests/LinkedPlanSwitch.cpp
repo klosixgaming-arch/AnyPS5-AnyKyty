@@ -213,6 +213,24 @@ void PrecookedLinkings() {
 	Check(run.exact == Dispatches, "the resources of a dispatch differ from a fresh translation of its linked code in " +
 	                                   std::to_string(Dispatches - run.exact) + " dispatches");
 	Check(run.watched == Dispatches, "the plan does not watch the leaf the dispatch linked");
+	Check(program.ahead_call_snapshots != nullptr && program.ahead_call_snapshots->size() == 2u,
+	      "the ahead call snapshots keep both alternating leaves");
+	const auto& kept_first  = (*program.ahead_call_snapshots)[0];
+	const auto& kept_second = (*program.ahead_call_snapshots)[1];
+	Check(kept_first != nullptr && kept_second != nullptr &&
+	          kept_first->resource_plan != nullptr && kept_second->resource_plan != nullptr &&
+	          kept_first->resource_plan != kept_second->resource_plan,
+	      "the ahead call snapshots keep distinct non-null resource plans");
+	const bool covers_both =
+	    (std::ranges::equal(kept_first->function_code, FirstCode) &&
+	     std::ranges::equal(kept_second->function_code, SecondCode)) ||
+	    (std::ranges::equal(kept_first->function_code, SecondCode) &&
+	     std::ranges::equal(kept_second->function_code, FirstCode));
+	Check(covers_both, "the ahead call snapshots cover both first and second leaves");
+	const auto before_republish = program.ahead_call_snapshot;
+	program.PublishAheadCallSnapshot();
+	Check(program.ahead_call_snapshot == before_republish,
+	      "publishing an unchanged ahead call snapshot reuses the existing snapshot");
 
 	Memory memory {{FirstLeaf, FirstCode}, {SecondLeaf, SecondCode}};
 	const auto user_data = UserData(SecondLeaf);

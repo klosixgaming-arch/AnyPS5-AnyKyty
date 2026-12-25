@@ -103,6 +103,7 @@ public:
 	}
 	bool               Read(uint64_t address, void* data, uint64_t size, bool strict);
 	bool               ReadCallBytes(uint64_t address, std::span<uint32_t> values);
+	bool               PeekCallBytes(uint64_t address, std::span<uint32_t> values) const;
 	void               RecordLoad(uint64_t address, uint32_t value, uint32_t flat_slot);
 	void               RecordLoads(std::span<const uint64_t> loads);
 	void SetStage(uint32_t stage, const ShaderRecompiler::IR::ResourcePlan* plan = nullptr) {
@@ -853,11 +854,14 @@ private:
 			std::vector<uint32_t>                     call_words;
 			std::vector<uint32_t>                     function_code;
 			std::vector<std::pair<uint64_t, uint64_t>> source_reads;
+			std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> resource_plan;
 		};
+		using AheadCallSnapshotList = std::vector<std::shared_ptr<const AheadCallSnapshot>>;
 		const ShaderModule* GenericModule(uint32_t cursor) const;
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
 		std::unique_ptr<ExpandCache>                   expand_cache;
 		std::shared_ptr<const AheadCallSnapshot>       ahead_call_snapshot;
+		std::shared_ptr<const AheadCallSnapshotList>   ahead_call_snapshots;
 		std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> resource_plan =
 		    std::make_shared<const ShaderRecompiler::IR::ResourcePlan>();
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
