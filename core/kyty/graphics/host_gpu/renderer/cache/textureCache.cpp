@@ -63,7 +63,7 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 constexpr size_t   MaxParkedImages  = 256;
 constexpr uint64_t MaxParkedBytes   = uint64_t {128} << 20;
-constexpr uint64_t ParkedImageTicks = 512;
+constexpr uint64_t ParkedImageGcTicks = 16;
 constexpr uint64_t LazyReadbackBytes = 256 * 1024;
 constexpr uint64_t PartialDirtyMinSize = uint64_t {8} << 20;
 constexpr uint64_t PartialDirtyGranule = uint64_t {256} << 10;
@@ -3997,7 +3997,7 @@ void TextureCache::ParkImage(ImageId id) {
 	image.binding.needs_rebind = true;
 	image.StateChanged();
 	const auto bytes = image.AccountedSize();
-	auto& parked = m_parked_images.emplace_back(id, m_scheduler.CurrentTick(), bytes);
+	auto& parked = m_parked_images.emplace_back(id, m_gc_tick, bytes);
 	parked.local_bytes.Set(image.backing.charge.local ? image.backing.charge.bytes : 0);
 	m_parked_bytes += bytes;
 	while (m_parked_images.size() > MaxParkedImages || m_parked_bytes > MaxParkedBytes) {
@@ -4051,12 +4051,14 @@ void TextureCache::DiscardParkedImage(ImageId id) {
 }
 
 void TextureCache::DiscardParkedImages(uint64_t address, uint64_t size) {
-	const auto tick = m_scheduler.CurrentTick();
 	const bool crowded = size == 0 && m_graphics.LocalMemoryCrowded();
 	std::erase_if(m_parked_images, [&](const ParkedImage& parked) KYTY_REQUIRES(m_lock) {
-		const auto& data = m_slot_images[parked.id].info.data;
+		const auto& image         = m_slot_images[parked.id];
+		const auto& data          = image.info.data;
+		const bool  crowded_local = crowded && m_graphics.ImageCountsAgainstLocalBudget(image.backing);
+		const bool  expired       = m_gc_tick - std::min(m_gc_tick, parked.tick) > ParkedImageGcTicks;
 		const bool  discard =
-		    size == 0 ? (crowded || tick - std::min(tick, parked.tick) > ParkedImageTicks)
+		    size == 0 ? (crowded_local || expired)
 		              : data.address < address + size && address < data.End();
 		if (discard) {
 			m_parked_bytes -= parked.bytes;

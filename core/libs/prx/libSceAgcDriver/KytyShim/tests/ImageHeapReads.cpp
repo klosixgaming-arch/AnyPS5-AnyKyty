@@ -151,6 +151,77 @@ struct ImageHeapReadsTestAccess {
 		probes.erase(std::ranges::unique(probes).begin(), probes.end());
 		return probes;
 	}
+
+	static bool CheckParkedSpilledRetention(GraphicContext& graphics, TextureCache& textures, uint64_t address) {
+		Pressure(graphics, 6ull << 30u, 6ull << 30u);
+		ImageInfo depth_info {};
+		depth_info.data.address    = address + 0x80000u;
+		depth_info.pixel_format    = vk::Format::eD16Unorm;
+		depth_info.guest_format    = Prospero::BufferFormat::k16UNorm;
+		depth_info.extent          = vk::Extent3D {64, 64, 1};
+		depth_info.pitch           = 64;
+		depth_info.bytes_per_block = sizeof(uint16_t);
+		depth_info.UpdateSize();
+
+		ImageInfo spilled_info {};
+		spilled_info.data.address    = address + 0x90000u;
+		spilled_info.pixel_format    = vk::Format::eR16Unorm;
+		spilled_info.guest_format    = Prospero::BufferFormat::k16UNorm;
+		spilled_info.extent          = vk::Extent3D {64, 64, 1};
+		spilled_info.pitch           = 64;
+		spilled_info.bytes_per_block = sizeof(uint16_t);
+		spilled_info.UpdateSize();
+
+		ImageId depth_id {};
+		ImageId spilled_id {};
+		bool    depth_local      = false;
+		bool    spilled_nonlocal = false;
+		{
+			Common::ScopedLock lock {textures.m_lock};
+			depth_id         = textures.InsertImage(depth_info, ImageAllocation::PreferDevice);
+			spilled_id       = textures.InsertImage(spilled_info, ImageAllocation::Texture);
+			depth_local      = graphics.ImageCountsAgainstLocalBudget(textures.m_slot_images[depth_id].backing);
+			spilled_nonlocal = !graphics.ImageCountsAgainstLocalBudget(textures.m_slot_images[spilled_id].backing);
+			textures.ParkImage(depth_id);
+			textures.ParkImage(spilled_id);
+		}
+		textures.RunGarbageCollector();
+		bool ok = true;
+		{
+			Common::ScopedLock lock {textures.m_lock};
+			const auto         restored_depth = textures.UnparkImage(depth_info);
+			if (depth_local && restored_depth) ok = false;
+			if (restored_depth) textures.FreeImage(restored_depth);
+			const auto restored_spilled = textures.UnparkImage(spilled_info);
+			if (spilled_nonlocal) {
+				if (restored_spilled != spilled_id) {
+					ok = false;
+					if (restored_spilled) textures.FreeImage(restored_spilled);
+				} else if (ok) {
+					textures.ParkImage(restored_spilled);
+				} else {
+					textures.FreeImage(restored_spilled);
+				}
+			} else if (restored_spilled) {
+				ok = false;
+				textures.FreeImage(restored_spilled);
+			}
+		}
+		if (spilled_nonlocal && ok) {
+			for (int i = 0; i < 17; ++i) {
+				textures.RunGarbageCollector();
+			}
+			Common::ScopedLock lock {textures.m_lock};
+			const auto         expired = textures.UnparkImage(spilled_info);
+			if (expired) {
+				ok = false;
+				textures.FreeImage(expired);
+			}
+		}
+		Relax(graphics);
+		(void)graphics.TrimRecycledImages();
+		return ok;
+	}
 };
 
 inline ImageHeapReadsTestAccess::SaturationBackup ImageHeapReadsTestAccess::g_saturation_backup {};
@@ -1555,6 +1626,8 @@ void CheckCrowded(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	      "a heap image made below the crowded mark stays on device-local memory");
 	if (relaxed_image.image) graphics.DeleteImage(relaxed_image);
 	graphics.TrimRecycledImages();
+	Check(Access::CheckParkedSpilledRetention(graphics, textures, address),
+	      "crowded GC discards local parked images while keeping non-local parked images until aged out");
 	Access::Relax(graphics);
 	scheduler.Finish();
 	renderer.UnmapMemory(address, bytes);
