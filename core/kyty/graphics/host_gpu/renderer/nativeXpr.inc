@@ -84,9 +84,20 @@ uint64_t NativeXprStateKeyOf(const CommandBuffer& buffer, StateKeyCache* cache =
 	    cache->context_id == context_id && cache->user_config_id == user_config_id) {
 		hash = cache->hash;
 	} else {
-		hash = XXH3_64bits(&ctx, sizeof(ctx));
-		hash = XXH3_64bits_withSeed(&cfg, sizeof(cfg), hash);
-		if (cache != nullptr) *cache = {context_id, user_config_id, hash};
+		const uint64_t context_hash =
+		    cache != nullptr && context_id != 0 && cache->context_id == context_id
+		        ? cache->context_hash
+		        : XXH3_64bits(&ctx, sizeof(ctx));
+		const auto&                   ge   = cfg.GetGeControl();
+		const auto&                   vgpr = cfg.GetGeUserVgprEn();
+		const std::array<uint32_t, 4> cfg_words {
+		    static_cast<uint32_t>(cfg.GetPrimType()),
+		    cfg.GetPrimitiveResetControl(),
+		    (static_cast<uint32_t>(ge.vertex_group_size) << 16u) | static_cast<uint32_t>(ge.primitive_group_size),
+		    (vgpr.vgpr1 ? 1u : 0u) | (vgpr.vgpr2 ? 2u : 0u) | (vgpr.vgpr3 ? 4u : 0u),
+		};
+		hash = XXH3_64bits_withSeed(cfg_words.data(), sizeof(cfg_words), context_hash);
+		if (cache != nullptr) *cache = {context_id, user_config_id, context_hash, hash};
 	}
 	hash      = XXH3_64bits_withSeed(&vs.es_regs, sizeof(vs.es_regs), hash);
 	hash      = XXH3_64bits_withSeed(&vs.ls_regs, sizeof(vs.ls_regs), hash);
