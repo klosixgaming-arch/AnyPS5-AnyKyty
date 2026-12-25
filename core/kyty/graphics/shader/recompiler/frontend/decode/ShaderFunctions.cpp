@@ -60,6 +60,15 @@ bool IsCall(uint32_t word) {
 uint32_t DestinationWords(const Instruction& inst, uint32_t wave_size) {
 	const auto meta = OpcodeMeta(inst.opcode);
 	if ((meta & MetaIsVCmp) != 0u) return wave_size / 32u;
+	switch (inst.opcode) {
+		case Opcode::S_BCNT0_I32_B64:
+		case Opcode::S_BCNT1_I32_B64:
+		case Opcode::S_FF0_I32_B64:
+		case Opcode::S_FF1_I32_B64:
+		case Opcode::S_FLBIT_I32_B64:
+		case Opcode::S_FLBIT_I32_I64: return 1u;
+		default: break;
+	}
 	return std::max(inst.data_dwords, (meta & MetaHas64) != 0u ? 2u : 1u);
 }
 
@@ -94,7 +103,7 @@ void ForEachWrittenSgpr(const Instruction& inst, uint32_t wave_size, Fn&& fn) {
 
 uint32_t VgprWriteCount(const Instruction& inst) {
 	switch (inst.family) {
-		case Family::MIMG: return 8;
+		case Family::MIMG: return std::max(inst.data_dwords, 8u);
 		case Family::MUBUF:
 		case Family::MTBUF:
 		case Family::FLAT: return std::max(inst.data_dwords, 1u);
@@ -819,7 +828,9 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 					                        : Immediate(inst.src1);
 					if (!low || !high || !offset) return {};
 					const uint64_t          address     = (uint64_t {*high} << 32u) | *low;
-					const uint32_t          byte_offset = *offset + inst.offset;
+					const int64_t           signed_off  = static_cast<int64_t>(*offset) +
+					                                      static_cast<int64_t>(static_cast<int32_t>(inst.offset));
+					const uint64_t          byte_offset = static_cast<uint64_t>(signed_off);
 					std::array<uint32_t, 1> value {};
 					if (!read(address + byte_offset + (reg - inst.dst.reg) * 4u, value)) return {};
 					return value[0];
@@ -1512,7 +1523,9 @@ bool ShaderFunctionExpander::Expand(std::span<const uint32_t> code, uint64_t bas
                                     std::string& reason, uint32_t wave_size, uint64_t code_hash) {
 	expanded.clear();
 	reason.clear();
+	m_impl->bodies.clear();
 	m_impl->long_branches.clear();
+	m_impl->runtime = {};
 	if (wave_size != 32u && wave_size != 64u) {
 		reason = "shader calls require a known wave size";
 		return false;
