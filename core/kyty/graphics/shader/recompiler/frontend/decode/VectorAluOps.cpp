@@ -664,6 +664,25 @@ bool SupportsVop1Clamp(Opcode opcode) {
 	return IsVop1FloatResultOpcode(opcode) || UsesInexactClampControl(opcode);
 }
 
+bool IgnoresVop1SdwaOutputModifiers(Opcode opcode) {
+	switch (opcode) {
+		case Opcode::V_MOV_B32:
+		case Opcode::V_NOT_B32:
+		case Opcode::V_BFREV_B32:
+		case Opcode::V_FFBL_B32:
+		case Opcode::V_FFBH_U32:
+		case Opcode::V_FFBH_I32:
+		case Opcode::V_CVT_I32_F32:
+		case Opcode::V_CVT_U32_F32:
+		case Opcode::V_CVT_RPI_I32_F32:
+		case Opcode::V_CVT_FLR_I32_F32:
+		case Opcode::V_CVT_I16_F16:
+		case Opcode::V_CVT_U16_F16:
+		case Opcode::V_FREXP_EXP_I32_F32: return true;
+		default: return false;
+	}
+}
+
 bool ValidateVop1Sdwa(Instruction& inst, uint32_t opcode, uint32_t modifier) {
 	if (IsVop1Float64Opcode(inst.opcode)) {
 		SetUnsupported(inst, Family::VOP1, opcode, "FP64 instructions do not support SDWA");
@@ -682,8 +701,9 @@ bool ValidateVop1Sdwa(Instruction& inst, uint32_t opcode, uint32_t modifier) {
 		SetUnsupported(inst, Family::VOP1, opcode, "VOP1 SDWA selector is invalid");
 		return false;
 	}
-	if ((clamp != 0u && !SupportsVop1Clamp(inst.opcode)) ||
-	    (omod != 0u && !IsVop1FloatResultOpcode(inst.opcode))) {
+	if (!IgnoresVop1SdwaOutputModifiers(inst.opcode) &&
+	    ((clamp != 0u && !SupportsVop1Clamp(inst.opcode)) ||
+	     (omod != 0u && !IsVop1FloatResultOpcode(inst.opcode)))) {
 		SetUnsupported(inst, Family::VOP1, opcode, "VOP1 SDWA output modifiers are not supported");
 		return false;
 	}
@@ -732,8 +752,8 @@ void DecodeVop1Sdwa(uint32_t pc, std::span<const uint32_t> code, uint32_t word_i
 	inst.dst.sdwa_sel          = dst_sel;
 	inst.dst.sdwa_dst_unused   = dst_u;
 	inst.dst.explicit_sdwa_dst = true;
-	inst.dst.clamp             = clamp != 0u;
-	inst.dst.omod              = omod;
+	inst.dst.clamp             = SupportsVop1Clamp(inst.opcode) && clamp != 0u;
+	inst.dst.omod              = IsVop1FloatResultOpcode(inst.opcode) ? omod : 0u;
 	inst.src_count             = 1;
 	ReadLiteralOperands(code, word_index, inst);
 }
