@@ -174,11 +174,12 @@ struct RenderExecutor::TableImageSet {
 	uint64_t                  transit_epoch = UINT64_MAX;
 	const NativeXprDrawState* transit_state = nullptr;
 	bool                      read_after_write = false;
-	bool                      has_unsettled_dcc = false;
+	std::atomic<bool>         has_unsettled_dcc {false};
 	uint64_t                  validated_images_epoch = 0;
 	uint64_t                  validated_gpu_gen = 0;
 	uint64_t                  validated_clear_epoch = 0;
 	uint64_t                  validated_cpu_epoch = 0;
+	uint64_t                  validated_backing_epoch = 0;
 	bool                  refused = false;
 	static constexpr uint64_t RetryFrames = 300;
 	std::shared_ptr<const std::atomic<bool>> retry_wait;
@@ -952,11 +953,12 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		mine        = std::max(mine, set.RoleZeroEpoch());
 	}
 	const bool own             = Role() == 0 && Spec::Current() == nullptr;
-	const bool unsettled_fresh = !set.has_unsettled_dcc ||
+	const bool unsettled_fresh = !set.has_unsettled_dcc.load(std::memory_order_relaxed) ||
 	                             (own && set.validated_images_epoch == textures.ImagesEpoch() &&
 	                              set.validated_gpu_gen == buffers.GpuWriteGeneration() &&
 	                              set.validated_clear_epoch == textures.ColorClearEpoch() &&
-	                              set.validated_cpu_epoch == RegionManager::CpuDirtyEpoch());
+	                              set.validated_cpu_epoch == RegionManager::CpuDirtyEpoch() &&
+	                              set.validated_backing_epoch == Libs::LibKernel::Memory::BackingEpoch());
 	if (set.ValidatedFrame(Role()) == frame && set.ResolutionEpoch(Role()) == resolution && unsettled_fresh) return true;
 	LiveCensus::Scope census(LiveCensus::DrawPhase, 0x7ab1e, 7);
 	const bool full  = !own || textures.GcTick() >= set.touched_tick + TableImageSet::TouchTicks ||
@@ -1130,12 +1132,13 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 	else
 		set.ResolutionEpoch(Role()) = resolution;
 	if (own) {
-		set.has_unsettled_dcc = has_unsettled_dcc;
+		set.has_unsettled_dcc.store(has_unsettled_dcc, std::memory_order_relaxed);
 		if (has_unsettled_dcc) {
-			set.validated_images_epoch = textures.ImagesEpoch();
-			set.validated_gpu_gen      = buffers.GpuWriteGeneration();
-			set.validated_clear_epoch  = textures.ColorClearEpoch();
-			set.validated_cpu_epoch    = RegionManager::CpuDirtyEpoch();
+			set.validated_images_epoch  = textures.ImagesEpoch();
+			set.validated_gpu_gen       = buffers.GpuWriteGeneration();
+			set.validated_clear_epoch   = textures.ColorClearEpoch();
+			set.validated_cpu_epoch     = RegionManager::CpuDirtyEpoch();
+			set.validated_backing_epoch = Libs::LibKernel::Memory::BackingEpoch();
 		}
 		if (full) {
 			set.touched_tick  = textures.GcTick();
@@ -1763,11 +1766,13 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_b
 				const bool just_materialized =
 				    own && dep.materialized_draw != 0 &&
 				    (dep.materialized_draw == OwnTable().draw_seq ||
-				     (set.has_unsettled_dcc && set.validated_frame == m_context.FrameNumber() &&
+				     (set.has_unsettled_dcc.load(std::memory_order_relaxed) &&
+				      set.validated_frame == m_context.FrameNumber() &&
 				      set.validated_images_epoch == textures.ImagesEpoch() &&
 				      set.validated_gpu_gen == m_context.GetBufferCache().GpuWriteGeneration() &&
 				      set.validated_clear_epoch == textures.ColorClearEpoch() &&
-				      set.validated_cpu_epoch == RegionManager::CpuDirtyEpoch()));
+				      set.validated_cpu_epoch == RegionManager::CpuDirtyEpoch() &&
+				      set.validated_backing_epoch == Libs::LibKernel::Memory::BackingEpoch()));
 				if (!just_materialized) return false;
 			}
 		}
