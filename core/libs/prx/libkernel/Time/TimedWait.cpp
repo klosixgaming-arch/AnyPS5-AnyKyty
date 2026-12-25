@@ -724,17 +724,27 @@ bool DrainWaiter(Waiter* waiter) {
 bool WaitWaiter(Waiter* waiter, const std::uint64_t* deadlineNanos) {
 #ifdef __APPLE__
     if (deadlineNanos == nullptr) return dispatch_semaphore_wait(waiter->semaphore, DISPATCH_TIME_FOREVER) == 0;
-    const std::uint64_t now = NowNanos();
-    const std::uint64_t remaining = *deadlineNanos > now ? *deadlineNanos - now : 0;
-    const dispatch_time_t deadline = remaining >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, static_cast<std::int64_t>(remaining));
-    return dispatch_semaphore_wait(waiter->semaphore, deadline) == 0;
-#else
-    timespec deadline{};
-    if (deadlineNanos != nullptr) deadline = {static_cast<time_t>(*deadlineNanos / 1000000000ULL), static_cast<long>(*deadlineNanos % 1000000000ULL)};
     for (;;) {
+        const std::uint64_t remaining = WaitNanos(*deadlineNanos);
+        const dispatch_time_t deadline = remaining >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, static_cast<std::int64_t>(remaining));
+        if (dispatch_semaphore_wait(waiter->semaphore, deadline) == 0) return true;
+        if (ClockNanos() >= *deadlineNanos) return false;
+    }
+#else
+    for (;;) {
+        timespec deadline{};
+        if (deadlineNanos != nullptr) {
+            const std::uint64_t wait = WaitNanos(*deadlineNanos);
+            const std::uint64_t now = NowNanos();
+            const std::uint64_t host = wait > std::numeric_limits<std::uint64_t>::max() - now ? std::numeric_limits<std::uint64_t>::max() : now + wait;
+            deadline = {static_cast<time_t>(host / 1000000000ULL), static_cast<long>(host % 1000000000ULL)};
+        }
         const int result = deadlineNanos == nullptr ? sem_wait(&waiter->semaphore) : sem_clockwait(&waiter->semaphore, CLOCK_MONOTONIC, &deadline);
         if (result == 0) return true;
-        if (errno == ETIMEDOUT) return false;
+        if (errno == ETIMEDOUT) {
+            if (ClockNanos() >= *deadlineNanos) return false;
+            continue;
+        }
         if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "TimedWait: cannot wait for a wait semaphore");
     }
 #endif
@@ -1115,7 +1125,20 @@ bool GuestClockPaused() {
     return source != nullptr && source->paused();
 }
 
+namespace {
+constinit thread_local int hostClockDepth = 0;
+}
+
+HostClockScope::HostClockScope() {
+    ++hostClockDepth;
+}
+
+HostClockScope::~HostClockScope() {
+    --hostClockDepth;
+}
+
 bool FollowsGuestClock() {
+    if (hostClockDepth > 0) return false;
     const GuestClockSource* source = GuestSource().load(std::memory_order_acquire);
     if (source == nullptr) return false;
     auto& local = WaitState();

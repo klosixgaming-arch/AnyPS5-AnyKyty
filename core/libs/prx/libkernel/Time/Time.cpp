@@ -435,12 +435,7 @@ static std::uint64_t APS5_VABI LibcMonotonicNanos() {
 }
 
 static void APS5_VABI LibcGuestSleep(std::uint64_t nanos) {
-    const bool guest = TimedWait::FollowsGuestClock();
-    const std::uint64_t start = guest ? TimedWait::ClockNanos() : 0;
-    TimedWait::SleepNanos(nanos);
-    if (!guest) return;
-    const std::uint64_t deadline = nanos > std::numeric_limits<std::uint64_t>::max() - start ? std::numeric_limits<std::uint64_t>::max() : start + nanos;
-    for (std::uint64_t wait = TimedWait::WaitNanos(deadline); wait != 0; wait = TimedWait::WaitNanos(deadline)) TimedWait::SleepNanos(wait);
+    SleepGuestNanos(nanos, false, [](std::uint64_t remaining) { TimedWait::SleepNanos(remaining); });
 }
 
 static const bool g_clockSourceInstalled = [] {
@@ -812,11 +807,12 @@ static void CancellableRealSleep(std::uint64_t nanos, std::uint64_t requestedNan
     if (requestedNanos <= SleepWake::MAX_WAKEABLE_NANOS) {
         SleepWake::Sleep(nanos, requestedNanos);
     } else {
-        const auto waitDeadline = SleepDeadline(TimedWait::ClockNanos(), nanos);
+        const TimedWait::HostClockScope hostClock;
+        const auto waitDeadline = SleepDeadline(TimedWait::NowNanos(), nanos);
         std::mutex mutex;
         TimedWait::Condition condition;
         std::unique_lock lock(mutex);
-        while (!ThreadCancel::Requested() && TimedWait::ClockNanos() < waitDeadline) {
+        while (!ThreadCancel::Requested() && TimedWait::NowNanos() < waitDeadline) {
             ThreadCancel::Wait(condition, lock, waitDeadline);
         }
     }

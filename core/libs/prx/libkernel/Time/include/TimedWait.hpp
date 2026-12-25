@@ -31,6 +31,14 @@ void SetGuestClockSource(const GuestClockSource* source);
 void FollowGuestClock();
 bool GuestClockPaused();
 bool FollowsGuestClock();
+
+class HostClockScope {
+public:
+    HostClockScope();
+    ~HostClockScope();
+    HostClockScope(const HostClockScope&) = delete;
+    HostClockScope& operator=(const HostClockScope&) = delete;
+};
 std::uint64_t NowNanos();
 std::uint64_t GuestNanos();
 std::uint64_t ClockNanos();

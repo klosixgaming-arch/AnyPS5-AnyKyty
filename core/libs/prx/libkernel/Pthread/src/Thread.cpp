@@ -1715,9 +1715,12 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
                 }
                 const auto seconds = static_cast<std::uint64_t>(abstime->tv_sec) - static_cast<std::uint64_t>(now.tv_sec);
                 const auto nanos = seconds > 1 ? std::int64_t{1000000000} : static_cast<std::int64_t>(seconds) * 1000000000 + abstime->tv_nsec - now.tv_nsec;
+                const TimedWait::HostClockScope hostClock;
                 deadline = TimedWait::DeadlineNanos(static_cast<std::uint64_t>((nanos + 999) / 1000));
+                ThreadCancel::Wait(thread->_join_cv, lock, deadline);
+            } else {
+                ThreadCancel::Wait(thread->_join_cv, lock, deadline);
             }
-            ThreadCancel::Wait(thread->_join_cv, lock, deadline);
             if (ThreadCancel::Requested()) {
                 thread->_joining = false;
                 lock.unlock();
