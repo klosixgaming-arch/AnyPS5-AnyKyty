@@ -466,6 +466,7 @@ public:
 		for (auto& consumer: m_cpu_written) {
 			consumer.SetAtomic(written);
 		}
+		MarkAllCpuWritten();
 		for (const auto [begin, finish]: written) {
 			AdvancePageCpuDirtyEpoch(begin, finish);
 		}
@@ -503,6 +504,7 @@ public:
 			for (auto& written: m_cpu_written) {
 				written.SetRangeAtomic(start, end);
 			}
+			MarkAllCpuWritten();
 			AdvancePageCpuDirtyEpoch(start, end);
 			m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 			s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -551,6 +553,7 @@ public:
 		for (auto& written: m_cpu_written) {
 			written.SetRangeAtomic(c_start, c_end);
 		}
+		MarkAllCpuWritten();
 		AdvancePageCpuDirtyEpoch(c_start, c_end);
 		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -753,7 +756,12 @@ public:
 	template <typename Func>
 	void ConsumeCpuWritten(CpuWriteConsumer consumer, uint64_t offset, uint64_t size, Func&& func) KYTY_REQUIRES(lock) {
 		const auto [start, end] = GetPageRange(offset, size);
-		RegionBits mask = m_cpu_written[static_cast<size_t>(consumer)].TakeRange(start, end);
+		const auto idx          = static_cast<size_t>(consumer);
+		const auto epoch_before = m_cpu_written_epoch.load(std::memory_order_acquire);
+		RegionBits mask         = m_cpu_written[idx].TakeRange(start, end);
+		if (m_cpu_written[idx].None()) {
+			m_cpu_written_consumed[idx].store(epoch_before, std::memory_order_release);
+		}
 		mask |= RegionBits(m_cpu_dirty, start, end);
 		for (const auto [first, last]: mask) {
 			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
@@ -807,6 +815,13 @@ public:
 
 	[[nodiscard]] bool HasCpuDirty() const {
 		return m_has_cpu_dirty.load(std::memory_order_acquire);
+	}
+
+	[[nodiscard]] bool HasCpuWrittenOrDirty(CpuWriteConsumer consumer) const noexcept {
+		const auto idx = static_cast<size_t>(consumer);
+		return m_has_cpu_dirty.load(std::memory_order_acquire) ||
+		       m_cpu_written_consumed[idx].load(std::memory_order_acquire) !=
+		           m_cpu_written_epoch.load(std::memory_order_acquire);
 	}
 
 	[[nodiscard]] bool HasGpuDirty() const {
@@ -939,6 +954,10 @@ private:
 		}
 	}
 
+	void MarkAllCpuWritten() noexcept {
+		m_cpu_written_epoch.fetch_add(1, std::memory_order_acq_rel);
+	}
+
 	[[nodiscard]] static std::pair<size_t, size_t> GetPageRange(uint64_t offset, uint64_t size) {
 		return {static_cast<size_t>(offset / TRACKER_PAGE_SIZE),
 		        static_cast<size_t>((offset + size + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE)};
@@ -949,7 +968,9 @@ private:
 	RegionBits   m_cpu_dirty KYTY_GUARDED_BY(lock);
 	std::array<RegionBits, CPU_WRITE_CONSUMERS> m_cpu_written KYTY_GUARDED_BY(lock);
 	RegionBits   m_gpu_dirty KYTY_GUARDED_BY(lock);
-	std::atomic_bool      m_has_cpu_dirty {true};
+	std::atomic_bool                                       m_has_cpu_dirty {true};
+	std::atomic<uint64_t>                                  m_cpu_written_epoch {1};
+	std::array<std::atomic<uint64_t>, CPU_WRITE_CONSUMERS> m_cpu_written_consumed {};
 	std::atomic_bool      m_has_gpu_dirty {false};
 	std::atomic<uint64_t> m_cpu_dirty_epoch {1};
 	std::atomic<uint64_t> m_gpu_clean_epoch {1};

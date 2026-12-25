@@ -421,6 +421,7 @@ ImageHeap::ImageHeap(RenderContext& context): m_context(context), m_check(SlotCh
 	m_writes.push_back({0u, {nullptr, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal}});
 	WriteDescriptors();
 	m_epoch = std::chrono::steady_clock::now();
+	m_heap_profile_cache.fill(UINT32_MAX);
 	m_read_stamps.Resize(m_capacity);
 	m_reads = std::make_unique<Buffer>(graphics, context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0,
 	                                   vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc |
@@ -458,6 +459,7 @@ ImageHeap::~ImageHeap() {
 
 void ImageHeap::BeginDraw() {
 	++m_draw;
+	m_draw_stamp_valid = false;
 	if (!m_repends.empty()) FlushRepends();
 	m_have_fallback = false;
 	m_active.clear();
@@ -506,8 +508,9 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		WatchTables();
 	}
 	(*memory)->draw    = m_draw;
-	const auto profile = Profile(request.table ? TableProfile(*request.root) : IR::ImageHeapResource(*request.root, 0u),
-	                             request.table, request.bounded, !request.table && !request.fixed_kinds.empty());
+	const auto profile = request.table
+	                         ? Profile(TableProfile(*request.root), true, request.bounded, false)
+	                         : HeapProfile(*request.root, request.bounded, !request.fixed_kinds.empty());
 	const auto bytes   = (*memory)->size;
 	const auto probes  = Probes(size, request.first, request.step);
 	const auto limit   = request.count < probes ? request.count : UINT64_MAX;
@@ -644,8 +647,31 @@ uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table, bool boun
 	return profile;
 }
 
+uint32_t ImageHeap::HeapProfile(const IR::ImageResource& root, bool bounded, bool fixed) {
+	const auto dim = static_cast<uint32_t>(root.dimension);
+	if (dim >= 16u) {
+		return Profile(IR::ImageHeapResource(root, 0u), false, bounded, fixed);
+	}
+	const uint32_t cache_key = dim | (uint32_t {root.unfiltered_access_only} << 4u) |
+	                           (uint32_t {root.depth_compare} << 5u) | (uint32_t {root.skip_degamma} << 6u) |
+	                           (uint32_t {root.r128} << 7u) | (uint32_t {bounded} << 8u) | (uint32_t {fixed} << 9u);
+	if (m_heap_profile_cache[cache_key] != UINT32_MAX) {
+		return m_heap_profile_cache[cache_key];
+	}
+	const auto id                   = Profile(IR::ImageHeapResource(root, 0u), false, bounded, fixed);
+	m_heap_profile_cache[cache_key] = id;
+	return id;
+}
+
 ImageHeap::Shape& ImageHeap::FindShape(uint64_t step, uint64_t first, uint32_t profile, std::span<const uint32_t> fixed) {
-	auto& shape = m_shapes[{.step = step, .first = first, .profile = profile, .fixed = {fixed.begin(), fixed.end()}}];
+	ShapeKey key {.step = step, .first = first, .profile = profile};
+	if (fixed.size() <= ShapeKey::InlineFixed) {
+		key.inline_count = static_cast<uint32_t>(fixed.size());
+		std::copy_n(fixed.data(), fixed.size(), key.inline_fixed.data());
+	} else {
+		key.extra_fixed.assign(fixed.begin(), fixed.end());
+	}
+	auto& shape = m_shapes[key];
 	if (shape == nullptr) {
 		shape = std::make_unique<Shape>(Shape {.step    = step,
 		                                       .first   = first,
@@ -888,8 +914,8 @@ void ImageHeap::AdmitLate(const Slots::Miss& miss) {
 	}
 }
 
-uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key) {
-	const auto index = Entry(key, kind, false, 0u, m_table_profiles[shape.profile]);
+uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key, bool unpark, bool* unparked) {
+	const auto index = Entry(key, kind, false, 0u, m_table_profiles[shape.profile], unpark, unparked);
 	if (index == 0u) return 0u;
 	uint32_t   arm   = 0;
 	(void)Arm(shape, kind, key.value, UINT32_MAX, arm);
@@ -897,7 +923,8 @@ uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key) {
 	return arm << IR::ImageHeapKindShift | index;
 }
 
-uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative) {
+uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative,
+                          bool unpark, bool* unparked) {
 	auto [found, inserted] = m_index.try_emplace(key, 0u);
 	if (inserted) {
 		const auto index = Allocate(reserve);
@@ -916,6 +943,14 @@ uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t re
 		m_pending.push_back(index);
 	} else {
 		auto& element = m_elements[found->second];
+		if (unpark && element.parked) {
+			const uint32_t stale = found->second;
+			element.parked       = false;
+			++m_read_stats.unparked;
+			Mark(stale, State::Stale);
+			if (unparked != nullptr) *unparked = true;
+			return Entry(key, kind, table, reserve, speculative, false, nullptr);
+		}
 		if (element.speculative && !speculative) {
 			element.speculative = false;
 			if (!element.image && !element.parked &&
@@ -1111,8 +1146,9 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 			return Declined(Decline::ListTable, table->offset, count);
 		}
 	}
-	const auto profile = Profile(table != nullptr ? TableProfile(*list.root) : IR::ImageHeapResource(*list.root, 0u),
-	                             table != nullptr, false, table == nullptr && !list.fixed_kinds.empty());
+	const auto profile = table != nullptr
+	                         ? Profile(TableProfile(*list.root), true, false, false)
+	                         : HeapProfile(*list.root, false, !list.fixed_kinds.empty());
 	auto&      shape   = ListShape(profile, table != nullptr ? std::span<const uint32_t> {} : list.fixed_kinds);
 	if (shape.fixed && !std::ranges::equal(shape.kind_keys, list.fixed_kinds)) {
 		return Declined(Decline::ListShape, profile, list.fixed_kinds.size(), shape.kind_keys.size());
@@ -1124,9 +1160,16 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		return Declined(Decline::ListVictims, 0u, slots);
 	}
 	m_scratch.assign(slots, 0u);
-	bool       complete = true;
-	const auto touched  = shape.fixed ? ReadStamp(std::chrono::steady_clock::now()) : 0u;
-	bool       unparked = false;
+	bool     complete = true;
+	uint32_t touched  = 0u;
+	if (shape.fixed) {
+		if (!m_draw_stamp_valid) {
+			m_draw_stamp       = ReadStamp(std::chrono::steady_clock::now());
+			m_draw_stamp_valid = true;
+		}
+		touched = m_draw_stamp;
+	}
+	bool unparked = false;
 	for (size_t index = 0; index < count; ++index) {
 		auto       value = table != nullptr ? table->slots[table->mapping[index + 1u]] : list.values[index];
 		const auto kind  = table != nullptr ? IR::ImageTableHeapKind(m_profiles[profile], value)
@@ -1134,15 +1177,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		                                    : IR::ImageHeapKind(m_profiles[profile], value);
 		if (kind == 0u || (shape.fixed && std::ranges::find(shape.kind_keys, kind) == shape.kind_keys.end())) continue;
 		const Key element_key {.value = value, .profile = KeyProfileFor(profile, value.dwords)};
-		if (shape.fixed) {
-			if (const auto found = m_index.find(element_key); found != m_index.end() && m_elements[found->second].parked) {
-				m_elements[found->second].parked = false;
-				++m_read_stats.unparked;
-				Mark(found->second, State::Stale);
-				unparked = true;
-			}
-		}
-		const auto element = InternList(shape, kind, element_key);
+		const auto element = InternList(shape, kind, element_key, shape.fixed, &unparked);
 		if ((table != nullptr || shape.fixed) && element == 0u) {
 			complete = false;
 			break;
@@ -1154,17 +1189,19 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		m_scratch[first + index * step] = element;
 	}
 	auto& scheduler = m_context.GetCommandScheduler();
-	for (const auto& victim_key: victims) {
-		const auto found = m_lists.find(victim_key);
-		auto& victim = found->second;
-		if (victim.shape != nullptr && m_table_profiles[victim.shape->profile]) {
-			m_table_list_slots -= victim.slots.capacity();
+	if (!victims.empty()) {
+		for (const auto& victim_key: victims) {
+			const auto found = m_lists.find(victim_key);
+			auto& victim = found->second;
+			if (victim.shape != nullptr && m_table_profiles[victim.shape->profile]) {
+				m_table_list_slots -= victim.slots.capacity();
+			}
+			for (size_t slot = 0; slot < victim.slots.size(); ++slot) Assign(victim, slot, 0u);
+			if (victim.buffer != nullptr && scheduler.Active()) {
+				scheduler.DeferOperation([buffer = std::move(victim.buffer)] {});
+			}
+			m_lists.erase(found);
 		}
-		for (size_t slot = 0; slot < victim.slots.size(); ++slot) Assign(victim, slot, 0u);
-		if (victim.buffer != nullptr && scheduler.Active()) {
-			scheduler.DeferOperation([buffer = std::move(victim.buffer)] {});
-		}
-		m_lists.erase(found);
 	}
 	if (!complete) {
 		for (const auto pending: m_scratch) Release(pending);
@@ -1795,7 +1832,10 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	memory.gpu_bytes.Clear();
 	++memory.gpu_bytes_version;
 	memory.words.assign(size / 4u, 0u);
-	memory.fallback_draw = 0;
+	memory.fallback_draw   = 0;
+	memory.owned_cached    = false;
+	memory.owned_reg_epoch = 0;
+	memory.owned_frame     = 0;
 	auto& scheduler = m_context.GetCommandScheduler();
 	for (auto& view: memory.views) {
 		view->count = std::min(view->limit, Probes(size, view->shape.first, view->shape.step));
@@ -2086,9 +2126,19 @@ void ImageHeap::FlushRepends() {
 
 void ImageHeap::SyncMemory(Memory& memory) {
 	if (memory.prepared == m_draw) return;
-	memory.prepared = m_draw;
-	auto&      cache = m_context.GetBufferCache();
-	const bool owned = cache.RequestHeapTable(memory.base, memory.size);
+	memory.prepared        = m_draw;
+	auto&       cache      = m_context.GetBufferCache();
+	const auto* mirror     = cache.GetGuestMirror();
+	const auto  reg_epoch  = cache.RegistrationEpoch();
+	bool        owned      = memory.owned_cached && memory.owned_frame == m_frame &&
+	                         memory.owned_reg_epoch == reg_epoch && mirror != nullptr &&
+	                         !mirror->HasSpoiled() && mirror->Starved() == 0;
+	if (!owned) {
+		owned                  = cache.RequestHeapTable(memory.base, memory.size);
+		memory.owned_cached    = owned;
+		memory.owned_reg_epoch = cache.RegistrationEpoch();
+		memory.owned_frame     = m_frame;
+	}
 	m_context.CollectHotPageWrites(memory.base, memory.size);
 	m_unread.Clear();
 	cache.ConsumeCpuWrites(CpuWriteConsumer::ImageHeapTables, memory.base, memory.size,
@@ -5055,6 +5105,9 @@ void ImageHeap::TakeGpuWrites() {
 }
 
 void ImageHeap::Drop(Memory& memory) {
+	memory.owned_cached    = false;
+	memory.owned_reg_epoch = 0;
+	memory.owned_frame     = 0;
 	auto& scheduler = m_context.GetCommandScheduler();
 	for (auto& view: memory.views) {
 		std::erase(m_active, view.get());

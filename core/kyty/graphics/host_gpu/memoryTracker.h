@@ -469,6 +469,7 @@ public:
 		TrackerTrace::Call trace(TrackerTrace::Op::ConsumeCpuWrites, static_cast<uint32_t>(consumer), vaddr, size);
 		std::vector<std::pair<uint64_t, uint64_t>> runs;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			if (!manager->HasCpuWrittenOrDirty(consumer)) return;
 			Common::ScopedLock lock(manager->lock);
 			manager->ConsumeCpuWritten(consumer, offset, bytes,
 			                           [&](uint64_t address, uint64_t length) {
@@ -480,6 +481,7 @@ public:
 				                           }
 			                           });
 		});
+		if (runs.empty()) return;
 		const auto end = vaddr + size;
 		for (const auto& [address, length]: runs) {
 			const auto begin  = std::max(address, vaddr);
