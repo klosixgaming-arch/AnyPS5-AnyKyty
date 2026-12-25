@@ -374,12 +374,13 @@ constexpr OpcodeMap VOP3P_OPCODE_LIST[] = {
 constexpr auto VOP3P_OPS = Detail::MakeOpcodeTable<0x80>(VOP3P_OPCODE_LIST);
 
 bool IsVop2LiteralMadOpcode(uint32_t opcode) {
-	return opcode == 0x20u || opcode == 0x21u || opcode == 0x2cu || opcode == 0x2du;
+	return opcode == 0x20u || opcode == 0x21u || opcode == 0x2cu || opcode == 0x2du ||
+	       opcode == 0x37u || opcode == 0x38u;
 }
 
 bool IsUnsupportedVop3EncodedVop2Alias(uint32_t opcode) {
 	return IsVop2LiteralMadOpcode(opcode) || opcode == 0x02u || opcode == 0x39u ||
-	       opcode == 0x3au;
+	       opcode == 0x3au || opcode == 0x3cu;
 }
 
 bool IsVop3EncodedVopc(uint32_t opcode) {

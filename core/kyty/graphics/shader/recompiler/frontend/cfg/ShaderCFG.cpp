@@ -248,10 +248,9 @@ bool ResolveJumpTableEntryCount(const Decoder::Program& program, uint32_t before
 			return false;
 		}
 
-		const Decoder::Operand* shift_amount_operand = nullptr;
-		uint32_t                shift_amount         = 0;
-		if (!OtherScalarSource(shift, byte_offset_code, &shift_amount_operand) ||
-		    !IsImmediate(*shift_amount_operand, shift_amount) || shift_amount != stride_shift) {
+		uint32_t shift_amount = 0;
+		if (!IsScalarCode(shift.src0, byte_offset_code) ||
+		    !IsImmediate(shift.src1, shift_amount) || shift_amount != stride_shift) {
 			return false;
 		}
 
@@ -499,9 +498,10 @@ bool ResolveSetpcTarget(const Decoder::Program& program, uint32_t setpc_index, u
 			uint32_t imm  = 0;
 			bool     adds = arith.opcode == Opcode::S_ADD_U32 || arith.opcode == Opcode::S_ADD_I32;
 			bool     subs = arith.opcode == Opcode::S_SUB_U32 || arith.opcode == Opcode::S_SUB_I32;
-			if ((adds || subs) &&
-			    (IsScalarCode(arith.src0, pc_code) || IsScalarCode(arith.src1, pc_code)) &&
-			    (IsImmediate(arith.src0, imm) || IsImmediate(arith.src1, imm))) {
+			if ((adds &&
+			     ((IsScalarCode(arith.src0, pc_code) && IsImmediate(arith.src1, imm)) ||
+			      (IsScalarCode(arith.src1, pc_code) && IsImmediate(arith.src0, imm)))) ||
+			    (subs && IsScalarCode(arith.src0, pc_code) && IsImmediate(arith.src1, imm))) {
 				const auto base = InstructionEndPc(getpc);
 				target          = (adds ? base + imm : base - imm) & ~3u;
 				return true;

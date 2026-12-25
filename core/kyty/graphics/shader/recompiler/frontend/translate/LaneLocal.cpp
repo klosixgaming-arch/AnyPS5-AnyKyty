@@ -533,6 +533,7 @@ private:
 			case Family::SOPC: {
 				bool mask = false;
 				for (uint32_t s = 0; s < std::max(inst.src_count, 2u); ++s) ReadScalar(inst, *Source(inst, s), before, mask);
+				if (PartialWrite(inst.opcode)) ReadScalar(inst, inst.dst, before, mask);
 				if (ReadsScc(inst.opcode)) mask = mask || before.scc_mask;
 				const bool result_mask = mask && MaskOperation(inst.opcode);
 				if (SaveExec(inst.opcode)) {
@@ -578,7 +579,12 @@ private:
 					const bool uniform = LaneSelectSource(inst) < 0 && inst.opcode != Opcode::V_PERMLANE16_B32 &&
 					                     inst.opcode != Opcode::V_PERMLANEX16_B32 && UniformSources(inst, before);
 					const auto     name    = magic_enum::enum_name(inst.opcode);
-					const bool     partial = inst.dst.sdwa_sel != 6u ||
+					const bool     accumulator = inst.opcode == Opcode::V_FMAC_F32 ||
+					                         inst.opcode == Opcode::V_FMAC_F16 ||
+					                         inst.opcode == Opcode::V_MAC_F32 ||
+					                         inst.opcode == Opcode::V_PK_FMAC_F16 ||
+					                         inst.opcode == Opcode::V_DOT2C_F32_F16;
+					const bool     partial = inst.dst.sdwa_sel != 6u || accumulator ||
 					                     (name.find("16") != std::string_view::npos && !name.starts_with("V_PK_"));
 					const uint32_t count   = OperandDwords(inst);
 					for (uint32_t k = 0; k < count && inst.dst.reg + k < 256; ++k)
@@ -662,6 +668,7 @@ private:
 			case Family::SOPC: {
 				bool mask = false;
 				for (uint32_t s = 0; s < std::max(inst.src_count, 2u); ++s) mask = mask || is_mask(*Source(inst, s));
+				if (PartialWrite(inst.opcode)) mask = mask || is_mask(inst.dst);
 				if (mask && !MaskOperation(inst.opcode)) return "a lane mask used as a scalar value";
 				const int dst = ScalarIndex(inst.dst);
 				if (dst == ExecLo || dst == ExecHi || SaveExec(inst.opcode)) {
