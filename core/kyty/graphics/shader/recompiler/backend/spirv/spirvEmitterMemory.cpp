@@ -12,15 +12,28 @@
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
 
-void EmitLdsLaneSync(EmitterState& state, const IR::MemoryInfo& mem) {
+void EmitLdsLaneSync(EmitterState& state, const IR::MemoryInfo& mem, bool is_write) {
+	if (mem.kind == IR::ResourceKind::FlatLocal) {
+		if (is_write) {
+			state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+		} else if (state.lds_sync_state == EmitterState::LdsSyncState::Clean) {
+			state.lds_sync_state = EmitterState::LdsSyncState::Read;
+		}
+		return;
+	}
 	if (!state.profile.lds_lane_sync || state.program.stage != ShaderType::Compute || mem.kind != IR::ResourceKind::Lds ||
 	    state.lane_count != 2 ||
 	    state.lds_storage_class != spv::StorageClassWorkgroup || state.program.info.bvh_stack) {
 		return;
 	}
-	state.builder.AddFunction(
-	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup), ConstantU32(state, spv::ScopeWorkgroup),
-	    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask));
+	const bool need_sync = is_write ? state.lds_sync_state != EmitterState::LdsSyncState::Clean
+	                                : state.lds_sync_state == EmitterState::LdsSyncState::Dirty;
+	if (need_sync) {
+		state.builder.AddFunction(
+		    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup), ConstantU32(state, spv::ScopeWorkgroup),
+		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask));
+	}
+	state.lds_sync_state = is_write ? EmitterState::LdsSyncState::Dirty : EmitterState::LdsSyncState::Read;
 }
 
 uint32_t AndCondition(EmitterState& state, uint32_t lhs, uint32_t rhs) {
@@ -690,8 +703,11 @@ uint32_t ByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Memo
 			prefix = ctx.state.program.table_mode ? ConstantU32(ctx.state, 0)
 			                                      : ctx.state.memory_byte_offsets[resource];
 		}
-		const auto address = Binary(ctx.state, spv::OpIAdd, TypeU32(ctx.state),
-		                            BufferByteAddress(ctx, inst, mem, args), prefix);
+		const auto base = BufferByteAddress(ctx, inst, mem, args);
+		if (prefix == ConstantU32(ctx.state, 0)) {
+			return base;
+		}
+		const auto address = Binary(ctx.state, spv::OpIAdd, TypeU32(ctx.state), base, prefix);
 		return Select(ctx.state, TypeU32(ctx.state),
 		              Binary(ctx.state, spv::OpUGreaterThanEqual, TypeBool(ctx.state), address, prefix),
 		              address, ConstantU32(ctx.state, UINT32_MAX));
@@ -977,8 +993,23 @@ uint32_t StorageBufferElementInBounds(EmitterState& state, const IR::MemoryInfo&
 	return EmitStorageElementInBounds(state, resource, index);
 }
 
+static bool CanSpeculateRead(const EmitterState& state, const MemoryResourceAccess& resource) {
+	const bool coherent = (resource.memory_access & spv::MemoryAccessVolatileMask) != 0;
+	if (coherent || resource.non_uniform || resource.object_pointer == 0u) {
+		return false;
+	}
+	if (resource.physical) {
+		return resource.speculative_read && resource.element_bits <= 32u &&
+		       (resource.kind == IR::ResourceKind::Buffer || resource.kind == IR::ResourceKind::ScalarBuffer);
+	}
+	return resource.kind == IR::ResourceKind::Lds && state.lds_storage_class == spv::StorageClassWorkgroup;
+}
+
 static GuardStrategy LoadGuardStrategy(const EmitterState& state,
                                        const MemoryResourceAccess& resource) {
+	if (CanSpeculateRead(state, resource)) {
+		return GuardStrategy::Select;
+	}
 	const bool robust_kind =
 	    resource.kind == IR::ResourceKind::Buffer || resource.kind == IR::ResourceKind::ScalarBuffer;
 	const bool coherent = (resource.memory_access & spv::MemoryAccessVolatileMask) != 0;
@@ -1015,15 +1046,15 @@ uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 	const auto in_bounds = BufferIndexInBounds(ctx, inst, mem, resource,
 	                                           StorageBufferElementInBounds(ctx.state, mem, resource, index),
 	                                           {.bytes = 4u}, args);
-	if (ctx.state.profile.select_guarded_loads) {
-		const auto strategy = LoadGuardStrategy(ctx.state, resource);
-		const auto safe     = SpeculativeElementIndex(ctx.state, strategy, in_bounds, index);
+	const auto strategy = LoadGuardStrategy(ctx.state, resource);
+	if (strategy == GuardStrategy::Select) {
+		const auto safe = SpeculativeElementIndex(ctx.state, strategy, in_bounds, index);
 		return EmitGuardedValue(ctx.state, strategy, in_bounds, ValueShape {TypeU32(ctx.state), 1u},
 		                        ConstantU32(ctx.state, 0),
 		                        [&]() { return LoadWordInBounds(ctx, resource, safe); });
 	}
-	if (ctx.state.profile.robust_buffer_access && mem.kind == IR::ResourceKind::Buffer &&
-	    !resource.physical && !resource.non_uniform && !mem.coherent) {
+	if (!ctx.state.profile.select_guarded_loads && ctx.state.profile.robust_buffer_access &&
+	    mem.kind == IR::ResourceKind::Buffer && !resource.physical && !resource.non_uniform && !mem.coherent) {
 		return Select(ctx.state, TypeU32(ctx.state), in_bounds, LoadWordInBounds(ctx, resource, index),
 		              ConstantU32(ctx.state, 0));
 	}
@@ -3193,16 +3224,19 @@ uint32_t LoadWideShared(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t co
 		    const auto              resource = PrepareMemoryResourceAccess(state, mem);
 		    const auto              base     = ByteAddress(ctx, inst, mem);
 		    std::array<uint32_t, 4> values {};
+		    const auto strategy = LoadGuardStrategy(state, resource);
 		    for (uint32_t component = 0; component < components; component++) {
 			    const auto address   = component == 0u
 			                               ? base
 			                               : Binary(state, spv::OpIAdd, TypeU32(state), base,
 			                                        ConstantU32(state, component * 4u));
-			    const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+			    const auto index     = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
 			                                  address, ConstantU32(state, 2));
-			    values[component]    = EmitValueOrZeroIfCondition(
-			        state, EmitMemoryElementInBounds(state, resource, index),
-			        [&]() { return LoadWordInBounds(ctx, resource, index); });
+			    const auto in_bounds = EmitMemoryElementInBounds(state, resource, index);
+			    const auto safe      = SpeculativeElementIndex(state, strategy, in_bounds, index);
+			    values[component]    = EmitGuardedValue(
+			        state, strategy, in_bounds, ValueShape {TypeU32(state), 1u}, ConstantU32(state, 0),
+			        [&]() { return LoadWordInBounds(ctx, resource, safe); });
 		    }
 		    return ConstructU32Composite(state, components, values);
 	    });
@@ -4839,6 +4873,9 @@ uint32_t EmitPrivateAtomic32Value(ValueEmitContext& ctx, const IR::Inst& inst, u
 
 uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& mem = ctx.Memory(inst);
+	if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::FlatLocal) {
+		ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+	}
 	if (mem.kind == IR::ResourceKind::IndirectBuffer) return AtomicIndirectBuffer(ctx, inst);
 	const UnorderedUpdateScope unordered(ctx.state, UnorderedSharedUpdate(inst));
 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
@@ -4886,6 +4923,7 @@ uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
+	state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
 	const auto& mem = ctx.Memory(inst);
 	EnsureLdsStorage(state);
 	const auto address = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
@@ -4976,7 +5014,8 @@ uint32_t EmitBufferFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 void EmitSharedFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto& mem       = ctx.Memory(inst);
+	ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+	const auto& mem          = ctx.Memory(inst);
 	const bool  max_value = inst.GetOpcode() == IR::ValueOpcode::SharedAtomicFMax32;
 	const UnorderedUpdateScope unordered(
 	    ctx.state, inst.HasUses() ? std::nullopt
@@ -5109,9 +5148,11 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	const auto storage_load = [&]() {
 		const auto access  = PrepareMemoryResourceAccess(state, mem);
-		auto       element = Binary(state, spv::OpIAdd, TypeU32(state), index,
-		                            Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.byte_offset,
-		                                   ConstantU32(state, 2)));
+		auto       element = access.byte_offset == ConstantU32(state, 0)
+		                         ? index
+		                         : Binary(state, spv::OpIAdd, TypeU32(state), index,
+		                                  Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.byte_offset,
+		                                         ConstantU32(state, 2)));
 		constexpr uint32_t last_element = UINT32_MAX >> 2u;
 		if (state.profile.robust_buffer_access &&
 		    (!offset.IsImmediate() || static_index > last_element - 63u)) {
@@ -5191,7 +5232,7 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  op  = inst.GetOpcode();
 	const auto& mem = ctx.Memory(inst);
 	if (op == IR::ValueOpcode::LoadAddressU32 && mem.planning_only) return;
-	EmitLdsLaneSync(ctx.state, mem);
+	EmitLdsLaneSync(ctx.state, mem, false);
 	const auto buffer_components = IR::BufferComponentCount(op);
 	const auto shared_components = IR::SharedComponentCount(op);
 	const auto address_info      = IR::AddressOpcodeInfoOf(op);
@@ -5237,7 +5278,7 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  buffer_components = IR::BufferComponentCount(op);
 	const auto  shared_components = IR::SharedComponentCount(op);
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();
-	EmitLdsLaneSync(ctx.state, mem);
+	EmitLdsLaneSync(ctx.state, mem, true);
 	if (mem.kind == IR::ResourceKind::FlatLocal)
 		StoreLocalFlat(ctx, inst);
 	else if (mem.kind == IR::ResourceKind::IndirectBuffer && mem.formatted)
@@ -5261,12 +5302,14 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitSharedIncDec(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto replacement =
+	ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+	const auto replacement   =
 	    inst.GetOpcode() == IR::ValueOpcode::SharedAtomicInc32 ? AtomicIncrement : AtomicDecrement;
 	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst), replacement);
 }
 
 void EmitSharedAtomicMaskedOr32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
 	const auto keep = Unary(ctx.state, spv::OpNot, TypeU32(ctx.state), ctx.Arg(inst, 1));
 	EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
 	                 [keep](EmitterState& state, uint32_t old, uint32_t value) {

@@ -91,16 +91,23 @@ public:
 
 	template <typename... Args>
 	void AddFunction(spv::Op opcode, const Args&... operands) {
+		if (opcode == spv::OpLabel || opcode == spv::OpFunction || opcode == spv::OpFunctionEnd) {
+			++m_label_epoch;
+		}
 		AppendInstruction(m_functions, opcode, operands...);
 	}
 
 	void        AddFunction(std::span<const uint32_t> words);
+	[[nodiscard]] uint64_t LabelEpoch() const { return m_label_epoch; }
+	[[nodiscard]] bool     InPrologue() const { return m_prologue_depth != 0u; }
 	void BeginFunctionPrologue() { m_prologues.emplace_back(m_functions.size(), std::vector<uint32_t>{}); }
 
 	template <typename Fn>
 	auto InFunctionPrologue(Fn emit) {
 		const auto start = m_functions.size();
+		++m_prologue_depth;
 		auto result = emit();
+		--m_prologue_depth;
 		auto& words = m_prologues.back().second;
 		words.insert(words.end(), m_functions.begin() + start, m_functions.end());
 		m_functions.resize(start);
@@ -248,6 +255,8 @@ private:
 	std::vector<uint32_t>                     m_decl_pool;
 	size_t                                    m_decl_count = 0;
 	std::vector<uint32_t>                     m_key;
+	uint64_t                                  m_label_epoch             = 1;
+	uint32_t                                  m_prologue_depth          = 0;
 	size_t                                    m_unpatched_phi_incomings = 0;
 	bool                                      m_emit_names              = false;
 };

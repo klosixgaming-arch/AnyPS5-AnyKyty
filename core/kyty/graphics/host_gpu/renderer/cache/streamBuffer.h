@@ -93,9 +93,11 @@ protected:
 	[[nodiscard]] CommandScheduler& Scheduler() const noexcept { return *m_scheduler; }
 
 private:
-	[[nodiscard]] vk::BufferMemoryBarrier Barrier(uint64_t offset, uint64_t size,
-	                                              vk::AccessFlags source,
-	                                              vk::AccessFlags destination) const;
+	[[nodiscard]] vk::BufferMemoryBarrier2 Barrier2(uint64_t offset, uint64_t size,
+	                                                vk::PipelineStageFlags2 src_stage,
+	                                                vk::AccessFlags2        src_access,
+	                                                vk::PipelineStageFlags2 dst_stage,
+	                                                vk::AccessFlags2        dst_access) const;
 
 	GraphicContext*               m_graphics    = nullptr;
 	CommandScheduler*             m_scheduler   = nullptr;

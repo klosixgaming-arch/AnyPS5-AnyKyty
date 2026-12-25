@@ -256,6 +256,19 @@ struct EmitterState {
 	uint32_t                                        u32_pair_type = 0;
 	uint32_t                                        i32_pair_type = 0;
 	uint32_t                                        function_type = 0;
+	uint32_t                                        u32_zero_id   = 0;
+	uint32_t                                        u64_zero_id   = 0;
+	uint32_t                                        bool_true_id  = 0;
+	uint32_t                                        bool_false_id = 0;
+	struct BinaryCseSlot {
+		uint64_t epoch  = 0;
+		uint32_t opcode = 0;
+		uint32_t type   = 0;
+		uint32_t lhs    = 0;
+		uint32_t rhs    = 0;
+		uint32_t result = 0;
+	};
+	std::array<BinaryCseSlot, 64>                    binary_cse {};
 	std::array<uint32_t, 3>                          bool_vector_types {};
 	std::array<uint32_t, 3>                          u32_vector_types {};
 	std::array<uint32_t, 3>                          i32_vector_types {};
@@ -433,6 +446,8 @@ struct EmitterState {
 	uint32_t                                         table_block             = 0;
 	std::vector<uint32_t>                            table_slot_values;
 	std::vector<uint32_t>                            table_bases;
+	std::vector<uint32_t>                            table_safe_bases;
+	std::vector<std::array<uint32_t, 4>>             table_pointers;
 	std::vector<uint32_t>                            table_lengths;
 	std::vector<uint32_t>                            table_strides;
 	std::vector<uint32_t>                            table_buffer_words;
@@ -443,6 +458,8 @@ struct EmitterState {
 	std::array<uint32_t, 3>                          dispatch_thread_extents {};
 	uint32_t                                         lds_variable            = 0;
 	uint32_t                                         lds_u64_variable        = 0;
+	enum class LdsSyncState : uint8_t { Clean, Read, Dirty };
+	LdsSyncState                                     lds_sync_state          = LdsSyncState::Dirty;
 	std::array<uint32_t, 2>                          scratch_variable {};
 	std::array<ImageDefinition, IR::ImageBindingCount> images {};
 	std::array<ImageDefinition, IR::ImageBindingCount> heap_images {};
@@ -579,15 +596,165 @@ inline uint32_t PackU64(EmitterState& state, uint32_t low, uint32_t high) {
 	return Unary(state, spv::OpBitcast, TypeU64(state), pair);
 }
 
+inline bool IsBinaryCsePureOp(spv::Op opcode) {
+	switch (opcode) {
+		case spv::OpIAdd:
+		case spv::OpISub:
+		case spv::OpIMul:
+		case spv::OpBitwiseAnd:
+		case spv::OpBitwiseOr:
+		case spv::OpBitwiseXor:
+		case spv::OpShiftLeftLogical:
+		case spv::OpShiftRightLogical:
+		case spv::OpShiftRightArithmetic:
+		case spv::OpLogicalAnd:
+		case spv::OpLogicalOr:
+		case spv::OpIEqual:
+		case spv::OpINotEqual:
+		case spv::OpULessThan:
+		case spv::OpULessThanEqual:
+		case spv::OpUGreaterThan:
+		case spv::OpUGreaterThanEqual:
+		case spv::OpSLessThan:
+		case spv::OpSLessThanEqual:
+		case spv::OpSGreaterThan:
+		case spv::OpSGreaterThanEqual:
+			return true;
+		default:
+			return false;
+	}
+}
+
+inline bool IsBinaryCseCommutative(spv::Op opcode) {
+	switch (opcode) {
+		case spv::OpIAdd:
+		case spv::OpIMul:
+		case spv::OpBitwiseAnd:
+		case spv::OpBitwiseOr:
+		case spv::OpBitwiseXor:
+		case spv::OpLogicalAnd:
+		case spv::OpLogicalOr:
+		case spv::OpIEqual:
+		case spv::OpINotEqual:
+			return true;
+		default:
+			return false;
+	}
+}
+
 inline uint32_t Binary(EmitterState& state, spv::Op opcode, uint32_t type, uint32_t lhs,
                        uint32_t rhs) {
+	const bool is_u32  = state.u32_type != 0u && type == state.u32_type;
+	const bool is_u64  = state.u64_type != 0u && type == state.u64_type;
+	const bool is_bool = state.bool_type != 0u && type == state.bool_type;
+	const uint32_t zero_id =
+	    is_u32 ? state.u32_zero_id : (is_u64 ? state.u64_zero_id : 0u);
+	switch (opcode) {
+		case spv::OpIAdd:
+			if (zero_id != 0u) {
+				if (lhs == zero_id) return rhs;
+				if (rhs == zero_id) return lhs;
+			}
+			break;
+		case spv::OpISub:
+			if (zero_id != 0u) {
+				if (rhs == zero_id) return lhs;
+				if (lhs == rhs) return zero_id;
+			}
+			break;
+		case spv::OpBitwiseOr:
+			if (lhs == rhs) return lhs;
+			if (zero_id != 0u) {
+				if (lhs == zero_id) return rhs;
+				if (rhs == zero_id) return lhs;
+			}
+			break;
+		case spv::OpBitwiseXor:
+			if (zero_id != 0u) {
+				if (lhs == zero_id) return rhs;
+				if (rhs == zero_id) return lhs;
+				if (lhs == rhs) return zero_id;
+			}
+			break;
+		case spv::OpBitwiseAnd:
+			if (lhs == rhs) return lhs;
+			if (zero_id != 0u && (lhs == zero_id || rhs == zero_id)) return zero_id;
+			break;
+		case spv::OpShiftLeftLogical:
+		case spv::OpShiftRightLogical:
+		case spv::OpShiftRightArithmetic:
+			if ((state.u32_zero_id != 0u && rhs == state.u32_zero_id) ||
+			    (is_u64 && state.u64_zero_id != 0u && rhs == state.u64_zero_id)) {
+				return lhs;
+			}
+			if (zero_id != 0u && lhs == zero_id) return zero_id;
+			break;
+		case spv::OpLogicalAnd:
+			if (is_bool) {
+				if (lhs == rhs) return lhs;
+				if (state.bool_true_id != 0u) {
+					if (lhs == state.bool_true_id) return rhs;
+					if (rhs == state.bool_true_id) return lhs;
+				}
+				if (state.bool_false_id != 0u &&
+				    (lhs == state.bool_false_id || rhs == state.bool_false_id)) {
+					return state.bool_false_id;
+				}
+			}
+			break;
+		case spv::OpLogicalOr:
+			if (is_bool) {
+				if (lhs == rhs) return lhs;
+				if (state.bool_false_id != 0u) {
+					if (lhs == state.bool_false_id) return rhs;
+					if (rhs == state.bool_false_id) return lhs;
+				}
+				if (state.bool_true_id != 0u &&
+				    (lhs == state.bool_true_id || rhs == state.bool_true_id)) {
+					return state.bool_true_id;
+				}
+			}
+			break;
+		case spv::OpIEqual:
+			if (is_bool && lhs == rhs && state.bool_true_id != 0u) return state.bool_true_id;
+			break;
+		case spv::OpINotEqual:
+			if (is_bool && lhs == rhs && state.bool_false_id != 0u) return state.bool_false_id;
+			break;
+		default:
+			break;
+	}
+	const bool can_cse = !state.builder.InPrologue() && IsBinaryCsePureOp(opcode);
+	uint32_t   key_lhs = lhs;
+	uint32_t   key_rhs = rhs;
+	size_t     slot    = 0;
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		if (IsBinaryCseCommutative(opcode) && key_lhs > key_rhs) std::swap(key_lhs, key_rhs);
+		epoch = state.builder.LabelEpoch();
+		const uint32_t h = (static_cast<uint32_t>(opcode) * 0x9e3779b1u) ^ (type * 0x85ebca6bu) ^
+		                   (key_lhs * 0xc2b2ae35u) ^ (key_rhs * 0x27d4eb2fu);
+		slot = (h ^ (h >> 16u)) & (state.binary_cse.size() - 1u);
+		const auto& entry = state.binary_cse[slot];
+		if (entry.epoch == epoch && entry.opcode == static_cast<uint32_t>(opcode) &&
+		    entry.type == type && entry.lhs == key_lhs && entry.rhs == key_rhs) {
+			return entry.result;
+		}
+	}
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(opcode, type, result, lhs, rhs);
+	if (can_cse) {
+		state.binary_cse[slot] = {epoch, static_cast<uint32_t>(opcode), type, key_lhs, key_rhs,
+		                          result};
+	}
 	return result;
 }
 
 inline uint32_t Select(EmitterState& state, uint32_t type, uint32_t condition, uint32_t true_value,
                        uint32_t false_value) {
+	if (true_value == false_value) return true_value;
+	if (state.bool_true_id != 0u && condition == state.bool_true_id) return true_value;
+	if (state.bool_false_id != 0u && condition == state.bool_false_id) return false_value;
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpSelect, type, result, condition, true_value, false_value);
 	return result;
@@ -691,6 +858,9 @@ uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mi
 uint32_t LoadUniformImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                                     uint32_t array_index = 0);
 
+bool IsUniformDirectHeapImage(const EmitterState& state, uint32_t resource,
+                              IR::DescriptorBindingKind kind);
+
 uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t array_index = 0);
 
 uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampler_id,
@@ -782,6 +952,7 @@ struct MemoryResourceAccess {
 	bool                  non_uniform      = false;
 	spv::MemoryAccessMask memory_access    = spv::MemoryAccessMaskNone;
 	bool                  physical         = false;
+	bool                  speculative_read = false;
 };
 
 uint32_t EmitAccessLoad(EmitterState& state, uint32_t type, uint32_t pointer, const MemoryResourceAccess& access);
@@ -880,7 +1051,10 @@ F32Class EmitClassifyF32Bits(EmitterState& state, uint32_t bits);
 uint32_t EmitClassMaskF32(ValueEmitContext& ctx, uint32_t value, IR::Value mask);
 uint32_t EmitClassMaskF16(ValueEmitContext& ctx, uint32_t bits, IR::Value mask);
 
-uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value);
+uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value,
+                            bool any_non_nan = false);
+
+bool IsKnownNonNanF32(IR::Value value, uint32_t depth = 0);
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value);
 

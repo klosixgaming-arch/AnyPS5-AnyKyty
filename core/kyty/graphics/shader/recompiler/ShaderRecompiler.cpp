@@ -41,6 +41,7 @@
 #include <map>
 #include <mutex>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -142,26 +143,59 @@ bool DispatchBoundOnly(IR::Value value, std::vector<const IR::Inst*>& visiting) 
 	return bound;
 }
 
-void CollectConjunction(IR::Value value, bool& bounded, std::vector<IR::Value>& others) {
+struct DispatchBoundStripResult {
+	IR::Value value;
+	bool      changed = false;
+};
+
+struct LogicalAndLocation {
+	IR::Block*          block {};
+	IR::Block::iterator it {};
+};
+
+DispatchBoundStripResult StripDispatchBound(
+    IR::Value value, std::unordered_map<const IR::Inst*, DispatchBoundStripResult>& cache,
+    const std::unordered_map<const IR::Inst*, LogicalAndLocation>& locations, uint32_t depth = 0) {
 	value = value.Resolve();
-	if (value == IR::Value(true)) return;
+	if (value == IR::Value(true)) return {IR::Value(true), false};
 	std::vector<const IR::Inst*> visiting;
-	if (DispatchBoundOnly(value, visiting)) {
-		bounded = true;
-		return;
-	}
+	if (DispatchBoundOnly(value, visiting)) return {IR::Value(true), true};
 	const auto* inst = value.TryInstruction();
-	if (inst != nullptr && inst->GetOpcode() == IR::ValueOpcode::LogicalAnd) {
-		CollectConjunction(inst->Arg(0), bounded, others);
-		CollectConjunction(inst->Arg(1), bounded, others);
-		return;
+	if (inst == nullptr || inst->GetOpcode() != IR::ValueOpcode::LogicalAnd || depth >= 64u) {
+		return {value, false};
 	}
-	others.push_back(value);
+	if (const auto found = cache.find(inst); found != cache.end()) {
+		return found->second;
+	}
+	const auto lhs = StripDispatchBound(inst->Arg(0), cache, locations, depth + 1u);
+	const auto rhs = StripDispatchBound(inst->Arg(1), cache, locations, depth + 1u);
+	DispatchBoundStripResult result {value, false};
+	if (lhs.changed || rhs.changed) {
+		const auto subsumes = [](IR::Value container, IR::Value needle) {
+			const auto* c = container.Resolve().TryInstruction();
+			return c != nullptr && c->GetOpcode() == IR::ValueOpcode::LogicalAnd &&
+			       (c->Arg(0).Resolve() == needle || c->Arg(1).Resolve() == needle);
+		};
+		if (lhs.value == IR::Value(true) || lhs.value == rhs.value || subsumes(rhs.value, lhs.value)) {
+			result = {rhs.value, true};
+		} else if (rhs.value == IR::Value(true) || subsumes(lhs.value, rhs.value)) {
+			result = {lhs.value, true};
+		} else if (const auto loc = locations.find(inst); loc != locations.end()) {
+			auto& inserted = *loc->second.block->PrependNewInst(
+			    loc->second.it, IR::ValueOpcode::LogicalAnd, {lhs.value, rhs.value});
+			result = {IR::Value(&inserted), true};
+		}
+	}
+	cache.emplace(inst, result);
+	return result;
 }
 
 bool SelectInsideDispatchBound(IR::Program& program) {
 	if (program.stage != ShaderType::Compute) return false;
-	bool changed = false;
+	bool                                                           changed            = false;
+	bool                                                           indexed_and_insts  = false;
+	std::unordered_map<const IR::Inst*, LogicalAndLocation>        locations;
+	std::unordered_map<const IR::Inst*, DispatchBoundStripResult>  cache;
 	for (auto* block: program.blocks) {
 		for (auto it = block->begin(); it != block->end(); ++it) {
 			constexpr uint64_t RelativeWrite = IR::RelativeVgprMark | IR::RelativeVgprWrite;
@@ -169,15 +203,19 @@ bool SelectInsideDispatchBound(IR::Program& program) {
 			if (it->GetOpcode() != IR::ValueOpcode::SelectU32 ||
 			    (flags != IR::ExecMaskedWrite && (flags & RelativeWrite) != RelativeWrite))
 				continue;
-			bool                   bounded = false;
-			std::vector<IR::Value> others;
-			CollectConjunction(it->Arg(0), bounded, others);
-			if (!bounded) continue;
-			auto condition = others.empty() ? IR::Value(true) : others.front();
-			for (size_t index = 1; index < others.size(); ++index) {
-				condition = IR::Value(&*block->PrependNewInst(it, IR::ValueOpcode::LogicalAnd, {condition, others[index]}));
+			if (!indexed_and_insts) {
+				indexed_and_insts = true;
+				for (auto* scan_block: program.blocks) {
+					for (auto scan_it = scan_block->begin(); scan_it != scan_block->end(); ++scan_it) {
+						if (scan_it->GetOpcode() == IR::ValueOpcode::LogicalAnd) {
+							locations.emplace(&*scan_it, LogicalAndLocation {scan_block, scan_it});
+						}
+					}
+				}
 			}
-			it->SetArg(0, condition);
+			const auto stripped = StripDispatchBound(it->Arg(0), cache, locations);
+			if (!stripped.changed) continue;
+			it->SetArg(0, stripped.value);
 			changed = true;
 		}
 	}

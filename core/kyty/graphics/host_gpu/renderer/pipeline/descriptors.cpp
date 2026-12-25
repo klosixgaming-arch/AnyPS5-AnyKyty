@@ -5805,13 +5805,21 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 		}
 		if (descriptors.gds.buffer != nullptr) {
 			buffer.EndRendering();
-			const auto barrier       = MakeGdsDependency(descriptors.gds.buffer);
 			const auto shader_stages = ShaderPipelineStages(NativeShaderStage(program.stage));
-			vk_buffer.pipelineBarrier(
-			    vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer |
-			        vk::PipelineStageFlagBits::eAllGraphics |
-			        vk::PipelineStageFlagBits::eComputeShader,
-			    shader_stages, vk::DependencyFlags {}, 0, nullptr, 1, &barrier, 0, nullptr);
+			const vk::BufferMemoryBarrier2 barrier {
+			    .srcStageMask        = vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eTransfer |
+			                           vk::PipelineStageFlagBits2::eAllGraphics |
+			                           vk::PipelineStageFlagBits2::eComputeShader,
+			    .srcAccessMask       = vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eTransferWrite |
+			                           vk::AccessFlagBits2::eShaderWrite,
+			    .dstStageMask        = vk::PipelineStageFlags2 {static_cast<VkPipelineStageFlags>(shader_stages)},
+			    .dstAccessMask       = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+			    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			    .buffer              = descriptors.gds.buffer,
+			    .offset              = 0,
+			    .size                = VK_WHOLE_SIZE};
+			vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barrier));
 		}
 
 		auto& pending = m_commit_pending_barriers;

@@ -2805,8 +2805,46 @@ static bool IsFullDispatchPredicate(Value value, uint32_t depth = 0) {
 	return axis.IsImmediate() && axis.U32() < 3 && extent->Arg(0).Resolve() == axis;
 }
 
+static void CollectAndConjuncts(Value value, std::vector<Value>& out, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (value == Value(true)) return;
+	const auto* inst = value.TryInstruction();
+	if (inst != nullptr && inst->GetOpcode() == ValueOpcode::LogicalAnd && depth < 32) {
+		CollectAndConjuncts(inst->Arg(0), out, depth + 1);
+		CollectAndConjuncts(inst->Arg(1), out, depth + 1);
+		return;
+	}
+	out.push_back(value);
+}
+
+static bool GuardImplies(Value guard, Value predicate) {
+	guard     = guard.Resolve();
+	predicate = predicate.Resolve();
+	if (predicate == Value(true) || guard == predicate) return true;
+	std::vector<Value> guard_terms;
+	std::vector<Value> pred_terms;
+	CollectAndConjuncts(guard, guard_terms);
+	CollectAndConjuncts(predicate, pred_terms);
+	for (const auto term: pred_terms) {
+		if (std::ranges::find(guard_terms, term) == guard_terms.end()) return false;
+	}
+	return true;
+}
+
+static Value ResolveGuardedU32(Value value, Value guard) {
+	for (uint32_t depth = 0; depth <= 32; ++depth) {
+		value = value.Resolve();
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::SelectU32 ||
+		    !GuardImplies(guard, inst->Arg(0)))
+			return value;
+		value = inst->Arg(1);
+	}
+	return {};
+}
+
 static std::optional<std::array<uint64_t, 3>> FillIndex(Value value, uint32_t axis, Value guard) {
-	return AffineIndex<3>(value, [&](Value at) { return ResolveActiveU32(at, guard); },
+	return AffineIndex<3>(value, [&](Value at) { return ResolveGuardedU32(at, guard); },
 	    [&](Value at) -> std::optional<size_t> {
 		    const auto* inst = at.TryInstruction();
 		    if (inst == nullptr || inst->GetOpcode() != ValueOpcode::GetBuiltin ||
@@ -2836,27 +2874,65 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 		return found;
 	};
 	const Inst* store = nullptr;
+	Value       early_out_pred;
 	if (program.blocks.size() == 1u) {
 		const auto* entry = program.blocks.front();
 		if (entry == nullptr || entry->terminator.kind != CFG::TerminatorKind::Return) return {};
 		store = single_block(entry);
 	} else {
 		std::unordered_set<const Block*> visited;
-		const auto*                      block = program.blocks.front();
+		const auto*                      skip_target = static_cast<const Block*>(nullptr);
+		const auto                       scan_block  = [&](const Block* candidate, bool allow_store) {
+            for (const auto& inst: *candidate) {
+                if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None) return false;
+                if (inst.GetOpcode() == ValueOpcode::Reference || !inst.MayHaveSideEffects()) continue;
+                if (!allow_store || store != nullptr ||
+                    (BufferAccessOf(inst.GetOpcode()) != BufferAccess::Write &&
+                     inst.GetOpcode() != ValueOpcode::ImageWrite))
+                    return false;
+                store = &inst;
+            }
+            return true;
+		};
+		const auto* block = program.blocks.front();
 		for (;;) {
-			if (block == nullptr || !visited.insert(block).second) return {};
-			for (const auto& inst: *block) {
-				if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None) return {};
-				if (!inst.MayHaveSideEffects()) continue;
-				if (store != nullptr || (BufferAccessOf(inst.GetOpcode()) != BufferAccess::Write &&
-				                         inst.GetOpcode() != ValueOpcode::ImageWrite))
-					return {};
-				store = &inst;
-			}
+			if (block == nullptr) return {};
+			if (block == skip_target) break;
+			if (!visited.insert(block).second) return {};
+			if (!scan_block(block, true)) return {};
 			const auto& term = block->terminator;
 			if (term.kind == CFG::TerminatorKind::Return) break;
-			if (term.kind != CFG::TerminatorKind::Branch) return {};
-			block = term.true_block;
+			if (term.kind == CFG::TerminatorKind::Branch) {
+				block = term.true_block;
+				continue;
+			}
+			if (term.kind == CFG::TerminatorKind::ConditionalBranch && early_out_pred.IsEmpty()) {
+				const auto* cond = block->condition.ResolveInstruction();
+				if (cond == nullptr || cond->GetOpcode() != ValueOpcode::ConditionRef) return {};
+				const auto kind = cond->Flags<CFG::BranchCondition>();
+				if (kind != CFG::BranchCondition::ExecNonZero &&
+				    kind != CFG::BranchCondition::ExecZero) {
+					return {};
+				}
+				const Block* active =
+				    kind == CFG::BranchCondition::ExecNonZero ? term.true_block : term.false_block;
+				const Block* skip =
+				    kind == CFG::BranchCondition::ExecNonZero ? term.false_block : term.true_block;
+				if (active == nullptr || skip == nullptr || active == skip) return {};
+				early_out_pred = cond->Arg(0).Resolve();
+				skip_target    = skip;
+				const Block* cur_skip = skip;
+				for (;;) {
+					if (cur_skip == nullptr || !visited.insert(cur_skip).second) return {};
+					if (!scan_block(cur_skip, false)) return {};
+					if (cur_skip->terminator.kind == CFG::TerminatorKind::Return) break;
+					if (cur_skip->terminator.kind != CFG::TerminatorKind::Branch) return {};
+					cur_skip = cur_skip->terminator.true_block;
+				}
+				block = active;
+				continue;
+			}
+			return {};
 		}
 		if (visited.size() != program.blocks.size()) return {};
 	}
@@ -2876,32 +2952,111 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 	Value data;
 	Value guard(true);
 	if (store->GetOpcode() == ValueOpcode::ImageWrite) {
-		if (vector_read_buffer != UINT32_MAX) return {};
-		if (program.info.images.size() != 1 || memory.dmask != 1 || memory.data_bits != 32 ||
-		    memory.image_has_mip || memory.image_sample_flags != 0 || memory.image_r128 ||
-		    memory.image_dimension != Decoder::ImageDimension::Dim2DArray ||
-		    store->Arg(3).Resolve() != Value(true)) return {};
+		if (vector_read_buffer != UINT32_MAX || program.info.images.size() != 1 ||
+		    memory.data_bits != 32 || memory.image_has_mip || memory.image_sample_flags != 0 ||
+		    memory.image_r128)
+			return {};
 		const auto& image = program.info.images[memory.resource];
 		if (image.read || image.atomic || image.mip_mode != ImageMipMode::None) return {};
 		const auto* address = store->Arg(1).ResolveInstruction();
 		if (address == nullptr || address->GetOpcode() != ValueOpcode::MakeImageAddress) return {};
-		for (uint32_t axis = 0; axis < 3; ++axis) {
-			const auto index = FillIndex(address->Arg(axis), axis, guard);
-			if (!index || (*index)[0] != 0) return {};
-			if (axis < 2) {
-				if ((*index)[1] != 1 || (*index)[2] == 0) return {};
-			} else if ((*index)[1] != 0 || (*index)[2] != 1) {
-				return {};
+		if (memory.dmask == 1 && memory.image_dimension == Decoder::ImageDimension::Dim2DArray &&
+		    store->Arg(3).Resolve() == Value(true) && early_out_pred.IsEmpty()) {
+			for (uint32_t axis = 0; axis < 3; ++axis) {
+				const auto index = FillIndex(address->Arg(axis), axis, guard);
+				if (!index || (*index)[0] != 0) return {};
+				if (axis < 2) {
+					if ((*index)[1] != 1 || (*index)[2] == 0) return {};
+				} else if ((*index)[1] != 0 || (*index)[2] != 1) {
+					return {};
+				}
+				result.fill.group_stride[axis] = static_cast<uint32_t>((*index)[2]);
 			}
-			result.fill.group_stride[axis] = static_cast<uint32_t>((*index)[2]);
-		}
-		const auto* values = store->Arg(2).ResolveInstruction();
-		if (values == nullptr || values->GetOpcode() != ValueOpcode::CompositeConstructU32x4)
+			const auto* values = store->Arg(2).ResolveInstruction();
+			if (values == nullptr || values->GetOpcode() != ValueOpcode::CompositeConstructU32x4)
+				return {};
+			result.fill.kind  = UniformFillKind::Image;
+			result.fill.words = 1;
+			data = values->Arg(0);
+		} else if (memory.dmask == 0xfu && memory.image_dimension == Decoder::ImageDimension::Dim2D &&
+		           !image.cube && image.resource_class == ImageResourceClass::Storage) {
+			guard = store->Arg(3).Resolve();
+			if (!early_out_pred.IsEmpty() && !GuardImplies(guard, early_out_pred)) return {};
+			for (uint32_t axis = 0; axis < 2; ++axis) {
+				const auto coord = ResolveGuardedU32(address->Arg(axis), guard);
+				if (const auto direct = FillIndex(coord, axis, guard);
+				    direct && (*direct)[0] == 0 && (*direct)[1] == 1 && (*direct)[2] != 0) {
+					result.fill.group_stride[axis] = static_cast<uint32_t>((*direct)[2]);
+					continue;
+				}
+				const auto* add = coord.TryInstruction();
+				if (add == nullptr || add->GetOpcode() != ValueOpcode::IAdd32) return {};
+				const auto try_add = [&](Value idx_val, Value off_val) {
+					const auto index = FillIndex(idx_val, axis, guard);
+					if (!index || (*index)[0] != 0 || (*index)[1] != 1 || (*index)[2] == 0) return false;
+					const auto offset = ResolveGuardedU32(off_val, guard);
+					if (offset.GetType() != Type::U32 ||
+					    !ValidateRuntimeValue(program, offset, RuntimeValueType::Integer))
+						return false;
+					result.fill.group_stride[axis] = static_cast<uint32_t>((*index)[2]);
+					result.image_offsets[axis]     = offset;
+					return true;
+				};
+				if (!try_add(add->Arg(0), add->Arg(1)) && !try_add(add->Arg(1), add->Arg(0)))
+					return {};
+			}
+			std::vector<Value> conjuncts;
+			CollectAndConjuncts(guard, conjuncts);
+			for (const auto term: conjuncts) {
+				if (IsFullDispatchPredicate(term)) continue;
+				const auto* cmp = term.TryInstruction();
+				if (cmp == nullptr ||
+				    (cmp->GetOpcode() != ValueOpcode::ULessThan32 &&
+				     cmp->GetOpcode() != ValueOpcode::UGreaterThan32)) {
+					return {};
+				}
+				const auto coord_val = cmp->GetOpcode() == ValueOpcode::ULessThan32 ? cmp->Arg(0) : cmp->Arg(1);
+				const auto bound_val =
+				    ResolveGuardedU32(cmp->GetOpcode() == ValueOpcode::ULessThan32 ? cmp->Arg(1) : cmp->Arg(0), guard);
+				if (bound_val.GetType() != Type::U32 ||
+				    !ValidateRuntimeValue(program, bound_val, RuntimeValueType::Integer)) {
+					return {};
+				}
+				bool matched = false;
+				for (uint32_t axis = 0; axis < 2; ++axis) {
+					const auto idx = FillIndex(coord_val, axis, guard);
+					if (!idx || (*idx)[0] != 0 || (*idx)[1] != 1 ||
+					    static_cast<uint32_t>((*idx)[2]) != result.fill.group_stride[axis])
+						continue;
+					if (!result.image_extents[axis].IsEmpty() &&
+					    result.image_extents[axis] != bound_val)
+						return {};
+					result.image_extents[axis] = bound_val;
+					matched = true;
+					break;
+				}
+				if (!matched) return {};
+			}
+			if (result.image_extents[0].IsEmpty() != result.image_extents[1].IsEmpty()) return {};
+			const auto* values = ResolveGuardedU32(store->Arg(2), guard).TryInstruction();
+			if (values == nullptr || values->GetOpcode() != ValueOpcode::CompositeConstructU32x4)
+				return {};
+			for (uint32_t i = 0; i < 4; ++i) {
+				const auto word = ResolveGuardedU32(values->Arg(i), guard);
+				if (word.GetType() != Type::U32 ||
+				    !ValidateRuntimeValue(program, word, RuntimeValueType::Integer))
+					return {};
+				result.values[i] = word;
+			}
+			result.fill.kind            = UniformFillKind::ColorImage2D;
+			result.fill.words           = 4;
+			result.fill.group_stride[2] = 1;
+			return result;
+		} else {
 			return {};
-		result.fill.kind  = UniformFillKind::Image;
-		result.fill.words = 1;
-		data = values->Arg(0);
+		}
 	} else {
+		if (!early_out_pred.IsEmpty()) return {};
 		if (!program.info.images.empty()) return {};
 		const auto           op = store->GetOpcode();
 		constexpr std::array stores {ValueOpcode::StoreBufferU32, ValueOpcode::StoreBufferU32x2,
@@ -3284,6 +3439,8 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	for (auto& value: plan.uniform_fill.values) value = Clone(value);
 	plan.uniform_fill.pattern_size = Clone(plan.uniform_fill.pattern_size);
 	plan.uniform_fill.element_count = Clone(plan.uniform_fill.element_count);
+	for (auto& value: plan.uniform_fill.image_offsets) value = Clone(value);
+	for (auto& value: plan.uniform_fill.image_extents) value = Clone(value);
 	plan.capture_specialization_reads |=
 	    capture_indirect_reads || capture_control_reads || !plan.source_reads.empty();
 	const bool scalar_plan_reads = std::ranges::all_of(plan.value_storage, [&](const Inst& node) {
@@ -4589,6 +4746,29 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 	const auto& fill = program.uniform_fill;
 	if (fill.fill.kind == UniformFillKind::Copy) {
 		snapshot.uniform_fill = fill.fill;
+	} else if (fill.fill.kind == UniformFillKind::ColorImage2D) {
+		uint32_t                off_x  = 0;
+		uint32_t                off_y  = 0;
+		uint32_t                width  = 0;
+		uint32_t                height = 0;
+		std::array<uint32_t, 4> color {};
+		bool                    ok = true;
+		if (!fill.image_offsets[0].IsEmpty()) ok = ok && WalkedValue(program, fill.image_offsets[0], off_x);
+		if (!fill.image_offsets[1].IsEmpty()) ok = ok && WalkedValue(program, fill.image_offsets[1], off_y);
+		if (!fill.image_extents[0].IsEmpty()) {
+			ok = ok && WalkedValue(program, fill.image_extents[0], width) && width != 0;
+		}
+		if (!fill.image_extents[1].IsEmpty()) {
+			ok = ok && WalkedValue(program, fill.image_extents[1], height) && height != 0;
+		}
+		for (uint32_t i = 0; i < 4 && ok; ++i) ok = WalkedValue(program, fill.values[i], color[i]);
+		if (ok) {
+			snapshot.uniform_fill                  = fill.fill;
+			snapshot.uniform_fill.color_values     = color;
+			snapshot.uniform_fill.bounded_elements = width;
+			snapshot.uniform_fill.pattern_elements = height;
+			snapshot.uniform_fill.image_offset     = {off_x, off_y};
+		}
 	} else if (fill.fill.kind == UniformFillKind::Replicate) {
 		uint32_t count = 0;
 		uint32_t size  = 0;
@@ -4599,7 +4779,8 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			snapshot.uniform_fill.pattern_elements = size;
 		}
 	}
-	auto words = (fill.fill.kind == UniformFillKind::Replicate || fill.fill.kind == UniformFillKind::Copy)
+	auto words = (fill.fill.kind == UniformFillKind::Replicate || fill.fill.kind == UniformFillKind::Copy ||
+	              fill.fill.kind == UniformFillKind::ColorImage2D)
 	                 ? 0u
 	                 : fill.fill.words;
 	std::array<uint32_t, 4> stored {};

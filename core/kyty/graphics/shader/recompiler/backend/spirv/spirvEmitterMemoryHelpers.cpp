@@ -445,15 +445,34 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 			ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Buffers, mem.resource,
 			                             "table mode buffer is missing");
 		}
-		const uint32_t bits = &buffer == &state.storage_buffers[0] ? 8u
-		                      : &buffer == &state.storage_buffers[1] ? 16u
-		                      : &buffer == &state.storage_buffers[3] ? 64u : 32u;
+		const uint32_t slot = &buffer == &state.storage_buffers[0] ? 0u
+		                      : &buffer == &state.storage_buffers[1] ? 1u
+		                      : &buffer == &state.storage_buffers[3] ? 3u : 2u;
+		const uint32_t bits = slot == 0u ? 8u : slot == 1u ? 16u : slot == 3u ? 64u : 32u;
+		const auto&    info = state.program.info.buffers.at(mem.resource);
+		const bool     read_only_safe = slot < 3u && state.table_block != 0u && !info.written && !info.atomic;
 		MemoryResourceAccess access {
 		    .kind = mem.kind,
 		    .memory_access = mem.coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone,
-		    .physical = true};
-		access.object_pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalStorageBufferPointer(state, bits),
-		                              state.table_bases[mem.resource]);
+		    .physical = true,
+		    .speculative_read = read_only_safe};
+		auto& cached_pointer = state.table_pointers[mem.resource][slot];
+		if (cached_pointer == 0u) {
+			cached_pointer = state.builder.InFunctionPrologue([&] {
+				uint32_t base = state.table_bases[mem.resource];
+				if (read_only_safe) {
+					auto& safe_base = state.table_safe_bases[mem.resource];
+					if (safe_base == 0u) {
+						const auto has_dword = Binary(state, spv::OpINotEqual, TypeBool(state),
+						                              state.table_lengths[mem.resource], ConstantU32(state, 0));
+						safe_base = Select(state, TypeU64(state), has_dword, base, state.table_block);
+					}
+					base = safe_base;
+				}
+				return Unary(state, spv::OpConvertUToPtr, TypePhysicalStorageBufferPointer(state, bits), base);
+			});
+		}
+		access.object_pointer = cached_pointer;
 		access.element_bits   = bits;
 		const auto dwords = state.table_lengths[mem.resource];
 		access.length     = bits == 32u ? dwords
@@ -1088,6 +1107,8 @@ void EmitTableMode(EmitterState& state) {
 		if (plan.gpu[slot] != 0) state.table_slot_values[slot] = load(static_cast<uint32_t>(slot));
 	}
 	state.table_bases.assign(plan.buffers.size(), 0);
+	state.table_safe_bases.assign(plan.buffers.size(), 0);
+	state.table_pointers.assign(plan.buffers.size(), {});
 	state.table_lengths.assign(plan.buffers.size(), 0);
 	state.table_strides.assign(plan.buffers.size(), 0);
 	state.table_buffer_words.assign(plan.buffers.size(), 0);
@@ -1104,6 +1125,7 @@ void EmitTableMode(EmitterState& state) {
 			state.table_buffer_words[i] = load(first + 3);
 		}
 	}
+	state.builder.BeginFunctionPrologue();
 }
 
 }

@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "common/skipLog.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
@@ -419,6 +420,145 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		const auto source =
 		    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.source]);
 		return ConsumeReplicate(destination, source, fill.bounded_elements, fill.pattern_elements, group_x);
+	}
+	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::ColorImage2D) {
+		if (mode != (input.dispatch_thread_dimensions ? 0x61u : 0x41u) ||
+		    input.threads_num[0] == 0 || input.threads_num[1] == 0 ||
+		    input.threads_num[0] != fill.group_stride[0] ||
+		    input.threads_num[1] != fill.group_stride[1] || input.threads_num[2] != 1 ||
+		    group_x == 0 || group_y == 0 || group_z != 1 ||
+		    fill.resource >= program.info.images.size() ||
+		    fill.resource >= resources.images.size()) {
+			return false;
+		}
+		if (input.dispatch_thread_dimensions &&
+		    (input.dispatch_threads_num[0] != group_x || input.dispatch_threads_num[1] != group_y ||
+		     input.dispatch_threads_num[2] != 1)) {
+			return false;
+		}
+		const uint64_t inv_x = input.dispatch_thread_dimensions
+		                           ? group_x
+		                           : static_cast<uint64_t>(group_x) * input.threads_num[0];
+		const uint64_t inv_y = input.dispatch_thread_dimensions
+		                           ? group_y
+		                           : static_cast<uint64_t>(group_y) * input.threads_num[1];
+		if (inv_x > UINT32_MAX || inv_y > UINT32_MAX) return false;
+		uint32_t slot = fill.resource;
+		if (program.info.images[fill.resource].indirect_mapping_offset ==
+		    ShaderRecompiler::IR::RuntimeImageBank) {
+			if (fill.resource >= resources.graphics_image_banks.size()) return false;
+			const uint32_t arm = resources.graphics_image_banks[fill.resource] & 0xffu;
+			if (arm != 0u) {
+				uint32_t seen = 0u;
+				slot          = UINT32_MAX;
+				for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+					if (i == fill.resource) continue;
+					if (program.info.images[i].indirect_root == fill.resource && ++seen == arm) {
+						slot = i;
+						break;
+					}
+				}
+			}
+		}
+		if (slot >= resources.images.size() || slot >= program.info.images.size()) return false;
+		const auto  descriptor = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[slot]);
+		const auto& resource   = program.info.images[slot];
+		const bool  valid_type =
+		    descriptor.Type() == Prospero::ImageType::kColor2D ||
+		    (descriptor.Type() == Prospero::ImageType::kColor2DArray &&
+		     descriptor.BaseArray5() == descriptor.Depth());
+		if (descriptor.IsNull() || !valid_type || descriptor.MetaCompress() ||
+		    descriptor.WriteCompress() || descriptor.BaseLevel() > descriptor.LastLevel() ||
+		    descriptor.BaseLevel() > descriptor.MaxMip()) {
+			return false;
+		}
+		const auto format = descriptor.Format();
+		if (Prospero::BlockCompressedBytesPerBlock(format) != 0 ||
+		    Prospero::IsFmaskTextureFormat(format) || Prospero::RemapTextureFormat(format) != format) {
+			return false;
+		}
+		const auto format_info = ShaderRecompiler::Format::GetFormatInfo(format);
+		using CT = ShaderRecompiler::Format::ComponentType;
+		if (format_info.type != CT::Float && format_info.type != CT::Unorm &&
+		    format_info.type != CT::Snorm && format_info.type != CT::Uint &&
+		    format_info.type != CT::Sint) {
+			return false;
+		}
+		const uint32_t mip_w = std::max(1u, (descriptor.Width5() + 1u) >> descriptor.BaseLevel());
+		const uint32_t mip_h = std::max(1u, (descriptor.Height5() + 1u) >> descriptor.BaseLevel());
+		const uint32_t off_x = fill.image_offset[0];
+		const uint32_t off_y = fill.image_offset[1];
+		if (off_x >= mip_w || off_y >= mip_h) return false;
+		uint64_t cov_x = inv_x;
+		uint64_t cov_y = inv_y;
+		if (fill.bounded_elements != 0) {
+			cov_x = std::min<uint64_t>(cov_x, fill.bounded_elements);
+			cov_y = std::min<uint64_t>(cov_y, fill.pattern_elements);
+		}
+		const uint32_t clear_w = static_cast<uint32_t>(std::min<uint64_t>(cov_x, mip_w - off_x));
+		const uint32_t clear_h = static_cast<uint32_t>(std::min<uint64_t>(cov_y, mip_h - off_y));
+		if (clear_w == 0u || clear_h == 0u) return false;
+		const bool full_mip =
+		    off_x == 0u && off_y == 0u && clear_w == mip_w && clear_h == mip_h;
+		const auto binding = ResolveTexture(resource, resources.images[slot]);
+		if (!binding.image_id || binding.declined) return false;
+		if (!FillSourcesDisjoint(resources.buffers, binding.desc.info.data)) return false;
+		const uint32_t          swizzle = descriptor.DstSelXYZW();
+		std::array<uint32_t, 4> ordered {};
+		for (uint32_t component = 0; component < 4u; ++component) {
+			for (uint32_t source = 0; source < 4u; ++source) {
+				if (((swizzle >> (source * 3u)) & 7u) == 4u + component) {
+					ordered[component] = fill.color_values[source];
+					break;
+				}
+			}
+		}
+		vk::ClearValue clear {};
+		if (format_info.type == CT::Uint) {
+			clear.color.uint32 = ordered;
+		} else if (format_info.type == CT::Sint) {
+			for (uint32_t i = 0; i < 4u; ++i) {
+				clear.color.int32[i] = static_cast<int32_t>(ordered[i]);
+			}
+		} else {
+			for (uint32_t i = 0; i < 4u; ++i) {
+				float value = 0.0f;
+				std::memcpy(&value, &ordered[i], sizeof(value));
+				if ((format_info.type == CT::Unorm || format_info.type == CT::Snorm) &&
+				    std::isnan(value)) {
+					return false;
+				}
+				clear.color.float32[i] = value;
+			}
+		}
+		cache.CollectHotPagesOf(binding.image_id);
+		Common::ScopedLock lock {cache.m_lock};
+		auto&              image = cache.GetImage(binding.image_id);
+		const auto&        view  = binding.desc.view_info;
+		if (image.backing.image == nullptr || image.info.IsDepth() || image.info.IsVolume() ||
+		    image.depth_id || image.is_depth_copy || image.is_stencil_copy ||
+		    image.info.samples != 1 || view.format != image.backing.format ||
+		    view.base_level >= image.backing.mip_levels || view.base_layer >= image.backing.layers ||
+		    view.layer_count != 1 ||
+		    std::max(1u, image.info.extent.width >> view.base_level) != mip_w ||
+		    std::max(1u, image.info.extent.height >> view.base_level) != mip_h) {
+			return false;
+		}
+		if (full_mip) {
+			if (!(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) return false;
+			const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
+			                                       view.base_layer, 1};
+			cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
+		} else {
+			const vk::Rect2D rect {{static_cast<int32_t>(off_x), static_cast<int32_t>(off_y)},
+			                       {clear_w, clear_h}};
+			if (!cache.ClearImageRect(command, binding.image_id, image.backing.format,
+			                          view.base_level, view.base_layer, rect, clear)) {
+				return false;
+			}
+		}
+		cache.TrackImageDownload(binding.image_id, image);
+		return true;
 	}
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Image) {
 		if (mode != 0x41u || input.dispatch_thread_dimensions || fill.value > 255 ||
@@ -1172,32 +1312,31 @@ struct IndirectThreadPass {
 			writes[index].pBufferInfo     = &all[index];
 		}
 		std::copy(max_groups.begin(), max_groups.end(), std::begin(push.max_groups));
-		vk::MemoryBarrier before {};
-		before.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite |
-		                       vk::AccessFlagBits::eHostWrite;
+		vk::MemoryBarrier2 before {
+		    .srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost,
+		    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
+		                     vk::AccessFlagBits2::eHostWrite,
+		    .dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader,
+		    .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
 		if (include_write_hazard) {
-			before.srcAccessMask |= vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+			before.srcAccessMask |= vk::AccessFlagBits2::eMemoryWrite;
 		}
-		before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
-		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-		                          vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0, nullptr,
-		                          0, nullptr);
+		vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(before));
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 		vk_buffer.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pipeline_layout, 0, writes);
 		vk_buffer.pushConstants(pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
 		vk_buffer.dispatch(1, 1, 1);
-		vk::MemoryBarrier after {};
-		after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-		after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
-		                      vk::AccessFlagBits::eUniformRead;
+		vk::MemoryBarrier2 after {
+		    .srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader,
+		    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+		    .dstStageMask  = vk::PipelineStageFlagBits2::eDrawIndirect |
+		                     vk::PipelineStageFlagBits2::eComputeShader,
+		    .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+		                     vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eUniformRead};
 		if (include_write_hazard) {
-			after.srcAccessMask |= vk::AccessFlagBits::eShaderRead;
-			after.dstAccessMask |= vk::AccessFlagBits::eShaderWrite;
+			after.dstAccessMask |= vk::AccessFlagBits2::eShaderWrite;
 		}
-		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-		                          vk::PipelineStageFlagBits::eDrawIndirect |
-		                              vk::PipelineStageFlagBits::eComputeShader,
-		                          {}, 1, &after, 0, nullptr, 0, nullptr);
+		vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(after));
 		if (schedule_drain) {
 			scheduler.Current().DeferHostReadBarrier(clamps->buffer.Handle(),
 			                                         vk::PipelineStageFlagBits::eComputeShader,
@@ -1523,14 +1662,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			if (has_storage_writes) {
 				ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 			}
-			vk::MemoryBarrier barrier {};
-			barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-			barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
-			vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
-			                              vk::PipelineStageFlagBits::eComputeShader |
-			                              vk::PipelineStageFlagBits::eTransfer,
-			                          vk::PipelineStageFlagBits::eDrawIndirect, {},
-			                          1, &barrier, 0, nullptr, 0, nullptr);
+			const vk::MemoryBarrier2 barrier {
+			    .srcStageMask  = vk::PipelineStageFlagBits2::eAllGraphics |
+			                     vk::PipelineStageFlagBits2::eComputeShader |
+			                     vk::PipelineStageFlagBits2::eTransfer,
+			    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+			    .dstStageMask  = vk::PipelineStageFlagBits2::eDrawIndirect,
+			    .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead};
+			vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(barrier));
 		}
 		if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 		pipeline.last_use = PipelineCache::UseClock();

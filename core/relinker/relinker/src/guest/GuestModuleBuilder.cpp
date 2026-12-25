@@ -377,7 +377,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (type != 0 && type != exportType && (exportType != 0 || type == 6)) throw Domain::RelinkerException("Guest import/export type mismatch: " + name);
                 if (declaredProvider->Type == 6 && type == 0 && executableReferences[offset / 24]) throw Domain::RelinkerException("Non-TLS relocation against guest TLS export: " + name);
             }
-            rename(dynamic.DynSymData, dynamic.DynStrData, offset / 24, declaredProvider != nullptr ? bindingName(name, declared->second) : name);
+            rename(dynamic.DynSymData, dynamic.DynStrData, offset / 24,
+                   declaredProvider != nullptr ? bindingName(name, declared->second)
+                                               : (needed == 1 ? bindingName(name, neededProvider) : name));
             if (executableReferences[offset / 24]) {
                 if (declaredProvider != nullptr) rejectHostInvisible(*declaredProvider, name, Io::Utf8Path(inputPath));
                 else if (found->second.size() == 1) rejectHostInvisible(found->second.front(), name, Io::Utf8Path(inputPath));
@@ -524,6 +526,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto executableExports = macos ? std::set<std::string>{} : ExportedNames(dynamic);
         for (std::size_t module = 0; module < images.size(); ++module) {
             auto& image = images[module];
+            std::set<std::string> emittedAliases;
             for (std::size_t index = 1; index < image.Symbols.size(); ++index) {
                 const auto& symbol = image.Symbols[index];
                 const bool exported = symbol.Section != 0 && (symbol.Info >> 4) != 0 && symbol.Visibility != 1 && symbol.Visibility != 2;
@@ -532,8 +535,10 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                     rename(image.Dynamic.DynSymData, image.Dynamic.DynStrData, index, bound == importBindings[module].end() ? symbol.Name : bound->second);
                 }
                 const auto shared = sharedExports.find(symbol.Name);
-                if (exported && shared != sharedExports.end() && shared->second.contains(module))
-                    image.BindingAliases.emplace_back(index, symbol.Name + "#module" + std::to_string(module) + GuestSymbolSuffix);
+                if (exported && shared != sharedExports.end() && shared->second.contains(module)) {
+                    const auto alias = symbol.Name + "#module" + std::to_string(module) + GuestSymbolSuffix;
+                    if (emittedAliases.insert(alias).second) image.BindingAliases.emplace_back(index, alias);
+                }
             }
             if (!macos) BindNamedImportsByNid(image, executableExports);
         }

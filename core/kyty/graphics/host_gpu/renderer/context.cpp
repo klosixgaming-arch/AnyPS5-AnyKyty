@@ -57,14 +57,14 @@ void CommandBuffer::DeferHostReadBarrier(vk::Buffer buffer, vk::PipelineStageFla
 
 void CommandBuffer::FlushDeferredHostReadBarriers() const {
 	if (m_deferred_host_read_barriers.empty()) return;
-	vk::PipelineStageFlags src_stages {};
-	std::vector<vk::BufferMemoryBarrier> barriers;
+	std::vector<vk::BufferMemoryBarrier2> barriers;
 	barriers.reserve(m_deferred_host_read_barriers.size());
 	for (const auto& entry: m_deferred_host_read_barriers) {
-		src_stages |= entry.src_stage;
 		barriers.push_back({
-		    .srcAccessMask       = entry.src_access,
-		    .dstAccessMask       = vk::AccessFlagBits::eHostRead,
+		    .srcStageMask        = vk::PipelineStageFlags2 {static_cast<VkPipelineStageFlags>(entry.src_stage)},
+		    .srcAccessMask       = vk::AccessFlags2 {static_cast<VkAccessFlags>(entry.src_access)},
+		    .dstStageMask        = vk::PipelineStageFlagBits2::eHost,
+		    .dstAccessMask       = vk::AccessFlagBits2::eHostRead,
 		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		    .buffer              = entry.buffer,
@@ -73,8 +73,7 @@ void CommandBuffer::FlushDeferredHostReadBarriers() const {
 		});
 	}
 	m_deferred_host_read_barriers.clear();
-	Handle().pipelineBarrier(src_stages, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
-	                         static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
+	Handle().pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barriers));
 }
 
 void CommandBuffer::End() const {

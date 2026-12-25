@@ -307,12 +307,103 @@ void TestUnreachableEqualityFold() {
 	      "cyclic phi equality == 1 folded to impossible true");
 }
 
+void TestSelectBoolReassocAndLocalCse() {
+	IR::Program program;
+	program.stage     = ShaderType::Compute;
+	program.wave_size = 64u;
+	program.block_storage.push_back(std::make_unique<IR::Block>());
+	auto* block            = program.block_storage.back().get();
+	block->id              = 0u;
+	block->terminator.kind = CFG::TerminatorKind::Return;
+	program.blocks.push_back(block);
+
+	auto& x      = block->AppendNewInst(IR::ValueOpcode::LaneId);
+	auto& y      = block->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(IR::ScalarReg {0})});
+	auto& z      = block->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(IR::ScalarReg {1})});
+	auto& cond   = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&x), IR::Value(0u)});
+	auto& cond2  = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&y), IR::Value(0u)});
+	auto& not_c  = block->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&cond)});
+
+	auto& inner_t = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&cond), IR::Value(&x), IR::Value(&y)});
+	auto& outer_t = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&cond), IR::Value(&inner_t), IR::Value(&z)});
+
+	auto& inner_f = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&cond), IR::Value(&y), IR::Value(&z)});
+	auto& outer_f = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&not_c), IR::Value(&inner_f), IR::Value(&x)});
+
+	auto& nested_diff = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                         {IR::Value(&cond2), IR::Value(&inner_t), IR::Value(&z)});
+
+	auto& add1 = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&x), IR::Value(12u)});
+	auto& sub1 = block->AppendNewInst(IR::ValueOpcode::ISub32, {IR::Value(&add1), IR::Value(12u)});
+
+	auto& shr1 = block->AppendNewInst(IR::ValueOpcode::ShiftRightLogical32, {IR::Value(&y), IR::Value(2u)});
+	auto& shr2 = block->AppendNewInst(IR::ValueOpcode::ShiftRightLogical32, {IR::Value(&shr1), IR::Value(3u)});
+
+	auto& and_a = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&cond), IR::Value(&cond2)});
+	auto& and_b = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&cond2), IR::Value(&cond)});
+	auto& and_dup = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&and_a), IR::Value(&and_b)});
+	auto& and_absorb = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&cond), IR::Value(&and_a)});
+
+	auto& one_cmp = block->AppendNewInst(IR::ValueOpcode::ULessThan32, {IR::Value(&x), IR::Value(&y)});
+	auto& inv_cmp = block->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&one_cmp)});
+
+	auto& sub_xy = block->AppendNewInst(IR::ValueOpcode::ISub32, {IR::Value(&x), IR::Value(&y)});
+	auto& sub_yx = block->AppendNewInst(IR::ValueOpcode::ISub32, {IR::Value(&y), IR::Value(&x)});
+
+	auto& sel_and = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&and_dup), IR::Value(1u), IR::Value(2u)});
+	auto& sel_abs = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&and_absorb), IR::Value(3u), IR::Value(4u)});
+	auto& sel_inv = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                     {IR::Value(&inv_cmp), IR::Value(5u), IR::Value(6u)});
+
+	auto& out0 = block->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&outer_t), IR::Value(&outer_f), IR::Value(&nested_diff), IR::Value(&sub1)});
+	auto& out1 = block->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&shr2), IR::Value(&sel_and), IR::Value(&sel_abs), IR::Value(&sel_inv)});
+	auto& out2 = block->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&sub_xy), IR::Value(&sub_yx), IR::Value(0u), IR::Value(0u)});
+	block->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out0), IR::Value(true)});
+	block->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out1), IR::Value(true)});
+	block->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out2), IR::Value(true)});
+
+	IR::ConstantPropagationPass(program.blocks, 64u);
+
+	Check(outer_t.Arg(1).Resolve() == IR::Value(&x),
+	      "Select(c, Select(c, x, y), z) did not narrow true arm to x");
+	Check(out0.Arg(1).Resolve() == IR::Value(&outer_t),
+	      "Select(!c, Select(c, y, z), x) did not flip, narrow false arm, and CSE with Select(c, x, z)");
+	Check(nested_diff.Arg(1).Resolve() == IR::Value(&inner_t),
+	      "Select with different condition was incorrectly narrowed");
+	Check(out0.Arg(3).Resolve() == IR::Value(&x),
+	      "(x + 12) - 12 did not collapse back to x");
+	Check(shr2.Arg(0).Resolve() == IR::Value(&y) && shr2.Arg(1).Resolve() == IR::Value(5u),
+	      "(y >> 2) >> 3 did not fold to y >> 5");
+	Check(sel_and.Arg(0).Resolve() == IR::Value(&and_a),
+	      "commutative LogicalAnd CSE + self-idempotence did not collapse to single LogicalAnd");
+	Check(sel_abs.Arg(0).Resolve() == IR::Value(&and_a),
+	      "c && (c && c2) did not collapse to c && c2");
+	const auto* inv_res = sel_inv.Arg(0).Resolve().TryInstruction();
+	Check(inv_res != nullptr && inv_res->GetOpcode() == IR::ValueOpcode::UGreaterThanEqual32,
+	      "LogicalNot of single-use ULessThan32 did not invert to UGreaterThanEqual32");
+	Check(out2.Arg(0).Resolve() != out2.Arg(1).Resolve(),
+	      "non-commutative ISub32(x, y) and ISub32(y, x) were wrongly CSE'd");
+}
+
 }
 
 int main() {
 	TestMoveRelDestinationReadsExecOnce();
 	TestConstantPropagationStress();
 	TestUnreachableEqualityFold();
+	TestSelectBoolReassocAndLocalCse();
 	if (g_failures != 0u) {
 		std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
 		return 1;

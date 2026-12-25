@@ -193,6 +193,10 @@ def main():
         provider_symbols = set(module_symbols((bound.parent / "app0/sce_module/libc.prx.guest.prx").read_bytes()))
         assert len(imports) == 1 and imports < provider_symbols and "AAAAAAAAAAA#guest" not in imports, imports
 
+        bound_unscoped = relink(relinker, work / "needed-one-unscoped", importing_executable(["AAAAAAAAAAA"], ["libc"]), twins)
+        imports = imported_symbols(bound_unscoped.read_bytes())
+        assert len(imports) == 1 and imports < provider_symbols and "AAAAAAAAAAA#guest" not in imports, imports
+
         (work / "needed-both" / "sce_module").mkdir(parents=True)
         (work / "needed-both" / "input.elf").write_bytes(importing_executable(["AAAAAAAAAAA"], ["libc", "other"]))
         for name, image in twins.items():

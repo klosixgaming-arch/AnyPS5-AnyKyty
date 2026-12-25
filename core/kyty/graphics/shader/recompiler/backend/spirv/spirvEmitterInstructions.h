@@ -28,7 +28,7 @@ uint32_t              EmitConvertU32F32(EmitterState& state, uint32_t arg0);
 EMIT_NATIVE(ConvertF32S32, OpConvertSToF, F32, uint32_t)
 EMIT_NATIVE(ConvertF64S32, OpConvertSToF, F64, uint32_t)
 uint32_t              EmitConvertF32F64(EmitterState& state, uint32_t arg0);
-uint32_t              EmitConvertF64F32(EmitterState& state, uint32_t arg0);
+uint32_t              EmitConvertF64F32(ValueEmitContext& ctx, const IR::Inst& inst);
 EMIT_NATIVE(ConvertF32U32, OpConvertUToF, F32, uint32_t)
 EMIT_NATIVE(ConvertF64U32, OpConvertUToF, F64, uint32_t)
 uint32_t EmitCompositeConstructU64(ValueEmitContext& ctx, uint32_t arg0, IR::Value arg1);
@@ -124,24 +124,141 @@ EMIT_NATIVE(LogicalOr, OpLogicalOr, U1, uint32_t, uint32_t)
 EMIT_NATIVE(LogicalAnd, OpLogicalAnd, U1, uint32_t, uint32_t)
 EMIT_NATIVE(LogicalXor, OpLogicalNotEqual, U1, uint32_t, uint32_t)
 EMIT_NATIVE(LogicalNot, OpLogicalNot, U1, uint32_t)
+inline bool MayBeF32Denorm(IR::Value value, uint32_t depth = 0u) {
+	value = value.Resolve();
+	if (value.IsImmediate()) {
+		const auto magnitude = std::bit_cast<uint32_t>(value.F32Value()) & 0x7fffffffu;
+		return magnitude != 0u && magnitude < 0x00800000u;
+	}
+	if (depth >= 4u) return true;
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr) return true;
+	switch (inst->GetOpcode()) {
+		case IR::ValueOpcode::ConvertF32S32:
+		case IR::ValueOpcode::ConvertF32U32:
+		case IR::ValueOpcode::ConvertF32F16:
+		case IR::ValueOpcode::ConvertF32F16Lane:
+		case IR::ValueOpcode::ConvertF32F64:
+		case IR::ValueOpcode::FPFloor32:
+		case IR::ValueOpcode::FPCeil32:
+		case IR::ValueOpcode::FPTrunc32:
+		case IR::ValueOpcode::FPRoundEven32:
+			return false;
+		case IR::ValueOpcode::FPAbs32:
+		case IR::ValueOpcode::FPNeg32:
+			return MayBeF32Denorm(inst->Arg(0), depth + 1u);
+		case IR::ValueOpcode::SelectF32:
+			return MayBeF32Denorm(inst->Arg(1), depth + 1u) ||
+			       MayBeF32Denorm(inst->Arg(2), depth + 1u);
+		default:
+			return true;
+	}
+}
+
+inline uint32_t EmitFlushedF32Operand(ValueEmitContext& ctx, const IR::Inst& inst, size_t index) {
+	const auto value = inst.Arg(index).Resolve();
+	if (!ctx.state.profile.relaxed_float && value.IsImmediate()) {
+		const auto bits = std::bit_cast<uint32_t>(value.F32Value());
+		return ConstantF32(ctx.state, (bits & 0x7fffffffu) < 0x00800000u ? bits & 0x80000000u : bits);
+	}
+	const auto id = ctx.Arg(inst, index);
+	return MayBeF32Denorm(value) ? EmitFlushF32DenormToSignedZero(ctx.state, id) : id;
+}
+
+template <spv::Op opcode>
+consteval spv::Op SwapFloatCompareOp() {
+	if constexpr (opcode == spv::OpFOrdLessThan) return spv::OpFOrdGreaterThan;
+	else if constexpr (opcode == spv::OpFOrdLessThanEqual) return spv::OpFOrdGreaterThanEqual;
+	else if constexpr (opcode == spv::OpFOrdGreaterThan) return spv::OpFOrdLessThan;
+	else if constexpr (opcode == spv::OpFOrdGreaterThanEqual) return spv::OpFOrdLessThanEqual;
+	else if constexpr (opcode == spv::OpFUnordLessThan) return spv::OpFUnordGreaterThan;
+	else if constexpr (opcode == spv::OpFUnordLessThanEqual) return spv::OpFUnordGreaterThanEqual;
+	else if constexpr (opcode == spv::OpFUnordGreaterThan) return spv::OpFUnordLessThan;
+	else if constexpr (opcode == spv::OpFUnordGreaterThanEqual) return spv::OpFUnordLessThanEqual;
+	else return opcode;
+}
+
+template <spv::Op opcode>
+uint32_t EmitFloatCompareZero32(EmitterState& state, uint32_t value) {
+	constexpr uint32_t PosMinBits = 0x00800000u;
+	constexpr uint32_t NegMinBits = 0x80800000u;
+	if constexpr (opcode == spv::OpFOrdLessThan) {
+		return EmitNative<spv::OpFOrdLessThanEqual, IR::Type::U1>(state, value,
+		                                                          ConstantF32(state, NegMinBits));
+	} else if constexpr (opcode == spv::OpFOrdLessThanEqual) {
+		return EmitNative<spv::OpFOrdLessThan, IR::Type::U1>(state, value,
+		                                                     ConstantF32(state, PosMinBits));
+	} else if constexpr (opcode == spv::OpFOrdGreaterThan) {
+		return EmitNative<spv::OpFOrdGreaterThanEqual, IR::Type::U1>(state, value,
+		                                                             ConstantF32(state, PosMinBits));
+	} else if constexpr (opcode == spv::OpFOrdGreaterThanEqual) {
+		return EmitNative<spv::OpFOrdGreaterThan, IR::Type::U1>(state, value,
+		                                                        ConstantF32(state, NegMinBits));
+	} else if constexpr (opcode == spv::OpFUnordLessThan) {
+		return EmitNative<spv::OpFUnordLessThanEqual, IR::Type::U1>(state, value,
+		                                                            ConstantF32(state, NegMinBits));
+	} else if constexpr (opcode == spv::OpFUnordLessThanEqual) {
+		return EmitNative<spv::OpFUnordLessThan, IR::Type::U1>(state, value,
+		                                                       ConstantF32(state, PosMinBits));
+	} else if constexpr (opcode == spv::OpFUnordGreaterThan) {
+		return EmitNative<spv::OpFUnordGreaterThanEqual, IR::Type::U1>(
+		    state, value, ConstantF32(state, PosMinBits));
+	} else if constexpr (opcode == spv::OpFUnordGreaterThanEqual) {
+		return EmitNative<spv::OpFUnordGreaterThan, IR::Type::U1>(state, value,
+		                                                          ConstantF32(state, NegMinBits));
+	} else {
+		const auto magnitude = EmitGlsl<GLSLstd450FAbs, IR::Type::F32>(state, value);
+		if constexpr (opcode == spv::OpFOrdEqual) {
+			return EmitNative<spv::OpFOrdLessThan, IR::Type::U1>(state, magnitude,
+			                                                     ConstantF32(state, PosMinBits));
+		} else if constexpr (opcode == spv::OpFUnordEqual) {
+			return EmitNative<spv::OpFUnordLessThan, IR::Type::U1>(state, magnitude,
+			                                                       ConstantF32(state, PosMinBits));
+		} else if constexpr (opcode == spv::OpFOrdNotEqual) {
+			return EmitNative<spv::OpFOrdGreaterThanEqual, IR::Type::U1>(
+			    state, magnitude, ConstantF32(state, PosMinBits));
+		} else {
+			return EmitNative<spv::OpFUnordGreaterThanEqual, IR::Type::U1>(
+			    state, magnitude, ConstantF32(state, PosMinBits));
+		}
+	}
+}
+
 template <spv::Op opcode>
 uint32_t EmitFloatCompare32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const bool flush = inst.Flags<IR::FPCompareFlags>().flush_input_denorms;
+	const auto lhs   = inst.Arg(0).Resolve();
+	const auto rhs   = inst.Arg(1).Resolve();
+	const auto is_zero_or_denorm_imm = [](IR::Value value) {
+		return value.IsImmediate() &&
+		       (std::bit_cast<uint32_t>(value.F32Value()) & 0x7fffffffu) < 0x00800000u;
+	};
+	if (flush && !ctx.state.profile.relaxed_float) {
+		if (!lhs.IsImmediate() && is_zero_or_denorm_imm(rhs) && MayBeF32Denorm(lhs)) {
+			return EmitFloatCompareZero32<opcode>(ctx.state, ctx.Arg(inst, 0));
+		}
+		if (is_zero_or_denorm_imm(lhs) && !rhs.IsImmediate() && MayBeF32Denorm(rhs)) {
+			return EmitFloatCompareZero32<SwapFloatCompareOp<opcode>()>(ctx.state,
+			                                                            ctx.Arg(inst, 1));
+		}
+	}
 	const auto nonzero_immediate = [&](size_t index) {
-		const auto value = inst.Arg(index);
+		const auto value = inst.Arg(index).Resolve();
 		return value.IsImmediate() &&
 		       (std::bit_cast<uint32_t>(value.F32Value()) & 0x7fffffffu) >= 0x00800000u;
 	};
 	const bool flush_values = flush && !nonzero_immediate(0) && !nonzero_immediate(1);
 	const auto operand = [&](size_t index) {
-		const auto value = inst.Arg(index);
+		const auto value = inst.Arg(index).Resolve();
 		if (flush && value.IsImmediate()) {
 			const auto bits = std::bit_cast<uint32_t>(value.F32Value());
 			return ConstantF32(ctx.state, (bits & 0x7fffffffu) < 0x00800000u
 			                                  ? bits & 0x80000000u : bits);
 		}
 		const auto id = ctx.Arg(inst, index);
-		return flush_values ? EmitFlushF32DenormToSignedZero(ctx.state, id) : id;
+		return flush_values && MayBeF32Denorm(value)
+		           ? EmitFlushF32DenormToSignedZero(ctx.state, id)
+		           : id;
 	};
 	return EmitNative<opcode, IR::Type::U1>(ctx.state, operand(0), operand(1));
 }
@@ -184,8 +301,8 @@ uint32_t              EmitFPRecip64(EmitterState& state, uint32_t arg0);
 inline constexpr auto EmitFPRecipSqrt64 = EmitGlsl<GLSLstd450InverseSqrt, IR::Type::F64, uint32_t>;
 uint32_t EmitFPFma32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
 uint32_t EmitFPMad32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
-uint32_t EmitFPMin32(EmitterState& state, uint32_t arg0, uint32_t arg1);
-uint32_t EmitFPMax32(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitFPMin32(ValueEmitContext& ctx, IR::Value arg0, IR::Value arg1);
+uint32_t EmitFPMax32(ValueEmitContext& ctx, IR::Value arg0, IR::Value arg1);
 uint32_t EmitPackedFPAdd16x2(EmitterState& state, uint32_t arg0, uint32_t arg1);
 uint32_t EmitPackedFPMul16x2(EmitterState& state, uint32_t arg0, uint32_t arg1);
 uint32_t EmitPackedFPFma16x2(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
@@ -203,15 +320,15 @@ uint32_t EmitFPAbs16(EmitterState& state, uint32_t arg0);
 uint32_t EmitFPNeg16(EmitterState& state, uint32_t arg0);
 uint32_t EmitFPMin64(EmitterState& state, uint32_t arg0, uint32_t arg1);
 uint32_t EmitFPMax64(EmitterState& state, uint32_t arg0, uint32_t arg1);
-uint32_t EmitFPMinTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
-uint32_t EmitFPMaxTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
-uint32_t EmitFPMedTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
-uint32_t EmitFPRecip32(EmitterState& state, uint32_t arg0);
+uint32_t EmitFPMinTri32(ValueEmitContext& ctx, IR::Value arg0, IR::Value arg1, IR::Value arg2);
+uint32_t EmitFPMaxTri32(ValueEmitContext& ctx, IR::Value arg0, IR::Value arg1, IR::Value arg2);
+uint32_t EmitFPMedTri32(ValueEmitContext& ctx, IR::Value arg0, IR::Value arg1, IR::Value arg2);
+uint32_t EmitFPRecip32(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t EmitFPRecipIFlag32(EmitterState& state, uint32_t arg0);
-uint32_t EmitFPRecipSqrt32(EmitterState& state, uint32_t arg0);
-uint32_t EmitFPSqrt(EmitterState& state, uint32_t arg0);
+uint32_t EmitFPRecipSqrt32(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t EmitFPSqrt(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t EmitFPExp2(EmitterState& state, uint32_t arg0);
-uint32_t EmitFPLog2(EmitterState& state, uint32_t arg0);
+uint32_t EmitFPLog2(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t EmitFPLdexp(EmitterState& state, uint32_t arg0, uint32_t arg1);
 inline constexpr auto EmitFPRoundEven32 = EmitGlsl<GLSLstd450RoundEven, IR::Type::F32, uint32_t>;
 inline constexpr auto EmitFPFloor32     = EmitGlsl<GLSLstd450Floor, IR::Type::F32, uint32_t>;

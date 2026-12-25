@@ -1,6 +1,8 @@
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/TableMode.h"
 #include "graphics/shader/shaderCompiler.h"
 
 #include <spirv-tools/libspirv.hpp>
@@ -679,11 +681,162 @@ void DeferredWalkerWarmer() {
 	}
 }
 
+void TableModeAndLdsBranchlessLoads() {
+	const auto count_op = [](std::span<const uint32_t> spirv, uint32_t opcode) {
+		uint32_t count = 0;
+		for (size_t i = 5; i < spirv.size();) {
+			const uint32_t wc = spirv[i] >> 16u;
+			const uint32_t op = spirv[i] & 0xffffu;
+			if (wc == 0 || i + wc > spirv.size()) break;
+			if (op == opcode) ++count;
+			i += wc;
+		}
+		return count;
+	};
+	constexpr uint32_t OpConvertUToPtr     = 120u;
+	constexpr uint32_t OpSelect            = 169u;
+	constexpr uint32_t OpUGreaterThanEqual = 174u;
+	constexpr uint32_t OpPhi               = 245u;
+	constexpr uint32_t OpSelectionMerge    = 247u;
+	constexpr uint32_t OpBranchConditional = 250u;
+
+	const auto compile_vs_table = [&](const std::vector<uint32_t>& code, uint64_t hash) {
+		std::array<uint32_t, 16> user_data {};
+		const auto               buf = MakeSharp(ConstantAddress, 64u, Format32UInt, SwizzleXyzw, 0u);
+		std::copy_n(buf.begin(), 4u, user_data.begin());
+		ShaderVertexInputInfo vs_info {};
+		vs_info.logical_stage = ShaderType::Vertex;
+		vs_info.wave_size     = 64;
+		Recompiler::Spirv::Profile profile {};
+		profile.robust_buffer_access = true;
+		profile.select_guarded_loads = false;
+		const std::vector<uint32_t> plan_ud(16, 0u);
+		Recompiler::CompileOptions  opts;
+		opts.stage              = ShaderType::Vertex;
+		opts.wave_size          = 64;
+		opts.host_subgroup_size = 64;
+		opts.user_data_base     = 8;
+		opts.shader_hash        = hash;
+		opts.dump_ir            = false;
+		opts.profile            = &profile;
+		opts.user_data          = plan_ud;
+		opts.input_info.vertex  = &vs_info;
+		opts.table_mode         = true;
+		const auto source       = Recompiler::PrepareShaderSource(code, opts);
+		auto       translated   = Recompiler::TranslateProgram(source.decoded, opts);
+		const auto plan         = IR::ExtractResourcePlan(translated.program);
+		const IR::SrtRuntime       runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
+		IR::ResourceSnapshot       snapshot;
+		IR::ResourceSpecialization spec;
+		Check(IR::MaterializeResources(plan, runtime, snapshot, spec), "table_mode MaterializeResources failed");
+		return Recompiler::CompileProgram(std::move(translated), opts, spec, 0);
+	};
+
+	const std::vector<uint32_t> ro_vs {
+	    0xf4280304u, 0xfa000000u,
+	    0xbf8c0000u,
+	    0x7e00020cu,
+	    0xe03c1000u, 0x80020000u,
+	    0xbf8c0000u,
+	    0x4a00020du,
+	    0x4a02040eu,
+	    0x4a04060fu,
+	    0xf80008cfu, 0x03020100u,
+	    0xbf810000u,
+	};
+	const auto ro = compile_vs_table(ro_vs, 0x7ab1e001ull);
+	std::string ro_msg;
+	Check(!ro.spirv.empty() && ro.table_refusal.empty() && ValidateSpirv(ro.spirv, ro_msg),
+	      "ro table_mode SPIR-V invalid: " + ro.table_refusal + " " + ro_msg);
+	Check(count_op(ro.spirv, OpSelectionMerge) == 0u && count_op(ro.spirv, OpBranchConditional) == 0u &&
+	          count_op(ro.spirv, OpPhi) == 0u,
+	      "ro table_mode loads emitted branch diamonds (br=" +
+	          std::to_string(count_op(ro.spirv, OpBranchConditional)) + ")");
+	Check(count_op(ro.spirv, OpUGreaterThanEqual) == 0u, "ro table_mode emitted dead zero-prefix overflow guard");
+	Check(count_op(ro.spirv, OpSelect) >= 8u, "ro table_mode loads missing speculative selects");
+	Check(count_op(ro.spirv, OpConvertUToPtr) <= 6u,
+	      "ro table_mode failed to cache OpConvertUToPtr (got " +
+	          std::to_string(count_op(ro.spirv, OpConvertUToPtr)) + ")");
+
+	const std::vector<uint32_t> rw_vs {
+	    0xf4200304u, 0xfa000000u,
+	    0xbf8c0000u,
+	    0x7e00020cu,
+	    0xe0301000u, 0x80020100u,
+	    0xbf8c0000u,
+	    0xe0701004u, 0x80020100u,
+	    0xbf8c0000u,
+	    0xf80008cfu, 0x01010101u,
+	    0xbf810000u,
+	};
+	const auto rw = compile_vs_table(rw_vs, 0x7ab1e002ull);
+	std::string rw_msg;
+	Check(!rw.spirv.empty() && rw.table_refusal.empty() && ValidateSpirv(rw.spirv, rw_msg),
+	      "rw table_mode SPIR-V invalid: " + rw.table_refusal + " " + rw_msg);
+	Check(count_op(rw.spirv, OpBranchConditional) >= 2u && count_op(rw.spirv, OpPhi) >= 1u,
+	      "written table_mode buffer must keep branch guard on load and store (br=" +
+	          std::to_string(count_op(rw.spirv, OpBranchConditional)) +
+	          " phi=" + std::to_string(count_op(rw.spirv, OpPhi)) +
+	          " sel=" + std::to_string(count_op(rw.spirv, OpSelect)) +
+	          " written=" + std::to_string(!rw.program.info.buffers.empty() && rw.program.info.buffers[0].written) + ")");
+
+	const std::vector<uint32_t> lds_cs {
+	    0x7e000280u,
+	    0xd8d80000u, 0x01000000u,
+	    0xdbf80000u, 0x02000000u,
+	    0xbf8c0000u,
+	    0x4a040401u,
+	    0xe0701000u, 0x80000200u,
+	    0xbf810000u,
+	};
+	std::array<uint32_t, 16> cs_user_data {};
+	const auto               out_buf = MakeSharp(OutputAddress, 64u, Format32UInt, SwizzleXyzw, 0u);
+	std::copy_n(out_buf.begin(), 4u, cs_user_data.begin());
+	ShaderComputeInputInfo cs_info {};
+	cs_info.wave_size          = 32;
+	cs_info.host_subgroup_size = 32;
+	cs_info.threads_num[0]     = 32;
+	cs_info.threads_num[1]     = 1;
+	cs_info.threads_num[2]     = 1;
+	cs_info.thread_ids_num     = 1;
+	cs_info.lds_size_dwords    = 256;
+	Recompiler::Spirv::Profile cs_profile {};
+	cs_profile.robust_buffer_access = true;
+	cs_profile.select_guarded_loads = false;
+	const std::vector<uint32_t> cs_plan_ud(16, 0u);
+	Recompiler::CompileOptions  cs_opts;
+	cs_opts.stage              = ShaderType::Compute;
+	cs_opts.wave_size          = 32;
+	cs_opts.host_subgroup_size = 32;
+	cs_opts.shader_hash        = 0x1d5b001ull;
+	cs_opts.dump_ir            = false;
+	cs_opts.profile            = &cs_profile;
+	cs_opts.user_data          = cs_plan_ud;
+	cs_opts.input_info.compute = &cs_info;
+	const auto cs_src          = Recompiler::PrepareShaderSource(lds_cs, cs_opts);
+	auto       cs_translated   = Recompiler::TranslateProgram(cs_src.decoded, cs_opts);
+	const auto cs_plan         = IR::ExtractResourcePlan(cs_translated.program);
+	const IR::SrtRuntime       cs_runtime {.user_data = cs_user_data, .read_specialization_memory = ReadMemory};
+	IR::ResourceSnapshot       cs_snap;
+	IR::ResourceSpecialization cs_spec;
+	Check(IR::MaterializeResources(cs_plan, cs_runtime, cs_snap, cs_spec), "lds MaterializeResources failed");
+	const auto  lds = Recompiler::CompileProgram(std::move(cs_translated), cs_opts, cs_spec, 0);
+	std::string lds_msg;
+	Check(!lds.spirv.empty() && ValidateSpirv(lds.spirv, lds_msg), "lds branchless SPIR-V invalid: " + lds_msg);
+	Check(count_op(lds.spirv, OpBranchConditional) <= 3u,
+	      "workgroup LDS loads emitted inner bounds-check branches (br=" +
+	          std::to_string(count_op(lds.spirv, OpBranchConditional)) + ")");
+	Check(count_op(lds.spirv, OpSelect) >= 5u,
+	      "workgroup LDS loads missing branchless clamped selects (sel=" +
+	          std::to_string(count_op(lds.spirv, OpSelect)) + ")");
+}
+
 }
 
 int main() {
 	Common::SoftExitScope soft;
 	IR::ConfigureRecompiler();
+	TableModeAndLdsBranchlessLoads();
 	RuntimeOffsetDescriptors(RecordIndex::UserData);
 	RuntimeOffsetDescriptors(RecordIndex::IndependentAlignment);
 	RuntimeOffsetDescriptors(RecordIndex::FirstLane);

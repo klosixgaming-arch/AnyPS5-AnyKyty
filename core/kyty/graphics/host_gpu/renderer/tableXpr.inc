@@ -340,7 +340,7 @@ struct RenderExecutor::TableXpr {
 	uint64_t                  images_epoch = 0;
 	uint64_t                  draw_seq = 0;
 	struct HeldBuffer {
-		uint64_t begin = 0, end = 0, cpu_epoch = 0, registration = 0;
+		uint64_t begin = 0, end = 0, cpu_epoch = 0, registration = 0, global_cpu_epoch = 0;
 		Buffer*  buffer = nullptr;
 	};
 	HeldBuffer                   args;
@@ -349,8 +349,12 @@ struct RenderExecutor::TableXpr {
 		std::array<uint32_t, 4> words {};
 		uint32_t                dwords = 0, special = 0;
 		vk::DeviceAddress       device = 0;
-		uint64_t                address = 0, size = 0, cpu_epoch = 0, registration = 0;
+		uint64_t                global_cpu_epoch = 0, size = 0, cpu_epoch = 0, registration = 0;
+		[[nodiscard]] uint64_t Address() const noexcept {
+			return uint64_t {words[0]} | ((uint64_t {words[1]} & 0xffffu) << 32u);
+		}
 	};
+	static_assert(sizeof(ResolvedBuffer) == 64);
 	static constexpr uint64_t RingCopyMark = uint64_t {1} << 63u;
 	static constexpr size_t           ResolvedEntries = 65536;
 	std::unique_ptr<ResolvedBuffer[]> resolved = std::make_unique<ResolvedBuffer[]>(ResolvedEntries);
@@ -1530,7 +1534,7 @@ void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<con
 }
 
 bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,
-                                 std::array<vk::DeviceAddress, 2>& blocks, bool* writes) {
+                                 std::array<vk::DeviceAddress, 2>& blocks, vk::PipelineStageFlags* write_stages) {
 	auto&      table        = OwnTable();
 	auto&      buffer_cache = m_context.GetBufferCache();
 	auto&      textures     = m_context.GetTextureCache();
@@ -1612,6 +1616,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	table.gathered = nullptr;
 	auto* const spec = Spec::Current();
 	auto        registration = buffer_cache.RegistrationEpoch();
+	const auto  cur_global_cpu = RegionManager::CpuDirtyEpoch();
+	auto* const host_copies    = spec == nullptr && upload.IsCoherent() && GuestGpu::IsGpuThread()
+	                                 ? m_context.GetCommandScheduler().HostCopies()
+	                                 : nullptr;
 	for (uint32_t st = 0; st < stages; ++st) {
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
@@ -1641,9 +1649,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				return Spec::Refuse("blocks: another V# specialization"), false;
 			}
 			if (resource.written || resource.atomic) {
-				if (writes != nullptr && resource.written && (uint64_t {words4[0]} | (words4[1] & 0xffffu)) != 0 &&
-				    words4[2] != 0)
-					*writes = true;
+				if (write_stages != nullptr && resource.written &&
+				    (uint64_t {words4[0]} | (words4[1] & 0xffffu)) != 0 && words4[2] != 0)
+					*write_stages |= st == 0 ? vk::PipelineStageFlagBits::eVertexShader
+					                         : vk::PipelineStageFlagBits::eFragmentShader;
 				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::WrittenEntries - 1)];
 				if (proof.special != table.special_generation || proof.words != words4) {
 					const auto [clamped_address, clamped_size] = range_of(words4);
@@ -1673,13 +1682,19 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				block[plan.BufferDword(i) + 4] = stride;
 				continue;
 			}
-			auto& held    = *entries[i].second;
+			auto& held = *entries[i].second;
 			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
+			const bool     same_words   = current;
+			const uint64_t prev_address = held.Address();
+			const uint64_t prev_size    = held.size;
+			const uint32_t prev_special = held.special;
 			if (current && (held.registration & TableXpr::RingCopyMark) != 0) {
 				if (Role() == 0 && spec == nullptr &&
 				    held.registration == (TableXpr::RingCopyMark | DrawWindow()) &&
-				    mirror_cpu_epoch(held.address, held.size) == held.cpu_epoch &&
-				    !buffer_cache.IsRegionGpuModified(held.address, held.size)) {
+				    ((held.cpu_epoch != 0 && held.global_cpu_epoch == cur_global_cpu) ||
+				     mirror_cpu_epoch(held.Address(), held.size) == held.cpu_epoch) &&
+				    !buffer_cache.IsRegionGpuModified(held.Address(), held.size)) {
+					if (held.cpu_epoch != 0) held.global_cpu_epoch = cur_global_cpu;
 					LiveCounters::Add(LiveCounters::TableRingShared);
 					LiveCounters::Add(LiveCounters::TableRingSharedBytes, held.size);
 					const auto [word, stride]      = word_of(words4);
@@ -1692,30 +1707,38 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				}
 				current = false;
 			}
-			if (current && held.size != 0 && spec != nullptr && spec->JournalIntersects(held.address, held.size))
+			if (current && held.size != 0 && spec != nullptr && spec->JournalIntersects(held.Address(), held.size))
 				current = false;
 			if (current && held.size != 0 && held.registration != registration) {
-				for (auto region = held.address / TRACKER_REGION_SIZE, last = (held.address + held.size - 1) / TRACKER_REGION_SIZE;
+				for (auto region = held.Address() / TRACKER_REGION_SIZE, last = (held.Address() + held.size - 1) / TRACKER_REGION_SIZE;
 				     current && region <= last; ++region)
 					current = buffer_cache.RegionRegistrationEpoch(region * TRACKER_REGION_SIZE) <= held.registration;
 				if (current) held.registration = registration;
 			}
 			if (current && held.size != 0) {
-				const auto epoch = spec == nullptr ? mirror_cpu_epoch(held.address, held.size) : cpu_epoch(held.address, held.size);
-				if (epoch == 0 || epoch != held.cpu_epoch) {
-					LiveCensus::Scope reprove(LiveCensus::DrawPhase, 0x7ab1e, 6);
-					current = range_clean(held.address, held.size, spec != nullptr);
-					if (current) held.cpu_epoch = epoch;
+				if (spec != nullptr || held.cpu_epoch == 0 || held.global_cpu_epoch != cur_global_cpu) {
+					const auto epoch =
+					    spec == nullptr ? mirror_cpu_epoch(held.Address(), held.size) : cpu_epoch(held.Address(), held.size);
+					if (epoch == 0 || epoch != held.cpu_epoch) {
+						LiveCensus::Scope reprove(LiveCensus::DrawPhase, 0x7ab1e, 6);
+						current = range_clean(held.Address(), held.size, spec != nullptr);
+						if (current) held.cpu_epoch = epoch;
+					}
+					if (current && spec == nullptr && held.cpu_epoch != 0) held.global_cpu_epoch = cur_global_cpu;
 				}
 			}
 			if (!current) {
 				LiveCensus::Scope resolve(LiveCensus::DrawPhase, 0x7ab1e, 5);
 				held = {};
 				TableXpr::ResolvedBuffer fresh {.words = words4, .device = null_device};
-				const auto [address, size] = range_of(words4);
-				if (formatted || size < requested_of(words4)) fresh.special = table.special_generation;
+				const auto [address, size] = same_words ? std::pair<uint64_t, uint64_t> {prev_address, prev_size} : range_of(words4);
+				if (same_words) {
+					if (prev_special == table.special_generation || formatted) fresh.special = table.special_generation;
+				} else if (formatted || size < requested_of(words4)) {
+					fresh.special = table.special_generation;
+				}
 				if (size != 0) {
-					if (address % 4 != 0 || (formatted && image_starts(address)))
+					if (address % 4 != 0 || (formatted && !(same_words && prev_special == table.special_generation) && image_starts(address)))
 						return Spec::Refuse(address % 4 != 0 ? "blocks: read unaligned" : "blocks: read image start"), false;
 					const bool cpu_written = buffer_cache.IsRegionCpuDirty(address, size) &&
 					                         !buffer_cache.IsRegionGpuModified(address, size);
@@ -1734,30 +1757,40 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							device = shared->device;
 							LiveCounters::Add(LiveCounters::TableRingShared);
 							LiveCounters::Add(LiveCounters::TableRingSharedBytes, size);
-						} else if (auto [mapped, offset] = upload.Map(size, 16, false);
-						           mapped != nullptr && Libs::LibKernel::Memory::TryReadBacking(address, mapped, size)) {
-							upload.Commit();
-							if (spec != nullptr) spec->NoteCleanRead(address, size);
-							device = upload.BufferDeviceAddress() + offset;
-							LiveCounters::Add(LiveCounters::TableRingCopies);
-							LiveCounters::Add(LiveCounters::TableRingBytes, size);
-							if (shared != nullptr && cpu != 0)
-								*shared = {.address     = address,
-								           .size        = size,
-								           .observation = observation,
-								           .tick        = tick,
-								           .cpu_epoch   = cpu,
-								           .device      = device};
+						} else if (auto [mapped, offset] = upload.Map(size, 16, false); mapped != nullptr) {
+							bool copied = false;
+							if (host_copies != nullptr) {
+								if (const auto* src = Libs::LibKernel::Memory::FindBackingPointer(address, size);
+								    src != nullptr) {
+									host_copies->CopyInline(mapped, src, size);
+									copied = true;
+								}
+							}
+							if (!copied) copied = Libs::LibKernel::Memory::TryReadBacking(address, mapped, size);
+							if (copied) {
+								upload.Commit();
+								if (spec != nullptr) spec->NoteCleanRead(address, size);
+								device = upload.BufferDeviceAddress() + offset;
+								LiveCounters::Add(LiveCounters::TableRingCopies);
+								LiveCounters::Add(LiveCounters::TableRingBytes, size);
+								if (shared != nullptr && cpu != 0)
+									*shared = {.address     = address,
+									           .size        = size,
+									           .observation = observation,
+									           .tick        = tick,
+									           .cpu_epoch   = cpu,
+									           .device      = device};
+							}
 						}
 						if (device != 0 && shared != nullptr && cpu != 0)
-							held = {.words        = words4,
-							        .dwords       = static_cast<uint32_t>(size / 4),
-							        .special      = fresh.special,
-							        .device       = device,
-							        .address      = address,
-							        .size         = size,
-							        .cpu_epoch    = cpu,
-							        .registration = TableXpr::RingCopyMark | observation};
+							held = {.words            = words4,
+							        .dwords           = static_cast<uint32_t>(size / 4),
+							        .special          = fresh.special,
+							        .device           = device,
+							        .global_cpu_epoch = cur_global_cpu,
+							        .size             = size,
+							        .cpu_epoch        = cpu,
+							        .registration     = TableXpr::RingCopyMark | observation};
 						if (device != 0) {
 							const auto [word, stride]      = word_of(words4);
 							block[plan.BufferDword(i)]     = static_cast<uint32_t>(device);
@@ -1783,15 +1816,15 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					                      ? 0u
 					                      : (spec == nullptr ? mirror_cpu_epoch(address, size)
 					                                         : buffer_cache.CpuModificationEpoch(address, size));
-					fresh.device       = owner->BufferDeviceAddress() + offset;
-					fresh.dwords       = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
-					fresh.address      = address;
-					fresh.size         = size;
-					fresh.registration = spec != nullptr ? registration_before : registration;
+					fresh.device           = owner->BufferDeviceAddress() + offset;
+					fresh.dwords           = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
+					fresh.global_cpu_epoch = (spec == nullptr && fresh.cpu_epoch != 0u) ? cur_global_cpu : 0u;
+					fresh.size             = size;
+					fresh.registration     = spec != nullptr ? registration_before : registration;
 				}
 				held = fresh;
 			}
-			if (spec != nullptr && held.size != 0) spec->NoteBufferRange(held.address, held.size);
+			if (spec != nullptr && held.size != 0) spec->NoteBufferRange(held.Address(), held.size);
 			const auto [word, stride]      = word_of(words4);
 			block[plan.BufferDword(i)]     = static_cast<uint32_t>(held.device);
 			block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(held.device >> 32u);
@@ -1800,9 +1833,18 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[plan.BufferDword(i) + 4] = stride;
 		}
 		if (plan.BlockDwords() != 0) {
-			const auto copied = spec == nullptr
-			                        ? std::optional<uint64_t> {upload.Copy(block.data(), block.size() * sizeof(uint32_t), 16)}
-			                        : upload.TryCopy(block.data(), block.size() * sizeof(uint32_t), 16);
+			const auto bytes = block.size() * sizeof(uint32_t);
+			std::optional<uint64_t> copied;
+			if (host_copies != nullptr) {
+				if (auto [mapped, offset] = upload.Map(bytes, 16); mapped != nullptr) {
+					host_copies->CopyInline(mapped, block.data(), bytes);
+					upload.Commit();
+					copied = offset;
+				}
+			} else {
+				copied = spec == nullptr ? std::optional<uint64_t> {upload.Copy(block.data(), bytes, 16)}
+				                         : upload.TryCopy(block.data(), bytes, 16);
+			}
 			if (!copied) return Spec::Refuse("table: upload ring busy"), false;
 			blocks[st] = upload.BufferDeviceAddress() + *copied;
 		}
@@ -2149,14 +2191,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		}
 		return cpu_epoch(address, size);
 	};
+	const uint64_t cur_global_cpu = RegionManager::CpuDirtyEpoch();
 	const auto obtain = [&](TableXpr::HeldBuffer& held, uint64_t address, uint64_t size,
 	                        auto&& prepare) -> std::pair<Buffer*, uint64_t> {
 		const auto* spec = spec_state;
 		if (held.buffer != nullptr && address >= held.begin && address + size <= held.end &&
 		    held.registration == buffer_cache.RegistrationEpoch() && held.cpu_epoch != 0 &&
-		    (spec == nullptr ? mirror_cpu_epoch(held.begin, held.end - held.begin)
-		                     : cpu_epoch(held.begin, held.end - held.begin)) == held.cpu_epoch &&
+		    ((spec == nullptr && held.global_cpu_epoch == cur_global_cpu) ||
+		     (spec == nullptr ? mirror_cpu_epoch(held.begin, held.end - held.begin)
+		                      : cpu_epoch(held.begin, held.end - held.begin)) == held.cpu_epoch) &&
 		    (spec == nullptr || !spec->JournalIntersects(address, size))) {
+			if (spec == nullptr) held.global_cpu_epoch = cur_global_cpu;
 			if (spec != nullptr) spec_state->NoteBufferRange(address, size);
 			return {held.buffer, held.buffer->Offset(address)};
 		}
@@ -2178,17 +2223,21 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 				const auto epoch = spec == nullptr ? mirror_cpu_epoch(begin, end - begin)
 				                                   : buffer_cache.CpuModificationEpoch(begin, end - begin);
 				if (epoch != 0 && (!modified || !buffer_cache.IsRegionCpuDirty(begin, end - begin)))
-					held = {begin, end, epoch, spec_state != nullptr ? registration_before : buffer_cache.RegistrationEpoch(),
+					held = {begin,
+					        end,
+					        epoch,
+					        spec_state != nullptr ? registration_before : buffer_cache.RegistrationEpoch(),
+					        spec == nullptr ? cur_global_cpu : 0u,
 					        result.first};
 			}
 		}
 		return result;
 	};
 	std::array<vk::DeviceAddress, 2> blocks {};
-	bool                             writes = false;
+	vk::PipelineStageFlags           write_stages {};
 	TablePrepareBda(active, user_data);
 	const auto registration = buffer_cache.RegistrationEpoch();
-	if (!TableBlocks(active, user_data, blocks, &writes))
+	if (!TableBlocks(active, user_data, blocks, &write_stages))
 		return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: blocks"), TableResult::Native;
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 9);
@@ -2336,6 +2385,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			            draw_state.rendering.num_color_attachments);
 		return Spec::Refuse("table: variant colors"), TableResult::Native;
 	}
+	if (write_stages && !buffer.HasPendingShaderWrites()) {
+		buffer.EndRendering();
+		ShaderWriteHazardBarrier(vk_buffer, write_stages);
+	}
 	if (htile_clear_target != nullptr) {
 		auto clear_view        = htile_clear_target->view;
 		clear_view.layer_count = std::min(clear_view.layer_count, draw_state.rendering.num_layers);
@@ -2422,9 +2475,15 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			vk_buffer.drawIndexedIndirect(arguments[group].first->Handle(), arguments[group].second, group_sizes[group],
 			                              static_cast<uint32_t>(stride));
 	}
-	if (writes) {
-		m_context.GetCommandScheduler().EndRendering();
-		ShaderWriteBarrier(vk_buffer, vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader);
+	if (write_stages) {
+		if (own) {
+			buffer.DeferShaderWriteBarrier(write_stages);
+			m_shader_write_queue    = m_guest_queue;
+			m_shader_write_deferred = true;
+		} else {
+			buffer.EndRendering();
+			ShaderWriteBarrier(vk_buffer, write_stages);
+		}
 	}
 	emit.generation  = dynamic.Generation();
 	emit.state       = &draw_state;

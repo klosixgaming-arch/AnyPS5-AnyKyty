@@ -18,7 +18,7 @@ struct DescriptorValue {
 	}
 };
 
-enum class UniformFillKind { None, Buffer, Image, Replicate, Copy };
+enum class UniformFillKind { None, Buffer, Image, Replicate, Copy, ColorImage2D };
 
 struct UniformFill {
 	UniformFillKind          kind         = UniformFillKind::None;
@@ -29,6 +29,8 @@ struct UniformFill {
 	uint32_t                 bounded_elements = 0;
 	uint32_t                 source           = 0;
 	uint32_t                 pattern_elements = 0;
+	std::array<uint32_t, 4>  color_values {};
+	std::array<uint32_t, 2>  image_offset {};
 
 	bool operator==(const UniformFill&) const = default;
 };

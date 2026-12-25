@@ -297,6 +297,12 @@ void Builder::AddName(uint32_t target, const char* name) {
 }
 
 void Builder::AddFunction(std::span<const uint32_t> words) {
+	if (!words.empty()) {
+		const auto opcode = static_cast<spv::Op>(words[0] & spv::OpCodeMask);
+		if (opcode == spv::OpLabel || opcode == spv::OpFunction || opcode == spv::OpFunctionEnd) {
+			++m_label_epoch;
+		}
+	}
 	AppendInstructionWords(m_functions, words.data(), words.size());
 }
 
