@@ -1463,12 +1463,12 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 	}
 	uint64_t mapped_version = m_mapped_ranges_version;
 	lock.unlock();
-	for (const auto& [begin, end]: m_dma_spans) {
-		if (bind_spans) {
+	if (bind_spans) {
+		for (const auto& [begin, end]: m_dma_spans) {
 			m_buffer_cache.RequestDeviceRange(begin, end - begin);
-		} else {
-			m_buffer_cache.RequestUnimportedRange(begin, end - begin);
 		}
+	} else if (!m_dma_spans.empty()) {
+		m_buffer_cache.RequestUnimportedSpans(m_dma_spans);
 	}
 	if (!m_dma_sets.empty()) {
 		std::array<uint64_t, 3> bound_layout {};
@@ -1488,18 +1488,21 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 				PendingTableRequest pending {table, {}};
 				table->ranges.ForEach([&](uint64_t first, uint64_t last) {
 					m_mapped_ranges.ForEachInRange(first, last - first, [&](uint64_t start, uint64_t end) {
-						pending.spans.emplace_back(start, end - start);
+						pending.spans.emplace_back(start, end);
 					});
 				});
 				pending_tables.push_back(std::move(pending));
 			}
 		}
 		for (const auto& pending: pending_tables) {
-			const auto requested = m_buffer_cache.RegisterEpoch();
-			for (const auto& [start, length]: pending.spans) {
-				m_buffer_cache.RequestUnimportedRange(start, length);
+			const auto requested  = m_buffer_cache.RegisterEpoch();
+			const auto reg_before = m_buffer_cache.RegistrationEpoch();
+			m_buffer_cache.RequestUnimportedSpans(pending.spans);
+			if (m_buffer_cache.RegistrationEpoch() == reg_before) {
+				pending.table->bound_in = {mapped_version, reg_before, m_buffer_cache.ImportGeneration()};
+			} else {
+				pending.table->bound_in = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
 			}
-			pending.table->bound_in = bound_layout;
 			if (m_buffer_cache.RegisterEpoch() != requested) {
 				pending.table->synced_in = {};
 			}

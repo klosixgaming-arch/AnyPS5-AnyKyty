@@ -91,6 +91,7 @@ public:
 	void Import(uint64_t vaddr, uint64_t size);
 	void Refresh(uint64_t vaddr, uint64_t size);
 	void Claim(uint64_t vaddr, uint64_t size);
+	void ClaimSpans(std::span<const std::pair<uint64_t, uint64_t>> spans);
 	void Publish();
 	void Forget(uint64_t vaddr, uint64_t size);
 	void Reap();
