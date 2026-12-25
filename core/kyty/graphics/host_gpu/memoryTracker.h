@@ -247,8 +247,9 @@ public:
 	[[nodiscard]] bool TouchesCommandMemory(uint64_t vaddr, uint64_t size) const noexcept {
 		TrackerTrace::Call trace(TrackerTrace::Op::TouchesCommandMemory, vaddr, size);
 		const bool result = [&] {
-			if (size == 0) return false;
-			for (auto block = vaddr & ~(CommandBlocks::BlockSize - 1); block < vaddr + size; block += CommandBlocks::BlockSize) {
+			if (size == 0 || vaddr >= CommandBlocks::AddressSize) return false;
+			const auto end = size > CommandBlocks::AddressSize - vaddr ? CommandBlocks::AddressSize : vaddr + size;
+			for (auto block = vaddr & ~(CommandBlocks::BlockSize - 1); block < end; block += CommandBlocks::BlockSize) {
 				if (m_command_blocks.Contains(block) || m_segment_blocks.Contains(block)) return true;
 			}
 			return false;

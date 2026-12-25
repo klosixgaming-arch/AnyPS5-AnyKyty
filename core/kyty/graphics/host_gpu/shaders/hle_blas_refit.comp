@@ -259,7 +259,7 @@ void BoxJob(uint job_index) {
 		s_tail     = 0;
 		s_size = min(LoadGuestU32(blas + kHeaderOffsets[min(pc.header_layout, 2u)][5]) + 1u, 1u << 20);
 		s_base = atomicAdd(state.pool_cursor, s_size);
-		if (blas == 0 || s_base + s_size > pc.pool_capacity || s_base + s_size < s_base) {
+		if (blas == 0 || s_size == 0u || s_base >= pc.pool_capacity || s_size > pc.pool_capacity - s_base) {
 			s_overflow = 1;
 		} else {
 			U32Ref(pc.pool + uint64_t(s_base) * 4).v = 0x25u;

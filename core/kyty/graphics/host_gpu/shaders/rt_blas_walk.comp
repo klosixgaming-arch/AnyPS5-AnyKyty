@@ -333,12 +333,12 @@ void main() {
 			}
 		}
 		const uint limit = BlasNodeLimit(blas_va) + 1;
-		s_queue_size = min(queue_size > 16 ? min(queue_size, limit) : limit, kMaxQueue);
+		s_queue_size = max(min(queue_size > 16 ? min(queue_size, limit) : limit, kMaxQueue), 1u);
 		if (pc.mode == MODE_COUNT) {
 			s_queue_size = min(s_queue_size, max(pc.pool_capacity / 4u / gl_NumWorkGroups.x, 64u));
 		}
 		s_queue_base = atomicAdd(state.pool_cursor, s_queue_size);
-		if (s_queue_base + s_queue_size > pc.pool_capacity || s_queue_base + s_queue_size < s_queue_base) {
+		if (s_queue_base >= pc.pool_capacity || s_queue_size > pc.pool_capacity - s_queue_base) {
 			s_queue_size = 0;
 			s_overflow   = 4u;
 			atomicAdd(state.pool_overflow, 1u);
