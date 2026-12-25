@@ -1,7 +1,9 @@
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include <spirv-tools/libspirv.hpp>
+#include <spirv/unified1/GLSL.std.450.h>
 
 #include <algorithm>
 #include <array>
@@ -74,7 +76,7 @@ int NoDevice(const char* why) {
 	return SkippedExit;
 }
 
-std::optional<Gpu> OpenGpu(const char*& why) {
+std::optional<Gpu> OpenGpu(const char*& why, bool enable_float16 = false) {
 	static const vk::detail::DynamicLoader loader;
 	if (!loader.success()) {
 		why = "the Vulkan loader is missing";
@@ -130,7 +132,13 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 	features.pNext   = &features11;
 	gpu.physical.getFeatures2(&features);
 	features13.robustImageAccess = VK_FALSE;
-	features12.shaderFloat16 = VK_FALSE;
+	if (!enable_float16) {
+		features12.shaderFloat16 = VK_FALSE;
+	} else if (features12.shaderFloat16 == VK_FALSE) {
+		gpu.instance.destroy();
+		why = "shaderFloat16 is not supported";
+		return std::nullopt;
+	}
 	features.features.shaderInt16 = VK_FALSE;
 	features.features.robustBufferAccess = VK_FALSE;
 
@@ -570,7 +578,7 @@ void CheckHalf(uint32_t actual, uint32_t expected, const std::string& what) {
 	Check(actual == expected || (IsNan(actual) && IsNan(expected)), what + ": got " + Hex(actual) + ", expected " + Hex(expected));
 }
 
-void Verify(const uint32_t* words) {
+void Verify(const uint32_t* words, bool native = false, bool check_fma = true) {
 	for (uint32_t i = 0; i < Samples; ++i) {
 		const auto* in = words + i * Stride;
 		const auto* out = in + Inputs;
@@ -584,12 +592,21 @@ void Verify(const uint32_t* words) {
 		const std::array<uint32_t, 7> exact {
 		    a, a, in[0] >> 16u, (in[0] & 0xffff0000u) | b, (in[0] & 0xffffu) | (b << 16u), a & 0x7fffu, a ^ 0x8000u,
 		};
-		for (uint32_t j = 0; j < exact.size(); ++j) Check(out[2 + j] == exact[j], what + ": bits operation " + std::to_string(j));
+		for (uint32_t j = 0; j < exact.size(); ++j) {
+			if (native && j >= 5u) {
+				CheckHalf(out[2 + j], exact[j], what + ": bits operation " + std::to_string(j));
+			} else {
+				Check(out[2 + j] == exact[j], what + ": bits operation " + std::to_string(j));
+			}
+		}
 		const std::array<uint32_t, 6> scalar {
 		    Fma(a, 0x3c00u, b), Fma(a, 0x3c00u, b ^ 0x8000u), Fma(a, b, (a ^ b) & 0x8000u),
 		    Fma(a, b, c), MinMax(a, b, false), MinMax(a, b, true),
 		};
-		for (uint32_t j = 0; j < scalar.size(); ++j) CheckHalf(out[9 + j], scalar[j], what + ": scalar operation " + std::to_string(j));
+		for (uint32_t j = 0; j < scalar.size(); ++j) {
+			if (!check_fma && j == 3u) continue;
+			CheckHalf(out[9 + j], scalar[j], what + ": scalar operation " + std::to_string(j));
+		}
 		for (uint32_t lane = 0; lane < 2; ++lane) {
 			const auto lhs = (in[0] >> (lane * 16u)) & 0xffffu;
 			const auto rhs = (in[1] >> (lane * 16u)) & 0xffffu;
@@ -599,6 +616,7 @@ void Verify(const uint32_t* words) {
 			    MinMax(lhs, rhs, false), MinMax(lhs, rhs, true),
 			};
 			for (uint32_t j = 0; j < packed.size(); ++j) {
+				if (!check_fma && j == 2u) continue;
 				CheckHalf((out[15 + j] >> (lane * 16u)) & 0xffffu, packed[j], what + ": packed operation " + std::to_string(j));
 			}
 		}
@@ -613,6 +631,130 @@ void Verify(const uint32_t* words) {
 	}
 }
 
+void ValidateNativeF16AndDenormCodegen() {
+	const auto compile = [](const std::vector<uint32_t>& code, uint64_t hash) {
+		ShaderComputeInputInfo info {};
+		info.wave_size          = 32;
+		info.host_subgroup_size = 32;
+		info.threads_num[0]     = 32;
+		info.threads_num[1]     = 1;
+		info.threads_num[2]     = 1;
+		info.thread_ids_num     = 1;
+		std::vector<uint32_t> user(16, 0u);
+		user[0] = 0x10000000u;
+		user[2] = 1024u;
+		user[3] = 0x00fac000u | (3u << 28u);
+		user[4] = 0x20000000u;
+		user[6] = 1024u;
+		user[7] = 0x00fac000u | (3u << 28u);
+		Recompiler::CompileOptions options;
+		options.stage              = ShaderType::Compute;
+		options.wave_size          = 32;
+		options.shader_hash        = hash;
+		options.user_data          = user;
+		options.input_info.compute = &info;
+		const auto source     = Recompiler::PrepareShaderSource(code, options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		Recompiler::IR::ResourceSpecialization specialization;
+		specialization.buffers.resize(translated.program.info.buffers.size());
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		RequireValid(compiled.spirv, "native F16/denorm codegen test");
+		return compiled.spirv;
+	};
+	const auto append_vop1 = [](std::vector<uint32_t>& code, uint32_t op, uint32_t dst, uint32_t src0) {
+		code.push_back(0x7e000000u | (dst << 17u) | (op << 9u) | src0);
+	};
+	const auto append_vop3 = [](std::vector<uint32_t>& code, uint32_t op, uint32_t dst, uint32_t src0,
+	                            uint32_t src1, uint32_t src2) {
+		code.push_back(0xd4000000u | (op << 16u) | dst);
+		code.push_back(src0 | (src1 << 9u) | (src2 << 18u));
+	};
+	const auto append_mubuf = [](std::vector<uint32_t>& code, uint32_t op, uint32_t vdata, uint32_t vaddr,
+	                             uint32_t srsrc, uint32_t offset) {
+		code.push_back(0xe0000000u | (op << 18u) | (1u << 12u) | offset);
+		code.push_back((vaddr & 0xffu) | ((vdata & 0xffu) << 8u) | ((srsrc / 4u) << 16u) | (0x80u << 24u));
+	};
+	const auto count_ext = [](const std::vector<uint32_t>& spirv, uint32_t glsl_op) {
+		size_t count = 0;
+		for (size_t at = 5; at < spirv.size(); at += spirv[at] >> 16u) {
+			if (static_cast<spv::Op>(spirv[at] & 0xffffu) == spv::OpExtInst &&
+			    (spirv[at] >> 16u) >= 5u && spirv[at + 4] == glsl_op) {
+				++count;
+			}
+		}
+		return count;
+	};
+	const auto count_overflow_cmp = [](const std::vector<uint32_t>& spirv) {
+		uint32_t const_overflow = 0;
+		for (size_t at = 5; at < spirv.size(); at += spirv[at] >> 16u) {
+			if (static_cast<spv::Op>(spirv[at] & 0xffffu) == spv::OpConstant &&
+			    (spirv[at] >> 16u) == 4u && spirv[at + 3] == 0x477ff000u) {
+				const_overflow = spirv[at + 2];
+			}
+		}
+		size_t count = 0;
+		for (size_t at = 5; at < spirv.size(); at += spirv[at] >> 16u) {
+			if (static_cast<spv::Op>(spirv[at] & 0xffffu) == spv::OpUGreaterThanEqual &&
+			    (spirv[at] >> 16u) >= 5u && const_overflow != 0u && spirv[at + 4] == const_overflow) {
+				++count;
+			}
+		}
+		return count;
+	};
+	{
+		std::vector<uint32_t> code;
+		append_mubuf(code, 0x0cu, 1u, 0u, 0u, 0u);
+		append_mubuf(code, 0x0cu, 2u, 0u, 0u, 4u);
+		append_mubuf(code, 0x0cu, 3u, 0u, 0u, 8u);
+		code.push_back(0xbf8c0000u);
+		append_vop3(code, 0x351u, 4u, 257u, 258u, 259u);
+		append_vop3(code, 0x354u, 5u, 257u, 258u, 259u);
+		append_mubuf(code, 0x1cu, 4u, 0u, 4u, 0u);
+		append_mubuf(code, 0x1cu, 5u, 0u, 4u, 4u);
+		code.push_back(0xbf810000u);
+		const auto spirv = compile(code, 0x7101u);
+		Check(count_ext(spirv, GLSLstd450NMin) >= 2u, "V_MIN3_F16 lowers to native F16 NMin");
+		Check(count_ext(spirv, GLSLstd450NMax) >= 2u, "V_MAX3_F16 lowers to native F16 NMax");
+		Check(count_ext(spirv, GLSLstd450PackHalf2x16) == 0u, "V_MIN3/V_MAX3_F16 emit zero PackHalf2x16");
+		Check(count_ext(spirv, GLSLstd450UnpackHalf2x16) == 0u, "V_MIN3/V_MAX3_F16 emit zero UnpackHalf2x16");
+	}
+	{
+		std::vector<uint32_t> code;
+		append_mubuf(code, 0x0cu, 1u, 0u, 0u, 0u);
+		code.push_back(0xbf8c0000u);
+		append_vop1(code, 0x0au, 2u, 257u);
+		append_mubuf(code, 0x1cu, 2u, 0u, 4u, 0u);
+		code.push_back(0xbf810000u);
+		const auto spirv = compile(code, 0x7102u);
+		Check(count_ext(spirv, GLSLstd450PackHalf2x16) == 1u, "V_CVT_F16_F32 emits 1 PackHalf2x16");
+		Check(count_overflow_cmp(spirv) == 1u,
+		      "V_CVT_F16_F32 runs lane-0 overflow fixup only (no dead lane-1 check)");
+	}
+	{
+		std::vector<uint32_t> code;
+		append_mubuf(code, 0x0cu, 1u, 0u, 0u, 0u);
+		code.push_back(0xbf8c0000u);
+		append_vop1(code, 0x05u, 2u, 257u);
+		append_vop1(code, 0x2au, 3u, 258u);
+		append_mubuf(code, 0x1cu, 3u, 0u, 4u, 0u);
+		code.push_back(0xbf810000u);
+		const auto spirv = compile(code, 0x7103u);
+		Check(count_ext(spirv, GLSLstd450FAbs) == 0u,
+		      "V_RCP_F32(V_CVT_F32_I32) skips redundant denorm flush");
+	}
+	{
+		std::vector<uint32_t> code;
+		append_mubuf(code, 0x0cu, 1u, 0u, 0u, 0u);
+		code.push_back(0xbf8c0000u);
+		append_vop1(code, 0x2au, 2u, 257u);
+		append_mubuf(code, 0x1cu, 2u, 0u, 4u, 0u);
+		code.push_back(0xbf810000u);
+		const auto spirv = compile(code, 0x7104u);
+		Check(count_ext(spirv, GLSLstd450FAbs) == 1u,
+		      "V_RCP_F32(raw load) preserves denorm flush");
+	}
+}
+
 }
 
 int main() {
@@ -620,10 +762,11 @@ int main() {
 	for (const bool native: {false, true}) {
 		for (const bool dispatcher: {false, true}) ValidateIrHalfProgram(native, dispatcher);
 	}
+	ValidateNativeF16AndDenormCodegen();
 	const auto words = BuildModule(false);
-	BuildModule(true);
+	const auto native_words = BuildModule(true);
 	const char* why = nullptr;
-	auto opened = OpenGpu(why);
+	auto opened = OpenGpu(why, false);
 	if (!opened) return NoDevice(why);
 	auto& gpu = *opened;
 	std::printf("%s: %s; shaderFloat16 disabled\n", Name, gpu.name.c_str());
@@ -633,6 +776,17 @@ int main() {
 	Verify(static_cast<const uint32_t*>(buffer.mapped));
 	DestroyHostBuffer(gpu, buffer);
 	CloseGpu(gpu);
+	const char* native_why = nullptr;
+	if (auto native_gpu = OpenGpu(native_why, true)) {
+		const bool check_fma = native_gpu->physical.getProperties().deviceType != vk::PhysicalDeviceType::eCpu;
+		std::printf("%s: %s; shaderFloat16 enabled\n", Name, native_gpu->name.c_str());
+		auto native_buffer = CreateHostBuffer(*native_gpu, static_cast<uint64_t>(Samples) * Stride * sizeof(uint32_t));
+		Fill(static_cast<uint32_t*>(native_buffer.mapped));
+		Execute(*native_gpu, native_words, native_buffer);
+		Verify(static_cast<const uint32_t*>(native_buffer.mapped), true, check_fma);
+		DestroyHostBuffer(*native_gpu, native_buffer);
+		CloseGpu(*native_gpu);
+	}
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
 		return 1;
