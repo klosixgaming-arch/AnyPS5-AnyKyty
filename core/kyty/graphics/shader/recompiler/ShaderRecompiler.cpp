@@ -35,6 +35,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 #include <fmt/format.h>
 #include <map>
@@ -59,6 +60,26 @@ std::string MakeIrDump(std::string_view cfg, const IR::Program& ir) {
 	                    ir.dispatcher_fallback ? "dispatcher" : "structured", ir.scratch_dwords);
 	dump += IR::ProgramToString(ir);
 	return dump;
+}
+
+void LogJumpTables(const CompileOptions& options, const Decoder::Program& decoded,
+                   const CFG::Graph& native, const char* mode) {
+	if (!CFG::HasJumpTable(native)) return;
+	const bool linked_calls = std::ranges::any_of(decoded.instructions, [](const auto& inst) {
+		return inst.opcode == Decoder::Opcode::S_SWAPPC_B64 && inst.branch_target != UINT32_MAX;
+	});
+	for (const auto& block: native.blocks) {
+		const auto& term = block.terminator;
+		if (term.kind != CFG::TerminatorKind::IndirectBranch) continue;
+		const bool has_jump = block.inst_begin < block.inst_end &&
+		                      block.inst_end <= decoded.instructions.size();
+		const auto jump_pc  = has_jump ? decoded.instructions[block.inst_end - 1u].pc : UINT32_MAX;
+		LOGF("ShaderRecompiler %s jump table: hash=0x%016" PRIx64 " mode=%s block=%" PRIu32
+		     " pc=0x%08" PRIx32 " targets=%" PRIu64 " cases=%" PRIu64 " linked_calls=%u\n",
+		     StageName(options.stage), options.shader_hash, mode, block.id, jump_pc,
+		     static_cast<uint64_t>(term.indirect_targets.size()),
+		     static_cast<uint64_t>(term.indirect_selector_values.size()), linked_calls ? 1u : 0u);
+	}
 }
 
 void LogDispatcherFallback(const CompileOptions& options, const CFG::Graph& cfg, const char* phase) {
@@ -340,8 +361,12 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	     static_cast<uint64_t>(native_cfg.blocks.size()),
 	     static_cast<uint64_t>(native_cfg.natural_loops.size()),
 	     static_cast<uint64_t>(native_cfg.back_edges.size()), phase_ms());
+	if (!options.structured_jump_tables && CFG::HasJumpTable(native_cfg) && !native_cfg.irreducible) {
+		CFG::ForceJumpTableDispatcher(native_cfg, "structured jump tables are not enabled");
+	}
 	if (native_cfg.irreducible) {
 		LogDispatcherFallback(options, native_cfg, "build");
+		LogJumpTables(options, decoded, native_cfg, "dispatcher");
 	} else {
 		LOGF("ShaderRecompiler %s phase begin: hash=0x%016" PRIx64 " CFG Structurize\n", stage,
 		     options.shader_hash);
@@ -351,11 +376,14 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 			native_cfg.failure_kind = structured_cfg.failure_kind;
 			native_cfg.failure_block = structured_cfg.failure_block;
 			native_cfg.unsupported_reason = structured_cfg.unsupported_reason;
+			native_cfg.irreducible |= CFG::HasJumpTable(native_cfg);
 			LogDispatcherFallback(options, native_cfg, "structurize");
+			LogJumpTables(options, decoded, native_cfg, "dispatcher");
 		} else {
 			selected_cfg = &structured_cfg;
 			LOGF("ShaderRecompiler %s structured CFG success: blocks=%" PRIu64 "\n", stage,
 			     static_cast<uint64_t>(selected_cfg->blocks.size()));
+			LogJumpTables(options, decoded, native_cfg, "structured");
 		}
 		LOGF("ShaderRecompiler %s phase end: hash=0x%016" PRIx64 " CFG Structurize blocks=%" PRIu64
 		     " loops=%" PRIu64 " elapsed_ms=%" PRIu64 "\n",
@@ -718,6 +746,18 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		result.ir_dump      = std::move(ir_dump);
 	}
 	return result;
+}
+
+bool StructuredJumpTablesEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_STRUCTURED_JUMP_TABLES");
+		const bool  on    = value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+		if (on) {
+			Log::WriteToConsoleAndLog("structured jump tables: on\n");
+		}
+		return on;
+	}();
+	return enabled;
 }
 
 }

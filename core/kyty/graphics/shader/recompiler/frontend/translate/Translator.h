@@ -7,6 +7,7 @@
 
 #include <array>
 #include <utility>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
 
@@ -43,6 +44,11 @@ public:
 	                        IR::Block& info);
 
 private:
+	IR::U1 NativeBranchCondition(uint32_t block_id, CFG::BranchCondition kind);
+	IR::U1 SelectorInCondition(const CFG::Graph& graph, uint32_t block_id,
+	                           const CFG::ConditionExpression& value);
+	IR::U1 JoinBalancedOr(std::vector<IR::U1> terms);
+	IR::U1 ConditionExpressionValue(const CFG::Graph& graph, uint32_t block_id, uint32_t index);
 	Decoder::Operand DestinationOperand(const Decoder::Instruction& inst);
 	Decoder::Operand OffsetOperand(const Decoder::Operand& operand, uint32_t offset);
 	Decoder::Operand ScalarDestinationOperand(const Decoder::Operand& operand, uint32_t offset);

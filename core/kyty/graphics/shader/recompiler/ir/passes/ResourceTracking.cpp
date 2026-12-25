@@ -4316,6 +4316,12 @@ private:
 		if (inst->GetOpcode() == ValueOpcode::LogicalAnd)
 			return SelectorPredicateFalse(inst->Arg(0), bounds, depth + 1u, guard) ||
 			       SelectorPredicateFalse(inst->Arg(1), bounds, depth + 1u, guard);
+		if (inst->GetOpcode() == ValueOpcode::LogicalOr)
+			return SelectorPredicateFalse(inst->Arg(0), bounds, depth + 1u, guard) &&
+			       SelectorPredicateFalse(inst->Arg(1), bounds, depth + 1u, guard);
+		if (inst->GetOpcode() == ValueOpcode::ConditionRef)
+			return inst->Flags<CFG::BranchCondition>() == CFG::BranchCondition::SccNonZero &&
+			       SelectorPredicateFalse(inst->Arg(0), bounds, depth + 1u, guard);
 		if (inst->GetOpcode() == ValueOpcode::IEqual32) {
 			for (uint32_t arg = 0; arg < 2u; ++arg) {
 				uint32_t target;
@@ -4517,8 +4523,12 @@ private:
 		return UINT32_MAX;
 	}
 
-	bool ImpossibleSwitchEdge(const Block* from, const Block* to) const {
+	bool ImpossibleSelectorEdge(const Block* from, const Block* to) const {
 		const auto& term = from->terminator;
+		if (term.kind == CFG::TerminatorKind::ConditionalBranch) {
+			const auto edge = ConditionalEdge(from, to);
+			return edge && edge->positive && SelectorPredicateFalse(edge->condition, {});
+		}
 		if (term.kind != CFG::TerminatorKind::IndirectBranch || !term.indexed) return false;
 		const auto maximum = SelectorMaximum(from->indirect_target);
 		bool found = false;
@@ -4590,7 +4600,7 @@ private:
 			}
 			choices[index].branch = anchor;
 			for (uint32_t arm = 0; arm < count; ++arm) {
-				if (phi && ImpossibleSwitchEdge(anchor->PhiBlock(arm), anchor->Parent())) {
+				if (phi && ImpossibleSelectorEdge(anchor->PhiBlock(arm), anchor->Parent())) {
 					choices[index].children.push_back(UINT32_MAX);
 					continue;
 				}

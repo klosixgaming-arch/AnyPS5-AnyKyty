@@ -100,7 +100,61 @@ uint64_t Hash(uint64_t hash, std::string_view text) {
 	return hash;
 }
 
+bool TestStructuredJumpTables() {
+	CFG::Graph graph;
+	graph.entry_block = 0u;
+	graph.blocks.resize(4u);
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		graph.blocks[i].id         = i;
+		graph.blocks[i].start_pc   = i * 4u;
+		graph.blocks[i].end_pc     = (i + 1u) * 4u;
+		graph.blocks[i].inst_begin = i;
+		graph.blocks[i].inst_end   = i + 1u;
+	}
+	graph.blocks[0].successors = {1u, 2u, 3u};
+	auto& term                 = graph.blocks[0].terminator;
+	term.kind                      = CFG::TerminatorKind::IndirectBranch;
+	term.indirect_selector_code    = 2u;
+	term.indirect_targets          = {1u, 2u, 3u};
+	term.indirect_selector_values  = {0u, 4u, 8u, 12u};
+	term.indirect_selector_targets = {1u, 2u, 1u, 3u};
+	for (uint32_t i = 1u; i < 4u; ++i) {
+		graph.blocks[i].predecessors    = {0u};
+		graph.blocks[i].dominators      = {0u, i};
+		graph.blocks[i].terminator.kind = CFG::TerminatorKind::Return;
+	}
+	graph.blocks[0].dominators = {0u};
+
+	if (!CFG::HasJumpTable(graph)) return false;
+	const auto structured = CFG::Structurize(graph);
+	if (structured.unsupported || structured.irreducible) return false;
+	if (!Check(structured)) return false;
+	const auto dump = CFG::GraphToString(structured);
+	if (dump.find("selector=2 values=[0,8]") == std::string::npos ||
+	    dump.find("selector=2 values=[4]") == std::string::npos ||
+	    dump.find("selector=2 values=[12]") == std::string::npos) {
+		return false;
+	}
+	if (std::ranges::any_of(structured.blocks, [](const CFG::BasicBlock& b) {
+		    return b.terminator.kind == CFG::TerminatorKind::IndirectBranch;
+	    })) {
+		return false;
+	}
+
+	auto repeated = graph;
+	repeated.blocks[0].terminator.indirect_selector_values = {0u, 4u, 4u, 12u};
+	if (!CFG::Structurize(repeated).unsupported) return false;
+
+	auto forced = graph;
+	CFG::ForceJumpTableDispatcher(forced, "disabled");
+	if (!forced.irreducible || forced.failure_block != 0u || !CFG::Structurize(forced).unsupported) {
+		return false;
+	}
+	return true;
+}
+
 bool Test() {
+	if (!TestStructuredJumpTables()) return false;
 	CFG::Graph empty;
 	if (empty.Dominates(0u, 0u) || !Check(empty)) return false;
 	bool rejected_empty = false;

@@ -46,6 +46,8 @@ using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::Reader;
 using ShaderRecompiler::IR::Writer;
 
+constexpr uint64_t StructuredJumpTablesStampMask = 0x534a5431ull;
+
 #if defined(ANYPS5_KYTY)
 uint64_t ShaderStoreBuildStamp() {
 	static const uint64_t stamp = [] {
@@ -58,7 +60,7 @@ uint64_t ShaderStoreBuildStamp() {
 		}
 		return static_cast<uint64_t>(KYTY_SHADER_STORE_STAMP);
 	}();
-	return stamp;
+	return stamp ^ (ShaderRecompiler::StructuredJumpTablesEnabled() ? StructuredJumpTablesStampMask : 0ull);
 }
 #else
 uint64_t ShaderStoreBuildStamp() {
@@ -75,8 +77,9 @@ uint64_t ShaderStoreBuildStamp() {
 	const std::filesystem::path path = "/proc/self/exe";
 #endif
 	std::error_code error;
-	const auto      time = std::filesystem::last_write_time(path, error).time_since_epoch().count();
-	return error ? 0 : static_cast<uint64_t>(time);
+	const auto      time  = std::filesystem::last_write_time(path, error).time_since_epoch().count();
+	const uint64_t  stamp = error ? 0ull : static_cast<uint64_t>(time);
+	return stamp ^ (ShaderRecompiler::StructuredJumpTablesEnabled() ? StructuredJumpTablesStampMask : 0ull);
 }
 #endif
 
@@ -111,7 +114,10 @@ std::filesystem::path SelectShaderStorePath(const std::filesystem::path& path, s
 	if (head.size() < sizeof(uint64_t)) return path;
 	uint64_t existing_stamp = 0;
 	std::memcpy(&existing_stamp, head.data(), sizeof(existing_stamp));
-	if (existing_stamp != current_stamp) return path;
+	if (existing_stamp != current_stamp &&
+	    existing_stamp != (current_stamp ^ StructuredJumpTablesStampMask)) {
+		return path;
+	}
 	const auto profile_hash = XXH3_64bits(header.data(), header.size());
 	return path.parent_path() /
 	       Common::PathFromUtf8(fmt::format("{}.{:016x}{}", Common::PathToString(path.stem()), profile_hash,

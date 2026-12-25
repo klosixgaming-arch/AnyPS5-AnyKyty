@@ -28,6 +28,7 @@ struct CompileOptions {
 	uint64_t                    shader_hash     = 0;
 	bool                        dump_ir                    = true;
 	bool                        emit_debug_info            = false;
+	bool                        structured_jump_tables     = false;
 	const Spirv::Profile*       profile                    = &Spirv::DefaultProfile;
 	bool                        native_ray_tracing         = false;
 	uint32_t                    rt_oracle                  = 0;
@@ -98,6 +99,8 @@ struct ShaderSource {
 };
 
 enum class RayTracingProgramKind : uint32_t { Native, Empty, AlwaysGuest, PixelGuest, Count };
+
+bool StructuredJumpTablesEnabled();
 struct RayTracingPrograms {
 	uint64_t native            = 0;
 	uint64_t empty             = 0;
