@@ -123,11 +123,14 @@ std::vector<std::uint32_t> drawWords() {
     for (const auto& [offset, value] : shader) append(words, 0x76, {offset, value});
     append(words, 0x2a, {0});
     for (std::uint32_t pair = 0; pair < PairsPerFrame; ++pair) {
+        const std::uint32_t strip = (pair & 3u) * (Half / 4u);
         for (const auto& draw : Pair) {
+            const std::uint32_t left = draw.left + strip;
+            const std::uint32_t right = left + (Half / 4u);
             append(words, 0x69, {0x205, ModeControl | (draw.provoking_last ? ProvokingLast : 0u)});
             append(words, 0x69, {0x31c, ColorInfo | (draw.reversed_swap ? ReversedAlternateSwap : 0u)});
-            append(words, 0x69, {0x90, 0x80000000u | draw.left});
-            append(words, 0x69, {0x91, (Height << 16u) | draw.right});
+            append(words, 0x69, {0x90, 0x80000000u | left});
+            append(words, 0x69, {0x91, (Height << 16u) | right});
             append(words, 0x79, {VgtObjectIdReg, pair * 4u + (draw.provoking_last ? 2u : 0u)});
             append(words, 0x79, {GeIndxOffsetReg, 0u});
             append(words, 0x27, {IndexCount, static_cast<std::uint32_t>(Indices), static_cast<std::uint32_t>(Indices >> 32u),
