@@ -2,7 +2,7 @@ name: Offline checks
 
 on:
   push:
-    branches: [AnyKyty, 'test/**', '!test/integrate-*']
+    branches: [AnyKyty]
     paths:
       - 'core/kyty/**'
       - 'core/relinker/**'
@@ -33,7 +33,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      run: ${{ steps.detect.outputs.run }}
+      lavapipe: ${{ steps.detect.outputs.lavapipe }}
+      relinker: ${{ steps.detect.outputs.relinker }}
       summary: ${{ steps.detect.outputs.summary }}
     steps:
       - if: github.event_name == 'pull_request'
@@ -47,11 +48,12 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           if [ "$EVENT" != pull_request ]; then
-            printf '%s\n' run=true summary=true >> "$GITHUB_OUTPUT"
+            printf '%s\n' lavapipe=true relinker=true summary=true >> "$GITHUB_OUTPUT"
             echo "$EVENT: everything runs"
             exit 0
           fi
-          run=false
+          lavapipe=false
+          relinker=false
           total=0
           # The checkout is the merge commit of the pull request: its first parent is the base, so the diff is what the pull request changes.
           if git rev-parse -q --verify 'HEAD^2' > /dev/null; then
@@ -60,25 +62,31 @@ jobs:
               total=$((total + 1))
               case "$path" in
                 *.md | docs/* | .github/ISSUE_TEMPLATE/* | .github/DISCUSSION_TEMPLATE/* | LICENSE) ;;
-                core/kyty/* | core/relinker/* | core/libs/prx/libSceAgcDriver/* | tools/lavapipe_* | tools/tests/test_lavapipe_validation_report.py | .github/workflows/offline-checks.yml)
-                  run=true; echo "covered: $path" ;;
+                core/kyty/* | core/libs/prx/libSceAgcDriver/* | tools/lavapipe_* | tools/tests/test_lavapipe_validation_report.py)
+                  lavapipe=true; echo "lavapipe: $path" ;;
+                core/relinker/*)
+                  relinker=true; echo "relinker: $path" ;;
+                .github/workflows/offline-checks.yml)
+                  lavapipe=true; relinker=true; echo "both: $path" ;;
               esac
             done < "$RUNNER_TEMP/changed-files"
           else
             echo "::warning::The checkout is not a merge commit; running everything"
-            run=true
+            lavapipe=true
+            relinker=true
           fi
           if [ "$total" -eq 0 ]; then
             echo "::warning::No changed file found; running everything"
-            run=true
+            lavapipe=true
+            relinker=true
           fi
-          printf '%s\n' "run=$run" summary=true >> "$GITHUB_OUTPUT"
-          echo "$total changed file(s): run=$run"
+          printf '%s\n' "lavapipe=$lavapipe" "relinker=$relinker" summary=true >> "$GITHUB_OUTPUT"
+          echo "$total changed file(s): lavapipe=$lavapipe relinker=$relinker"
 
   lavapipe:
     name: Shim GPU tests on lavapipe
     needs: eligibility
-    if: needs.eligibility.outputs.run == 'true'
+    if: needs.eligibility.outputs.lavapipe == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -174,7 +182,7 @@ jobs:
   relinker-fuzzers:
     name: Relinker fuzzers
     needs: eligibility
-    if: needs.eligibility.outputs.run == 'true'
+    if: needs.eligibility.outputs.relinker == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -223,16 +231,18 @@ jobs:
     steps:
       - name: Check the outcome of the jobs
         env:
-          RUN: ${{ needs.eligibility.outputs.run }}
+          LAVAPIPE: ${{ needs.eligibility.outputs.lavapipe }}
+          RELINKER: ${{ needs.eligibility.outputs.relinker }}
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           status=0
           result=$(echo "$NEEDS" | jq -r '.eligibility.result')
           if [ "$result" != success ]; then echo "::error::eligibility: $result"; status=1; fi
-          for job in lavapipe relinker-fuzzers; do
-            result=$(echo "$NEEDS" | jq -r --arg job "$job" '.[$job].result')
-            if [ "$RUN" = true ] && [ "$result" != success ]; then echo "::error::$job: $result"; status=1; fi
-            if [ "$RUN" != true ] && [ "$result" != skipped ]; then echo "::error::$job: $result (expected skipped)"; status=1; fi
-          done
+          lavapipe_result=$(echo "$NEEDS" | jq -r '.lavapipe.result')
+          if [ "$LAVAPIPE" = true ] && [ "$lavapipe_result" != success ]; then echo "::error::lavapipe: $lavapipe_result"; status=1; fi
+          if [ "$LAVAPIPE" != true ] && [ "$lavapipe_result" != skipped ]; then echo "::error::lavapipe: $lavapipe_result (expected skipped)"; status=1; fi
+          relinker_result=$(echo "$NEEDS" | jq -r '."relinker-fuzzers".result')
+          if [ "$RELINKER" = true ] && [ "$relinker_result" != success ]; then echo "::error::relinker-fuzzers: $relinker_result"; status=1; fi
+          if [ "$RELINKER" != true ] && [ "$relinker_result" != skipped ]; then echo "::error::relinker-fuzzers: $relinker_result (expected skipped)"; status=1; fi
           exit $status
