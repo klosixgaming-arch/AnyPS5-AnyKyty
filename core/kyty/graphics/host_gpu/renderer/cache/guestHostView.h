@@ -275,6 +275,8 @@ private:
 	                                    ImportAudit* audit);
 	void               Seal(const Imported& import);
 	[[nodiscard]] bool Unshare(Imported& import);
+	[[nodiscard]] bool ReleaseOwnership(Imported& import);
+	void               DestroyResources(Imported& import);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
 	void               WriteZeroRange(uint64_t begin, uint64_t end);
@@ -283,6 +285,7 @@ private:
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
 	void               Retire(Imported& import, uint64_t tick);
 	void               StopReaper();
+	void               DrainReaper();
 	void               ReaperLoop();
 	bool               WaitTick(uint64_t tick);
 	void               TrimRetired();
@@ -329,7 +332,10 @@ private:
 	std::atomic<uint64_t> m_refused {0};
 	std::mutex            m_destroy_mutex;
 	std::condition_variable m_destroy_cv;
+	std::condition_variable m_destroy_done_cv;
 	std::vector<Imported> m_destroy_queue;
+	std::atomic<uint64_t> m_destroy_pending_bytes {0};
+	bool                  m_reaper_busy = false;
 	bool                  m_reaper_stop = false;
 	std::thread           m_reaper;
 	HoleChecks            m_hole_checks;
