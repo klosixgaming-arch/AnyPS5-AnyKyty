@@ -207,6 +207,122 @@ constexpr std::array<std::uint32_t, 16> SamplerPixelWords{
 
 constexpr std::uint32_t SamplerDrawsPerFrame = 32;
 
+constexpr std::array<std::uint32_t, 20> WidePushPixelWords{
+    sop2(0x12u, 16u, 1u, 0u),
+    sop2(0x12u, 16u, 2u, 16u),
+    sop2(0x12u, 16u, 3u, 16u),
+    sop2(0x12u, 16u, 4u, 16u),
+    sop2(0x12u, 17u, 6u, 5u),
+    sop2(0x12u, 17u, 7u, 17u),
+    sop2(0x12u, 17u, 8u, 17u),
+    sop2(0x12u, 17u, 9u, 17u),
+    sop2(0x12u, 18u, 11u, 10u),
+    sop2(0x12u, 18u, 12u, 18u),
+    sop2(0x12u, 18u, 13u, 18u),
+    0x7e080210u,
+    0x7e0a0211u,
+    0x7e0c0212u,
+    0x7e0e02f2u,
+    0xf800180fu,
+    0x07060504u,
+    EndProgram,
+    EndProgram,
+    EndProgram,
+};
+
+std::vector<std::uint32_t> widePushDrawWords(std::uint32_t draws) {
+    std::vector<std::uint32_t> words;
+    const std::pair<std::uint32_t, std::uint32_t> context[]{
+        {0x2d5, 0x2000},
+        {0x1b3, 0x2}, {0x1b4, 0x2}, {0x1b6, 0}, {0x207, 0}, {0x200, 0x72}, {0x203, 0},
+        {0x2dc, 0xaa00}, {0x2f8, 0}, {0x293, 0},
+        {0x80, 0}, {0x8d, 0}, {0x83, 0xffff},
+        {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
+        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
+        {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28628},
+        {0x31b, 0}, {0x31d, 0}, {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)},
+        {0x3b8, 0x906c000}, {0x1e0, 0},
+        {0xc, 0}, {0xd, (Height << 16u) | Width},
+        {0x81, 0x80000000}, {0x82, (Height << 16u) | Width},
+        {0x90, 0x80000000}, {0x91, (Height << 16u) | Width},
+        {0x94, 0x80000000}, {0x95, (Height << 16u) | Width},
+        {0x10f, bits(Width / 2.0f)}, {0x110, bits(Width / 2.0f)},
+        {0x111, bits(-(Height / 2.0f))}, {0x112, bits(Height / 2.0f)},
+        {0x113, bits(0.5f)}, {0x114, bits(0.25f)},
+        {0xb4, 0}, {0xb5, bits(1.0f)},
+        {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
+        {0x318, low(Color)}, {0x390, high(Color)}, {0x292, 2},
+        {0x000, 0}, {0x002, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)},
+        {0x008, 0}, {0x009, bits(1.0f)}, {0x00a, 0}, {0x00b, 0},
+        {0x010, 3}, {0x011, 0},
+        {0x012, low(Depth)}, {0x014, low(Depth)}, {0x01a, high(Depth)}, {0x01c, high(Depth)},
+        {0x013, 0}, {0x015, 0}, {0x01b, 0}, {0x01d, 0},
+    };
+    const std::pair<std::uint32_t, std::uint32_t> shader[]{
+        {0xc8, low(VertexCode)}, {0xc9, high(VertexCode)}, {0x8b, 1u << 1u}, {0x8c, 0},
+        {0x008, low(PixelCode)}, {0x009, high(PixelCode)}, {0x00a, 0}, {0x00b, 16u << 1u},
+    };
+    std::array<std::uint32_t, 14> user{
+        0x11223344u, 0x55667788u, 0x22334455u, 0x66778899u, 0u,
+        0x33445566u, 0x778899aau, 0x44556677u, 0x8899aabbu, 0u,
+        0x13579bdfu, 0x2468ace0u, 0x369cf258u, 0u,
+    };
+    user[4]  = bits(0.75f) ^ user[0] ^ user[1] ^ user[2] ^ user[3];
+    user[9]  = bits(0.50f) ^ user[5] ^ user[6] ^ user[7] ^ user[8];
+    user[13] = bits(0.25f) ^ user[10] ^ user[11] ^ user[12];
+    append(words, 0x79, {0x242, 4u});
+    for (const auto& [offset, value] : context) append(words, 0x69, {offset, value});
+    for (const auto& [offset, value] : shader) append(words, 0x76, {offset, value});
+    append(words, 0x2a, {0});
+    for (std::uint32_t draw = 0; draw < draws; ++draw) {
+        for (std::uint32_t i = 0; i < user.size(); ++i) append(words, 0x76, {0x00c + i, user[i]});
+        append(words, 0x27, {IndexCount, static_cast<std::uint32_t>(Indices), static_cast<std::uint32_t>(Indices >> 32u),
+                             IndexCount, 0});
+    }
+    return words;
+}
+
+void makeWidePushCapture(const std::filesystem::path& path, std::uint32_t draws) {
+    using AgcDriver::FrameCallKind;
+    auto memory = std::vector<std::byte>(GuestBytes);
+    const auto commands = widePushDrawWords(draws);
+    writeShader(memory, VertexHeader, VertexCode, 2, VertexWords);
+    writeShader(memory, PixelHeader, PixelCode, 1, WidePushPixelWords);
+    write(memory, Commands, std::span(commands));
+    std::vector<std::uint32_t> depth((5 * Block) / sizeof(std::uint32_t), bits(0.75f));
+    write(memory, Depth, std::span<const std::uint32_t>(depth));
+    const std::vector<std::byte> pattern(Width * Height * 4u, std::byte{0xa5});
+    write(memory, Color, std::span(pattern));
+    const std::array<std::uint16_t, IndexCount> indices{0, 1, 2};
+    write(memory, Indices, std::span<const std::uint16_t>(indices));
+
+    AgcDriver::FrameCaptureWriter writer(path);
+    writer.WriteRange(GuestBase, memory.size(), AgcDriver::FrameRangeKind::Watched, 0, 7);
+    const auto snapshot = writer.WriteSnapshot(GuestBase, memory);
+    std::uint64_t ordinal = 0;
+    const auto emit = [&](AgcDriver::FrameCall call) {
+        call.ordinal = ++ordinal;
+        call.timeNs = ordinal * 1000u;
+        call.thread = 1;
+        writer.WriteCall(call);
+    };
+    emit({.kind = FrameCallKind::RegisterShader, .address = VertexHeader});
+    emit({.kind = FrameCallKind::RegisterShader, .address = PixelHeader});
+    emit({.kind = FrameCallKind::RegisterVideoOutput, .values = {7}});
+    emit({.kind = FrameCallKind::DisplayBuffer, .address = Color,
+          .values = {0, 0x8000000022000000ull, Width, Height, 0, 0, 0, 0, 0}});
+    emit({.kind = FrameCallKind::FrameStart, .values = {1}});
+    emit({.kind = FrameCallKind::Submit, .address = Commands, .size = commands.size()});
+    emit({.kind = FrameCallKind::Suspend});
+    emit({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
+    emit({.kind = FrameCallKind::End, .accepted = 2});
+    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
+                  "\"start_boundary\":1,\"frames\":1,\"calls\":3,\"prologue_calls\":4,\"ranges\":1,"
+                  "\"snapshot_bytes\":" + std::to_string(snapshot) +
+                  ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
+}
+
 std::array<std::uint32_t, 8> samplerTsharp(std::uint64_t address) {
     const auto base = address >> 8u;
     return {
@@ -435,6 +551,13 @@ Replay replaySampler(const std::filesystem::path& tool, const std::filesystem::p
     });
 }
 
+Replay replayWidePush(const std::filesystem::path& tool, const std::filesystem::path& root, const char* phase,
+                      const char* mode, std::uint32_t frames) {
+    return runReplay(tool, root, phase, mode, frames, [](const std::filesystem::path& capture) {
+        makeWidePushCapture(capture, DrawsPerFrame);
+    });
+}
+
 template <typename T>
 T readAt(const std::string& bytes, std::size_t offset) {
     T value{};
@@ -535,6 +658,18 @@ int main(int argc, char** argv) {
         require(oob_table.completed && oob_table.frame == oob_control.frame,
                 "out-of-bounds dynamic sampler table fallback must preserve normal pixels", oob_table);
         std::cout << "sampler table draws " << sampler_drawn << '\n';
+
+        const auto wide_control = replayWidePush(tool, root, "wide-push-control", "0", ControlFrames);
+        require(wide_control.completed && tableDraws(wide_control.log) == 0,
+                "wide push control replay must complete without the table", wide_control);
+        const auto wide_table = replayWidePush(tool, root, "wide-push-table", "2", TableFrames);
+        require(wide_table.completed && wide_table.frame == wide_control.frame,
+                "repacked wide push-data table draws must match normal path pixels", wide_table);
+        const auto wide_drawn = tableDraws(wide_table.log);
+        require(wide_drawn != 0, "wide push-data draws must be repacked and served by the table", wide_table);
+        require(wide_table.log.find("program cannot draw: no push data") == std::string::npos,
+                "wide push-data pair must not be refused for push data", wide_table);
+        std::cout << "wide push table draws " << wide_drawn << '\n';
 
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
             std::filesystem::remove_all(root);

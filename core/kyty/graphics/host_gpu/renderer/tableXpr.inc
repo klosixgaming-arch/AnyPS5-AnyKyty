@@ -2757,7 +2757,7 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		PipelineCache::TableProgram pixel {};
 		if (state.ps_active)
 			pixel = pipelines.GetPixelProgramTable(pixel_params, state.ps_input_info, pixel_portable, pixel_cursor);
-		const auto vertex = pipelines.GetVertexProgramTable(vertex_params, state.vertex_info[0], vertex_portable, vertex_cursor);
+		auto vertex = pipelines.GetVertexProgramTable(vertex_params, state.vertex_info[0], vertex_portable, vertex_cursor);
 		using Status = PipelineCache::TableStatus;
 		if (vertex.status == Status::Refused || (state.ps_active && pixel.status == Status::Refused)) {
 			const auto* why  = vertex.status == Status::Refused ? vertex.refusal : pixel.refusal;
@@ -2772,13 +2772,80 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			Spec::Refuse("store: programs pending");
 			return CompileStatus::Pending;
 		}
+		const uint32_t draw_dwords = PushData::GraphicsDrawDwords(
+		    false, state.ps_active && state.ps_input_info.object_primitive_id,
+		    state.ps_active && state.ps_input_info.ps_ancillary);
+		const auto table_eligible = [](const ShaderModule* module) {
+			return module != nullptr && module->info.table_mode && !module->info.has_address_writes &&
+			       !module->info.info.uses_gds;
+		};
+		if (table_eligible(vertex.module) && (!state.ps_active || table_eligible(pixel.module)) &&
+		    (!vertex.module->info.bindings.UsesPushData() ||
+		     (state.ps_active && !pixel.module->info.bindings.UsesPushData()))) {
+			const uint32_t vs_dwords = vertex.module->info.bindings.ShaderDataDwords();
+			const uint32_t ps_dwords = state.ps_active ? pixel.module->info.bindings.ShaderDataDwords() : 0u;
+			if (vs_dwords != 0u && (!state.ps_active || ps_dwords != 0u) &&
+			    vs_dwords <= PushData::DwordCount - draw_dwords &&
+			    ps_dwords <= PushData::DwordCount - draw_dwords - vs_dwords) {
+				const uint32_t packed_ps_start = state.ps_active ? PushData::DwordCount - ps_dwords : PushData::DwordCount;
+				bool           need_vs         = !vertex.module->info.bindings.UsesPushData();
+				bool           need_ps         = state.ps_active && !pixel.module->info.bindings.UsesPushData();
+				if (!need_vs && vertex.module->info.bindings.push_data_start_dword + vs_dwords <= packed_ps_start) {
+					need_vs = false;
+				} else if (!need_ps && state.ps_active &&
+				           draw_dwords + vs_dwords <= pixel.module->info.bindings.push_data_start_dword) {
+					need_ps = false;
+				} else {
+					need_vs = true;
+					need_ps = state.ps_active;
+				}
+				if (need_ps) {
+					auto packed_pixel_cursor = packed_ps_start;
+					pixel = pipelines.GetPixelProgramTable(pixel_params, state.ps_input_info, pixel_portable, packed_pixel_cursor);
+				}
+				if (need_vs) {
+					auto packed_vertex_cursor = draw_dwords;
+					vertex = pipelines.GetVertexProgramTable(vertex_params, state.vertex_info[0], vertex_portable, packed_vertex_cursor);
+				}
+				if (vertex.status == Status::Refused || (state.ps_active && pixel.status == Status::Refused)) {
+					const auto* why  = vertex.status == Status::Refused ? vertex.refusal : pixel.refusal;
+					const auto  text = std::string(vertex.status == Status::Refused ? "program refused (vertex): "
+					                                                                : "program refused (pixel): ") +
+					                  (why != nullptr ? *why : std::string("table mode cannot serve it"));
+					return fail(text.c_str(), TableIntern(text));
+				}
+				if (vertex.status == Status::Pending || (state.ps_active && pixel.status == Status::Pending)) {
+					target.pending = true;
+					pair->waiting  = vertex.status == Status::Pending ? vertex.waiting : pixel.waiting;
+					Spec::Refuse("store: programs pending");
+					return CompileStatus::Pending;
+				}
+			}
+		}
 		const auto serves = [](const ShaderModule* module) {
 			return module != nullptr && module->info.table_mode && module->info.bindings.UsesPushData() &&
 			       !module->info.has_address_writes && !module->info.info.uses_gds;
 		};
-		if (!serves(vertex.module) || (state.ps_active && !serves(pixel.module))) {
-			const auto* module = !serves(vertex.module) ? vertex.module : pixel.module;
-			const char* cause  = module == nullptr                       ? "program cannot draw: no module"
+		const auto push_fits = [&](const ShaderModule* vs_mod, const ShaderModule* ps_mod) {
+			const auto&    vb       = vs_mod->info.bindings;
+			const uint32_t vs_start = vb.push_data_start_dword;
+			const uint32_t vs_end   = vs_start + vb.ShaderDataDwords();
+			if (vs_start < draw_dwords || vs_end > PushData::DwordCount) return false;
+			if (!state.ps_active) return true;
+			const auto&    pb       = ps_mod->info.bindings;
+			const uint32_t ps_start = pb.push_data_start_dword;
+			const uint32_t ps_end   = ps_start + pb.ShaderDataDwords();
+			if (ps_start < draw_dwords || ps_end > PushData::DwordCount) return false;
+			return vs_end <= ps_start || ps_end <= vs_start;
+		};
+		if (!serves(vertex.module) || (state.ps_active && !serves(pixel.module)) ||
+		    !push_fits(vertex.module, state.ps_active ? pixel.module : nullptr)) {
+			const auto* module = !serves(vertex.module) ? vertex.module
+			                     : (state.ps_active && !serves(pixel.module)) ? pixel.module
+			                                                                  : nullptr;
+			const char* cause  = module == nullptr && serves(vertex.module) && (!state.ps_active || serves(pixel.module))
+			                         ? "program cannot draw: no push data"
+			                     : module == nullptr                       ? "program cannot draw: no module"
 			                     : !module->info.table_mode              ? "program cannot draw: not in table mode"
 			                     : !module->info.bindings.UsesPushData() ? "program cannot draw: no push data"
 			                     : module->info.has_address_writes       ? "program cannot draw: writes by address"
