@@ -73,6 +73,68 @@ void TestChainedGuardedSelectsForwarded() {
 	DestroyBlocks(storage);
 }
 
+void TestNestedImpliedAndRefutedGuardsForwarded() {
+	std::vector<std::unique_ptr<IR::Block>> storage;
+	storage.push_back(std::make_unique<IR::Block>());
+	auto*         block = storage.back().get();
+	IR::BlockList blocks {block};
+
+	auto& lane    = block->AppendNewInst(IR::ValueOpcode::LaneId, {});
+	auto& cond1   = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(0u)});
+	auto& cond2   = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(1u)});
+	auto& cond3   = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(2u)});
+	auto& both12  = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&cond1), IR::Value(&cond2)});
+	auto& both21  = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&cond2), IR::Value(&cond1)});
+	auto& both13  = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&cond1), IR::Value(&cond3)});
+	auto& not2    = block->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&cond2)});
+	auto& else_g  = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&cond1), IR::Value(&not2)});
+	auto& a       = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(10u)});
+	auto& b       = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(20u)});
+	auto& old_val = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(30u)});
+
+	auto& sel_outer  = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                        {IR::Value(&cond1), IR::Value(&a), IR::Value(&old_val)});
+	auto& shared_alu = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&sel_outer), IR::Value(5u)});
+	auto& sel_inner1 = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                        {IR::Value(&both12), IR::Value(&shared_alu), IR::Value(&old_val)});
+	auto& sel_inner2 = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                        {IR::Value(&both13), IR::Value(&shared_alu), IR::Value(&sel_inner1)});
+
+	auto& sel_then = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                      {IR::Value(&both21), IR::Value(&b), IR::Value(&old_val)});
+	auto& else_alu = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&sel_then), IR::Value(7u)});
+	auto& sel_else = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                      {IR::Value(&else_g), IR::Value(&else_alu), IR::Value(&old_val)});
+
+	auto& sel_narrow = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                        {IR::Value(&both12), IR::Value(&a), IR::Value(&b)});
+	auto& sel_false  = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                        {IR::Value(&cond1), IR::Value(&old_val), IR::Value(&sel_narrow)});
+
+	auto& sel_unsound_src = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                             {IR::Value(&both12), IR::Value(&a), IR::Value(&b)});
+	auto& sel_unsound_use = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                                             {IR::Value(&cond1), IR::Value(&sel_unsound_src), IR::Value(&old_val)});
+
+	auto& vec = block->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&sel_inner2), IR::Value(&sel_else), IR::Value(&sel_false), IR::Value(&sel_unsound_use)});
+	block->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&vec), IR::Value(true)});
+
+	const uint32_t forwarded = IR::ForwardGuardedSelects(blocks);
+	IR::EliminateDeadCode(blocks);
+	Check(forwarded == 3u, "expected 3 selects forwarded (nested common guard, refuted else, implied false arm)");
+	Check(shared_alu.Arg(0).Resolve() == IR::Value(&a),
+	      "expected common implied outer guard to forward true arm");
+	Check(else_alu.Arg(0).Resolve() == IR::Value(&old_val),
+	      "expected refuted else guard to forward false arm directly");
+	Check(sel_false.Arg(2).Resolve() == IR::Value(&b),
+	      "expected stronger-condition inner select in false arm to forward false arm");
+	Check(sel_unsound_use.Arg(1).Resolve() == IR::Value(&sel_unsound_src),
+	      "expected weaker outer guard NOT to forward stronger inner select");
+	DestroyBlocks(storage);
+}
+
 void TestMismatchedGuardAndNonLaneLocalBlocked() {
 	std::vector<std::unique_ptr<IR::Block>> storage;
 	storage.push_back(std::make_unique<IR::Block>());
@@ -202,6 +264,7 @@ void TestZeroSelectFastExit() {
 
 int main() {
 	TestChainedGuardedSelectsForwarded();
+	TestNestedImpliedAndRefutedGuardsForwarded();
 	TestMismatchedGuardAndNonLaneLocalBlocked();
 	TestBranchConditionSelectPinned();
 	TestPinnedBranchConditionConsumerNotMiscompiled();
