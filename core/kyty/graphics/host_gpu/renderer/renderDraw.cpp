@@ -1246,15 +1246,24 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			set_clear_aspects(false);
 		}
 		auto& image = cache.GetImage(depth.image_id);
-		auto layout = depth_attachment_layout(depth);
-		if (sampled_aspects & ~DepthReadableAspects(layout)) {
+		auto layout = image.backing.subresource_states.empty() ? image.backing.state.layout
+		                                                       : vk::ImageLayout::eUndefined;
+		if (!DepthAttachmentLayoutPermits(layout, draw_writes, sampled_aspects)) {
+			layout = depth_attachment_layout(ImageViewOps::DepthAspectMask(depth.desc.view_info.format),
+			                                 draw_writes, sampled_aspects);
+		}
+		if ((draw_writes & ~DepthWritableAspects(layout)) ||
+		    (sampled_aspects & ~DepthReadableAspects(layout))) {
 			layout = m_context.GetGraphics().attachment_feedback_loop_enabled
 			             ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
 			             : vk::ImageLayout::eGeneral;
 		}
 		const auto host_layout = sampled_aspects ? layout : image.PreferredLayout(layout);
 		const auto access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-		                    vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+		                    ((draw_writes || DepthWritableAspects(layout))
+		                         ? vk::AccessFlagBits2::eDepthStencilAttachmentWrite
+		                         : vk::AccessFlags2 {}) |
+		                    (sampled_aspects ? vk::AccessFlagBits2::eShaderRead : vk::AccessFlags2 {});
 		image.binding.attachment_layout      = layout;
 		image.binding.attachment_host_layout = host_layout;
 		image.binding.attachment_access      = access;

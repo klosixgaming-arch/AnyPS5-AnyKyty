@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/thinExecute.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -870,6 +871,41 @@ void DrawUserConfigKeyPadding() {
 	b->~UserConfig();
 }
 
+void DepthAttachmentLayouts() {
+	const vk::ImageAspectFlags d  = vk::ImageAspectFlagBits::eDepth;
+	const vk::ImageAspectFlags s  = vk::ImageAspectFlagBits::eStencil;
+	const vk::ImageAspectFlags ds = d | s;
+
+	Check(DepthWritableAspects(vk::ImageLayout::eDepthStencilAttachmentOptimal) == ds, "writable ds");
+	Check(DepthWritableAspects(vk::ImageLayout::eDepthAttachmentOptimal) == d, "writable d");
+	Check(DepthWritableAspects(vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal) == d, "writable d+sro");
+	Check(DepthWritableAspects(vk::ImageLayout::eStencilAttachmentOptimal) == s, "writable s");
+	Check(DepthWritableAspects(vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal) == s, "writable dro+s");
+	Check(!DepthWritableAspects(vk::ImageLayout::eDepthStencilReadOnlyOptimal), "writable dsro empty");
+	Check(!DepthWritableAspects(vk::ImageLayout::eGeneral), "writable general empty");
+
+	Check(DepthAttachmentLayoutPermits(vk::ImageLayout::eDepthStencilAttachmentOptimal, ds, {}), "ds permits ds write");
+	Check(DepthAttachmentLayoutPermits(vk::ImageLayout::eDepthStencilAttachmentOptimal, {}, {}), "ds permits read-only draw");
+	Check(!DepthAttachmentLayoutPermits(vk::ImageLayout::eDepthStencilAttachmentOptimal, {}, d), "ds rejects sampled d");
+	Check(DepthAttachmentLayoutPermits(vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal, s, d), "dro+s permits s write and d sample");
+	Check(!DepthAttachmentLayoutPermits(vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal, d, d), "dro+s rejects d feedback");
+	Check(DepthAttachmentLayoutPermits(vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal, d, s), "d+sro permits d write and s sample");
+	Check(DepthAttachmentLayoutPermits(vk::ImageLayout::eDepthStencilReadOnlyOptimal, {}, ds), "dsro permits ds sample");
+	Check(!DepthAttachmentLayoutPermits(vk::ImageLayout::eDepthStencilReadOnlyOptimal, d, {}), "dsro rejects d write");
+	Check(!DepthAttachmentLayoutPermits(vk::ImageLayout::eGeneral, d, d), "general left to feedback handler");
+
+	Check(depth_attachment_layout(d, {}, {}) == vk::ImageLayout::eDepthAttachmentOptimal, "d unsampled stays writable");
+	Check(depth_attachment_layout(d, {}, d) == vk::ImageLayout::eDepthReadOnlyOptimal, "d sampled is read-only");
+	Check(depth_attachment_layout(s, {}, {}) == vk::ImageLayout::eStencilAttachmentOptimal, "s unsampled stays writable");
+	Check(depth_attachment_layout(s, {}, s) == vk::ImageLayout::eStencilReadOnlyOptimal, "s sampled is read-only");
+	Check(depth_attachment_layout(ds, {}, {}) == vk::ImageLayout::eDepthStencilAttachmentOptimal, "ds unsampled stays writable");
+	Check(depth_attachment_layout(ds, d, {}) == vk::ImageLayout::eDepthStencilAttachmentOptimal, "ds d-only unsampled stays ds writable");
+	Check(depth_attachment_layout(ds, s, d) == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal, "ds s-write d-sample");
+	Check(depth_attachment_layout(ds, d, s) == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal, "ds d-write s-sample");
+	Check(depth_attachment_layout(ds, {}, d) == vk::ImageLayout::eDepthStencilReadOnlyOptimal, "ds no-write d-sample");
+	Check(depth_attachment_layout(ds, d, d) == vk::ImageLayout::eDepthStencilReadOnlyOptimal, "ds feedback drops sampled write");
+}
+
 }
 
 int main() {
@@ -882,6 +918,7 @@ int main() {
 	BoundDispatch();
 	BoundDraw();
 	DrawUserConfigKeyPadding();
+	DepthAttachmentLayouts();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u of %u checks FAILED\n", Name, g_failures, g_checks);
 		return 1;
