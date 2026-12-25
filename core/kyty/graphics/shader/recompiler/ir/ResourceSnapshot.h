@@ -18,7 +18,7 @@ struct DescriptorValue {
 	}
 };
 
-enum class UniformFillKind { None, Buffer, Image, Replicate };
+enum class UniformFillKind { None, Buffer, Image, Replicate, Copy };
 
 struct UniformFill {
 	UniformFillKind          kind         = UniformFillKind::None;

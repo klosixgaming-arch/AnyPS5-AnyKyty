@@ -7,6 +7,9 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/Serialize.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -51,6 +54,14 @@ constexpr std::array DimensionsShader {
 };
 constexpr std::array CounterShader {
 	0x7e000281u, 0xe0c80000u, 0x80000000u, 0xbf810000u,
+};
+constexpr std::array<uint32_t, 8> FormattedCopyShader {
+	0x8f088608u, 0x4a000008u, 0xe0002000u, 0x80000100u,
+	0xbf8c3f70u, 0xe0102000u, 0x80010100u, 0xbf810000u,
+};
+constexpr std::array<uint32_t, 8> RawCopyX4Shader {
+	0x8f088608u, 0x4a000008u, 0xe0382000u, 0x80000100u,
+	0xbf8c3f70u, 0xe0782000u, 0x80010100u, 0xbf810000u,
 };
 
 struct GpuWritesCleanup {
@@ -309,6 +320,184 @@ void Probe(GraphicContext& graphics) {
 	Require(sceKernelMunmap(code, 3 * Page) == 0, "could not unmap synthetic guest memory");
 }
 
+void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
+	namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+	namespace IR         = Recompiler::IR;
+	const auto verify_plan = [](std::span<const uint32_t> words, uint32_t expected_words,
+	                            uint32_t expected_raw) {
+		ShaderComputeInputInfo info {};
+		info.wave_size          = 64;
+		info.host_subgroup_size = 32;
+		info.threads_num[0]     = 64;
+		info.threads_num[1]     = 1;
+		info.threads_num[2]     = 1;
+		info.thread_ids_num     = 1;
+		info.group_id[0]        = true;
+		info.workgroup_register = 8;
+		std::array<uint32_t, 16> user_data {};
+		Recompiler::CompileOptions options;
+		options.stage              = ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = expected_raw ? 0x23602ull : 0x23601ull;
+		options.user_data          = user_data;
+		options.input_info.compute = &info;
+		const std::vector<uint32_t> code(words.begin(), words.end());
+		const auto                  source     = Recompiler::PrepareShaderSource(code, options);
+		auto                        translated = Recompiler::TranslateProgram(source.decoded, options);
+		const auto                  plan       = IR::ExtractResourcePlan(translated.program);
+		const auto&                 fill       = plan.uniform_fill.fill;
+		Require(fill.kind == IR::UniformFillKind::Copy && fill.words == expected_words &&
+		            fill.source == 0u && fill.resource == 1u && fill.group_stride[0] == 64u &&
+		            fill.pattern_elements == expected_raw,
+		        "linear buffer copy shader was not recognized as UniformFillKind::Copy");
+		std::vector<uint8_t> serialized;
+		IR::EncodeFailure    failure;
+		IR::ResourcePlan     roundtrip;
+		Require(IR::SaveResourcePlan(plan, serialized, failure) &&
+		            IR::LoadResourcePlan(serialized, roundtrip) &&
+		            roundtrip.uniform_fill.fill == fill,
+		        "UniformFillKind::Copy did not survive ResourcePlan serialization");
+	};
+	verify_plan(FormattedCopyShader, 1u, 0u);
+	verify_plan(RawCopyX4Shader, 4u, 1u);
+
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 4 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map synthetic linear-copy guest memory");
+	const auto base        = reinterpret_cast<uint64_t>(guest);
+	const auto fmt_code    = base;
+	const auto raw_code    = base + 0x100u;
+	const auto src_addr    = base + Page;
+	const auto dst_addr    = base + 2 * Page;
+	const auto overlap_dst = base + 3 * Page;
+	std::memcpy(reinterpret_cast<void*>(fmt_code), FormattedCopyShader.data(),
+	            FormattedCopyShader.size() * sizeof(uint32_t));
+	std::memcpy(reinterpret_cast<void*>(raw_code), RawCopyX4Shader.data(),
+	            RawCopyX4Shader.size() * sizeof(uint32_t));
+	ShaderMapUserData(fmt_code, {.type = Prospero::ShaderBinaryType::kCs,
+	                             .code_size_bytes =
+	                                 static_cast<uint32_t>(FormattedCopyShader.size() * sizeof(uint32_t))});
+	ShaderMapUserData(raw_code, {.type = Prospero::ShaderBinaryType::kCs,
+	                             .code_size_bytes =
+	                                 static_cast<uint32_t>(RawCopyX4Shader.size() * sizeof(uint32_t))});
+
+	const auto make_desc = [](uint64_t addr, uint32_t stride, uint32_t records, uint32_t format) {
+		const uint32_t control = 0x01000facu | ((format & 0x7fu) << 12u) | (1u << 28u);
+		return std::array<uint32_t, 4> {
+		    static_cast<uint32_t>(addr),
+		    static_cast<uint32_t>((addr >> 32u) & 0xffffu) | ((stride & 0x3fffu) << 16u),
+		    records,
+		    control,
+		};
+	};
+	const auto dispatch_copy = [&](CommandProcessor& processor, uint64_t code,
+	                               const std::array<uint32_t, 4>& src_desc,
+	                               const std::array<uint32_t, 4>& dst_desc, uint32_t gx,
+	                               uint32_t mode) {
+		std::vector<uint32_t> commands {
+		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(code >> 8u),
+		    static_cast<uint32_t>(code >> 40u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, (1u << 7u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213, (8u << 1u) | (1u << 7u),
+		    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 64u, 1u, 1u,
+		    KYTY_PM4(10, Pm4::IT_SET_SH_REG, 0), 0x240,
+		    src_desc[0], src_desc[1], src_desc[2], src_desc[3],
+		    dst_desc[0], dst_desc[1], dst_desc[2], dst_desc[3],
+		    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), gx, 1u, 1u, mode,
+		};
+		Pm4Execution execution;
+		Require(processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+		        "linear buffer copy dispatch did not finish recording");
+	};
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& cache = renderer.GetBufferCache();
+		Require(renderer.MapMemory(base, 4 * Page), "could not register linear-copy memory");
+		GpuWritesCleanup cleanup {cache, src_addr, dst_addr};
+		GpuWritesCleanup cleanup2 {cache, overlap_dst};
+
+		constexpr uint32_t Count = 100u;
+		std::array<uint32_t, Count + 4u> initial_dst {};
+		initial_dst.fill(Sentinel);
+		Libs::LibKernel::Memory::WriteBacking(dst_addr, initial_dst.data(), sizeof(initial_dst));
+
+		constexpr uint32_t GpuPattern = 0x13579bdfu;
+		const auto [src_buf, src_off] = cache.ObtainRange(src_addr, Count * sizeof(uint32_t), true);
+		src_buf->Fill(src_off, Count * sizeof(uint32_t), GpuPattern);
+		(void)cache.CommitWriteTicks();
+
+		dispatch_copy(processor, fmt_code, make_desc(src_addr, 4u, Count, Format32UInt),
+		              make_desc(dst_addr, 4u, Count, Format32UInt), 2u, DispatchMode);
+		Complete(scheduler);
+		std::array<uint32_t, Count + 4u> observed {};
+		cache.ReadMemory(dst_addr, sizeof(observed));
+		Require(Libs::LibKernel::Memory::TryReadBacking(dst_addr, observed.data(), sizeof(observed)),
+		        "could not read back formatted linear copy destination");
+		for (uint32_t i = 0; i < Count; ++i) {
+			Require(observed[i] == GpuPattern, "formatted GPU linear buffer copy mismatched element");
+		}
+		Require(observed[Count] == Sentinel, "formatted GPU linear buffer copy overwrote past NumRecords");
+
+		constexpr uint32_t PartialPattern = 0x2468ace0u;
+		const auto [src_buf2, src_off2] = cache.ObtainRange(src_addr, Count * sizeof(uint32_t), true);
+		src_buf2->Fill(src_off2, Count * sizeof(uint32_t), PartialPattern);
+		(void)cache.CommitWriteTicks();
+		dispatch_copy(processor, fmt_code, make_desc(src_addr, 4u, Count, Format32UInt),
+		              make_desc(dst_addr, 4u, Count, Format32UInt), 40u, 0x61u);
+		Complete(scheduler);
+		cache.ReadMemory(dst_addr, sizeof(observed));
+		Require(Libs::LibKernel::Memory::TryReadBacking(dst_addr, observed.data(), sizeof(observed)),
+		        "could not read back partial 0x61 linear copy destination");
+		for (uint32_t i = 0; i < 40u; ++i) {
+			Require(observed[i] == PartialPattern, "0x61 partial linear copy mismatched copied element");
+		}
+		for (uint32_t i = 40u; i < Count; ++i) {
+			Require(observed[i] == GpuPattern, "0x61 partial linear copy overwrote past thread extent");
+		}
+
+		constexpr uint32_t X4Count   = 32u;
+		constexpr uint32_t X4Pattern = 0x76543210u;
+		std::array<uint32_t, X4Count * 4u + 4u> raw_init {};
+		raw_init.fill(Sentinel);
+		Libs::LibKernel::Memory::WriteBacking(dst_addr, raw_init.data(), sizeof(raw_init));
+		const auto [raw_src, raw_off] = cache.ObtainRange(src_addr, X4Count * 16u, true);
+		raw_src->Fill(raw_off, X4Count * 16u, X4Pattern);
+		(void)cache.CommitWriteTicks();
+		dispatch_copy(processor, raw_code, make_desc(src_addr, 16u, X4Count, Format32UInt),
+		              make_desc(dst_addr, 16u, X4Count, Format32UInt), 1u, DispatchMode);
+		Complete(scheduler);
+		std::array<uint32_t, X4Count * 4u + 4u> raw_obs {};
+		cache.ReadMemory(dst_addr, sizeof(raw_obs));
+		Require(Libs::LibKernel::Memory::TryReadBacking(dst_addr, raw_obs.data(), sizeof(raw_obs)),
+		        "could not read back raw x4 linear copy destination");
+		for (uint32_t i = 0; i < X4Count * 4u; ++i) {
+			Require(raw_obs[i] == X4Pattern, "raw x4 GPU linear copy mismatched word");
+		}
+		Require(raw_obs[X4Count * 4u] == Sentinel, "raw x4 GPU linear copy overwrote canary");
+
+		constexpr uint32_t Format32Float = 22u;
+		std::array<uint32_t, 64u> float_src {};
+		for (uint32_t i = 0; i < 64u; ++i) float_src[i] = 0x3f800000u + i;
+		Libs::LibKernel::Memory::WriteBacking(overlap_dst, float_src.data(), sizeof(float_src));
+		dispatch_copy(processor, fmt_code, make_desc(overlap_dst, 4u, 32u, Format32Float),
+		              make_desc(overlap_dst + 16u, 4u, 32u, Format32UInt), 1u, DispatchMode);
+		Complete(scheduler);
+		std::array<uint32_t, 64u> fallback_obs {};
+		cache.ReadMemory(overlap_dst, sizeof(fallback_obs));
+		Require(Libs::LibKernel::Memory::TryReadBacking(overlap_dst, fallback_obs.data(),
+		                                                sizeof(fallback_obs)),
+		        "could not read back overlapping fallback copy");
+		Require(fallback_obs[4] == 0x3f800000u,
+		        "mismatched/overlapping fallback copy did not execute on GPU");
+	}
+	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap linear-copy memory");
+}
+
 }
 
 extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
@@ -325,8 +514,12 @@ extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
 			return required ? 1 : 77;
 		}
 		Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
-		if (bulk_clear) ProbeBulkClearReadback(gpu.graphics);
-		else Probe(gpu.graphics);
+		if (bulk_clear) {
+			ProbeBulkClearReadback(gpu.graphics);
+			ProbeComputeLinearBufferCopy(gpu.graphics);
+		} else {
+			Probe(gpu.graphics);
+		}
 		std::printf("%s: ok\n", name);
 		return 0;
 	} catch (const std::exception& error) {
