@@ -698,8 +698,18 @@ private:
 	uint64_t                                                            m_dcc_watched_change        = 0;
 	uint64_t                                                            m_dcc_watched_gc_tick       = 0;
 	GuestPageFilter                                                     m_dcc_watched_filter;
+	void NoteAway(uint64_t serial, ImageId id) {
+		m_away.emplace_back(serial, id);
+		m_away_dirty = true;
+	}
 	std::vector<uint32_t>                                               m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
+	bool                                                                m_away_dirty = false;
+	std::vector<ImageId>                                                m_rebind_update_ids;
+	std::vector<DccEntry>                                               m_rebind_demoted;
+	std::vector<ImageId>                                                m_rebind_refresh;
+	std::vector<Image::HeapChange>                                      m_commit_keep;
+	Image::Barriers                                                     m_commit_barriers;
 	uint64_t                                                            m_held_serial            = 0;
 	uint64_t                                                            m_held_image_epoch       = 0;
 	uint64_t                                                            m_held_mapping_epoch     = 0;
