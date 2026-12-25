@@ -444,10 +444,18 @@ ViewState& State() {
 	return *state;
 }
 
+struct PendingGuestDiscard {
+	uint64_t begin = 0;
+	uint64_t end = 0;
+	bool     full_populated = false;
+};
+
 std::atomic<uint64_t> g_guest_discard_epoch {0};
+std::atomic<uint64_t> g_guest_unaccounted_discard_epoch {0};
+std::atomic<uint64_t> g_guest_discarded_blocks {0};
 std::atomic<uint64_t> g_guest_discard_pending {0};
 std::mutex g_guest_discard_mutex;
-std::vector<std::pair<uint64_t, uint64_t>> g_pending_guest_discards;
+std::vector<PendingGuestDiscard> g_pending_guest_discards;
 
 bool GuestFileHasData(uint64_t address, uint64_t bytes) noexcept {
 #ifdef _WIN32
@@ -463,6 +471,22 @@ bool GuestFileHasData(uint64_t address, uint64_t bytes) noexcept {
 #endif
 }
 
+bool GuestFileFullyPopulated(uint64_t address, uint64_t bytes) noexcept {
+#ifdef _WIN32
+	static_cast<void>(address);
+	static_cast<void>(bytes);
+	return false;
+#else
+	const auto& state = State();
+	if (state.guest_file < 0 || bytes == 0 || address >= state.guest_bytes || bytes > state.guest_bytes - address ||
+	    ((address | bytes) & PageMask) != 0) {
+		return false;
+	}
+	const off_t hole = ::lseek(state.guest_file, static_cast<off_t>(address), SEEK_HOLE);
+	return hole >= 0 && static_cast<uint64_t>(hole) >= address + bytes;
+#endif
+}
+
 bool ReleaseShares(uint64_t address, uint64_t bytes) {
 	const auto max_guest_entry = static_cast<uint32_t>(State().guest_bytes >> PageBits);
 	bool       released_guest  = false;
@@ -473,22 +497,41 @@ bool ReleaseShares(uint64_t address, uint64_t bytes) {
 	return released_guest;
 }
 
-bool CompletePendingGuestDiscards(uint64_t address, uint64_t bytes) {
+bool CompletePendingGuestDiscards(uint64_t address, uint64_t bytes, bool& unaccounted_out) {
+	unaccounted_out = false;
 	if (bytes == 0 || g_guest_discard_pending.load(std::memory_order_acquire) == 0) return false;
 	GuestDeliveryLock discard_lock(g_guest_discard_mutex);
 	if (g_pending_guest_discards.empty()) return false;
-	const auto end       = address + bytes;
-	bool       completed = false;
-	std::vector<std::pair<uint64_t, uint64_t>> kept;
+	const auto end = address + bytes;
+	bool completed = false;
+	uint64_t accounted_blocks = 0;
+	std::vector<PendingGuestDiscard> kept;
 	kept.reserve(g_pending_guest_discards.size());
-	for (const auto& [pb, pe]: g_pending_guest_discards) {
-		if (address >= pe || pb >= end) {
-			kept.emplace_back(pb, pe);
+	for (const auto& entry: g_pending_guest_discards) {
+		if (address >= entry.end || entry.begin >= end) {
+			kept.push_back(entry);
 			continue;
 		}
 		completed = true;
-		if (pb < address) kept.emplace_back(pb, address);
-		if (pe > end) kept.emplace_back(end, pe);
+		const auto ov_begin = std::max(entry.begin, address);
+		const auto ov_end = std::min(entry.end, end);
+		if (entry.begin < address) kept.push_back({entry.begin, address, entry.full_populated});
+		if (entry.end > end) kept.push_back({end, entry.end, entry.full_populated});
+		if (entry.full_populated) {
+			if (!GuestFileHasData(ov_begin, ov_end - ov_begin)) {
+				accounted_blocks += (ov_end - ov_begin) / 512u;
+			} else if (!GuestFileFullyPopulated(ov_begin, ov_end - ov_begin)) {
+				unaccounted_out = true;
+			}
+		} else {
+			unaccounted_out = true;
+		}
+	}
+	if (accounted_blocks != 0) {
+		g_guest_discarded_blocks.fetch_add(accounted_blocks, std::memory_order_release);
+	}
+	if (unaccounted_out) {
+		g_guest_unaccounted_discard_epoch.fetch_add(1, std::memory_order_release);
 	}
 	g_pending_guest_discards.swap(kept);
 	g_guest_discard_pending.store(g_pending_guest_discards.size(), std::memory_order_release);
@@ -1039,9 +1082,13 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 				EraseDirectMappings(address, bytes, peers);
 			}
 			if (released_guest && GuestFileHasData(address, bytes)) {
+				const bool full = GuestFileFullyPopulated(address, bytes);
 				GuestDeliveryLock discard_lock(g_guest_discard_mutex);
 				g_guest_discard_epoch.fetch_add(1, std::memory_order_release);
-				g_pending_guest_discards.emplace_back(address, address + bytes);
+				if (!full) {
+					g_guest_unaccounted_discard_epoch.fetch_add(1, std::memory_order_release);
+				}
+				g_pending_guest_discards.push_back({address, address + bytes, full});
 				g_guest_discard_pending.store(g_pending_guest_discards.size(), std::memory_order_release);
 			}
 			BumpBackingEpoch(address, bytes);
@@ -1061,9 +1108,13 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 			pages.Store(address, bytes, 0, false);
 			EraseDirectMappings(address, bytes, peers);
 		}
-		const bool completed_pending = CompletePendingGuestDiscards(address, bytes);
+		bool unaccounted = false;
+		const bool completed_pending = CompletePendingGuestDiscards(address, bytes, unaccounted);
 		if (completed_pending || (released_guest && GuestFileHasData(address, bytes))) {
 			g_guest_discard_epoch.fetch_add(1, std::memory_order_release);
+		}
+		if (!completed_pending && released_guest) {
+			g_guest_unaccounted_discard_epoch.fetch_add(1, std::memory_order_release);
 		}
 		BumpBackingEpoch(address, bytes);
 		BumpBackingPeers(peers);
@@ -1095,9 +1146,13 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 			InsertDirectMapping(address, bytes, offset, peers);
 		}
 	}
-	const bool completed_pending = CompletePendingGuestDiscards(address, bytes);
+	bool unaccounted = false;
+	const bool completed_pending = CompletePendingGuestDiscards(address, bytes, unaccounted);
 	if (completed_pending || (!step && released_guest)) {
 		g_guest_discard_epoch.fetch_add(1, std::memory_order_release);
+	}
+	if (!completed_pending && !step && released_guest) {
+		g_guest_unaccounted_discard_epoch.fetch_add(1, std::memory_order_release);
 	}
 	BumpBackingEpoch(address, bytes);
 	BumpBackingPeers(peers);
@@ -1700,6 +1755,46 @@ uint64_t GuestDiscardEpoch() noexcept {
 		return UINT64_MAX;
 	}
 	return g_guest_discard_epoch.load(std::memory_order_acquire);
+}
+
+uint64_t GuestUnaccountedDiscardEpoch() noexcept {
+	if (g_guest_discard_pending.load(std::memory_order_acquire) != 0) {
+		return UINT64_MAX;
+	}
+	return g_guest_unaccounted_discard_epoch.load(std::memory_order_acquire);
+}
+
+bool TryGetBackingAllocationCounters(uint64_t& guest_alloc_blocks, uint64_t& direct_blocks,
+                                     uint64_t& guest_unaccounted_discard_epoch) {
+	guest_alloc_blocks = 0;
+	direct_blocks = 0;
+	guest_unaccounted_discard_epoch = UINT64_MAX;
+#ifdef _WIN32
+	return false;
+#else
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		if (g_guest_discard_pending.load(std::memory_order_acquire) != 0) {
+			return TryGetBackingFileBlocks(guest_alloc_blocks, direct_blocks);
+		}
+		const auto e1 = g_guest_unaccounted_discard_epoch.load(std::memory_order_acquire);
+		const auto d1 = g_guest_discarded_blocks.load(std::memory_order_acquire);
+		uint64_t raw_guest = 0;
+		uint64_t raw_direct = 0;
+		if (!TryGetBackingFileBlocks(raw_guest, raw_direct)) {
+			return false;
+		}
+		const auto p2 = g_guest_discard_pending.load(std::memory_order_acquire);
+		const auto e2 = g_guest_unaccounted_discard_epoch.load(std::memory_order_acquire);
+		const auto d2 = g_guest_discarded_blocks.load(std::memory_order_acquire);
+		if (p2 == 0 && e1 == e2 && d1 == d2) {
+			guest_alloc_blocks = raw_guest + d1;
+			direct_blocks = raw_direct;
+			guest_unaccounted_discard_epoch = e1;
+			return true;
+		}
+	}
+	return TryGetBackingFileBlocks(guest_alloc_blocks, direct_blocks);
+#endif
 }
 
 namespace {

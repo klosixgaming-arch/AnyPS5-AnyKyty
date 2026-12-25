@@ -177,6 +177,8 @@ void ReleaseWindowsSparseDirectUploadAlias(void* alias) noexcept;
 bool TryGetZeroRuns(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& runs);
 [[nodiscard]] uint64_t BackingFileBlocks();
 [[nodiscard]] bool     TryGetBackingFileBlocks(uint64_t& guest, uint64_t& direct);
+[[nodiscard]] bool     TryGetBackingAllocationCounters(uint64_t& guest_alloc_blocks, uint64_t& direct_blocks,
+                                                       uint64_t& guest_unaccounted_discard_epoch);
 bool DiscardBacking(uint64_t address, uint64_t size);
 bool                   TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size);
 [[nodiscard]] bool     GuestRangeWatched(uint64_t vaddr, uint64_t size);
@@ -236,6 +238,7 @@ bool                   IsBackingReadable(uint64_t vaddr, uint64_t size);
 bool                   IsBackingOrZeroReadable(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t BackingEpoch() noexcept;
 [[nodiscard]] uint64_t GuestDiscardEpoch() noexcept;
+[[nodiscard]] uint64_t GuestUnaccountedDiscardEpoch() noexcept;
 enum class BackingShare : uint8_t { Sole, Aliased, Private, Unmapped };
 [[nodiscard]] BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);
 [[nodiscard]] bool         HasUnaliasedBacking(uint64_t vaddr, uint64_t size);

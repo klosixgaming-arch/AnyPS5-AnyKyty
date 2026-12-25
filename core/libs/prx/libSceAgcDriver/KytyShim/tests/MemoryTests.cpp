@@ -1646,6 +1646,72 @@ void TestBackingFileBlocksByFile() {
         static_cast<unsigned long long>(directLast));
 }
 
+void TestBackingAllocationCountersFullAndPartialDiscards() {
+    std::uint64_t allocBefore = 0;
+    std::uint64_t directBefore = 0;
+    std::uint64_t epochBefore = 0;
+    if (!Memory::TryGetBackingAllocationCounters(allocBefore, directBefore, epochBefore)) {
+        Require(allocBefore == 0 && directBefore == 0 && epochBefore == UINT64_MAX);
+        return;
+    }
+    Require(epochBefore != UINT64_MAX);
+    void* fullMap = nullptr;
+    Require(sceKernelMapFlexibleMemory(&fullMap, 4 * Page, CpuReadWrite, 0) == 0 && fullMap != nullptr);
+    auto* fullBytes = static_cast<std::uint8_t*>(fullMap);
+    for (std::size_t off = 0; off < 4 * Page; off += 0x1000u) {
+        fullBytes[off] = static_cast<std::uint8_t>(0x31u + (off >> 12u));
+    }
+    std::uint64_t rawGuestPopulated = 0;
+    std::uint64_t rawDirectPopulated = 0;
+    std::uint64_t allocPopulated = 0;
+    std::uint64_t directPopulated = 0;
+    std::uint64_t epochPopulated = 0;
+    const auto discardEpochBefore = Memory::GuestDiscardEpoch();
+    Require(Memory::TryGetBackingFileBlocks(rawGuestPopulated, rawDirectPopulated));
+    Require(Memory::TryGetBackingAllocationCounters(allocPopulated, directPopulated, epochPopulated));
+    Require(allocPopulated > allocBefore && epochPopulated == epochBefore);
+
+    Require(sceKernelMunmap(Address(fullMap), 4 * Page) == 0);
+    std::uint64_t rawGuestAfterFull = 0;
+    std::uint64_t rawDirectAfterFull = 0;
+    std::uint64_t allocAfterFull = 0;
+    std::uint64_t directAfterFull = 0;
+    std::uint64_t epochAfterFull = 0;
+    Require(Memory::TryGetBackingFileBlocks(rawGuestAfterFull, rawDirectAfterFull));
+    Require(Memory::TryGetBackingAllocationCounters(allocAfterFull, directAfterFull, epochAfterFull));
+    Require(rawGuestAfterFull < rawGuestPopulated);
+    Require(Memory::GuestDiscardEpoch() != discardEpochBefore);
+    Require(allocAfterFull == allocPopulated);
+    Require(epochAfterFull == epochPopulated);
+    Require(Memory::GuestUnaccountedDiscardEpoch() == epochAfterFull);
+
+    void* growMap = nullptr;
+    Require(sceKernelMapFlexibleMemory(&growMap, 2 * Page, CpuReadWrite, 0) == 0 && growMap != nullptr);
+    static_cast<std::uint8_t*>(growMap)[0] = 0x77;
+    std::uint64_t allocAfterGrow = 0;
+    std::uint64_t directAfterGrow = 0;
+    std::uint64_t epochAfterGrow = 0;
+    Require(Memory::TryGetBackingAllocationCounters(allocAfterGrow, directAfterGrow, epochAfterGrow));
+    Require(allocAfterGrow > allocAfterFull && epochAfterGrow == epochAfterFull);
+    Require(sceKernelMunmap(Address(growMap), 2 * Page) == 0);
+
+    void* partialMap = nullptr;
+    Require(sceKernelMapFlexibleMemory(&partialMap, 4 * Page, CpuReadWrite, 0) == 0 && partialMap != nullptr);
+    static_cast<std::uint8_t*>(partialMap)[0] = 0x99;
+    std::uint64_t allocPartialPop = 0;
+    std::uint64_t directPartialPop = 0;
+    std::uint64_t epochPartialPop = 0;
+    Require(Memory::TryGetBackingAllocationCounters(allocPartialPop, directPartialPop, epochPartialPop));
+    Require(sceKernelMunmap(Address(partialMap), 4 * Page) == 0);
+    std::uint64_t allocAfterPartial = 0;
+    std::uint64_t directAfterPartial = 0;
+    std::uint64_t epochAfterPartial = 0;
+    Require(Memory::TryGetBackingAllocationCounters(allocAfterPartial, directAfterPartial, epochAfterPartial));
+    Require(epochAfterPartial != epochPartialPop);
+    std::printf("backing allocation counters: ok (full discard kept %llu blocks, partial bumped epoch)\n",
+        static_cast<unsigned long long>(allocAfterFull));
+}
+
 void TestAmmRangeInsideGuestView() {
     const uint8_t* view_base = nullptr;
     uint64_t guest_bytes = 0;
@@ -1734,6 +1800,7 @@ int main() {
         std::printf("populated span: ok (%llu bytes contiguous)\n", static_cast<unsigned long long>(spanBytes));
     }
     TestBackingFileBlocksByFile();
+    TestBackingAllocationCountersFullAndPartialDiscards();
     TestBackingDmaBuf();
     TestHostWriteHoldRaised();
     TestThreadRegistryRaised();

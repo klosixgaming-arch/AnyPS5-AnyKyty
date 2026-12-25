@@ -3481,6 +3481,86 @@ const char* CheckGuestHoleSurvivesDirectMemoryChurn(GraphicContext& graphics) {
 #endif
 }
 
+const char* CheckGuestHoleSurvivesFullDiscard(GraphicContext& graphics) {
+#ifdef _WIN32
+	static_cast<void>(graphics);
+	return nullptr;
+#else
+	constexpr uint64_t Flex       = 0xb400000000;
+	constexpr uint64_t Extra      = 0xb500000000;
+	constexpr uint64_t Bytes      = uint64_t {8} << 20u;
+	constexpr uint64_t ExtraBytes = 0x40000u;
+	constexpr uint64_t TailAt     = uint64_t {6} << 20u;
+	constexpr uint64_t HoleOffset = uint64_t {3} << 20u;
+	constexpr uint64_t LateWord   = 0x2468ace013579bdfull;
+	void*              mapped     = reinterpret_cast<void*>(Flex);
+	if (sceKernelMapFlexibleMemory(&mapped, Bytes, CpuReadWrite, 0x10) != 0 ||
+	    reinterpret_cast<uint64_t>(mapped) != Flex) {
+		return "could not map flexible region for full-discard guest-hole fixture";
+	}
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&      cache  = renderer.GetBufferCache();
+	auto*      view   = cache.GetGuestHostView();
+	const auto verify = [&]() -> const char* {
+		if (view == nullptr || !view->Enabled()) return nullptr;
+		if (!cache.GetGuestMirror()->Holds(Flex, Bytes)) {
+			return "full-discard guest-hole fixture lies outside the guest mirror";
+		}
+		*reinterpret_cast<volatile uint64_t*>(Flex)          = 0x0102030405060708ull;
+		*reinterpret_cast<volatile uint64_t*>(Flex + TailAt) = 0x0807060504030201ull;
+		if (!renderer.MapMemory(Flex, Bytes)) {
+			return "could not admit full-discard guest-hole fixture";
+		}
+		renderer.PrepareBda(false, true);
+		if (view->Lookup(Flex) == 0 || !view->HasRefreshableHoles() || view->Lookup(Flex + HoleOffset) != 0) {
+			return nullptr;
+		}
+		void* extra = reinterpret_cast<void*>(Extra);
+		if (sceKernelMapFlexibleMemory(&extra, ExtraBytes, CpuReadWrite, 0x10) != 0 ||
+		    reinterpret_cast<uint64_t>(extra) != Extra) {
+			return "could not map extra flexible region for full discard";
+		}
+		auto* extra_bytes = static_cast<uint8_t*>(extra);
+		for (uint64_t off = 0; off < ExtraBytes; off += 0x1000u) {
+			extra_bytes[off] = static_cast<uint8_t>(0x41u + (off >> 12u));
+		}
+		auto* mutable_view = const_cast<GuestHostView*>(view);
+		mutable_view->Refresh(Flex, Bytes);
+		(void)MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		const auto unacc_before = Libs::LibKernel::Memory::GuestUnaccountedDiscardEpoch();
+		if (sceKernelMunmap(Extra, ExtraBytes) != 0) {
+			return "could not unmap fully-populated extra flexible region";
+		}
+		if (Libs::LibKernel::Memory::GuestUnaccountedDiscardEpoch() != unacc_before) {
+			return "fully-populated flexible unmap bumped GuestUnaccountedDiscardEpoch";
+		}
+		mutable_view->Refresh(Flex, Bytes);
+		const auto after_full = MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		if (after_full.checked != 0) {
+			return "fully-populated flexible unmap invalidated an unrelated guest hole";
+		}
+		*reinterpret_cast<volatile uint64_t*>(Flex + HoleOffset) = LateWord;
+		mutable_view->Refresh(Flex, Bytes);
+		renderer.PrepareBda(false, true);
+		if (view->Lookup(Flex + HoleOffset) == 0) {
+			return "guest hole did not import a page populated after a fully-populated discard";
+		}
+		return nullptr;
+	};
+	const auto* failure = verify();
+	renderer.UnmapMemory(Flex, Bytes);
+	Finish(scheduler);
+	if (sceKernelMunmap(Flex, Bytes) != 0 && failure == nullptr) {
+		failure = "could not unmap full-discard guest-hole fixture";
+	}
+	return failure;
+#endif
+}
+
 const char* CheckIncrementalHoleDeltas(GraphicContext& graphics) {
 #ifdef _WIN32
 	static_cast<void>(graphics);
@@ -3778,6 +3858,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 		if (failure == nullptr) failure = CheckDirectHoleSurvivesBackingEpoch(graphics);
 		if (failure == nullptr) failure = CheckHoleIdCarryAndAba(graphics);
 		if (failure == nullptr) failure = CheckGuestHoleSurvivesDirectMemoryChurn(graphics);
+		if (failure == nullptr) failure = CheckGuestHoleSurvivesFullDiscard(graphics);
 		if (failure == nullptr) failure = CheckIncrementalHoleDeltas(graphics);
 		if (failure == nullptr) failure = CheckPartialForgetReusesHostedSlice(graphics, address);
 #ifdef _WIN32
@@ -3813,6 +3894,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRefreshableHolesFastPath(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckGuestHoleSurvivesDirectMemoryChurn(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckGuestHoleSurvivesFullDiscard(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckIncrementalHoleDeltas(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPartialForgetReusesHostedSlice(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
