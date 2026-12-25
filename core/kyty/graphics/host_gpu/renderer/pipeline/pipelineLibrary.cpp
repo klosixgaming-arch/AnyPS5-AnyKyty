@@ -247,54 +247,56 @@ std::shared_ptr<PipelineLibraries::Library> PipelineLibraries::Request(
 	                    (part == PipelineLibraryPart::PreRasterization || part == PipelineLibraryPart::FragmentShader);
 	std::unique_lock lock(m_mutex);
 	auto& slot = m_parts[static_cast<uint32_t>(part)][std::move(key)];
-	if (slot == nullptr) {
-		slot           = std::make_shared<Library>();
-		slot->part     = part;
-		slot->key      = pipeline_key;
-		slot->stages   = stages;
-		slot->native   = native;
-		slot->layout   = layout;
-		slot->ahead    = ahead;
-		slot->recorded = origin == Origin::Recorded;
+	std::shared_ptr<Library> result = slot;
+	if (result == nullptr) {
+		result           = std::make_shared<Library>();
+		result->part     = part;
+		result->key      = pipeline_key;
+		result->stages   = stages;
+		result->native   = native;
+		result->layout   = layout;
+		result->ahead    = ahead;
+		result->recorded = origin == Origin::Recorded;
+		slot             = result;
 		if (ahead) {
 			m_ahead_requested.fetch_add(1, std::memory_order_relaxed);
 		}
 		if (queued && !m_stopping) {
-			slot->background = true;
+			result->background = true;
 			if (urgent) {
-				m_queue.push_front(slot);
+				m_queue.push_front(result);
 			} else {
-				m_queue.push_back(slot);
+				m_queue.push_back(result);
 			}
 			lock.unlock();
 			m_available.notify_one();
 			lock.lock();
 		}
-	} else if (origin == Origin::Link && slot->recorded) {
-		slot->recorded = false;
+	} else if (origin == Origin::Link && result->recorded) {
+		result->recorded = false;
 		m_recorded_used.fetch_add(1, std::memory_order_relaxed);
-		if (queued && !slot->background && slot->state == Library::State::Queued && !m_stopping) {
-			slot->background = true;
+		if (queued && !result->background && result->state == Library::State::Queued && !m_stopping) {
+			result->background = true;
 			if (urgent) {
-				m_queue.push_front(slot);
+				m_queue.push_front(result);
 			} else {
-				m_queue.push_back(slot);
+				m_queue.push_back(result);
 			}
 			lock.unlock();
 			m_available.notify_one();
 			lock.lock();
 		}
-	} else if (origin == Origin::Link && slot->ahead) {
-		slot->ahead = false;
+	} else if (origin == Origin::Link && result->ahead) {
+		result->ahead = false;
 		m_ahead_used.fetch_add(1, std::memory_order_relaxed);
-		if (urgent && slot->state == Library::State::Queued) {
-			if (const auto queued = std::ranges::find(m_queue, slot); queued != m_queue.end()) {
+		if (urgent && result->state == Library::State::Queued) {
+			if (const auto queued = std::ranges::find(m_queue, result); queued != m_queue.end()) {
 				m_queue.erase(queued);
-				m_queue.push_front(slot);
+				m_queue.push_front(result);
 			}
 		}
 	}
-	return slot;
+	return result;
 }
 
 bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode mode) {

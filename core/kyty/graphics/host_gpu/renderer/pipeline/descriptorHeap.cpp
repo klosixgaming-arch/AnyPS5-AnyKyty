@@ -392,8 +392,9 @@ DescriptorHeap::~DescriptorHeap() {
 	for (const auto& [set, pool]: m_persistent_pools) {
 		MemoryTelemetry::Destroy(m_graphics.device, pool);
 	}
+	const auto current = m_master_semaphore.CurrentTick();
 	for (const auto& [pool, tick]: m_pending_pools) {
-		m_master_semaphore.Wait(tick);
+		if (tick < current) m_master_semaphore.Wait(tick);
 		MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
 	}
 	for (const auto& entry: m_one_shot_pools) MemoryTelemetry::Destroy(m_graphics.device, entry.first.pool);
