@@ -1768,56 +1768,225 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 	Publish();
 }
 
-void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
-	if (!Enabled() || size == 0 || UINT64_MAX - vaddr < size || !HasHoles()) return;
-	const auto                             first = Common::AlignDown(vaddr, JoinBytes);
-	const auto                             last  = Common::AlignUp(vaddr + size, JoinBytes);
-	std::vector<std::pair<uint64_t, Hole>> claimed;
+void GuestHostView::ClaimSpans(std::span<const std::pair<uint64_t, uint64_t>> spans) {
+	if (!Enabled() || spans.empty() || !HasHoles()) return;
+	std::vector<std::pair<uint64_t, uint64_t>> join_windows;
+	join_windows.reserve(spans.size());
+	const auto view_end = m_base + m_size;
+	for (const auto& [v, e]: spans) {
+		if (v >= e) continue;
+		const auto aligned_first = Common::AlignDown(v, JoinBytes);
+		const auto aligned_last  = e > UINT64_MAX - (JoinBytes - 1) ? UINT64_MAX : Common::AlignUp(e, JoinBytes);
+		const auto first         = std::max(aligned_first, m_base);
+		const auto last          = std::min(aligned_last, view_end);
+		if (first < last) join_windows.emplace_back(first, last);
+	}
+	if (join_windows.empty()) return;
+	if (join_windows.size() > 1) {
+		std::ranges::sort(join_windows);
+		size_t merged = 0;
+		for (const auto& window: join_windows) {
+			if (merged != 0 && window.first <= join_windows[merged - 1].second) {
+				join_windows[merged - 1].second = std::max(join_windows[merged - 1].second, window.second);
+			} else {
+				join_windows[merged++] = window;
+			}
+		}
+		join_windows.resize(merged);
+	}
+#ifdef __linux__
+	const bool     use_populated = m_dma_buf_exporter >= 0;
+	uint64_t       guest_blocks  = UINT64_MAX;
+	uint64_t       direct_blocks = UINT64_MAX;
+	const uint8_t* view          = nullptr;
+	uint64_t       guest_bytes   = 0;
+	uint64_t       view_bytes    = 0;
+	uint64_t       epoch         = UINT64_MAX;
+	uint64_t       guest_epoch   = UINT64_MAX;
+	bool           counted       = false;
+	if (use_populated) {
+		counted = LibKernel::Memory::TryGetBackingFileBlocks(guest_blocks, direct_blocks) &&
+		          LibKernel::Memory::GuestViewRange(&view, &guest_bytes, &view_bytes);
+		if (counted) {
+			epoch       = LibKernel::Memory::BackingEpoch();
+			guest_epoch = LibKernel::Memory::GuestDiscardEpoch();
+		} else {
+			guest_blocks  = UINT64_MAX;
+			direct_blocks = UINT64_MAX;
+		}
+	}
+	const auto is_fresh_hole = [&](uint64_t guest, const Hole& hole) {
+		if (!counted || hole.host == nullptr || hole.host < view) return false;
+		const auto offset = static_cast<uint64_t>(hole.host - view);
+		const auto bytes  = hole.end - guest;
+		if (offset > view_bytes || bytes > view_bytes - offset) return false;
+		const bool in_guest  = offset < guest_bytes;
+		const bool in_direct = offset + bytes > guest_bytes;
+		if (in_guest && (guest_epoch == UINT64_MAX || hole.epoch != guest_epoch || hole.blocks != guest_blocks)) {
+			return false;
+		}
+		if (in_direct && hole.direct_blocks != direct_blocks) return false;
+		return in_guest || in_direct || hole.epoch == epoch;
+	};
+#endif
+	struct ClaimedHole {
+		uint64_t                                   guest = 0;
+		Hole                                       hole {};
+		std::vector<std::pair<uint64_t, uint64_t>> subranges;
+	};
+	std::vector<ClaimedHole> claimed;
 	{
 		std::lock_guard lock(m_mutex);
-		auto            at = m_holes.upper_bound(first);
-		if (at != m_holes.begin() && std::prev(at)->second.end > first) --at;
-		for (; at != m_holes.end() && at->first < last; ++at) {
-			if (at->second.host == nullptr && !at->second.deferred) continue;
-			claimed.emplace_back(*at);
+#ifdef __linux__
+		if (use_populated && counted && !m_has_deferred_holes) {
+			const auto q_epoch = m_cached_has_non_file ? epoch : guest_epoch;
+			if (q_epoch != UINT64_MAX && m_quiet.version == m_holes_version && m_quiet.epoch == q_epoch &&
+			    m_quiet.guest == guest_blocks && m_quiet.direct == direct_blocks &&
+			    m_quiet.begin <= join_windows.front().first && join_windows.back().second <= m_quiet.end) {
+				return;
+			}
+		}
+#endif
+		for (const auto& [jw_first, jw_last]: join_windows) {
+			auto at = m_holes.upper_bound(jw_first);
+			if (at != m_holes.begin() && std::prev(at)->second.end > jw_first) --at;
+			for (; at != m_holes.end() && at->first < jw_last; ++at) {
+				if (at->second.host == nullptr && !at->second.deferred) continue;
+#ifdef __linux__
+				if (use_populated && !at->second.deferred && is_fresh_hole(at->first, at->second)) continue;
+#endif
+				const auto raw_begin = at->second.deferred ? Common::AlignDown(jw_first, PieceBytes) : jw_first;
+				const auto raw_end =
+				    at->second.deferred
+				        ? (jw_last > UINT64_MAX - (PieceBytes - 1) ? UINT64_MAX : Common::AlignUp(jw_last, PieceBytes))
+				        : jw_last;
+				const auto sub_begin = std::max(at->first, raw_begin);
+				const auto sub_end   = std::min(at->second.end, raw_end);
+				if (sub_begin >= sub_end) continue;
+				if (!claimed.empty() && claimed.back().guest == at->first) {
+					auto& subs = claimed.back().subranges;
+					if (!subs.empty() && sub_begin <= subs.back().second) {
+						subs.back().second = std::max(subs.back().second, sub_end);
+					} else {
+						subs.emplace_back(sub_begin, sub_end);
+					}
+				} else {
+					ClaimedHole item;
+					item.guest = at->first;
+					item.hole  = at->second;
+					item.subranges.emplace_back(sub_begin, sub_end);
+					claimed.push_back(std::move(item));
+				}
+				if (at->second.end > jw_last) break;
+			}
 		}
 	}
 	if (claimed.empty()) return;
-	std::vector<Imported> made;
-	std::vector<HoleRun>  holes;
-	for (const auto& [guest, hole]: claimed) {
-		const auto begin = std::max(guest, hole.deferred ? Common::AlignDown(vaddr, PieceBytes) : first);
-		const auto end   = std::min(hole.end, hole.deferred ? Common::AlignUp(vaddr + size, PieceBytes) : last);
-		if (guest < begin) holes.push_back({.guest = guest, .end = begin, .host = hole.host, .deferred = hole.deferred});
-		if (hole.host != nullptr) {
-			auto* host = hole.host + (begin - guest);
 #ifdef __linux__
-			if (m_dma_buf_exporter >= 0) {
-				ImportPopulated(host, begin, end - begin, made, holes);
-			} else
+	if (use_populated && claimed.size() > 1) {
+		std::ranges::sort(claimed, {}, [](const ClaimedHole& c) { return c.hole.host; });
+	}
+	LibKernel::Memory::PopulatedRunsCursor     cursor_cache;
+	std::vector<std::pair<uint64_t, uint64_t>> runs_scratch;
+	std::vector<std::pair<uint64_t, Hole>>     unchanged_full;
 #endif
-			{
-				ImportRun(host, begin, end - begin, made);
+	std::vector<Imported>                      made;
+	std::vector<HoleRun>                       kept_holes;
+	std::vector<std::pair<uint64_t, uint64_t>> written;
+	std::vector<HoleRun>                       local_holes;
+	for (const auto& item: claimed) {
+		local_holes.clear();
+		bool     any_changed = item.hole.deferred;
+		uint64_t pos         = item.guest;
+		for (const auto& [begin, end]: item.subranges) {
+			if (pos < begin) {
+				local_holes.push_back({.guest    = pos,
+				                       .end      = begin,
+				                       .host     = item.hole.host != nullptr ? item.hole.host + (pos - item.guest) : nullptr,
+				                       .deferred = item.hole.deferred});
+			}
+			if (item.hole.host != nullptr) {
+				auto* host = item.hole.host + (begin - item.guest);
+#ifdef __linux__
+				if (use_populated) {
+					const auto sub_made_before  = made.size();
+					const auto sub_holes_before = local_holes.size();
+					ImportPopulated(host, begin, end - begin, made, local_holes, counted ? &cursor_cache : nullptr,
+					                &runs_scratch);
+					if (made.size() != sub_made_before || local_holes.size() != sub_holes_before + 1 ||
+					    local_holes.back().guest != begin || local_holes.back().end != end ||
+					    local_holes.back().host != host || local_holes.back().deferred) {
+						any_changed = true;
+					}
+				} else
+#endif
+				{
+					ImportRun(host, begin, end - begin, made);
+					any_changed = true;
+				}
+			}
+			pos = end;
+		}
+		if (pos < item.hole.end) {
+			local_holes.push_back({.guest    = pos,
+			                       .end      = item.hole.end,
+			                       .host     = item.hole.host != nullptr ? item.hole.host + (pos - item.guest) : nullptr,
+			                       .deferred = item.hole.deferred});
+		}
+		if (any_changed) {
+			written.emplace_back(item.guest, item.hole.end);
+			kept_holes.insert(kept_holes.end(), local_holes.begin(), local_holes.end());
+		}
+#ifdef __linux__
+		else if (counted && item.subranges.size() == 1 && item.subranges[0].first == item.guest &&
+		         item.subranges[0].second == item.hole.end && item.hole.host != nullptr && item.hole.host >= view) {
+			const auto offset = static_cast<uint64_t>(item.hole.host - view);
+			const auto bytes  = item.hole.end - item.guest;
+			if (offset <= view_bytes && bytes <= view_bytes - offset) {
+				const bool in_guest = offset < guest_bytes;
+				unchanged_full.emplace_back(item.guest, Hole {.end           = item.hole.end,
+				                                              .host          = item.hole.host,
+				                                              .blocks        = guest_blocks,
+				                                              .direct_blocks = direct_blocks,
+				                                              .epoch         = in_guest ? guest_epoch : epoch});
 			}
 		}
-		if (end < hole.end) {
-			holes.push_back({.guest = end,
-			                 .end = hole.end,
-			                 .host = hole.host != nullptr ? hole.host + (end - guest) : nullptr,
-			                 .deferred = hole.deferred});
-		}
+#endif
 	}
-	{
+	bool has_unchanged = false;
+#ifdef __linux__
+	has_unchanged = !unchanged_full.empty();
+#endif
+	if (!written.empty() || !made.empty() || has_unchanged) {
 		std::lock_guard lock(m_mutex);
-		for (const auto& [guest, hole]: claimed) DropHolesLocked(guest, hole.end, false);
-		KeepHolesLocked(holes, UINT64_MAX, UINT64_MAX, UINT64_MAX);
+#ifdef __linux__
+		for (const auto& [guest, hole]: unchanged_full) {
+			const auto found = m_holes.find(guest);
+			if (found != m_holes.end() && !found->second.deferred && found->second.end == hole.end &&
+			    found->second.host == hole.host) {
+				found->second.blocks        = hole.blocks;
+				found->second.direct_blocks = hole.direct_blocks;
+				found->second.epoch         = hole.epoch;
+			}
+		}
+#endif
+		if (!written.empty()) {
+			for (const auto& [from, to]: written) DropHolesLocked(from, to, false);
+			KeepHolesLocked(kept_holes, UINT64_MAX, UINT64_MAX, UINT64_MAX);
+		}
 		if (!made.empty()) {
 			for (const auto& item: made) m_arrival_ranges.Add(item.guest, item.bytes);
 			m_arrivals.insert(m_arrivals.end(), made.begin(), made.end());
 			m_arrived.store(true, std::memory_order_release);
 		}
 	}
-	Publish();
+	if (!made.empty()) Publish();
+}
+
+void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
+	if (size == 0 || UINT64_MAX - vaddr < size) return;
+	const std::array<std::pair<uint64_t, uint64_t>, 1> single {{{vaddr, vaddr + size}}};
+	ClaimSpans(single);
 }
 
 Buffer& GuestHostView::Chunk(uint64_t index) {

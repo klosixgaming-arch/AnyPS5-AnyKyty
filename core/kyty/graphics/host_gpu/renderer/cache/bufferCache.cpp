@@ -2511,14 +2511,42 @@ uint64_t BufferCache::ImportGeneration() {
 	return m_host_view->Generation();
 }
 
+void BufferCache::RequestUnimportedSpans(std::span<const std::pair<uint64_t, uint64_t>> spans) {
+	if (spans.empty()) return;
+	const auto view_begin = m_guest_mirror->Base();
+	const auto view_end   = view_begin + m_guest_mirror->GuestSpan();
+	std::vector<std::pair<uint64_t, uint64_t>> clamped;
+	clamped.reserve(spans.size());
+	for (const auto& [vaddr, vaddr_end]: spans) {
+		if (vaddr >= vaddr_end) continue;
+		const auto begin = std::max(vaddr, view_begin);
+		const auto end   = std::min(vaddr_end, view_end);
+		if (begin < end) clamped.emplace_back(begin, end);
+	}
+	if (clamped.empty()) return;
+	if (clamped.size() > 1) {
+		std::ranges::sort(clamped);
+		size_t merged = 0;
+		for (const auto& span: clamped) {
+			if (merged != 0 && span.first <= clamped[merged - 1].second) {
+				clamped[merged - 1].second = std::max(clamped[merged - 1].second, span.second);
+			} else {
+				clamped[merged++] = span;
+			}
+		}
+		clamped.resize(merged);
+	}
+	m_host_view->ClaimSpans(clamped);
+	m_host_view->Publish();
+	for (const auto& [begin, end]: clamped) {
+		m_host_view->ForEachGap(begin, end - begin, [this](uint64_t from, uint64_t to) { RequestDeviceRange(from, to - from); });
+	}
+}
+
 void BufferCache::RequestUnimportedRange(uint64_t vaddr, uint64_t size) {
 	if (size == 0 || UINT64_MAX - vaddr < size) return;
-	const auto begin = std::max(vaddr, m_guest_mirror->Base());
-	const auto end   = std::min(vaddr + size, m_guest_mirror->Base() + m_guest_mirror->GuestSpan());
-	if (begin >= end) return;
-	m_host_view->Claim(begin, end - begin);
-	m_host_view->Publish();
-	m_host_view->ForEachGap(begin, end - begin, [this](uint64_t from, uint64_t to) { RequestDeviceRange(from, to - from); });
+	const std::array<std::pair<uint64_t, uint64_t>, 1> single {{{vaddr, vaddr + size}}};
+	RequestUnimportedSpans(single);
 }
 
 bool BufferCache::SettleInFlightReadbacks(uint64_t vaddr, uint64_t size) {

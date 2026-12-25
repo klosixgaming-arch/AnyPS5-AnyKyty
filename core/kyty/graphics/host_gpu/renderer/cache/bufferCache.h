@@ -150,6 +150,7 @@ public:
 	[[nodiscard]] bool HasUnimportedLayout(uint64_t mapping_epoch) const noexcept;
 	uint64_t RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion);
 	void RequestUnimportedRange(uint64_t vaddr, uint64_t size);
+	void RequestUnimportedSpans(std::span<const std::pair<uint64_t, uint64_t>> spans);
 	[[nodiscard]] uint64_t ImportGeneration();
 	void ImportGuestMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool GuestMemoryImported(uint64_t vaddr, uint64_t size) const { return m_host_view->Overlaps(vaddr, size); }
