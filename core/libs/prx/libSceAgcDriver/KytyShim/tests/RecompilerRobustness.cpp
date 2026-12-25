@@ -1647,6 +1647,120 @@ bool StructuredJumpTables() {
 	return compile(true) && compile(false);
 }
 
+bool NonNanF32MinMaxAndMed3() {
+	namespace Gfx        = KytyFuzz::Gfx;
+	namespace Recompiler = KytyFuzz::Recompiler;
+	namespace IR         = KytyFuzz::IR;
+	using FloatMinMax    = Recompiler::Spirv::FloatMinMax;
+	const auto compile   = [](std::span<const uint32_t> words, FloatMinMax mode,
+	                        std::vector<uint32_t>& spirv) -> bool {
+		Common::SoftExitScope soft;
+		auto                  profile = KytyFuzz::Profile();
+		profile.float_min_max         = mode;
+		profile.relaxed_float         = false;
+		std::vector<uint32_t> user_data(16u, 0u);
+		user_data[8]  = 0x10000u;
+		user_data[9]  = 0u;
+		user_data[10] = 4096u;
+		user_data[11] = 0xfacu | (4u << 12u) | (1u << 24u) | (3u << 28u);
+		Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = 64;
+		compute.host_subgroup_size = 64;
+		compute.threads_num[0]     = 64;
+		compute.threads_num[1]     = 1;
+		compute.threads_num[2]     = 1;
+		compute.thread_ids_num     = 1;
+		Recompiler::CompileOptions options;
+		options.stage              = KytyFuzz::ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x99f32001ull;
+		options.profile            = &profile;
+		options.user_data          = user_data;
+		options.input_info.compute = &compute;
+		const auto source     = Recompiler::PrepareShaderSource(words, options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		IR::ResourceSpecialization specialization;
+		specialization.buffers.resize(translated.program.info.buffers.size());
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		std::string validation;
+		if (compiled.spirv.empty() || !KytyFuzz::Valid(compiled.spirv, validation)) {
+			std::printf("non-nan-f32-minmax-med3: FAILED invalid SPIR-V: %s\n", validation.c_str());
+			return false;
+		}
+		spirv = std::move(compiled.spirv);
+		return true;
+	};
+	struct Counts {
+		uint32_t isnan     = 0;
+		uint32_t nmin      = 0;
+		uint32_t nmax      = 0;
+		uint32_t order_key = 0;
+	};
+	const auto scan = [](const std::vector<uint32_t>& spirv) -> Counts {
+		Counts c {};
+		for (size_t off = 5u; off < spirv.size();) {
+			const uint32_t cnt = spirv[off] >> 16u;
+			if (cnt == 0u || off + cnt > spirv.size()) break;
+			const auto op = static_cast<spv::Op>(spirv[off] & 0xffffu);
+			if (op == spv::OpIsNan) ++c.isnan;
+			else if (op == spv::OpExtInst && cnt >= 6u) {
+				if (spirv[off + 4u] == 79u) ++c.nmin;
+				if (spirv[off + 4u] == 80u) ++c.nmax;
+			} else if (op == spv::OpConstant && cnt == 4u && spirv[off + 3u] == 0x7fffffu) {
+				++c.order_key;
+			}
+			off += cnt;
+		}
+		return c;
+	};
+	const std::vector<uint32_t> const_clamp {
+	    0x7e000200u, 0x20080080u, 0x1e0808f2u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> var_max {
+	    0x7e000200u, 0x7e020201u, 0x20080101u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> med3_const {
+	    0x7e000200u, 0xd5570004u, 0x03c90100u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> med3_vars {
+	    0x7e000200u, 0x7e020201u, 0x7e040202u, 0xd5570004u, 0x040a0300u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	std::vector<uint32_t> spv;
+	if (!compile(const_clamp, FloatMinMax::OtherNanSelect, spv)) return false;
+	const auto c1 = scan(spv);
+	if (c1.isnan != 0u || c1.nmax != 1u || c1.nmin != 1u) {
+		std::printf("non-nan-f32-minmax-med3: FAILED const_clamp isnan=%u nmax=%u nmin=%u\n",
+		            c1.isnan, c1.nmax, c1.nmin);
+		return false;
+	}
+	if (!compile(var_max, FloatMinMax::OtherNanSelect, spv)) return false;
+	const auto c2 = scan(spv);
+	if (c2.isnan != 2u || c2.nmax != 1u) {
+		std::printf("non-nan-f32-minmax-med3: FAILED var_max isnan=%u nmax=%u\n", c2.isnan, c2.nmax);
+		return false;
+	}
+	if (!compile(med3_const, FloatMinMax::OtherNanSelect, spv)) return false;
+	const auto c3 = scan(spv);
+	if (c3.isnan != 0u || c3.order_key != 0u || c3.nmax != 1u || c3.nmin != 1u) {
+		std::printf("non-nan-f32-minmax-med3: FAILED med3_const isnan=%u ok=%u nmax=%u nmin=%u\n",
+		            c3.isnan, c3.order_key, c3.nmax, c3.nmin);
+		return false;
+	}
+	if (!compile(med3_vars, FloatMinMax::OtherNanSelect, spv)) return false;
+	const auto c4 = scan(spv);
+	if (c4.order_key == 0u) {
+		std::printf("non-nan-f32-minmax-med3: FAILED med3_vars lost exact order-key path\n");
+		return false;
+	}
+	if (!compile(med3_const, FloatMinMax::Cascade, spv)) return false;
+	const auto c5 = scan(spv);
+	if (c5.order_key == 0u) {
+		std::printf("non-nan-f32-minmax-med3: FAILED med3_const Cascade lost order-key path\n");
+		return false;
+	}
+	return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1792,6 +1906,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!StructuredJumpTables()) return 1;
 		std::printf("structured-jump-tables: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "non-nan-f32-minmax-med3") {
+		found = true;
+		if (!NonNanF32MinMaxAndMed3()) return 1;
+		std::printf("non-nan-f32-minmax-med3: ok\n");
 	}
 	if (!found) {
 		std::printf("kyty_shim_recompiler_robustness: unknown case %s\n", argv[1]);

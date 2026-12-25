@@ -883,7 +883,10 @@ F32Class EmitClassifyF32Bits(EmitterState& state, uint32_t bits);
 uint32_t EmitClassMaskF32(ValueEmitContext& ctx, uint32_t value, IR::Value mask);
 uint32_t EmitClassMaskF16(ValueEmitContext& ctx, uint32_t bits, IR::Value mask);
 
-uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value);
+uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value,
+                            bool any_non_nan = false);
+
+bool IsKnownNonNanF32(IR::Value value, uint32_t depth = 0);
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value);
 
