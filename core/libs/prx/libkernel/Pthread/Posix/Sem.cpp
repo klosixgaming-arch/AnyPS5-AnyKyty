@@ -23,6 +23,8 @@ struct PosixSemaphore {
     std::mutex lock;
     TimedWait::Condition available;
     unsigned int count;
+    std::size_t waiters = 0;
+    bool destroyed = false;
     bool named = false;
 };
 
@@ -107,6 +109,20 @@ static int NamedFileError(const char* function, const std::string& name) {
 static int WaitUntil(PosixSemaphore* semaphore, std::optional<std::uint64_t> deadlineNanos) {
     ThreadCancel::Check();
     std::unique_lock lock(semaphore->lock);
+    ++semaphore->waiters;
+    struct WaiterGuard {
+        PosixSemaphore* semaphore;
+        std::unique_lock<std::mutex>& lock;
+        ~WaiterGuard() {
+            if (!lock.owns_lock()) lock.lock();
+            --semaphore->waiters;
+            const bool shouldDelete = semaphore->destroyed && semaphore->waiters == 0;
+            if (shouldDelete) {
+                lock.unlock();
+                delete semaphore;
+            }
+        }
+    } guard{semaphore, lock};
     const auto ready = [&] { return semaphore->count > 0; };
     if (!ThreadCancel::WaitUntil(semaphore->available, lock, deadlineNanos, ready)) return Fail(PosixThread::GUEST_ETIMEDOUT);
     --semaphore->count;
@@ -131,7 +147,13 @@ int APS5_VABI sem_destroy_nid_postfix(void* sem) {
     if (!semaphore || IsNamed(sem)) return Fail(PosixThread::GUEST_EINVAL);
     PosixSemaphore* cleared = nullptr;
     if (!GuestCopyOut_nid_no_patch(sem, &cleared, sizeof(cleared))) return Fail(PosixThread::GUEST_EINVAL);
-    delete semaphore;
+    bool freeNow = false;
+    {
+        std::lock_guard lock(semaphore->lock);
+        semaphore->destroyed = true;
+        freeNow = semaphore->waiters == 0;
+    }
+    if (freeNow) delete semaphore;
     return 0;
 }
 
