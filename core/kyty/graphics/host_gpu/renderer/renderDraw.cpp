@@ -2499,7 +2499,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	uint64_t      template_key    = 0;
 	DrawTemplate* draw_template   = nullptr;
 	DrawTemplate* state_template  = nullptr;
-	if (state_templates && m_draw_resource_key != 0 && !mesh_active && DrawTemplateEligible(runtimes)) {
+	if (state_templates && m_draw_resource_key != 0 && !split_mesh_layers && DrawTemplateEligible(runtimes)) {
 		template_key = DrawStateTemplateKey(m_draw_resource_key, *m_draw_targets, state);
 		if (m_draw_templates != nullptr) {
 			state_template = m_draw_templates->Find(template_key);
