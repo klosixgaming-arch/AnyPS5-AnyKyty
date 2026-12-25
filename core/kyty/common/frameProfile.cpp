@@ -1401,7 +1401,13 @@ bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms
 }
 
 void Configure() {
+	if (g_state.load(std::memory_order_acquire) != nullptr) {
+		return;
+	}
 	std::call_once(g_configure_once, [] {
+		if (g_state.load(std::memory_order_acquire) != nullptr) {
+			return;
+		}
 		const auto target = ParseTarget(std::getenv("KYTY_FRAME_PROFILE"));
 		if (!target.on) {
 			std::fprintf(stderr, "[kyty-frame-profile] off: KYTY_FRAME_PROFILE=%s\n", std::getenv("KYTY_FRAME_PROFILE"));
@@ -1446,9 +1452,9 @@ void Stop() {
 	auto* state = g_state.load(std::memory_order_acquire);
 	if (state == nullptr || state->stopping.load(std::memory_order_relaxed)) return;
 	Detail::g_gpu_ops.store(false, std::memory_order_release);
+	Detail::g_on.store(false, std::memory_order_release);
 	state->stopping.store(true, std::memory_order_release);
 	if (state->writer.joinable()) state->writer.join();
-	Detail::g_on.store(false, std::memory_order_release);
 	state->gpu_timer.store(nullptr, std::memory_order_release);
 	if (state->file != nullptr) std::fclose(state->file);
 	state->file = nullptr;

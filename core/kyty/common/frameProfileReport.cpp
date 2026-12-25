@@ -817,7 +817,10 @@ std::string Digest::Folded() const {
 
 std::string Digest::Report(std::string_view run) const {
 	std::vector<std::string> out;
-	const auto count = [&](Counter counter) { return m_counts[static_cast<size_t>(counter)]; };
+	const auto count = [&](Counter counter) {
+		const auto index = static_cast<size_t>(counter);
+		return m_counts[index] + (m_has_pending ? m_pending.counts[index] : 0);
+	};
 	const auto failures = count(Counter::Skipped) + count(Counter::NullImages);
 	if (failures != 0) {
 		out.push_back(fmt::format("rendering: failed ({} skipped operations, {} null images); FPS does not demonstrate a rendering improvement",
@@ -878,7 +881,9 @@ std::string Digest::Report(std::string_view run) const {
 	out.push_back(fmt::format("compiles: {} background, {:.1f} ms in the driver; translations: {}, {:.1f} ms",
 	                          count(Counter::Compiles), static_cast<double>(count(Counter::CompileUs)) / 1000.0,
 	                          count(Counter::Translations), static_cast<double>(count(Counter::TranslateUs)) / 1000.0));
-	out.push_back(fmt::format("memory peaks: rss {:.0f} MiB, vram {:.0f} MiB", m_rss_peak, m_vram_peak));
+	const double rss_peak  = std::max(m_rss_peak, m_has_pending ? m_pending.rss_mib : 0.0);
+	const double vram_peak = std::max(m_vram_peak, m_has_pending ? m_pending.vram_mib : 0.0);
+	out.push_back(fmt::format("memory peaks: rss {:.0f} MiB, vram {:.0f} MiB", rss_peak, vram_peak));
 	auto worst = m_worst;
 	std::ranges::sort(worst, [](const Worst& a, const Worst& b) { return a.wall_ms > b.wall_ms; });
 	out.push_back(fmt::format("worst {} frames:", worst.size()));

@@ -72,8 +72,9 @@ void Summarize() {
 	uint64_t                     period     = 0;
 	for (auto& entry: g_table) {
 		if (!entry.ready.load(std::memory_order_acquire)) continue;
-		const auto total = entry.count.load(std::memory_order_relaxed);
-		const auto delta = total - entry.reported.exchange(total, std::memory_order_relaxed);
+		const auto total    = entry.count.load(std::memory_order_relaxed);
+		const auto previous = entry.reported.exchange(total, std::memory_order_relaxed);
+		const auto delta    = total > previous ? total - previous : uint64_t {0};
 		if (delta == 0) continue;
 		period += delta;
 		lines[line_count++] = {&entry, delta, total};
@@ -127,6 +128,8 @@ bool Report(const char* hack, const char* site, uint64_t shader_hash, uint64_t w
 			entry.site        = site;
 			entry.shader_hash = shader_hash;
 			entry.where       = where;
+			entry.count.fetch_add(1, std::memory_order_relaxed);
+			entry.reported.store(1, std::memory_order_relaxed);
 			entry.ready.store(true, std::memory_order_release);
 			found = &entry;
 			first = true;
@@ -140,9 +143,9 @@ bool Report(const char* hack, const char* site, uint64_t shader_hash, uint64_t w
 	if (found == nullptr) {
 		g_overflow.fetch_add(1, std::memory_order_relaxed);
 	} else {
-		found->count.fetch_add(1, std::memory_order_relaxed);
-		if (first) {
-			found->reported.store(1, std::memory_order_relaxed);
+		if (!first) {
+			found->count.fetch_add(1, std::memory_order_relaxed);
+		} else {
 			const std::string suffix = detail.empty() ? std::string() : ", " + std::string(detail);
 			HACK_LOG("[HACK] %s: first at %s, shader=%s, where=0x%llx%s\n", hack, site,
 			     Shader(shader_hash).c_str(), static_cast<unsigned long long>(where),

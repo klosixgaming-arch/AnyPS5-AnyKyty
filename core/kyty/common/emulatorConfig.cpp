@@ -218,7 +218,7 @@ void ConfigureGpuStageThread(GpuStageThread stage) {
 	static const std::array<int, 5> cpus = [] {
 		std::array<int, 5> result {4, 6, 8, 10, 2};
 		const char*        value = std::getenv("KYTY_GPU_THREAD_CPUS");
-		if (value == nullptr) {
+		if (value == nullptr || *value == '\0') {
 			return result;
 		}
 		if (std::string_view(value) == "off") {
