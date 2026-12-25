@@ -1116,6 +1116,8 @@ struct UniformFillPlan {
 	std::array<Value, 4> values;
 	Value                pattern_size;
 	Value                element_count;
+	std::array<Value, 2> image_offsets;
+	std::array<Value, 2> image_extents;
 };
 
 enum class DescriptorRefresh : uint8_t { None, Buffer, Image };

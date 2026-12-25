@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "common/skipLog.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
@@ -419,6 +420,126 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		const auto source =
 		    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.source]);
 		return ConsumeReplicate(destination, source, fill.bounded_elements, fill.pattern_elements, group_x);
+	}
+	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::ColorImage2D) {
+		if (mode != (input.dispatch_thread_dimensions ? 0x61u : 0x41u) ||
+		    input.threads_num[0] == 0 || input.threads_num[1] == 0 ||
+		    input.threads_num[0] != fill.group_stride[0] ||
+		    input.threads_num[1] != fill.group_stride[1] || input.threads_num[2] != 1 ||
+		    group_x == 0 || group_y == 0 || group_z != 1 ||
+		    fill.resource >= program.info.images.size() ||
+		    fill.resource >= resources.images.size()) {
+			return false;
+		}
+		if (input.dispatch_thread_dimensions &&
+		    (input.dispatch_threads_num[0] != group_x || input.dispatch_threads_num[1] != group_y ||
+		     input.dispatch_threads_num[2] != 1)) {
+			return false;
+		}
+		const uint64_t inv_x = input.dispatch_thread_dimensions
+		                           ? group_x
+		                           : static_cast<uint64_t>(group_x) * input.threads_num[0];
+		const uint64_t inv_y = input.dispatch_thread_dimensions
+		                           ? group_y
+		                           : static_cast<uint64_t>(group_y) * input.threads_num[1];
+		if (inv_x > UINT32_MAX || inv_y > UINT32_MAX) return false;
+		uint32_t slot = fill.resource;
+		if (program.info.images[fill.resource].indirect_mapping_offset ==
+		    ShaderRecompiler::IR::RuntimeImageBank) {
+			if (fill.resource >= resources.graphics_image_banks.size()) return false;
+			const uint32_t arm = resources.graphics_image_banks[fill.resource] & 0xffu;
+			if (arm != 0u) {
+				uint32_t seen = 0u;
+				slot          = UINT32_MAX;
+				for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+					if (i == fill.resource) continue;
+					if (program.info.images[i].indirect_root == fill.resource && ++seen == arm) {
+						slot = i;
+						break;
+					}
+				}
+			}
+		}
+		if (slot >= resources.images.size() || slot >= program.info.images.size()) return false;
+		const auto  descriptor = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[slot]);
+		const auto& resource   = program.info.images[slot];
+		const bool  valid_type =
+		    descriptor.Type() == Prospero::ImageType::kColor2D ||
+		    (descriptor.Type() == Prospero::ImageType::kColor2DArray &&
+		     descriptor.BaseArray5() == descriptor.Depth());
+		if (descriptor.IsNull() || !valid_type || descriptor.MetaCompress() ||
+		    descriptor.WriteCompress() || descriptor.BaseLevel() > descriptor.LastLevel() ||
+		    descriptor.BaseLevel() > descriptor.MaxMip()) {
+			return false;
+		}
+		const auto format = descriptor.Format();
+		if (Prospero::BlockCompressedBytesPerBlock(format) != 0 ||
+		    Prospero::IsFmaskTextureFormat(format) || Prospero::RemapTextureFormat(format) != format) {
+			return false;
+		}
+		const auto format_info = ShaderRecompiler::Format::GetFormatInfo(format);
+		using CT = ShaderRecompiler::Format::ComponentType;
+		if (format_info.type != CT::Float && format_info.type != CT::Unorm &&
+		    format_info.type != CT::Snorm && format_info.type != CT::Uint &&
+		    format_info.type != CT::Sint) {
+			return false;
+		}
+		const uint32_t mip_w = std::max(1u, (descriptor.Width5() + 1u) >> descriptor.BaseLevel());
+		const uint32_t mip_h = std::max(1u, (descriptor.Height5() + 1u) >> descriptor.BaseLevel());
+		if (fill.bounded_elements != 0) {
+			if (fill.bounded_elements != mip_w || fill.pattern_elements != mip_h) return false;
+		}
+		if (inv_x < mip_w || inv_y < mip_h) return false;
+		const auto binding = ResolveTexture(resource, resources.images[slot]);
+		if (!binding.image_id || binding.declined) return false;
+		if (!FillSourcesDisjoint(resources.buffers, binding.desc.info.data)) return false;
+		const uint32_t          swizzle = descriptor.DstSelXYZW();
+		std::array<uint32_t, 4> ordered {};
+		for (uint32_t component = 0; component < 4u; ++component) {
+			for (uint32_t source = 0; source < 4u; ++source) {
+				if (((swizzle >> (source * 3u)) & 7u) == 4u + component) {
+					ordered[component] = fill.color_values[source];
+					break;
+				}
+			}
+		}
+		vk::ClearValue clear {};
+		if (format_info.type == CT::Uint) {
+			clear.color.uint32 = ordered;
+		} else if (format_info.type == CT::Sint) {
+			for (uint32_t i = 0; i < 4u; ++i) {
+				clear.color.int32[i] = static_cast<int32_t>(ordered[i]);
+			}
+		} else {
+			for (uint32_t i = 0; i < 4u; ++i) {
+				float value = 0.0f;
+				std::memcpy(&value, &ordered[i], sizeof(value));
+				if ((format_info.type == CT::Unorm || format_info.type == CT::Snorm) &&
+				    std::isnan(value)) {
+					return false;
+				}
+				clear.color.float32[i] = value;
+			}
+		}
+		cache.CollectHotPagesOf(binding.image_id);
+		Common::ScopedLock lock {cache.m_lock};
+		auto&              image = cache.GetImage(binding.image_id);
+		const auto&        view  = binding.desc.view_info;
+		if (image.backing.image == nullptr || image.info.IsDepth() || image.info.IsVolume() ||
+		    image.depth_id || image.is_depth_copy || image.is_stencil_copy ||
+		    image.info.samples != 1 || view.format != image.backing.format ||
+		    !(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst) ||
+		    view.base_level >= image.backing.mip_levels || view.base_layer >= image.backing.layers ||
+		    view.layer_count != 1 ||
+		    std::max(1u, image.info.extent.width >> view.base_level) != mip_w ||
+		    std::max(1u, image.info.extent.height >> view.base_level) != mip_h) {
+			return false;
+		}
+		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
+		                                       view.base_layer, 1};
+		cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
+		cache.TrackImageDownload(binding.image_id, image);
+		return true;
 	}
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Image) {
 		if (mode != 0x41u || input.dispatch_thread_dimensions || fill.value > 255 ||

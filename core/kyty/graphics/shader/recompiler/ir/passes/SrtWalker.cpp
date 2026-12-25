@@ -1030,6 +1030,8 @@ void WalkerCompiler::Consume(std::vector<std::vector<uint32_t>>& gates) {
 		AddOutput(fill.pattern_size, UINT32_MAX);
 		AddOutput(fill.element_count, UINT32_MAX);
 		for (const auto value: fill.values) AddOutput(value, UINT32_MAX);
+		for (const auto value: fill.image_offsets) AddOutput(value, UINT32_MAX);
+		for (const auto value: fill.image_extents) AddOutput(value, UINT32_MAX);
 	}
 }
 
