@@ -1484,9 +1484,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		if (known.first != region) known = {region, buffer_cache.CpuModificationEpoch(address, size)};
 		return known.second;
 	};
-	const auto range_clean = [&](uint64_t address, uint64_t size) {
-		for (auto region = address / TRACKER_REGION_SIZE; region <= (address + size - 1) / TRACKER_REGION_SIZE; ++region)
-			if (buffer_cache.DeferredProtectionPending(region * TRACKER_REGION_SIZE)) return false;
+	const auto mirror_cpu_epoch = [&](uint64_t address, uint64_t size) {
+		if (address / TRACKER_REGION_SIZE == (address + size - 1) / TRACKER_REGION_SIZE) {
+			return buffer_cache.RangeWrittenModificationEpoch(address, size);
+		}
+		return buffer_cache.CpuModificationEpoch(address, size);
+	};
+	const auto range_clean = [&](uint64_t address, uint64_t size, bool check_deferred) {
+		if (check_deferred) {
+			for (auto region = address / TRACKER_REGION_SIZE; region <= (address + size - 1) / TRACKER_REGION_SIZE; ++region)
+				if (buffer_cache.DeferredProtectionPending(region * TRACKER_REGION_SIZE)) return false;
+		}
 		return !buffer_cache.IsRegionCpuModified(address, size);
 	};
 	const vk::DeviceAddress null_device = upload.BufferDeviceAddress();
@@ -1528,17 +1536,28 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	};
 	if (table.gathered != &pair) TableGather(pair, user_data);
 	table.gathered = nullptr;
+	auto* const spec = Spec::Current();
+	auto        registration = buffer_cache.RegistrationEpoch();
 	for (uint32_t st = 0; st < stages; ++st) {
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
 		auto&       block   = table.blocks[st];
 		auto&       entries = table.entries[st];
-		for (size_t n = 0; n < 2 * plan.buffers.size(); ++n) {
-			const auto  i         = n < plan.buffers.size() ? n : n - plan.buffers.size();
+		bool        has_written = false;
+		for (size_t i = 0; i < plan.buffers.size(); ++i) {
+			const auto& resource = program.info.buffers[i];
+			if (resource.written || resource.atomic) {
+				has_written = true;
+				break;
+			}
+		}
+		const size_t passes = has_written ? 2 * plan.buffers.size() : plan.buffers.size();
+		for (size_t n = 0; n < passes; ++n) {
+			const auto  i         = has_written ? (n < plan.buffers.size() ? n : n - plan.buffers.size()) : n;
 			const auto& words4    = entries[i].first;
 			const auto& resource  = program.info.buffers[i];
 			const bool  formatted = resource.formatted;
-			if ((resource.written || resource.atomic) != (n < plan.buffers.size())) continue;
+			if (has_written && (resource.written || resource.atomic) != (n < plan.buffers.size())) continue;
 			if (!specialized(st, i, words4)) {
 				if (Role() == 0 && i < 32 && ((plan.runtime_formats >> i) & 1u) != 0 && ((pair.portable[st] >> i) & 1u) == 0) {
 					const auto write = CatalogWrite();
@@ -1565,6 +1584,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						proof.image_checked = true;
 					}
 					const auto [owner, offset] = buffer_cache.ObtainRange(address, size, true, formatted);
+					registration = buffer_cache.RegistrationEpoch();
 					region_epochs.fill({UINT64_MAX, 0});
 					if (!buffer_cache.InMirror(owner))
 						return Spec::Refuse("blocks: written owner"), false;
@@ -1582,7 +1602,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			auto& held    = *entries[i].second;
 			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
 			if (current && (held.registration & TableXpr::RingCopyMark) != 0) {
-				if (Role() == 0 && Spec::Current() == nullptr &&
+				if (Role() == 0 && spec == nullptr &&
 				    held.registration == (TableXpr::RingCopyMark | DrawWindow()) &&
 				    cpu_epoch(held.address, held.size) == held.cpu_epoch &&
 				    !buffer_cache.IsRegionGpuModified(held.address, held.size)) {
@@ -1598,20 +1618,19 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				}
 				current = false;
 			}
-			if (const auto* spec = Spec::Current();
-			    current && held.size != 0 && spec != nullptr && spec->JournalIntersects(held.address, held.size))
+			if (current && held.size != 0 && spec != nullptr && spec->JournalIntersects(held.address, held.size))
 				current = false;
-			if (const auto registration = buffer_cache.RegistrationEpoch();
-			    current && held.size != 0 && held.registration != registration) {
+			if (current && held.size != 0 && held.registration != registration) {
 				for (auto region = held.address / TRACKER_REGION_SIZE, last = (held.address + held.size - 1) / TRACKER_REGION_SIZE;
 				     current && region <= last; ++region)
 					current = buffer_cache.RegionRegistrationEpoch(region * TRACKER_REGION_SIZE) <= held.registration;
 				if (current) held.registration = registration;
 			}
 			if (current && held.size != 0) {
-				if (const auto epoch = cpu_epoch(held.address, held.size); epoch == 0 || epoch != held.cpu_epoch) {
+				const auto epoch = spec == nullptr ? mirror_cpu_epoch(held.address, held.size) : cpu_epoch(held.address, held.size);
+				if (epoch == 0 || epoch != held.cpu_epoch) {
 					LiveCensus::Scope reprove(LiveCensus::DrawPhase, 0x7ab1e, 6);
-					current = range_clean(held.address, held.size);
+					current = range_clean(held.address, held.size, spec != nullptr);
 					if (current) held.cpu_epoch = epoch;
 				}
 			}
@@ -1624,10 +1643,9 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				if (size != 0) {
 					if (address % 4 != 0 || (formatted && image_starts(address)))
 						return Spec::Refuse(address % 4 != 0 ? "blocks: read unaligned" : "blocks: read image start"), false;
-					auto* const spec        = Spec::Current();
-					const bool  cpu_written = buffer_cache.IsRegionCpuDirty(address, size) &&
+					const bool cpu_written = buffer_cache.IsRegionCpuDirty(address, size) &&
 					                         !buffer_cache.IsRegionGpuModified(address, size);
-					if (cpu_written && size <= BufferCache::CACHING_PAGESIZE &&
+					if (cpu_written && size <= uint64_t {64} * 1024u &&
 					    (spec == nullptr || !spec->JournalIntersects(address, size))) {
 						auto* const shared = spec == nullptr && Role() == 0
 						                         ? &table.ring_copies[((address ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> 52u]
@@ -1676,25 +1694,27 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						}
 					}
 					if (cpu_written) buffer_cache.EnsureRangeContents(address, size);
-					const auto registration_before = buffer_cache.RegistrationEpoch();
+					const auto registration_before = registration;
 					const auto [owner, offset] = buffer_cache.ObtainRange(address, size, false, formatted);
+					registration = buffer_cache.RegistrationEpoch();
 					region_epochs.fill({UINT64_MAX, 0});
-					fresh.cpu_epoch = buffer_cache.CpuModificationEpoch(address, size);
-					if (!buffer_cache.InMirror(owner) || buffer_cache.IsRegionCpuModified(address, size))
+					fresh.cpu_epoch = spec == nullptr ? mirror_cpu_epoch(address, size) : buffer_cache.CpuModificationEpoch(address, size);
+					const bool still_cpu_modified = buffer_cache.IsRegionCpuModified(address, size);
+					if (!buffer_cache.InMirror(owner) || still_cpu_modified)
 						return Spec::Refuse(owner == nullptr ? "blocks: read no owner"
-						                    : buffer_cache.IsRegionCpuModified(address, size) ? "blocks: read still CPU-modified"
-						                                                                       : "blocks: read not from the mirror"),
+						                    : still_cpu_modified ? "blocks: read still CPU-modified"
+						                                         : "blocks: read not from the mirror"),
 						       false;
-					if (Spec::Current() != nullptr && buffer_cache.IsRegionCpuDirty(address, size)) fresh.cpu_epoch = 0;
+					if (spec != nullptr && buffer_cache.IsRegionCpuDirty(address, size)) fresh.cpu_epoch = 0;
 					fresh.device       = owner->BufferDeviceAddress() + offset;
 					fresh.dwords       = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
 					fresh.address      = address;
 					fresh.size         = size;
-					fresh.registration = Spec::Current() != nullptr ? registration_before : buffer_cache.RegistrationEpoch();
+					fresh.registration = spec != nullptr ? registration_before : registration;
 				}
 				held = fresh;
 			}
-			if (auto* spec = Spec::Current(); spec != nullptr && held.size != 0) spec->NoteBufferRange(held.address, held.size);
+			if (spec != nullptr && held.size != 0) spec->NoteBufferRange(held.address, held.size);
 			const auto [word, stride]      = word_of(words4);
 			block[plan.BufferDword(i)]     = static_cast<uint32_t>(held.device);
 			block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(held.device >> 32u);
@@ -1703,7 +1723,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[plan.BufferDword(i) + 4] = stride;
 		}
 		if (plan.BlockDwords() != 0) {
-			const auto copied = Spec::Current() == nullptr
+			const auto copied = spec == nullptr
 			                        ? std::optional<uint64_t> {upload.Copy(block.data(), block.size() * sizeof(uint32_t), 16)}
 			                        : upload.TryCopy(block.data(), block.size() * sizeof(uint32_t), 16);
 			if (!copied) return Spec::Refuse("table: upload ring busy"), false;
