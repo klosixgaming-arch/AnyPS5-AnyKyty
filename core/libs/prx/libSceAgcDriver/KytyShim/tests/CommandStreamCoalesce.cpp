@@ -126,17 +126,10 @@ void ActionAndRenderPassBreakCoalescing() {
 	}, "copyBuffer breaks coalescing");
 	check_breaks([](CommandRecorder& r, CommandStream&) { r.fillBuffer(vk::Buffer {}, 0, 16, 0); },
 	             "fillBuffer breaks coalescing");
-	check_breaks([](CommandRecorder& r, CommandStream&) {
-		vk::ImageMemoryBarrier2 img {};
-		vk::DependencyInfo      dep {};
-		dep.imageMemoryBarrierCount = 1;
-		dep.pImageMemoryBarriers    = &img;
-		r.pipelineBarrier2(dep);
-	}, "image barrier breaks coalescing");
 	check_breaks([](CommandRecorder&, CommandStream& s) { (void)s.TakeChunks(); }, "TakeChunks breaks coalescing");
 }
 
-void ChunkBoundaryBreaksCoalescing() {
+void ChunkBoundaryPreservesPendingBarrier() {
 	CommandStream   stream;
 	CommandRecorder recorder(&stream);
 	vk::MemoryBarrier2 b {};
@@ -153,10 +146,80 @@ void ChunkBoundaryBreaksCoalescing() {
 	std::vector<uint8_t> big(CommandStream::ChunkCapacity, 0u);
 	recorder.pushConstants(vk::PipelineLayout {}, vk::ShaderStageFlagBits::eCompute, 0,
 	                       static_cast<uint32_t>(big.size()), big.data());
-	Require(stream.LastMemoryBarrier() == nullptr, "chunk roll clears last memory barrier");
+	Require(stream.LastMemoryBarrier() != nullptr, "chunk roll preserves pending barrier");
 	const auto before = stream.CommandCount();
 	recorder.pipelineBarrier2(dep);
-	Require(stream.CommandCount() == before + 1, "barrier after chunk roll records fresh command");
+	Require(stream.CommandCount() == before, "barrier after chunk roll coalesces into pending barrier");
+	recorder.dispatch(1, 1, 1);
+	Require(!stream.HasPendingBarrier(), "dispatch flushes pending barrier");
+	Require(stream.CommandCount() == before + 1, "flushing pending barrier plus dispatch advances command count by one");
+}
+
+void CoalescesImageAndBufferBarriers() {
+	CommandStream   stream;
+	CommandRecorder recorder(&stream);
+
+	const vk::Image  img_a {reinterpret_cast<VkImage>(uintptr_t {0x3001})};
+	const vk::Image  img_b {reinterpret_cast<VkImage>(uintptr_t {0x3002})};
+	const vk::Buffer buf_a {reinterpret_cast<VkBuffer>(uintptr_t {0x4001})};
+
+	vk::ImageMemoryBarrier2 ib_a {};
+	ib_a.srcStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+	ib_a.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite;
+	ib_a.dstStageMask  = vk::PipelineStageFlagBits2::eFragmentShader;
+	ib_a.dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead;
+	ib_a.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+	ib_a.newLayout     = vk::ImageLayout::eShaderReadOnlyOptimal;
+	ib_a.image         = img_a;
+
+	vk::ImageMemoryBarrier2 ib_b = ib_a;
+	ib_b.image                   = img_b;
+
+	vk::BufferMemoryBarrier bb_a {};
+	bb_a.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	bb_a.dstAccessMask       = vk::AccessFlagBits::eShaderRead;
+	bb_a.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	bb_a.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	bb_a.buffer              = buf_a;
+	bb_a.offset              = 0;
+	bb_a.size                = 256;
+
+	vk::DependencyInfo dep_a {};
+	dep_a.imageMemoryBarrierCount = 1;
+	dep_a.pImageMemoryBarriers    = &ib_a;
+	recorder.pipelineBarrier2(dep_a);
+	Require(stream.HasPendingBarrier(), "first image barrier stays pending");
+	Require(stream.CommandCount() == 1, "pending barrier counts as one command");
+
+	vk::DependencyInfo dep_b {};
+	dep_b.dependencyFlags         = vk::DependencyFlagBits::eByRegion;
+	dep_b.imageMemoryBarrierCount = 1;
+	dep_b.pImageMemoryBarriers    = &ib_b;
+	recorder.pipelineBarrier2(dep_b);
+	Require(stream.CommandCount() == 1, "non-conflicting image barrier outside render pass coalesces");
+
+	recorder.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                         vk::PipelineStageFlagBits::eComputeShader,
+	                         vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &bb_a, 0, nullptr);
+	Require(stream.CommandCount() == 1, "sync1 buffer barrier with eByRegion outside render pass coalesces");
+
+	recorder.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                         vk::PipelineStageFlagBits::eFragmentShader,
+	                         {}, 0, nullptr, 1, &bb_a, 0, nullptr);
+	Require(stream.CommandCount() == 1, "duplicate buffer barrier merges into pending barrier");
+
+	vk::ImageMemoryBarrier2 ib_a_again = ib_a;
+	ib_a_again.oldLayout               = vk::ImageLayout::eShaderReadOnlyOptimal;
+	ib_a_again.newLayout               = vk::ImageLayout::eGeneral;
+	vk::DependencyInfo dep_a_again {};
+	dep_a_again.imageMemoryBarrierCount = 1;
+	dep_a_again.pImageMemoryBarriers    = &ib_a_again;
+	recorder.pipelineBarrier2(dep_a_again);
+	Require(stream.CommandCount() == 2, "same-image barrier flushes prior pending barrier first");
+
+	recorder.dispatch(1, 1, 1);
+	Require(!stream.HasPendingBarrier(), "dispatch flushes second pending barrier");
+	Require(stream.CommandCount() == 3, "two coalesced barriers plus one dispatch total three commands");
 }
 
 void DeduplicatesImageHeapBinds() {
@@ -229,7 +292,8 @@ void DeduplicatesImageHeapBinds() {
 int main() {
 	CoalescesAcrossStateCommands();
 	ActionAndRenderPassBreakCoalescing();
-	ChunkBoundaryBreaksCoalescing();
+	ChunkBoundaryPreservesPendingBarrier();
+	CoalescesImageAndBufferBarriers();
 	DeduplicatesImageHeapBinds();
 	std::printf("kyty_shim_command_stream_coalesce: ok\n");
 	return 0;
