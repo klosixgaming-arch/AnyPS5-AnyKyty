@@ -50,15 +50,17 @@ struct RecycledImage {
 	bool                        heap_pool         = false;
 };
 
-constexpr size_t   RecycledImagesMax         = 64;
-constexpr uint64_t RecycledImageBytesMax     = 64ull * 1024 * 1024;
-constexpr uint32_t RecycledIdleFrames        = 180;
-constexpr uint32_t RecycledCrowdedIdleFrames = 60;
-constexpr uint64_t LargeHeap                 = 4ull << 30u;
-constexpr uint64_t LargeHeapBlockSize        = 64ull << 20u;
-constexpr uint64_t SpillHeapBlockSize        = 8ull << 20u;
-constexpr uint64_t SmallTexturePoolBlockSize = 16ull << 20u;
-constexpr uint64_t SmallTextureMaxBytes      = 128ull << 10u;
+constexpr size_t   RecycledImagesMax            = 64;
+constexpr uint64_t RecycledImageBytesMax        = 64ull * 1024 * 1024;
+constexpr size_t   SpilledRecycledImagesMax     = 128;
+constexpr uint64_t SpilledRecycledImageBytesMax = 64ull * 1024 * 1024;
+constexpr uint32_t RecycledIdleFrames           = 180;
+constexpr uint32_t RecycledCrowdedIdleFrames    = 60;
+constexpr uint64_t LargeHeap                    = 4ull << 30u;
+constexpr uint64_t LargeHeapBlockSize           = 64ull << 20u;
+constexpr uint64_t SpillHeapBlockSize           = 8ull << 20u;
+constexpr uint64_t SmallTexturePoolBlockSize    = 16ull << 20u;
+constexpr uint64_t SmallTextureMaxBytes         = 128ull << 10u;
 constexpr uint64_t HeapTexturePoolBlockSize        = 16ull << 20u;
 constexpr uint64_t HeapTexturePoolMaxBytes         = 8ull << 20u;
 constexpr uint64_t LowVramSmallTexturePoolBlockSize = 4ull << 20u;
@@ -68,9 +70,13 @@ constexpr uint64_t LowVramHeapTexturePoolMaxBytes   = 4ull << 20u;
 std::mutex                 g_recycled_mutex;
 std::vector<RecycledImage> g_recycled;
 uint64_t                   g_recycled_bytes = 0;
+std::vector<RecycledImage> g_recycled_spilled;
+uint64_t                   g_recycled_spilled_bytes = 0;
 std::atomic<uint32_t>      g_current_frame {0};
 std::atomic<size_t>        g_recycled_count {0};
 std::atomic<uint32_t>      g_recycled_oldest_frame {0};
+std::atomic<size_t>        g_recycled_spilled_count {0};
+std::atomic<uint32_t>      g_recycled_spilled_oldest_frame {0};
 
 bool Recyclable(const vk::ImageCreateInfo& create) {
 	return create.pNext == nullptr && create.tiling == vk::ImageTiling::eOptimal &&
@@ -169,18 +175,38 @@ void UpdateRecycledAtomicsLocked() {
 	g_recycled_count.store(g_recycled.size(), std::memory_order_release);
 }
 
-bool DestroyRecycledImages(VmaAllocator allocator) {
+void UpdateSpilledRecycledAtomicsLocked() {
+	g_recycled_spilled_oldest_frame.store(
+	    g_recycled_spilled.empty() ? 0u : g_recycled_spilled.front().last_frame,
+	    std::memory_order_release);
+	g_recycled_spilled_count.store(g_recycled_spilled.size(), std::memory_order_release);
+}
+
+bool DestroyRecycledImages(VmaAllocator allocator, VmaAllocator spill_allocator) {
 	bool freed = false;
 	{
 		std::lock_guard lock(g_recycled_mutex);
-		freed = !g_recycled.empty();
+		const bool      had_local   = !g_recycled.empty();
+		const bool      had_spilled = !g_recycled_spilled.empty();
+		freed                       = had_local || had_spilled;
 		for (auto& entry: g_recycled) {
-			vmaDestroyImage(allocator, entry.image, entry.allocation);
+			if (allocator != nullptr) {
+				vmaDestroyImage(allocator, entry.image, entry.allocation);
+			}
 			entry.charge.Release();
 		}
 		g_recycled.clear();
 		g_recycled_bytes = 0;
 		UpdateRecycledAtomicsLocked();
+		for (auto& entry: g_recycled_spilled) {
+			if (spill_allocator != nullptr) {
+				vmaDestroyImage(spill_allocator, entry.image, entry.allocation);
+			}
+			entry.charge.Release();
+		}
+		g_recycled_spilled.clear();
+		g_recycled_spilled_bytes = 0;
+		UpdateSpilledRecycledAtomicsLocked();
 	}
 	const bool drained = Graveyard().Flush();
 	return freed || drained;
@@ -201,6 +227,25 @@ void TrimIdleRecycledImages(VmaAllocator allocator, uint32_t frame, uint32_t max
 	if (trimmed != 0u) {
 		g_recycled.erase(g_recycled.begin(), g_recycled.begin() + static_cast<std::ptrdiff_t>(trimmed));
 		UpdateRecycledAtomicsLocked();
+	}
+}
+
+void TrimIdleSpilledRecycledImages(VmaAllocator spill_allocator, uint32_t frame, uint32_t max_idle) {
+	std::lock_guard lock(g_recycled_mutex);
+	size_t          trimmed = 0;
+	while (trimmed < g_recycled_spilled.size()) {
+		const auto& oldest = g_recycled_spilled[trimmed];
+		if (frame <= oldest.last_frame || frame - oldest.last_frame < max_idle) {
+			break;
+		}
+		Graveyard().Push(spill_allocator, oldest.image, oldest.allocation, oldest.charge);
+		g_recycled_spilled_bytes -= oldest.charge.bytes;
+		++trimmed;
+	}
+	if (trimmed != 0u) {
+		g_recycled_spilled.erase(g_recycled_spilled.begin(),
+		                         g_recycled_spilled.begin() + static_cast<std::ptrdiff_t>(trimmed));
+		UpdateSpilledRecycledAtomicsLocked();
 	}
 }
 
@@ -375,7 +420,7 @@ void GraphicContext::DestroyAllocator() {
 	if (allocator == nullptr) {
 		return;
 	}
-	DestroyRecycledImages(allocator);
+	DestroyRecycledImages(allocator, spill_allocator);
 	g_current_frame.store(0u, std::memory_order_relaxed);
 	if (small_texture_pool != nullptr) {
 		vmaDestroyPool(allocator, small_texture_pool);
@@ -414,6 +459,21 @@ void GraphicContext::AdvanceFrame(uint32_t frame) {
 				                                                      : RecycledIdleFrames);
 				if (age >= max_idle) {
 					TrimIdleRecycledImages(allocator, frame, max_idle);
+				}
+			}
+		}
+	}
+	if (spill_allocator != nullptr && g_recycled_spilled_count.load(std::memory_order_acquire) != 0u) {
+		const auto oldest = g_recycled_spilled_oldest_frame.load(std::memory_order_acquire);
+		if (frame > oldest) {
+			const auto age = frame - oldest;
+			if (age >= RecycledCrowdedIdleFrames) {
+				const uint32_t max_idle =
+				    age >= RecycledIdleFrames ? RecycledIdleFrames
+				                              : (LocalMemoryCrowded() ? RecycledCrowdedIdleFrames
+				                                                      : RecycledIdleFrames);
+				if (age >= max_idle) {
+					TrimIdleSpilledRecycledImages(spill_allocator, frame, max_idle);
 				}
 			}
 		}
@@ -754,13 +814,27 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	alloc_info.usage    = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	alloc_info.priority = memory_priority_ext_enabled ? main_priority : 0.0f;
 
-	const auto pool_choice      = SelectTexturePool(*this, image_info, allocation);
-	const bool wants_small_pool = pool_choice.small_pool;
-	const bool wants_heap_pool  = pool_choice.heap_pool;
+	const bool recyclable = Recyclable(image_info);
+	const bool texture    = heap_texture ||
+	                     (allocation == ImageAllocation::Texture && category != MemoryTelemetry::Kind::Depth);
+	const uint32_t pressure_spill_types = texture ? TextureSpillTypes(*this) : 0;
+
+	bool pool_selected    = false;
+	bool wants_small_pool = false;
+	bool wants_heap_pool  = false;
+	const auto select_pools = [&] {
+		if (!pool_selected) {
+			const auto pool_choice = SelectTexturePool(*this, image_info, allocation);
+			wants_small_pool       = pool_choice.small_pool;
+			wants_heap_pool        = pool_choice.heap_pool;
+			pool_selected          = true;
+		}
+	};
 	bool             from_small_pool  = false;
 	bool             from_heap_pool   = false;
 	vk::Image::CType native_image     = VK_NULL_HANDLE;
-	if (Recyclable(image_info)) {
+	if (recyclable && g_recycled_count.load(std::memory_order_acquire) != 0u) {
+		select_pools();
 		std::lock_guard lock(g_recycled_mutex);
 		const auto      found =
 		    std::find_if(g_recycled.begin(), g_recycled.end(), [&](const auto& entry) {
@@ -781,6 +855,24 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			UpdateRecycledAtomicsLocked();
 		}
 	}
+	if (native_image == VK_NULL_HANDLE && recyclable && pressure_spill_types != 0 &&
+	    g_recycled_spilled_count.load(std::memory_order_acquire) != 0u) {
+		std::lock_guard lock(g_recycled_mutex);
+		const auto      found =
+		    std::find_if(g_recycled_spilled.begin(), g_recycled_spilled.end(), [&](const auto& entry) {
+			    return SameCreateInfo(entry.create, image_info);
+		    });
+		if (found != g_recycled_spilled.end()) {
+			native_image     = found->image;
+			image.allocation = found->allocation;
+			image.charge     = found->charge;
+			image.spilled    = true;
+			image.charge.Reclassify(category);
+			g_recycled_spilled_bytes -= found->charge.bytes;
+			g_recycled_spilled.erase(found);
+			UpdateSpilledRecycledAtomicsLocked();
+		}
+	}
 	if (native_image == VK_NULL_HANDLE) {
 		VmaAllocationInfo info {};
 		const auto* create = static_cast<const vk::ImageCreateInfo::NativeType*>(image_info);
@@ -799,13 +891,10 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		uint64_t local_fallback_growth = 0;
 		uint64_t local_required = 0;
 		uint64_t local_reuse_slack = 0;
-		const bool texture = heap_texture ||
-		                     (allocation == ImageAllocation::Texture && category != MemoryTelemetry::Kind::Depth);
-		const uint32_t pressure_spill_types = texture ? TextureSpillTypes(*this) : 0;
 		if (pressure_spill_types != 0) {
 			VmaAllocationCreateInfo spill_info {};
 			spill_info.flags          = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
-			                            VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT;
+			                            VMA_ALLOCATION_CREATE_STRATEGY_MIN_TIME_BIT;
 			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			spill_info.memoryTypeBits = pressure_spill_types;
 			spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
@@ -813,6 +902,9 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
 			result = static_cast<vk::Result>(pressure_spill_result);
 			image.spilled = result == vk::Result::eSuccess;
+		}
+		if (result != vk::Result::eSuccess) {
+			select_pools();
 		}
 		if (result != vk::Result::eSuccess && wants_small_pool) {
 			VmaAllocationCreateInfo pool_alloc {};
@@ -838,7 +930,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			result = static_cast<vk::Result>(main_result);
 		}
 		if (result != vk::Result::eSuccess) {
-			DestroyRecycledImages(allocator);
+			DestroyRecycledImages(allocator, spill_allocator);
 			main_retry_result =
 			    vmaCreateImage(allocator, create, &alloc_info, &native_image, &image.allocation, &info);
 			result = static_cast<vk::Result>(main_retry_result);
@@ -846,7 +938,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		if (result != vk::Result::eSuccess && spill_allocator != nullptr) {
 			host_fallback_types = NonDeviceLocalMemoryTypes();
 			VmaAllocationCreateInfo spill_info {};
-			spill_info.flags          = VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT;
+			spill_info.flags          = VMA_ALLOCATION_CREATE_STRATEGY_MIN_TIME_BIT;
 			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			spill_info.memoryTypeBits = host_fallback_types;
 			spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
@@ -952,8 +1044,9 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	image.mip_levels = image_info.mipLevels;
 	image.samples    = static_cast<uint32_t>(image_info.samples);
 	image.usage      = image_info.usage;
-	image.recyclable        = Recyclable(image_info) && !image.spilled;
-	image.allocation_policy = allocation;
+	image.recyclable         = recyclable && !image.spilled;
+	image.spilled_recyclable = recyclable && image.spilled && !ImageCountsAgainstLocalBudget(image);
+	image.allocation_policy  = allocation;
 	image.small_pool        = from_small_pool;
 	image.heap_pool         = from_heap_pool;
 	image.flags             = image_info.flags;
@@ -979,7 +1072,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	create.usage         = image.usage;
 	create.sharingMode   = vk::SharingMode::eExclusive;
 	create.initialLayout = vk::ImageLayout::eUndefined;
-	if (image.recyclable && !LocalMemoryCrowded()) {
+	if (image.recyclable && !LocalMemoryCrowded() && image.charge.bytes <= RecycledImageBytesMax) {
 		std::lock_guard lock(g_recycled_mutex);
 		g_recycled.push_back({create, image.image, image.allocation, image.charge,
 		                      image.allocation_policy, g_current_frame.load(std::memory_order_relaxed),
@@ -992,13 +1085,30 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 			g_recycled.erase(g_recycled.begin());
 		}
 		UpdateRecycledAtomicsLocked();
+	} else if (image.spilled_recyclable && image.spilled && !ImageCountsAgainstLocalBudget(image) &&
+	           spill_allocator != nullptr && image.charge.bytes <= SpilledRecycledImageBytesMax) {
+		std::lock_guard lock(g_recycled_mutex);
+		g_recycled_spilled.push_back({create, image.image, image.allocation, image.charge,
+		                              image.allocation_policy,
+		                              g_current_frame.load(std::memory_order_relaxed), false, false});
+		g_recycled_spilled_bytes += image.charge.bytes;
+		while (g_recycled_spilled.size() > SpilledRecycledImagesMax ||
+		       g_recycled_spilled_bytes > SpilledRecycledImageBytesMax) {
+			const auto& oldest = g_recycled_spilled.front();
+			Graveyard().Push(spill_allocator, oldest.image, oldest.allocation, oldest.charge);
+			g_recycled_spilled_bytes -= oldest.charge.bytes;
+			g_recycled_spilled.erase(g_recycled_spilled.begin());
+		}
+		UpdateSpilledRecycledAtomicsLocked();
 	} else {
 		Graveyard().Push(image.spilled ? spill_allocator : allocator, image.image, image.allocation, image.charge);
 	}
-	image.charge            = {};
-	image.image             = nullptr;
-	image.allocation        = nullptr;
-	image.spilled           = false;
+	image.charge             = {};
+	image.image              = nullptr;
+	image.allocation         = nullptr;
+	image.recyclable         = false;
+	image.spilled_recyclable = false;
+	image.spilled            = false;
 	image.allocation_policy = ImageAllocation::PreferDevice;
 	image.small_pool        = false;
 	image.heap_pool         = false;
@@ -1008,7 +1118,7 @@ bool GraphicContext::TrimRecycledImages() {
 	if (allocator == nullptr) {
 		return false;
 	}
-	return DestroyRecycledImages(allocator);
+	return DestroyRecycledImages(allocator, spill_allocator);
 }
 
 size_t GraphicContext::RecycledImageCount() const {

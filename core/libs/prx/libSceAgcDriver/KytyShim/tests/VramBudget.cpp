@@ -496,9 +496,13 @@ const char* CheckImageRecyclePolicy(GraphicContext& graphics) {
 	VulkanImage heap_texture {};
 	VulkanImage heap_target {};
 	VulkanImage crowded {};
+	VulkanImage spilled_first {};
+	VulkanImage spilled_reused {};
+	VulkanImage spilled_linear {};
 	const auto  cleanup = [&] {
 		for (auto* image: {&texture, &target, &reused_texture, &second_texture, &reused_target,
-		                   &heap_texture, &heap_target, &crowded}) {
+		                   &heap_texture, &heap_target, &crowded, &spilled_first, &spilled_reused,
+		                   &spilled_linear}) {
 			if (image->image != nullptr) {
 				graphics.DeleteImage(*image);
 			}
@@ -618,6 +622,74 @@ const char* CheckImageRecyclePolicy(GraphicContext& graphics) {
 		return "deleted image entered the recycle pool while local memory was crowded";
 	}
 	(void)graphics.TrimRecycledImages();
+	if (graphics.spill_allocator != nullptr && graphics.NonDeviceLocalMemoryTypes() != 0) {
+		if (!graphics.CreateImage(color_info, spilled_first, ImageAllocation::HeapTexture)) {
+			cleanup();
+			return "could not create heap texture for spilled recycle check";
+		}
+		if (spilled_first.spilled && !graphics.ImageCountsAgainstLocalBudget(spilled_first)) {
+			const auto& heap_charges =
+			    MemoryTelemetry::totals[static_cast<size_t>(MemoryTelemetry::Kind::HeapTexture)];
+			const auto heap_texture_bytes = [&] {
+				return heap_charges[0].bytes.load() + heap_charges[1].bytes.load();
+			};
+			const auto spilled_handle = spilled_first.image;
+			const auto spilled_bytes  = spilled_first.charge.bytes;
+			const auto before_bytes   = heap_texture_bytes();
+			graphics.DeleteImage(spilled_first);
+			if (graphics.RecycledImageCount() != 0 || heap_texture_bytes() != before_bytes) {
+				cleanup();
+				return "deleted spilled image was not retained in the spilled recycle pool";
+			}
+			if (!graphics.CreateImage(color_info, spilled_reused, ImageAllocation::HeapTexture)) {
+				cleanup();
+				return "could not reuse recycled spilled image";
+			}
+			if (!spilled_reused.spilled || spilled_reused.charge.local ||
+			    spilled_reused.image != spilled_handle || heap_texture_bytes() != before_bytes) {
+				cleanup();
+				return "spilled heap texture did not reuse its matching recycled spilled image";
+			}
+			graphics.DeleteImage(spilled_reused);
+			if (!graphics.TrimRecycledImages() || heap_texture_bytes() != before_bytes - spilled_bytes ||
+			    graphics.TrimRecycledImages()) {
+				cleanup();
+				return "trim did not drain the spilled recycle pool cleanly";
+			}
+			vk::ImageCreateInfo linear_info = color_info;
+			linear_info.tiling              = vk::ImageTiling::eLinear;
+			linear_info.usage               = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+			if (graphics.CreateImage(linear_info, spilled_linear, ImageAllocation::HeapTexture)) {
+				if (spilled_linear.spilled_recyclable) {
+					cleanup();
+					return "linear spilled image was marked recyclable";
+				}
+				const auto linear_handle = spilled_linear.image;
+				graphics.DeleteImage(spilled_linear);
+				vk::ImageCreateInfo optimal_info = linear_info;
+				optimal_info.tiling              = vk::ImageTiling::eOptimal;
+				if (graphics.CreateImage(optimal_info, spilled_reused, ImageAllocation::HeapTexture)) {
+					const bool aliased = spilled_reused.image == linear_handle;
+					graphics.DeleteImage(spilled_reused);
+					(void)graphics.TrimRecycledImages();
+					if (aliased) {
+						cleanup();
+						return "optimal image reused a linear spilled image from the recycle pool";
+					}
+				}
+				(void)graphics.TrimRecycledImages();
+			}
+		} else if (spilled_first.spilled) {
+			if (spilled_first.spilled_recyclable) {
+				cleanup();
+				return "WDDM local-budgeted spilled image was marked spilled-recyclable";
+			}
+			graphics.DeleteImage(spilled_first);
+			(void)graphics.TrimRecycledImages();
+		} else {
+			cleanup();
+		}
+	}
 	return nullptr;
 }
 
