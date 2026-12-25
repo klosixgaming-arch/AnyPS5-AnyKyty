@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <thread>
 
 namespace Libs::Graphics {
 
@@ -56,19 +57,27 @@ public:
 			m_incomplete[kind].store(true, std::memory_order_relaxed);
 		} else {
 			for (auto& slot: bucket) {
-				State live = Live;
-				if (slot.state.load(std::memory_order_acquire) != Live || slot.id.load(std::memory_order_relaxed) != id ||
-				    !slot.state.compare_exchange_strong(live, Freeing, std::memory_order_acq_rel)) {
-					continue;
+				for (;;) {
+					State state = slot.state.load(std::memory_order_acquire);
+					if (state == Freeing) {
+						std::this_thread::yield();
+						continue;
+					}
+					if (state != Live || slot.id.load(std::memory_order_relaxed) != id) {
+						break;
+					}
+					if (!slot.state.compare_exchange_strong(state, Freeing, std::memory_order_acq_rel)) {
+						continue;
+					}
+					if (slot.id.load(std::memory_order_relaxed) != id) {
+						slot.state.store(Live, std::memory_order_release);
+						break;
+					}
+					m_bytes[slot.kind].fetch_sub(slot.bytes, std::memory_order_relaxed);
+					if (slot.kind == Other) m_other[slot.type].fetch_sub(slot.bytes, std::memory_order_relaxed);
+					slot.state.store(Empty, std::memory_order_release);
+					return;
 				}
-				if (slot.id.load(std::memory_order_relaxed) != id) {
-					slot.state.store(Live, std::memory_order_release);
-					continue;
-				}
-				m_bytes[slot.kind].fetch_sub(slot.bytes, std::memory_order_relaxed);
-				if (slot.kind == Other) m_other[slot.type].fetch_sub(slot.bytes, std::memory_order_relaxed);
-				slot.state.store(Empty, std::memory_order_release);
-				return;
 			}
 		}
 	}
