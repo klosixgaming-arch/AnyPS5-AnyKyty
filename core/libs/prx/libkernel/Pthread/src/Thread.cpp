@@ -1583,8 +1583,16 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
         initialized.get();
     } catch (...) {
         start.set_value(false);
-        WaitForSingleObject(p->nativeHandle, INFINITE);
-        CloseHandle(p->nativeHandle);
+        HANDLE handleToClose = nullptr;
+        {
+            std::lock_guard lock(CpuClocks().lock);
+            handleToClose = static_cast<HANDLE>(p->nativeHandle);
+            p->nativeHandle = nullptr;
+        }
+        if (handleToClose != nullptr) {
+            WaitForSingleObject(handleToClose, INFINITE);
+            CloseHandle(handleToClose);
+        }
         throw;
     }
     auto* published = p.release();

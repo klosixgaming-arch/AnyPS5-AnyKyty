@@ -546,6 +546,7 @@ private:
         std::uintptr_t begin;
         std::uintptr_t end;
         std::uint64_t generation;
+        bool writes;
     };
 
     struct Counters {
@@ -734,7 +735,7 @@ private:
                 if (hold.state != HoldArmed || pageStart(hold.begin) >= last || first >= pageEnd(hold.end)) continue;
                 hold.state = HoldResolving;
                 hold.owner = self;
-                taken.push_back({hold.begin, hold.end, hold.generation});
+                taken.push_back({hold.begin, hold.end, hold.generation, hold.writes});
             }
             if (taken.empty()) return false;
             noteHolds();
@@ -744,7 +745,7 @@ private:
             if (resolver != nullptr) resolver(hold.begin, hold.end);
         const Guard lock(_lock);
         for (const auto& entry : taken) {
-            const auto found = std::find_if(_holds.begin(), _holds.end(), [&](const Hold& hold) { return hold.begin == entry.begin && hold.end == entry.end; });
+            const auto found = std::find_if(_holds.begin(), _holds.end(), [&](const Hold& hold) { return hold.begin == entry.begin && hold.end == entry.end && hold.writes == entry.writes; });
             if (found == _holds.end() || found->state != HoldResolving || found->owner != self) continue;
             found->state = found->generation == entry.generation ? HoldResolved : HoldArmed;
             found->owner = 0;
@@ -2265,6 +2266,7 @@ private:
         std::atomic<unsigned> state{Free};
         std::uintptr_t page = 0;
         semaphore_t done = MACH_PORT_NULL;
+        bool detached = false;
     };
 
     struct Resolving {

@@ -497,6 +497,7 @@ int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
  constexpr uint64_t mask = PS5_PAGE_SIZE - 1;
  if (len == 0) return SCE_KERNEL_ERROR_EINVAL;
  const auto offset = vaddr & mask;
+ if (len > std::numeric_limits<size_t>::max() - offset - mask) return SCE_KERNEL_ERROR_EINVAL;
  vaddr -= offset;
  len = (len + offset + mask) & ~mask;
  const auto end = vaddr + len;

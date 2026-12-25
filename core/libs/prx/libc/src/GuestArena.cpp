@@ -400,7 +400,22 @@ public:
             if (rangeEnd > end) _used.emplace(end, rangeEnd);
         }
         for (const auto& [holeStart, holeEnd] : _holes) {
-            if (holeStart < end && start < holeEnd) _used.emplace(holeStart, holeEnd);
+            if (holeStart < end && start < holeEnd) {
+                auto holeIt = _used.upper_bound(holeStart);
+                if (holeIt != _used.begin()) --holeIt;
+                while (holeIt != _used.end() && holeIt->first < holeEnd) {
+                    const auto rangeStart = holeIt->first;
+                    const auto rangeEnd = holeIt->second;
+                    if (rangeEnd <= holeStart) {
+                        ++holeIt;
+                        continue;
+                    }
+                    holeIt = _used.erase(holeIt);
+                    if (rangeStart < holeStart) _used.emplace(rangeStart, holeStart);
+                    if (rangeEnd > holeEnd) _used.emplace(holeEnd, rangeEnd);
+                }
+                _used.emplace(holeStart, holeEnd);
+            }
         }
     }
 
