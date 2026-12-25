@@ -103,8 +103,8 @@ public:
 
 	template <typename F>
 	void Record(F&& function) {
+		FlushPendingBarrier();
 		RecordState(std::forward<F>(function));
-		m_last_memory_barrier = nullptr;
 	}
 
 	template <typename F>
@@ -128,48 +128,35 @@ public:
 
 	template <typename F>
 	void RecordUnchecked(F&& function) {
+		EXIT_IF(m_has_pending_barrier);
 		RecordStateUnchecked(std::forward<F>(function));
-		m_last_memory_barrier = nullptr;
 	}
 
 	[[nodiscard]] const vk::MemoryBarrier2* LastMemoryBarrier() const noexcept {
-		return m_last_memory_barrier;
+		return m_has_pending_barrier && m_pending_has_memory ? &m_pending_memory : nullptr;
 	}
+	[[nodiscard]] bool HasPendingBarrier() const noexcept { return m_has_pending_barrier; }
+	[[nodiscard]] bool InRenderPass() const noexcept { return m_in_render_pass; }
+	void               SetInRenderPass(bool active) noexcept { m_in_render_pass = active; }
 
-	bool TryCoalesceMemoryBarrier2(const vk::MemoryBarrier2& barrier) noexcept {
-		if (m_last_memory_barrier == nullptr) {
-			return false;
-		}
-		m_last_memory_barrier->srcStageMask |= barrier.srcStageMask;
-		m_last_memory_barrier->srcAccessMask |= barrier.srcAccessMask;
-		m_last_memory_barrier->dstStageMask |= barrier.dstStageMask;
-		m_last_memory_barrier->dstAccessMask |= barrier.dstAccessMask;
-		return true;
-	}
-
-	void RecordMemoryBarrier2(const vk::MemoryBarrier2& barrier) {
-		if (TryCoalesceMemoryBarrier2(barrier)) {
-			return;
-		}
-		Reserve(RoundUp(sizeof(vk::DependencyInfo)) + RoundUp(sizeof(vk::MemoryBarrier2)) + 128);
-		vk::DependencyInfo dependency {};
-		auto*              barrier_copy = CopyUnchecked(&barrier, 1);
-		dependency.memoryBarrierCount   = 1;
-		dependency.pMemoryBarriers      = barrier_copy;
-		const vk::DependencyInfo* info  = CopyUnchecked(&dependency, 1);
-		RecordUnchecked([=](vk::CommandBuffer c) { c.pipelineBarrier2(info); });
-		m_last_memory_barrier = barrier_copy;
-	}
+	void FlushPendingBarrier();
+	void AddBarrier2(vk::DependencyFlags dependency_flags, uint32_t memory_count,
+	                 const vk::MemoryBarrier2* memory, uint32_t buffer_count,
+	                 const vk::BufferMemoryBarrier2* buffers, uint32_t image_count,
+	                 const vk::ImageMemoryBarrier2* images);
 
 	template <typename T>
 	[[nodiscard]] T* RecordSpecial(RecordKind kind) {
 		static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= Alignment);
-		constexpr auto size = RoundUp(sizeof(Entry) + sizeof(T));
+		FlushPendingBarrier();
+		if (kind == RecordKind::Submit) {
+			m_in_render_pass = false;
+		}
+		constexpr auto size   = RoundUp(sizeof(Entry) + sizeof(T));
 		auto*          record = static_cast<Entry*>(Allocate(size));
 		record->fn            = nullptr;
 		record->size          = static_cast<uint32_t>(size);
 		record->kind          = kind;
-		m_last_memory_barrier = nullptr;
 		return ::new (const_cast<void*>(record->Payload())) T {};
 	}
 
@@ -177,7 +164,9 @@ public:
 	[[nodiscard]] std::vector<std::unique_ptr<Chunk>> TakeChunks();
 	void Recycle(std::unique_ptr<Chunk> chunk);
 
-	[[nodiscard]] uint64_t CommandCount() const noexcept { return m_commands; }
+	[[nodiscard]] uint64_t CommandCount() const noexcept {
+		return m_commands + (m_has_pending_barrier ? 1u : 0u);
+	}
 
 	template <typename Acquire, typename Special>
 	static void Replay(const Chunk& chunk, Acquire&& acquire, Special&& special) {
@@ -218,12 +207,18 @@ private:
 	}
 	void NextChunk(size_t bytes);
 
-	CommandChunkQueue*                  m_output = nullptr;
-	std::vector<std::unique_ptr<Chunk>> m_chunks;
-	Chunk*                              m_current             = nullptr;
-	vk::MemoryBarrier2*                 m_last_memory_barrier = nullptr;
-	std::vector<std::unique_ptr<Chunk>> m_free;
-	uint64_t                            m_commands = 0;
+	CommandChunkQueue*                    m_output = nullptr;
+	std::vector<std::unique_ptr<Chunk>>   m_chunks;
+	Chunk*                                m_current             = nullptr;
+	bool                                  m_has_pending_barrier = false;
+	bool                                  m_pending_has_memory  = false;
+	bool                                  m_in_render_pass      = false;
+	vk::DependencyFlags                   m_pending_dependency_flags {};
+	vk::MemoryBarrier2                    m_pending_memory {};
+	std::vector<vk::BufferMemoryBarrier2> m_pending_buffers;
+	std::vector<vk::ImageMemoryBarrier2>  m_pending_images;
+	std::vector<std::unique_ptr<Chunk>>   m_free;
+	uint64_t                              m_commands = 0;
 };
 
 class CommandChunkQueue {
@@ -353,6 +348,8 @@ public:
 			m_direct.endRendering();
 			return;
 		}
+		m_stream->FlushPendingBarrier();
+		m_stream->SetInRenderPass(false);
 		m_stream->Record([](vk::CommandBuffer c) { c.endRendering(); });
 	}
 
@@ -423,6 +420,7 @@ public:
 			m_direct.clearAttachments(attachment_count, attachments, rect_count, rects);
 			return;
 		}
+		m_stream->FlushPendingBarrier();
 		m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::ClearAttachment) * attachment_count) +
 		                  CommandStream::RoundUp(sizeof(vk::ClearRect) * rect_count) + 128);
 		const auto* attachments_copy = m_stream->Copy(attachments, attachment_count);
