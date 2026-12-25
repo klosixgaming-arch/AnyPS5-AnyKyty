@@ -651,32 +651,44 @@ public:
     bool beginHostWrite(std::uintptr_t address, std::size_t bytes, bool store, std::uint64_t* token) {
         if (store) settleTraps(address, bytes);
         const bool ranged = rangedHostWrites();
-        const SiteLock lock(mutex, LockSite::Other, ranged ? address : 0, ranged ? address + bytes : UINTPTR_MAX, MappingLockCaller::BeginHostWrite);
+        SiteLock lock(mutex, LockSite::Other, ranged ? address : 0, ranged ? address + bytes : UINTPTR_MAX, MappingLockCaller::BeginHostWrite);
         const auto end = address + bytes;
+        if (store) waitForPointerImports(lock, address, end);
         if (store && anyTrapped(address, end)) return false;
         if (!visitViews(address, end, [](const auto& entry) { return writable(entry.second.protection); })) return false;
         disown(address, end);
         openArmed(address, end);
         forgetZero(address, end);
+        visitViews(address, end, [&](auto& entry) {
+            const auto base = entry.first;
+            auto& view = entry.second;
+            const auto written = subpagesOf(base, address, end);
+            if (store) invalidate(base, view, written);
+            else if (view.resident) forgetClean(base, base + pageBytes);
+            const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
+            if (opened == 0) return true;
+            protectSubpages(base, static_cast<std::uint8_t>(opened & ~view.trapped), view.protection, "open shared memory to a host write", view.viewBytes, &view.armed);
+            return true;
+        });
         addOwnedRange(ownedHostAccess, address, end);
-        if (store) addOwnedRange(ownedHostStores, address, end);
+        if (store) {
+            try {
+                addOwnedRange(ownedHostStores, address, end);
+            } catch (...) {
+                eraseOwnedRange(ownedHostAccess, address, end);
+                throw;
+            }
+        }
         track.Hold(address, end);
         if (!store) track.Import(address, end);
         visitViews(address, end, [&](auto& entry) {
             const auto base = entry.first;
             auto& view = entry.second;
             if (store) ++view.hostWrites;
-            else ++view.hostImports;
-            const auto written = subpagesOf(base, address, end);
-            if (store) invalidate(base, view, written);
-            else if (view.resident) {
-                forgetClean(base, base + pageBytes);
-                markImported(base);
+            else {
+                ++view.hostImports;
+                if (view.resident) markImported(base);
             }
-            const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
-            if (opened == 0) return true;
-            protectView(base, view, opened, view.protection, "open shared memory to a host write");
-            view.armed &= static_cast<std::uint8_t>(~opened);
             return true;
         });
         if (token != nullptr) *token = (viewSerial + 1) << 1;
@@ -715,6 +727,11 @@ public:
         const auto end = address + bytes;
         auto spans = pointerImportSpans(address, end);
         if (hostStoresOverlap(spans)) return false;
+        activePointerImports.fetch_add(1, std::memory_order_seq_cst);
+        if (std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return writersIn(span.first, span.second); })) {
+            activePointerImports.fetch_sub(1, std::memory_order_release);
+            return false;
+        }
         openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans)});
         return true;
     }
@@ -726,6 +743,7 @@ public:
         const auto found = std::find_if(openPointerImports.rbegin(), openPointerImports.rend(), [&](const PointerImport& open) { return open.thread == thread && open.address == address && open.end == end; });
         if (found == openPointerImports.rend()) return;
         openPointerImports.erase(std::next(found).base());
+        activePointerImports.fetch_sub(1, std::memory_order_release);
         pointerImportsDone.notify_all();
     }
 
@@ -1527,7 +1545,8 @@ private:
         WaitingHostStore store;
     };
 
-    void waitForPointerImports(std::unique_lock<Lock>& lock, std::uintptr_t address, std::uintptr_t end) {
+    template <class Guard>
+    void waitForPointerImports(Guard& lock, std::uintptr_t address, std::uintptr_t end) {
         if (openPointerImports.empty()) return;
         const auto thread = GetCurrentThreadId();
         if (!waitsForPointerImport(address, end, thread)) return;
@@ -1700,7 +1719,7 @@ private:
         if (!unlockedHostWrites() || bytes == 0 || bytes > unlockedWriteBytes || address >= limit || bytes > limit - address) return false;
         const auto end = address + bytes;
         for (auto block = address & ~(ownedBlockBytes - 1); block < end; block += ownedBlockBytes) writerSlot(block).fetch_add(1);
-        if (trappedViews.load(std::memory_order_seq_cst) == 0 && viewsTakeUnlockedWrite(address, end) && !ownedIn(address, end) && !zeroIn(address, end) && track.HoldOpen(address, end)) return true;
+        if (trappedViews.load(std::memory_order_seq_cst) == 0 && activePointerImports.load(std::memory_order_seq_cst) == 0 && viewsTakeUnlockedWrite(address, end) && !ownedIn(address, end) && !zeroIn(address, end) && track.HoldOpen(address, end)) return true;
         for (auto block = address & ~(ownedBlockBytes - 1); block < end; block += ownedBlockBytes) writerSlot(block).fetch_sub(1);
         return false;
     }
@@ -3828,19 +3847,27 @@ private:
 
     class SiteLock {
     public:
-        SiteLock(SiteMutex& mutex, LockSite site, std::uintptr_t first, std::uintptr_t end) : mutex(mutex) {
-            mutex.Lock(site, first, end);
+        SiteLock(SiteMutex& mutex, LockSite site, std::uintptr_t first, std::uintptr_t end) : mutex(mutex), site(site), first(first), end(end), caller(static_cast<MappingLockCaller>(site)) {
+            mutex.Lock(site, first, end, caller);
         }
 
-        SiteLock(SiteMutex& mutex, MappingLockCaller caller) : mutex(mutex) {
-            mutex.Lock(LockSite::Other, 0, UINTPTR_MAX, caller);
+        SiteLock(SiteMutex& mutex, MappingLockCaller caller) : mutex(mutex), site(LockSite::Other), first(0), end(UINTPTR_MAX), caller(caller) {
+            mutex.Lock(site, first, end, caller);
         }
 
-        SiteLock(SiteMutex& mutex, LockSite site, std::uintptr_t first, std::uintptr_t end, MappingLockCaller caller) : mutex(mutex) {
+        SiteLock(SiteMutex& mutex, LockSite site, std::uintptr_t first, std::uintptr_t end, MappingLockCaller caller) : mutex(mutex), site(site), first(first), end(end), caller(caller) {
             mutex.Lock(site, first, end, caller);
         }
 
         ~SiteLock() {
+            mutex.unlock();
+        }
+
+        void lock() {
+            mutex.Lock(site, first, end, caller);
+        }
+
+        void unlock() {
             mutex.unlock();
         }
 
@@ -3849,10 +3876,15 @@ private:
 
     private:
         SiteMutex& mutex;
+        LockSite site;
+        std::uintptr_t first;
+        std::uintptr_t end;
+        MappingLockCaller caller;
     };
 
     SiteMutex mutex;
     std::atomic<std::uint64_t> trappedViews{0};
+    std::atomic<std::uint64_t> activePointerImports{0};
     std::map<std::uintptr_t, std::uintptr_t> privateTraps;
     std::atomic<TrapResolver> trapResolver{nullptr};
     std::array<std::atomic<std::uint64_t>, MappingForgetOutcomes> forgetOutcomes{};
