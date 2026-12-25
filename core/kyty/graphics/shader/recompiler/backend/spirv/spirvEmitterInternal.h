@@ -445,6 +445,8 @@ struct EmitterState {
 	std::array<uint32_t, 3>                          dispatch_thread_extents {};
 	uint32_t                                         lds_variable            = 0;
 	uint32_t                                         lds_u64_variable        = 0;
+	enum class LdsSyncState : uint8_t { Clean, Read, Dirty };
+	LdsSyncState                                     lds_sync_state          = LdsSyncState::Dirty;
 	std::array<uint32_t, 2>                          scratch_variable {};
 	std::array<ImageDefinition, IR::ImageBindingCount> images {};
 	std::array<ImageDefinition, IR::ImageBindingCount> heap_images {};
