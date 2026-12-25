@@ -1751,6 +1751,8 @@ int GuestFaultSignal(int hostSignal) {
     if (hostSignal == SIGBUS) return SignalBus;
     if (hostSignal == SIGSEGV) return SignalSegmentation;
     return 0;
+}
+
 void InstallFaultDelivery() {
     [&]<std::size_t... Index>(std::index_sequence<Index...>) {
         (InstallFaultAction<Index>(), ...);

@@ -238,48 +238,6 @@ private:
     bool open;
 };
 
-#ifdef _WIN32
-inline bool HostRefusedBuffer(unsigned long error) {
-    constexpr unsigned long NoAccess = 998;
-    constexpr unsigned long InvalidUserBuffer = 1784;
-    return error == NoAccess || error == InvalidUserBuffer;
-}
-
-template <typename TTransfer>
-void RetryWhileReplaced(TTransfer refused) {
-    const int error = errno;
-    for (;;) {
-        const auto replacements = GuestArenaReplacements_nid_no_patch();
-        if (!refused() || !GuestArenaReplacedSince_nid_no_patch(replacements)) return;
-        errno = error;
-    }
-}
-#endif
-
-class MapperAccess {
-public:
-    MapperAccess() { GuestArenaBeginMapperAccess_nid_no_patch(); }
-    ~MapperAccess() { GuestArenaEndMapperAccess_nid_no_patch(); }
-    MapperAccess(const MapperAccess&) = delete;
-    MapperAccess& operator=(const MapperAccess&) = delete;
-};
-
-#ifdef _WIN32
-class HostImportAccess {
-public:
-    HostImportAccess(void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes), open(GuestArenaBeginHostImport_nid_no_patch(pointer, bytes)) {}
-    ~HostImportAccess() {
-        if (open) GuestArenaEndHostImport_nid_no_patch(pointer, bytes);
-    }
-    HostImportAccess(const HostImportAccess&) = delete;
-    HostImportAccess& operator=(const HostImportAccess&) = delete;
-
-private:
-    void* pointer;
-    std::size_t bytes;
-    bool open;
-};
-
 class PointerImportWindow {
 public:
     PointerImportWindow(const void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes), open(GuestArenaBeginPointerImport_nid_no_patch(pointer, bytes)) {}
@@ -295,6 +253,22 @@ private:
     std::size_t bytes;
     bool open;
 };
+
+inline bool HostRefusedBuffer(unsigned long error) {
+    constexpr unsigned long NoAccess = 998;
+    constexpr unsigned long InvalidUserBuffer = 1784;
+    return error == NoAccess || error == InvalidUserBuffer;
+}
+
+template <typename TTransfer>
+void RetryWhileReplaced(TTransfer refused) {
+    const int error = errno;
+    for (;;) {
+        const auto replacements = GuestArenaReplacements_nid_no_patch();
+        if (!refused() || !GuestArenaReplacedSince_nid_no_patch(replacements)) return;
+        errno = error;
+    }
+}
 #endif
 
 }

@@ -1,3 +1,4 @@
+#include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
@@ -169,7 +170,68 @@ static void TimedConditionExcludesPausedTime() {
     Require(scePthreadMutexDestroy(&context.mutex) == 0);
 }
 
-int main() {
+static void ProcessElapsedClockFollowsThePause() {
+    KernelPauseGuestClock_nid_no_patch();
+    const auto elapsed = ProcessElapsedNanos();
+    Require(sceKernelGetProcessTime() == elapsed / 1000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(ProcessElapsedNanos() == elapsed);
+    KernelResumeGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto before = sceKernelGetProcessTime();
+    const auto resumed = ProcessElapsedNanos();
+    const auto after = sceKernelGetProcessTime();
+    Require(resumed > elapsed);
+    const auto resumedMicros = resumed / 1000;
+    Require(before <= resumedMicros && resumedMicros <= after);
+}
+
+static void MonotonicClocksAgree() {
+    const auto outerStart = MonotonicNanos();
+    const auto innerStart = sceKernelGetProcessTime();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto innerEnd = sceKernelGetProcessTime();
+    const auto outerEnd = MonotonicNanos();
+    Require(outerEnd - outerStart + 1000 >= (innerEnd - innerStart) * 1000);
+    const auto processStart = sceKernelGetProcessTime();
+    const auto monotonicStart = MonotonicNanos();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto monotonicEnd = MonotonicNanos();
+    const auto processEnd = sceKernelGetProcessTime();
+    Require((processEnd - processStart + 1) * 1000 >= monotonicEnd - monotonicStart);
+}
+
+static void DisabledPauseKeepsRealTime() {
+    const auto nanos = MonotonicNanos();
+    const auto elapsed = ProcessElapsedNanos();
+    const auto tsc = sceKernelReadTsc();
+    KernelPauseGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Require(MonotonicNanos() > nanos);
+    Require(ProcessElapsedNanos() - elapsed >= 15 * Millisecond);
+    Require(sceKernelReadTsc() > tsc);
+    KernelResumeGuestClock_nid_no_patch();
+    Require(KernelGuestClockPausedNanos_nid_no_patch() == 0);
+    const auto start = Clock::now();
+    Require(sceKernelUsleep_nid_postfix(20000) == 0);
+    Require(RealNanos(Clock::now() - start) >= 20 * Millisecond);
+    const std::int64_t sleepNanos = 20 * Millisecond;
+    const auto libcxxStart = Clock::now();
+    _ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE_nid_postfix(&sleepNanos);
+    Require(RealNanos(Clock::now() - libcxxStart) >= 20 * Millisecond);
+}
+
+int main(int argc, char** argv) {
+    Require(argc == 2);
+    const std::string_view expected = argv[1];
+    Require(expected == "enabled" || expected == "disabled");
+    const bool pauseEnabled = KernelGuestClockPauseEnabled_nid_no_patch();
+    Require(pauseEnabled == (expected == "enabled"));
+    if (SameMonotonicTimeDomain()) MonotonicClocksAgree();
+    if (!pauseEnabled) {
+        DisabledPauseKeepsRealTime();
+        return 0;
+    }
     PausedTimeIsNotCounted();
     ProcessElapsedClockFollowsThePause();
     ClockStaysMonotonicWhileToggled();

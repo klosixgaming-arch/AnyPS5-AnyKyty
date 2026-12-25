@@ -138,6 +138,8 @@ struct GuestClockPause {
     std::atomic<std::uint64_t> pausedTicks{0};
     std::uint64_t pausedAtRaw = 0;
     std::uint64_t pausedAtRawTicks = 0;
+    std::atomic<std::uint64_t> generation{0};
+    TimedWait::Condition resumed;
 };
 
 GuestClockPause& ClockPause() {

@@ -256,8 +256,6 @@ WaiterBucket& BucketOf(std::uintptr_t address) {
 struct AddressWaiterExit {
     WaiterBucket* bucket;
     std::uintptr_t key;
-    std::list<AddressWaiter*>* queue;
-    std::list<AddressWaiter*>::iterator position;
     AddressWaiter* waiter;
     UserCondition* condition;
 };
@@ -279,9 +277,11 @@ void RemoveAddressWaiterOnThreadExit(void* raw) {
         }
         return;
     }
-    context->queue->erase(context->position);
-    if (!context->queue->empty()) return;
-    context->bucket->waiters.erase(context->key);
+    const auto entry = context->bucket->waiters.find(context->key);
+    if (entry == context->bucket->waiters.end()) return;
+    entry->second.erase(context->waiter);
+    if (!entry->second.empty()) return;
+    context->bucket->waiters.erase(entry);
     if (context->condition) std::atomic_ref<std::uint32_t>(context->condition->hasWaiters).store(0);
 }
 
@@ -310,8 +310,8 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
 
     AddressWaiter waiter;
     auto& queue = bucket.waiters[key];
-    const auto position = queue.insert(queue.end(), &waiter);
-    AddressWaiterExit exitContext{&bucket, key, &queue, position, &waiter, nullptr};
+    queue.push_back(&waiter);
+    AddressWaiterExit exitContext{&bucket, key, &waiter, nullptr};
     TimedWait::ThreadExitCleanup exitCleanup;
     exitCleanup.Register(RemoveAddressWaiterOnThreadExit, &exitContext);
     const auto isWoken = [&] { return waiter.woken; };
@@ -323,7 +323,9 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
         waiter.condition.WaitUntil(lock, *deadlineNanos, isWoken);
     }
     exitCleanup.Unregister();
-    const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+    const auto waited = traceEnabled
+        ? std::optional<std::chrono::nanoseconds>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart))
+        : std::nullopt;
 
     woken = waiter.woken;
     if (!woken) {
@@ -939,8 +941,8 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
         std::unique_lock<std::mutex> lock(bucket.mutex);
         std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(1);
         auto& queue = bucket.waiters[key];
-        const auto position = queue.insert(queue.end(), &waiter);
-        AddressWaiterExit exitContext{&bucket, key, &queue, position, &waiter, condition};
+        queue.push_back(&waiter);
+        AddressWaiterExit exitContext{&bucket, key, &waiter, condition};
         TimedWait::ThreadExitCleanup exitCleanup;
         exitCleanup.Register(RemoveAddressWaiterOnThreadExit, &exitContext);
         lock.unlock();
@@ -956,7 +958,9 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
                 waiter.condition.WaitUntil(lock, *deadline, isWoken);
             }
             exitCleanup.Unregister();
-            waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+            if (traceEnabled) {
+                waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+            }
         }
         woken = waiter.woken;
         if (!woken) {
