@@ -702,13 +702,19 @@ void OcclusionQueries::WriteForReaders() {
 	auto&      command = scheduler.Current();
 	command.EndRendering();
 	const auto native = command.Handle();
-	if (gpu_totals && end_slot > first_slot) {
-		vk::MemoryBarrier before {};
-		before.srcAccessMask = vk::AccessFlagBits::eShaderRead;
-		before.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
-		native.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-		                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
-		                       nullptr);
+	const bool copied_slots = gpu_totals && end_slot > first_slot;
+	if (copied_slots) {
+		const vk::BufferMemoryBarrier2 before_copy {
+		    .srcStageMask        = vk::PipelineStageFlagBits2::eComputeShader,
+		    .srcAccessMask       = vk::AccessFlagBits2::eNone,
+		    .dstStageMask        = vk::PipelineStageFlagBits2::eCopy,
+		    .dstAccessMask       = vk::AccessFlagBits2::eNone,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .buffer              = m_slot_results->Handle(),
+		    .offset              = 0,
+		    .size                = VK_WHOLE_SIZE};
+		native.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(before_copy));
 		const auto slot  = static_cast<uint32_t>(first_slot % PoolCapacity);
 		const auto count = static_cast<uint32_t>(end_slot - first_slot);
 		const auto head  = std::min(count, PoolCapacity - slot);
@@ -728,22 +734,44 @@ void OcclusionQueries::WriteForReaders() {
 	                        .dump_count  = gpu_totals ? static_cast<uint32_t>(dumps.size()) : 0u,
 	                        .write_count = static_cast<uint32_t>(writes.size()),
 	                        .capacity    = PoolCapacity};
-	vk::MemoryBarrier before {};
-	before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0, nullptr, 0,
-	                       nullptr);
+	const vk::MemoryBarrier2 mem_before {
+	    .srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+	    .dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader,
+	    .dstAccessMask = vk::AccessFlagBits2::eShaderWrite};
+	const std::array<vk::BufferMemoryBarrier2, 2> buf_before {{
+	    {.srcStageMask        = vk::PipelineStageFlagBits2::eComputeShader,
+	     .srcAccessMask       = vk::AccessFlagBits2::eShaderWrite,
+	     .dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader,
+	     .dstAccessMask       = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+	     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	     .buffer              = m_totals->Handle(),
+	     .offset              = 0,
+	     .size                = VK_WHOLE_SIZE},
+	    {.srcStageMask        = vk::PipelineStageFlagBits2::eCopy,
+	     .srcAccessMask       = vk::AccessFlagBits2::eTransferWrite,
+	     .dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader,
+	     .dstAccessMask       = vk::AccessFlagBits2::eShaderRead,
+	     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	     .buffer              = m_slot_results->Handle(),
+	     .offset              = 0,
+	     .size                = VK_WHOLE_SIZE},
+	}};
+	native.pipelineBarrier2(vk::DependencyInfo {}
+	                            .setMemoryBarriers(mem_before)
+	                            .setBufferMemoryBarriers({copied_slots ? 2u : 1u, buf_before.data()}));
 	native.bindPipeline(vk::PipelineBindPoint::eCompute, m_counter_pipeline);
 	native.pushConstants(m_counter_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
 	                     &push);
 	native.dispatch(1, 1, 1);
-	vk::MemoryBarrier after {};
-	after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                       vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0, nullptr, 0,
-	                       nullptr);
+	const vk::MemoryBarrier2 after {
+	    .srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader,
+	    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+	    .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+	native.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(after));
 }
 
 }

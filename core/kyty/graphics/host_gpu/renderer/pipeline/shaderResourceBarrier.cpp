@@ -80,29 +80,34 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 }
 
 void ShaderAccessBarrier(CommandRecorder vk_buffer, vk::PipelineStageFlags source_stages) {
-	const vk::MemoryBarrier barrier {
-	    .srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
-	    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
-	vk_buffer.pipelineBarrier(source_stages, vk::PipelineStageFlagBits::eAllCommands,
-	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask  = vk::PipelineStageFlags2 {static_cast<VkPipelineStageFlags>(source_stages)},
+	    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+	    .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+	vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(barrier));
 }
 
 void ShaderWriteHazardBarrier(CommandRecorder        vk_buffer,
                               vk::PipelineStageFlags destination_stages) {
-	const vk::MemoryBarrier barrier {
-	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
-	    .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite};
-	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, destination_stages,
-	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+	    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+	    .dstStageMask  = vk::PipelineStageFlags2 {static_cast<VkPipelineStageFlags>(destination_stages)},
+	    .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
+	vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(barrier));
 }
 
 void ShaderWriteBarrier(CommandRecorder vk_buffer, vk::PipelineStageFlags source_stages) {
-	const auto barrier = MakeShaderWriteDependency();
-	vk_buffer.pipelineBarrier(source_stages,
-	                          vk::PipelineStageFlagBits::eComputeShader |
-	                              vk::PipelineStageFlagBits::eAllGraphics |
-	                              vk::PipelineStageFlagBits::eTransfer,
-	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	const auto               legacy = MakeShaderWriteDependency();
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask  = vk::PipelineStageFlags2 {static_cast<VkPipelineStageFlags>(source_stages)},
+	    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+	    .dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader |
+	                     vk::PipelineStageFlagBits2::eAllGraphics |
+	                     vk::PipelineStageFlagBits2::eTransfer,
+	    .dstAccessMask = vk::AccessFlags2 {static_cast<VkAccessFlags>(legacy.dstAccessMask)}};
+	vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(barrier));
 }
 
 }

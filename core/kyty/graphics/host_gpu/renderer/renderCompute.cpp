@@ -1293,32 +1293,31 @@ struct IndirectThreadPass {
 			writes[index].pBufferInfo     = &all[index];
 		}
 		std::copy(max_groups.begin(), max_groups.end(), std::begin(push.max_groups));
-		vk::MemoryBarrier before {};
-		before.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite |
-		                       vk::AccessFlagBits::eHostWrite;
+		vk::MemoryBarrier2 before {
+		    .srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost,
+		    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
+		                     vk::AccessFlagBits2::eHostWrite,
+		    .dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader,
+		    .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
 		if (include_write_hazard) {
-			before.srcAccessMask |= vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+			before.srcAccessMask |= vk::AccessFlagBits2::eMemoryWrite;
 		}
-		before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
-		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-		                          vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0, nullptr,
-		                          0, nullptr);
+		vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(before));
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 		vk_buffer.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pipeline_layout, 0, writes);
 		vk_buffer.pushConstants(pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
 		vk_buffer.dispatch(1, 1, 1);
-		vk::MemoryBarrier after {};
-		after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-		after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
-		                      vk::AccessFlagBits::eUniformRead;
+		vk::MemoryBarrier2 after {
+		    .srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader,
+		    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+		    .dstStageMask  = vk::PipelineStageFlagBits2::eDrawIndirect |
+		                     vk::PipelineStageFlagBits2::eComputeShader,
+		    .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+		                     vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eUniformRead};
 		if (include_write_hazard) {
-			after.srcAccessMask |= vk::AccessFlagBits::eShaderRead;
-			after.dstAccessMask |= vk::AccessFlagBits::eShaderWrite;
+			after.dstAccessMask |= vk::AccessFlagBits2::eShaderWrite;
 		}
-		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-		                          vk::PipelineStageFlagBits::eDrawIndirect |
-		                              vk::PipelineStageFlagBits::eComputeShader,
-		                          {}, 1, &after, 0, nullptr, 0, nullptr);
+		vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(after));
 		if (schedule_drain) {
 			scheduler.Current().DeferHostReadBarrier(clamps->buffer.Handle(),
 			                                         vk::PipelineStageFlagBits::eComputeShader,
@@ -1644,14 +1643,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			if (has_storage_writes) {
 				ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 			}
-			vk::MemoryBarrier barrier {};
-			barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-			barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
-			vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
-			                              vk::PipelineStageFlagBits::eComputeShader |
-			                              vk::PipelineStageFlagBits::eTransfer,
-			                          vk::PipelineStageFlagBits::eDrawIndirect, {},
-			                          1, &barrier, 0, nullptr, 0, nullptr);
+			const vk::MemoryBarrier2 barrier {
+			    .srcStageMask  = vk::PipelineStageFlagBits2::eAllGraphics |
+			                     vk::PipelineStageFlagBits2::eComputeShader |
+			                     vk::PipelineStageFlagBits2::eTransfer,
+			    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+			    .dstStageMask  = vk::PipelineStageFlagBits2::eDrawIndirect,
+			    .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead};
+			vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setMemoryBarriers(barrier));
 		}
 		if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 		pipeline.last_use = PipelineCache::UseClock();
