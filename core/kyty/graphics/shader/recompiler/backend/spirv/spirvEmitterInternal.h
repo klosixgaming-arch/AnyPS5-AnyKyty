@@ -1013,6 +1013,39 @@ uint32_t EmitValueOrZeroIfCondition(EmitterState& state, uint32_t condition, Fn&
 	                                     std::forward<Fn>(fn));
 }
 
+enum class GuardStrategy { Branch, Select };
+
+struct ValueShape {
+	uint32_t type;
+	uint32_t components;
+};
+
+template <typename Fn>
+uint32_t EmitGuardedValue(EmitterState& state, GuardStrategy strategy, uint32_t condition,
+                          ValueShape shape, uint32_t default_value, Fn&& fn) {
+	if (condition == ConstantBool(state, true)) return fn();
+	if (strategy == GuardStrategy::Branch) {
+		return EmitValueOrDefaultIfCondition(state, condition, shape.type, default_value,
+		                                     std::forward<Fn>(fn));
+	}
+	if (condition == ConstantBool(state, false)) return default_value;
+	const auto value = fn();
+	if (shape.components == 1u) return Select(state, shape.type, condition, value, default_value);
+	EXIT_IF(shape.components > 4u || shape.type != TypeU32Composite(state, shape.components));
+	const auto            result = state.builder.AllocateId();
+	std::vector<uint32_t> words {spv::OpCompositeConstruct, shape.type, result};
+	for (uint32_t component = 0; component < shape.components; component++) {
+		const auto part     = state.builder.AllocateId();
+		const auto fallback = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), part, value, component);
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), fallback, default_value,
+		                          component);
+		words.push_back(Select(state, TypeU32(state), condition, part, fallback));
+	}
+	state.builder.AddFunction(words);
+	return result;
+}
+
 template <typename Then, typename Else>
 uint32_t EmitValueIfElse(EmitterState& state, uint32_t condition, uint32_t type, Then&& then_fn, Else&& else_fn) {
 	const auto then_label  = state.builder.AllocateId();
