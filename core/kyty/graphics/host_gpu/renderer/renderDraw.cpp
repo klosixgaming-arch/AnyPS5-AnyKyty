@@ -304,13 +304,13 @@ static void LogDrawInputState(const CommandBuffer& buffer, const RenderColorInfo
 	}
 }
 
-void RenderExecutor::UpdateGraphicsDynamicStateValues(const CommandBuffer& buffer, DynamicState& dynamic_state,
-                                                      bool indexed_viewports, const RenderDepthInfo& depth,
-                                                      const RenderState& rendering) {
-	KYTY_PROFILER_FUNCTION();
-
-	const auto& ctx = buffer.GetRegisters();
-	const auto&        vp  = ctx.GetScreenViewport();
+static void ApplyLiveDynamicStateValues(const CommandBuffer& buffer, DynamicState& dynamic_state,
+                                        bool indexed_viewports, vk::Format depth_format,
+                                        bool depth_bounds_test_enable, bool depth_bias_enable,
+                                        bool stencil_test_enable, const RenderState& rendering,
+                                        const RenderDepthInfo* precomputed_depth = nullptr) {
+	const auto&        ctx              = buffer.GetRegisters();
+	const auto&        vp               = ctx.GetScreenViewport();
 	const vk::Extent2D framebuffer_extent {rendering.width, rendering.height};
 	constexpr uint32_t viewport_slots = std::size(HW::ScreenViewport {}.viewports);
 	std::array<vk::Viewport, viewport_slots> viewports {};
@@ -347,6 +347,49 @@ void RenderExecutor::UpdateGraphicsDynamicStateValues(const CommandBuffer& buffe
 	dynamic_state.SetViewports(std::span {viewports}.first(viewport_count));
 	dynamic_state.SetScissors(std::span {scissors}.first(viewport_count));
 
+	const auto&      blend = ctx.GetBlendColor();
+	const std::array blend_constants {blend.red, blend.green, blend.blue, blend.alpha};
+	dynamic_state.SetBlendConstants(blend_constants);
+#if !defined(__APPLE__)
+	if (depth_bounds_test_enable) {
+		dynamic_state.SetDepthBounds(ctx.GetDepthBoundsMin(), ctx.GetDepthBoundsMax());
+	}
+#endif
+	if (depth_bias_enable) {
+		const auto& mode        = ctx.GetModeControl();
+		const auto& poly_offset = ctx.GetPolyOffset();
+		const bool  use_front   = mode.poly_offset_front_enable && !mode.cull_front;
+		const bool  use_back    = mode.poly_offset_back_enable && !mode.cull_back;
+		const float guest_constant_factor =
+		    use_front ? poly_offset.front_offset : poly_offset.back_offset;
+		const float constant_factor = ConvertPolygonOffsetConstantFactor(
+		    guest_constant_factor, poly_offset, depth_format);
+		const float slope_factor =
+		    (use_front ? poly_offset.front_scale : poly_offset.back_scale) / 16.0f;
+		dynamic_state.SetDepthBias(constant_factor, poly_offset.clamp, slope_factor);
+	}
+	if (stencil_test_enable) {
+		RenderDepthInfo live_depth {};
+		if (precomputed_depth == nullptr) {
+			ApplyDepthStencilTestState(ctx, live_depth);
+			precomputed_depth = &live_depth;
+		}
+		const auto& front = precomputed_depth->stencil_front;
+		const auto& back  = precomputed_depth->stencil_back;
+		dynamic_state.SetStencilOps({front.failOp, front.passOp, front.depthFailOp, front.compareOp},
+		                            {back.failOp, back.passOp, back.depthFailOp, back.compareOp});
+		dynamic_state.SetStencilCompareMasks(front.compareMask, back.compareMask);
+		dynamic_state.SetStencilWriteMasks(front.writeMask, back.writeMask);
+		dynamic_state.SetStencilReferences(front.reference, back.reference);
+	}
+}
+
+void RenderExecutor::UpdateGraphicsDynamicStateValues(const CommandBuffer& buffer, DynamicState& dynamic_state,
+                                                      bool indexed_viewports, const RenderDepthInfo& depth,
+                                                      const RenderState& rendering) {
+	KYTY_PROFILER_FUNCTION();
+
+	const auto& ctx = buffer.GetRegisters();
 	float line_width = ctx.GetLineWidth();
 	if (line_width != 1.0f) {
 		static bool logged = false;
@@ -359,35 +402,18 @@ void RenderExecutor::UpdateGraphicsDynamicStateValues(const CommandBuffer& buffe
 		line_width = 1.0f;
 	}
 	dynamic_state.SetLineWidth(line_width);
-	const auto&      blend = ctx.GetBlendColor();
-	const std::array blend_constants {blend.red, blend.green, blend.blue, blend.alpha};
-	dynamic_state.SetBlendConstants(blend_constants);
 	dynamic_state.SetDepthTestEnabled(depth.depth_test_enable);
 	dynamic_state.SetDepthWriteEnabled(depth.depth_write_enable);
 	dynamic_state.SetDepthCompareOp(depth.depth_compare_op);
 	dynamic_state.SetDepthClipEnabled(ctx.GetClipControl().IsZClipEnabled());
 #if !defined(__APPLE__)
 	dynamic_state.SetDepthBoundsTestEnabled(depth.depth_bounds_test_enable);
-	if (depth.depth_bounds_test_enable) {
-		dynamic_state.SetDepthBounds(ctx.GetDepthBoundsMin(), ctx.GetDepthBoundsMax());
-	}
 #endif
-
 	const auto& mode              = ctx.GetModeControl();
-	const auto& poly_offset       = ctx.GetPolyOffset();
 	const bool  use_front         = mode.poly_offset_front_enable && !mode.cull_front;
 	const bool  use_back          = mode.poly_offset_back_enable && !mode.cull_back;
 	const bool  depth_bias_enable = use_front || use_back;
 	dynamic_state.SetDepthBiasEnabled(depth_bias_enable);
-	if (depth_bias_enable) {
-		const float guest_constant_factor =
-		    use_front ? poly_offset.front_offset : poly_offset.back_offset;
-		const float constant_factor = ConvertPolygonOffsetConstantFactor(
-		    guest_constant_factor, poly_offset, depth.desc.view_info.format);
-		const float slope_factor =
-		    (use_front ? poly_offset.front_scale : poly_offset.back_scale) / 16.0f;
-		dynamic_state.SetDepthBias(constant_factor, poly_offset.clamp, slope_factor);
-	}
 
 	vk::CullModeFlags cull_mode {};
 	if (!Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
@@ -401,17 +427,11 @@ void RenderExecutor::UpdateGraphicsDynamicStateValues(const CommandBuffer& buffe
 	dynamic_state.SetCullMode(cull_mode);
 	dynamic_state.SetFrontFace(mode.face ? vk::FrontFace::eClockwise
 	                                     : vk::FrontFace::eCounterClockwise);
-
 	dynamic_state.SetStencilTestEnabled(depth.stencil_test_enable);
-	if (depth.stencil_test_enable) {
-		const auto& front = depth.stencil_front;
-		const auto& back  = depth.stencil_back;
-		dynamic_state.SetStencilOps({front.failOp, front.passOp, front.depthFailOp, front.compareOp},
-		                            {back.failOp, back.passOp, back.depthFailOp, back.compareOp});
-		dynamic_state.SetStencilCompareMasks(front.compareMask, back.compareMask);
-		dynamic_state.SetStencilWriteMasks(front.writeMask, back.writeMask);
-		dynamic_state.SetStencilReferences(front.reference, back.reference);
-	}
+
+	ApplyLiveDynamicStateValues(buffer, dynamic_state, indexed_viewports, depth.desc.view_info.format,
+	                            depth.depth_bounds_test_enable, depth_bias_enable, depth.stencil_test_enable,
+	                            rendering, &depth);
 }
 
 static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState& dynamic_state,

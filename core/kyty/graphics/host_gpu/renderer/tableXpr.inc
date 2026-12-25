@@ -1981,8 +1981,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	buffer.BeginRendering(draw_state.rendering);
 	const bool query_bias = m_context.GetOcclusionQueries().Counting();
-	if (!same_command || emit.state != &draw_state || emit.query_bias != query_bias)
-		NativeXprEmitDynamic(cache, vk_buffer, draw_state, same_command, query_bias);
+	const bool same_dynamic = same_command && emit.state == &draw_state && emit.query_bias == query_bias &&
+	                          m_context_id != 0 && emit.context_id == m_context_id;
+	if (!same_dynamic)
+		NativeXprEmitDynamic(cache, buffer, vk_buffer, draw_state, same_command, query_bias);
 	const auto& pipeline = *variant.pipeline;
 	if (!same_command || emit.pipeline != &pipeline)
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
@@ -2046,6 +2048,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	emit.state       = &draw_state;
 	emit.pipeline    = &pipeline;
 	emit.query_bias  = query_bias;
+	emit.context_id  = m_context_id;
 	draw_state.Use(m_context.FrameNumber());
 	if (indexed) {
 		emit.index_base  = index_base;

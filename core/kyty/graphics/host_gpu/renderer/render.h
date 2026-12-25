@@ -414,8 +414,8 @@ private:
 	                           const DynamicState& dynamic_state);
 	bool NativeXprEmitTargets(const NativeXprDrawState& draw_state, CommandRecorder vk_buffer);
 	bool NativeXprTargetsCurrent(const NativeXprDrawState& draw_state);
-	void NativeXprEmitDynamic(NativeXprCache& cache, CommandRecorder vk_buffer, const NativeXprDrawState& draw_state,
-	                          bool same_command, bool query_bias);
+	void NativeXprEmitDynamic(NativeXprCache& cache, const CommandBuffer& buffer, CommandRecorder vk_buffer,
+	                          const NativeXprDrawState& draw_state, bool same_command, bool query_bias);
 
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
