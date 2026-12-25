@@ -357,6 +357,9 @@ void CommandScheduler::PopPendingOperations(bool wait_priority) {
 	} else if (!wait_priority && m_oldest_priority_tick.load(std::memory_order_acquire) <= front) {
 		return;
 	} else if (!m_master.IsFree(front)) {
+		if (front >= CurrentTick()) {
+			return;
+		}
 		constexpr uint32_t RefreshInterval = 8;
 		if (const auto skips = m_pending_skips.load(std::memory_order_relaxed) + 1;
 		    skips < RefreshInterval) {
@@ -382,7 +385,7 @@ void CommandScheduler::PopPendingOperations(bool wait_priority) {
 				return;
 			}
 			if (!m_master.IsFree(tick)) {
-				if (refreshed) {
+				if (refreshed || tick >= CurrentTick()) {
 					return;
 				}
 				m_master.Refresh();
@@ -1342,6 +1345,9 @@ void CommandScheduler::RunPendingOperation(PendingOperation&& operation) {
 bool CommandScheduler::IsFree(uint64_t tick) {
 	if (m_master.IsFree(tick)) {
 		return true;
+	}
+	if (tick >= CurrentTick()) {
+		return false;
 	}
 	m_master.Refresh();
 	return m_master.IsFree(tick);
