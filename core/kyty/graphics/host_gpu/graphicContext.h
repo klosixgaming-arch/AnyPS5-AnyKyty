@@ -321,8 +321,9 @@ struct VulkanImage {
 	std::vector<VulkanImageState> subresource_states;
 	MemoryTelemetry::Allocation   charge;
 	VmaAllocation                allocation = nullptr;
-	bool            recyclable        = false;
-	bool            spilled           = false;
+	bool            recyclable         = false;
+	bool            spilled_recyclable = false;
+	bool            spilled            = false;
 	ImageAllocation allocation_policy = ImageAllocation::PreferDevice;
 	bool            small_pool        = false;
 	bool            heap_pool         = false;
