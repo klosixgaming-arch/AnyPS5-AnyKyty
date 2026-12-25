@@ -1,9 +1,12 @@
+#include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/thinExecute.h"
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <new>
 #include <random>
 #include <string>
 #include <type_traits>
@@ -826,6 +829,47 @@ void BoundDraw() {
 	      "resolved draw key tracks indirect draw and offsets");
 }
 
+void DrawUserConfigKeyPadding() {
+	alignas(HW::UserConfig) unsigned char raw_a[sizeof(HW::UserConfig)];
+	alignas(HW::UserConfig) unsigned char raw_b[sizeof(HW::UserConfig)];
+	std::memset(raw_a, 0xaa, sizeof(raw_a));
+	std::memset(raw_b, 0x55, sizeof(raw_b));
+	auto* a = new (raw_a) HW::UserConfig();
+	auto* b = new (raw_b) HW::UserConfig();
+	a->SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+	b->SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+	a->SetPrimitiveResetControl(1u);
+	b->SetPrimitiveResetControl(1u);
+	a->SetGeControl({.primitive_group_size = 128u, .vertex_group_size = 256u});
+	b->SetGeControl({.primitive_group_size = 128u, .vertex_group_size = 256u});
+	a->SetGeUserVgprEn({.vgpr1 = true, .vgpr2 = false, .vgpr3 = true});
+	b->SetGeUserVgprEn({.vgpr1 = true, .vgpr2 = false, .vgpr3 = true});
+	a->SetIndexOffset(0u);
+	b->SetIndexOffset(0xfffffffdu);
+	a->SetObjectId(1u);
+	b->SetObjectId(99u);
+	const uint64_t key_a = DrawUserConfigKey(*a);
+	const uint64_t key_b = DrawUserConfigKey(*b);
+	Check(key_a == key_b, "DrawUserConfigKey ignores padding bytes, index offset, and object id");
+
+	b->SetPrimitiveType(Prospero::PrimitiveType::kLineList);
+	Check(DrawUserConfigKey(*b) != key_a, "DrawUserConfigKey tracks primitive type");
+	b->SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+
+	b->SetPrimitiveResetControl(2u);
+	Check(DrawUserConfigKey(*b) != key_a, "DrawUserConfigKey tracks primitive reset control");
+	b->SetPrimitiveResetControl(1u);
+
+	b->SetGeControl({.primitive_group_size = 64u, .vertex_group_size = 256u});
+	Check(DrawUserConfigKey(*b) != key_a, "DrawUserConfigKey tracks ge control");
+	b->SetGeControl({.primitive_group_size = 128u, .vertex_group_size = 256u});
+
+	b->SetGeUserVgprEn({.vgpr1 = true, .vgpr2 = true, .vgpr3 = true});
+	Check(DrawUserConfigKey(*b) != key_a, "DrawUserConfigKey tracks ge user vgpr enable");
+	a->~UserConfig();
+	b->~UserConfig();
+}
+
 }
 
 int main() {
@@ -837,6 +881,7 @@ int main() {
 	Counting();
 	BoundDispatch();
 	BoundDraw();
+	DrawUserConfigKeyPadding();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u of %u checks FAILED\n", Name, g_failures, g_checks);
 		return 1;
