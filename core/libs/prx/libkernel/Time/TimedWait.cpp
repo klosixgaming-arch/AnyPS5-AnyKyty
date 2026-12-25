@@ -67,7 +67,7 @@ struct ThreadWaitState {
 };
 
 struct DeferredDrain {
-    void (*run)(void*);
+    bool (*run)(void*);
     void* argument;
     std::atomic<int>* queued;
 };
@@ -225,6 +225,42 @@ void SleepNanosCoarse(std::uint64_t nanos) {
 
 }  // namespace
 
+namespace {
+
+thread_local ThreadExitCleanupNode* threadExitCleanupHead = nullptr;
+
+}  // namespace
+
+void RegisterThreadExitCleanup(ThreadExitCleanupNode* node, void (*run)(void*), void* argument) {
+    node->run = run;
+    node->argument = argument;
+    node->next = threadExitCleanupHead;
+    threadExitCleanupHead = node;
+}
+
+void UnregisterThreadExitCleanup(ThreadExitCleanupNode* node) {
+    ThreadExitCleanupNode** link = &threadExitCleanupHead;
+    while (*link) {
+        if (*link == node) {
+            *link = node->next;
+            node->next = nullptr;
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+void RunThreadExitCleanup() {
+    ThreadExitCleanupNode* node = threadExitCleanupHead;
+    threadExitCleanupHead = nullptr;
+    while (node) {
+        auto* const next = node->next;
+        node->next = nullptr;
+        node->run(node->argument);
+        node = next;
+    }
+}
+
 #ifdef _WIN32
 
 struct Waiter {
@@ -261,7 +297,7 @@ void SetDeliveryDrainPostHook(void (*hook)()) {
     DrainPostHook().store(hook, std::memory_order_release);
 }
 
-void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, std::atomic<int>* targetQueued, void (*run)(void*), void* argument) {
+void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, std::atomic<int>* targetQueued, bool (*run)(void*), void* argument) {
     if (const auto hook = DrainPostHook().load(std::memory_order_acquire)) hook();
     bool queued = false;
     {
@@ -275,7 +311,7 @@ void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* target
     if (!queued) run(argument);
 }
 
-void ReapDeliveryDrain() {
+bool ReapDeliveryDrain() {
     std::vector<DeferredDrain> deferred;
     {
         const std::lock_guard lock(drainBoxesLock);
@@ -286,7 +322,10 @@ void ReapDeliveryDrain() {
         }
         for (const auto& entry : deferred) entry.queued->fetch_sub(1, std::memory_order_relaxed);
     }
-    for (const auto& entry : deferred) entry.run(entry.argument);
+    bool delivered = false;
+    for (const auto& entry : deferred)
+        if (entry.run(entry.argument)) delivered = true;
+    return delivered;
 }
 
 std::size_t DeliveryDrainPending() {
@@ -695,10 +734,17 @@ SingleWaiterCondition::~SingleWaiterCondition() {
 }
 
 void SingleWaiterCondition::NotifyOne() {
+    const int savedErrno = errno;
     dispatch_semaphore_signal(semaphore);
+    errno = savedErrno;
 }
 
 bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
+    const int savedErrno = errno;
+    struct RestoreErrno {
+        int saved;
+        ~RestoreErrno() { errno = saved; }
+    } restore{savedErrno};
     DeliveryAllowance allowance;
     if (deadlineNanos == nullptr) return dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER) == 0;
     for (;;) {
@@ -718,10 +764,17 @@ SingleWaiterCondition::~SingleWaiterCondition() {
 }
 
 void SingleWaiterCondition::NotifyOne() {
+    const int savedErrno = errno;
     sem_post(&semaphore);
+    errno = savedErrno;
 }
 
 bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
+    const int savedErrno = errno;
+    struct RestoreErrno {
+        int saved;
+        ~RestoreErrno() { errno = saved; }
+    } restore{savedErrno};
     DeliveryAllowance allowance;
     for (;;) {
         timespec deadline{};

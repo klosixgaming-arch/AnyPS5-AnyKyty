@@ -3,6 +3,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestTime.hpp"
+#include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <atomic>

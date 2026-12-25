@@ -253,6 +253,38 @@ WaiterBucket& BucketOf(std::uintptr_t address) {
     return g_buckets[hashed >> 58];
 }
 
+struct AddressWaiterExit {
+    WaiterBucket* bucket;
+    std::uintptr_t key;
+    AddressWaiter* waiter;
+    UserCondition* condition;
+};
+
+void RemoveAddressWaiterOnThreadExit(void* raw) {
+    auto* context = static_cast<AddressWaiterExit*>(raw);
+    std::lock_guard<std::mutex> lock(context->bucket->mutex);
+    if (context->waiter->woken) {
+        const auto entry = context->bucket->waiters.find(context->key);
+        if (entry == context->bucket->waiters.end() || entry->second.empty()) return;
+        auto& queue = entry->second;
+        AddressWaiter* next = queue.front();
+        queue.pop_front();
+        next->woken = true;
+        next->condition.NotifyOne();
+        if (queue.empty()) {
+            context->bucket->waiters.erase(entry);
+            if (context->condition) std::atomic_ref<std::uint32_t>(context->condition->hasWaiters).store(0);
+        }
+        return;
+    }
+    const auto entry = context->bucket->waiters.find(context->key);
+    if (entry == context->bucket->waiters.end()) return;
+    entry->second.erase(context->waiter);
+    if (!entry->second.empty()) return;
+    context->bucket->waiters.erase(entry);
+    if (context->condition) std::atomic_ref<std::uint32_t>(context->condition->hasWaiters).store(0);
+}
+
 template <class TValue>
 bool IsAlignedAddress(std::uintptr_t address) {
     return address != 0 && address % alignof(TValue) == 0;
@@ -279,6 +311,9 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     AddressWaiter waiter;
     auto& queue = bucket.waiters[key];
     queue.push_back(&waiter);
+    AddressWaiterExit exitContext{&bucket, key, &waiter, nullptr};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(RemoveAddressWaiterOnThreadExit, &exitContext);
     const auto isWoken = [&] { return waiter.woken; };
     const bool traceEnabled = KernelTraceWaitEnabled();
     const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -287,6 +322,7 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     } else {
         waiter.condition.WaitUntil(lock, *deadlineNanos, isWoken);
     }
+    exitCleanup.Unregister();
     const auto waited = traceEnabled
         ? std::optional<std::chrono::nanoseconds>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart))
         : std::nullopt;
@@ -906,6 +942,9 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
         std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(1);
         auto& queue = bucket.waiters[key];
         queue.push_back(&waiter);
+        AddressWaiterExit exitContext{&bucket, key, &waiter, condition};
+        TimedWait::ThreadExitCleanup exitCleanup;
+        exitCleanup.Register(RemoveAddressWaiterOnThreadExit, &exitContext);
         lock.unlock();
         error = MutexUnlock(mutex);
         lock.lock();
@@ -918,6 +957,7 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
             } else {
                 waiter.condition.WaitUntil(lock, *deadline, isWoken);
             }
+            exitCleanup.Unregister();
             if (traceEnabled) {
                 waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
             }
