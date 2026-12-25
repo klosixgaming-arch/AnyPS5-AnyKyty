@@ -56,7 +56,7 @@ bool Read(const char* path, std::vector<uint32_t>& code) {
 
 uint64_t HashOf(const char* path) {
 	std::string name = path;
-	if (const auto slash = name.find_last_of('/'); slash != std::string::npos) name = name.substr(slash + 1);
+	if (const auto slash = name.find_last_of("/\\"); slash != std::string::npos) name = name.substr(slash + 1);
 	return std::strtoull(name.c_str(), nullptr, 16);
 }
 

@@ -731,7 +731,7 @@ int APS5_VABI sceHttp2CookieFlush(int id) {
 }
 
 int APS5_VABI sceHttp2CreateCookieBox(std::size_t poolSize) {
-    if (poolSize < 0x10000) return static_cast<int>(0x817b121du);
+    if (poolSize < 0x10000 || poolSize > std::numeric_limits<std::size_t>::max() - 0x3fff) return static_cast<int>(0x817b121du);
     const auto mappedSize = (poolSize + 0x3fff) & ~std::size_t{0x3fff};
     void* address = nullptr;
     if (const int result = sceKernelMapNamedFlexibleMemory(&address, mappedSize, 3, 0, "SceHttp2CookieBox"); result != 0) return result;

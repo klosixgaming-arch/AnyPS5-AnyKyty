@@ -1292,11 +1292,12 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }
-        frameBytes.resize(frame.bytes);
-        if (!input.TryCopy(consumed, frameBytes.data(), frameBytes.size())) {
+        frameBytes.resize(frame.bytes + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!input.TryCopy(consumed, frameBytes.data(), frame.bytes)) {
             if (!progressed) throw std::runtime_error("AJM job input is unreadable");
             break;
         }
+        std::fill_n(frameBytes.data() + frame.bytes, AV_INPUT_BUFFER_PADDING_SIZE, std::uint8_t{0});
         packet->data = frameBytes.data();
         packet->size = static_cast<int>(frame.bytes);
         if (avcodec_send_packet(instance.mp3, packet.get()) < 0) {

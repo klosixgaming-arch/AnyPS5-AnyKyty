@@ -648,7 +648,10 @@ int APS5_VABI sceAudio3dObjectReserve(uint32_t port_id, uint32_t* object_id) {
         g_port.objects.emplace(g_port.next_object_id, Audio3dObject{});
         outId = g_port.next_object_id;
         const bool copied = GuestCopyOut_nid_no_patch(object_id, &outId, sizeof(outId));
-        if (!copied) return AUDIO3D_ERROR_INVALID_PARAMETER;
+        if (!copied) {
+            g_port.objects.erase(outId);
+            return AUDIO3D_ERROR_INVALID_PARAMETER;
+        }
         return 0;
     }();
     Report(port_id, result == 0 ? outId : AUDIO3D_OBJECT_INVALID, result, __func__, "H&O", port_id, object_id);

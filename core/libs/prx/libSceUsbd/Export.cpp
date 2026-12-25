@@ -785,7 +785,9 @@ std::int32_t APS5_VABI sceUsbdClaimInterface(void* deviceHandle, std::int32_t in
     if (result == 0) {
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        if (auto* entry = FindHandle(state.handles, handle)) entry->claimed |= 1u << interfaceNumber;
+        if (auto* entry = FindHandle(state.handles, handle);
+            entry != nullptr && interfaceNumber >= 0 && interfaceNumber < 32)
+            entry->claimed |= 1u << interfaceNumber;
     }
     return ToGuestError(result);
 }
@@ -928,7 +930,9 @@ std::int32_t APS5_VABI sceUsbdReleaseInterface(void* deviceHandle, std::int32_t 
     if (result == 0) {
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        if (auto* entry = FindHandle(state.handles, handle)) entry->claimed &= ~(1u << interfaceNumber);
+        if (auto* entry = FindHandle(state.handles, handle);
+            entry != nullptr && interfaceNumber >= 0 && interfaceNumber < 32)
+            entry->claimed &= ~(1u << interfaceNumber);
     }
     return ToGuestError(result);
 }

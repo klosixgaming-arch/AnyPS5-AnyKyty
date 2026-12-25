@@ -784,8 +784,10 @@ int main(int argc, char** argv) {
 				};
 				std::printf("  state v=%016llx%s p=%016llx%s: startup pipelines with this vertex stage %u, this pixel "
 				            "stage %u, both %u; first pair differs by%s; pr %d fs %d\n",
-				            hash(pipeline.stages[0]), all.modules[pipeline.stages[0]].generic_graphics ? "(gg)" : "",
-				            hash(pipeline.stages[3]), all.modules[pipeline.stages[3]].generic_graphics ? "(gg)" : "",
+				            hash(pipeline.stages[0]),
+				            pipeline.stages[0] != ManifestNoStage && all.modules[pipeline.stages[0]].generic_graphics ? "(gg)" : "",
+				            hash(pipeline.stages[3]),
+				            pipeline.stages[3] != ManifestNoStage && all.modules[pipeline.stages[3]].generic_graphics ? "(gg)" : "",
 				            same_vertex, same_pixel, same_pair, differs.empty() ? " -" : differs.c_str(), pr, fs);
 			}
 		}
