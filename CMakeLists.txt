@@ -844,6 +844,9 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_skips.py SkipCliOutputTests)
         set_tests_properties(check_skips check_skips_privilege check_skips_ctest_policy
             check_skips_device_policy check_skips_cli_output PROPERTIES TIMEOUT 20)
+        add_test(NAME tools_decoder_reference COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_decoder_reference.py)
+        set_tests_properties(tools_decoder_reference PROPERTIES TIMEOUT 20)
         add_test(NAME relinker_seed_manifest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_seed_manifest.py)
         set_tests_properties(relinker_seed_manifest PROPERTIES TIMEOUT 20)
@@ -1023,6 +1026,10 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_errors.py)
         add_test(NAME pr_overlap_branch_scan COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchScanTests)
+        add_test(NAME pr_overlap_branch_scan_probes COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchProbeTests)
+        add_test(NAME pr_overlap_branch_scan_cache COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchCacheTests)
         add_test(NAME pr_overlap_branch_scan_paths COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchPathTests)
         add_test(NAME pr_overlap_branch_scan_selection COMMAND ${Python3_EXECUTABLE}
@@ -1473,6 +1480,13 @@ if(NOT ANYPS5_USE_SYSTEM_DEPS)
             message(FATAL_ERROR "SDL has no XRandR support, so X11 display refresh rates cannot be queried. "
                 "Install libxrandr-dev (Debian, Ubuntu) or libXrandr-devel (Fedora, openSUSE), "
                 "enable SDL_X11_XRANDR, then rerun configuration.")
+        endif()
+        get_directory_property(ANYPS5_SDL_LIBUDEV DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_LIBUDEV_H)
+        if(NOT ANYPS5_SDL_LIBUDEV)
+            unset(HAVE_LIBUDEV_HEADER CACHE)
+            message(FATAL_ERROR "SDL found no libudev development files, so it cannot open controllers through hidraw "
+                "and a DualSense or DualShock 4 gets no touchpad, light bar or trigger effects. "
+                "Install libudev-dev (Debian, Ubuntu) or systemd-devel (Fedora, openSUSE), then rerun configuration.")
         endif()
         get_directory_property(ANYPS5_SDL_PIPEWIRE DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_PIPEWIRE)
         get_directory_property(ANYPS5_SDL_PULSEAUDIO DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_PULSEAUDIO)
