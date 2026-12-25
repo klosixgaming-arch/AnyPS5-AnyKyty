@@ -113,6 +113,12 @@ static std::uint32_t PendingMs(const AudioOut2Context& context) {
     return static_cast<std::uint32_t>(static_cast<std::uint64_t>(UnplayedGrains(context)) * context.grain * 1000 / AUDIO_OUT2_SAMPLE_RATE);
 }
 
+static std::uint32_t MaxQueuedMs(const AudioOut2Context& context) {
+    const auto capacityGrains = static_cast<std::uint64_t>(CushionGrains(context) + context.queueDepth);
+    const auto capacityMs = (capacityGrains * context.grain * 1000 + AUDIO_OUT2_SAMPLE_RATE - 1) / AUDIO_OUT2_SAMPLE_RATE;
+    return std::max<std::uint32_t>(MAX_QUEUED_MS, static_cast<std::uint32_t>(capacityMs));
+}
+
 // Retires the modelled grains whose playback finished by now. The caller holds the context lock.
 static void Drain(AudioOut2Context& context, Clock::time_point now) {
     const auto duration = GrainDuration(context);
@@ -319,7 +325,7 @@ static void QueuePendingGrain(AudioOut2Context& context) {
     Render(context, context.pendingGrains.front());
     context.pendingGrains.pop_front();
     context.pendingSince.pop_front();
-    if (PendingMs(context) > MAX_QUEUED_MS) ++context.dropped;
+    if (PendingMs(context) > MaxQueuedMs(context)) ++context.dropped;
     else context.output.insert(context.output.end(), context.mix.begin(), context.mix.end());
 }
 
@@ -544,7 +550,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
         Render(*context, grain);
     } else if (context->advancedMode) {
         Render(*context, grain);
-        if (PendingMs(*context) > MAX_QUEUED_MS) context->dropped++;
+        if (PendingMs(*context) > MaxQueuedMs(*context)) context->dropped++;
         else context->output.insert(context->output.end(), context->mix.begin(), context->mix.end());
     } else {
         context->pendingGrains.push_back(std::move(grain));
