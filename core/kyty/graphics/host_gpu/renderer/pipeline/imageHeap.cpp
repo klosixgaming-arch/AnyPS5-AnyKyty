@@ -256,16 +256,33 @@ bool SlotCheckRequested() {
 	return value != nullptr && value[0] == '1';
 }
 
-template <typename Native>
-void GlobalBarrier(const Native& native, vk::PipelineStageFlags source, vk::AccessFlags source_access,
-                   vk::PipelineStageFlags destination, vk::AccessFlags destination_access) {
-	vk::MemoryBarrier barrier {};
-	barrier.srcAccessMask = source_access;
-	barrier.dstAccessMask = destination_access;
-	native.pipelineBarrier(source, destination, {}, 1, &barrier, 0, nullptr, 0, nullptr);
+vk::BufferMemoryBarrier2 MakeBufferBarrier(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
+                                           vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                                           vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
+	vk::BufferMemoryBarrier2 barrier {};
+	barrier.srcStageMask        = src_stage;
+	barrier.srcAccessMask       = src_access;
+	barrier.dstStageMask        = dst_stage;
+	barrier.dstAccessMask       = dst_access;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.buffer              = buffer;
+	barrier.offset              = offset;
+	barrier.size                = size;
+	return barrier;
 }
 
-constexpr auto AnyAccess = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+template <typename Native>
+void EmitBufferBarriers(const Native& native, std::span<const vk::BufferMemoryBarrier2> barriers,
+                        const vk::MemoryBarrier2* memory = nullptr) {
+	vk::DependencyInfo dependency {};
+	if (memory != nullptr) {
+		dependency.memoryBarrierCount = 1u;
+		dependency.pMemoryBarriers    = memory;
+	}
+	dependency.setBufferMemoryBarriers(barriers);
+	native.pipelineBarrier2(dependency);
+}
 
 bool RangeOverlapsAny(const GuestRange& range, std::span<const GuestRange> changes) {
 	if (range.size == 0 || changes.empty()) return false;
@@ -1468,11 +1485,25 @@ void ImageHeap::UploadLists(CommandBuffer& buffer) {
 	if (m_list_copies.empty()) return;
 	buffer.EndRendering();
 	const auto native = buffer.Handle();
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess, vk::PipelineStageFlagBits::eTransfer,
-	              vk::AccessFlagBits::eTransferWrite);
+	m_buffer_barriers.clear();
+	m_buffer_barriers.reserve(m_list_copies.size());
+	for (const auto& upload: m_list_copies) {
+		m_buffer_barriers.push_back(MakeBufferBarrier(
+		    upload.destination, upload.copy.dstOffset, upload.copy.size,
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader |
+		        vk::PipelineStageFlagBits2::eCopy,
+		    vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eCopy,
+		    vk::AccessFlagBits2::eTransferWrite));
+	}
+	EmitBufferBarriers(native, m_buffer_barriers);
 	for (const auto& upload: m_list_copies) native.copyBuffer(upload.source, upload.destination, 1, &upload.copy);
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
-	              vk::PipelineStageFlagBits::eAllCommands, AnyAccess);
+	for (auto& barrier: m_buffer_barriers) {
+		barrier.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
+		barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+		barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+		barrier.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+	}
+	EmitBufferBarriers(native, m_buffer_barriers);
 }
 
 void ImageHeap::Release(uint32_t entry) {
@@ -2325,11 +2356,16 @@ void ImageHeap::RecordFills(CommandBuffer& buffer) {
 	m_jobs.clear();
 	m_groups.clear();
 	m_cleared.clear();
+	m_dispatch_buffers.clear();
 	for (auto* view: m_active) {
 		if (view->overflowed) continue;
 		UpdateProbes(view->memory);
 		if (!view->full && view->pending.empty()) continue;
 		AppendJobs(*view);
+		const auto handle = view->buffer->Handle();
+		if (std::ranges::find(m_dispatch_buffers, handle) == m_dispatch_buffers.end()) {
+			m_dispatch_buffers.push_back(handle);
+		}
 		if (view->clear) {
 			m_cleared.push_back(view);
 			view->clear = false;
@@ -2412,11 +2448,18 @@ void ImageHeap::FlushDirectory(CommandBuffer& buffer) {
 		}
 	});
 	const auto native = buffer.Handle();
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess, vk::PipelineStageFlagBits::eTransfer,
-	              vk::AccessFlagBits::eTransferWrite);
+	const std::array<vk::BufferMemoryBarrier2, 1> before {MakeBufferBarrier(
+	    m_buckets->Handle(), 0, VK_WHOLE_SIZE,
+	    vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eCopy,
+	    vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eCopy,
+	    vk::AccessFlagBits2::eTransferWrite)};
+	EmitBufferBarriers(native, before);
 	native.copyBuffer(upload.first->Handle(), m_buckets->Handle(), static_cast<uint32_t>(copies.size()), copies.data());
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
-	              vk::PipelineStageFlagBits::eAllCommands, AnyAccess);
+	const std::array<vk::BufferMemoryBarrier2, 1> after {MakeBufferBarrier(
+	    m_buckets->Handle(), 0, VK_WHOLE_SIZE, vk::PipelineStageFlagBits2::eCopy,
+	    vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eComputeShader,
+	    vk::AccessFlagBits2::eShaderRead)};
+	EmitBufferBarriers(native, after);
 }
 
 ImageHeap::Ring& ImageHeap::CurrentRing() {
@@ -2456,9 +2499,36 @@ void ImageHeap::Dispatch(CommandBuffer& buffer) {
 	                  .ring_capacity = Slots::RingCapacity,
 	                  .bucket_mask   = m_directory.BucketMaskValue()};
 	const auto native = buffer.Handle();
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess,
-	              vk::PipelineStageFlagBits::eComputeShader,
-	              vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
+	vk::MemoryBarrier2 table_before {};
+	table_before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	table_before.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	table_before.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	table_before.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+	m_buffer_barriers.clear();
+	m_buffer_barriers.reserve(m_dispatch_buffers.size() + 2u);
+	m_buffer_barriers.push_back(MakeBufferBarrier(
+	    m_used->Handle(), 0, VK_WHOLE_SIZE,
+	    vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eCopy |
+	        vk::PipelineStageFlagBits2::eClear,
+	    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+	    vk::PipelineStageFlagBits2::eComputeShader,
+	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite));
+	m_buffer_barriers.push_back(MakeBufferBarrier(
+	    feedback->Handle(), 0, VK_WHOLE_SIZE,
+	    vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eClear |
+	        vk::PipelineStageFlagBits2::eHost,
+	    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+	    vk::PipelineStageFlagBits2::eComputeShader,
+	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite));
+	for (const auto target: m_dispatch_buffers) {
+		m_buffer_barriers.push_back(MakeBufferBarrier(
+		    target, 0, VK_WHOLE_SIZE,
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader |
+		        vk::PipelineStageFlagBits2::eCopy | vk::PipelineStageFlagBits2::eClear,
+		    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+		    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite));
+	}
+	EmitBufferBarriers(native, m_buffer_barriers, &table_before);
 	native.bindPipeline(vk::PipelineBindPoint::eCompute, m_fill_pipeline);
 	const auto total = static_cast<uint32_t>(m_groups.size());
 	for (uint32_t first = 0; first < total; first += Slots::MaxGroups) {
@@ -2466,21 +2536,53 @@ void ImageHeap::Dispatch(CommandBuffer& buffer) {
 		native.pushConstants(m_fill_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
 		native.dispatch(std::min(Slots::MaxGroups, total - first), 1, 1);
 	}
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderWrite,
-	              vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	              AnyAccess | vk::AccessFlagBits::eHostRead);
+	m_buffer_barriers.clear();
+	m_buffer_barriers.push_back(MakeBufferBarrier(
+	    feedback->Handle(), 0, VK_WHOLE_SIZE, vk::PipelineStageFlagBits2::eComputeShader,
+	    vk::AccessFlagBits2::eShaderWrite,
+	    vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eComputeShader,
+	    vk::AccessFlagBits2::eHostRead | vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite));
+	m_buffer_barriers.push_back(MakeBufferBarrier(
+	    m_used->Handle(), 0, VK_WHOLE_SIZE, vk::PipelineStageFlagBits2::eComputeShader,
+	    vk::AccessFlagBits2::eShaderWrite,
+	    vk::PipelineStageFlagBits2::eCopy | vk::PipelineStageFlagBits2::eComputeShader,
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite));
+	for (const auto target: m_dispatch_buffers) {
+		m_buffer_barriers.push_back(MakeBufferBarrier(
+		    target, 0, VK_WHOLE_SIZE, vk::PipelineStageFlagBits2::eComputeShader,
+		    vk::AccessFlagBits2::eShaderWrite,
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader |
+		        vk::PipelineStageFlagBits2::eCopy,
+		    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead));
+	}
+	EmitBufferBarriers(native, m_buffer_barriers);
 }
 
 void ImageHeap::Snapshot(CommandBuffer& buffer, std::unique_ptr<Buffer>& target) {
 	if (target == nullptr) target = HostBuffer(m_context, m_stamp_bytes);
 	const auto native = buffer.Handle();
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess, vk::PipelineStageFlagBits::eTransfer,
-	              vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+	const std::array<vk::BufferMemoryBarrier2, 2> before {
+	    MakeBufferBarrier(m_used->Handle(), 0, m_stamp_bytes,
+	                      vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eClear,
+	                      vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+	                      vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead),
+	    MakeBufferBarrier(target->Handle(), 0, m_stamp_bytes,
+	                      vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eCopy,
+	                      vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eCopy,
+	                      vk::AccessFlagBits2::eTransferWrite),
+	};
+	EmitBufferBarriers(native, before);
 	const vk::BufferCopy copy {0, 0, m_stamp_bytes};
 	native.copyBuffer(m_used->Handle(), target->Handle(), 1, &copy);
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
-	              vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	              AnyAccess | vk::AccessFlagBits::eHostRead);
+	const std::array<vk::BufferMemoryBarrier2, 2> after {
+	    MakeBufferBarrier(m_used->Handle(), 0, m_stamp_bytes, vk::PipelineStageFlagBits2::eCopy,
+	                      vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eComputeShader,
+	                      vk::AccessFlagBits2::eShaderWrite),
+	    MakeBufferBarrier(target->Handle(), 0, m_stamp_bytes, vk::PipelineStageFlagBits2::eCopy,
+	                      vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eHost,
+	                      vk::AccessFlagBits2::eHostRead),
+	};
+	EmitBufferBarriers(native, after);
 	m_sweep_tick = m_context.GetCommandScheduler().CurrentTick();
 }
 
@@ -2676,13 +2778,29 @@ void ImageHeap::RecordChecks(CommandBuffer& buffer) {
 		const auto bytes = (memory.size / 4u + 1u) * sizeof(uint32_t);
 		check.buffer     = HostBuffer(m_context, bytes);
 		const auto native = buffer.Handle();
-		GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess, vk::PipelineStageFlagBits::eTransfer,
-		              vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+		const std::array<vk::BufferMemoryBarrier2, 2> before {
+		    MakeBufferBarrier(view->buffer->Handle(), 0, bytes,
+		                      vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eClear,
+		                      vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+		                      vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead),
+		    MakeBufferBarrier(check.buffer->Handle(), 0, bytes,
+		                      vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eCopy,
+		                      vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eCopy,
+		                      vk::AccessFlagBits2::eTransferWrite),
+		};
+		EmitBufferBarriers(native, before);
 		const vk::BufferCopy copy {0, 0, bytes};
 		native.copyBuffer(view->buffer->Handle(), check.buffer->Handle(), 1, &copy);
-		GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
-		              vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-		              AnyAccess | vk::AccessFlagBits::eHostRead);
+		const std::array<vk::BufferMemoryBarrier2, 2> after {
+		    MakeBufferBarrier(view->buffer->Handle(), 0, bytes, vk::PipelineStageFlagBits2::eCopy,
+		                      vk::AccessFlagBits2::eNone,
+		                      vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eClear,
+		                      vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite),
+		    MakeBufferBarrier(check.buffer->Handle(), 0, bytes, vk::PipelineStageFlagBits2::eCopy,
+		                      vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eHost,
+		                      vk::AccessFlagBits2::eHostRead),
+		};
+		EmitBufferBarriers(native, after);
 		check.tick = m_context.GetCommandScheduler().CurrentTick();
 		m_checks.push_back(std::move(check));
 	}
@@ -4792,16 +4910,37 @@ void ImageHeap::RecordReads(uint32_t stamp) {
 		m_free_readbacks.pop_back();
 	}
 	const auto native = buffer.Handle();
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess, vk::PipelineStageFlagBits::eTransfer,
-	              vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+	const std::array<vk::BufferMemoryBarrier2, 2> before {
+	    MakeBufferBarrier(m_reads->Handle(), 0, m_reads_bytes,
+	                      vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader |
+	                          vk::PipelineStageFlagBits2::eClear,
+	                      vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+	                      vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead),
+	    MakeBufferBarrier(target->Handle(), 0, m_reads_bytes,
+	                      vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eCopy,
+	                      vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eCopy,
+	                      vk::AccessFlagBits2::eTransferWrite),
+	};
+	EmitBufferBarriers(native, before);
 	const vk::BufferCopy copy {0, 0, m_reads_bytes};
 	native.copyBuffer(m_reads->Handle(), target->Handle(), 1, &copy);
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferRead,
-	              vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite);
+	const std::array<vk::BufferMemoryBarrier2, 1> between {
+	    MakeBufferBarrier(m_reads->Handle(), 0, m_reads_bytes, vk::PipelineStageFlagBits2::eCopy,
+	                      vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eClear,
+	                      vk::AccessFlagBits2::eTransferWrite),
+	};
+	EmitBufferBarriers(native, between);
 	native.fillBuffer(m_reads->Handle(), 0, m_reads_bytes, 0u);
-	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
-	              vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	              AnyAccess | vk::AccessFlagBits::eHostRead);
+	const std::array<vk::BufferMemoryBarrier2, 2> after {
+	    MakeBufferBarrier(m_reads->Handle(), 0, m_reads_bytes, vk::PipelineStageFlagBits2::eClear,
+	                      vk::AccessFlagBits2::eTransferWrite,
+	                      vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
+	                      vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite),
+	    MakeBufferBarrier(target->Handle(), 0, m_reads_bytes, vk::PipelineStageFlagBits2::eCopy,
+	                      vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eHost,
+	                      vk::AccessFlagBits2::eHostRead),
+	};
+	EmitBufferBarriers(native, after);
 	m_readbacks.push_back({.buffer = std::move(target), .tick = scheduler.CurrentTick(), .stamp = stamp});
 }
 
