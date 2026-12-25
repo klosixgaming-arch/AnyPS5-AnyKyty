@@ -104,6 +104,31 @@ void ValidateOptionalRange(GuestRange range, const char* name) {
 	}
 }
 
+bool IsReadOnlyLayout(vk::ImageLayout layout) {
+	switch (layout) {
+		case vk::ImageLayout::eDepthStencilReadOnlyOptimal:
+		case vk::ImageLayout::eShaderReadOnlyOptimal:
+		case vk::ImageLayout::eDepthReadOnlyOptimal:
+		case vk::ImageLayout::eStencilReadOnlyOptimal:
+		case vk::ImageLayout::eReadOnlyOptimal: return true;
+		default: return false;
+	}
+}
+
+bool CoveredReadOnlyUse(const VulkanImageState& state, vk::ImageLayout layout,
+                        vk::AccessFlags2 access, vk::PipelineStageFlags2 stage) {
+	return state.layout == layout && IsReadOnlyLayout(layout) && !(access & ~state.access_mask) &&
+	       !(stage & ~state.pl_stage);
+}
+
+VulkanImageState NextImageState(const VulkanImageState& state, vk::ImageLayout layout,
+                                vk::AccessFlags2 access, vk::PipelineStageFlags2 stage) {
+	if (state.layout == layout && IsReadOnlyLayout(layout)) {
+		return {state.pl_stage | stage, state.access_mask | access, layout};
+	}
+	return {stage, access, layout};
+}
+
 }
 
 vk::ImageAspectFlags Image::FullAspectMask(vk::Format format) noexcept {
@@ -175,6 +200,10 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
 		emitted = false;
 		return true;
 	}
+	if (CoveredReadOnlyUse(state, destination_layout, destination_access, destination_stage)) {
+		emitted = false;
+		return true;
+	}
 	const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
 	if (state.layout == destination_layout && state.access_mask == destination_access &&
 	    !repeated_write) {
@@ -219,7 +248,7 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
 	           out_barrier.srcAccessMask != out_barrier.dstAccessMask) {
 		LayoutChanged(false);
 	}
-	state   = {destination_stage, destination_access, destination_layout};
+	state   = NextImageState(state, destination_layout, destination_access, destination_stage);
 	emitted = true;
 	return true;
 }
@@ -295,6 +324,9 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 			     state.access_mask == destination_access)) {
 				return 0;
 			}
+			if (CoveredReadOnlyUse(state, destination_layout, destination_access, destination_stage)) {
+				return 0;
+			}
 			subresource_states.resize(info.resources.levels * info.resources.layers, state);
 		}
 
@@ -310,6 +342,11 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 
 				const bool repeated_write = static_cast<bool>(subresource_state.access_mask & repeated_writes);
 				if (merge_readers(subresource_state)) continue;
+				if (CoveredReadOnlyUse(subresource_state, destination_layout, destination_access, destination_stage)) {
+					combined.pl_stage |= subresource_state.pl_stage;
+					combined.access_mask |= subresource_state.access_mask;
+					continue;
+				}
 				if (AttachmentKeepsShaderRead(subresource_state.layout, subresource_state.access_mask,
 				                              destination_layout, destination_access)) {
 					subresource_state.access_mask |= destination_access;
@@ -345,13 +382,17 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 					} else {
 						out.push_back(barrier);
 					}
-					subresource_state   = {destination_stage, destination_access, destination_layout};
+					subresource_state   = NextImageState(subresource_state, destination_layout, destination_access, destination_stage);
+					if (IsReadOnlyLayout(destination_layout)) {
+						combined.pl_stage |= subresource_state.pl_stage;
+						combined.access_mask |= subresource_state.access_mask;
+					}
 					subresource_changed = true;
 				}
 			}
 		}
 
-		if (!partial) {
+		if (!partial && (!IsReadOnlyLayout(destination_layout) || shared_read)) {
 			subresource_states.clear();
 		} else if (!subresource_states.empty()) {
 			const auto& first   = subresource_states.front();
@@ -371,6 +412,9 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 	} else {
 		const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
 		if (merge_readers(state)) return 0;
+		if (CoveredReadOnlyUse(state, destination_layout, destination_access, destination_stage)) {
+			return 0;
+		}
 		if (state.layout == destination_layout && state.access_mask == destination_access &&
 		    !repeated_write) {
 			return 0;
@@ -398,6 +442,7 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 		barrier.subresourceRange.baseArrayLayer = 0;
 		barrier.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
 		out.push_back(barrier);
+		combined = NextImageState(state, destination_layout, destination_access, destination_stage);
 	}
 
 	const auto added = std::span {out}.subspan(start);
