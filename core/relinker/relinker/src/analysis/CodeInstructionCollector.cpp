@@ -527,6 +527,9 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
     } else {
         for (auto& header : codeHeaders) {
             if (header.Type != 1 || (header.Flags & 1) == 0) continue;
+            range(header.Offset, header.FileSize);
+            if (header.MappedAddress > std::numeric_limits<std::uint64_t>::max() - header.FileSize)
+                throw Domain::RelinkerException("Code analysis: segment address overflow", header.MappedAddress);
             trimToCode(header, header.MappedAddress + header.FileSize, false);
         }
     }
@@ -819,7 +822,7 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
                 const auto symbol = symbols + index * 24;
                 if (index == 0 || Io::ReadU16(bytes, symbol + 6) == 0) importSlots.insert(slot);
                 else {
-                    const auto target = Io::ReadU64(bytes, symbol + 8) + addend;
+                    const auto target = Io::ReadU64(bytes, symbol + 8) + (type == 1 ? addend : 0);
                     const auto [recorded, inserted] = pointers.Values.emplace(slot, target);
                     if (!inserted && recorded->second != target) throw Domain::RelinkerException("Code analysis: duplicate pointer relocation", slot);
                     addPointerRoot(target);

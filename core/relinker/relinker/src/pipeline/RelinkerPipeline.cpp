@@ -831,9 +831,14 @@ RelinkResult RelinkerPipeline::Relink() {
                         throw RelinkerException("Syscall route patch exceeds executable segment", stubVAddr);
                     const VirtualAddress targetAddr = pathconfRef->RelocationAddress;
                     const VirtualAddress ripAfterDisp = stubVAddr + 6;
-                    const std::int64_t disp = static_cast<std::int64_t>(targetAddr) - static_cast<std::int64_t>(ripAfterDisp);
-                    if (disp < std::numeric_limits<std::int32_t>::min() || disp > std::numeric_limits<std::int32_t>::max())
+                    const bool forward = targetAddr >= ripAfterDisp;
+                    const std::uint64_t distance = forward ? targetAddr - ripAfterDisp : ripAfterDisp - targetAddr;
+                    const std::uint64_t maxDistance =
+                        forward ? static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())
+                                : static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) + 1u;
+                    if (distance > maxDistance)
                         throw RelinkerException("Syscall stub relocation distance exceeds 32-bit displacement", stubVAddr);
+                    const auto disp = forward ? static_cast<std::int64_t>(distance) : -static_cast<std::int64_t>(distance);
                     const auto disp32 = static_cast<std::uint32_t>(static_cast<std::int32_t>(disp));
                     std::vector<std::uint8_t> patchBytes = {
                         0xFF, 0x25,

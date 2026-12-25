@@ -347,6 +347,7 @@ std::optional<std::vector<std::uint8_t>> withDisplacement(const std::uint8_t* co
     const auto value = static_cast<std::uint32_t>(static_cast<std::int32_t>(disp));
     for (std::size_t index = 0; index < (narrow ? 1u : 4u); ++index) bytes.push_back(static_cast<std::uint8_t>(value >> (8 * index)));
     bytes.insert(bytes.end(), code + use.DispOffset + oldBytes, code + insn.Length);
+    if (bytes.size() > kMaxInstructionBytes) return std::nullopt;
     return bytes;
 }
 
@@ -969,7 +970,7 @@ void frameSegment(
                                         info.FlowKind == ControlFlowKind::IndirectJump ||
                                         info.FlowKind == ControlFlowKind::Return ||
                                         info.FlowKind == ControlFlowKind::Trap;
-                if (!terminator || segmentAccess(info) || address + info.Length > nextLimit) {
+                if (!terminator || segmentAccess(info) || address + info.Length > segSize || address + info.Length > nextLimit) {
                     invalid = true;
                     collecting = false;
                     offset += info.Length;
@@ -1485,6 +1486,12 @@ void frameSegment(
                 if (insn.Info.FlowKind != ControlFlowKind::Sequential) return std::nullopt;
                 const auto& use = insn.Use;
                 if (use.RspBased) {
+                    if (!insn.Info.IsTwoByteOpcode && insn.Info.Opcode == 0x8d &&
+                        insn.Info.ModRmOffset < insn.Length &&
+                        ((at(k)[insn.Info.ModRmOffset] >> 3) & 7) == kRegRsp &&
+                        (insn.Info.RexPrefix & 4) == 0) {
+                        return std::nullopt;
+                    }
                     auto bytes = withDisplacement(at(k), insn, use, use.RspDisp + bodyShift);
                     if (!bytes) return std::nullopt;
                     out.Bytes = std::move(*bytes);

@@ -68,7 +68,7 @@ void walkGraph(std::span<const std::uint8_t> text, VirtualAddress textVaddr, Vir
     auto zeroPaddingFollows = [&](VirtualAddress va) {
         const auto offset = static_cast<std::size_t>(va - textVaddr);
         const auto aligned = (offset + 15) & ~std::size_t{15};
-        return aligned != offset && aligned <= text.size() && std::all_of(text.begin() + offset, text.begin() + aligned, [](std::uint8_t value) { return value == 0; });
+        return aligned - offset >= 2 && aligned <= text.size() && std::all_of(text.begin() + offset, text.begin() + aligned, [](std::uint8_t value) { return value == 0; });
     };
 
     auto takeAddress = [&](VirtualAddress va) {
