@@ -75,6 +75,23 @@ uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
 	              ConstantU32(state, 0), high);
 }
 
+void RequireFloat16Rte(EmitterState& state) {
+	state.builder.RequireCapability(spv::CapabilityFloat16);
+	state.builder.RequireCapability(spv::CapabilityRoundingModeRTE);
+	state.builder.RequireCapability(spv::CapabilityDenormPreserve);
+	if (state.main_func != 0u) {
+		if (!state.emitted_float16_mode) {
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve, 16u);
+			state.emitted_float16_mode = true;
+		}
+		if (!state.emitted_float16_rte_mode) {
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeRoundingModeRTE, 16u);
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDenormPreserve, 16u);
+			state.emitted_float16_rte_mode = true;
+		}
+	}
+}
+
 }
 
 uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits) {
@@ -136,6 +153,10 @@ uint32_t EmitConvertU8U32(EmitterState& state, uint32_t arg0) {
 }
 
 uint32_t EmitF32ToF16Bits(EmitterState& state, uint32_t arg0) {
+	if (state.profile.native_float16 && state.profile.float16_rte) {
+		RequireFloat16Rte(state);
+		return EmitBitCastU16F16(state, Unary(state, spv::OpFConvert, TypeF16(state), arg0));
+	}
 	if (!state.profile.native_float16) {
 		const auto bits = Unary(state, spv::OpBitcast, TypeU32(state), arg0);
 		const auto magnitude = EmitAndConstant(state, bits, 0x7fffffffu);
@@ -190,6 +211,11 @@ uint32_t EmitF32ToF16Bits(EmitterState& state, uint32_t arg0) {
 }
 
 uint32_t EmitPackHalf2x16(EmitterState& state, uint32_t arg0) {
+	if (state.profile.native_float16 && state.profile.float16_rte) {
+		RequireFloat16Rte(state);
+		return Unary(state, spv::OpBitcast, TypeU32(state),
+		             Unary(state, spv::OpFConvert, TypeF16x2(state), arg0));
+	}
 	if (state.profile.native_float16) {
 		const auto packed = EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32>(state, arg0);
 		const auto fix_lane = [&](uint32_t lane) {
@@ -359,6 +385,10 @@ uint32_t HalfOperation(EmitterState& state, spv::Op opcode, uint32_t glsl,
 }
 
 uint32_t EmitConvertF16F32(EmitterState& state, uint32_t arg0) {
+	if (state.profile.native_float16 && state.profile.float16_rte) {
+		RequireFloat16Rte(state);
+		return Unary(state, spv::OpFConvert, TypeF16(state), arg0);
+	}
 	return HalfOfU32(state, EmitF32ToF16Bits(state, arg0), 0u);
 }
 

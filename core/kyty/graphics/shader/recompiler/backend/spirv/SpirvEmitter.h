@@ -35,6 +35,7 @@ struct Profile {
 	bool compute_derivative_linear = true;
 	bool lds_lane_sync = true;
 	bool native_float16 = true;
+	bool float16_rte = false;
 	bool f32_product_no_contraction = true;
 	bool subgroup_arithmetic = true;
 	bool subgroup_ballot = true;

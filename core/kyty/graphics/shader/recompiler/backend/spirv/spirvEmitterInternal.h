@@ -278,6 +278,8 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	bool                                             lds_last_lane_stores    = false;
+	bool                                             emitted_float16_mode    = false;
+	bool                                             emitted_float16_rte_mode = false;
 	SplitHints*                                      split_hints             = nullptr;
 	std::optional<SplitHints::Update>                unordered_update;
 	uint32_t                                         lane_half               = 0;
