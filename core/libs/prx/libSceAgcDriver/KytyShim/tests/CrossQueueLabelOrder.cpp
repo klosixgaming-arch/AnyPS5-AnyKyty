@@ -1800,6 +1800,44 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 			}
 			BufferCacheTestAccess::DiscardGpuWrites(buffers, supersede_addr, sizeof(uint32_t));
 		}
+		if (failure == nullptr) {
+			const auto clean_clock_page = block + 0xC000u;
+			const auto ts0_addr         = clean_clock_page + 0u;
+			const auto ts1_addr         = clean_clock_page + 64u;
+			const auto ts2_addr         = clean_clock_page + 128u;
+			const auto ts_sup_addr      = clean_clock_page + 192u;
+			*reinterpret_cast<uint64_t*>(ts0_addr)    = 0;
+			*reinterpret_cast<uint64_t*>(ts1_addr)    = 0;
+			*reinterpret_cast<uint64_t*>(ts2_addr)    = 0;
+			*reinterpret_cast<uint64_t*>(ts_sup_addr) = 0;
+
+			const auto tick_before = scheduler.CurrentTick();
+			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(ts0_addr), 0, 0, false);
+			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(ts_sup_addr), 0, 0, false);
+			const auto sup_fence = scheduler.SupersedeHostWrites(ts_sup_addr, sizeof(uint64_t));
+			Require(sup_fence.id == 0, "SupersedeHostWrites did not cancel deferred hw-timestamp clock write");
+			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(ts1_addr), 0, 0, false);
+			producer.ReleaseMem(3, 0, reinterpret_cast<void*>(ts2_addr), 0, 0, false);
+			if (graphics.occlusion_queries_enabled) {
+				Require(scheduler.CurrentTick() == tick_before,
+				        "clean-page data_sel==3 clock RELEASE_MEM unexpectedly flushed the command buffer");
+			}
+			const auto tick_flush = scheduler.CurrentTick();
+			scheduler.Flush();
+			WaitForTick(scheduler, tick_flush);
+			scheduler.WaitPriorityOperations(tick_flush);
+			const uint64_t ts0    = *reinterpret_cast<const uint64_t*>(ts0_addr);
+			const uint64_t ts1    = *reinterpret_cast<const uint64_t*>(ts1_addr);
+			const uint64_t ts2    = *reinterpret_cast<const uint64_t*>(ts2_addr);
+			const uint64_t ts_sup = *reinterpret_cast<const uint64_t*>(ts_sup_addr);
+			if (ts0 == 0 || ts1 == 0 || ts2 == 0) {
+				failure = "clean-page hw-timestamp clock RELEASE_MEM did not write non-zero timestamps";
+			} else if (ts0 > ts1 || ts1 > ts2) {
+				failure = "clean-page hw-timestamp clock RELEASE_MEM timestamps were not monotonic";
+			} else if (ts_sup != 0) {
+				failure = "superseded clean-page hw-timestamp clock RELEASE_MEM still wrote guest memory";
+			}
+		}
 		scheduler.Finish();
 		renderer.UnmapMemory(raw, Mapped);
 	}

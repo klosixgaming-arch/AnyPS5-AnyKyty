@@ -14,8 +14,6 @@
 
 namespace Libs::Graphics::Sync {
 
-constexpr uint64_t GRAPHICS_REFERENCE_CLOCK_FREQUENCY = 100000000;
-
 bool ScaleReferenceClock(uint64_t host_ticks, uint64_t host_frequency, uint64_t& value) {
 	if (host_frequency == 0) {
 		return false;

@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/renderer/submitStats.h"
+#include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/host_gpu/renderer/urgentWait.h"
 #if defined(ANYPS5_KYTY)
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -167,6 +168,176 @@ CommandScheduler::~CommandScheduler() {
 	StallSnapshot::Unregister(this);
 	StallSnapshot::Forget(m_master.Handle());
 	Shutdown();
+	if (m_clock_pool != nullptr) {
+		m_graphics.device.destroyQueryPool(m_clock_pool, nullptr);
+		m_clock_pool = nullptr;
+	}
+}
+
+bool CommandScheduler::EnsureClockQueryPool() {
+	if (m_clock_pool != nullptr) {
+		return true;
+	}
+	if (m_clock_pool_probed) {
+		return false;
+	}
+	m_clock_pool_probed = true;
+	if (!m_graphics.occlusion_queries_enabled) {
+		return false;
+	}
+	const double period_ns = static_cast<double>(m_graphics.physical_device_properties.limits.timestampPeriod);
+	if (period_ns <= 0.0) {
+		return false;
+	}
+	uint32_t family_count = 0;
+	m_graphics.physical_device.getQueueFamilyProperties(&family_count, nullptr);
+	if (m_graphics.queue_family >= family_count) {
+		return false;
+	}
+	std::vector<vk::QueueFamilyProperties> families(family_count);
+	m_graphics.physical_device.getQueueFamilyProperties(&family_count, families.data());
+	const uint32_t bits = families[m_graphics.queue_family].timestampValidBits;
+	if (bits == 0) {
+		return false;
+	}
+	vk::QueryPoolCreateInfo info {
+	    .queryType  = vk::QueryType::eTimestamp,
+	    .queryCount = ClockPoolQueries,
+	};
+	vk::QueryPool pool = nullptr;
+	if (m_graphics.device.createQueryPool(&info, nullptr, &pool) != vk::Result::eSuccess || pool == nullptr) {
+		return false;
+	}
+	m_graphics.device.resetQueryPool(pool, 0, ClockPoolQueries);
+	m_clock_pool      = pool;
+	m_clock_mask      = bits >= 64 ? UINT64_MAX : (uint64_t {1} << bits) - 1u;
+	m_clock_period_ns = period_ns;
+	Common::ScopedLock lock(m_clock_mutex);
+	m_free_clock_blocks.reserve(ClockPoolBlocks);
+	for (uint32_t block = ClockPoolBlocks; block-- > 0;) {
+		m_free_clock_blocks.push_back(block);
+	}
+	return true;
+}
+
+bool CommandScheduler::AllocateClockQuery(ClockBatch& batch, uint32_t& query_out) {
+	const uint32_t slot      = batch.count;
+	const uint32_t block_idx = slot >> ClockBlockShift;
+	if (block_idx >= batch.blocks.size()) {
+		Common::ScopedLock lock(m_clock_mutex);
+		if (m_free_clock_blocks.empty()) {
+			return false;
+		}
+		batch.blocks.push_back(m_free_clock_blocks.back());
+		m_free_clock_blocks.pop_back();
+	}
+	query_out = (batch.blocks[block_idx] << ClockBlockShift) + (slot & ClockBlockMask);
+	++batch.count;
+	return true;
+}
+
+void CommandScheduler::ReleaseClockBlocks(ClockBatch& batch) {
+	if (batch.blocks.empty()) {
+		return;
+	}
+	for (const uint32_t block: batch.blocks) {
+		m_graphics.device.resetQueryPool(m_clock_pool, block << ClockBlockShift, ClockBlockQueries);
+	}
+	{
+		Common::ScopedLock lock(m_clock_mutex);
+		for (const uint32_t block: batch.blocks) {
+			m_free_clock_blocks.push_back(block);
+		}
+	}
+	batch.blocks.clear();
+}
+
+CommandScheduler::ClockTimestamp CommandScheduler::RecordClockTimestamp() {
+	if (m_command.IsInvalid() || !EnsureClockQueryPool()) {
+		return {};
+	}
+	if (m_tick_clock_batch == nullptr) {
+		m_tick_clock_batch = std::make_shared<ClockBatch>();
+	}
+	uint32_t query = 0;
+	if (!AllocateClockQuery(*m_tick_clock_batch, query)) {
+		return {};
+	}
+	const uint32_t index = m_tick_clock_batch->count - 1u;
+	m_command.EndRendering();
+	const auto pool = m_clock_pool;
+	m_command.Handle().Custom([pool, query](vk::CommandBuffer c) {
+		c.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, query);
+	});
+	return {m_tick_clock_batch, index};
+}
+
+uint64_t CommandScheduler::ResolveClockTimestamp(const ClockTimestamp& timestamp) {
+	if (!timestamp.batch) {
+		const uint64_t now = Sync::ReadReferenceClock();
+		m_last_clock_ref   = std::max(m_last_clock_ref, now);
+		return m_last_clock_ref;
+	}
+	auto& batch = *timestamp.batch;
+	if (!batch.resolved) {
+		const uint64_t end_ref       = Sync::ReadReferenceClock();
+		const uint32_t guest_count   = batch.anchor_index != UINT32_MAX ? batch.anchor_index : batch.count;
+		const uint32_t total_queries = batch.count;
+		batch.refs.assign(guest_count, std::max(end_ref, m_last_clock_ref));
+		bool fetched = batch.anchor_index != UINT32_MAX && total_queries > batch.anchor_index &&
+		               !batch.blocks.empty() && m_clock_pool != nullptr;
+		std::vector<uint64_t> raw;
+		if (fetched) {
+			raw.resize(total_queries, 0);
+			for (uint32_t b = 0; b < batch.blocks.size(); ++b) {
+				const uint32_t first = b << ClockBlockShift;
+				if (first >= total_queries) {
+					break;
+				}
+				const uint32_t n = std::min(ClockBlockQueries, total_queries - first);
+				const auto res   = m_graphics.device.getQueryPoolResults(
+				    m_clock_pool, batch.blocks[b] << ClockBlockShift, n, sizeof(uint64_t) * n,
+				    raw.data() + first, sizeof(uint64_t),
+				    vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+				if (res != vk::Result::eSuccess) {
+					fetched = false;
+					break;
+				}
+			}
+		}
+		ReleaseClockBlocks(batch);
+		if (fetched) {
+			const uint64_t gpu_end      = raw[batch.anchor_index] & m_clock_mask;
+			const uint64_t half_range   = m_clock_mask >> 1u;
+			const double   ticks_to_ref =
+			    m_clock_period_ns * (static_cast<double>(Sync::GRAPHICS_REFERENCE_CLOCK_FREQUENCY) / 1e9);
+			for (uint32_t i = 0; i < guest_count; ++i) {
+				const uint64_t gpu_i = raw[i] & m_clock_mask;
+				uint64_t       delta = (gpu_end - gpu_i) & m_clock_mask;
+				if (delta > half_range) {
+					delta = 0;
+				}
+				const uint64_t delta_ref = static_cast<uint64_t>(static_cast<double>(delta) * ticks_to_ref);
+				uint64_t       ref       = end_ref > delta_ref ? end_ref - delta_ref : 0u;
+				if (ref < m_last_clock_ref) {
+					ref = m_last_clock_ref;
+				} else {
+					m_last_clock_ref = ref;
+				}
+				batch.refs[i] = ref;
+			}
+		} else {
+			m_last_clock_ref = std::max(m_last_clock_ref, end_ref);
+			std::fill(batch.refs.begin(), batch.refs.end(), m_last_clock_ref);
+		}
+		batch.resolved = true;
+	}
+	if (timestamp.index < batch.refs.size()) {
+		return batch.refs[timestamp.index];
+	}
+	const uint64_t now = Sync::ReadReferenceClock();
+	m_last_clock_ref   = std::max(m_last_clock_ref, now);
+	return m_last_clock_ref;
 }
 
 void CommandScheduler::EnterRecord(RecordStage stage, uint64_t tick) noexcept {
@@ -1374,6 +1545,18 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location where)
 	}
 
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::BeforeSubmit(*this);
+	if (m_tick_clock_batch != nullptr) {
+		auto     batch        = std::move(m_tick_clock_batch);
+		uint32_t anchor_query = 0;
+		if (m_clock_pool != nullptr && AllocateClockQuery(*batch, anchor_query)) {
+			batch->anchor_index = batch->count - 1u;
+			m_command.EndRendering();
+			const auto pool = m_clock_pool;
+			m_command.Handle().Custom([pool, anchor_query](vk::CommandBuffer c) {
+				c.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, anchor_query);
+			});
+		}
+	}
 	if (m_frame_timer != nullptr) [[unlikely]] m_frame_timer->OnSubmit(m_command.Handle());
 	m_command.End();
 	const auto     tick = m_master.NextTick();
