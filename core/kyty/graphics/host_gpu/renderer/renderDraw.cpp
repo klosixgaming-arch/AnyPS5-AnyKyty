@@ -2925,7 +2925,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	    args.indirect.address == 0 ||
 	    (args.indirect.count != 0 && ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy);
 	vk::PrimitiveTopology unused_topology {};
-	if (thin_indirect_ok && index_source.guest_element_size != 1 && !graphics_debug_dump_enabled() &&
+	if (!m_table_store && thin_indirect_ok && index_source.guest_element_size != 1 && !graphics_debug_dump_enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
 	    TryThinDraw(buffer, draw, index_source, args.offset_source, args.base_vertex, primitive_restart_enable,
 	                args.indirect)) {
@@ -2944,7 +2944,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		return true;
 	}
 
-	if (thin_indirect_ok && index_source.guest_element_size != 1 && shaders_resolved &&
+	if (!m_table_store && thin_indirect_ok && index_source.guest_element_size != 1 && shaders_resolved &&
 	    m_draw_resource_key != 0 && !graphics_debug_dump_enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color &&
 	    TryThinResolvedDraw(buffer, draw, state, index_source, args.offset_source, args.base_vertex,
@@ -3037,7 +3037,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	    args.indirect.address == 0 ||
 	    (args.indirect.count != 0 && ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy);
 	vk::PrimitiveTopology unused_topology {};
-	if (thin_indirect_ok && !graphics_debug_dump_enabled() &&
+	if (!m_table_store && thin_indirect_ok && !graphics_debug_dump_enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
 	    TryThinDraw(buffer, draw, {}, args.offset_source, static_cast<int32_t>(args.first_vertex), false,
 	                args.indirect)) {
@@ -3056,7 +3056,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		ResetBindings();
 		return true;
 	}
-	if (thin_indirect_ok && shaders_resolved && m_draw_resource_key != 0 &&
+	if (!m_table_store && thin_indirect_ok && shaders_resolved && m_draw_resource_key != 0 &&
 	    !graphics_debug_dump_enabled() && !buffer.GetRegisters().GetRenderControl().copy_depth_to_color &&
 	    TryThinResolvedDraw(buffer, draw, state, {}, args.offset_source, static_cast<int32_t>(args.first_vertex),
 	                        false, args.indirect)) {
