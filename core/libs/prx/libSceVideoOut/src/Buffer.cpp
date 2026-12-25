@@ -66,6 +66,7 @@ int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setI
             throw std::runtime_error(function + ": VIDEO_OUT_ERROR_NO_EMPTY_SLOT");
         }
     } else if (cfg.groups[setIndex].occupied) {
+        if (!group.ps4) return VIDEO_OUT_ERROR_INVALID_VALUE;
         throw std::runtime_error(function + ": VIDEO_OUT_ERROR_INVALID_INDEX");
     }
     for (int i = 0; i < bufferNum; i++) {
