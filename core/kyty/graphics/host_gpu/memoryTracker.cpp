@@ -163,10 +163,18 @@ bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 
 void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 	TrackerTrace::Call trace(TrackerTrace::Op::MarkRegionAsCpuModified, vaddr, size);
-	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-		Common::ScopedLock lock(manager->lock);
-		manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+	auto unprotect = std::exchange(ScratchRanges(), {});
+	unprotect.clear();
+	Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		unprotect.clear();
+		{
+			Common::ScopedLock lock(manager->lock);
+			manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, &unprotect);
+		}
+		ApplyDeferredUnprotects(manager, unprotect);
 	});
+	unprotect.clear();
+	ScratchRanges() = std::move(unprotect);
 }
 
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {

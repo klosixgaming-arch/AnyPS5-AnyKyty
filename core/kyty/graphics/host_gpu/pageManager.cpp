@@ -58,8 +58,13 @@ constexpr uint64_t REGION_COUNT = ADDRESS_SIZE / REGION_SIZE;
 constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
 constexpr uint64_t READ_GRANULE_SIZE  = 64 * 1024;
 constexpr uint64_t READ_GRANULE_PAGES = READ_GRANULE_SIZE / PAGE_SIZE;
+constexpr size_t   LOCK_BANDS            = REGION_PAGES / READ_GRANULE_PAGES;
+constexpr size_t   BAND_PAGES            = READ_GRANULE_PAGES;
+constexpr size_t   PENDING_PROTECT_BATCH = 32;
 static_assert(REGION_PAGES % READ_GRANULE_PAGES == 0u);
 static_assert(REGION_PAGES / READ_GRANULE_PAGES == 64u);
+static_assert(LOCK_BANDS == 64u);
+static_assert(BAND_PAGES == 16u);
 
 constexpr uint8_t  HOT_COLD           = 0;
 constexpr uint8_t  HOT_ON             = 1;
@@ -163,14 +168,70 @@ struct PageManager::Impl {
 	};
 	static_assert(sizeof(PageState) == 5);
 
+	struct alignas(64) AlignedLock {
+		TrackingSpinLock lock {SpinLockClass::Pages};
+	};
+
+	struct PendingProtect {
+		uint16_t                    begin = 0;
+		uint16_t                    count = 0;
+		Common::VirtualMemory::Mode perms = Common::VirtualMemory::Mode::ReadWrite;
+	};
+
 	struct Region {
-		TrackingSpinLock                    lock {SpinLockClass::Pages};
-		std::array<PageState, REGION_PAGES> pages KYTY_GUARDED_BY(lock);
+		std::array<AlignedLock, LOCK_BANDS>            state_locks;
+		std::array<AlignedLock, LOCK_BANDS>            protect_locks;
+		std::array<PageState, REGION_PAGES>            pages;
 		std::array<std::atomic<uint8_t>, REGION_PAGES> read_hint {};
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
 		uint64_t trace_index = 0;
 #endif
+
+		TrackingSpinLock& StateLockForPage(size_t page_index) noexcept {
+			return state_locks[page_index / BAND_PAGES].lock;
+		}
+		TrackingSpinLock& ProtectLockForPage(size_t page_index) noexcept {
+			return protect_locks[page_index / BAND_PAGES].lock;
+		}
 	};
+
+	template <bool is_protect>
+	class BandRangeGuard {
+	public:
+		BandRangeGuard(Region& region, size_t first_page, size_t last_page) noexcept
+		    : m_region(region),
+		      m_first(first_page / BAND_PAGES),
+		      m_last((last_page - 1) / BAND_PAGES) {
+			for (size_t band = m_first; band <= m_last; ++band) {
+				Lock(m_region, band).lock();
+			}
+		}
+
+		~BandRangeGuard() {
+			for (size_t band = m_last + 1; band > m_first; --band) {
+				Lock(m_region, band - 1).unlock();
+			}
+		}
+
+		BandRangeGuard(const BandRangeGuard&)            = delete;
+		BandRangeGuard& operator=(const BandRangeGuard&) = delete;
+
+	private:
+		static TrackingSpinLock& Lock(Region& region, size_t band) noexcept {
+			if constexpr (is_protect) {
+				return region.protect_locks[band].lock;
+			} else {
+				return region.state_locks[band].lock;
+			}
+		}
+
+		Region& m_region;
+		size_t  m_first;
+		size_t  m_last;
+	};
+
+	using BandStateGuard   = BandRangeGuard<false>;
+	using BandProtectGuard = BandRangeGuard<true>;
 
 	Impl() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -194,7 +255,7 @@ struct PageManager::Impl {
 
 	~Impl() {
 		for (const auto& region: region_storage) {
-			SpinGuard lock(region->lock);
+			BandStateGuard lock(*region, 0, REGION_PAGES);
 			for (auto& page: region->pages) {
 				if (page.write_watchers != 0 || page.access_watchers != 0) {
 					Fatal("destroyed with live page state");
@@ -209,7 +270,7 @@ struct PageManager::Impl {
 		const auto mix = [&](uint64_t value) { digest = (digest ^ value) * 0x100000001B3ull; };
 		mix(region_storage.size());
 		for (const auto& region: region_storage) {
-			SpinGuard lock(region->lock);
+			BandStateGuard lock(*region, 0, REGION_PAGES);
 			mix(region->trace_index);
 			for (size_t index = 0; index < REGION_PAGES; ++index) {
 				const auto& page = region->pages[index];
@@ -294,141 +355,218 @@ struct PageManager::Impl {
 	template <bool track, bool is_read, bool masked>
 	void UpdateRegionWatchers(Region& region, uint64_t base_addr, size_t first, size_t last, const RegionBits* mask,
 	                          std::vector<PageManager::DeferredRange>* deferred) {
-		SpinGuard lock(region.lock);
-		auto      perms                 = region.pages[first].Perms();
-		uint64_t  range_begin           = 0;
-		uint64_t  range_bytes           = 0;
-		uint64_t  potential_range_bytes = 0;
+		if (first >= last) {
+			return;
+		}
+		if (!is_read && deferred != nullptr) {
+			BandStateGuard state_lock(region, first, last);
+			auto           perms                 = region.pages[first].Perms();
+			uint64_t       range_begin           = 0;
+			uint64_t       range_bytes           = 0;
+			uint64_t       potential_range_bytes = 0;
 
-		const auto release_pending = [&] {
-			if (range_bytes != 0) {
-				if (track && !is_read && deferred != nullptr) {
-					TrackerTrace::Event(TrackerTrace::Ev::DeferProtect, base_addr + range_begin * PAGE_SIZE, range_bytes);
-					deferred->push_back({base_addr + range_begin * PAGE_SIZE, range_bytes});
-				} else {
-					Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
-				}
-				range_bytes           = 0;
-				potential_range_bytes = 0;
-			}
-		};
-
-		constexpr int delta = track ? 1 : -1;
-		uint64_t read_cleared_granules = 0;
-		for (size_t page_index = first; page_index < last; page_index++) {
-			auto&      page    = region.pages[page_index];
-			const auto address = base_addr + page_index * PAGE_SIZE;
-			const bool update  = !masked || mask->Get(page_index);
-
-			const auto old_perms = page.Perms();
-			const auto new_count = update ? page.AddDelta<delta, is_read>(address)
-			                              : page.AddDelta<0, is_read>(address);
-			const auto new_perms = page.Perms();
-			if constexpr (is_read) {
-				if (update) {
+			const auto release_pending = [&] {
+				if (range_bytes != 0) {
 					if constexpr (track) {
-						if (new_count == 1) {
-							MarkReadGranule(address);
-							region.read_hint[page_index].store(1, std::memory_order_release);
-						}
-					} else {
-						if (new_count == 0) {
-							region.read_hint[page_index].store(0, std::memory_order_release);
-							read_cleared_granules |= uint64_t {1} << (page_index / READ_GRANULE_PAGES);
-						}
+						TrackerTrace::Event(TrackerTrace::Ev::DeferProtect, base_addr + range_begin * PAGE_SIZE, range_bytes);
 					}
+					deferred->push_back({base_addr + range_begin * PAGE_SIZE, range_bytes});
+					range_bytes           = 0;
+					potential_range_bytes = 0;
+				}
+			};
+
+			constexpr int delta = track ? 1 : -1;
+			for (size_t page_index = first; page_index < last; page_index++) {
+				auto&      page      = region.pages[page_index];
+				const auto address   = base_addr + page_index * PAGE_SIZE;
+				const bool update    = !masked || mask->Get(page_index);
+				const auto old_perms = page.Perms();
+				const auto new_count = update ? page.AddDelta<delta, false>(address)
+				                              : page.AddDelta<0, false>(address);
+				const auto new_perms = page.Perms();
+
+				if (new_perms != perms) [[unlikely]] {
+					release_pending();
+					perms = new_perms;
+				} else if (range_bytes != 0) {
+					potential_range_bytes += PAGE_SIZE;
+				}
+
+				if (!update) {
+					continue;
+				}
+
+				const bool watcher_edge = (track && new_count == 1) || (!track && new_count == 0);
+				if (watcher_edge && old_perms != new_perms) {
+					if (range_bytes == 0) {
+						range_begin           = page_index;
+						potential_range_bytes = PAGE_SIZE;
+					}
+					range_bytes = potential_range_bytes;
 				}
 			}
 
-			if (new_perms != perms) [[unlikely]] {
-				release_pending();
-				perms = new_perms;
-			} else if (range_bytes != 0) {
-				potential_range_bytes += PAGE_SIZE;
-			}
-
-			if (!update) {
-				continue;
-			}
-
-			const bool watcher_edge = (track && new_count == 1) || (!track && new_count == 0);
-			if (watcher_edge && old_perms != new_perms) {
-				if (range_bytes == 0) {
-					range_begin           = page_index;
-					potential_range_bytes = PAGE_SIZE;
-				}
-				range_bytes = potential_range_bytes;
-			}
+			release_pending();
+			return;
 		}
 
-		release_pending();
-		if constexpr (is_read && !track) {
-			if (read_cleared_granules != 0) SyncClearedReadGranules(region, base_addr, read_cleared_granules);
+		BandProtectGuard                                      protect_lock(region, first, last);
+		std::array<PendingProtect, PENDING_PROTECT_BATCH + 1> pending;
+		size_t                                                cursor = first;
+		while (cursor < last) {
+			size_t pending_count = 0;
+			{
+				BandStateGuard state_lock(region, cursor, last);
+				auto           perms                 = region.pages[cursor].Perms();
+				uint64_t       range_begin           = 0;
+				uint64_t       range_bytes           = 0;
+				uint64_t       potential_range_bytes = 0;
+
+				const auto release_pending = [&] {
+					if (range_bytes != 0) {
+						pending[pending_count++] = {static_cast<uint16_t>(range_begin),
+						                            static_cast<uint16_t>(range_bytes / PAGE_SIZE), perms};
+						range_bytes              = 0;
+						potential_range_bytes    = 0;
+					}
+				};
+
+				constexpr int delta                 = track ? 1 : -1;
+				uint64_t      read_cleared_granules = 0;
+				for (; cursor < last && pending_count < PENDING_PROTECT_BATCH; cursor++) {
+					auto&      page      = region.pages[cursor];
+					const auto address   = base_addr + cursor * PAGE_SIZE;
+					const bool update    = !masked || mask->Get(cursor);
+					const auto old_perms = page.Perms();
+					const auto new_count = update ? page.AddDelta<delta, is_read>(address)
+					                              : page.AddDelta<0, is_read>(address);
+					const auto new_perms = page.Perms();
+					if constexpr (is_read) {
+						if (update) {
+							if constexpr (track) {
+								if (new_count == 1) {
+									MarkReadGranule(address);
+									region.read_hint[cursor].store(1, std::memory_order_release);
+								}
+							} else {
+								if (new_count == 0) {
+									region.read_hint[cursor].store(0, std::memory_order_release);
+									read_cleared_granules |= uint64_t {1} << (cursor / READ_GRANULE_PAGES);
+								}
+							}
+						}
+					}
+
+					if (new_perms != perms) [[unlikely]] {
+						release_pending();
+						perms = new_perms;
+					} else if (range_bytes != 0) {
+						potential_range_bytes += PAGE_SIZE;
+					}
+
+					if (!update) {
+						continue;
+					}
+
+					const bool watcher_edge = (track && new_count == 1) || (!track && new_count == 0);
+					if (watcher_edge && old_perms != new_perms) {
+						if (range_bytes == 0) {
+							range_begin           = cursor;
+							potential_range_bytes = PAGE_SIZE;
+						}
+						range_bytes = potential_range_bytes;
+					}
+				}
+
+				release_pending();
+				if constexpr (is_read && !track) {
+					if (read_cleared_granules != 0) SyncClearedReadGranules(region, base_addr, read_cleared_granules);
+				}
+			}
+			for (size_t i = 0; i < pending_count; ++i) {
+				Protect(base_addr + pending[i].begin * PAGE_SIZE, pending[i].count * PAGE_SIZE, pending[i].perms);
+			}
 		}
 	}
 
 	void UntrackReadAndWriteRegion(Region& region, uint64_t base_addr, size_t first, size_t last,
 	                               [[maybe_unused]] size_t read_first, [[maybe_unused]] size_t read_last,
 	                               const RegionBits& read_mask, const RegionBits& write_mask) {
-		SpinGuard lock(region.lock);
-		auto      perms                 = region.pages[first].Perms();
-		uint64_t  range_begin           = 0;
-		uint64_t  range_bytes           = 0;
-		uint64_t  potential_range_bytes = 0;
+		if (first >= last) {
+			return;
+		}
+		BandProtectGuard                                      protect_lock(region, first, last);
+		std::array<PendingProtect, PENDING_PROTECT_BATCH + 1> pending;
+		size_t                                                cursor = first;
+		while (cursor < last) {
+			size_t pending_count = 0;
+			{
+				BandStateGuard state_lock(region, cursor, last);
+				auto           perms                 = region.pages[cursor].Perms();
+				uint64_t       range_begin           = 0;
+				uint64_t       range_bytes           = 0;
+				uint64_t       potential_range_bytes = 0;
 
-		const auto release_pending = [&] {
-			if (range_bytes != 0) {
-				Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
-				range_bytes           = 0;
-				potential_range_bytes = 0;
-			}
-		};
+				const auto release_pending = [&] {
+					if (range_bytes != 0) {
+						pending[pending_count++] = {static_cast<uint16_t>(range_begin),
+						                            static_cast<uint16_t>(range_bytes / PAGE_SIZE), perms};
+						range_bytes              = 0;
+						potential_range_bytes    = 0;
+					}
+				};
 
-		uint64_t read_cleared_granules = 0;
-		for (size_t page_index = first; page_index < last; page_index++) {
-			auto&      page          = region.pages[page_index];
-			const auto address       = base_addr + page_index * PAGE_SIZE;
-			const bool untrack_read  = read_mask.Get(page_index);
-			const bool untrack_write = write_mask.Get(page_index);
+				uint64_t read_cleared_granules = 0;
+				for (; cursor < last && pending_count < PENDING_PROTECT_BATCH; cursor++) {
+					auto&      page          = region.pages[cursor];
+					const auto address       = base_addr + cursor * PAGE_SIZE;
+					const bool untrack_read  = read_mask.Get(cursor);
+					const bool untrack_write = write_mask.Get(cursor);
 
-			const auto old_perms = page.Perms();
-			uint32_t   new_read  = page.access_watchers;
-			uint32_t   new_write = page.write_watchers;
-			if (untrack_read) {
-				new_read = page.AddDelta<-1, true>(address);
-				if (new_read == 0) {
-					region.read_hint[page_index].store(0, std::memory_order_release);
-					read_cleared_granules |= uint64_t {1} << (page_index / READ_GRANULE_PAGES);
+					const auto old_perms = page.Perms();
+					uint32_t   new_read  = page.access_watchers;
+					uint32_t   new_write = page.write_watchers;
+					if (untrack_read) {
+						new_read = page.AddDelta<-1, true>(address);
+						if (new_read == 0) {
+							region.read_hint[cursor].store(0, std::memory_order_release);
+							read_cleared_granules |= uint64_t {1} << (cursor / READ_GRANULE_PAGES);
+						}
+					}
+					if (untrack_write) {
+						new_write = page.AddDelta<-1, false>(address);
+					}
+					const auto new_perms = page.Perms();
+
+					if (new_perms != perms) [[unlikely]] {
+						release_pending();
+						perms = new_perms;
+					} else if (range_bytes != 0) {
+						potential_range_bytes += PAGE_SIZE;
+					}
+
+					if (!untrack_read && !untrack_write) {
+						continue;
+					}
+
+					const bool watcher_edge = (untrack_read && new_read == 0) || (untrack_write && new_write == 0);
+					if (watcher_edge && old_perms != new_perms) {
+						if (range_bytes == 0) {
+							range_begin           = cursor;
+							potential_range_bytes = PAGE_SIZE;
+						}
+						range_bytes = potential_range_bytes;
+					}
 				}
-			}
-			if (untrack_write) {
-				new_write = page.AddDelta<-1, false>(address);
-			}
-			const auto new_perms = page.Perms();
 
-			if (new_perms != perms) [[unlikely]] {
 				release_pending();
-				perms = new_perms;
-			} else if (range_bytes != 0) {
-				potential_range_bytes += PAGE_SIZE;
+				if (read_cleared_granules != 0) SyncClearedReadGranules(region, base_addr, read_cleared_granules);
 			}
-
-			if (!untrack_read && !untrack_write) {
-				continue;
-			}
-
-			const bool watcher_edge = (untrack_read && new_read == 0) || (untrack_write && new_write == 0);
-			if (watcher_edge && old_perms != new_perms) {
-				if (range_bytes == 0) {
-					range_begin           = page_index;
-					potential_range_bytes = PAGE_SIZE;
-				}
-				range_bytes = potential_range_bytes;
+			for (size_t i = 0; i < pending_count; ++i) {
+				Protect(base_addr + pending[i].begin * PAGE_SIZE, pending[i].count * PAGE_SIZE, pending[i].perms);
 			}
 		}
-
-		release_pending();
-		if (read_cleared_granules != 0) SyncClearedReadGranules(region, base_addr, read_cleared_granules);
 	}
 
 	DemandZeroPtr<std::atomic<uint64_t>> read_granules =
@@ -494,24 +632,99 @@ struct PageManager::Impl {
 			const auto chunk_end   = std::min(end, Common::AlignUp(chunk_begin + 1, REGION_SIZE));
 			const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
 			if (auto* region = FindRegion(chunk_begin); region != nullptr) {
-				SpinGuard  lock(region->lock);
-				const auto first     = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
-				const auto last      = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
-				size_t     run_begin = first;
-				auto       run_perms = Common::VirtualMemory::Mode::ReadWrite;
-				bool       in_run    = false;
-				for (size_t page_index = first; page_index <= last; page_index++) {
-					const bool watched = page_index < last && (region->pages[page_index].WriteProtected() ||
-					                                           region->pages[page_index].access_watchers != 0);
-					const auto perms   = watched ? region->pages[page_index].Perms() : run_perms;
-					if (in_run && (!watched || perms != run_perms)) {
-						Protect(region_base + run_begin * PAGE_SIZE, (page_index - run_begin) * PAGE_SIZE, run_perms);
-						in_run = false;
+				const auto first = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+				const auto last  = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+				if (first < last) {
+					BandProtectGuard                                      protect_lock(*region, first, last);
+					std::array<PendingProtect, PENDING_PROTECT_BATCH + 1> pending;
+					size_t                                                cursor = first;
+					while (cursor < last) {
+						size_t pending_count = 0;
+						{
+							BandStateGuard state_lock(*region, cursor, last);
+							size_t         run_begin = cursor;
+							auto           run_perms = Common::VirtualMemory::Mode::ReadWrite;
+							bool           in_run    = false;
+							for (; cursor < last; ++cursor) {
+								const bool watched = region->pages[cursor].WriteProtected() ||
+								                     region->pages[cursor].access_watchers != 0;
+								const auto perms   = watched ? region->pages[cursor].Perms() : run_perms;
+								if (in_run && (!watched || perms != run_perms)) {
+									pending[pending_count++] = {static_cast<uint16_t>(run_begin),
+									                            static_cast<uint16_t>(cursor - run_begin), run_perms};
+									in_run                   = false;
+									if (pending_count >= PENDING_PROTECT_BATCH) {
+										break;
+									}
+								}
+								if (watched && !in_run) {
+									run_begin = cursor;
+									run_perms = perms;
+									in_run    = true;
+								}
+							}
+							if (in_run) {
+								pending[pending_count++] = {static_cast<uint16_t>(run_begin),
+								                            static_cast<uint16_t>(cursor - run_begin), run_perms};
+							}
+						}
+						for (size_t i = 0; i < pending_count; ++i) {
+							Protect(region_base + pending[i].begin * PAGE_SIZE, pending[i].count * PAGE_SIZE, pending[i].perms);
+						}
 					}
-					if (watched && !in_run) {
-						run_begin = page_index;
-						run_perms = perms;
-						in_run    = true;
+				}
+			}
+			chunk_begin = chunk_end;
+		}
+	}
+
+	void ReapplyWritable(uint64_t vaddr, uint64_t size) {
+		ValidateRange(vaddr, size);
+		const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+		const auto end   = Common::AlignUp(vaddr + size, PAGE_SIZE);
+		for (auto chunk_begin = begin; chunk_begin < end;) {
+			const auto chunk_end   = std::min(end, Common::AlignUp(chunk_begin + 1, REGION_SIZE));
+			const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
+			if (auto* region = FindRegion(chunk_begin); region != nullptr) {
+				const auto first = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+				const auto last  = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+				if (first < last) {
+					BandProtectGuard                                      protect_lock(*region, first, last);
+					std::array<PendingProtect, PENDING_PROTECT_BATCH + 1> pending;
+					size_t                                                cursor = first;
+					while (cursor < last) {
+						size_t pending_count = 0;
+						{
+							BandStateGuard state_lock(*region, cursor, last);
+							size_t         run_begin = cursor;
+							bool           in_run    = false;
+							for (; cursor < last; ++cursor) {
+								const bool writable =
+								    region->pages[cursor].Perms() == Common::VirtualMemory::Mode::ReadWrite;
+								if (in_run && !writable) {
+									pending[pending_count++] = {static_cast<uint16_t>(run_begin),
+									                            static_cast<uint16_t>(cursor - run_begin),
+									                            Common::VirtualMemory::Mode::ReadWrite};
+									in_run                   = false;
+									if (pending_count >= PENDING_PROTECT_BATCH) {
+										break;
+									}
+								}
+								if (writable && !in_run) {
+									run_begin = cursor;
+									in_run    = true;
+								}
+							}
+							if (in_run) {
+								pending[pending_count++] = {static_cast<uint16_t>(run_begin),
+								                            static_cast<uint16_t>(cursor - run_begin),
+								                            Common::VirtualMemory::Mode::ReadWrite};
+							}
+						}
+						for (size_t i = 0; i < pending_count; ++i) {
+							Protect(region_base + pending[i].begin * PAGE_SIZE, pending[i].count * PAGE_SIZE,
+							        Common::VirtualMemory::Mode::ReadWrite);
+						}
 					}
 				}
 			}
@@ -564,7 +777,7 @@ struct PageManager::Impl {
 			Region* region = nullptr;
 			bool    on     = false;
 			if (auto* state = FindPage(page, &region); state != nullptr) {
-				SpinGuard lock(region->lock);
+				SpinGuard lock(region->StateLockForPage(static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE)));
 				on = state->hot == HOT_ON || state->hot == HOT_PROMOTING;
 			}
 			if (on && hot_pages.emplace(page, now).second) {
@@ -599,11 +812,17 @@ struct PageManager::Impl {
 		Region* region = nullptr;
 		auto*   state  = FindPage(page, &region);
 		if (state == nullptr) return false;
-		SpinGuard lock(region->lock);
-		if (state->hot != HOT_ON) return false;
-		state->hot          = HOT_DEMOTING;
-		state->write_faults = 0;
-		if (keep_protection && state->WriteProtected() && state->access_watchers == 0) {
+		const auto page_idx = static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE);
+		SpinGuard  protect_lock(region->ProtectLockForPage(page_idx));
+		bool       need_protect = false;
+		{
+			SpinGuard state_lock(region->StateLockForPage(page_idx));
+			if (state->hot != HOT_ON) return false;
+			state->hot          = HOT_DEMOTING;
+			state->write_faults = 0;
+			need_protect        = keep_protection && state->WriteProtected() && state->access_watchers == 0;
+		}
+		if (need_protect) {
 			Protect(page, PAGE_SIZE, Common::VirtualMemory::Mode::Read);
 		}
 		return true;
@@ -613,7 +832,7 @@ struct PageManager::Impl {
 		Region* region = nullptr;
 		auto*   state  = FindPage(page, &region);
 		if (state == nullptr) return;
-		SpinGuard lock(region->lock);
+		SpinGuard lock(region->StateLockForPage(static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE)));
 		if (state->hot == HOT_DEMOTING) state->hot = HOT_COLD;
 	}
 
@@ -746,7 +965,7 @@ bool PageManager::IsWatched(uint64_t vaddr) const {
 		return false;
 	}
 	const auto page = static_cast<size_t>((vaddr % REGION_SIZE) / PAGE_SIZE);
-	SpinGuard  lock(region->lock);
+	SpinGuard  lock(region->StateLockForPage(page));
 	const bool result = region->pages[page].write_watchers != 0 || region->pages[page].access_watchers != 0;
 	trace.Result(result);
 	return result;
@@ -759,8 +978,11 @@ bool PageManager::WatchedSpan(uint64_t vaddr, uint64_t size, uint64_t* first, ui
 		const uint64_t stop = UINT64_MAX - vaddr < size ? UINT64_MAX : vaddr + size;
 		for (uint64_t at = Common::AlignDown(vaddr, PAGE_SIZE); at < stop && at < ADDRESS_SIZE;) {
 			const uint64_t until = std::min(stop, (at / REGION_SIZE + 1) * REGION_SIZE);
-			if (auto* region = m_impl->FindRegion(at); region != nullptr) {
-				SpinGuard lock(region->lock);
+			if (auto* region = m_impl->FindRegion(at); region != nullptr && at < until) {
+				const auto region_base  = (at / REGION_SIZE) * REGION_SIZE;
+				const auto first_page   = static_cast<size_t>((at - region_base) / PAGE_SIZE);
+				const auto last_page    = static_cast<size_t>(((until - 1) - region_base) / PAGE_SIZE) + 1;
+				Impl::BandStateGuard lock(*region, first_page, last_page);
 				for (uint64_t page = at; page < until; page += PAGE_SIZE) {
 					const auto& state = region->pages[(page % REGION_SIZE) / PAGE_SIZE];
 					if (state.write_watchers == 0 && state.access_watchers == 0) continue;
@@ -786,8 +1008,12 @@ bool PageManager::AllowExecute(uint64_t vaddr) {
 		return false;
 	}
 	const auto page = static_cast<size_t>((vaddr % REGION_SIZE) / PAGE_SIZE);
-	SpinGuard  lock(region->lock);
-	const auto perms = region->pages[page].Perms();
+	SpinGuard  protect_lock(region->ProtectLockForPage(page));
+	Mode       perms;
+	{
+		SpinGuard state_lock(region->StateLockForPage(page));
+		perms = region->pages[page].Perms();
+	}
 	if (perms == Mode::NoAccess) {
 		trace.Result(false);
 		return false;
@@ -803,6 +1029,10 @@ bool PageManager::AllowExecute(uint64_t vaddr) {
 void PageManager::ReapplyProtection(uint64_t vaddr, uint64_t size) {
 	TrackerTrace::Call trace(TrackerTrace::Op::ReapplyProtection, vaddr, size);
 	m_impl->ReapplyProtection(vaddr, size);
+}
+
+void PageManager::ReapplyWritable(uint64_t vaddr, uint64_t size) {
+	m_impl->ReapplyWritable(vaddr, size);
 }
 
 template <bool track, bool is_read>
@@ -904,8 +1134,9 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 	Impl::Region* region = nullptr;
 	auto*         state  = impl.FindPage(page, &region);
 	if (state == nullptr) return;
+	const auto page_idx = static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE);
 	{
-		SpinGuard lock(region->lock);
+		SpinGuard lock(region->StateLockForPage(page_idx));
 		if (state->hot != HOT_COLD || state->access_watchers != 0) return;
 		if (state->fault_window != window) {
 			state->fault_window = window;
@@ -924,7 +1155,7 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 	const bool watched = HotWriteWatch::Get().Watch(page, page + PAGE_SIZE);
 	TrackerTrace::Event(TrackerTrace::Ev::HotWatch, page, page + PAGE_SIZE, watched);
 	if (!watched) {
-		SpinGuard lock(region->lock);
+		SpinGuard lock(region->StateLockForPage(page_idx));
 		if (state->hot == HOT_PROMOTING) state->hot = HOT_REFUSED;
 		else if (state->hot == HOT_CANCELLED) state->hot = HOT_COLD;
 		impl.hot_refused.fetch_add(1, std::memory_order_relaxed);
@@ -932,27 +1163,32 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 	}
 	bool cancelled = false;
 	{
-		SpinGuard lock(region->lock);
-		if (state->hot != HOT_PROMOTING) {
-			cancelled = true;
-		} else {
-			impl.hot_count.fetch_add(1, std::memory_order_relaxed);
-			impl.MarkHotGranule(page);
-			{
-				std::lock_guard pending_lock(impl.hot_pending_mutex);
-				impl.hot_pending.push_back(page);
+		SpinGuard protect_lock(region->ProtectLockForPage(page_idx));
+		bool      need_protect = false;
+		{
+			SpinGuard state_lock(region->StateLockForPage(page_idx));
+			if (state->hot != HOT_PROMOTING) {
+				cancelled = true;
+			} else {
+				impl.hot_count.fetch_add(1, std::memory_order_relaxed);
+				impl.MarkHotGranule(page);
+				{
+					std::lock_guard pending_lock(impl.hot_pending_mutex);
+					impl.hot_pending.push_back(page);
+				}
+				impl.hot_promoted.fetch_add(1, std::memory_order_relaxed);
+				impl.hot_any.store(true, std::memory_order_release);
+				state->hot   = HOT_ON;
+				need_protect = state->write_watchers != 0 && state->access_watchers == 0;
 			}
-			impl.hot_promoted.fetch_add(1, std::memory_order_relaxed);
-			impl.hot_any.store(true, std::memory_order_release);
-			state->hot = HOT_ON;
-			if (state->write_watchers != 0 && state->access_watchers == 0) {
-				impl.Protect(page, PAGE_SIZE, Common::VirtualMemory::Mode::ReadWrite);
-			}
+		}
+		if (need_protect) {
+			impl.Protect(page, PAGE_SIZE, Common::VirtualMemory::Mode::ReadWrite);
 		}
 	}
 	if (cancelled) {
 		HotWriteWatch::Get().Unwatch(page, page + PAGE_SIZE);
-		SpinGuard lock(region->lock);
+		SpinGuard lock(region->StateLockForPage(page_idx));
 		if (state->hot == HOT_CANCELLED) state->hot = HOT_COLD;
 	}
 }
@@ -1101,12 +1337,14 @@ void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 		for (uint64_t cur = begin; cur < end;) {
 			const uint64_t region_end = std::min<uint64_t>(Common::AlignDown(cur, REGION_SIZE) + REGION_SIZE, end);
 			if (auto* region = impl.FindRegion(cur); region != nullptr) {
-				SpinGuard lock(region->lock);
 				const size_t first_idx = (cur % REGION_SIZE) / PAGE_SIZE;
 				const size_t last_idx  = first_idx + (region_end - cur) / PAGE_SIZE;
-				for (size_t idx = first_idx; idx < last_idx; ++idx) {
-					if (region->pages[idx].hot == HOT_PROMOTING) {
-						region->pages[idx].hot = HOT_CANCELLED;
+				if (first_idx < last_idx) {
+					Impl::BandStateGuard lock(*region, first_idx, last_idx);
+					for (size_t idx = first_idx; idx < last_idx; ++idx) {
+						if (region->pages[idx].hot == HOT_PROMOTING) {
+							region->pages[idx].hot = HOT_CANCELLED;
+						}
 					}
 				}
 			}

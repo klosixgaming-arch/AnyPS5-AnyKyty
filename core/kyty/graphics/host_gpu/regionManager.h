@@ -285,6 +285,43 @@ public:
 	[[nodiscard]] bool DeferredProtectionPending() const noexcept {
 		return m_deferred_protects.load(std::memory_order_acquire) != 0;
 	}
+	void BeginPendingUnprotect(std::span<const PageManager::DeferredRange> ranges) noexcept {
+		for (const auto& range: ranges) {
+			if (range.size == 0) continue;
+			const auto first_page = static_cast<size_t>((range.address - m_cpu_addr) / TRACKER_PAGE_SIZE);
+			const auto last_page  = static_cast<size_t>((range.address + range.size - 1 - m_cpu_addr) / TRACKER_PAGE_SIZE);
+			for (size_t page = first_page; page <= last_page; ++page) {
+				m_page_pending_unprotects[page].fetch_add(1, std::memory_order_acq_rel);
+			}
+			const auto first_band = first_page / CPU_DIRTY_CHUNK_PAGES;
+			const auto last_band  = last_page / CPU_DIRTY_CHUNK_PAGES;
+			for (size_t band = first_band; band <= last_band; ++band) {
+				m_pending_unprotects[band].fetch_add(1, std::memory_order_acq_rel);
+			}
+		}
+	}
+	void EndPendingUnprotect(std::span<const PageManager::DeferredRange> ranges) noexcept {
+		for (const auto& range: ranges) {
+			if (range.size == 0) continue;
+			const auto first_page = static_cast<size_t>((range.address - m_cpu_addr) / TRACKER_PAGE_SIZE);
+			const auto last_page  = static_cast<size_t>((range.address + range.size - 1 - m_cpu_addr) / TRACKER_PAGE_SIZE);
+			for (size_t page = first_page; page <= last_page; ++page) {
+				m_page_pending_unprotects[page].fetch_sub(1, std::memory_order_acq_rel);
+			}
+			const auto first_band = first_page / CPU_DIRTY_CHUNK_PAGES;
+			const auto last_band  = last_page / CPU_DIRTY_CHUNK_PAGES;
+			for (size_t band = first_band; band <= last_band; ++band) {
+				m_pending_unprotects[band].fetch_sub(1, std::memory_order_acq_rel);
+			}
+		}
+	}
+	[[nodiscard]] bool PendingUnprotectPage(size_t page) const noexcept {
+		return m_pending_unprotects[page / CPU_DIRTY_CHUNK_PAGES].load(std::memory_order_acquire) != 0 &&
+		       m_page_pending_unprotects[page].load(std::memory_order_acquire) != 0;
+	}
+	[[nodiscard]] bool PendingUnprotect(uint64_t offset) const noexcept {
+		return PendingUnprotectPage(static_cast<size_t>(offset / TRACKER_PAGE_SIZE));
+	}
 	void ApplyDeferredProtection(uint64_t vaddr, uint64_t size) {
 		TrackerTrace::Call trace(TrackerTrace::Op::ApplyDeferredProtection, m_cpu_addr / TRACKER_REGION_SIZE, vaddr, size);
 		m_page_manager.ReapplyProtection(vaddr, size);
@@ -348,7 +385,8 @@ public:
 		bool     tracked = false;
 	};
 
-	[[nodiscard]] WriteBlockProbe OpenWriteBlock(uint64_t offset, uint64_t block_size, bool open_block) KYTY_REQUIRES(lock) {
+	[[nodiscard]] WriteBlockProbe OpenWriteBlock(uint64_t offset, uint64_t block_size, bool open_block,
+	                                             DeferredRanges* deferred = nullptr) KYTY_REQUIRES(lock) {
 		const auto page  = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
 		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
 		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
@@ -357,7 +395,7 @@ public:
 		if (!open_block || m_gpu_dirty.Get(page)) {
 			return probe;
 		}
-		probe.opened = OpenBlockPages(page, first, last);
+		probe.opened = OpenBlockPages(page, first, last, deferred);
 		return probe;
 	}
 
@@ -368,8 +406,8 @@ public:
 		bool     done    = false;
 	};
 
-	[[nodiscard]] WriteFaultProbe FaultWrite(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size)
-	    KYTY_REQUIRES(lock) {
+	[[nodiscard]] WriteFaultProbe FaultWrite(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size,
+	                                         DeferredRanges* deferred = nullptr) KYTY_REQUIRES(lock) {
 		const auto page  = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
 		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
 		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
@@ -377,14 +415,14 @@ public:
 		NoteGuestWriteFault(offset);
 		if (open_block) {
 			if (!m_gpu_dirty.Get(page)) {
-				probe.opened = OpenBlockPages(page, first, last);
+				probe.opened = OpenBlockPages(page, first, last, deferred);
 				probe.done   = true;
 			}
 			return probe;
 		}
 		if (!m_gpu_dirty.Get(page)) {
 			const auto prefix = CleanGpuPrefix(offset, mark_size);
-			ChangeState<DirtySource::Cpu, true>(offset, prefix);
+			ChangeState<DirtySource::Cpu, true>(offset, prefix, deferred);
 			probe.done = true;
 		}
 		return probe;
@@ -441,34 +479,45 @@ public:
 	}
 
 	template <DirtySource source, bool enable>
-	void ChangeState(uint64_t offset, uint64_t size) KYTY_REQUIRES(lock) {
+	void ChangeState(uint64_t offset, uint64_t size, DeferredRanges* deferred = nullptr) KYTY_REQUIRES(lock) {
 		const auto [start, end] = GetPageRange(offset, size);
 		if constexpr (source == DirtySource::Cpu && enable) {
 			if (m_gpu_dirty.Any(start, end)) {
 				EXIT("CPU dirty state conflicts with GPU dirty state\n");
 			}
 		}
-		auto&      bits = GetBits<source>();
+		auto&      bits    = GetBits<source>();
 		RegionBits changed = enable ? RegionBits(~bits, start, end) : RegionBits(bits, start, end);
+		if constexpr (source == DirtySource::Cpu && enable) {
+			const size_t deferred_before = deferred != nullptr ? deferred->size() : 0;
+			if (deferred != nullptr) {
+				UpdateProtection<false, false>(changed, deferred);
+				if (deferred->size() > deferred_before) {
+					BeginPendingUnprotect(std::span<const PageManager::DeferredRange>(*deferred).subspan(deferred_before));
+				}
+			}
+			bits.SetRange(start, end);
+			for (auto& written: m_cpu_written) {
+				written.SetRangeAtomic(start, end);
+			}
+			AdvancePageCpuDirtyEpoch(start, end);
+			m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+			s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+			if (deferred == nullptr) {
+				UpdateProtection<false, false>(changed, nullptr);
+			}
+			return;
+		}
 		if constexpr (enable) {
 			bits.SetRange(start, end);
 		} else {
 			bits.UnsetRange(start, end);
 		}
 		if constexpr (source == DirtySource::Cpu) {
-			if constexpr (enable) {
-				for (auto& written: m_cpu_written) {
-					written.SetRangeAtomic(start, end);
-				}
-				AdvancePageCpuDirtyEpoch(start, end);
-				m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
-				s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
-			}
-			if constexpr (!enable) {
-				NoteOpenedUpload(nullptr, changed);
-			}
+			NoteOpenedUpload(nullptr, changed);
 			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
-			UpdateProtection<!enable, false>(changed);
+			UpdateProtection<true, false>(changed, deferred);
 		} else {
 			if constexpr (!enable) {
 				m_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -522,12 +571,45 @@ public:
 		}
 		RegionBits mask(bits, start, end);
 		if constexpr (clear) {
-			bits.UnsetRange(start, end);
 			if constexpr (source == DirtySource::Cpu) {
-				NoteOpenedUpload(&mask, mask);
-				m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
-				UpdateProtection<true, false>(mask, deferred);
+				bool any_unprotecting = false;
+				if (deferred != nullptr) {
+					const auto first_band = start / CPU_DIRTY_CHUNK_PAGES;
+					const auto last_band  = (end - 1) / CPU_DIRTY_CHUNK_PAGES;
+					for (auto band = first_band; band <= last_band; ++band) {
+						if (m_pending_unprotects[band].load(std::memory_order_acquire) != 0) {
+							any_unprotecting = true;
+							break;
+						}
+					}
+				}
+				if (!any_unprotecting) {
+					bits.UnsetRange(start, end);
+					NoteOpenedUpload(&mask, mask);
+					m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+					UpdateProtection<true, false>(mask, deferred);
+				} else {
+					RegionBits clean(mask);
+					const auto first_band = start / CPU_DIRTY_CHUNK_PAGES;
+					const auto last_band  = (end - 1) / CPU_DIRTY_CHUNK_PAGES;
+					for (auto band = first_band; band <= last_band; ++band) {
+						if (m_pending_unprotects[band].load(std::memory_order_acquire) != 0) {
+							const auto band_first = band * CPU_DIRTY_CHUNK_PAGES;
+							const auto band_last  = band_first + CPU_DIRTY_CHUNK_PAGES;
+							for (auto page = band_first; page < band_last; ++page) {
+								if (m_page_pending_unprotects[page].load(std::memory_order_acquire) != 0) {
+									clean.Unset(page);
+								}
+							}
+						}
+					}
+					bits &= ~clean;
+					NoteOpenedUpload(&mask, clean);
+					m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+					UpdateProtection<true, false>(clean, deferred);
+				}
 			} else {
+				bits.UnsetRange(start, end);
 				m_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
 				s_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
 				UpdateProtection<false, true>(mask);
@@ -551,12 +633,44 @@ public:
 		if (mask.None()) {
 			return;
 		}
-		for (const auto [first, last]: mask) {
-			m_cpu_dirty.UnsetRange(first, last);
+		bool any_unprotecting = false;
+		if (deferred != nullptr) {
+			const auto first_band = mask.FirstRange().first / CPU_DIRTY_CHUNK_PAGES;
+			const auto last_band  = (mask.LastRange().second - 1) / CPU_DIRTY_CHUNK_PAGES;
+			for (auto band = first_band; band <= last_band; ++band) {
+				if (m_pending_unprotects[band].load(std::memory_order_acquire) != 0) {
+					any_unprotecting = true;
+					break;
+				}
+			}
 		}
-		NoteOpenedUpload(&mask, mask);
-		m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
-		UpdateProtection<true, false>(mask, deferred);
+		if (!any_unprotecting) {
+			for (const auto [first, last]: mask) {
+				m_cpu_dirty.UnsetRange(first, last);
+			}
+			NoteOpenedUpload(&mask, mask);
+			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+			UpdateProtection<true, false>(mask, deferred);
+		} else {
+			RegionBits clean(mask);
+			const auto first_band = mask.FirstRange().first / CPU_DIRTY_CHUNK_PAGES;
+			const auto last_band  = (mask.LastRange().second - 1) / CPU_DIRTY_CHUNK_PAGES;
+			for (auto band = first_band; band <= last_band; ++band) {
+				if (m_pending_unprotects[band].load(std::memory_order_acquire) != 0) {
+					const auto band_first = band * CPU_DIRTY_CHUNK_PAGES;
+					const auto band_last  = band_first + CPU_DIRTY_CHUNK_PAGES;
+					for (auto page = band_first; page < band_last; ++page) {
+						if (m_page_pending_unprotects[page].load(std::memory_order_acquire) != 0) {
+							clean.Unset(page);
+						}
+					}
+				}
+			}
+			m_cpu_dirty &= ~clean;
+			NoteOpenedUpload(&mask, clean);
+			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+			UpdateProtection<true, false>(clean, deferred);
+		}
 		for (size_t index = 0; index < ranges.size(); index++) {
 			const auto [start, end] = GetPageRange(ranges[index].first, ranges[index].second);
 			for (const auto [first, last]: RegionBits(mask, start, end)) {
@@ -597,8 +711,9 @@ public:
 					busy.writes[page] = soon ? static_cast<uint8_t>(std::min(busy.writes[page] + 1, 255)) : 1;
 				}
 				busy.seen[page] = sync;
-				if (busy.writes[page] >= MinWrites && sync - busy.cleaned[page] < RevalidatePeriod &&
-				    !m_gpu_written.Get(page)) {
+				const bool unprotecting = deferred != nullptr && PendingUnprotectPage(page);
+				if (unprotecting || (busy.writes[page] >= MinWrites && sync - busy.cleaned[page] < RevalidatePeriod &&
+				                     !m_gpu_written.Get(page))) {
 					kept = true;
 				} else {
 					busy.writes[page]  = std::min(busy.writes[page], static_cast<uint8_t>(MinWrites - 1));
@@ -670,13 +785,14 @@ public:
 	}
 
 	template <typename Func>
-	void MarkCpuDirtyUnlessGpuDirty(uint64_t offset, uint64_t size, Func&& gpu_dirty) KYTY_REQUIRES(lock) {
+	void MarkCpuDirtyUnlessGpuDirty(uint64_t offset, uint64_t size, Func&& gpu_dirty,
+	                                DeferredRanges* deferred = nullptr) KYTY_REQUIRES(lock) {
 		const auto [start, end] = GetPageRange(offset, size);
 		for (const auto [first, last]: RegionBits(m_gpu_dirty, start, end)) {
 			gpu_dirty(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}
 		for (const auto [first, last]: RegionBits(~m_gpu_dirty, start, end)) {
-			ChangeState<DirtySource::Cpu, true>(first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
+			ChangeState<DirtySource::Cpu, true>(first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE, deferred);
 		}
 	}
 
@@ -749,7 +865,8 @@ private:
 		}
 	}
 
-	uint32_t OpenBlockPages(size_t page, size_t first, size_t last) KYTY_REQUIRES(lock) {
+	uint32_t OpenBlockPages(size_t page, size_t first, size_t last, DeferredRanges* deferred = nullptr)
+	    KYTY_REQUIRES(lock) {
 		RegionBits open(~m_gpu_dirty, first, last);
 		RegionBits noted(m_gpu_noted, first, last);
 		noted.Unset(page);
@@ -761,7 +878,7 @@ private:
 			opened += static_cast<uint32_t>(end - begin);
 		}
 		for (const auto [begin, end]: open) {
-			ChangeState<DirtySource::Cpu, true>(begin * TRACKER_PAGE_SIZE, (end - begin) * TRACKER_PAGE_SIZE);
+			ChangeState<DirtySource::Cpu, true>(begin * TRACKER_PAGE_SIZE, (end - begin) * TRACKER_PAGE_SIZE, deferred);
 		}
 		clean.Unset(page);
 		if (!clean.None()) {
@@ -850,6 +967,8 @@ private:
 	std::array<std::atomic<uint64_t>, TRACKER_REGION_PAGES> m_page_cpu_dirty_epoch {};
 	std::array<std::atomic<uint64_t>, CPU_DIRTY_CHUNKS>     m_chunk_cpu_dirty_epoch {};
 	std::atomic<uint32_t> m_deferred_protects {0};
+	std::array<std::atomic<uint32_t>, CPU_DIRTY_CHUNKS>     m_pending_unprotects {};
+	std::array<std::atomic<uint32_t>, TRACKER_REGION_PAGES> m_page_pending_unprotects {};
 
 	alignas(64) inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};
 	alignas(64) inline static std::atomic<uint64_t> s_gpu_clean_epoch {0};
