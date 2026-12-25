@@ -546,8 +546,10 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 	m_context.NoteFirstGuestCommand(true);
 	vk_buffer.dispatch(group_counts[0], group_counts[1], group_counts[2]);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	m_deferred_barrier       = true;
-	m_deferred_barrier_queue = m_guest_queue;
+	if (plan.writes) {
+		m_deferred_barrier       = true;
+		m_deferred_barrier_queue = m_guest_queue;
+	}
 	op->m_served             = true;
 	return true;
 }
@@ -719,7 +721,7 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 	if (args_addr != 0) {
 		args_synced = RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, indirect_args, 0,
 		                                         bound.module->info.shader_hash, dispatch_buffer, dispatch_offset,
-		                                         bound.writes && !will_chain);
+		                                         bound.writes && !will_chain, will_chain);
 	}
 
 	const std::array<std::span<const uint32_t>, 2>                 shader_data_spans {shader_data, {}};
@@ -769,8 +771,10 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 		vk_buffer.dispatch(groups[0], groups[1], groups[2]);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	m_deferred_barrier            = true;
-	m_deferred_barrier_queue      = m_guest_queue;
+	if (bound.writes) {
+		m_deferred_barrier            = true;
+		m_deferred_barrier_queue      = m_guest_queue;
+	}
 	OwnThin().current->m_served   = true;
 }
 

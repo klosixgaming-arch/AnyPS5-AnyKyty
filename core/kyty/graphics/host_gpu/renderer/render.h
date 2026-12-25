@@ -1163,7 +1163,8 @@ private:
 	[[nodiscard]] bool RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
 	                                              const vk::DispatchIndirectCommand& args, uint32_t shared_groups,
 	                                              uint64_t shader_hash, vk::Buffer& dispatch_buffer,
-	                                              uint64_t& dispatch_offset, bool include_write_hazard = false);
+	                                              uint64_t& dispatch_offset, bool include_write_hazard = false,
+	                                              bool compute_chained = false);
 	[[nodiscard]] bool TryThinDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
 	                                   const uint32_t (&groups)[3], uint32_t mode, bool async_compute,
 	                                   uint64_t args_addr = 0, bool cpu_args = false,
