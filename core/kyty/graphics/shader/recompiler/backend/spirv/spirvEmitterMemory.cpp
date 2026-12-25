@@ -12,15 +12,28 @@
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
 
-void EmitLdsLaneSync(EmitterState& state, const IR::MemoryInfo& mem) {
+void EmitLdsLaneSync(EmitterState& state, const IR::MemoryInfo& mem, bool is_write) {
+	if (mem.kind == IR::ResourceKind::FlatLocal) {
+		if (is_write) {
+			state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+		} else if (state.lds_sync_state == EmitterState::LdsSyncState::Clean) {
+			state.lds_sync_state = EmitterState::LdsSyncState::Read;
+		}
+		return;
+	}
 	if (!state.profile.lds_lane_sync || state.program.stage != ShaderType::Compute || mem.kind != IR::ResourceKind::Lds ||
 	    state.lane_count != 2 ||
 	    state.lds_storage_class != spv::StorageClassWorkgroup || state.program.info.bvh_stack) {
 		return;
 	}
-	state.builder.AddFunction(
-	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup), ConstantU32(state, spv::ScopeWorkgroup),
-	    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask));
+	const bool need_sync = is_write ? state.lds_sync_state != EmitterState::LdsSyncState::Clean
+	                                : state.lds_sync_state == EmitterState::LdsSyncState::Dirty;
+	if (need_sync) {
+		state.builder.AddFunction(
+		    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup), ConstantU32(state, spv::ScopeWorkgroup),
+		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask));
+	}
+	state.lds_sync_state = is_write ? EmitterState::LdsSyncState::Dirty : EmitterState::LdsSyncState::Read;
 }
 
 uint32_t AndCondition(EmitterState& state, uint32_t lhs, uint32_t rhs) {
@@ -4839,6 +4852,9 @@ uint32_t EmitPrivateAtomic32Value(ValueEmitContext& ctx, const IR::Inst& inst, u
 
 uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& mem = ctx.Memory(inst);
+	if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::FlatLocal) {
+		ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+	}
 	if (mem.kind == IR::ResourceKind::IndirectBuffer) return AtomicIndirectBuffer(ctx, inst);
 	const UnorderedUpdateScope unordered(ctx.state, UnorderedSharedUpdate(inst));
 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
@@ -4886,6 +4902,7 @@ uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
+	state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
 	const auto& mem = ctx.Memory(inst);
 	EnsureLdsStorage(state);
 	const auto address = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
@@ -4976,7 +4993,8 @@ uint32_t EmitBufferFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 void EmitSharedFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto& mem       = ctx.Memory(inst);
+	ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+	const auto& mem          = ctx.Memory(inst);
 	const bool  max_value = inst.GetOpcode() == IR::ValueOpcode::SharedAtomicFMax32;
 	const UnorderedUpdateScope unordered(
 	    ctx.state, inst.HasUses() ? std::nullopt
@@ -5191,7 +5209,7 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  op  = inst.GetOpcode();
 	const auto& mem = ctx.Memory(inst);
 	if (op == IR::ValueOpcode::LoadAddressU32 && mem.planning_only) return;
-	EmitLdsLaneSync(ctx.state, mem);
+	EmitLdsLaneSync(ctx.state, mem, false);
 	const auto buffer_components = IR::BufferComponentCount(op);
 	const auto shared_components = IR::SharedComponentCount(op);
 	const auto address_info      = IR::AddressOpcodeInfoOf(op);
@@ -5237,7 +5255,7 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  buffer_components = IR::BufferComponentCount(op);
 	const auto  shared_components = IR::SharedComponentCount(op);
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();
-	EmitLdsLaneSync(ctx.state, mem);
+	EmitLdsLaneSync(ctx.state, mem, true);
 	if (mem.kind == IR::ResourceKind::FlatLocal)
 		StoreLocalFlat(ctx, inst);
 	else if (mem.kind == IR::ResourceKind::IndirectBuffer && mem.formatted)
@@ -5261,12 +5279,14 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitSharedIncDec(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto replacement =
+	ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+	const auto replacement   =
 	    inst.GetOpcode() == IR::ValueOpcode::SharedAtomicInc32 ? AtomicIncrement : AtomicDecrement;
 	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst), replacement);
 }
 
 void EmitSharedAtomicMaskedOr32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
 	const auto keep = Unary(ctx.state, spv::OpNot, TypeU32(ctx.state), ctx.Arg(inst, 1));
 	EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
 	                 [keep](EmitterState& state, uint32_t old, uint32_t value) {

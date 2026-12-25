@@ -812,6 +812,9 @@ void EmitBarrier(EmitterState& state) {
 	                                    : spv::MemorySemanticsAcquireReleaseMask | memory;
 	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
 	                          ConstantU32(state, memory_scope), ConstantU32(state, semantics));
+	if (!tessellation && state.lds_storage_class == spv::StorageClassWorkgroup) {
+		state.lds_sync_state = EmitterState::LdsSyncState::Clean;
+	}
 }
 
 uint32_t EmitLaneId(EmitterState& state) {
