@@ -45,6 +45,7 @@ struct Profile {
 	bool mesh_lds_padding = false;
 	bool maximal_reconvergence = false;
 	bool subgroup_extended_types = false;
+	bool select_guarded_loads = false;
 };
 
 inline constexpr Profile DefaultProfile {};

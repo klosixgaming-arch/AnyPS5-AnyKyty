@@ -12,6 +12,7 @@ struct ManifestModule;
 
 bool LdsLaneSyncEnabled();
 bool F32ProductNoContractionEnabled();
+bool SelectGuardedLoadsEnabled();
 void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native);
 
 struct ShaderKeySwitches {

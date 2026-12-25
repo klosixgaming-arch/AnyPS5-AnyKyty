@@ -34,6 +34,18 @@ bool F32ProductNoContractionEnabled() {
 	return enabled;
 }
 
+bool SelectGuardedLoadsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SELECT_GUARDED_LOADS");
+		const bool  on    = value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+		if (on) {
+			Log::WriteToConsoleAndLog("select guarded loads: on\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
+
 std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPipelineKey& key) const {
 	return XXH3_64bits(&key, sizeof(key));
 }

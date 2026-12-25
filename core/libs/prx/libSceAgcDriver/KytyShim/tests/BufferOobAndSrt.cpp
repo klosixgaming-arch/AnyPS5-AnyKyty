@@ -264,9 +264,12 @@ std::array<uint32_t, 4> MakeStructuredBufferDesc(const void* data, uint32_t stri
 
 void RunSingleBufferShader(const Gpu& gpu, const char* label, std::span<const uint32_t> code,
                            std::vector<uint32_t>& words, uint32_t records, uint32_t oob_select,
-                           uint32_t wave_size) {
+                           uint32_t wave_size, const Recompiler::Spirv::Profile* profile = nullptr,
+                           uint32_t format_bits = 0u, uint32_t* branch_count = nullptr,
+                           uint32_t* phi_count = nullptr) {
 	std::array<uint32_t, UserDataDwords> user_data {};
-	const auto desc = MakeStructuredBufferDesc(words.data(), 16u, records, oob_select);
+	auto                                 desc = MakeStructuredBufferDesc(words.data(), 16u, records, oob_select);
+	desc[3] |= (format_bits & 0x7fu) << 12u;
 	std::ranges::copy(desc, user_data.begin());
 
 	ShaderComputeInputInfo compute;
@@ -283,6 +286,9 @@ void RunSingleBufferShader(const Gpu& gpu, const char* label, std::span<const ui
 	options.shader_hash        = 0x28220001u;
 	options.user_data          = user_data;
 	options.input_info.compute = &compute;
+	if (profile != nullptr) {
+		options.profile = profile;
+	}
 
 	const auto                       source     = Recompiler::PrepareShaderSource(code, options);
 	auto                             translated = Recompiler::TranslateProgram(source.decoded, options);
@@ -294,6 +300,20 @@ void RunSingleBufferShader(const Gpu& gpu, const char* label, std::span<const ui
 	        std::string(label) + ": failed to materialize resources");
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
 	RequireValidSpirv(compiled.spirv, label);
+	if (branch_count != nullptr || phi_count != nullptr) {
+		uint32_t branches = 0u;
+		uint32_t phis     = 0u;
+		for (size_t i = 5u; i < compiled.spirv.size();) {
+			const uint32_t word_count = compiled.spirv[i] >> 16u;
+			const uint32_t opcode     = compiled.spirv[i] & 0xffffu;
+			Require(word_count != 0u && i + word_count <= compiled.spirv.size(), "truncated SPIR-V");
+			if (opcode == static_cast<uint32_t>(spv::OpBranchConditional)) ++branches;
+			if (opcode == static_cast<uint32_t>(spv::OpPhi)) ++phis;
+			i += word_count;
+		}
+		if (branch_count != nullptr) *branch_count = branches;
+		if (phi_count != nullptr) *phi_count = phis;
+	}
 
 	const auto  info         = std::move(compiled.program).TakeCompiledInfo();
 	const auto& layout       = info.bindings;
@@ -797,6 +817,88 @@ void TestExtractResourcePlanMemoizationStress() {
 	      "memoized DAG materialization mismatch");
 }
 
+void TestSelectGuardedLoadsGpuExecution(const Gpu& gpu) {
+	Recompiler::Spirv::Profile branch_profile {};
+	branch_profile.robust_buffer_access = true;
+	branch_profile.select_guarded_loads = false;
+
+	Recompiler::Spirv::Profile select_profile = branch_profile;
+	select_profile.select_guarded_loads       = true;
+
+	std::vector<uint32_t> load_code;
+	AppendVMovU32(load_code, 0u, 0u);
+	AppendVMovU32(load_code, 1u, 1u);
+	AppendVMovU32(load_code, 2u, 5u);
+	AppendVMovU32(load_code, 20u, 2u);
+	AppendVMovU32(load_code, 21u, 3u);
+	AppendMubuf(load_code, 0x08u, 4u, 0u, 0u, 0u, true);
+	AppendMubuf(load_code, 0x08u, 5u, 2u, 0u, 0u, true);
+	AppendMubuf(load_code, 0x0du, 6u, 0u, 0u, 0u, true);
+	AppendMubuf(load_code, 0x0du, 8u, 2u, 0u, 0u, true);
+	AppendMubuf(load_code, 0x03u, 12u, 0u, 0u, 0u, true);
+	AppendMubuf(load_code, 0x03u, 16u, 2u, 0u, 0u, true);
+	AppendWait(load_code);
+	AppendMubuf(load_code, 0x1cu, 4u, 1u, 0u, 0u, true);
+	AppendMubuf(load_code, 0x1cu, 5u, 1u, 0u, 4u, true);
+	AppendMubuf(load_code, 0x1cu, 6u, 1u, 0u, 8u, true);
+	AppendMubuf(load_code, 0x1cu, 7u, 1u, 0u, 12u, true);
+	AppendMubuf(load_code, 0x1cu, 8u, 20u, 0u, 0u, true);
+	AppendMubuf(load_code, 0x1cu, 9u, 20u, 0u, 4u, true);
+	AppendMubuf(load_code, 0x1cu, 12u, 20u, 0u, 8u, true);
+	AppendMubuf(load_code, 0x1cu, 15u, 20u, 0u, 12u, true);
+	AppendMubuf(load_code, 0x1cu, 16u, 21u, 0u, 0u, true);
+	AppendMubuf(load_code, 0x1cu, 19u, 21u, 0u, 4u, true);
+	AppendWait(load_code);
+	AppendEnd(load_code);
+
+	constexpr uint32_t Format32x4Float = 77u;
+	std::vector<uint32_t> seed(16u, 0xdeadbeefu);
+	seed[0] = 0x3f80005au;
+	seed[1] = 0x40000000u;
+	seed[2] = 0x40400000u;
+	seed[3] = 0x40800000u;
+
+	std::vector<uint32_t> branch_words = seed;
+	std::vector<uint32_t> select_words = seed;
+	uint32_t              branch_br    = 0u;
+	uint32_t              branch_phi   = 0u;
+	uint32_t              select_br    = 0u;
+	uint32_t              select_phi   = 0u;
+	RunSingleBufferShader(gpu, "select_guarded_loads_branch", load_code, branch_words, 4u, 0u, 32u,
+	                      &branch_profile, Format32x4Float, &branch_br, &branch_phi);
+	RunSingleBufferShader(gpu, "select_guarded_loads_select", load_code, select_words, 4u, 0u, 32u,
+	                      &select_profile, Format32x4Float, &select_br, &select_phi);
+	Check(select_br < branch_br && select_phi < branch_phi,
+	      "select_guarded_loads did not reduce conditional branches and phis (" +
+	          std::to_string(branch_br) + "/" + std::to_string(branch_phi) + " -> " +
+	          std::to_string(select_br) + "/" + std::to_string(select_phi) + ")");
+	Check(branch_words == select_words, "select_guarded_loads diverged from branch results");
+	Check(select_words[4] == 0x5au && select_words[5] == 0u, "subword in-bounds/OOB mismatch");
+	Check(select_words[6] == seed[0] && select_words[7] == seed[1] && select_words[8] == 0u &&
+	          select_words[9] == 0u,
+	      "dwordx2 in-bounds/OOB mismatch");
+	Check(select_words[10] == seed[0] && select_words[11] == seed[3] && select_words[12] == 0u &&
+	          select_words[13] == 0u,
+	      "formatted xyzw in-bounds/OOB fallback mismatch");
+
+	std::vector<uint32_t> coherent_code;
+	AppendVMovU32(coherent_code, 0u, 0u);
+	AppendMubuf(coherent_code, 0x0cu, 4u, 0u, 0u, 0u, true, true);
+	AppendWait(coherent_code);
+	AppendMubuf(coherent_code, 0x1cu, 4u, 0u, 0u, 4u, true);
+	AppendWait(coherent_code);
+	AppendEnd(coherent_code);
+	std::vector<uint32_t> coh_branch = seed;
+	std::vector<uint32_t> coh_select = seed;
+	uint32_t              cb = 0u, cp = 0u, sb = 0u, sp = 0u;
+	RunSingleBufferShader(gpu, "select_guarded_coherent_branch", coherent_code, coh_branch, 2u, 0u, 32u,
+	                      &branch_profile, 0u, &cb, &cp);
+	RunSingleBufferShader(gpu, "select_guarded_coherent_select", coherent_code, coh_select, 2u, 0u, 32u,
+	                      &select_profile, 0u, &sb, &sp);
+	Check(sb == cb && sp == cp && coh_branch == coh_select,
+	      "coherent buffer load must keep branch guard");
+}
+
 }
 
 int main() {
@@ -810,6 +912,7 @@ int main() {
 	if (!gpu) return NoDevice(why);
 	std::printf("%s: GPU=%s\n", Name, gpu->name.c_str());
 	TestWrappedIndexGpuExecution(*gpu);
+	TestSelectGuardedLoadsGpuExecution(*gpu);
 	CloseGpu(*gpu);
 
 	if (g_failures != 0u) {
