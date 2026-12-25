@@ -364,23 +364,28 @@ bool F32CompareFlushSkipsNormalImmediate() {
 	namespace Recompiler = KytyFuzz::Recompiler;
 	namespace IR         = KytyFuzz::IR;
 	struct Variant {
-		const char* name;
-		bool        lhs_imm;
-		uint32_t    lhs_bits;
-		bool        rhs_imm;
-		uint32_t    rhs_bits;
-		bool        flush;
-		size_t      expected_flushes;
+		const char*     name;
+		IR::ValueOpcode op;
+		bool            lhs_imm;
+		uint32_t        lhs_bits;
+		bool            rhs_imm;
+		uint32_t        rhs_bits;
+		bool            flush;
+		size_t          expected_flushes;
+		size_t          expected_selects;
 	};
-	const std::array<Variant, 8> variants {{
-	    {"dyn_vs_one", false, 0u, true, 0x3f800000u, true, 0u},
-	    {"dyn_vs_zero", false, 0u, true, 0x00000000u, true, 1u},
-	    {"dyn_vs_dyn", false, 0u, false, 0u, true, 2u},
-	    {"dyn_vs_pos_denorm", false, 0u, true, 0x00400000u, true, 1u},
-	    {"dyn_vs_flt_min", false, 0u, true, 0x00800000u, true, 0u},
-	    {"dyn_vs_neg_denorm", false, 0u, true, 0x80400000u, true, 1u},
-	    {"dyn_vs_dyn_no_flush", false, 0u, false, 0u, false, 0u},
-	    {"one_vs_dyn", true, 0x3f800000u, false, 0u, true, 0u},
+	const std::array<Variant, 11> variants {{
+	    {"dyn_vs_one", IR::ValueOpcode::FPOrdLessThan32, false, 0u, true, 0x3f800000u, true, 0u, 1u},
+	    {"dyn_vs_zero", IR::ValueOpcode::FPOrdLessThan32, false, 0u, true, 0x00000000u, true, 0u, 1u},
+	    {"zero_vs_dyn", IR::ValueOpcode::FPOrdLessThan32, true, 0x00000000u, false, 0u, true, 0u, 1u},
+	    {"dyn_vs_dyn", IR::ValueOpcode::FPOrdLessThan32, false, 0u, false, 0u, true, 2u, 3u},
+	    {"dyn_vs_pos_denorm", IR::ValueOpcode::FPOrdLessThan32, false, 0u, true, 0x00400000u, true, 0u, 1u},
+	    {"dyn_vs_flt_min", IR::ValueOpcode::FPOrdLessThan32, false, 0u, true, 0x00800000u, true, 0u, 1u},
+	    {"dyn_vs_neg_denorm", IR::ValueOpcode::FPOrdLessThan32, false, 0u, true, 0x80400000u, true, 0u, 1u},
+	    {"dyn_vs_dyn_no_flush", IR::ValueOpcode::FPOrdLessThan32, false, 0u, false, 0u, false, 0u, 1u},
+	    {"one_vs_dyn", IR::ValueOpcode::FPOrdLessThan32, true, 0x3f800000u, false, 0u, true, 0u, 1u},
+	    {"dyn_eq_zero", IR::ValueOpcode::FPOrdEqual32, false, 0u, true, 0x00000000u, true, 1u, 1u},
+	    {"dyn_eq_pos_denorm", IR::ValueOpcode::FPOrdEqual32, false, 0u, true, 0x00400000u, true, 1u, 1u},
 	}};
 	for (const auto& v: variants) {
 		IR::Program program;
@@ -404,7 +409,7 @@ bool F32CompareFlushSkipsNormalImmediate() {
 		const auto rhs = make_arg(v.rhs_imm, v.rhs_bits, 1u);
 		IR::FPCompareFlags flags {};
 		flags.flush_input_denorms = v.flush;
-		auto& cmp = block.AppendNewInst(IR::ValueOpcode::FPOrdLessThan32, {lhs, rhs});
+		auto& cmp = block.AppendNewInst(v.op, {lhs, rhs});
 		cmp.SetFlags(flags);
 		auto& sel = block.AppendNewInst(IR::ValueOpcode::SelectU32,
 		                                {IR::Value(&cmp), IR::Value(0x3f800000u), IR::Value(0u)});
@@ -431,7 +436,8 @@ bool F32CompareFlushSkipsNormalImmediate() {
 			std::printf("float-mode-bits: FAILED %s invalid SPIR-V: %s\n", v.name, validation.c_str());
 			return false;
 		}
-		size_t fabs_count = 0u;
+		size_t fabs_count   = 0u;
+		size_t select_count = 0u;
 		std::set<uint32_t> fabs_operands;
 		for (size_t offset = 5u; offset < spirv.size();) {
 			const uint32_t count = spirv[offset] >> 16u;
@@ -440,12 +446,16 @@ bool F32CompareFlushSkipsNormalImmediate() {
 			if (opcode == spv::OpExtInst && count == 6u && spirv[offset + 4u] == GLSLstd450FAbs) {
 				fabs_operands.insert(spirv[offset + 5u]);
 				fabs_count++;
+			} else if (opcode == spv::OpSelect) {
+				select_count++;
 			}
 			offset += count;
 		}
-		if (fabs_count != v.expected_flushes || fabs_operands.size() != fabs_count) {
-			std::printf("float-mode-bits: FAILED %s expected %zu FAbs flushes, got %zu (unique %zu)\n",
-			            v.name, v.expected_flushes, fabs_count, fabs_operands.size());
+		if (fabs_count != v.expected_flushes || fabs_operands.size() != fabs_count ||
+		    select_count != v.expected_selects) {
+			std::printf("float-mode-bits: FAILED %s expected %zu FAbs / %zu Select, got %zu (unique %zu) / %zu\n",
+			            v.name, v.expected_flushes, v.expected_selects, fabs_count, fabs_operands.size(),
+			            select_count);
 			return false;
 		}
 	}
