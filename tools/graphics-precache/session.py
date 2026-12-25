@@ -108,9 +108,8 @@ def main():
     if sessions[:2] != ["# kyty shader use order v1", "S"] or sessions.count("S") != 1:
         raise ValueError("expected a single use-order session")
     used = set(sessions[2:])
-    xxh = ctypes.CDLL(ctypes.util.find_library("xxhash")).XXH3_64bits
-    xxh.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    xxh.restype = ctypes.c_uint64
+    from catalog import xxhash
+    xxh = xxhash()
     observed = {ident: m for ident, m in modules.items() if program_hash(m[1], xxh) in used}
     selected = {ident: m for ident, m in observed.items() if m[0] != "cs"}
     matched = {program_hash(m[1], xxh) for m in observed.values()}

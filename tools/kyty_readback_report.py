@@ -57,7 +57,7 @@ def main():
     parser = argparse.ArgumentParser(description="Rank readback costs in one process log. Times are cumulative seconds.")
     parser.add_argument("log", type=Path)
     parser.add_argument("--top", type=int, default=10)
-    parser.add_argument("--thread", choices=["cp", "other"])
+    parser.add_argument("--thread", choices=["cp", "gpu", "other"])
     args = parser.parse_args()
     with args.log.open(encoding="utf-8", errors="replace") as log:
         rows, replay = read(log)

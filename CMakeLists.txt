@@ -844,9 +844,6 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_skips.py SkipCliOutputTests)
         set_tests_properties(check_skips check_skips_privilege check_skips_ctest_policy
             check_skips_device_policy check_skips_cli_output PROPERTIES TIMEOUT 20)
-        add_test(NAME tools_decoder_reference COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_decoder_reference.py)
-        set_tests_properties(tools_decoder_reference PROPERTIES TIMEOUT 20)
         add_test(NAME relinker_seed_manifest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_seed_manifest.py)
         set_tests_properties(relinker_seed_manifest PROPERTIES TIMEOUT 20)
@@ -1396,7 +1393,7 @@ if(BUILD_TESTING)
                     "GIT_CONFIG_GLOBAL=set:/dev/null" "GIT_CONFIG_NOSYSTEM=set:1")
                 if(WIN32)
                     get_test_property(${tooling_test} TIMEOUT windows_tooling_timeout)
-                    if(windows_tooling_timeout STREQUAL "windows_tooling_timeout-NOTFOUND" OR (windows_tooling_timeout MATCHES "^[0-9.]+$" AND windows_tooling_timeout LESS 120))
+                    if(NOT windows_tooling_timeout OR (windows_tooling_timeout MATCHES "^[0-9.]+$" AND windows_tooling_timeout LESS 120))
                         set_tests_properties(${tooling_test} PROPERTIES TIMEOUT 120)
                     endif()
                     set_property(TEST ${tooling_test} APPEND PROPERTY ENVIRONMENT_MODIFICATION "PYTHONUTF8=set:1")

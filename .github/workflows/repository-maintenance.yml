@@ -87,7 +87,7 @@ jobs:
         (github.event.workflow_run.event == 'pull_request' ||
          (github.event.workflow_run.event == 'push' && github.event.workflow_run.name == 'Staged integration' &&
           startsWith(github.event.workflow_run.head_branch, 'test/integrate-')))) ||
-       (github.event_name == 'workflow_dispatch' && !inputs.pull_request && !inputs.thread) ||
+       (github.event_name == 'workflow_dispatch' && !inputs.pull_request && !inputs.thread && !inputs.dry_run) ||
        (github.event_name == 'pull_request_target' && github.event.label.name == 'automerge'))
     runs-on: ubuntu-latest
     timeout-minutes: 10

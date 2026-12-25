@@ -54,7 +54,7 @@ def cache_identity(cache):
     stems = [name[:-len(".shared.kpm")] for name in os.listdir(cache) if name.endswith(".shared.kpm")]
     if len(stems) != 1 or "_" not in stems[0]:
         raise ValueError(f"{cache}: expected exactly one <title>_<version>.shared.kpm")
-    return tuple(stems[0].split("_", 1))
+    return tuple(stems[0].rsplit("_", 1))
 
 
 def store_stamp(cache, title):

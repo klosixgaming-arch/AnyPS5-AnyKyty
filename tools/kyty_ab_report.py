@@ -187,7 +187,8 @@ def analyse(folder, log, start_step="measure", skip=0.0, wait_max=10.0):
         if vkcount is not None:
             frames = inside(vkcount, start, end)
             weight = sum(window["fps"] * window["dt"] for window in frames)
-            phase["vk_fps"] = sum(window["fps"] * window["dt"] for window in frames) / sum(window["dt"] for window in frames) if frames else None
+            span = sum(window["dt"] for window in frames)
+            phase["vk_fps"] = weight / span if span else None
             phase["draws_per_image"] = sum(window["dpf"] * window["fps"] * window["dt"] for window in frames) / weight if weight else None
             phase["vk_windows"] = len(frames)
         if threads is not None:
@@ -285,7 +286,8 @@ def render(result, out):
                   f"longest frame {optional(data['longest_ms'], 1)} ms, {data['long_frames']} frames of 50 ms or more\n")
     a, b = per_arm["A"], per_arm["B"]
     if a["fps"] is not None and b["fps"] is not None:
-        out.write(f"  B - A: {b['fps'] - a['fps']:+.2f} img/s ({(b['fps'] / a['fps'] - 1) * 100:+.1f} %)\n")
+        percent = f" ({(b['fps'] / a['fps'] - 1) * 100:+.1f} %)" if a["fps"] else ""
+        out.write(f"  B - A: {b['fps'] - a['fps']:+.2f} img/s{percent}\n")
     drift = result["drift_cancelled"]
     if drift:
         out.write(f"  drift-cancelled B - A over {drift['count']} B phase(s): {drift['mean']:+.2f} img/s"
@@ -318,7 +320,8 @@ def render_markdown(result, out):
                   f"{optional(data['longest_ms'], 1)} | {data['long_frames']} |\n")
     difference = "-"
     if a["fps"] is not None and b["fps"] is not None:
-        difference = f"{b['fps'] - a['fps']:+.2f} ({(b['fps'] / a['fps'] - 1) * 100:+.1f} %)"
+        percent = f" ({(b['fps'] / a['fps'] - 1) * 100:+.1f} %)" if a["fps"] else ""
+        difference = f"{b['fps'] - a['fps']:+.2f}{percent}"
     out.write(f"| B - A | - | {difference} | - | - | - | - |\n")
     drift = result["drift_cancelled"]
     difference = f"{drift['mean']:+.2f} (standard error {optional(drift['standard_error'])})" if drift else "-"
