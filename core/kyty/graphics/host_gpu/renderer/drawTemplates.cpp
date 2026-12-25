@@ -135,10 +135,15 @@ uint64_t DrawContextKey(const HW::Context& context) {
 }
 
 uint64_t DrawUserConfigKey(const HW::UserConfig& user_config) {
-	HW::UserConfig copy = user_config;
-	copy.SetIndexOffset(0);
-	copy.SetObjectId(0);
-	return XXH3_64bits(&copy, sizeof(copy));
+	const auto&                   ge   = user_config.GetGeControl();
+	const auto&                   vgpr = user_config.GetGeUserVgprEn();
+	const std::array<uint32_t, 4> words {
+	    static_cast<uint32_t>(user_config.GetPrimType()),
+	    user_config.GetPrimitiveResetControl(),
+	    (static_cast<uint32_t>(ge.vertex_group_size) << 16u) | static_cast<uint32_t>(ge.primitive_group_size),
+	    (vgpr.vgpr1 ? 1u : 0u) | (vgpr.vgpr2 ? 2u : 0u) | (vgpr.vgpr3 ? 4u : 0u),
+	};
+	return XXH3_64bits(words.data(), sizeof(words));
 }
 
 uint64_t DrawStateKey(uint64_t resource_key, uint64_t context_key, uint64_t user_config_key,
