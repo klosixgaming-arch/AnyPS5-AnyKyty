@@ -293,6 +293,122 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	const auto& resources = *input.stage.resources;
 	const auto& fill      = resources.uniform_fill;
 	auto&       cache     = command.GetContext().GetTextureCache();
+	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Copy) {
+		if (fill.words == 0 || fill.words > 4 || fill.resource >= resources.buffers.size() ||
+		    fill.source >= resources.buffers.size() || fill.resource == fill.source) {
+			return false;
+		}
+		if (input.threads_num[0] == 0 || input.threads_num[0] != fill.group_stride[0] ||
+		    input.threads_num[1] != 1 || input.threads_num[2] != 1 || group_x == 0 || group_y != 1 ||
+		    group_z != 1 || mode != (input.dispatch_thread_dimensions ? 0x61u : 0x41u)) {
+			return false;
+		}
+		if (input.dispatch_thread_dimensions &&
+		    (input.dispatch_threads_num[0] != group_x || input.dispatch_threads_num[1] != 1 ||
+		     input.dispatch_threads_num[2] != 1)) {
+			return false;
+		}
+		const uint64_t invocations = input.dispatch_thread_dimensions
+		                                 ? group_x
+		                                 : static_cast<uint64_t>(group_x) * input.threads_num[0];
+		if (invocations == 0 || invocations > uint64_t {UINT32_MAX} + 1) {
+			return false;
+		}
+		const auto destination =
+		    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.resource]);
+		const auto source =
+		    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.source]);
+		const bool raw = fill.pattern_elements != 0u;
+		if (destination.Base48() == 0 || source.Base48() == 0 || destination.SwizzleEnabled() ||
+		    source.SwizzleEnabled() || destination.IndexStride() != 0 || source.IndexStride() != 0 ||
+		    destination.AddTid() || source.AddTid() || destination.OutOfBounds() == 3 ||
+		    source.OutOfBounds() == 3) {
+			return false;
+		}
+		uint64_t element_size = static_cast<uint64_t>(fill.words) * sizeof(uint32_t);
+		if (raw) {
+			if (destination.Stride() != element_size || source.Stride() != element_size) {
+				return false;
+			}
+		} else {
+			if (destination.Format() != source.Format() || destination.Stride() != source.Stride()) {
+				return false;
+			}
+			const auto format       = destination.Format();
+			const bool valid_format = [&] {
+				if (fill.words == 1) {
+					if (destination.DstSelX() != 4 || source.DstSelX() != 4) return false;
+					if (destination.Stride() == 4 &&
+					    (format == Prospero::BufferFormat::k32UInt ||
+					     format == Prospero::BufferFormat::k32SInt ||
+					     format == Prospero::BufferFormat::k32Float)) {
+						element_size = 4;
+						return true;
+					}
+					if (destination.Stride() == 2 &&
+					    (format == Prospero::BufferFormat::k16UInt ||
+					     format == Prospero::BufferFormat::k16SInt ||
+					     format == Prospero::BufferFormat::k16UNorm)) {
+						element_size = 2;
+						return true;
+					}
+					if (destination.Stride() == 1 &&
+					    (format == Prospero::BufferFormat::k8UInt ||
+					     format == Prospero::BufferFormat::k8SInt ||
+					     format == Prospero::BufferFormat::k8UNorm)) {
+						element_size = 1;
+						return true;
+					}
+					return false;
+				}
+				if (destination.Stride() != element_size) return false;
+				if (fill.words == 2) {
+					return destination.DstSelXY() == 0x2cu && source.DstSelXY() == 0x2cu &&
+					       (format == Prospero::BufferFormat::k32_32UInt ||
+					        format == Prospero::BufferFormat::k32_32SInt ||
+					        format == Prospero::BufferFormat::k32_32Float);
+				}
+				if (fill.words == 3) {
+					return destination.DstSelXYZ() == 0x1acu && source.DstSelXYZ() == 0x1acu &&
+					       (format == Prospero::BufferFormat::k32_32_32UInt ||
+					        format == Prospero::BufferFormat::k32_32_32SInt ||
+					        format == Prospero::BufferFormat::k32_32_32Float);
+				}
+				return destination.DstSelXYZW() == 0xfacu && source.DstSelXYZW() == 0xfacu &&
+				       (format == Prospero::BufferFormat::k32_32_32_32UInt ||
+				        format == Prospero::BufferFormat::k32_32_32_32SInt ||
+				        format == Prospero::BufferFormat::k32_32_32_32Float);
+			}();
+			if (!valid_format) {
+				return false;
+			}
+		}
+		const uint64_t elements = std::min<uint64_t>(invocations, destination.NumRecords());
+		if (elements == 0 || source.NumRecords() < elements) {
+			return false;
+		}
+		const uint64_t bytes = elements * element_size;
+		if (bytes == 0 || bytes > UINT32_MAX || bytes > UINT64_MAX - destination.Base48() ||
+		    bytes > UINT64_MAX - source.Base48()) {
+			return false;
+		}
+		if (destination.Base48() < source.Base48() + bytes &&
+		    source.Base48() < destination.Base48() + bytes) {
+			return false;
+		}
+		if (!m_context.IsMapped(destination.Base48(), bytes) ||
+		    !m_context.IsMapped(source.Base48(), bytes) ||
+		    cache.IsRegionRegistered(destination.Base48(), bytes)) {
+			return false;
+		}
+		if (!FillSourcesDisjoint(resources.buffers, {destination.Base48(), bytes}, fill.resource)) {
+			return false;
+		}
+		m_context.GetOcclusionQueries().WaitForCounters(source.Base48(), bytes);
+		m_context.GetBufferCache().CopyBuffer(destination.Base48(), source.Base48(), bytes, false,
+		                                      false);
+		return true;
+	}
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Replicate) {
 		if (!(mode == 0x41u && !input.dispatch_thread_dimensions &&
 		      input.threads_num[0] == 64 && input.threads_num[1] == 1 && input.threads_num[2] == 1 &&

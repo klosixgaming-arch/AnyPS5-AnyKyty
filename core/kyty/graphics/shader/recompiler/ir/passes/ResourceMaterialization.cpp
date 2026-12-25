@@ -2860,9 +2860,15 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 		}
 		if (visited.size() != program.blocks.size()) return {};
 	}
-	if (store == nullptr) return {};
-	for (const auto& buffer: program.info.buffers) {
-		if (buffer.read && (!buffer.scalar || buffer.written)) return {};
+	if (store == nullptr || !program.info.self_sized_buffers.empty()) return {};
+	uint32_t vector_read_buffer = UINT32_MAX;
+	for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
+		const auto& buffer = program.info.buffers[i];
+		if (buffer.read && buffer.written) return {};
+		if (buffer.read && !buffer.scalar) {
+			if (vector_read_buffer != UINT32_MAX) return {};
+			vector_read_buffer = i;
+		}
 	}
 	const auto& memory = program.memory_info.at(store->Flags<MemoryFlags>().index);
 	UniformFillPlan result;
@@ -2870,6 +2876,7 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 	Value data;
 	Value guard(true);
 	if (store->GetOpcode() == ValueOpcode::ImageWrite) {
+		if (vector_read_buffer != UINT32_MAX) return {};
 		if (program.info.images.size() != 1 || memory.dmask != 1 || memory.data_bits != 32 ||
 		    memory.image_has_mip || memory.image_sample_flags != 0 || memory.image_r128 ||
 		    memory.image_dimension != Decoder::ImageDimension::Dim2DArray ||
@@ -2905,12 +2912,65 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 			return {};
 		guard = store->Arg(5).Resolve();
 		if (!IsFullDispatchPredicate(guard)) return {};
-		if (!memory.formatted || memory.typed || !memory.idxen || memory.offen || memory.offset != 0 ||
-		    memory.data_bits != 32 ||
-		    memory.data_dwords != static_cast<uint32_t>(store_op - stores.begin() + 1))
+		const uint32_t words = static_cast<uint32_t>(store_op - stores.begin() + 1);
+		if (memory.kind != ResourceKind::Buffer || memory.typed || !memory.idxen || memory.offen ||
+		    memory.offset != 0 || memory.data_bits != 32 || memory.data_dwords != words)
 			return {};
 		const auto address = FillIndex(store->Arg(1), 0, guard);
 		if (!address || (*address)[0] != 0 || (*address)[1] != 1 || (*address)[2] == 0) return {};
+		if (vector_read_buffer != UINT32_MAX) {
+			if (memory.resource >= program.info.buffers.size() ||
+			    vector_read_buffer == memory.resource ||
+			    program.info.buffers[memory.resource].indirect_root != BufferResource::NoIndirectBuffer ||
+			    program.info.buffers[vector_read_buffer].indirect_root != BufferResource::NoIndirectBuffer) {
+				return {};
+			}
+			constexpr std::array loads {ValueOpcode::LoadBufferU32, ValueOpcode::LoadBufferU32x2,
+			                            ValueOpcode::LoadBufferU32x3, ValueOpcode::LoadBufferU32x4};
+			constexpr std::array composites {ValueOpcode::CompositeConstructU32x2,
+			                                 ValueOpcode::CompositeConstructU32x3,
+			                                 ValueOpcode::CompositeConstructU32x4};
+			constexpr std::array extracts {ValueOpcode::CompositeExtractU32x2,
+			                               ValueOpcode::CompositeExtractU32x3,
+			                               ValueOpcode::CompositeExtractU32x4};
+			const auto  resolved = ResolveActiveU32(store->Arg(4), guard);
+			const Inst* load     = resolved.TryInstruction();
+			if (words > 1 && (load == nullptr || load->GetOpcode() != loads[words - 1])) {
+				if (load == nullptr || load->GetOpcode() != composites[words - 2]) return {};
+				const Inst* common = nullptr;
+				for (uint32_t i = 0; i < words; ++i) {
+					const auto* elem = ResolveActiveU32(load->Arg(i), guard).TryInstruction();
+					if (elem == nullptr || elem->GetOpcode() != extracts[words - 2] ||
+					    elem->Arg(1).Resolve() != Value(i))
+						return {};
+					const auto* source_inst = elem->Arg(0).ResolveInstruction();
+					if (source_inst == nullptr || (common != nullptr && common != source_inst)) return {};
+					common = source_inst;
+				}
+				load = common;
+			}
+			if (load == nullptr || load->GetOpcode() != loads[words - 1] ||
+			    load->Arg(2).Resolve() != Value(0u) || load->Arg(3).Resolve() != Value(0u) ||
+			    !IsFullDispatchPredicate(load->Arg(4).Resolve())) {
+				return {};
+			}
+			const auto& load_mem = program.memory_info.at(load->Flags<MemoryFlags>().index);
+			if (load_mem.kind != ResourceKind::Buffer || load_mem.resource != vector_read_buffer ||
+			    load_mem.formatted != memory.formatted || load_mem.typed || !load_mem.idxen ||
+			    load_mem.offen || load_mem.offset != 0 || load_mem.data_bits != 32 ||
+			    load_mem.data_dwords != words) {
+				return {};
+			}
+			const auto src_address = FillIndex(load->Arg(1), 0, guard);
+			if (!src_address || *src_address != *address) return {};
+			result.fill.kind             = UniformFillKind::Copy;
+			result.fill.source           = load_mem.resource;
+			result.fill.group_stride[0]  = static_cast<uint32_t>((*address)[2]);
+			result.fill.words            = words;
+			result.fill.pattern_elements = memory.formatted ? 0u : 1u;
+			return result;
+		}
+		if (!memory.formatted) return {};
 		result.fill.kind = UniformFillKind::Buffer;
 		result.fill.group_stride[0] = static_cast<uint32_t>((*address)[2]);
 		result.fill.words = memory.data_dwords;
@@ -4527,7 +4587,9 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 	}
 	snapshot.uniform_fill = {};
 	const auto& fill = program.uniform_fill;
-	if (fill.fill.kind == UniformFillKind::Replicate) {
+	if (fill.fill.kind == UniformFillKind::Copy) {
+		snapshot.uniform_fill = fill.fill;
+	} else if (fill.fill.kind == UniformFillKind::Replicate) {
 		uint32_t count = 0;
 		uint32_t size  = 0;
 		if (WalkedValue(program, fill.element_count, count) &&
@@ -4537,7 +4599,9 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			snapshot.uniform_fill.pattern_elements = size;
 		}
 	}
-	auto words = fill.fill.kind == UniformFillKind::Replicate ? 0u : fill.fill.words;
+	auto words = (fill.fill.kind == UniformFillKind::Replicate || fill.fill.kind == UniformFillKind::Copy)
+	                 ? 0u
+	                 : fill.fill.words;
 	std::array<uint32_t, 4> stored {};
 	bool uniform_fill = words != 0;
 	if (uniform_fill && !fill.pattern_size.IsEmpty())
