@@ -52,21 +52,30 @@ public:
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
 		TrackerTrace::Call trace(TrackerTrace::Op::InvalidateRegion, vaddr, size);
+		auto unprotect = std::exchange(ScratchRanges(), {});
+		unprotect.clear();
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			unprotect.clear();
 			const bool should_flush = [&] {
 				Common::ScopedLock lock(manager->lock);
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
 				}
-				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, &unprotect);
+				if (!unprotect.empty()) {
+					manager->BeginPendingUnprotect(unprotect);
+				}
 				return false;
 			}();
+			ApplyDeferredUnprotects(manager, unprotect);
 			if (should_flush) {
 				trace.Add(TrackerTrace::Ev::Flush, manager->CpuAddress() + offset, bytes);
 				const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Flush);
 				on_flush();
 			}
 		});
+		unprotect.clear();
+		ScratchRanges() = std::move(unprotect);
 	}
 #if KYTY_BUILD == KYTY_BUILD_DEBUG
 	void ValidateGpuDirtyPages(const RangeSet& dirty, uint64_t vaddr, uint64_t size,
@@ -131,8 +140,19 @@ public:
 			trace.Result(0, false, false);
 			return {};
 		}
-		Common::ScopedLock lock(manager->lock);
-		const auto probe = manager->OpenWriteBlock(vaddr % TRACKER_REGION_SIZE, block_size, open_block);
+		auto unprotect = std::exchange(ScratchRanges(), {});
+		unprotect.clear();
+		RegionManager::WriteBlockProbe probe;
+		{
+			Common::ScopedLock lock(manager->lock);
+			probe = manager->OpenWriteBlock(vaddr % TRACKER_REGION_SIZE, block_size, open_block, &unprotect);
+			if (!unprotect.empty()) {
+				manager->BeginPendingUnprotect(unprotect);
+			}
+		}
+		ApplyDeferredUnprotects(manager, unprotect);
+		unprotect.clear();
+		ScratchRanges() = std::move(unprotect);
 		trace.Result(probe.opened, probe.gpu, probe.tracked);
 		return probe;
 	}
@@ -150,8 +170,19 @@ public:
 			trace.Result(0, false, false, true);
 			return {.done = true};
 		}
-		Common::ScopedLock lock(manager->lock);
-		const auto probe = manager->FaultWrite(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size);
+		auto unprotect = std::exchange(ScratchRanges(), {});
+		unprotect.clear();
+		RegionManager::WriteFaultProbe probe;
+		{
+			Common::ScopedLock lock(manager->lock);
+			probe = manager->FaultWrite(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size, &unprotect);
+			if (!unprotect.empty()) {
+				manager->BeginPendingUnprotect(unprotect);
+			}
+		}
+		ApplyDeferredUnprotects(manager, unprotect);
+		unprotect.clear();
+		ScratchRanges() = std::move(unprotect);
 		trace.Result(probe.opened, probe.gpu, probe.tracked, probe.done);
 		return probe;
 	}
@@ -175,6 +206,9 @@ public:
 			return false;
 		}
 		manager->NoteCpuWriteOnOpenPage(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size);
+		if (manager->PendingUnprotect(vaddr % TRACKER_REGION_SIZE)) [[unlikely]] {
+			m_page_manager.WaitBand(vaddr);
+		}
 		trace.Result(true, *gpu);
 		return true;
 	}
@@ -468,25 +502,47 @@ public:
 
 	void MarkRegionAsCpuModifiedUnlessGpuDirty(uint64_t vaddr, uint64_t size) noexcept {
 		TrackerTrace::Call trace(TrackerTrace::Op::MarkRegionAsCpuModifiedUnlessGpuDirty, vaddr, size);
-		Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-			Common::ScopedLock lock(manager->lock);
-			manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes);
+		auto unprotect = std::exchange(ScratchRanges(), {});
+		unprotect.clear();
+		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			unprotect.clear();
+			{
+				Common::ScopedLock lock(manager->lock);
+				manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes, [](uint64_t, uint64_t) {}, &unprotect);
+				if (!unprotect.empty()) {
+					manager->BeginPendingUnprotect(unprotect);
+				}
+			}
+			ApplyDeferredUnprotects(manager, unprotect);
 		});
+		unprotect.clear();
+		ScratchRanges() = std::move(unprotect);
 	}
 
 	template <typename Func>
 	void MarkRegionAsCpuModifiedUnlessGpuDirty(uint64_t vaddr, uint64_t size, Func&& gpu_dirty) {
 		std::vector<std::pair<uint64_t, uint64_t>> runs;
+		auto unprotect = std::exchange(ScratchRanges(), {});
+		unprotect.clear();
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-			Common::ScopedLock lock(manager->lock);
-			manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes, [&](uint64_t address, uint64_t length) {
-				if (!runs.empty() && runs.back().first + runs.back().second == address) {
-					runs.back().second += length;
-				} else {
-					runs.emplace_back(address, length);
+			unprotect.clear();
+			{
+				Common::ScopedLock lock(manager->lock);
+				manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes, [&](uint64_t address, uint64_t length) {
+					if (!runs.empty() && runs.back().first + runs.back().second == address) {
+						runs.back().second += length;
+					} else {
+						runs.emplace_back(address, length);
+					}
+				}, &unprotect);
+				if (!unprotect.empty()) {
+					manager->BeginPendingUnprotect(unprotect);
 				}
-			});
+			}
+			ApplyDeferredUnprotects(manager, unprotect);
 		});
+		unprotect.clear();
+		ScratchRanges() = std::move(unprotect);
 		const auto end = vaddr + size;
 		for (const auto& [address, length]: runs) {
 			const auto begin  = std::max(address, vaddr);
@@ -701,10 +757,28 @@ private:
 			}
 		}
 	}
+	static RegionManager::DeferredRanges& ScratchRanges() noexcept {
+		static thread_local RegionManager::DeferredRanges spare;
+		return spare;
+	}
+	void ApplyDeferredUnprotects(RegionManager* manager, RegionManager::DeferredRanges& ranges) {
+		if (ranges.empty()) {
+			return;
+		}
+		for (const auto& range: ranges) {
+			m_page_manager.ReapplyWritable(range.address, range.size);
+		}
+		manager->EndPendingUnprotect(ranges);
+	}
 	struct DeferScope {
 		RegionManager*                          manager = nullptr;
 		std::vector<PageManager::DeferredRange> ranges;
-		DeferScope(bool defer, RegionManager* region) noexcept: manager(defer ? region : nullptr) {}
+		DeferScope(bool defer, RegionManager* region) noexcept: manager(defer ? region : nullptr) {
+			if (manager != nullptr) {
+				ranges = std::exchange(ScratchRanges(), {});
+				ranges.clear();
+			}
+		}
 		[[nodiscard]] std::vector<PageManager::DeferredRange>* Sink() noexcept {
 			return manager != nullptr ? &ranges : nullptr;
 		}
@@ -719,6 +793,8 @@ private:
 					s_deferred.push_back({manager, range.address, range.size});
 				}
 			}
+			ranges.clear();
+			ScratchRanges() = std::move(ranges);
 		}
 		DeferScope(const DeferScope&)            = delete;
 		DeferScope& operator=(const DeferScope&) = delete;
