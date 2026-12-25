@@ -811,6 +811,12 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 			if (image.info.data.Empty()) return refuse("an image without data");
 			if (target != nullptr && (storage || !(target->access & vk::AccessFlagBits2::eShaderRead)))
 				return refuse("a target the shader reads");
+			if (target != nullptr && image.info.IsDepth()) {
+				const auto host_view = std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
+				if (host_view == image.views.end() ||
+				    (host_view->info.aspect & ~DepthReadableAspects(target->layout)) != vk::ImageAspectFlags {})
+					return refuse("a target the shader reads");
+			}
 			if ((storage || (image.binding.force_general && image.binding.shader_write)) && !image.info.IsTiled())
 				return refuse("a linear image the shader writes");
 			auto& dep = deps[st].emplace_back();

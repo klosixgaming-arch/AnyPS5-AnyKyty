@@ -226,8 +226,12 @@ void RenderExecutor::NativeXprCaptureState(const DrawRenderState& state, const R
 	const auto metadata_of = [](const TextureCache::ImageDesc& desc) {
 		return desc.info.metadata.kind == ImageMetadataKind::None ? uint64_t {0} : desc.info.metadata.range.address;
 	};
-	const auto sampled_access = [](const Image& image) {
-		return image.binding.is_bound && !image.binding.shader_write
+	const auto sampled_access = [](const Image& image, vk::ImageLayout layout) {
+		const bool layout_readable = image.info.IsDepth()
+		                                 ? DepthReadableAspects(layout) != vk::ImageAspectFlags {}
+		                                 : (layout == vk::ImageLayout::eGeneral ||
+		                                    layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT);
+		return (image.binding.is_bound && !image.binding.shader_write) || layout_readable
 		           ? image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead
 		           : image.binding.attachment_access;
 	};
@@ -235,18 +239,20 @@ void RenderExecutor::NativeXprCaptureState(const DrawRenderState& state, const R
 		const auto& target = m_draw_targets->colors[i];
 		const auto& view   = target.desc.view_info;
 		const auto& image  = textures.GetImage(target.image_id);
+		const auto  layout = rendering.color_attachments[target.target_slot].image_layout;
 		draw_state.targets.push_back({target.image_id, image.serial,
-		                              rendering.color_attachments[target.target_slot].image_layout,
-		                              sampled_access(image),
+		                              layout,
+		                              sampled_access(image, layout),
 		                              {view.base_level, view.level_count, view.base_layer, view.layer_count},
 		                              metadata_of(target.desc), view.base_layer, target.desc.info, view});
 	}
 	if (m_draw_targets->depth.image_id) {
-		const auto& view  = m_draw_targets->depth.desc.view_info;
-		const auto& image = textures.GetImage(m_draw_targets->depth.image_id);
+		const auto& view   = m_draw_targets->depth.desc.view_info;
+		const auto& image  = textures.GetImage(m_draw_targets->depth.image_id);
+		const auto  layout = rendering.depth_stencil_attachment.image_layout;
 		draw_state.targets.push_back({m_draw_targets->depth.image_id, image.serial,
-		                              rendering.depth_stencil_attachment.image_layout,
-		                              sampled_access(image),
+		                              layout,
+		                              sampled_access(image, layout),
 		                              {view.base_level, view.level_count, view.base_layer, view.layer_count},
 		                              metadata_of(m_draw_targets->depth.desc), view.base_layer, m_draw_targets->depth.desc.info,
 		                              view});
