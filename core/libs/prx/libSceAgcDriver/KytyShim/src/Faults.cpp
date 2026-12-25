@@ -285,7 +285,10 @@ bool HandleHostFault(void* exceptionPointers) {
     const bool guardPage = record.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION;
     if ((record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION && !guardPage) || record.NumberParameters < 2) return false;
     const auto access = record.ExceptionInformation[0] == 8 ? GpuAccess::Execute : record.ExceptionInformation[0] == 1 ? GpuAccess::Write : GpuAccess::Read;
-    if (!guardPage && Common::ResumeGuardedCopy(exception->ContextRecord)) return true;
+    if (Common::ResumeGuardedCopy(exception->ContextRecord)) {
+        if (guardPage) RearmGuardPage(static_cast<std::uintptr_t>(record.ExceptionInformation[1]));
+        return true;
+    }
     const DWORD lastError = GetLastError();
     const bool handled = ResolveFault(*exception->ContextRecord, access, static_cast<std::uint64_t>(record.ExceptionInformation[1]), static_cast<std::uint64_t>(exception->ContextRecord->Rip));
     if (handled && guardPage) RearmGuardPage(static_cast<std::uintptr_t>(record.ExceptionInformation[1]));

@@ -153,13 +153,17 @@ SysFileTimeStruct SysFileGetLastWriteTimeUtc(const std::filesystem::path& name) 
 
 void SysFileGetLastAccessAndWriteTimeUtc(const std::filesystem::path& name, SysFileTimeStruct& a,
                                          SysFileTimeStruct& w) {
-	sys_file_t* f = SysFileOpenR(name);
-	if (f == nullptr) {
+	const bool directory_path = !name.empty() && !name.has_filename() && name != name.root_path();
+	WIN32_FILE_ATTRIBUTE_DATA info {};
+	if (GetFileAttributesExW(directory_path ? name.parent_path().c_str() : name.c_str(),
+	                         GetFileExInfoStandard, &info) == 0 ||
+	    (directory_path && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)) {
 		a.is_invalid = w.is_invalid = true;
 		return;
 	}
-	SysFileGetLastAccessAndWriteTimeUtc(*f, a, w);
-	SysFileClose(f);
+	a.is_invalid = w.is_invalid = false;
+	a.time       = info.ftLastAccessTime;
+	w.time       = info.ftLastWriteTime;
 }
 
 void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a,
@@ -195,7 +199,7 @@ void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst) {
 	auto src_wide = src.wstring();
 	auto dst_wide = dst.wstring();
-	return MoveFileW(src_wide.c_str(), dst_wide.c_str()) != 0;
+	return MoveFileExW(src_wide.c_str(), dst_wide.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 }
 
 #endif

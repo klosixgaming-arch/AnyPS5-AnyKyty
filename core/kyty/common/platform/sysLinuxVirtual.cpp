@@ -5,6 +5,7 @@
 
 #include "common/virtualMemory.h"
 
+#include <limits>
 #include <sys/mman.h>
 
 namespace Common::VirtualMemory {
@@ -44,9 +45,15 @@ bool Free(uint64_t address, uint64_t size) {
 }
 
 bool Protect(uint64_t address, uint64_t size, Mode mode) {
-	const auto addr       = static_cast<uintptr_t>(address);
+	if (size == 0) {
+		return true;
+	}
+	const auto addr = static_cast<uintptr_t>(address);
+	if (size > std::numeric_limits<uintptr_t>::max() - addr) {
+		return false;
+	}
 	const auto page_start = addr >> 12u;
-	const auto page_end   = (addr + size - 1) >> 12u;
+	const auto page_end   = (addr + static_cast<uintptr_t>(size) - 1) >> 12u;
 	return mprotect(reinterpret_cast<void*>(page_start << 12u), (page_end - page_start + 1) << 12u,
 	                get_protection_flag(mode)) == 0;
 }

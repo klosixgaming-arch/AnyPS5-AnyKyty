@@ -421,9 +421,18 @@ void Thread::SleepNano(uint64_t nanos) {
 	constexpr uint64_t NANOS_PER_SEC = 1000000000;
 	timespec deadline {};
 	clock_gettime(CLOCK_MONOTONIC, &deadline);
-	auto target_nsec = static_cast<uint64_t>(deadline.tv_nsec) + nanos;
-	deadline.tv_sec += static_cast<time_t>(target_nsec / NANOS_PER_SEC);
-	deadline.tv_nsec = static_cast<long>(target_nsec % NANOS_PER_SEC);
+	uint64_t add_sec  = nanos / NANOS_PER_SEC;
+	uint64_t add_nsec = static_cast<uint64_t>(deadline.tv_nsec) + (nanos % NANOS_PER_SEC);
+	if (add_nsec >= NANOS_PER_SEC) {
+		add_nsec -= NANOS_PER_SEC;
+		if (add_sec < std::numeric_limits<uint64_t>::max()) {
+			++add_sec;
+		}
+	}
+	constexpr auto max_sec = std::numeric_limits<time_t>::max();
+	const auto     room    = static_cast<uint64_t>(max_sec - deadline.tv_sec);
+	deadline.tv_sec        = add_sec >= room ? max_sec : deadline.tv_sec + static_cast<time_t>(add_sec);
+	deadline.tv_nsec       = static_cast<long>(add_nsec);
 	while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, nullptr) == EINTR) {
 	}
 #endif

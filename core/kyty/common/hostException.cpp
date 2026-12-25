@@ -85,12 +85,22 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 		return EXCEPTION_CONTINUE_EXECUTION;
 	}
 
-	if (exception_record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ResumeGuardedCopy(exception->ContextRecord)) {
+	const bool guard_page = exception_record->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION;
+	if ((exception_record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || guard_page) &&
+	    ResumeGuardedCopy(exception->ContextRecord)) {
+		if (guard_page && exception_record->NumberParameters >= 2) {
+			MEMORY_BASIC_INFORMATION page {};
+			const auto* address = reinterpret_cast<const void*>(exception_record->ExceptionInformation[1]);
+			if (VirtualQuery(address, &page, sizeof(page)) == sizeof(page) && page.State == MEM_COMMIT &&
+			    (page.Protect & PAGE_GUARD) == 0) {
+				DWORD old = 0;
+				VirtualProtect(page.BaseAddress, 1, page.Protect | PAGE_GUARD, &old);
+			}
+		}
 		return EXCEPTION_CONTINUE_EXECUTION;
 	}
 
 	ExceptionInfo info {};
-	const bool guard_page = exception_record->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION;
 	if (exception_record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || guard_page) {
 		info.type = ExceptionType::AccessViolation;
 		switch (exception_record->ExceptionInformation[0]) {

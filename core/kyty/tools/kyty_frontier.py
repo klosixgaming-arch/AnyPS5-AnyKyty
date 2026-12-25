@@ -204,6 +204,8 @@ def defining_files(qualified, sources, compiled):
 
 def declaring_headers(qualified, headers):
     parts = [p for p in qualified.split("::") if p]
+    if not parts:
+        return []
     last = parts[-1]
     owner = parts[-2] if len(parts) > 1 else None
     word = re.compile(r"(?<![\w~])" + re.escape(last) + r"\b")

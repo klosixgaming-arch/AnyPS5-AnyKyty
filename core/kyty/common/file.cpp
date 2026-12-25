@@ -297,7 +297,7 @@ bool File::CreateDirectories(const std::filesystem::path& path) {
             continue;
         }
 
-        if (!CreateDirectory(current_path)) {
+        if (!CreateDirectory(current_path) && !IsDirectoryExisting(current_path)) {
             return false;
         }
     }
@@ -345,11 +345,16 @@ std::vector<File::DirEntry> File::GetDirEntries(const std::filesystem::path& pat
 bool File::RenameFile(const std::filesystem::path& src,
                       const std::filesystem::path& dst)
 {
-	if (IsArchivePath(src) || IsArchivePath(dst) || !GetInfo(src)) {
+	if (IsArchivePath(src) || IsArchivePath(dst) || !GetInfo(src) || IsDirectoryExisting(dst)) {
 		return false;
 	}
-	if (IsFileExisting(dst)) {
-		DeleteFile(dst);
+	std::error_code error;
+	if (std::filesystem::equivalent(src, dst, error) && !error) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		return SysFileRenameFile(src, dst);
+#else
+		return true;
+#endif
 	}
 
 	return SysFileRenameFile(src, dst);

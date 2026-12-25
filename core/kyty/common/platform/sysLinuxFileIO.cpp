@@ -135,6 +135,7 @@ bool SysFileCreateDirectory(const std::filesystem::path& path) {
 		if (e == EEXIST) {
 			printf("mkdir(%s, %" PRIx32 ") failed: The named file exists\n", real_name_str.c_str(),
 			       static_cast<uint32_t>(m));
+			return false;
 		} else {
 			printf("mkdir(%s, %" PRIx32 ") failed: %d\n", real_name_str.c_str(),
 			       static_cast<uint32_t>(m), e);
@@ -224,9 +225,9 @@ void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 
 		r.name = entry->d_name;
 
-		if (entry->d_type == DT_UNKNOWN) {
+		if (entry->d_type == DT_UNKNOWN || entry->d_type == DT_LNK) {
 			struct stat s {};
-			r.is_file = 0 == lstat((real_path / r.name).string().c_str(), &s) && S_ISREG(s.st_mode);
+			r.is_file = 0 == stat((real_path / r.name).string().c_str(), &s) && !S_ISDIR(s.st_mode);
 		} else {
 			r.is_file = entry->d_type != DT_DIR;
 		}
@@ -240,11 +241,6 @@ void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst) {
 	auto real_src = get_internal_name(src);
 	auto real_dst = get_internal_name(dst);
-
-	std::error_code error;
-	if (std::filesystem::exists(real_dst, error)) {
-		return false;
-	}
 
 	return 0 == rename(real_src.string().c_str(), real_dst.string().c_str());
 }
