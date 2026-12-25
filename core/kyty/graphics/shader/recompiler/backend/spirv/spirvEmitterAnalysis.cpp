@@ -193,12 +193,26 @@ ImageDefinition& ImageDescriptorDefinition(EmitterState& state, const IR::ImageR
 }
 }
 
+bool IsUniformDirectHeapImage(const EmitterState& state, uint32_t resource,
+                              IR::DescriptorBindingKind kind) {
+	if (IR::ImageBindingResourceClass(kind) != IR::ImageResourceClass::Sampled) return false;
+	const auto& images = state.program.info.images;
+	if (resource >= images.size()) return false;
+	const auto& image = images[resource];
+	if (!image.heap || image.table_capacity != 0u) return false;
+	const auto& root = image.indirect_root < images.size() ? images[image.indirect_root] : image;
+	return IsDirectHeapImage(state, root);
+}
+
 uint32_t LoadUniformImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
                                     uint32_t array_index) {
 	const auto  pointer       = ImageDescriptorPointer(state, resource, mip, array_index);
 	const auto  image         = state.builder.AllocateId();
 	const auto& resource_info = state.program.info.images[resource];
 	const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
+	if (array_index != 0u && IR::ImageBindingResourceClass(kind) == IR::ImageResourceClass::Sampled) {
+		state.builder.RequireCapability(spv::CapabilitySampledImageArrayDynamicIndexing);
+	}
 	state.builder.AddFunction(spv::OpLoad, ImageDescriptorDefinition(state, resource_info, kind, array_index != 0u).type,
 	                          image, pointer);
 	return image;
@@ -207,10 +221,13 @@ uint32_t LoadUniformImageDescriptor(EmitterState& state, uint32_t resource, uint
 uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
                              uint32_t array_index) {
 	if (array_index == 0u) return LoadUniformImageDescriptor(state, resource, mip, 0u);
-	const auto  pointer       = ImageDescriptorPointer(state, resource, mip, array_index);
-	const auto  image         = state.builder.AllocateId();
 	const auto& resource_info = state.program.info.images[resource];
 	const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
+	if (IsUniformDirectHeapImage(state, resource, kind)) {
+		return LoadUniformImageDescriptor(state, resource, mip, array_index);
+	}
+	const auto  pointer       = ImageDescriptorPointer(state, resource, mip, array_index);
+	const auto  image         = state.builder.AllocateId();
 	const auto  capability    = IR::ImageBindingResourceClass(kind) == IR::ImageResourceClass::Storage
 	                                ? spv::CapabilityStorageImageArrayNonUniformIndexing
 	                                : spv::CapabilitySampledImageArrayNonUniformIndexing;
@@ -243,16 +260,16 @@ uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampl
                           uint32_t array_index, bool sampler_dynamic) {
 	const auto& image_resource = state.program.info.images.at(resource);
 	EXIT_IF(image_resource.resource_class != IR::ImageResourceClass::Sampled);
+	const auto  kind           = *IR::DescriptorBindingForImage(image_resource);
 	const auto  image          = LoadImageDescriptor(state, resource, mip, array_index);
 	const auto  sampled_image = state.builder.AllocateId();
-	auto& definition = ImageDescriptorDefinition(state, image_resource, *IR::DescriptorBindingForImage(image_resource),
-	                                             array_index != 0u);
+	auto& definition = ImageDescriptorDefinition(state, image_resource, kind, array_index != 0u);
 	if (definition.sampled_type == 0) {
 		definition.sampled_type = state.builder.Type(spv::OpTypeSampledImage, definition.type);
 	}
 	state.builder.AddFunction(spv::OpSampledImage, definition.sampled_type, sampled_image, image,
 	                          sampler_id);
-	if (array_index != 0u || sampler_dynamic) {
+	if ((array_index != 0u && !IsUniformDirectHeapImage(state, resource, kind)) || sampler_dynamic) {
 		DecorateNonUniformDescriptor(state, sampled_image, spv::CapabilitySampledImageArrayNonUniformIndexing);
 	}
 	return sampled_image;

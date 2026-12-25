@@ -348,6 +348,11 @@ uint32_t EmitSubgroupUniformImageQuery(EmitterState& state, uint32_t resource, u
 	if (array_index == 0u) {
 		return emit_query(LoadUniformImageDescriptor(state, resource, mip, 0u));
 	}
+	const auto& resource_info = state.program.info.images.at(resource);
+	const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
+	if (IsUniformDirectHeapImage(state, resource, kind)) {
+		return emit_query(LoadUniformImageDescriptor(state, resource, mip, array_index));
+	}
 	const auto stage_bit  = 1u << static_cast<uint32_t>(state.program.stage);
 	const bool has_ballot = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_ballot;
 	if (!has_ballot || state.split_hints != nullptr) {
