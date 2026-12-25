@@ -46,19 +46,24 @@ constexpr uint32_t Size       = 256;
 constexpr uint32_t LastLevel  = 8;
 constexpr uint64_t RegionSize = 0x200000u;
 
-IR::DescriptorValue Value(uint64_t address, uint32_t base_level) {
+IR::DescriptorValue ValueWith(uint64_t address, uint32_t size, uint32_t last_level,
+                              Prospero::TileMode tile_mode, uint32_t base_level, uint32_t min_lod = 0u) {
 	IR::DescriptorValue value {.dword_count = 8u};
-	const auto          extent = Size - 1u;
+	const auto          extent = size - 1u;
 	value.dwords[0]            = static_cast<uint32_t>(address >> 8u);
-	value.dwords[1]            = static_cast<uint32_t>((address >> 40u) & 0xffu) |
+	value.dwords[1]            = static_cast<uint32_t>((address >> 40u) & 0xffu) | ((min_lod & 0xfffu) << 8u) |
 	                  (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) | ((extent & 3u) << 30u);
 	value.dwords[2] = ((extent >> 2u) & 0xfffu) | (extent << 14u);
-	value.dwords[3] = 0xfacu | (base_level << 12u) | (LastLevel << 16u) |
-	                  (static_cast<uint32_t>(Prospero::TileMode::kStandard64KB) << 20u) |
+	value.dwords[3] = 0xfacu | (base_level << 12u) | (last_level << 16u) |
+	                  (static_cast<uint32_t>(tile_mode) << 20u) |
 	                  (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
 	value.dwords[4] = 0u;
-	value.dwords[5] = LastLevel << 4u;
+	value.dwords[5] = last_level << 4u;
 	return value;
+}
+
+IR::DescriptorValue Value(uint64_t address, uint32_t base_level, uint32_t min_lod = 0u) {
+	return ValueWith(address, Size, LastLevel, Prospero::TileMode::kStandard64KB, base_level, min_lod);
 }
 
 IR::ImageResource Sampled() {
@@ -98,8 +103,14 @@ struct Fixture {
 		return region;
 	}
 
-	TextureBinding Resolve(uint64_t at, uint32_t base_level) {
-		const auto value = Value(at, base_level);
+	TextureBinding Resolve(uint64_t at, uint32_t base_level, uint32_t min_lod = 0u) {
+		const auto value = Value(at, base_level, min_lod);
+		return renderer.GetRenderExecutor().ResolveTexture(Sampled(), value);
+	}
+
+	TextureBinding ResolveWith(uint64_t at, uint32_t size, uint32_t last_level,
+	                           Prospero::TileMode tile_mode, uint32_t base_level, uint32_t min_lod = 0u) {
+		const auto value = ValueWith(at, size, last_level, tile_mode, base_level, min_lod);
 		return renderer.GetRenderExecutor().ResolveTexture(Sampled(), value);
 	}
 
@@ -175,6 +186,140 @@ void Trims(Fixture& fixture, bool enabled) {
 	const auto finer = Describe(fixture, fixture.Resolve(at, 0));
 	Check(static_cast<bool>(finer.id) && finer.width == Size && finer.levels == LastLevel + 1u,
 	      "a later descriptor with base level 0 binds every level");
+}
+
+void SelectsDistinctMipLevelWithBaseAndMinLod(Fixture& fixture, bool enabled) {
+	constexpr uint32_t distinct_size       = 512u;
+	constexpr uint32_t distinct_last_level = 9u;
+	const auto         layout_at           = fixture.Region();
+	fixture.Write(layout_at, 0x1010u);
+	const auto layout_binding = fixture.ResolveWith(layout_at, distinct_size, distinct_last_level,
+	                                                Prospero::TileMode::kStandard4KB, 0u);
+	Check(static_cast<bool>(layout_binding.image_id), "distinct-mip layout image binds");
+	if (!layout_binding.image_id) return;
+	const auto layout_info = fixture.renderer.GetTextureCache().GetImage(layout_binding.image_id).info;
+	Check(layout_info.first_tail_level >= 5u,
+	      "distinct-mip kStandard4KB texture keeps mips 0..4 outside tail (got " +
+	          std::to_string(layout_info.first_tail_level) + ")");
+	if (layout_info.first_tail_level < 5u) return;
+
+	const auto at = fixture.Region();
+	for (uint32_t k = 0; k < layout_info.first_tail_level; ++k) {
+		const auto& mip = layout_info.mip_layout[k];
+		if (mip.size == 0 || mip.offset + mip.size > RegionSize) {
+			Check(false, "distinct-mip level fits inside guest region");
+			return;
+		}
+		std::vector<uint8_t> fill(static_cast<size_t>(mip.size));
+		const uint8_t        r = static_cast<uint8_t>(0x11u + k * 0x11u);
+		const uint8_t        g = static_cast<uint8_t>(0x22u + k * 0x11u);
+		const uint8_t        b = static_cast<uint8_t>(0x33u + k * 0x11u);
+		for (size_t i = 0; i + 3 < fill.size(); i += 4) {
+			fill[i + 0] = r;
+			fill[i + 1] = g;
+			fill[i + 2] = b;
+			fill[i + 3] = 0xffu;
+		}
+		Libs::LibKernel::Memory::WriteBacking(at + mip.offset, fill.data(), mip.size);
+	}
+	(void)fixture.renderer.InvalidateMemory(at, RegionSize);
+
+	const auto binding = fixture.ResolveWith(at, distinct_size, distinct_last_level,
+	                                         Prospero::TileMode::kStandard4KB, 2u, 3u * 256u);
+	Check(static_cast<bool>(binding.image_id), "distinct-mip trimmed image with min_lod binds");
+	if (!binding.image_id) return;
+	const auto& view = binding.desc.view_info;
+	Check(view.base_level == (enabled ? 0u : 2u),
+	      "distinct-mip view base_level matches trim mode (got " + std::to_string(view.base_level) + ")");
+	Check(view.min_lod == 256u,
+	      "distinct-mip view min_lod is relative to base_level (got " + std::to_string(view.min_lod) + ")");
+	const uint32_t physical = view.base_level + (view.min_lod >> 8u);
+	Check(physical == (enabled ? 1u : 3u), "distinct-mip physical level index matches guest level 3");
+	const auto texels = fixture.Read(binding.image_id, physical);
+	Check(texels.size() >= 4u && texels[0] == 0x44u && texels[1] == 0x55u && texels[2] == 0x66u && texels[3] == 0xffu,
+	      "distinct-mip physical level holds guest mip 3 constant texels");
+	const auto coarser = fixture.Read(binding.image_id, physical + 1u);
+	Check(coarser.size() >= 4u && coarser[0] == 0x55u && coarser[1] == 0x66u && coarser[2] == 0x77u && coarser[3] == 0xffu,
+	      "distinct-mip next coarser level holds guest mip 4 constant texels");
+
+	const auto tail_at  = fixture.Region();
+	const auto whole_at = fixture.Region();
+	fixture.Write(tail_at, 0x1010u);
+	fixture.Write(whole_at, 0x1010u);
+	const auto whole = fixture.Resolve(whole_at, 0u);
+	const auto tail  = fixture.Resolve(tail_at, 2u, 3u * 256u);
+	Check(static_cast<bool>(whole.image_id) && static_cast<bool>(tail.image_id),
+	      "mip-tail kStandard64KB whole and trimmed images bind");
+	if (!whole.image_id || !tail.image_id) return;
+	const auto& tail_view = tail.desc.view_info;
+	Check(tail_view.base_level == (enabled ? 0u : 2u),
+	      "mip-tail view base_level matches trim mode (got " + std::to_string(tail_view.base_level) + ")");
+	Check(tail_view.min_lod == 256u,
+	      "mip-tail view min_lod is relative to base_level (got " + std::to_string(tail_view.min_lod) + ")");
+	const uint32_t tail_physical = tail_view.base_level + (tail_view.min_lod >> 8u);
+	Check(tail_physical == (enabled ? 1u : 3u), "mip-tail physical level index matches guest level 3");
+	Check(fixture.Read(tail.image_id, tail_physical) == fixture.Read(whole.image_id, 3u),
+	      "mip-tail physical level matches whole guest mip 3");
+	Check(fixture.Read(tail.image_id, tail_physical + 1u) == fixture.Read(whole.image_id, 4u),
+	      "mip-tail next coarser level matches whole guest mip 4");
+}
+
+void ReuseSearchUsesHalfOpenBoundaries(Fixture& fixture) {
+	Check(!ImageRangeOverlaps(0x100000u, 0x10000u, 0x110000u, 0x10000u),
+	      "half-open adjacent right does not overlap");
+	Check(!ImageRangeOverlaps(0x110000u, 0x10000u, 0x100000u, 0x10000u),
+	      "half-open adjacent left does not overlap");
+	Check(ImageRangeOverlaps(0x100000u, 0x10000u, 0x10ffffu, 1u),
+	      "half-open 1-byte tail overlaps");
+	constexpr uint64_t high = (uint64_t {1} << 44u) - 0x20000u;
+	Check(!ImageRangeOverlaps(high, 0x10000u, high + 0x10000u, 0x10000u),
+	      "half-open high-44bit adjacent does not overlap");
+	Check(ImageRangeOverlaps(high, 0x10001u, high + 0x10000u, 0x10000u),
+	      "half-open high-44bit 1-byte overlap detected");
+
+	const auto probe_region = fixture.Region();
+	fixture.Write(probe_region, 0x5151u);
+	const auto probe = fixture.Resolve(probe_region, 0u);
+	Check(static_cast<bool>(probe.image_id), "half-open probe image binds");
+	if (!probe.image_id) return;
+	auto&          textures  = fixture.renderer.GetTextureCache();
+	const uint64_t full_size = textures.GetImage(probe.image_id).info.data.size;
+
+	const uint64_t region    = fixture.Region();
+	const uint64_t neighbor  = 0x4000u;
+	const uint64_t at        = region + 0x10000u;
+	const uint64_t left_at   = at - neighbor;
+	const uint64_t right_at  = at + full_size;
+	Check(right_at + neighbor <= region + RegionSize, "half-open neighbors fit inside region");
+	if (right_at + neighbor > region + RegionSize) return;
+	fixture.Write(region, 0x6262u);
+
+	const auto make_neighbor = [&](uint64_t addr) {
+		TextureCache::ImageDesc desc {};
+		desc.info.data.address     = addr;
+		desc.info.type             = Prospero::ImageType::kColor2D;
+		desc.info.tile_mode        = Prospero::TileMode::kLinear;
+		desc.info.guest_format     = Prospero::BufferFormat::k8_8_8_8UNorm;
+		desc.info.pixel_format     = vk::Format::eR8G8B8A8Unorm;
+		desc.info.extent           = vk::Extent3D {64u, 64u, 1u};
+		desc.info.pitch            = 64u;
+		desc.info.resources.levels = 1u;
+		desc.info.resources.layers = 1u;
+		desc.info.UpdateSize();
+		desc.type                  = TextureCache::BindingType::Texture;
+		desc.view_info.format      = desc.info.pixel_format;
+		desc.view_info.usage       = vk::ImageUsageFlagBits::eSampled;
+		const auto id = textures.FindImage(desc);
+		Check(static_cast<bool>(id) && textures.GetImage(id).info.data.size == neighbor,
+		      "half-open neighbor image matches expected 16 KiB size");
+		if (id) textures.GetImage(id).MarkGpuModified();
+	};
+	make_neighbor(left_at);
+	make_neighbor(right_at);
+
+	const auto cut = Describe(fixture, fixture.Resolve(at, 2u));
+	Check(static_cast<bool>(cut.id) && cut.width == Size >> 2u && cut.base_level == 0u,
+	      "strictly adjacent GPU-written neighbors do not block TrimToBaseLevel");
 }
 
 void ReusesCoarserCut(Fixture& fixture) {
@@ -816,7 +961,7 @@ int Replay() {
 	}
 	if (!gpu.graphics.CreateAllocator()) return 1;
 	void*              guest = nullptr;
-	constexpr uint64_t bytes = 0x1800000u;
+	constexpr uint64_t bytes = 0x2400000u;
 	if (sceKernelMapFlexibleMemory(&guest, bytes, 3, 0) != 0 || guest == nullptr) {
 		Check(false, "map backing for the textures");
 		return 1;
@@ -831,6 +976,7 @@ int Replay() {
 	{
 		auto fixture = std::make_unique<Fixture>(gpu.graphics, base, bytes - (base - mapped));
 		Trims(*fixture, enabled);
+		SelectsDistinctMipLevelWithBaseAndMinLod(*fixture, enabled);
 		TracksGpuModifiedImagePages(*fixture);
 		LockFree4kGates(*fixture);
 		BatchesUpdateImagesAndDefersHostBarriers(*fixture);
@@ -840,6 +986,7 @@ int Replay() {
 			ReusesCoarserCut(*fixture);
 			CutsAtTheNearestMatchingLevel(*fixture);
 			KeepsWholeUnderGpuWrites(*fixture);
+			ReuseSearchUsesHalfOpenBoundaries(*fixture);
 		}
 	}
 	StressLockFree4kGates(gpu.graphics, base, bytes - (base - mapped));
