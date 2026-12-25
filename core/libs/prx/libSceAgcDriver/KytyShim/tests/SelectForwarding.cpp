@@ -1,7 +1,9 @@
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Block.h"
 #include "graphics/shader/recompiler/ir/Value.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/SelectForwarding.h"
+#include "graphics/shader/shader.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -186,6 +188,60 @@ void TestSelectF64Forwarded() {
 	DestroyBlocks(storage);
 }
 
+void TestDispatchBoundSelectsShareStrippedGuardAndForward() {
+	namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+	Libs::Graphics::ShaderComputeInputInfo compute {};
+	compute.wave_size                  = 64;
+	compute.host_subgroup_size         = 64;
+	compute.threads_num[0]             = 64;
+	compute.threads_num[1]             = 1;
+	compute.threads_num[2]             = 1;
+	compute.thread_ids_num             = 1;
+	compute.dispatch_thread_dimensions = true;
+	const std::vector<uint32_t> code {
+	    0x7d140080u,
+	    0xbe90246au,
+	    0x7d140081u,
+	    0xbe92246au,
+	    0x7e080280u,
+	    0x4a080900u,
+	    0x4a080900u,
+	    0x4a080900u,
+	    0x4a080900u,
+	    0xbefe0410u,
+	    0xe0780000u, 0x80020400u,
+	    0xbf810000u,
+	};
+	std::vector<uint32_t> user(16, 0u);
+	user[8]  = 0x10000u;
+	user[9]  = 0u;
+	user[10] = 4096u;
+	user[11] = 0xfacu | (4u << 12u) | (1u << 24u) | (3u << 28u);
+	Recompiler::CompileOptions options;
+	options.stage              = Libs::Graphics::ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x5e1ec7u;
+	options.dump_ir            = false;
+	options.user_data          = user;
+	options.input_info.compute = &compute;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const uint32_t forwarded = IR::ForwardGuardedSelects(translated.program.blocks);
+	IR::EliminateDeadCode(translated.program.blocks);
+	uint32_t body_ands = 0;
+	for (size_t bi = 1; bi < translated.program.blocks.size(); ++bi) {
+		for (const auto& inst: *translated.program.blocks[bi]) {
+			if (inst.GetOpcode() == IR::ValueOpcode::LogicalAnd) ++body_ands;
+		}
+	}
+	const uint32_t select_count = CountSelects(translated.program.blocks);
+	Check(body_ands == 1u, "expected dispatch-bound strip to share 1 LogicalAnd across guarded selects");
+	Check(forwarded >= 3u && select_count == 1u,
+	      "expected shared stripped guard to unlock SelectForwarding");
+	std::printf("%s: dispatch-bound select dedup: body_ands=%u forwarded=%u selects=%u\n", Name, body_ands,
+	            forwarded, select_count);
+}
+
 void TestZeroSelectFastExit() {
 	std::vector<std::unique_ptr<IR::Block>> storage;
 	storage.push_back(std::make_unique<IR::Block>());
@@ -206,6 +262,7 @@ int main() {
 	TestBranchConditionSelectPinned();
 	TestPinnedBranchConditionConsumerNotMiscompiled();
 	TestSelectF64Forwarded();
+	TestDispatchBoundSelectsShareStrippedGuardAndForward();
 	TestZeroSelectFastExit();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u failures\n", Name, g_failures);
