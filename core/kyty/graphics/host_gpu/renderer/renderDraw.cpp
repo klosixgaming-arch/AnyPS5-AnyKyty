@@ -3198,7 +3198,7 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 
 	const auto& src_rt = hw.GetRenderTarget(0);
 	const auto& dst_rt = hw.GetRenderTarget(1);
-	if (src_rt.base.addr == 0 || dst_rt.base.addr == 0) {
+	if (!src_rt.Bound() || !dst_rt.Bound()) {
 		return false;
 	}
 

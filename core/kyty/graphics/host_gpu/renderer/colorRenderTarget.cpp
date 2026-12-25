@@ -80,11 +80,11 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 
 	const auto& rt   = hw.GetRenderTarget(rt_slot);
 	auto        mask = render_target_mask_slot(hw.GetRenderTargetMask(), rt_slot);
-	if (ignore_target_mask && rt.base.addr != 0 && mask == 0) {
+	if (ignore_target_mask && rt.Bound() && mask == 0) {
 		mask = 0x0f;
 	}
 
-	if (rt.base.addr == 0 || mask == 0) {
+	if (!rt.Bound() || mask == 0) {
 		r             = {};
 		r.target_slot = rt_slot;
 		if (graphics_debug_dump_enabled()) {
