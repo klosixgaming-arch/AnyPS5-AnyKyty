@@ -1429,6 +1429,46 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 			try {
 				scheduler.Finish();
 				{
+					auto&      master = scheduler.GetMasterSemaphore();
+					const auto first  = scheduler.CurrentTick();
+					scheduler.Flush();
+					const auto             semaphore = master.Handle();
+					vk::SemaphoreWaitInfo  wait {};
+					wait.semaphoreCount = 1;
+					wait.pSemaphores    = &semaphore;
+					wait.pValues        = &first;
+					Require(graphics.device.waitSemaphores(&wait, UINT64_MAX) == vk::Result::eSuccess,
+					        "waitSemaphores failed for idle polling check");
+					const auto known = master.KnownGpuTick();
+					Require(known < first, "KnownGpuTick already matched flushed tick before polling check");
+					for (uint32_t i = 0; i < 16; ++i) {
+						scheduler.PopPendingOperations();
+					}
+					Require(master.KnownGpuTick() == known,
+					        "PopPendingOperations polled the timeline while the queue was empty");
+
+					bool       released = false;
+					const auto open     = scheduler.CurrentTick();
+					scheduler.DeferHostOperation([&released] { released = true; }, false);
+					for (uint32_t i = 0; i < 16; ++i) {
+						scheduler.PopPendingOperations();
+					}
+					Require(!released && master.KnownGpuTick() == known,
+					        "PopPendingOperations polled the timeline for an open-tick operation");
+					Require(!scheduler.IsFree(open) && master.KnownGpuTick() == known,
+					        "IsFree polled the timeline for the unsubmitted open tick");
+
+					scheduler.Flush();
+					wait.pValues = &open;
+					Require(graphics.device.waitSemaphores(&wait, UINT64_MAX) == vk::Result::eSuccess,
+					        "waitSemaphores failed for submitted open-tick operation");
+					for (uint32_t i = 0; i < 16 && !released; ++i) {
+						scheduler.PopPendingOperations();
+					}
+					Require(released && master.KnownGpuTick() >= open,
+					        "PopPendingOperations did not release the completed submitted operation");
+				}
+				{
 					std::binary_semaphore prio_started(0);
 					std::binary_semaphore prio_release(0);
 					std::atomic<bool>     prio_done {false};

@@ -268,8 +268,11 @@ vk::Result DescriptorHeap::NextRuntimeTablePool(uint32_t descriptors) {
 	if (m_table_pool.pool != nullptr) m_table_pending.emplace_back(m_table_pool, m_master_semaphore.CurrentTick());
 	m_table_pool = {};
 	++m_table_generation;
-	if (!m_table_pending.empty() && !m_master_semaphore.IsFree(m_table_pending.front().second)) {
-		m_master_semaphore.Refresh();
+	if (!m_table_pending.empty()) {
+		const auto oldest = m_table_pending.front().second;
+		if (!m_master_semaphore.IsFree(oldest) && oldest < m_master_semaphore.CurrentTick()) {
+			m_master_semaphore.Refresh();
+		}
 	}
 	while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second)) {
 		const auto pool = m_table_pending.front().first;
@@ -455,7 +458,8 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	}
 
 	RetireCurrentPool();
-	if (!m_master_semaphore.IsFree(m_pending_pools.front().second)) {
+	const auto oldest = m_pending_pools.front().second;
+	if (!m_master_semaphore.IsFree(oldest) && oldest < m_master_semaphore.CurrentTick()) {
 		m_master_semaphore.Refresh();
 	}
 	auto reusable = m_pending_pools.end();
