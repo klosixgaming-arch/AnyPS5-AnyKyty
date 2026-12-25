@@ -4586,7 +4586,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 			desc.view_info.base_level = static_cast<uint32_t>(view_mip);
 		}
 		if (view_layer >= 0) {
-			desc.view_info.base_layer = static_cast<uint32_t>(view_layer);
+			desc.view_info.base_layer += static_cast<uint32_t>(view_layer);
 		}
 		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
