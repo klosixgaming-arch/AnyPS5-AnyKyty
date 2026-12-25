@@ -602,6 +602,7 @@ int APS5_VABI sceRtcGetTime_t(const RtcDateTime* time, int64_t* seconds) {
 int APS5_VABI sceRtcSetTime_t(RtcDateTime* time, int64_t seconds) {
     if (rangeChecked()) {
         if (seconds < 0) return SCE_RTC_ERROR_INVALID_VALUE;
+        if (static_cast<std::uint64_t>(seconds) > (std::numeric_limits<std::uint64_t>::max() - UNIX_EPOCH_TICK) / TICKS_PER_SECOND) return SCE_RTC_ERROR_INVALID_VALUE;
         if (!time) return SCE_RTC_ERROR_INVALID_POINTER;
         const RtcDateTime converted = fromTick(UNIX_EPOCH_TICK + static_cast<std::uint64_t>(seconds) * TICKS_PER_SECOND);
         if (!writeGuest(time, &converted, sizeof(converted))) return SCE_RTC_ERROR_INVALID_POINTER;
