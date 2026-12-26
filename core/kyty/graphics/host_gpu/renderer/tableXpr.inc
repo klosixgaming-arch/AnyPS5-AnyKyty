@@ -2123,7 +2123,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 										*shared = {.address     = address,
 										           .size        = size,
 										           .observation = observation,
-										           .tick        = tick,
+										           .tick        = m_context.GetCommandScheduler().CurrentTick(),
 										           .lap         = upload.Lap(),
 										           .cpu_epoch   = cpu,
 										           .device      = device};
@@ -2955,10 +2955,6 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			if (!TableTransit(*set, buffer.Handle(), &draw_state))
 				return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
 		}
-		if (own) {
-			draw_state.emitted_epoch = set->transit_epoch = texture_cache.ImagesEpoch();
-			set->transit_state       = &draw_state;
-		}
 	}
 	if (variant.colors != draw_state.rendering.num_color_attachments ||
 	    variant.has_depth != draw_state.rendering.depth_stencil_attachment.has_depth ||
@@ -3002,12 +2998,12 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			    .Transit(htile_clear_target->layout, htile_clear_target->access, htile_clear_target->range, vk_buffer);
 			buffer.BeginRendering(draw_state.rendering);
 		}
-		if (own) {
-			draw_state.emitted_epoch = set->transit_epoch = texture_cache.ImagesEpoch();
-			set->transit_state                            = &draw_state;
-		}
 	} else if (!in_place || !buffer.IsRendering()) {
 		buffer.BeginRendering(draw_state.rendering);
+	}
+	if (!in_place && own) {
+		draw_state.emitted_epoch = set->transit_epoch = texture_cache.ImagesEpoch();
+		set->transit_state                            = &draw_state;
 	}
 	const bool query_bias = m_context.GetOcclusionQueries().Counting();
 	const bool same_dynamic = same_command && emit.state == &draw_state && emit.query_bias == query_bias &&
