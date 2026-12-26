@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -283,6 +284,7 @@ public:
         if (!_registered.load(std::memory_order_acquire) || limit <= address) return -1;
         const Guard lock(_lock);
         const auto page = pageStart(address);
+        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
         auto* state = pageState(page);
         if (state != nullptr && (*state & Held) != 0) {
             const int protection = *state & ProtectionBits;
@@ -1555,6 +1557,7 @@ public:
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const KeepErrno keep;
         const auto page = pageStart(address);
+        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
         const auto self = CurrentThread();
         {
             const std::lock_guard lock(_lock);
@@ -2143,6 +2146,7 @@ public:
 
     int Protection(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
         const auto page = pageStart(address);
+        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
         const Lock lock(_lock);
         auto it = _ranges.upper_bound(page);
         if (_available && it != _ranges.begin() && page < std::prev(it)->second.end) {
@@ -2378,6 +2382,7 @@ private:
 
     bool record(std::uintptr_t address) {
         const auto page = pageStart(address);
+        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
         const FaultLock lock(_lock);
         auto it = _ranges.upper_bound(page);
         if (it == _ranges.begin()) return false;
@@ -2408,6 +2413,7 @@ private:
     bool resolveTrap(std::uintptr_t address, bool write) {
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const auto page = pageStart(address);
+        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
         {
             const FaultLock lock(_lock);
             auto* state = pageState(page);
@@ -2858,6 +2864,7 @@ public:
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const KeepErrors keep;
         const auto page = pageStart(address);
+        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
         const auto self = GetCurrentThreadId();
         {
             const std::lock_guard lock(_lock);
@@ -2986,6 +2993,7 @@ private:
     }
 
     static bool readWrite(std::uintptr_t first, std::uintptr_t last) {
+        if (first >= last) return false;
         for (auto cursor = first; cursor < last;) {
             MEMORY_BASIC_INFORMATION memory{};
             if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) return false;
@@ -2996,6 +3004,7 @@ private:
     }
 
     static bool protect(std::uintptr_t first, std::uintptr_t last, DWORD protection) {
+        if (first >= last) return false;
         bool all = true;
         for (auto cursor = first; cursor < last;) {
             MEMORY_BASIC_INFORMATION memory{};

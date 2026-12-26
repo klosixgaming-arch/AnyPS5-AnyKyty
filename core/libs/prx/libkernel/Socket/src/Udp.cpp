@@ -821,14 +821,23 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
     std::uint64_t remaining = 0;
     if (deadlineNanos != 0) {
         const std::uint64_t now = TimedWait::NowNanos();
-        if (now >= deadlineNanos) return true;
+        if (now >= deadlineNanos) {
+            DrainWaker(waker);
+            return true;
+        }
         remaining = deadlineNanos - now;
     }
     if (const auto hook = g_waitEnteredForTests.load()) hook();
 #ifdef _WIN32
     INT timeout = -1;
     if (deadlineNanos != 0) {
-        if (remaining < 1000000) return false;
+        if (remaining < 1000000) {
+            const int ready = WSAPoll(entries.data(), static_cast<ULONG>(entries.size()), 0);
+            DrainWaker(waker);
+            if (ready == SOCKET_ERROR)
+                throw std::runtime_error("equeue wait: WSAPoll failed, guest errno " + std::to_string(NativeError()));
+            return ready > 0;
+        }
         timeout = static_cast<INT>(std::min<std::uint64_t>(remaining / 1000000, INT_MAX));
     }
     if (pipes && (timeout < 0 || timeout > 1)) timeout = 1;
