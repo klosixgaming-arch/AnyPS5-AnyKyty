@@ -20,9 +20,6 @@ namespace {
 
 constexpr size_t InitialWatchCount = 256;
 
-constexpr vk::AccessFlags MEMORY_ACCESS =
-    vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-
 [[nodiscard]] VmaAllocationCreateFlags AllocationFlags(MemoryUsage usage) {
 	switch (usage) {
 		case MemoryUsage::Upload:
@@ -420,22 +417,70 @@ void Buffer::Invalidate(uint64_t offset, uint64_t size) {
 	}
 }
 
-vk::BufferMemoryBarrier Buffer::Barrier(uint64_t offset, uint64_t size, vk::AccessFlags source,
-                                        vk::AccessFlags destination) const {
+vk::BufferMemoryBarrier2 Buffer::Barrier2(uint64_t offset, uint64_t size,
+                                          vk::PipelineStageFlags2 src_stage,
+                                          vk::AccessFlags2        src_access,
+                                          vk::PipelineStageFlags2 dst_stage,
+                                          vk::AccessFlags2        dst_access) const {
 	if (Handle() == nullptr || size == 0 || !HoldsOffsets(offset, size)) {
 		EXIT("Buffer: invalid DMA barrier, handle=%p offset=0x%016" PRIx64 " size=0x%016" PRIx64
 		     " capacity=0x%016" PRIx64 "\n",
 		     static_cast<const void*>(Handle()), offset, size, Size());
 	}
-	vk::BufferMemoryBarrier barrier {};
-	barrier.srcAccessMask       = source;
-	barrier.dstAccessMask       = destination;
+	vk::BufferMemoryBarrier2 barrier {};
+	barrier.srcStageMask        = src_stage;
+	barrier.srcAccessMask       = src_access;
+	barrier.dstStageMask        = dst_stage;
+	barrier.dstAccessMask       = dst_access;
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.buffer              = Handle();
 	barrier.offset              = offset;
 	barrier.size                = size;
 	return barrier;
+}
+
+vk::PipelineStageFlags2 Buffer::AccessStages(const GraphicContext& graphics) noexcept {
+	vk::PipelineStageFlags2 stages = vk::PipelineStageFlagBits2::eDrawIndirect |
+	                                 vk::PipelineStageFlagBits2::eVertexInput |
+	                                 vk::PipelineStageFlagBits2::ePreRasterizationShaders |
+	                                 vk::PipelineStageFlagBits2::eFragmentShader |
+	                                 vk::PipelineStageFlagBits2::eComputeShader |
+	                                 vk::PipelineStageFlagBits2::eAllTransfer;
+	if (graphics.conditional_rendering_enabled) {
+		stages |= vk::PipelineStageFlagBits2::eConditionalRenderingEXT;
+	}
+	if (graphics.native_ray_tracing_enabled) {
+		stages |= vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR;
+	}
+	return stages;
+}
+
+vk::AccessFlags2 Buffer::WriteAccess(const GraphicContext& graphics) noexcept {
+	vk::AccessFlags2 access = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite;
+	if (graphics.native_ray_tracing_enabled) {
+		access |= vk::AccessFlagBits2::eAccelerationStructureWriteKHR;
+	}
+	return access;
+}
+
+vk::AccessFlags2 Buffer::ReadWriteAccess(const GraphicContext& graphics) noexcept {
+	vk::AccessFlags2 access = vk::AccessFlagBits2::eIndirectCommandRead |
+	                          vk::AccessFlagBits2::eIndexRead |
+	                          vk::AccessFlagBits2::eVertexAttributeRead |
+	                          vk::AccessFlagBits2::eUniformRead |
+	                          vk::AccessFlagBits2::eShaderRead |
+	                          vk::AccessFlagBits2::eShaderWrite |
+	                          vk::AccessFlagBits2::eTransferRead |
+	                          vk::AccessFlagBits2::eTransferWrite;
+	if (graphics.conditional_rendering_enabled) {
+		access |= vk::AccessFlagBits2::eConditionalRenderingReadEXT;
+	}
+	if (graphics.native_ray_tracing_enabled) {
+		access |= vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+		          vk::AccessFlagBits2::eAccelerationStructureWriteKHR;
+	}
+	return access;
 }
 
 void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
@@ -448,24 +493,30 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 		EXIT("Buffer: overlapping self-copy\n");
 	}
 	command.EndRendering();
-	const vk::BufferMemoryBarrier before[] = {
-	    source.Barrier(source_offset, size, vk::AccessFlagBits::eMemoryWrite,
-	                   vk::AccessFlagBits::eTransferRead),
-	    Barrier(destination_offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite),
+	const auto stages       = AccessStages(Graphics());
+	const auto write_access = WriteAccess(Graphics());
+	const auto rw_access    = ReadWriteAccess(Graphics());
+	const std::array<vk::BufferMemoryBarrier2, 2> before {
+	    source.Barrier2(source_offset, size, stages, write_access,
+	                    vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead),
+	    Barrier2(destination_offset, size, stages, write_access,
+	             vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite),
 	};
-	const auto native = command.Handle();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       0, nullptr, 2, before, 0, nullptr);
+	const auto         native = command.Handle();
+	vk::DependencyInfo before_dependency {};
+	before_dependency.setBufferMemoryBarriers(before);
+	native.pipelineBarrier2(before_dependency);
 	const vk::BufferCopy copy {source_offset, destination_offset, size};
 	native.copyBuffer(source.Handle(), Handle(), 1, &copy);
-	const vk::BufferMemoryBarrier after[] = {
-	    source.Barrier(source_offset, size, vk::AccessFlagBits::eTransferRead, MEMORY_ACCESS),
-	    Barrier(destination_offset, size, vk::AccessFlagBits::eTransferWrite, MEMORY_ACCESS),
+	const std::array<vk::BufferMemoryBarrier2, 2> after {
+	    source.Barrier2(source_offset, size, vk::PipelineStageFlagBits2::eCopy,
+	                    vk::AccessFlagBits2::eNone, stages, vk::AccessFlagBits2::eNone),
+	    Barrier2(destination_offset, size, vk::PipelineStageFlagBits2::eCopy,
+	             vk::AccessFlagBits2::eTransferWrite, stages, rw_access),
 	};
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, after, 0, nullptr);
+	vk::DependencyInfo after_dependency {};
+	after_dependency.setBufferMemoryBarriers(after);
+	native.pipelineBarrier2(after_dependency);
 }
 
 void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
@@ -474,16 +525,21 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 	}
 	auto& command = Scheduler().Current();
 	command.EndRendering();
-	const auto before = Barrier(offset, size, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite);
-	const auto native = command.Handle();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       0, nullptr, 1, &before, 0, nullptr);
+	const auto         stages = AccessStages(Graphics());
+	const auto         before = Barrier2(offset, size, stages, WriteAccess(Graphics()),
+	                                     vk::PipelineStageFlagBits2::eClear,
+	                                     vk::AccessFlagBits2::eTransferWrite);
+	const auto         native = command.Handle();
+	vk::DependencyInfo before_dependency {};
+	before_dependency.setBufferMemoryBarriers(before);
+	native.pipelineBarrier2(before_dependency);
 	native.fillBuffer(Handle(), offset, size, value);
-	const auto after = Barrier(offset, size, vk::AccessFlagBits::eTransferWrite, MEMORY_ACCESS);
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
+	const auto         after = Barrier2(offset, size, vk::PipelineStageFlagBits2::eClear,
+	                                    vk::AccessFlagBits2::eTransferWrite,
+	                                    stages, ReadWriteAccess(Graphics()));
+	vk::DependencyInfo after_dependency {};
+	after_dependency.setBufferMemoryBarriers(after);
+	native.pipelineBarrier2(after_dependency);
 }
 
 StreamBuffer::StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,

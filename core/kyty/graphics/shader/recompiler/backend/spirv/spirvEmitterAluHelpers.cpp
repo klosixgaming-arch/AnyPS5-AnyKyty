@@ -1,19 +1,17 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include <array>
+#include <bit>
+
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
 uint32_t EmitAndConstant(EmitterState& state, uint32_t value, uint32_t mask) {
-	const auto ret = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), ret, value,
-	                          ConstantU32(state, mask));
-	return ret;
+	return Binary(state, spv::OpBitwiseAnd, TypeU32(state), value, ConstantU32(state, mask));
 }
 
 uint32_t EmitCompareU32Constant(EmitterState& state, spv::Op opcode, uint32_t value,
                                 uint32_t constant) {
-	const auto ret = state.builder.AllocateId();
-	state.builder.AddFunction(opcode, TypeBool(state), ret, value, ConstantU32(state, constant));
-	return ret;
+	return Binary(state, opcode, TypeBool(state), value, ConstantU32(state, constant));
 }
 
 F32Class EmitClassifyF32Bits(EmitterState& state, uint32_t bits) {
@@ -138,12 +136,77 @@ static uint32_t EmitMinMaxF32(EmitterState& state, uint32_t lhs, uint32_t rhs, u
 	              numeric);
 }
 
-uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value) {
+static bool TryNonNanF32Bits(IR::Value value, uint32_t& bits) {
+	value = value.Resolve();
+	if (value.IsImmediate()) {
+		if (value.GetType() == IR::Type::F32) {
+			bits = std::bit_cast<uint32_t>(value.F32Value());
+		} else if (value.GetType() == IR::Type::U32) {
+			bits = value.U32();
+		} else {
+			return false;
+		}
+		return (bits & 0x7fffffffu) <= 0x7f800000u;
+	}
+	const auto* inst = value.TryInstruction();
+	if (inst != nullptr && inst->GetOpcode() == IR::ValueOpcode::BitCastF32U32) {
+		const auto inner = inst->Arg(0).Resolve();
+		if (inner.IsImmediate() && inner.GetType() == IR::Type::U32) {
+			bits = inner.U32();
+			return (bits & 0x7fffffffu) <= 0x7f800000u;
+		}
+	}
+	return false;
+}
+
+bool IsKnownNonNanF32(IR::Value value, uint32_t depth) {
+	uint32_t bits = 0;
+	if (TryNonNanF32Bits(value, bits)) return true;
+	const auto* inst = value.Resolve().TryInstruction();
+	if (inst == nullptr || depth >= 6u) return false;
+	switch (inst->GetOpcode()) {
+		case IR::ValueOpcode::ConvertF32S32:
+		case IR::ValueOpcode::ConvertF32U32:
+		case IR::ValueOpcode::FPSaturate32:
+			return true;
+		case IR::ValueOpcode::FPAbs32:
+		case IR::ValueOpcode::FPNeg32:
+			return IsKnownNonNanF32(inst->Arg(0), depth + 1u);
+		case IR::ValueOpcode::FPMin32:
+		case IR::ValueOpcode::FPMax32:
+			return IsKnownNonNanF32(inst->Arg(0), depth + 1u) ||
+			       IsKnownNonNanF32(inst->Arg(1), depth + 1u);
+		case IR::ValueOpcode::FPMinTri32:
+		case IR::ValueOpcode::FPMaxTri32:
+		case IR::ValueOpcode::FPMedTri32:
+			return IsKnownNonNanF32(inst->Arg(0), depth + 1u) ||
+			       IsKnownNonNanF32(inst->Arg(1), depth + 1u) ||
+			       IsKnownNonNanF32(inst->Arg(2), depth + 1u);
+		case IR::ValueOpcode::SelectF32:
+			return IsKnownNonNanF32(inst->Arg(1), depth + 1u) &&
+			       IsKnownNonNanF32(inst->Arg(2), depth + 1u);
+		case IR::ValueOpcode::BitCastF32U32: {
+			const auto* inner = inst->Arg(0).Resolve().TryInstruction();
+			return inner != nullptr && inner->GetOpcode() == IR::ValueOpcode::BitCastU32F32 &&
+			       IsKnownNonNanF32(inner->Arg(0), depth + 1u);
+		}
+		default:
+			return false;
+	}
+}
+
+static uint32_t SortableF32Bits(uint32_t bits) {
+	return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
+}
+
+uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value,
+                            bool any_non_nan) {
 	if (state.profile.float_min_max != FloatMinMax::Cascade || state.profile.relaxed_float) {
 		const auto result = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpExtInst, TypeF32(state), result, GlslStd450(state),
 		                          max_value ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
-		if (state.profile.float_min_max == FloatMinMax::OtherNanSelect && !state.profile.relaxed_float) {
+		if (state.profile.float_min_max == FloatMinMax::OtherNanSelect &&
+		    !state.profile.relaxed_float && !any_non_nan) {
 			const auto both_nan = EmitLogicalAndBool(state, Unary(state, spv::OpIsNan, TypeBool(state), lhs),
 			                                         Unary(state, spv::OpIsNan, TypeBool(state), rhs));
 			return Select(state, TypeF32(state), both_nan, lhs, result);
@@ -176,12 +239,58 @@ static uint32_t EmitSignedMinMaxU32(EmitterState& state, uint32_t lhs, uint32_t 
 	return result;
 }
 
-uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
+uint32_t EmitFPMedTri32(ValueEmitContext& ctx, IR::Value a_val, IR::Value b_val, IR::Value c_val) {
+	auto&      state = ctx.state;
+	const auto a     = ctx.Def(a_val);
+	const auto b     = ctx.Def(b_val);
+	const auto c     = ctx.Def(c_val);
 	if (state.profile.relaxed_float) {
-		const auto ab = EmitMinMaxF32Value(state, a, b, true);
-		const auto bc = EmitMinMaxF32Value(state, b, c, true);
-		const auto ac = EmitMinMaxF32Value(state, a, c, true);
-		return EmitMinMaxF32Value(state, EmitMinMaxF32Value(state, ab, bc, false), ac, false);
+		const auto ab = EmitMinMaxF32Value(state, a, b, true, true);
+		const auto bc = EmitMinMaxF32Value(state, b, c, true, true);
+		const auto ac = EmitMinMaxF32Value(state, a, c, true, true);
+		return EmitMinMaxF32Value(state, EmitMinMaxF32Value(state, ab, bc, false, true), ac, false, true);
+	}
+	if (state.profile.float_min_max != FloatMinMax::Cascade) {
+		const std::array<IR::Value, 3> vals {a_val, b_val, c_val};
+		const std::array<uint32_t, 3>  ids {a, b, c};
+		std::array<bool, 3>            is_const {};
+		std::array<uint32_t, 3>        cbits {};
+		uint32_t                       const_count = 0;
+		for (uint32_t i = 0; i < 3u; ++i) {
+			is_const[i] = TryNonNanF32Bits(vals[i], cbits[i]);
+			if (is_const[i]) ++const_count;
+		}
+		if (const_count >= 2u) {
+			uint32_t x_idx = 0;
+			if (!is_const[0]) x_idx = 0;
+			else if (!is_const[1]) x_idx = 1;
+			else x_idx = 2;
+			const uint32_t i0      = (x_idx + 1u) % 3u;
+			const uint32_t i1      = (x_idx + 2u) % 3u;
+			const bool     ordered = SortableF32Bits(cbits[i0]) <= SortableF32Bits(cbits[i1]);
+			const uint32_t lo_id   = ordered ? ids[i0] : ids[i1];
+			const uint32_t hi_id   = ordered ? ids[i1] : ids[i0];
+			const auto     clamped_lo = EmitMinMaxF32Value(state, ids[x_idx], lo_id, true, true);
+			return EmitMinMaxF32Value(state, clamped_lo, hi_id, false, true);
+		}
+		std::array<bool, 3> non_nan {};
+		uint32_t            non_nan_count = 0;
+		for (uint32_t i = 0; i < 3u; ++i) {
+			non_nan[i] = is_const[i] || IsKnownNonNanF32(vals[i]);
+			if (non_nan[i]) ++non_nan_count;
+		}
+		if (non_nan_count >= 2u) {
+			uint32_t x_idx = 0;
+			if (!non_nan[0]) x_idx = 0;
+			else if (!non_nan[1]) x_idx = 1;
+			else x_idx = 2;
+			const uint32_t i0         = (x_idx + 1u) % 3u;
+			const uint32_t i1         = (x_idx + 2u) % 3u;
+			const auto     lo_id      = EmitMinMaxF32Value(state, ids[i0], ids[i1], false, true);
+			const auto     hi_id      = EmitMinMaxF32Value(state, ids[i0], ids[i1], true, true);
+			const auto     clamped_lo = EmitMinMaxF32Value(state, ids[x_idx], lo_id, true, true);
+			return EmitMinMaxF32Value(state, clamped_lo, hi_id, false, true);
+		}
 	}
 	const auto below = [&](uint32_t lhs, uint32_t rhs) {
 		return Binary(state, spv::OpSLessThan, TypeBool(state), lhs, rhs);

@@ -165,6 +165,10 @@ struct SrtWalkerGuestMemory {
 	bool (*read)(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing) = nullptr;
 	bool (*read_line)(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing,
 	                  bool& line_clean) = nullptr;
+#if defined(ANYPS5_KYTY)
+	bool (*read_line_nonblocking)(uint64_t address, uint32_t& value, const uint8_t* backing,
+	                              bool& line_clean) = nullptr;
+#endif
 };
 void SetSrtWalkerGuestMemory(const SrtWalkerGuestMemory& memory);
 #if defined(ANYPS5_KYTY)

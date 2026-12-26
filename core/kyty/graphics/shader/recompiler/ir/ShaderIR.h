@@ -1036,6 +1036,22 @@ struct TablePlan {
 		uint32_t               count = 0;
 		bool                   operator==(const Descriptor&) const = default;
 	};
+	struct HeapImage {
+		uint32_t               image_index        = 0;
+		uint32_t               table_word_count   = 0;
+		std::array<Operand, 4> table_words {};
+		uint32_t               table_offset       = 0;
+		uint32_t               table_immediate    = 0;
+		uint32_t               table_stride       = 0;
+		uint32_t               table_record_bytes = 0;
+		uint32_t               table_mask         = UINT32_MAX;
+		uint32_t               table_maximum      = UINT32_MAX;
+		bool                   has_table_maximum  = false;
+		bool                   table_scalar       = false;
+		bool                   table_array        = false;
+		bool                   byte_keys          = false;
+		bool                   operator==(const HeapImage&) const = default;
+	};
 	std::vector<Slot>                   slots;
 	std::vector<std::array<Operand, 4>> buffers;
 	std::vector<Descriptor>             images, samplers;
@@ -1043,12 +1059,17 @@ struct TablePlan {
 	bool global_memory = false;
 	uint32_t runtime_formats = 0;
 	std::vector<EvalOp>                 eval_ops;
+	std::vector<HeapImage>              heap_images;
 
 	static constexpr uint32_t BufferDwords = 5;
+	static constexpr uint32_t HeapImageDwords = 3;
 	[[nodiscard]] uint32_t BufferDword(size_t buffer) const {
 		return static_cast<uint32_t>(slots.size() + BufferDwords * buffer);
 	}
-	[[nodiscard]] uint32_t BlockDwords() const { return BufferDword(buffers.size()); }
+	[[nodiscard]] uint32_t HeapImageDword(size_t heap) const {
+		return BufferDword(buffers.size()) + HeapImageDwords * static_cast<uint32_t>(heap);
+	}
+	[[nodiscard]] uint32_t BlockDwords() const { return HeapImageDword(heap_images.size()); }
 	[[nodiscard]] static constexpr uint32_t EvalAlu(EvalOp::Opcode opcode, uint32_t a, uint32_t b, uint32_t c,
 	                                                  uint32_t d) {
 		using Op = EvalOp::Opcode;
@@ -1116,6 +1137,8 @@ struct UniformFillPlan {
 	std::array<Value, 4> values;
 	Value                pattern_size;
 	Value                element_count;
+	std::array<Value, 2> image_offsets;
+	std::array<Value, 2> image_extents;
 };
 
 enum class DescriptorRefresh : uint8_t { None, Buffer, Image };

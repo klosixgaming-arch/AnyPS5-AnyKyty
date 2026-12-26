@@ -88,14 +88,20 @@ public:
 	              uint64_t destination_offset, uint64_t size);
 	void Fill(uint64_t offset, uint64_t size, uint32_t value);
 
+	[[nodiscard]] static vk::PipelineStageFlags2 AccessStages(const GraphicContext& graphics) noexcept;
+	[[nodiscard]] static vk::AccessFlags2        WriteAccess(const GraphicContext& graphics) noexcept;
+	[[nodiscard]] static vk::AccessFlags2        ReadWriteAccess(const GraphicContext& graphics) noexcept;
+
 protected:
 	[[nodiscard]] GraphicContext&   Graphics() const noexcept { return *m_graphics; }
 	[[nodiscard]] CommandScheduler& Scheduler() const noexcept { return *m_scheduler; }
 
 private:
-	[[nodiscard]] vk::BufferMemoryBarrier Barrier(uint64_t offset, uint64_t size,
-	                                              vk::AccessFlags source,
-	                                              vk::AccessFlags destination) const;
+	[[nodiscard]] vk::BufferMemoryBarrier2 Barrier2(uint64_t offset, uint64_t size,
+	                                                vk::PipelineStageFlags2 src_stage,
+	                                                vk::AccessFlags2        src_access,
+	                                                vk::PipelineStageFlags2 dst_stage,
+	                                                vk::AccessFlags2        dst_access) const;
 
 	GraphicContext*               m_graphics    = nullptr;
 	CommandScheduler*             m_scheduler   = nullptr;

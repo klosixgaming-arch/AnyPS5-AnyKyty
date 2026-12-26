@@ -2256,6 +2256,141 @@ void CheckDirectImageHeapEntryPreload() {
 	            g_name, fetches, ptr_convs, c4_shifts, compiled.spirv.size());
 }
 
+void CheckDirectImageHeapUniformIndexing() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> code {
+	    0x7e020280u,
+	    0x7e040281u,
+	    0x7e060282u,
+	    0xf0001f08u, 0x00000801u,
+	    0xf0380f08u, 0x00000c01u,
+	    0xf09c0f08u, 0x00601001u,
+	    0xbf8c3f70u,
+	    0x4a10110cu,
+	    0x4a101110u,
+	    0xe0780000u, 0x80020800u,
+	    0xbf810000u,
+	};
+	std::vector<uint32_t> user(16, 0u);
+	const auto            tex = MakeTexture(TextureA, Format8888);
+	std::ranges::copy(tex, user.begin());
+	user[8]  = static_cast<uint32_t>(TextureB);
+	user[9]  = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[10] = 512u;
+	user[11] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	for (const bool dynamic_sampler: {false, true}) {
+		const std::vector<uint32_t> dynamic_sampler_pixel {
+		    0x7e080f02u, 0x36080881u, 0xbea0047eu, 0xbe8e147eu, 0xd760000cu, 0x00001d04u, 0xd4c2001cu, 0x0002080cu,
+		    0xbe9e241cu, 0x98a30d0cu, 0xf4200884u, 0x46000080u, 0xf42008c4u, 0x46000040u, 0xbf8cc07fu, 0x8f228422u,
+		    0x8f238523u, 0xf4280600u, 0x44000000u, 0xf42c0402u, 0x46000000u, 0xbf8cc07fu, 0xf0800f08u, 0x00c40802u,
+		    0xbf8c3f70u, 0x89fe1e7eu, 0xbf89ffe8u, 0xbefe0420u, 0xf800180fu, 0x0b0a0908u, 0xbf810000u,
+		};
+		ShaderPixelInputInfo pixel {};
+		pixel.target_output_mode[0] = 1;
+		Recompiler::CompileOptions options;
+		options.stage                       = dynamic_sampler ? ShaderType::Pixel : ShaderType::Compute;
+		options.wave_size                   = 64;
+		options.shader_hash                 = dynamic_sampler ? 0x51bcu : 0x51bbu;
+		options.dump_ir                     = false;
+		options.emit_debug_info             = true;
+		options.user_data                   = user;
+		if (dynamic_sampler) {
+			options.input_info.pixel = &pixel;
+		} else {
+			options.input_info.compute = &info;
+		}
+		options.generic_graphics            = true;
+		options.runtime_sampler_descriptors = false;
+		const auto& words     = dynamic_sampler ? dynamic_sampler_pixel : code;
+		const auto source     = Recompiler::PrepareShaderSource(words, options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		auto       plan       = IR::ExtractResourcePlan(translated.program);
+		if (dynamic_sampler && !plan.info.images.empty()) {
+			plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor.reset();
+			translated.program.descriptor_sources = plan.descriptor_sources;
+		}
+		IR::ResourceSpecialization specialization;
+		const auto orig_stage = plan.stage;
+		plan.stage            = ShaderType::Pixel;
+		const char* reason    = nullptr;
+		const bool  accepted  = IR::GenericGraphicsShape(plan, specialization, &reason);
+		plan.stage            = orig_stage;
+		Check(accepted, std::string("direct image heap uniform: generic shape accepted: ") + (reason ? reason : ""));
+		if (!accepted) continue;
+		Check(!specialization.images.empty() && specialization.images.front().heap,
+		      "direct image heap uniform: image specialized on heap");
+		const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+		Check(!compiled.spirv.empty(), "direct image heap uniform: compiles");
+		if (compiled.spirv.empty()) continue;
+		bool       valid    = false;
+		const auto messages = ValidationMessages(compiled.spirv, valid);
+		Check(valid, "direct image heap uniform: validates: " + messages);
+		const auto insts = Parse(compiled.spirv);
+		std::map<uint32_t, bool>     nonuniform;
+		std::map<uint32_t, uint32_t> type_ops;
+		std::map<uint32_t, bool>     uc_img_ptrs;
+		bool                         has_dyn_indexing_cap  = false;
+		size_t                       nonuniform_count      = 0;
+		size_t                       broadcast_first       = 0;
+		size_t                       fetches               = 0;
+		size_t                       queries               = 0;
+		size_t                       samples               = 0;
+		size_t                       img_access_nonuniform = 0;
+		size_t                       sampled_nonuniform    = 0;
+		for (const auto& inst: insts) {
+			if (inst.op == spv::OpCapability && inst.words.size() >= 2u &&
+			    inst.words[1] == spv::CapabilitySampledImageArrayDynamicIndexing) {
+				has_dyn_indexing_cap = true;
+			}
+			if (inst.op == spv::OpDecorate && inst.words.size() >= 3u &&
+			    inst.words[2] == spv::DecorationNonUniform) {
+				nonuniform[inst.words[1]] = true;
+				++nonuniform_count;
+			}
+			if (inst.op == spv::OpTypeImage && inst.words.size() >= 2u) type_ops[inst.words[1]] = inst.op;
+			if (inst.op == spv::OpTypePointer && inst.words.size() >= 4u &&
+			    inst.words[2] == spv::StorageClassUniformConstant && type_ops[inst.words[3]] == spv::OpTypeImage) {
+				uc_img_ptrs[inst.words[1]] = true;
+			}
+			if (inst.op == spv::OpGroupNonUniformBroadcastFirst) ++broadcast_first;
+			if (inst.op == spv::OpImageFetch) ++fetches;
+			if (inst.op == spv::OpImageQuerySizeLod) ++queries;
+			if (inst.op == spv::OpImageSampleExplicitLod || inst.op == spv::OpImageSampleImplicitLod) ++samples;
+		}
+		for (const auto& inst: insts) {
+			if (inst.op == spv::OpAccessChain && inst.words.size() >= 4u && uc_img_ptrs[inst.words[1]] &&
+			    nonuniform[inst.words[2]]) {
+				++img_access_nonuniform;
+			}
+			if (inst.op == spv::OpSampledImage && inst.words.size() >= 5u && nonuniform[inst.words[2]]) {
+				++sampled_nonuniform;
+			}
+		}
+		Check(has_dyn_indexing_cap, "direct image heap uniform: declares SampledImageArrayDynamicIndexing");
+		Check(samples >= 1u, "direct image heap uniform: emits sample");
+		Check(broadcast_first == 0u,
+		      "direct image heap uniform: skips subgroup ballot loop on direct heap query");
+		Check(img_access_nonuniform == 0u,
+		      "direct image heap uniform: image descriptor access stays uniform");
+		if (!dynamic_sampler) {
+			Check(fetches >= 1u && queries >= 1u, "direct image heap uniform: emits fetch and query");
+			Check(nonuniform_count == 0u,
+			      "direct image heap uniform: static sampler emits zero NonUniform decorations");
+		} else {
+			Check(sampled_nonuniform >= 1u,
+			      "direct image heap uniform: runtime sampler keeps NonUniform on OpSampledImage");
+		}
+		std::printf("%s: direct image heap uniform (dynamic_sampler=%d): fetches=%zu queries=%zu samples=%zu nonuniform=%zu broadcast=%zu\n",
+		            g_name, dynamic_sampler ? 1 : 0, fetches, queries, samples, nonuniform_count, broadcast_first);
+	}
+}
+
 }
 
 int main() {
@@ -2286,6 +2421,7 @@ int main() {
 		CheckForwardingDoesNotMergeMutableHelperCalls();
 		CheckLiveFormattedOutliningStoreBeforeLoadSameBinding();
 		CheckDirectImageHeapEntryPreload();
+		CheckDirectImageHeapUniformIndexing();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

@@ -232,8 +232,8 @@ void ConvertR8Copies(TileManager& tiler, TileManager::Result source, TileManager
 	return Common::AlignUp(bytes + prefix, uint64_t {4}) - prefix <= buffer.size;
 }
 
-void CopyR8Buffer(CommandScheduler& scheduler, vk::Buffer source, uint64_t source_offset,
-                  vk::Buffer target, uint64_t target_offset, uint64_t bytes,
+void CopyR8Buffer(const GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer source,
+                  uint64_t source_offset, vk::Buffer target, uint64_t target_offset, uint64_t bytes,
                   bool padded_target) {
 	EXIT_IF(source == nullptr || target == nullptr || source == target || bytes == 0 ||
 	        bytes > UINT64_MAX - 3u || source_offset > UINT64_MAX - bytes);
@@ -242,52 +242,57 @@ void CopyR8Buffer(CommandScheduler& scheduler, vk::Buffer source, uint64_t sourc
 	        (padded_target && (target_offset & 3u) != 0));
 	auto& current = scheduler.Current();
 	current.EndRendering();
-	auto command = current.Handle();
-	vk::BufferMemoryBarrier barriers[2] {};
+	auto       command   = current.Handle();
+	const bool fill_tail = padded_target && target_bytes != bytes;
+	const auto target_stage =
+	    fill_tail ? (vk::PipelineStageFlagBits2::eClear | vk::PipelineStageFlagBits2::eCopy)
+	              : vk::PipelineStageFlagBits2::eCopy;
+	const auto buf_stages       = Buffer::AccessStages(graphics);
+	const auto buf_write_access = Buffer::WriteAccess(graphics);
+	const auto buf_rw_access    = Buffer::ReadWriteAccess(graphics);
+	vk::BufferMemoryBarrier2 barriers[2] {};
 	for (auto& barrier: barriers) {
 		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	}
-	barriers[0].buffer = source;
-	barriers[0].offset = source_offset;
-	barriers[0].size = bytes;
-	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite |
-	                            vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite;
-	barriers[0].dstAccessMask = vk::AccessFlagBits::eTransferRead;
-	barriers[1].buffer = target;
-	barriers[1].offset = target_offset;
-	barriers[1].size = target_bytes;
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
-	                            vk::AccessFlagBits::eHostWrite | vk::AccessFlagBits::eTransferWrite |
-	                            vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferWrite;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands |
-	                            vk::PipelineStageFlagBits::eHost,
-	                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 2, barriers,
-	                        0, nullptr);
-	if (padded_target && target_bytes != bytes) {
+	barriers[0].srcStageMask  = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	barriers[0].srcAccessMask = buf_write_access | vk::AccessFlagBits2::eHostWrite;
+	barriers[0].dstStageMask  = vk::PipelineStageFlagBits2::eCopy;
+	barriers[0].dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+	barriers[0].buffer        = source;
+	barriers[0].offset        = source_offset;
+	barriers[0].size          = bytes;
+	barriers[1].srcStageMask  = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	barriers[1].srcAccessMask = buf_write_access | vk::AccessFlagBits2::eHostWrite;
+	barriers[1].dstStageMask  = target_stage;
+	barriers[1].dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	barriers[1].buffer        = target;
+	barriers[1].offset        = target_offset;
+	barriers[1].size          = target_bytes;
+	command.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barriers));
+	if (fill_tail) {
 		const auto tail_offset = target_offset + Common::AlignDown(bytes, uint64_t {4});
 		command.fillBuffer(target, tail_offset, 4, 0);
-		vk::BufferMemoryBarrier tail = barriers[1];
-		tail.offset = tail_offset;
-		tail.size = 4;
-		tail.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-		tail.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
-		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-		                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &tail,
-		                        0, nullptr);
+		vk::BufferMemoryBarrier2 tail = barriers[1];
+		tail.srcStageMask             = vk::PipelineStageFlagBits2::eClear;
+		tail.srcAccessMask            = vk::AccessFlagBits2::eTransferWrite;
+		tail.dstStageMask             = vk::PipelineStageFlagBits2::eCopy;
+		tail.dstAccessMask            = vk::AccessFlagBits2::eTransferWrite;
+		tail.offset                   = tail_offset;
+		tail.size                     = 4;
+		command.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(tail));
 	}
 	const vk::BufferCopy copy {source_offset, target_offset, bytes};
 	command.copyBuffer(source, target, 1, &copy);
-	barriers[0].srcAccessMask = vk::AccessFlagBits::eTransferRead;
-	barriers[0].dstAccessMask = vk::AccessFlagBits::eMemoryRead |
-	                            vk::AccessFlagBits::eMemoryWrite;
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eMemoryRead |
-	                            vk::AccessFlagBits::eMemoryWrite;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 2, barriers,
-	                        0, nullptr);
+	barriers[0].srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
+	barriers[0].srcAccessMask = vk::AccessFlagBits2::eNone;
+	barriers[0].dstStageMask  = buf_stages;
+	barriers[0].dstAccessMask = vk::AccessFlagBits2::eNone;
+	barriers[1].srcStageMask  = target_stage;
+	barriers[1].srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	barriers[1].dstStageMask  = buf_stages;
+	barriers[1].dstAccessMask = buf_rw_access;
+	command.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barriers));
 }
 
 void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
@@ -2745,7 +2750,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 				EXIT_IF(guest_size > linear.size);
 				if (!HasR8WordCapacity(linear, guest_size)) {
 					auto staged = m_tiler.GetScratchBuffer(guest_size, linear.buffer);
-					CopyR8Buffer(m_scheduler, linear.buffer, linear.offset, staged.buffer,
+					CopyR8Buffer(m_graphics, m_scheduler, linear.buffer, linear.offset, staged.buffer,
 					             staged.offset, guest_size, true);
 					linear = staged;
 				}
@@ -4710,10 +4715,12 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 		size_t                    done   = items.size();
 		const TileManager::Result target = scratch != 0 ? m_tiler.GetScratchBuffer(scratch) : TileManager::Result {};
 		m_scheduler.EndRendering();
+		const auto buf_stages       = Buffer::AccessStages(m_graphics);
+		const auto buf_write_access = Buffer::WriteAccess(m_graphics);
 		if (scratch != 0) {
 			vk::MemoryBarrier2 before {};
-			before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
-			before.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+			before.srcStageMask  = buf_stages | vk::PipelineStageFlagBits2::eHost;
+			before.srcAccessMask = buf_write_access | vk::AccessFlagBits2::eHostWrite;
 			before.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 			before.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
 			                       vk::AccessFlagBits2::eUniformRead;
@@ -4755,8 +4762,8 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 			m_scheduler.EndRendering();
 			auto               command = m_scheduler.Current().Handle();
 			vk::MemoryBarrier2 sources {};
-			sources.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
-			sources.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+			sources.srcStageMask  = buf_stages | vk::PipelineStageFlagBits2::eHost;
+			sources.srcAccessMask = buf_write_access | vk::AccessFlagBits2::eHostWrite;
 			sources.dstStageMask  = vk::PipelineStageFlagBits2::eCopy;
 			sources.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
 			vk::DependencyInfo dependency {};
@@ -4774,9 +4781,9 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 			}
 			vk::MemoryBarrier2 after {};
 			after.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
-			after.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
-			after.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-			after.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+			after.srcAccessMask = vk::AccessFlagBits2::eNone;
+			after.dstStageMask  = buf_stages;
+			after.dstAccessMask = vk::AccessFlagBits2::eNone;
 			vk::DependencyInfo release {};
 			release.setMemoryBarriers(after);
 			command.pipelineBarrier2(release);
@@ -5380,11 +5387,47 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	}
 }
 
+bool TextureCache::ClearImageRect(CommandBuffer& command, ImageId id, vk::Format format,
+                                  uint32_t level, uint32_t layer, vk::Rect2D rect,
+                                  const vk::ClearValue& clear) {
+	auto& image = m_slot_images[id];
+	if (command.IsInvalid() || image.backing.image == nullptr || image.info.IsDepth() ||
+	    image.info.IsVolume() || image.depth_id || level >= image.info.resources.levels ||
+	    layer >= image.backing.layers ||
+	    !(image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) ||
+	    !(m_graphics.GetFormatProperties(format).optimalTilingFeatures &
+	      vk::FormatFeatureFlagBits::eColorAttachment)) {
+		return false;
+	}
+	const uint32_t mip_w = std::max(image.info.extent.width >> level, 1u);
+	const uint32_t mip_h = std::max(image.info.extent.height >> level, 1u);
+	if (rect.offset.x < 0 || rect.offset.y < 0 || rect.extent.width == 0u ||
+	    rect.extent.height == 0u ||
+	    static_cast<uint64_t>(rect.offset.x) + rect.extent.width > mip_w ||
+	    static_cast<uint64_t>(rect.offset.y) + rect.extent.height > mip_h) {
+		return false;
+	}
+	TrackImage(id);
+	if (image.IsBufferModified() || image.IsCpuDirty()) {
+		InitializeImage(id);
+		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
+			EXIT("TextureCache: image rect clear retained guest ownership\n");
+		}
+	}
+	command.EndRendering();
+	const auto native = command.Handle();
+	(void)BeginColorRendering(image, format, level, layer, 1u, &clear, native, false, rect);
+	native.endRendering();
+	CommitGpuWrite(image);
+	return true;
+}
+
 vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, uint32_t level,
                                              uint32_t layer, uint32_t layers,
                                              const vk::ClearValue* clear,
                                              const CommandRecorder& command,
-                                             bool from_color_clear) {
+                                             bool from_color_clear,
+                                             std::optional<vk::Rect2D> render_area) {
 	ImageViewInfo view {};
 	view.format      = format;
 	view.type        = layers == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
@@ -5406,8 +5449,10 @@ vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, ui
 		attachment.clearValue = *clear;
 	}
 	vk::RenderingInfo rendering {};
-	rendering.renderArea.extent    = {std::max(image.info.extent.width >> level, 1u),
-	                                  std::max(image.info.extent.height >> level, 1u)};
+	rendering.renderArea = render_area.value_or(vk::Rect2D {
+	    {0, 0},
+	    {std::max(image.info.extent.width >> level, 1u),
+	     std::max(image.info.extent.height >> level, 1u)}});
 	rendering.layerCount           = layers;
 	rendering.colorAttachmentCount = 1;
 	rendering.pColorAttachments    = &attachment;
@@ -5512,7 +5557,7 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 			EXIT_IF(guest_size > destination_size || guest_size > guest_linear.size);
 			if (!HasR8WordCapacity(guest_linear, guest_size)) {
 				auto scratch = m_tiler.GetScratchBuffer(guest_size, host_linear.buffer);
-				CopyR8Buffer(m_scheduler, destination.Handle(), destination_offset,
+				CopyR8Buffer(m_graphics, m_scheduler, destination.Handle(), destination_offset,
 				             scratch.buffer, scratch.offset, guest_size, true);
 				guest_linear = scratch;
 				staged = true;
@@ -5529,7 +5574,7 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 			             destination.Handle(), destination_offset, destination_size, info, levels);
 #endif
 		} else if (staged) {
-			CopyR8Buffer(m_scheduler, guest_linear.buffer, guest_linear.offset,
+			CopyR8Buffer(m_graphics, m_scheduler, guest_linear.buffer, guest_linear.offset,
 			             destination.Handle(), destination_offset, guest_size, false);
 		}
 		return;
@@ -5772,19 +5817,21 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	DownloadImage(image, *download.buffer, download.offset, range.size,
 	              image.info.resources.levels);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureDownloadBytes, range.size);
-	vk::BufferMemoryBarrier barrier {};
-	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
-	                        vk::AccessFlagBits::eShaderWrite;
-	barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
-	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barrier.buffer              = download.buffer->Handle();
-	barrier.offset              = download.offset;
-	barrier.size                = range.size;
+	const vk::BufferMemoryBarrier2 barrier {
+	    .srcStageMask        = vk::PipelineStageFlagBits2::eAllTransfer |
+	                           vk::PipelineStageFlagBits2::eComputeShader,
+	    .srcAccessMask       = vk::AccessFlagBits2::eTransferWrite |
+	                           vk::AccessFlagBits2::eShaderWrite,
+	    .dstStageMask        = vk::PipelineStageFlagBits2::eHost,
+	    .dstAccessMask       = vk::AccessFlagBits2::eHostRead,
+	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .buffer              = download.buffer->Handle(),
+	    .offset              = download.offset,
+	    .size                = range.size};
 	m_scheduler.EndRendering();
-	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
-	                                               1, &barrier, 0, nullptr);
+	m_scheduler.Current().Handle().pipelineBarrier2(
+	    vk::DependencyInfo {}.setBufferMemoryBarriers(barrier));
 	auto write_back = std::make_shared<WriteBack>(range, m_scheduler.CurrentTick());
 	Common::SmallVector<GuestRange, 16> superseded;
 	{

@@ -641,6 +641,12 @@ void DefineDescriptors(EmitterState& state) {
 }
 
 uint32_t ConstantU32(EmitterState& state, uint32_t value) {
+	if (value == 0u) {
+		if (state.u32_zero_id == 0u) {
+			state.u32_zero_id = state.builder.Constant(spv::OpConstant, TypeU32(state), 0u);
+		}
+		return state.u32_zero_id;
+	}
 	return state.builder.Constant(spv::OpConstant, TypeU32(state), value);
 }
 
@@ -657,11 +663,21 @@ uint32_t ConstantF32Value(EmitterState& state, float value) {
 }
 
 uint32_t ConstantBool(EmitterState& state, bool value) {
-	return state.builder.Constant(value ? spv::OpConstantTrue : spv::OpConstantFalse,
-	                              TypeBool(state));
+	auto& slot = value ? state.bool_true_id : state.bool_false_id;
+	if (slot == 0u) {
+		slot = state.builder.Constant(value ? spv::OpConstantTrue : spv::OpConstantFalse,
+		                              TypeBool(state));
+	}
+	return slot;
 }
 
 uint32_t ConstantU64(EmitterState& state, uint64_t value) {
+	if (value == 0ull) {
+		if (state.u64_zero_id == 0u) {
+			state.u64_zero_id = state.builder.Constant(spv::OpConstant, TypeU64(state), 0u, 0u);
+		}
+		return state.u64_zero_id;
+	}
 	return state.builder.Constant(spv::OpConstant, TypeU64(state), static_cast<uint32_t>(value),
 	                              static_cast<uint32_t>(value >> 32u));
 }
@@ -1209,6 +1225,7 @@ void DefineModule(EmitterState& state) {
 		state.builder.RequireCapability(spv::CapabilityFloat16);
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
 		                               16u);
+		state.emitted_float16_mode = true;
 	}
 	if (state.program.info.float64) {
 		EXIT_NOT_IMPLEMENTED(state.program.stage == ShaderType::Compute &&

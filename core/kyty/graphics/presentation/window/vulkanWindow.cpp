@@ -730,6 +730,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.subgroup_supported_operations = properties11.subgroupSupportedOperations;
 	graphics.physical_device_properties = properties2.properties;
 	graphics.driver_id                  = driver_properties.driverID;
+	graphics.shader_float16_rte_enabled =
+	    graphics.shader_float16_enabled &&
+	    float_controls.shaderRoundingModeRTEFloat16 == VK_TRUE &&
+	    float_controls.shaderDenormPreserveFloat16 == VK_TRUE &&
+	    float_controls.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE &&
+	    float_controls.roundingModeIndependence != vk::ShaderFloatControlsIndependence::eNone &&
+	    float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
+	LOGF("Vulkan half precision RTE: %s\n", graphics.shader_float16_rte_enabled ? "true" : "false");
 	const bool mesh_lds_padding = KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && graphics.mesh_shader_enabled &&
 	                              NeedsMeshLdsPadding(properties2.properties.vendorID, properties2.properties.deviceID,
 	                                                  graphics.driver_id) && add(VK_AMD_SHADER_INFO_EXTENSION_NAME);

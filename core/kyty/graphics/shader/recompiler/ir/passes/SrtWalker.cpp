@@ -299,9 +299,12 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 		return uint64_t {1} << 32u | value;
 	}
 	bool line_clean = false;
-	const bool read_ok = g_guest_memory.read_line != nullptr
-	                         ? g_guest_memory.read_line(address, value, t_walker_ahead, answer.backing, line_clean)
-	                         : g_guest_memory.read(address, value, t_walker_ahead, answer.backing);
+	const bool read_ok =
+	    (!t_walker_ahead && t_allow_defer_probe && g_guest_memory.read_line_nonblocking != nullptr)
+	        ? g_guest_memory.read_line_nonblocking(address, value, answer.backing, line_clean)
+	        : (g_guest_memory.read_line != nullptr
+	               ? g_guest_memory.read_line(address, value, t_walker_ahead, answer.backing, line_clean)
+	               : g_guest_memory.read(address, value, t_walker_ahead, answer.backing));
 	if (read_ok) {
 		if (line_clean && answer.backing != nullptr) {
 			answer.clean_lines |= line_bit;
@@ -1030,6 +1033,8 @@ void WalkerCompiler::Consume(std::vector<std::vector<uint32_t>>& gates) {
 		AddOutput(fill.pattern_size, UINT32_MAX);
 		AddOutput(fill.element_count, UINT32_MAX);
 		for (const auto value: fill.values) AddOutput(value, UINT32_MAX);
+		for (const auto value: fill.image_offsets) AddOutput(value, UINT32_MAX);
+		for (const auto value: fill.image_extents) AddOutput(value, UINT32_MAX);
 	}
 }
 

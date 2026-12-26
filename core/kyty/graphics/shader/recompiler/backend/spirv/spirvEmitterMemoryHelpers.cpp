@@ -57,14 +57,26 @@ static uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
 	return value;
 }
 
+static uint32_t LoadImageHeapWord(EmitterState& state, uint32_t index) {
+	if (state.program.table_mode) {
+		const auto address = Binary(state, spv::OpIAdd, TypeU64(state), state.table_block,
+		                            ConstantU64(state, uint64_t {index} * 4u));
+		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address);
+		const auto value   = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, spv::MemoryAccessAlignedMask, 4u);
+		return value;
+	}
+	return LoadFlattenedSrt(state, ConstantU32(state, index));
+}
+
 static EmitterState::ImageHeapHeader LoadImageHeapHeader(EmitterState& state, uint32_t mapping_offset) {
 	if (const auto found = state.image_heap_headers.find(mapping_offset);
 	    found != state.image_heap_headers.end()) {
 		return found->second;
 	}
-	const auto slot_count = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset));
-	const auto slots_lo   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 1u));
-	const auto slots_hi   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 2u));
+	const auto slot_count = LoadImageHeapWord(state, mapping_offset);
+	const auto slots_lo   = LoadImageHeapWord(state, mapping_offset + 1u);
+	const auto slots_hi   = LoadImageHeapWord(state, mapping_offset + 2u);
 	return {.slot_count = slot_count, .base_ptr = PackU64(state, slots_lo, slots_hi)};
 }
 
@@ -92,13 +104,19 @@ static void PreloadImageHeapResource(EmitterState& state, uint32_t resource) {
 	const bool direct       = IsDirectHeapImage(state, image);
 	const bool record_table = !direct && IsRecordTableSource(state, image.source);
 	if (record_table && image.indirect_mapping_offset < 3u) return;
-	const uint32_t mapping_offset =
+	uint32_t mapping_offset =
 	    record_table ? image.indirect_mapping_offset - 3u : image.indirect_mapping_offset;
+	if (state.program.table_mode) {
+		const auto& heaps = state.program.table_plan.heap_images;
+		const auto  found = std::ranges::find(heaps, resource, &IR::TablePlan::HeapImage::image_index);
+		if (found == heaps.end()) return;
+		mapping_offset = state.program.table_plan.HeapImageDword(static_cast<size_t>(found - heaps.begin()));
+	}
 	auto [it, inserted] = state.image_heap_headers.try_emplace(mapping_offset);
 	if (inserted) {
-		const auto slot_count = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset));
-		const auto slots_lo   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 1u));
-		const auto slots_hi   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 2u));
+		const auto slot_count = LoadImageHeapWord(state, mapping_offset);
+		const auto slots_lo   = LoadImageHeapWord(state, mapping_offset + 1u);
+		const auto slots_hi   = LoadImageHeapWord(state, mapping_offset + 2u);
 		it->second = {.slot_count = slot_count, .base_ptr = PackU64(state, slots_lo, slots_hi)};
 	}
 	if (direct && !state.direct_image_heap_entries.contains(mapping_offset)) {
@@ -118,7 +136,7 @@ void ClearImageHeapBindings(EmitterState& state) {
 
 void EmitImageHeapBindings(EmitterState& state, std::span<const IR::Block* const> blocks) {
 	ClearImageHeapBindings(state);
-	if (state.flattened_srt_variable == 0) return;
+	if (state.program.table_mode ? state.table_block == 0u : state.flattened_srt_variable == 0u) return;
 	for (const auto* block: blocks) {
 		for (const auto& inst: *block) {
 			if (IR::ImageOpcodeInfoOf(inst.GetOpcode()).access == IR::ImageAccess::None) continue;
@@ -445,15 +463,34 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 			ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Buffers, mem.resource,
 			                             "table mode buffer is missing");
 		}
-		const uint32_t bits = &buffer == &state.storage_buffers[0] ? 8u
-		                      : &buffer == &state.storage_buffers[1] ? 16u
-		                      : &buffer == &state.storage_buffers[3] ? 64u : 32u;
+		const uint32_t slot = &buffer == &state.storage_buffers[0] ? 0u
+		                      : &buffer == &state.storage_buffers[1] ? 1u
+		                      : &buffer == &state.storage_buffers[3] ? 3u : 2u;
+		const uint32_t bits = slot == 0u ? 8u : slot == 1u ? 16u : slot == 3u ? 64u : 32u;
+		const auto&    info = state.program.info.buffers.at(mem.resource);
+		const bool     read_only_safe = slot < 3u && state.table_block != 0u && !info.written && !info.atomic;
 		MemoryResourceAccess access {
 		    .kind = mem.kind,
 		    .memory_access = mem.coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone,
-		    .physical = true};
-		access.object_pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalStorageBufferPointer(state, bits),
-		                              state.table_bases[mem.resource]);
+		    .physical = true,
+		    .speculative_read = read_only_safe};
+		auto& cached_pointer = state.table_pointers[mem.resource][slot];
+		if (cached_pointer == 0u) {
+			cached_pointer = state.builder.InFunctionPrologue([&] {
+				uint32_t base = state.table_bases[mem.resource];
+				if (read_only_safe) {
+					auto& safe_base = state.table_safe_bases[mem.resource];
+					if (safe_base == 0u) {
+						const auto has_dword = Binary(state, spv::OpINotEqual, TypeBool(state),
+						                              state.table_lengths[mem.resource], ConstantU32(state, 0));
+						safe_base = Select(state, TypeU64(state), has_dword, base, state.table_block);
+					}
+					base = safe_base;
+				}
+				return Unary(state, spv::OpConvertUToPtr, TypePhysicalStorageBufferPointer(state, bits), base);
+			});
+		}
+		access.object_pointer = cached_pointer;
 		access.element_bits   = bits;
 		const auto dwords = state.table_lengths[mem.resource];
 		access.length     = bits == 32u ? dwords
@@ -1088,6 +1125,8 @@ void EmitTableMode(EmitterState& state) {
 		if (plan.gpu[slot] != 0) state.table_slot_values[slot] = load(static_cast<uint32_t>(slot));
 	}
 	state.table_bases.assign(plan.buffers.size(), 0);
+	state.table_safe_bases.assign(plan.buffers.size(), 0);
+	state.table_pointers.assign(plan.buffers.size(), {});
 	state.table_lengths.assign(plan.buffers.size(), 0);
 	state.table_strides.assign(plan.buffers.size(), 0);
 	state.table_buffer_words.assign(plan.buffers.size(), 0);
@@ -1104,6 +1143,7 @@ void EmitTableMode(EmitterState& state) {
 			state.table_buffer_words[i] = load(first + 3);
 		}
 	}
+	state.builder.BeginFunctionPrologue();
 }
 
 }

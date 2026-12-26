@@ -242,6 +242,7 @@ bool FormatStoreHeaderDiff(std::span<const uint8_t> stored_header, std::span<con
 	check("float_min_max", static_cast<uint32_t>(stored_profile.float_min_max),
 	      static_cast<uint32_t>(expected_profile.float_min_max));
 	check("native_float16", stored_profile.native_float16, expected_profile.native_float16);
+	check("float16_rte", stored_profile.float16_rte, expected_profile.float16_rte);
 	check("robust_buffer_access", stored_profile.robust_buffer_access, expected_profile.robust_buffer_access);
 	check("select_guarded_loads", stored_profile.select_guarded_loads, expected_profile.select_guarded_loads);
 	check("compute_derivative_quads", stored_profile.compute_derivative_quads,

@@ -169,6 +169,50 @@ int main() {
 	      "lane pairs: V_READFIRSTLANE_B32 in a grouped atomic loop reads its lane with OpGroupNonUniformShuffle");
 	Check(count(grouped, spv::OpGroupNonUniformBitwiseOr) == 1u,
 	      "lane pairs: V_READFIRSTLANE_B32 is one subgroup OR of the first lane's half");
+
+	constexpr std::array LdsSyncCode {
+	    0x34000082u,
+	    0x7e020281u,
+	    0xd8340000u, 0x00000100u,
+	    0xbf8c0000u,
+	    0xbf8a0000u,
+	    0xd8d80000u, 0x02000000u,
+	    0xd8d80004u, 0x03000000u,
+	    0xd8d80008u, 0x04000000u,
+	    0xd8d8000cu, 0x05000000u,
+	    0xbf8c0000u,
+	    0xd8340010u, 0x00000200u,
+	    0xbf8c0000u,
+	    0xd8d80010u, 0x06000000u,
+	    0xbf8c0000u,
+	    0x4a0c0c03u,
+	    0x4a0c0c04u,
+	    0x4a0c0c05u,
+	    0xe0701000u, 0x80010600u,
+	    0xbf810000u,
+	};
+	const auto lds_pairs = Compile(LdsSyncCode, 64u, 32u);
+	std::map<uint32_t, uint32_t> const_u32;
+	uint32_t                     wg_barriers  = 0;
+	uint32_t                     sub_barriers = 0;
+	for (size_t at = 5; at < lds_pairs.words.size();) {
+		const auto wc = lds_pairs.words[at] >> 16u;
+		const auto op = static_cast<spv::Op>(lds_pairs.words[at] & 0xffffu);
+		if (wc == 0) break;
+		if (op == spv::OpConstant && wc >= 4u) const_u32[lds_pairs.words[at + 2u]] = lds_pairs.words[at + 3u];
+		if (op == spv::OpControlBarrier && wc >= 4u) {
+			const auto exec_scope = const_u32[lds_pairs.words[at + 1u]];
+			const auto mem_scope  = const_u32[lds_pairs.words[at + 2u]];
+			if (exec_scope == spv::ScopeWorkgroup) ++wg_barriers;
+			if (exec_scope == spv::ScopeSubgroup && mem_scope == spv::ScopeWorkgroup) ++sub_barriers;
+		}
+		at += wc;
+	}
+	std::printf("%s: lds sync barriers in lane pairs: workgroup=%u subgroup=%u\n", Name, wg_barriers, sub_barriers);
+	Check(wg_barriers == 1u, "lane pairs LDS test expected 1 workgroup barrier");
+	Check(sub_barriers == 4u,
+	      "lane pairs LDS sync should elide entry/post-barrier/RAR barriers and keep WAW/WAR/RAW (expected 4, got " +
+	          std::to_string(sub_barriers) + ")");
 	if (g_failures != 0) return 1;
 	std::printf("%s: ok\n", Name);
 	return 0;

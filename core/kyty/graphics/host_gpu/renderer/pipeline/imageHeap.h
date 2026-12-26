@@ -745,6 +745,8 @@ private:
 	std::vector<ImageHeapSlots::Job>                                    m_jobs;
 	std::vector<uint32_t>                                               m_groups;
 	std::vector<View*>                                                  m_cleared;
+	std::vector<vk::Buffer>                                             m_dispatch_buffers;
+	std::vector<vk::BufferMemoryBarrier2>                               m_buffer_barriers;
 	std::vector<Range>                                                  m_ranges;
 	RangeSet                                                            m_unread;
 	std::vector<uint8_t>                                                m_bytes;

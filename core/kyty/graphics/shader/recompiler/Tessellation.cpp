@@ -255,7 +255,8 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 	}
 	const auto opcode = source->GetOpcode();
 	if (opcode != ValueOpcode::IAdd32 && opcode != ValueOpcode::ISub32 &&
-	    opcode != ValueOpcode::IMul32 && opcode != ValueOpcode::BitFieldUExtract)
+	    opcode != ValueOpcode::IMul32 && opcode != ValueOpcode::ShiftLeftLogical32 &&
+	    opcode != ValueOpcode::ShiftRightLogical32 && opcode != ValueOpcode::BitFieldUExtract)
 		return value;
 	std::array<Value, 3> args;
 	bool                 changed = false;
@@ -701,7 +702,9 @@ bool QuadHelperValueOnly(IR::ValueOpcode opcode) {
 		case LogicalNot:
 		case IAdd32:
 		case ISub32:
-		case IMul32: return true;
+		case IMul32:
+		case ShiftLeftLogical32:
+		case ShiftRightLogical32: return true;
 		default: return false;
 	}
 }

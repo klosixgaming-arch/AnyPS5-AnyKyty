@@ -859,6 +859,20 @@ void EmitBlockInstructions(ValueEmitContext& ctx, const IR::Block* block, EmitIn
 	ctx.state.label_image_heap_entries.clear();
 	ctx.state.image_heap_entry_label = 0;
 	ctx.state.block_spine_label      = 0;
+	const bool is_clean_entry        = !ctx.state.program.dispatcher_fallback && !ctx.state.program.blocks.empty() &&
+	                                   ctx.state.program.blocks.front()->ImmPredecessors().empty() &&
+	                                   (block == ctx.state.program.blocks.front() ||
+	                                    (ctx.state.program.blocks.size() > 1u && block == ctx.state.program.blocks[1] &&
+	                                     block->ImmPredecessors().size() == 1u &&
+	                                     block->ImmPredecessors().front() == ctx.state.program.blocks.front() &&
+	                                     std::ranges::all_of(*ctx.state.program.blocks.front(), [](const IR::Inst& inst) {
+		                                     return IR::SharedAccessOf(inst.GetOpcode()) == IR::SharedAccess::None &&
+		                                            IR::AddressOpcodeInfoOf(inst.GetOpcode()).access ==
+		                                                IR::AddressAccess::None &&
+		                                            !inst.MayHaveSideEffects();
+	                                     })));
+	ctx.state.lds_sync_state         = is_clean_entry ? EmitterState::LdsSyncState::Clean
+	                                                  : EmitterState::LdsSyncState::Dirty;
 	ctx.state.block_epoch++;
 	bool emitted_non_phi = false;
 	for (const auto& inst: *block) {

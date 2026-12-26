@@ -305,6 +305,7 @@ struct DispatchPlan {
 struct DispatchEntry {
 	RefusalMask  refusals       = 0;
 	bool         bound_eligible = false;
+	bool         resolved_only  = false;
 	uint64_t     learned        = 0;
 	DispatchPlan plan;
 };

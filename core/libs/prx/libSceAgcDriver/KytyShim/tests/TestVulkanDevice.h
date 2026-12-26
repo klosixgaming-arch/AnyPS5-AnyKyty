@@ -185,7 +185,7 @@ private:
 		vk::PhysicalDeviceRobustness2FeaturesEXT robustness {.nullDescriptor = VK_TRUE};
 		vk::PhysicalDeviceVulkan12Features features12 {
 		    .pNext = &robustness,
-		    .storageBuffer8BitAccess = require_tiling,
+		    .storageBuffer8BitAccess = supported12.storageBuffer8BitAccess,
 		    .shaderSampledImageArrayNonUniformIndexing = supported12.shaderSampledImageArrayNonUniformIndexing,
 		    .shaderStorageBufferArrayNonUniformIndexing = supported12.shaderStorageBufferArrayNonUniformIndexing,
 		    .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
@@ -199,7 +199,7 @@ private:
 		    .bufferDeviceAddress = VK_TRUE};
 		vk::PhysicalDeviceVulkan11Features features11 {
 		    .pNext = &features12,
-		    .storageBuffer16BitAccess = require_tiling,
+		    .storageBuffer16BitAccess = supported11.storageBuffer16BitAccess,
 		    .shaderDrawParameters = supported11.shaderDrawParameters};
 		const vk::PhysicalDeviceVulkan13Features features13 {
 		    .pNext = &features11,

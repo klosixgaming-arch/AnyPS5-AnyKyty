@@ -1037,6 +1037,20 @@ void frameSegment(
             if (overlapsExisting(start, static_cast<std::size_t>(bodyEnd))) return "overlaps another stub";
             if (std::any_of(body.begin(), body.end(), [](const Insn& insn) { return segmentAccess(insn.Info); })) return "segment-relative access in a relocated leaf";
             if (enteredFromOutside(start + 1, start + kJumpBytes)) return "branch from outside into the start of a relocated leaf";
+            bool rspFromOtherReg = false;
+            bool hasPopOrLeave = false;
+            for (std::size_t k = 0; k < body.size(); ++k) {
+                const auto& insn = body[k];
+                const auto* code = at(k);
+                const auto& info = insn.Info;
+                if (!info.IsTwoByteOpcode && info.Opcode == 0xc9 && code[info.OpcodeOffset] == 0xc9) hasPopOrLeave = true;
+                if (pushesOrPops(code, insn) && poppedRegister(code, insn)) hasPopOrLeave = true;
+                if (insn.Use.RegisterRsp && !rspAdjustment(code, insn)) {
+                    if (const auto mov = modRmFields(code, insn, 0x89, true, true); mov && mov->second == kRegRsp && mov->first != kRegRsp && mov->first != kRegRbp) rspFromOtherReg = true;
+                    if (const auto mov = modRmFields(code, insn, 0x8b, true, true); mov && mov->first == kRegRsp && mov->second != kRegRsp && mov->second != kRegRbp) rspFromOtherReg = true;
+                }
+            }
+            if (rspFromOtherReg && hasPopOrLeave) return "rsp set from a register other than rbp";
             const auto inside = [&](const std::int64_t target) -> std::optional<std::size_t> {
                 if (target < static_cast<std::int64_t>(start) || target >= bodyEnd) return std::nullopt;
                 return lookup.Find(body, static_cast<std::size_t>(target));

@@ -807,6 +807,146 @@ void TestMinMaxAndCmpClassF32F16(const Gpu& gpu, uint32_t wave_size) {
 	}
 }
 
+void TestFloatCompare32ZeroDenorm(const Gpu& gpu, uint32_t wave_size) {
+	constexpr std::array<uint32_t, 12> ops {
+	    0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u,
+	    0x09u, 0x0au, 0x0bu, 0x0cu, 0x0du, 0x0eu,
+	};
+	constexpr std::array<uint32_t, 20> pool {
+	    0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x00400000u,
+	    0x80400000u, 0x007fffffu, 0x807fffffu, 0x00800000u, 0x80800000u,
+	    0x00800001u, 0x80800001u, 0x3f800000u, 0xbf800000u, 0x7f7fffffu,
+	    0xff7fffffu, 0x7f800000u, 0xff800000u, 0x7f800001u, 0xffc00000u,
+	};
+
+	std::vector<uint32_t> code;
+	AppendVop2(code, 0x1au, 10u, 0x82u, 0u);
+	AppendMubuf(code, 0x0cu, 1u, 10u, 0u, 0u);
+	AppendWait(code);
+	AppendVop1(code, 0x01u, 4u, InlineZero);
+	AppendVop1(code, 0x01u, 5u, InlineZero);
+	for (uint32_t bit = 0; bit < ops.size(); ++bit) {
+		AppendVMovLit(code, 11u, 1u << bit);
+		AppendVop3(code, ops[bit], 106u, Vgpr(1u), InlineZero);
+		AppendVop2(code, 0x01u, 6u, InlineZero, 11u);
+		AppendVop2(code, 0x1cu, 4u, Vgpr(4u), 6u);
+		AppendVop3(code, ops[bit], 106u, InlineZero, Vgpr(1u));
+		AppendVop2(code, 0x01u, 7u, InlineZero, 11u);
+		AppendVop2(code, 0x1cu, 5u, Vgpr(5u), 7u);
+	}
+	AppendMubuf(code, 0x1cu, 4u, 10u, 4u, 0u);
+	AppendMubuf(code, 0x1cu, 5u, 10u, 4u, 4u);
+	AppendEnd(code);
+
+	constexpr uint32_t count = 32u;
+	std::vector<uint32_t> input(count * 4u, 0u);
+	std::vector<uint32_t> output(count * 4u, 0xdeadbeefu);
+	for (uint32_t i = 0; i < count; ++i) {
+		input[i * 4u] = pool[i % pool.size()];
+	}
+	CompileAndRun(gpu, "FloatCompare32ZeroDenorm", code, input, output, count, wave_size);
+
+	const auto flush_f32 = [](uint32_t bits) -> float {
+		if ((bits & 0x7fffffffu) < 0x00800000u) bits &= 0x80000000u;
+		return std::bit_cast<float>(bits);
+	};
+	const auto eval_op = [](uint32_t op, float a, float b) -> bool {
+		const bool nan = std::isnan(a) || std::isnan(b);
+		switch (op) {
+			case 0x01u: return !nan && a < b;
+			case 0x02u: return !nan && a == b;
+			case 0x03u: return !nan && a <= b;
+			case 0x04u: return !nan && a > b;
+			case 0x05u: return !nan && a != b;
+			case 0x06u: return !nan && a >= b;
+			case 0x09u: return nan || a < b;
+			case 0x0au: return nan || a == b;
+			case 0x0bu: return nan || a <= b;
+			case 0x0cu: return nan || a > b;
+			case 0x0du: return nan || a != b;
+			case 0x0eu: return nan || a >= b;
+			default: return false;
+		}
+	};
+	for (uint32_t i = 0; i < count; ++i) {
+		const float x       = flush_f32(input[i * 4u]);
+		uint32_t    exp_rhs = 0u;
+		uint32_t    exp_lhs = 0u;
+		for (uint32_t bit = 0; bit < ops.size(); ++bit) {
+			if (eval_op(ops[bit], x, 0.0f)) exp_rhs |= 1u << bit;
+			if (eval_op(ops[bit], 0.0f, x)) exp_lhs |= 1u << bit;
+		}
+		Check(output[i * 4u + 0u] == exp_rhs,
+		      "fcmp_zero_rhs row " + std::to_string(i) + " bits=" + Hex(input[i * 4u]) +
+		          " wave=" + std::to_string(wave_size) + ": got " + Hex(output[i * 4u + 0u]) +
+		          ", expected " + Hex(exp_rhs));
+		Check(output[i * 4u + 1u] == exp_lhs,
+		      "fcmp_zero_lhs row " + std::to_string(i) + " bits=" + Hex(input[i * 4u]) +
+		          " wave=" + std::to_string(wave_size) + ": got " + Hex(output[i * 4u + 1u]) +
+		          ", expected " + Hex(exp_lhs));
+	}
+}
+
+void TestConvertF32ToIntFastPaths(Gpu& gpu, uint32_t wave_size) {
+	const std::array<uint32_t, 16> pool {
+	    0x00000000u, 0x80000000u, 0x3f000000u, 0x3f7fffffu,
+	    0x3f800000u, 0x3fc00000u, 0x40000000u, 0xbf800000u,
+	    0x4effffffu, 0x4f000000u, 0x4f7fffffu, 0x4f800000u,
+	    0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc01234u,
+	};
+	std::vector<uint32_t> code;
+	AppendVop2(code, 0x1au, 10u, 0x82u, 0u);
+	AppendMubuf(code, 0x0cu, 1u, 10u, 0u, 0u);
+	AppendWait(code);
+	code.push_back(0xd5038002u);
+	code.push_back(0x00010101u);
+	AppendVop1(code, 0x07u, 4u, Vgpr(2u));
+	AppendVop1(code, 0x08u, 5u, Vgpr(2u));
+	AppendVop2(code, 0x10u, 3u, InlineZero, 1u);
+	AppendVop1(code, 0x07u, 6u, Vgpr(3u));
+	AppendVop1(code, 0x08u, 7u, Vgpr(3u));
+	AppendMubuf(code, 0x1cu, 4u, 10u, 4u, 0u);
+	AppendMubuf(code, 0x1cu, 5u, 10u, 4u, 4u);
+	AppendMubuf(code, 0x1cu, 6u, 10u, 4u, 8u);
+	AppendMubuf(code, 0x1cu, 7u, 10u, 4u, 12u);
+	AppendEnd(code);
+
+	constexpr uint32_t count = 16u;
+	std::vector<uint32_t> input(count * 4u, 0u);
+	std::vector<uint32_t> output(count * 4u, 0xdeadbeefu);
+	for (uint32_t i = 0; i < count; ++i) input[i * 4u] = pool[i];
+	CompileAndRun(gpu, "ConvertF32ToIntFastPaths", code, input, output, count, wave_size);
+
+	const auto cvt_u32 = [](float v) -> uint32_t {
+		if (std::isnan(v) || v <= 0.0f) return 0u;
+		if (v >= 4294967296.0f) return 0xffffffffu;
+		return static_cast<uint32_t>(v);
+	};
+	const auto cvt_s32 = [](float v) -> uint32_t {
+		if (std::isnan(v)) return 0u;
+		if (v <= -2147483648.0f) return 0x80000000u;
+		if (v >= 2147483648.0f) return 0x7fffffffu;
+		return static_cast<uint32_t>(static_cast<int32_t>(v));
+	};
+	for (uint32_t i = 0; i < count; ++i) {
+		const float x   = std::bit_cast<float>(pool[i]);
+		const float sat = std::isnan(x) ? 0.0f : std::clamp(x, 0.0f, 1.0f);
+		const float mx  = std::isnan(x) ? 0.0f : std::max(x, 0.0f);
+		Check(output[i * 4u + 0u] == cvt_u32(sat),
+		      "cvt_sat_u32 row " + std::to_string(i) + " bits=" + Hex(pool[i]) +
+		          " got=" + Hex(output[i * 4u + 0u]) + " exp=" + Hex(cvt_u32(sat)));
+		Check(output[i * 4u + 1u] == cvt_s32(sat),
+		      "cvt_sat_s32 row " + std::to_string(i) + " bits=" + Hex(pool[i]) +
+		          " got=" + Hex(output[i * 4u + 1u]) + " exp=" + Hex(cvt_s32(sat)));
+		Check(output[i * 4u + 2u] == cvt_u32(mx),
+		      "cvt_max_u32 row " + std::to_string(i) + " bits=" + Hex(pool[i]) +
+		          " got=" + Hex(output[i * 4u + 2u]) + " exp=" + Hex(cvt_u32(mx)));
+		Check(output[i * 4u + 3u] == cvt_s32(mx),
+		      "cvt_max_s32 row " + std::to_string(i) + " bits=" + Hex(pool[i]) +
+		          " got=" + Hex(output[i * 4u + 3u]) + " exp=" + Hex(cvt_s32(mx)));
+	}
+}
+
 }
 
 int main() {
@@ -821,6 +961,8 @@ int main() {
 		TestMinMaxAndCmpClassF32F16(gpu, wave);
 		TestRsqF64(gpu, wave);
 		TestVop2DppReversedSource1(gpu, wave);
+		TestFloatCompare32ZeroDenorm(gpu, wave);
+		TestConvertF32ToIntFastPaths(gpu, wave);
 	}
 	CloseGpu(gpu);
 	if (g_failures != 0) {

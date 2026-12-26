@@ -251,14 +251,25 @@ void Translator::Float16Ternary(const Decoder::Instruction& inst, IR::ValueOpcod
                                 bool accumulator, bool mix) {
 	const auto native      = NativeScalarF16Opcode(opcode);
 	const auto destination = DestinationOperand(inst);
-	if (!mix && native == IR::ValueOpcode::FPFma16 &&
+	const bool min_max_tri =
+	    opcode == IR::ValueOpcode::FPMinTri32 || opcode == IR::ValueOpcode::FPMaxTri32;
+	if (!mix && (native == IR::ValueOpcode::FPFma16 || min_max_tri) &&
 	    destination.omod == 0u && !destination.clamp) {
 		std::array<IR::Value, 3> halves;
 		for (uint32_t index = 0; index < halves.size(); index++) {
 			halves[index] =
 			    ReadF16Lane(accumulator && index == 2u ? inst.dst : SourceAt(inst, index), false);
 		}
-		const auto result = IR::F16(ir.Emit(native, {halves[0], halves[1], halves[2]}));
+		IR::F16 result;
+		if (min_max_tri) {
+			const auto pair_op = opcode == IR::ValueOpcode::FPMinTri32
+			                         ? IR::ValueOpcode::FPMin16
+			                         : IR::ValueOpcode::FPMax16;
+			const auto first = IR::F16(ir.Emit(pair_op, {halves[0], halves[1]}));
+			result           = IR::F16(ir.Emit(pair_op, {first, halves[2]}));
+		} else {
+			result = IR::F16(ir.Emit(native, {halves[0], halves[1], halves[2]}));
+		}
 		if (!WriteF16Lane(destination, result)) {
 			Write16Bits(destination, IR::U32(ir.Emit(IR::ValueOpcode::ConvertU32U16,
 			                                         {IR::U16(ir.Emit(IR::ValueOpcode::BitCastU16F16,

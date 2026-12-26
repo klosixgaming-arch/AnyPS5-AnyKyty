@@ -854,6 +854,7 @@ private:
 	void                      BindImage(ImageId id, bool storage);
 	TableImageRef             BindRenderTarget(ImageId id);
 	void                      ResetBindings();
+	void                      UnbindThinImages();
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
 	                                                     const CommandBuffer&          buffer);
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
@@ -1163,7 +1164,8 @@ private:
 	[[nodiscard]] bool RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
 	                                              const vk::DispatchIndirectCommand& args, uint32_t shared_groups,
 	                                              uint64_t shader_hash, vk::Buffer& dispatch_buffer,
-	                                              uint64_t& dispatch_offset, bool include_write_hazard = false);
+	                                              uint64_t& dispatch_offset, bool include_write_hazard = false,
+	                                              bool compute_chained = false);
 	[[nodiscard]] bool TryThinDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
 	                                   const uint32_t (&groups)[3], uint32_t mode, bool async_compute,
 	                                   uint64_t args_addr = 0, bool cpu_args = false,
@@ -1197,7 +1199,8 @@ private:
 	    const ShaderStageRuntime& runtime, std::span<const uint32_t> clip_planes, uint32_t clip_plane_dwords,
 	    uint32_t clip_plane_dword, std::span<const uint32_t> draw_words, std::span<const uint32_t> dispatch_threads,
 	    std::vector<uint32_t>& shader_data_out, std::vector<vk::DescriptorBufferInfo>& buffers_out,
-	    std::vector<vk::DescriptorBufferInfo>& uniforms_out, std::vector<std::pair<uint64_t, uint64_t>>& written_ranges);
+	    std::vector<vk::DescriptorBufferInfo>& uniforms_out, std::vector<std::pair<uint64_t, uint64_t>>& written_ranges,
+	    const ShaderRecompiler::IR::BufferReachDispatch* reach_dispatch = nullptr);
 	void CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntry& bound, const HW::ComputeShaderInfo& cs_regs,
 	                        const uint32_t (&groups)[3], uint64_t args_addr, bool cpu_args,
 	                        const vk::DispatchIndirectCommand& indirect_args,
@@ -1235,7 +1238,9 @@ private:
 	                                         std::vector<uint32_t>& shader_data_out,
 	                                         std::vector<vk::DescriptorBufferInfo>& resolved_buffers_out,
 	                                         std::vector<vk::DescriptorBufferInfo>& resolved_uniforms_out,
-	                                         bool allow_stream_remap);
+	                                         bool allow_stream_remap, bool* has_reach_out = nullptr,
+	                                         bool allow_image_heap = false, bool allow_color_meta = false,
+	                                         bool allow_depth = false);
 	[[nodiscard]] bool AppendStageToSet(const PreparedBindings& bindings, uint32_t stage_slot,
 	                                    std::span<const vk::DescriptorBufferInfo> resolved_buffers,
 	                                    std::span<const vk::DescriptorBufferInfo> resolved_uniforms,
@@ -1310,7 +1315,7 @@ private:
 	bool        TableTransit(const TableImageSet& set, CommandRecorder vk_buffer, const NativeXprDrawState* draw_state);
 	void        TablePrepareBda(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
 	bool        TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,
-	                        std::array<vk::DeviceAddress, 2>& blocks, bool* writes);
+	                        std::array<vk::DeviceAddress, 2>& blocks, vk::PipelineStageFlags* write_stages);
 	void TableStore(CommandBuffer& buffer, const DrawRenderState& state, vk::PrimitiveTopology topology,
 	                bool primitive_restart_enable, const RenderState& rendering, const DynamicState& dynamic_state,
 	                const char* unstorable);
