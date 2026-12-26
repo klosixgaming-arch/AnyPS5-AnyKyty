@@ -599,6 +599,52 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 		for (uint32_t i = 0; i < ImgW * ImgH; ++i) {
 			Require(img_obs[i] == 0xffff00ffu, "image-to-image compute copy mismatched texel");
 		}
+
+		auto&       textures = renderer.GetTextureCache();
+		const auto  src_id   = textures.FindImageFromRange(img_src, ImgW * ImgH * 4u);
+		const auto  dst_id   = textures.FindImageFromRange(img_dst, ImgW * ImgH * 4u);
+		Require(static_cast<bool>(src_id) && static_cast<bool>(dst_id),
+		        "could not locate source/destination images for metadata copy test");
+		const uint64_t src_meta_addr = overlap_dst + 512u;
+		const uint64_t dst_meta_addr = overlap_dst + 1024u;
+		{
+			auto& src_img                     = textures.GetImage(src_id);
+			auto& dst_img                     = textures.GetImage(dst_id);
+			src_img.info.metadata.kind        = ImageMetadataKind::Dcc;
+			src_img.info.metadata.compression = VideoOutCompression::Uncompressed;
+			src_img.info.metadata.range       = {src_meta_addr, 256u};
+			dst_img.info.metadata.kind        = ImageMetadataKind::Dcc;
+			dst_img.info.metadata.compression = VideoOutCompression::Uncompressed;
+			dst_img.info.metadata.range       = {dst_meta_addr, 256u};
+		}
+		clear_img(img_src, {0x00000000u, 0x00000000u, 0x3f800000u, 0x3f800000u});
+		clear_img(img_dst, {0x3f800000u, 0x3f800000u, 0x00000000u, 0x3f800000u});
+		textures.NoteMetaFill(src_meta_addr, 256u, 0u, false);
+		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
+		        "CopyImageFromBuffer accepted source with pending metadata clear");
+		textures.DropPendingMetaClears(src_meta_addr, 256u);
+		textures.GetImage(src_id).info.metadata.compression = VideoOutCompression::Dcc256_256_0;
+		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
+		        "CopyImageFromBuffer accepted compressed source metadata");
+		textures.GetImage(src_id).info.metadata.compression = VideoOutCompression::Uncompressed;
+		textures.GetImage(dst_id).info.metadata.compression = VideoOutCompression::Dcc256_256_0;
+		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
+		        "CopyImageFromBuffer accepted compressed destination metadata");
+		textures.GetImage(dst_id).info.metadata.compression = VideoOutCompression::Uncompressed;
+		textures.NoteMetaFill(dst_meta_addr, 256u, 0u, false);
+		const auto work_before_meta_copy = CommandRecorder::RecordedWorkOps();
+		dispatch_copy(processor, fmtx4_code, make_desc(img_src, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              make_desc(img_dst, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              (ImgW * ImgH) / 64u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_meta_copy,
+		        "uncompressed metadata image-to-image compute copy fell back to compute dispatch");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_dst, img_obs.data(), sizeof(img_obs)),
+		        "could not read back uncompressed metadata copy destination");
+		for (uint32_t i = 0; i < ImgW * ImgH; ++i) {
+			Require(img_obs[i] == 0xffff0000u, "uncompressed metadata image copy mismatched texel");
+		}
 	}
 	Require(sceKernelMunmap(base, 6 * Page) == 0, "could not unmap linear-copy memory");
 }
