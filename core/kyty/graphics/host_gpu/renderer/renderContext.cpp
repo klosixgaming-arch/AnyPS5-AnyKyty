@@ -570,6 +570,7 @@ void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uin
 	writes.clear();
 	m_buffer_cache.ApplyReplayedWritesBatch(merged);
 	m_render_executor.AdvanceDrawWindow();
+	AdvancePassSyncEpoch();
 	std::vector<std::pair<uint64_t, uint64_t>> invalidations;
 	if (early) {
 		for (const auto& [range_begin, range_end]: merged) {

@@ -437,6 +437,7 @@ void GuestGpu::RunUrgentCommands() {
 		} else {
 			executor.AdvanceDrawWindow();
 		}
+		m_renderer.AdvancePassSyncEpoch();
 		m_renderer.GetRenderExecutor().FlushDeferredDispatchBarrier();
 		if (drain) {
 			if (auto* copies = m_renderer.GetCommandScheduler().HostCopies(); copies != nullptr) {
@@ -1480,7 +1481,8 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
 		if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 		if (GetScheduler().NeedsBegin()) BindState(operation.state);
-		m_renderer.NoteOperation(operation.submit_id, operation.after_wait);
+		m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.guest_sync);
+		m_renderer.AdvancePassSyncEpoch();
 		auto& executor = m_renderer.GetRenderExecutor();
 		if (operation.after_wait || operation.guest_sync) {
 			executor.InvalidateRenderTargetMemo();
@@ -1507,7 +1509,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 	BindState(operation.state);
 	m_renderer.GetRenderExecutor().SetTableTicket(operation.table_ticket);
-	m_renderer.NoteOperation(operation.submit_id, operation.after_wait);
+	m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.guest_sync);
 	auto& executor = m_renderer.GetRenderExecutor();
 	executor.UseContextId(operation.state.context_id, operation.state.user_config_id);
 	executor.BeginGuestOperation(static_cast<uint32_t>(m_interrupt_event_id),
@@ -1524,6 +1526,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	    operation.kind != GpuOperationKind::DrawAuto &&
 	    operation.kind != GpuOperationKind::DrawIndirect) {
 		executor.InvalidateRenderTargetMemo();
+		m_renderer.AdvancePassSyncEpoch();
 		if (auto* copies = GetScheduler().HostCopies();
 		    copies != nullptr && operation.kind == GpuOperationKind::Callback) {
 			copies->Drain();
@@ -2277,6 +2280,7 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 		SuspendPm4();
 	} else {
 		(*counter)--;
+		m_wait_since_operation = true;
 		m_renderer.CollectHotPageWrites();
 	}
 }
