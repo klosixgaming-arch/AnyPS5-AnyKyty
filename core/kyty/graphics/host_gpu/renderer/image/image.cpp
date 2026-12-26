@@ -217,10 +217,17 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
 		emitted = false;
 		return true;
 	}
+	constexpr vk::PipelineStageFlags2 SharedReadStages =
+	    vk::PipelineStageFlagBits2::ePreRasterizationShaders |
+	    vk::PipelineStageFlagBits2::eFragmentShader |
+	    vk::PipelineStageFlagBits2::eComputeShader |
+	    vk::PipelineStageFlagBits2::eAllTransfer;
+	constexpr vk::AccessFlags2 SharedReadAccess =
+	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead;
 	const vk::PipelineStageFlags2 barrier_stage =
-	    shared_read ? vk::PipelineStageFlagBits2::eAllCommands : destination_stage;
+	    shared_read ? SharedReadStages : destination_stage;
 	const vk::AccessFlags2 barrier_access =
-	    shared_read ? vk::AccessFlagBits2::eMemoryRead : destination_access;
+	    shared_read ? SharedReadAccess : destination_access;
 	out_barrier                                 = {};
 	out_barrier.srcStageMask                    = state.pl_stage;
 	out_barrier.srcAccessMask                   = state.access_mask;
@@ -296,10 +303,17 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 	const bool shared_read = m_graphics.unified_image_layouts_enabled &&
 	                         destination_layout == vk::ImageLayout::eGeneral && destination_access &&
 	                         !(destination_access & ~ReaderAccess);
+	constexpr vk::PipelineStageFlags2 SharedReadStages =
+	    vk::PipelineStageFlagBits2::ePreRasterizationShaders |
+	    vk::PipelineStageFlagBits2::eFragmentShader |
+	    vk::PipelineStageFlagBits2::eComputeShader |
+	    vk::PipelineStageFlagBits2::eAllTransfer;
+	constexpr vk::AccessFlags2 SharedReadAccess =
+	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead;
 	const vk::PipelineStageFlags2 barrier_stage =
-	    shared_read ? vk::PipelineStageFlagBits2::eAllCommands : destination_stage;
+	    shared_read ? SharedReadStages : destination_stage;
 	const vk::AccessFlags2 barrier_access =
-	    shared_read ? vk::AccessFlagBits2::eMemoryRead : destination_access;
+	    shared_read ? SharedReadAccess : destination_access;
 	VulkanImageState combined {destination_stage, destination_access, destination_layout};
 	bool             subresource_changed = false;
 	const auto       merge_readers       = [&](VulkanImageState& previous) {

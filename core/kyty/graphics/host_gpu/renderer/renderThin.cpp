@@ -552,6 +552,7 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	if (plan.last_use != nullptr) *plan.last_use = PipelineCache::UseClock();
+	Common::FrameProfile::NoteShader(plan.shader_hash);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, plan.pipeline);
 	m_context.NoteFirstGuestCommand(true);
 	vk_buffer.dispatch(group_counts[0], group_counts[1], group_counts[2]);
@@ -905,6 +906,7 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 		GpuBreadcrumbs::NoteProgram(*bound.module);
 	}
 	if (bound.last_use != nullptr) *bound.last_use = PipelineCache::UseClock();
+	Common::FrameProfile::NoteShader(bound.module->info.shader_hash);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, bound.pipeline);
 	m_context.NoteFirstGuestCommand(true);
 	if (args_addr != 0) {
