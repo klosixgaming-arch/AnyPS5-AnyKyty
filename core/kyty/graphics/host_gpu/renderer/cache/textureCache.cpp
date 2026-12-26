@@ -5310,7 +5310,7 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	                                    range.aspectMask == vk::ImageAspectFlagBits::eColor;
 	const bool already_clean_gpu =
 	    (preserve_clear_content ? (!image.info.IsDepth() || depth_only_clear) : color_single_mip_clear) &&
-	    image.IsGpuModified() && !image.IsBufferModified() && !image.IsCpuDirty();
+	    image.IsTracked() && image.IsGpuModified() && !image.IsBufferModified() && !image.IsCpuDirty();
 	const auto encode_clear = [&](const vk::ClearValue& clear) {
 		if (!depth_only_clear) return clear.color;
 		const std::array<uint32_t, 4> bits {std::bit_cast<uint32_t>(clear.depthStencil.depth)};
@@ -5389,11 +5389,8 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	if (all_runs_applied && range.levelCount == 1 && !runs.empty()) {
 		if (!preserve_clear_content) {
 			image.MarkGpuModified();
-			if (full_image) {
-				image.gpu_write_sequence =
-				    Image::gpu_write_sequences.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-			}
 		}
+		image.gpu_write_sequence = Image::gpu_write_sequences.fetch_add(1u, std::memory_order_acq_rel) + 1u;
 		DropPendingMetaClears(image.info.data.address, image.info.data.size);
 		return;
 	}
