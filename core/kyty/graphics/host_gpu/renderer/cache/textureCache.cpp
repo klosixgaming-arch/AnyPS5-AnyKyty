@@ -5250,9 +5250,11 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	auto&      image = m_slot_images[id];
 	const bool depth_only_clear = preserve_clear_content && image.info.IsDepth() && range.levelCount == 1 &&
 	                              range.aspectMask == vk::ImageAspectFlagBits::eDepth;
+	const bool color_single_mip_clear = !image.info.IsDepth() && !image.info.IsVolume() && range.levelCount == 1 &&
+	                                    range.aspectMask == vk::ImageAspectFlagBits::eColor;
 	const bool already_clean_gpu =
-	    preserve_clear_content && (!image.info.IsDepth() || depth_only_clear) && image.IsGpuModified() &&
-	    !image.IsBufferModified() && !image.IsCpuDirty();
+	    (preserve_clear_content ? (!image.info.IsDepth() || depth_only_clear) : color_single_mip_clear) &&
+	    image.IsGpuModified() && !image.IsBufferModified() && !image.IsCpuDirty();
 	const auto encode_clear = [&](const vk::ClearValue& clear) {
 		if (!depth_only_clear) return clear.color;
 		const std::array<uint32_t, 4> bits {std::bit_cast<uint32_t>(clear.depthStencil.depth)};
@@ -5288,15 +5290,18 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 			}
 			if (conflict) break;
 		}
-		if (!conflict && (depth_only_clear || image.applied_clears.size() + runs.size() <= MaxAppliedClears)) {
-			keep_clear_content = !depth_only_clear;
+		if (!conflict && (depth_only_clear || !preserve_clear_content ||
+		                  image.applied_clears.size() + runs.size() <= MaxAppliedClears)) {
+			keep_clear_content = preserve_clear_content && !depth_only_clear;
 			all_runs_applied   = true;
 			for (const auto& run: runs) {
-				const auto run_color = encode_clear(run.clear);
-				const bool exists    = std::ranges::any_of(
+				const uint32_t run_end   = run.first + run.count;
+				const auto     run_color = encode_clear(run.clear);
+				const bool     exists    = std::ranges::any_of(
 				    image.applied_clears, [&](const Image::AppliedColorClear& prev) {
-					    return prev.level == range.baseMipLevel && prev.first_layer == run.first &&
-					           prev.layer_count == run.count && clear_compatible(prev, run_color);
+					    const uint32_t prev_end = prev.first_layer + prev.layer_count;
+					    return prev.level == range.baseMipLevel && prev.first_layer <= run.first &&
+					           prev_end >= run_end && clear_compatible(prev, run_color);
 				    });
 				if (!exists) {
 					all_runs_applied = false;
@@ -5319,16 +5324,23 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	        range.layerCount == 0 || range.baseArrayLayer >= layers ||
 	        range.layerCount > layers - range.baseArrayLayer ||
 	        (range.aspectMask & aspects) != range.aspectMask);
-	if (all_runs_applied && range.levelCount == 1 && !runs.empty()) {
-		DropPendingMetaClears(image.info.data.address, image.info.data.size);
-		return;
-	}
 	uint32_t cleared = 0;
 	for (const auto& run: runs) cleared += run.count;
 	const bool full_subresources = range.baseMipLevel == 0 &&
 	                               range.levelCount == image.info.resources.levels &&
 	                               range.baseArrayLayer == 0 && cleared == layers;
 	const bool full_image = range.aspectMask == aspects && full_subresources;
+	if (all_runs_applied && range.levelCount == 1 && !runs.empty()) {
+		if (!preserve_clear_content) {
+			image.MarkGpuModified();
+			if (full_image) {
+				image.gpu_write_sequence =
+				    Image::gpu_write_sequences.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+			}
+		}
+		DropPendingMetaClears(image.info.data.address, image.info.data.size);
+		return;
+	}
 	TrackImage(id);
 	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
 		InitializeImage(id);
@@ -5414,7 +5426,7 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 		DropPendingMetaClears(image.info.data.address, image.info.data.size);
 	} else {
 		CommitGpuWrite(image);
-		if (depth_only_clear) {
+		if (depth_only_clear || color_single_mip_clear) {
 			image.applied_clears.clear();
 			image.applied_clears_version = image.ContentVersion();
 			if (runs.size() <= MaxAppliedClears) {
