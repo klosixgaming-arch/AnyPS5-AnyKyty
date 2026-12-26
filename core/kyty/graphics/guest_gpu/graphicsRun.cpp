@@ -769,6 +769,9 @@ void GuestGpu::ExecutionThread() {
 				KYTY_FRAME_STAGE(Urgent);
 				m_renderer.ApplyReplayedWrites();
 			}
+			if (auto* copies = m_renderer.GetCommandScheduler().HostCopies(); copies != nullptr) {
+				(void)copies->Flush();
+			}
 			m_executed.Notify();
 			{
 				KYTY_FRAME_STAGE(Idle);
@@ -1618,7 +1621,11 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	}
 	crumb.reset();
 	if (auto* copies = GetScheduler().HostCopies(); copies != nullptr) {
-		(void)copies->Flush();
+		if (operation.kind == GpuOperationKind::Callback || m_pipeline == nullptr) {
+			(void)copies->Flush();
+		} else {
+			copies->FlushExternal();
+		}
 	}
 }
 
