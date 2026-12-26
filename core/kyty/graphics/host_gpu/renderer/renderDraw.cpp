@@ -1371,6 +1371,7 @@ bool RenderExecutor::TakeTemplateTargets(const DrawTemplate& found) {
 		image.write_count++;
 		image.ContentChanged();
 		image.NotifyDepthCopies();
+		image.NotifyDepthCopies();
 	};
 	for (uint32_t i = 0; i < targets.color_count; i++) {
 		const auto& target = targets.colors[i];
@@ -2068,7 +2069,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	const auto& vp = buffer.GetRegisters().GetScreenViewport();
 	if ((vp.screen_scissor_right <= vp.screen_scissor_left ||
 	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
-	    std::ranges::none_of(state.VertexStages(), HasShaderBufferWrites,
+	    std::ranges::none_of(state.VertexStages(), HasShaderSideEffects,
 	                         &ShaderVertexInputInfo::stage)) {
 		return false;
 	}
@@ -3258,7 +3259,10 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 }
 
 bool RenderExecutor::MatchThinTargets(const HW::Context& hw, uint32_t mrt_mask, const RenderState& rendering,
-                                      uint32_t target_count, std::span<const uint32_t> target_images) {
+                                      uint32_t target_count, std::span<const uint32_t> target_images,
+                                      std::span<const uint64_t> target_serials,
+                                      std::span<const vk::AccessFlags2> target_access,
+                                      std::span<const uint32_t> bound_image_ids) {
 	if (m_render_target_memo == nullptr || !m_render_target_memo->valid) {
 		return false;
 	}
@@ -3271,20 +3275,51 @@ bool RenderExecutor::MatchThinTargets(const HW::Context& hw, uint32_t mrt_mask, 
 	if (target_count != count) {
 		return false;
 	}
-	auto& cache = m_context.GetTextureCache();
+	const auto is_readonly_layout = [](vk::ImageLayout layout) {
+		switch (layout) {
+			case vk::ImageLayout::eDepthStencilReadOnlyOptimal:
+			case vk::ImageLayout::eShaderReadOnlyOptimal:
+			case vk::ImageLayout::eDepthReadOnlyOptimal:
+			case vk::ImageLayout::eStencilReadOnlyOptimal:
+			case vk::ImageLayout::eReadOnlyOptimal: return true;
+			default: return false;
+		}
+	};
+	constexpr vk::AccessFlags2 RepeatedWrites =
+	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+	    vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eShaderStorageWrite;
+	auto&      cache       = m_context.GetTextureCache();
+	const auto state_ready = [&](ImageId id, uint32_t index, vk::ImageView expected_view,
+	                             vk::ImageView memo_view, vk::ImageLayout expected_layout) {
+		const auto* img = cache.m_slot_images.try_get(id);
+		if (target_images[index] != id.index || img == nullptr || !img->registered ||
+		    img->serial != target_serials[index] || img->depth_id || img->binding.needs_rebind ||
+		    img->binding.is_bound || expected_view == nullptr || expected_view != memo_view ||
+		    std::ranges::any_of(bound_image_ids, [&](uint32_t bound_id) { return bound_id == id.index; }) ||
+		    !img->backing.subresource_states.empty()) {
+			return false;
+		}
+		const auto& state = img->backing.state;
+		if (state.layout != expected_layout || (state.access_mask & RepeatedWrites)) {
+			return false;
+		}
+		const auto expected_access = target_access[index];
+		if (is_readonly_layout(expected_layout)) {
+			return !(expected_access & ~state.access_mask);
+		}
+		return state.access_mask == expected_access;
+	};
 	for (uint32_t i = 0; i < targets.color_count; i++) {
 		const auto& target = targets.colors[i];
-		const auto* img    = cache.m_slot_images.try_get(target.image_id);
-		if (target_images[i] != target.image_id.index || img == nullptr || !img->registered ||
-		    rendering.color_attachments[target.target_slot].image_view != memo.color_views[i]) {
+		const auto& att    = rendering.color_attachments[target.target_slot];
+		if (!state_ready(target.image_id, i, att.image_view, memo.color_views[i], att.image_layout)) {
 			return false;
 		}
 	}
 	if (targets.depth.image_id) {
-		const auto  i   = targets.color_count;
-		const auto* img = cache.m_slot_images.try_get(targets.depth.image_id);
-		if (target_images[i] != targets.depth.image_id.index || img == nullptr || !img->registered ||
-		    rendering.depth_stencil_attachment.image_view != memo.depth_view) {
+		const auto& att = rendering.depth_stencil_attachment;
+		if (!state_ready(targets.depth.image_id, targets.color_count, att.image_view, memo.depth_view,
+		                 att.image_layout)) {
 			return false;
 		}
 	}
@@ -3295,10 +3330,12 @@ bool RenderExecutor::PrepareThinTargets(CommandBuffer& buffer, uint32_t mrt_mask
                                           const RenderState& learned_rendering, uint32_t target_count,
                                           uint32_t color_count, std::span<const uint32_t> target_images,
                                           std::span<const uint64_t> target_serials,
+                                          std::span<const vk::AccessFlags2> target_access,
                                           std::span<const uint32_t> bound_image_ids, RenderState& rendering_out,
                                           bool& targets_acquired) {
 	const auto& hw = buffer.GetRegisters();
-	if (MatchThinTargets(hw, mrt_mask, learned_rendering, target_count, target_images)) {
+	if (MatchThinTargets(hw, mrt_mask, learned_rendering, target_count, target_images, target_serials,
+	                     target_access, bound_image_ids)) {
 		m_render_targets_reused = true;
 		rendering_out           = learned_rendering;
 		targets_acquired        = false;
@@ -3355,6 +3392,7 @@ void RenderExecutor::CommitThinTargets(const RenderState& rendering, uint32_t ta
 		image.binding.attachment_access      = target_access[i];
 		image.write_count++;
 		image.ContentChanged();
+		image.NotifyDepthCopies();
 	};
 	for (uint32_t i = 0; i < targets.color_count && i < target_count; i++) {
 		const auto& target = targets.colors[i];
