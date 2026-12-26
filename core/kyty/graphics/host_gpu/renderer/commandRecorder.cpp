@@ -92,7 +92,8 @@ void MergeMemoryBarrier2(vk::MemoryBarrier2& target, const vk::MemoryBarrier2& a
 }
 
 bool CopyRangesOverlap(uint64_t a_off, uint64_t a_sz, uint64_t b_off, uint64_t b_sz) noexcept {
-	return a_off < b_off + b_sz && b_off < a_off + a_sz;
+	return a_sz != 0 && b_sz != 0 &&
+	       (a_off < b_off ? b_off - a_off < a_sz : a_off - b_off < b_sz);
 }
 
 bool PendingCopyConflicts(const vk::Buffer existing_src, const vk::Buffer existing_dst,

@@ -6082,11 +6082,14 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 	Common::SmallVector<ImageId, 8> targets;
 	bool                            partial_overlap = false;
 	ForEachImageInRegion(destination, size, [&](ImageId id, Image& image) {
+		if (!image.registered) {
+			return false;
+		}
 		if (image.info.data.address != destination) {
 			partial_overlap = true;
 			return true;
 		}
-		if (image.depth_id || !image.registered || image.backing.image == nullptr ||
+		if (image.depth_id || image.backing.image == nullptr ||
 		    image.info.data.size != size || image.info.type != src_info.type ||
 		    image.info.extent != src_info.extent || image.info.resources != src_info.resources ||
 		    image.info.tile_mode != src_info.tile_mode || image.info.samples != src_info.samples ||
@@ -6094,6 +6097,8 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 		    image.info.bytes_per_block != src_info.bytes_per_block ||
 		    image.info.GetColorTransform() != src_info.GetColorTransform() ||
 		    image.info.metadata.compression != VideoOutCompression::Uncompressed ||
+		    (image.info.HasMetadata() && !image.info.metadata.range.Empty() &&
+		     HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size)) ||
 		    image.info.HasStencil() || image.info.IsDepth() ||
 		    image.info.IsVolume() || IsPromotedR8(image.info) ||
 		    image.backing.image_type != src_backing.image_type ||
@@ -6101,13 +6106,15 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 		    image.backing.layers != src_backing.layers ||
 		    image.backing.extent != src_backing.extent ||
 		    !(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) {
-			return false;
+			partial_overlap = true;
+			return true;
 		}
 		const bool format_ok = image.backing.format == src_backing.format ||
 		                       (!image.info.IsBlock() && !src_info.IsBlock() &&
 		                        vk::blockSize(image.backing.format) == src_block);
 		if (!format_ok) {
-			return false;
+			partial_overlap = true;
+			return true;
 		}
 		targets.push_back(id);
 		return false;
@@ -6119,10 +6126,8 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 	for (const auto target_id: targets) {
 		CopyImage(target_id, source_id);
 		auto& target = m_slot_images[target_id];
+		target.applied_clears.clear();
 		CommitGpuWrite(target);
-		if (target.info.HasMetadata() && !target.info.metadata.range.Empty()) {
-			DropPendingMetaClears(target.info.metadata.range.address, target.info.metadata.range.size);
-		}
 		TouchImage(target);
 	}
 	return true;
