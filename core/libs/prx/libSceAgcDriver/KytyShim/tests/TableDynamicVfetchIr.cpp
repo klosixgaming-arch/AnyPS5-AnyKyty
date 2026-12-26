@@ -83,7 +83,7 @@ std::vector<uint32_t> BuildDynamicVfetchVs() {
 
 std::vector<uint32_t> BuildDynamicSamplerPs(bool supported_offset) {
 	return {
-	    Sop2(supported_offset ? 0x1eu : 0x26u, 13u, supported_offset ? (0x80u + 4u) : (0x80u + 16u), 12u),
+	    Sop2(supported_offset ? 0x1eu : 0x26u, 13u, supported_offset ? (0x80u + 4u) : (0x80u + 24u), 12u),
 	    SmemW0(0x0au, 12u, 0u),
 	    SmemW1(13u, 0u),
 	    0xbf8c0000u,
