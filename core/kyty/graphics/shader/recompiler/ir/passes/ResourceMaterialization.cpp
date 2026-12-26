@@ -2910,14 +2910,11 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 				const auto* cond = block->condition.ResolveInstruction();
 				if (cond == nullptr || cond->GetOpcode() != ValueOpcode::ConditionRef) return {};
 				const auto kind = cond->Flags<CFG::BranchCondition>();
-				if (kind != CFG::BranchCondition::ExecNonZero &&
-				    kind != CFG::BranchCondition::ExecZero) {
+				if (kind != CFG::BranchCondition::ExecNonZero) {
 					return {};
 				}
-				const Block* active =
-				    kind == CFG::BranchCondition::ExecNonZero ? term.true_block : term.false_block;
-				const Block* skip =
-				    kind == CFG::BranchCondition::ExecNonZero ? term.false_block : term.true_block;
+				const Block* active = term.true_block;
+				const Block* skip   = term.false_block;
 				if (active == nullptr || skip == nullptr || active == skip) return {};
 				early_out_pred = cond->Arg(0).Resolve();
 				skip_target    = skip;
