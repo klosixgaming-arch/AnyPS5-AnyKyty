@@ -1971,6 +1971,13 @@ bool DeriveLaneLayout(const Program& program, LaneMaskWalk& w) {
 				    *scaled % 32u == 0 && *scaled >= 128u && *scaled <= 224u)
 					stride = *scaled;
 			}
+		} else if (const auto* shl = Producer(sum->Arg(side), ValueOpcode::ShiftLeftLogical32); shl != nullptr) {
+			const auto  shift = Immediate(shl->Arg(1));
+			const auto* by    = Producer(shl->Arg(0), ValueOpcode::ShiftRightLogical32);
+			if (shift && *shift == 7u && by != nullptr && Immediate(by->Arg(1)) == 3u &&
+			    (w.node == nullptr || LoopPhi(by->Arg(0), w.header) == w.node)) {
+				stride = 128u;
+			}
 		}
 		if (stride == 0) continue;
 		const auto* base = Producer(sum->Arg(1 - side), ValueOpcode::IAdd32);
