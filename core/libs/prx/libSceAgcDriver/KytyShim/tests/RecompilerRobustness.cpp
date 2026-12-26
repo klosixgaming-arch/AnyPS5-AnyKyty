@@ -1876,6 +1876,78 @@ bool F32ToIntFastPaths() {
 	return true;
 }
 
+bool DenormElisionMinMaxSat() {
+	namespace Recompiler = KytyFuzz::Recompiler;
+	namespace IR         = KytyFuzz::IR;
+	namespace Gfx        = KytyFuzz::Gfx;
+	const auto compile   = [](std::span<const uint32_t> words, std::vector<uint32_t>& spirv) -> bool {
+		Common::SoftExitScope soft;
+		auto                  profile = KytyFuzz::Profile();
+		profile.float_min_max         = Recompiler::Spirv::FloatMinMax::OtherNanSelect;
+		profile.relaxed_float         = false;
+		std::vector<uint32_t> user_data(16u, 0u);
+		user_data[8]  = 0x10000u;
+		user_data[9]  = 0u;
+		user_data[10] = 4096u;
+		user_data[11] = 0xfacu | (4u << 12u) | (1u << 24u) | (3u << 28u);
+		Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = 64;
+		compute.host_subgroup_size = 64;
+		compute.threads_num[0]     = 64;
+		compute.threads_num[1]     = 1;
+		compute.threads_num[2]     = 1;
+		compute.thread_ids_num     = 1;
+		Recompiler::CompileOptions options;
+		options.stage              = KytyFuzz::ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x99f32003ull;
+		options.profile            = &profile;
+		options.user_data          = user_data;
+		options.input_info.compute = &compute;
+		const auto source     = Recompiler::PrepareShaderSource(words, options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		IR::ResourceSpecialization specialization;
+		specialization.buffers.resize(translated.program.info.buffers.size());
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		std::string validation;
+		if (compiled.spirv.empty() || !KytyFuzz::Valid(compiled.spirv, validation)) {
+			std::printf("denorm-elision-minmax-sat: FAILED invalid SPIR-V: %s\n", validation.c_str());
+			return false;
+		}
+		spirv = std::move(compiled.spirv);
+		return true;
+	};
+	const auto count_min_normal_const = [](const std::vector<uint32_t>& spirv) -> uint32_t {
+		uint32_t n = 0;
+		for (size_t off = 5u; off < spirv.size();) {
+			const uint32_t cnt = spirv[off] >> 16u;
+			if (cnt == 0u || off + cnt > spirv.size()) break;
+			const auto op = static_cast<spv::Op>(spirv[off] & 0xffffu);
+			if (op == spv::OpConstant && cnt == 4u && spirv[off + 3u] == 0x00800000u) ++n;
+			off += cnt;
+		}
+		return n;
+	};
+	const std::vector<uint32_t> max_from_u32 {
+	    0x7e000200u, 0x7e000d00u, 0x200800f2u, 0x7e085504u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> raw_rcp {
+	    0x7e000200u, 0x7e085500u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	std::vector<uint32_t> spv;
+	if (!compile(max_from_u32, spv)) return false;
+	if (count_min_normal_const(spv) != 0u) {
+		std::printf("denorm-elision-minmax-sat: FAILED max_from_u32 still emitted denorm flush\n");
+		return false;
+	}
+	if (!compile(raw_rcp, spv)) return false;
+	if (count_min_normal_const(spv) == 0u) {
+		std::printf("denorm-elision-minmax-sat: FAILED raw_rcp lost denorm flush\n");
+		return false;
+	}
+	return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -2031,6 +2103,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!F32ToIntFastPaths()) return 1;
 		std::printf("f32-to-int-fast-paths: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "denorm-elision-minmax-sat") {
+		found = true;
+		if (!DenormElisionMinMaxSat()) return 1;
+		std::printf("denorm-elision-minmax-sat: ok\n");
 	}
 	if (!found) {
 		std::printf("kyty_shim_recompiler_robustness: unknown case %s\n", argv[1]);
