@@ -276,10 +276,13 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
                          vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
                          const Tiling& tiling) {
 	m_scheduler.EndRendering();
-	auto                         command = m_scheduler.Current().Handle();
+	auto                         command          = m_scheduler.Current().Handle();
+	const auto                   buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto                   buf_write_access = Buffer::WriteAccess(m_graphics);
+	const auto                   buf_rw_access    = Buffer::ReadWriteAccess(m_graphics);
 	vk::BufferMemoryBarrier2     barriers[3] {};
-	barriers[0].srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
-	barriers[0].srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+	barriers[0].srcStageMask        = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	barriers[0].srcAccessMask       = buf_write_access | vk::AccessFlagBits2::eHostWrite;
 	barriers[0].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
 	barriers[0].dstAccessMask       = vk::AccessFlagBits2::eShaderRead;
 	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -303,8 +306,8 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	Dispatch(source, source_offset, source_capacity, target, target_offset, target_capacity, tiling);
 	barriers[1].srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 	barriers[1].srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
-	barriers[1].dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	barriers[1].dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eMemoryRead;
+	barriers[1].dstStageMask  = buf_stages;
+	barriers[1].dstAccessMask = buf_rw_access;
 	m_scheduler.Current().Handle().pipelineBarrier2(
 	    vk::DependencyInfo {}.setBufferMemoryBarriers(barriers[1]));
 }
@@ -451,21 +454,24 @@ bool TileManager::TileThroughDevice(vk::Buffer linear, uint64_t linear_offset,
 	    Prepare(true, tiled_capacity, linear_capacity, info, levels, linear_offset, 0);
 
 	m_scheduler.EndRendering();
-	auto                     command = m_scheduler.Current().Handle();
+	auto                     command          = m_scheduler.Current().Handle();
+	const auto               buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto               buf_write_access = Buffer::WriteAccess(m_graphics);
+	const auto               buf_rw_access    = Buffer::ReadWriteAccess(m_graphics);
 	vk::BufferMemoryBarrier2 barriers[2] {};
 	for (auto& barrier: barriers) {
 		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.size                = tiled_capacity;
 	}
-	barriers[0].srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
-	barriers[0].srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+	barriers[0].srcStageMask  = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	barriers[0].srcAccessMask = buf_write_access | vk::AccessFlagBits2::eHostWrite;
 	barriers[0].dstStageMask  = vk::PipelineStageFlagBits2::eCopy;
 	barriers[0].dstAccessMask = vk::AccessFlagBits2::eTransferRead;
 	barriers[0].buffer        = tiled.Handle();
 	barriers[0].offset        = tiled_offset;
-	barriers[1].srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
-	barriers[1].srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	barriers[1].srcStageMask  = buf_stages;
+	barriers[1].srcAccessMask = buf_write_access;
 	barriers[1].dstStageMask  = vk::PipelineStageFlagBits2::eCopy;
 	barriers[1].dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
 	barriers[1].buffer        = staging.buffer;
@@ -487,8 +493,8 @@ bool TileManager::TileThroughDevice(vk::Buffer linear, uint64_t linear_offset,
 	command.copyBuffer(staging.buffer, tiled.Handle(), 1, &scatter);
 	barriers[0].srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
 	barriers[0].srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-	barriers[0].dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	barriers[0].dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eMemoryRead;
+	barriers[0].dstStageMask  = buf_stages;
+	barriers[0].dstAccessMask = buf_rw_access;
 	command.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barriers[0]));
 	return true;
 }
@@ -641,10 +647,13 @@ void TileManager::ConvertElements(Result source, Result target, vk::Pipeline pip
 	    barrier_span(target, target_required);
 
 	m_scheduler.EndRendering();
-	auto                     command = m_scheduler.Current().Handle();
+	auto                     command          = m_scheduler.Current().Handle();
+	const auto               buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto               buf_write_access = Buffer::WriteAccess(m_graphics);
+	const auto               buf_rw_access    = Buffer::ReadWriteAccess(m_graphics);
 	vk::BufferMemoryBarrier2 barriers[2] {};
-	barriers[0].srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
-	barriers[0].srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+	barriers[0].srcStageMask        = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	barriers[0].srcAccessMask       = buf_write_access | vk::AccessFlagBits2::eHostWrite;
 	barriers[0].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
 	barriers[0].dstAccessMask       = vk::AccessFlagBits2::eShaderRead;
 	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -652,8 +661,8 @@ void TileManager::ConvertElements(Result source, Result target, vk::Pipeline pip
 	barriers[0].buffer              = source.buffer;
 	barriers[0].offset              = source_barrier_offset;
 	barriers[0].size                = source_barrier_size;
-	barriers[1].srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
-	barriers[1].srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+	barriers[1].srcStageMask        = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	barriers[1].srcAccessMask       = buf_write_access | vk::AccessFlagBits2::eHostWrite;
 	barriers[1].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
 	barriers[1].dstAccessMask       = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
 	barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -724,8 +733,8 @@ void TileManager::ConvertElements(Result source, Result target, vk::Pipeline pip
 	}
 	barriers[1].srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 	barriers[1].srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
-	barriers[1].dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	barriers[1].dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eMemoryRead;
+	barriers[1].dstStageMask  = buf_stages;
+	barriers[1].dstAccessMask = buf_rw_access;
 	command.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barriers[1]));
 }
 
@@ -759,6 +768,9 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo     = &infos[index];
 	}
+	const auto buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto buf_write_access = Buffer::WriteAccess(m_graphics);
+	const auto buf_rw_access    = Buffer::ReadWriteAccess(m_graphics);
 	vk::BufferMemoryBarrier2 barriers[2] {};
 	for (uint32_t index = 0; index < 2; index++) {
 		barriers[index].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -767,12 +779,12 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 		barriers[index].offset              = infos[index].offset;
 		barriers[index].size                = infos[index].range;
 	}
-	barriers[0].srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
-	barriers[0].srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+	barriers[0].srcStageMask  = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	barriers[0].srcAccessMask = buf_write_access | vk::AccessFlagBits2::eHostWrite;
 	barriers[0].dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 	barriers[0].dstAccessMask = vk::AccessFlagBits2::eShaderRead;
-	barriers[1].srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	barriers[1].srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	barriers[1].srcStageMask  = buf_stages;
+	barriers[1].srcAccessMask = buf_write_access;
 	barriers[1].dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 	barriers[1].dstAccessMask = vk::AccessFlagBits2::eShaderWrite;
 	m_scheduler.EndRendering();
@@ -792,8 +804,8 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	command.dispatch((pixels + 63u) / 64u, 1, 1);
 	barriers[1].srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 	barriers[1].srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
-	barriers[1].dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	barriers[1].dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	barriers[1].dstStageMask  = buf_stages;
+	barriers[1].dstAccessMask = buf_rw_access;
 	command.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barriers[1]));
 }
 
@@ -836,9 +848,12 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo     = &infos[index];
 	}
+	const auto buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto buf_write_access = Buffer::WriteAccess(m_graphics);
+	const auto buf_rw_access    = Buffer::ReadWriteAccess(m_graphics);
 	const std::array<vk::BufferMemoryBarrier2, 2> before {{
-	    {.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
-	     .srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite,
+	    {.srcStageMask        = buf_stages,
+	     .srcAccessMask       = buf_write_access,
 	     .dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader,
 	     .dstAccessMask       = vk::AccessFlagBits2::eShaderRead |
 	                            (expand ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlags2 {}),
@@ -882,8 +897,8 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 	     .size                = VK_WHOLE_SIZE},
 	    {.srcStageMask        = vk::PipelineStageFlagBits2::eComputeShader,
 	     .srcAccessMask       = vk::AccessFlagBits2::eShaderWrite,
-	     .dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
-	     .dstAccessMask       = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+	     .dstStageMask        = buf_stages,
+	     .dstAccessMask       = buf_rw_access,
 	     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 	     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 	     .buffer              = source.info.buffer,

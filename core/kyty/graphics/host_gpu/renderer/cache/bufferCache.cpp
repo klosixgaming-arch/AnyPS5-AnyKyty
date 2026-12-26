@@ -4197,9 +4197,11 @@ void BufferCache::CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t re
 	                 static_cast<uint32_t>((offset - base) / 4u), bytes == 8u, function};
 	m_scheduler.EndRendering();
 	const auto native = m_scheduler.Current().Handle();
+	const auto buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto buf_write_access = Buffer::WriteAccess(m_graphics);
 	const std::array<vk::BufferMemoryBarrier2, 2> before {{
-	    {.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost,
-	     .srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite,
+	    {.srcStageMask        = buf_stages | vk::PipelineStageFlagBits2::eHost,
+	     .srcAccessMask       = buf_write_access | vk::AccessFlagBits2::eHostWrite,
 	     .dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader,
 	     .dstAccessMask       = vk::AccessFlagBits2::eShaderRead,
 	     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -4207,8 +4209,8 @@ void BufferCache::CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t re
 	     .buffer              = buffer->Handle(),
 	     .offset              = base,
 	     .size                = offset - base + bytes},
-	    {.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost,
-	     .srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite,
+	    {.srcStageMask        = buf_stages | vk::PipelineStageFlagBits2::eHost,
+	     .srcAccessMask       = buf_write_access,
 	     .dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader,
 	     .dstAccessMask       = vk::AccessFlagBits2::eShaderWrite,
 	     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -6548,10 +6550,11 @@ void BufferCache::RecordUploadBatch() {
 		return;
 	}
 	EXIT_IF(m_scheduler.CurrentTick() != m_upload_batch_tick);
-	auto& command = m_scheduler.Current();
+	auto&      command       = m_scheduler.Current();
+	const bool was_rendering = command.IsRendering();
 	command.EndRendering();
 	const auto native = command.Handle();
-	if (m_upload_batch_counts.size() > 1 && ScatterUploadBatch(native)) {
+	if (!was_rendering && m_upload_batch_copies.size() >= 64 && ScatterUploadBatch(native)) {
 		m_upload_batch_counts.clear();
 		m_upload_batch_copies.clear();
 		return;
