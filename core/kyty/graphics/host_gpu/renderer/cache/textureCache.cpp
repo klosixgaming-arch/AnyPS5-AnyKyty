@@ -5128,17 +5128,21 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	if (command.IsInvalid() || !GuestRange {address, size}.Valid()) {
 		EXIT("TextureCache: invalid image clear\n");
 	}
-	Common::ScopedLock      lock {m_lock};
-	ImageId               selected {};
-	ImageId               stencil_id {};
-	vk::ImageAspectFlags  aspect {};
-	ImageSubresourceRange subresources;
-	Common::SmallVector<ImageId, 8> image_ids;
+	Common::ScopedLock lock {m_lock};
+	struct ClearTarget {
+		ImageId               id {};
+		ImageId               stencil_id {};
+		vk::ImageAspectFlags  aspect {};
+		ImageSubresourceRange subresources {};
+		vk::ClearValue        clear {};
+	};
+	Common::SmallVector<ImageId, 8>     image_ids;
+	Common::SmallVector<ClearTarget, 8> targets;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { image_ids.push_back(id); });
 	for (const auto id: image_ids) {
-		const auto&          owner = m_slot_images[id];
-		vk::ImageAspectFlags candidate {};
-		ImageId              candidate_id = id;
+		const auto&           owner = m_slot_images[id];
+		vk::ImageAspectFlags  candidate {};
+		ImageId               candidate_id = id;
 		ImageSubresourceRange candidate_subresources {
 		    0, owner.info.resources.levels, 0, owner.info.TransferLayers()};
 		if (owner.depth_id && owner.info.data.address == address &&
@@ -5161,39 +5165,51 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 		if (!candidate) {
 			continue;
 		}
-		if (selected && (selected != candidate_id || subresources != candidate_subresources)) {
-			return false;
+		bool duplicate = false;
+		for (const auto& existing: targets) {
+			if (existing.id == candidate_id && existing.aspect == candidate &&
+			    existing.subresources == candidate_subresources) {
+				duplicate = true;
+				break;
+			}
 		}
-		selected     = candidate_id;
-		stencil_id   = candidate == vk::ImageAspectFlagBits::eStencil ? id : ImageId {};
-		aspect       = candidate;
-		subresources = candidate_subresources;
+		if (duplicate) {
+			continue;
+		}
+		const auto&    image = m_slot_images[candidate_id];
+		vk::ClearValue clear {};
+		if (candidate == vk::ImageAspectFlagBits::eColor) {
+			if (!DecodeColorDwordFill(image.info.pixel_format, packed_clear, clear.color)) {
+				return false;
+			}
+		} else {
+			uint8_t stencil_clear = 0;
+			if ((candidate == vk::ImageAspectFlagBits::eDepth &&
+			     !DecodePackedDepthClear(image.info.pixel_format, packed_clear,
+			                             clear.depthStencil.depth)) ||
+			    (candidate == vk::ImageAspectFlagBits::eStencil &&
+			     !DecodePackedStencilClear(packed_clear, stencil_clear))) {
+				return false;
+			}
+			clear.depthStencil.stencil = stencil_clear;
+		}
+		targets.push_back({candidate_id,
+		                   candidate == vk::ImageAspectFlagBits::eStencil ? id : ImageId {},
+		                   candidate, candidate_subresources, clear});
 	}
-	if (!selected) {
+	if (targets.size() == 0) {
 		return false;
 	}
-	auto&          image = m_slot_images[selected];
-	vk::ClearValue clear {};
-	if (aspect == vk::ImageAspectFlagBits::eColor) {
-		if (!DecodeColorDwordFill(image.info.pixel_format, packed_clear, clear.color)) {
-			return false;
+	for (const auto& target: targets) {
+		auto& image = m_slot_images[target.id];
+		ClearImage(command, target.id, image.backing.format,
+		           {target.aspect, target.subresources.base_level, target.subresources.level_count,
+		            target.subresources.base_layer, target.subresources.layer_count},
+		           target.clear);
+		if (target.stencil_id) {
+			TrackImage(target.stencil_id);
+			CommitGpuWrite(m_slot_images[target.stencil_id]);
 		}
-	} else {
-		uint8_t stencil_clear = 0;
-		if ((aspect == vk::ImageAspectFlagBits::eDepth &&
-		     !DecodePackedDepthClear(image.info.pixel_format, packed_clear, clear.depthStencil.depth)) ||
-		    (aspect == vk::ImageAspectFlagBits::eStencil &&
-		     !DecodePackedStencilClear(packed_clear, stencil_clear))) {
-			return false;
-		}
-		clear.depthStencil.stencil = stencil_clear;
-	}
-	ClearImage(command, selected, image.backing.format,
-	           {aspect, subresources.base_level, subresources.level_count,
-	            subresources.base_layer, subresources.layer_count}, clear);
-	if (stencil_id) {
-		TrackImage(stencil_id);
-		CommitGpuWrite(m_slot_images[stencil_id]);
 	}
 	return true;
 }
