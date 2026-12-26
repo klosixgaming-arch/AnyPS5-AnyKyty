@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -272,8 +273,161 @@ private:
 	std::atomic<uint64_t>        m_oldest_priority_tick {UINT64_MAX};
 	std::atomic<uint64_t>        m_priority_enqueued {0};
 	std::jthread                 m_priority_thread;
-	static constexpr uint32_t GuestWritePageShift      = 12;
+	static constexpr uint32_t GuestWritePageShift       = 12;
 	static constexpr uint64_t MaxIndexedGuestWritePages = 16;
+	static constexpr size_t   GuestWriteBloomBits       = 512;
+	static constexpr size_t   GuestWriteBloomWords      = GuestWriteBloomBits / 64;
+	struct GuestWritePageBucket {
+		static constexpr uint32_t InlineSlots = 4;
+		uint64_t                  page        = 0;
+		uint32_t                  inline_slots[InlineSlots] {};
+		uint32_t                  inline_count = 0;
+		std::vector<uint32_t>     overflow;
+		bool                      occupied = false;
+
+		void PushBack(uint32_t slot) {
+			if (inline_count < InlineSlots) {
+				inline_slots[inline_count++] = slot;
+			} else {
+				overflow.push_back(slot);
+			}
+		}
+
+		void Erase(uint32_t slot) {
+			for (uint32_t i = 0; i < inline_count; ++i) {
+				if (inline_slots[i] == slot) {
+					for (uint32_t j = i + 1u; j < inline_count; ++j) {
+						inline_slots[j - 1u] = inline_slots[j];
+					}
+					if (!overflow.empty()) {
+						inline_slots[inline_count - 1u] = overflow.front();
+						overflow.erase(overflow.begin());
+					} else {
+						--inline_count;
+					}
+					return;
+				}
+			}
+			for (auto it = overflow.begin(); it != overflow.end(); ++it) {
+				if (*it == slot) {
+					overflow.erase(it);
+					return;
+				}
+			}
+		}
+
+		[[nodiscard]] bool Empty() const noexcept { return inline_count == 0u && overflow.empty(); }
+
+		[[nodiscard]] uint32_t Size() const noexcept {
+			return inline_count + static_cast<uint32_t>(overflow.size());
+		}
+
+		[[nodiscard]] uint32_t SlotAt(uint32_t index) const noexcept {
+			return index < inline_count ? inline_slots[index] : overflow[index - inline_count];
+		}
+	};
+	class GuestWritePageTable {
+	public:
+		[[nodiscard]] const GuestWritePageBucket* Find(uint64_t page) const noexcept {
+			if (m_size == 0u || m_buckets.empty()) return nullptr;
+			const size_t mask = m_buckets.size() - 1u;
+			size_t       idx  = HashPage(page) & mask;
+			while (m_buckets[idx].occupied) {
+				if (m_buckets[idx].page == page) return &m_buckets[idx];
+				idx = (idx + 1u) & mask;
+			}
+			return nullptr;
+		}
+
+		void Insert(uint64_t page, uint32_t slot) {
+			if (m_buckets.empty()) {
+				m_buckets.resize(64u);
+			} else if ((m_size + 1u) * 3u >= m_buckets.size() * 2u) {
+				Grow(m_buckets.size() * 2u);
+			}
+			const size_t mask = m_buckets.size() - 1u;
+			size_t       idx  = HashPage(page) & mask;
+			while (m_buckets[idx].occupied) {
+				if (m_buckets[idx].page == page) {
+					m_buckets[idx].PushBack(slot);
+					return;
+				}
+				idx = (idx + 1u) & mask;
+			}
+			auto& bucket        = m_buckets[idx];
+			bucket.page         = page;
+			bucket.inline_count = 0u;
+			bucket.overflow.clear();
+			bucket.occupied = true;
+			bucket.PushBack(slot);
+			++m_size;
+		}
+
+		void Erase(uint64_t page, uint32_t slot) {
+			if (m_size == 0u || m_buckets.empty()) return;
+			const size_t mask = m_buckets.size() - 1u;
+			size_t       idx  = HashPage(page) & mask;
+			while (m_buckets[idx].occupied) {
+				if (m_buckets[idx].page == page) {
+					m_buckets[idx].Erase(slot);
+					if (!m_buckets[idx].Empty()) return;
+					ClearBucket(idx);
+					--m_size;
+					size_t hole = idx;
+					size_t scan = (hole + 1u) & mask;
+					while (m_buckets[scan].occupied) {
+						const size_t home = HashPage(m_buckets[scan].page) & mask;
+						const bool   displaced =
+						    (hole < scan) ? (home <= hole || home > scan)
+						                  : (home <= hole && home > scan);
+						if (displaced) {
+							m_buckets[hole] = std::move(m_buckets[scan]);
+							ClearBucket(scan);
+							hole = scan;
+						}
+						scan = (scan + 1u) & mask;
+					}
+					return;
+				}
+				idx = (idx + 1u) & mask;
+			}
+		}
+
+	private:
+		static size_t HashPage(uint64_t page) noexcept {
+			return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> 32u) ^
+			       static_cast<size_t>(page);
+		}
+
+		void ClearBucket(size_t idx) noexcept {
+			auto& bucket        = m_buckets[idx];
+			bucket.occupied     = false;
+			bucket.page         = 0u;
+			bucket.inline_count = 0u;
+			bucket.overflow.clear();
+		}
+
+		void Grow(size_t new_capacity) {
+			std::vector<GuestWritePageBucket> grown(new_capacity);
+			const size_t                      mask = new_capacity - 1u;
+			for (auto& old: m_buckets) {
+				if (!old.occupied) continue;
+				size_t idx = HashPage(old.page) & mask;
+				while (grown[idx].occupied) {
+					idx = (idx + 1u) & mask;
+				}
+				grown[idx] = std::move(old);
+			}
+			m_buckets.swap(grown);
+		}
+
+		std::vector<GuestWritePageBucket> m_buckets;
+		size_t                            m_size = 0u;
+	};
+	[[nodiscard]] static size_t GuestWriteBloomBit(uint64_t page) noexcept {
+		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> 55u);
+	}
+	[[nodiscard]] bool MayHavePendingGuestWrite(uint64_t address, uint64_t size) const noexcept;
 	struct GuestWrite {
 		uint64_t tick  = 0;
 		uint64_t id    = 0;
@@ -308,7 +462,10 @@ private:
 	std::condition_variable                            m_guest_writes_changed;
 	std::vector<GuestWriteSlot>                        m_guest_write_slots KYTY_GUARDED_BY(m_guest_writes_mutex);
 	std::vector<uint32_t>                              m_guest_write_free_slots KYTY_GUARDED_BY(m_guest_writes_mutex);
-	std::unordered_map<uint64_t, std::vector<uint32_t>> m_guest_write_pages KYTY_GUARDED_BY(m_guest_writes_mutex);
+	GuestWritePageTable                                m_guest_write_pages KYTY_GUARDED_BY(m_guest_writes_mutex);
+	std::array<std::atomic<uint64_t>, GuestWriteBloomWords> m_guest_write_page_bloom {};
+	std::array<uint32_t, GuestWriteBloomBits>          m_guest_write_bloom_counts KYTY_GUARDED_BY(m_guest_writes_mutex) {};
+	std::atomic<uint32_t>                              m_large_guest_write_count {0};
 	std::vector<uint32_t>                              m_large_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);
 	uint32_t                                           m_guest_write_head KYTY_GUARDED_BY(m_guest_writes_mutex) = UINT32_MAX;
 	uint32_t                                           m_guest_write_tail KYTY_GUARDED_BY(m_guest_writes_mutex) = UINT32_MAX;

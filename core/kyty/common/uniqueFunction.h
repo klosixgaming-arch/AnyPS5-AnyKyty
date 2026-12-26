@@ -75,7 +75,7 @@ public:
 	}
 
 private:
-	static constexpr size_t Capacity = 64;
+	static constexpr size_t Capacity = 80;
 
 	template <typename Callable>
 	static constexpr bool Fits = sizeof(Callable) <= Capacity &&
