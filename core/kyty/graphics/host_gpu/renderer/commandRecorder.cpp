@@ -91,9 +91,210 @@ void MergeMemoryBarrier2(vk::MemoryBarrier2& target, const vk::MemoryBarrier2& a
 	target.dstAccessMask |= add.dstAccessMask;
 }
 
+bool CopyRangesOverlap(uint64_t a_off, uint64_t a_sz, uint64_t b_off, uint64_t b_sz) noexcept {
+	return a_sz != 0 && b_sz != 0 &&
+	       (a_off < b_off ? b_off - a_off < a_sz : a_off - b_off < b_sz);
+}
+
+bool PendingCopyConflicts(const vk::Buffer existing_src, const vk::Buffer existing_dst,
+                          const vk::BufferCopy& existing_region, const vk::Buffer next_src,
+                          const vk::Buffer next_dst, const vk::BufferCopy& next_region) noexcept {
+	if (existing_dst == next_src &&
+	    CopyRangesOverlap(existing_region.dstOffset, existing_region.size, next_region.srcOffset,
+	                      next_region.size)) {
+		return true;
+	}
+	if (existing_src == next_dst &&
+	    CopyRangesOverlap(existing_region.srcOffset, existing_region.size, next_region.dstOffset,
+	                      next_region.size)) {
+		return true;
+	}
+	if (existing_dst == next_dst &&
+	    CopyRangesOverlap(existing_region.dstOffset, existing_region.size, next_region.dstOffset,
+	                      next_region.size)) {
+		return true;
+	}
+	return false;
+}
+
+thread_local uint64_t t_recorded_barriers = 0;
+thread_local uint64_t t_recorded_work_ops = 0;
+
+}
+
+void CommandStream::QueueBufferCopies(vk::Buffer source, vk::Buffer destination, uint32_t count,
+                                      const vk::BufferCopy* regions, vk::PipelineStageFlags2 stages,
+                                      vk::AccessFlags2 write_access, vk::AccessFlags2 rw_access,
+                                      bool barrier_source, bool regions_disjoint) {
+	if (count == 0u) {
+		return;
+	}
+	EXIT_IF(m_in_render_pass);
+	const auto masks_match = [&] {
+		return m_pending_copies[0].stages == stages && m_pending_copies[0].write_access == write_access &&
+		       m_pending_copies[0].rw_access == rw_access;
+	};
+	if (regions_disjoint) {
+		if (!m_pending_copies.empty()) {
+			bool must_flush = m_pending_copies.size() + count > MaxPendingCopies || !masks_match();
+			for (uint32_t i = 0; !must_flush && i < count; ++i) {
+				for (const auto& existing: m_pending_copies) {
+					if (PendingCopyConflicts(existing.source, existing.destination, existing.region,
+					                         source, destination, regions[i])) {
+						must_flush = true;
+						break;
+					}
+				}
+			}
+			if (must_flush) {
+				FlushPendingCopies();
+			}
+		}
+		uint32_t offset = 0u;
+		while (offset < count) {
+			const uint32_t chunk =
+			    std::min<uint32_t>(count - offset, static_cast<uint32_t>(MaxPendingCopies));
+			for (uint32_t i = 0; i < chunk; ++i) {
+				m_pending_copies.push_back(
+				    {source, destination, regions[offset + i], stages, write_access, rw_access,
+				     barrier_source});
+			}
+			offset += chunk;
+			if (offset < count) {
+				FlushPendingCopies();
+			}
+		}
+		return;
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		bool must_flush = false;
+		if (!m_pending_copies.empty()) {
+			must_flush = m_pending_copies.size() >= MaxPendingCopies || !masks_match();
+			for (const auto& existing: m_pending_copies) {
+				if (must_flush) break;
+				if (PendingCopyConflicts(existing.source, existing.destination, existing.region,
+				                         source, destination, regions[i])) {
+					must_flush = true;
+				}
+			}
+		}
+		if (must_flush) {
+			FlushPendingCopies();
+		}
+		m_pending_copies.push_back(
+		    {source, destination, regions[i], stages, write_access, rw_access, barrier_source});
+	}
+}
+
+void CommandStream::FlushPendingCopies() {
+	if (m_pending_copies.empty() || m_flushing_copies) {
+		return;
+	}
+	m_flushing_copies = true;
+	m_flush_copies.clear();
+	m_flush_copies.swap(m_pending_copies);
+
+	const auto stages       = m_flush_copies[0].stages;
+	const auto write_access = m_flush_copies[0].write_access;
+	const auto rw_access    = m_flush_copies[0].rw_access;
+
+	m_flush_spans.clear();
+	const auto add_span = [&](vk::Buffer buffer, uint64_t offset, uint64_t size,
+	                          vk::AccessFlags2 dst_access, bool written) {
+		const uint64_t end = offset + size;
+		for (auto& span: m_flush_spans) {
+			if (span.buffer == buffer) {
+				span.start = std::min(span.start, offset);
+				span.end   = std::max(span.end, end);
+				span.dst_access |= dst_access;
+				span.written |= written;
+				return;
+			}
+		}
+		m_flush_spans.push_back({buffer, offset, end, dst_access, written});
+	};
+	for (const auto& entry: m_flush_copies) {
+		if (entry.barrier_source) {
+			add_span(entry.source, entry.region.srcOffset, entry.region.size,
+			         vk::AccessFlagBits2::eTransferRead, false);
+		}
+		add_span(entry.destination, entry.region.dstOffset, entry.region.size,
+		         vk::AccessFlagBits2::eTransferWrite, true);
+	}
+
+	m_flush_barriers.clear();
+	m_flush_barriers.reserve(m_flush_spans.size());
+	for (const auto& span: m_flush_spans) {
+		vk::BufferMemoryBarrier2 barrier {};
+		barrier.srcStageMask        = stages;
+		barrier.srcAccessMask       = write_access;
+		barrier.dstStageMask        = vk::PipelineStageFlagBits2::eCopy;
+		barrier.dstAccessMask       = span.dst_access;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer              = span.buffer;
+		barrier.offset              = span.start;
+		barrier.size                = span.end - span.start;
+		m_flush_barriers.push_back(barrier);
+	}
+	++t_recorded_barriers;
+	AddBarrier2({}, 0u, nullptr, static_cast<uint32_t>(m_flush_barriers.size()),
+	            m_flush_barriers.data(), 0u, nullptr);
+	FlushPendingBarrier();
+
+	m_flush_done.assign(m_flush_copies.size(), 0u);
+	for (size_t i = 0; i < m_flush_copies.size(); ++i) {
+		if (m_flush_done[i] != 0u) {
+			continue;
+		}
+		const auto src = m_flush_copies[i].source;
+		const auto dst = m_flush_copies[i].destination;
+		m_flush_regions.clear();
+		for (size_t j = i; j < m_flush_copies.size(); ++j) {
+			if (m_flush_done[j] == 0u && m_flush_copies[j].source == src &&
+			    m_flush_copies[j].destination == dst) {
+				m_flush_done[j] = 1u;
+				m_flush_regions.push_back(m_flush_copies[j].region);
+			}
+		}
+		const uint32_t count = static_cast<uint32_t>(m_flush_regions.size());
+		Reserve(RoundUp(sizeof(vk::BufferCopy) * count) + 128);
+		const auto* copy = CopyUnchecked(m_flush_regions.data(), count);
+		RecordUnchecked(
+		    [=](vk::CommandBuffer c) { c.copyBuffer(src, dst, count, copy); });
+		++t_recorded_work_ops;
+		if (Common::FrameProfile::GpuOps()) [[unlikely]] {
+			FrameGpuTimer::StampActive(CommandRecorder(this), Common::FrameProfile::GpuOp::Copy);
+		}
+	}
+
+	m_flush_barriers.clear();
+	for (const auto& span: m_flush_spans) {
+		vk::BufferMemoryBarrier2 barrier {};
+		barrier.srcStageMask        = vk::PipelineStageFlagBits2::eCopy;
+		barrier.srcAccessMask       = span.written ? vk::AccessFlagBits2::eTransferWrite
+		                                           : vk::AccessFlagBits2::eNone;
+		barrier.dstStageMask        = stages;
+		barrier.dstAccessMask       = span.written ? rw_access : vk::AccessFlagBits2::eNone;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer              = span.buffer;
+		barrier.offset              = span.start;
+		barrier.size                = span.end - span.start;
+		m_flush_barriers.push_back(barrier);
+	}
+	++t_recorded_barriers;
+	AddBarrier2({}, 0u, nullptr, static_cast<uint32_t>(m_flush_barriers.size()),
+	            m_flush_barriers.data(), 0u, nullptr);
+
+	m_flush_copies.clear();
+	m_flushing_copies = false;
 }
 
 void CommandStream::FlushPendingBarrier() {
+	if (!m_flushing_copies && !m_pending_copies.empty()) {
+		FlushPendingCopies();
+	}
 	if (!m_has_pending_barrier) {
 		return;
 	}
@@ -137,6 +338,9 @@ void CommandStream::AddBarrier2(vk::DependencyFlags dependency_flags, uint32_t m
                                 const vk::MemoryBarrier2* memory, uint32_t buffer_count,
                                 const vk::BufferMemoryBarrier2* buffers, uint32_t image_count,
                                 const vk::ImageMemoryBarrier2* images) {
+	if (!m_flushing_copies && !m_pending_copies.empty()) {
+		FlushPendingCopies();
+	}
 	if (!m_in_render_pass) {
 		dependency_flags &= ~vk::DependencyFlagBits::eByRegion;
 	}
@@ -256,13 +460,6 @@ void CommandChunkQueue::Recycle(ChunkPtr chunk) {
 		return;
 	}
 	(void)m_recycled.TryPush(chunk);
-}
-
-namespace {
-
-thread_local uint64_t t_recorded_barriers = 0;
-thread_local uint64_t t_recorded_work_ops = 0;
-
 }
 
 uint64_t CommandRecorder::RecordedBarriers() noexcept {
@@ -712,6 +909,88 @@ void CommandRecorder::copyBuffer(vk::Buffer source, vk::Buffer destination, uint
 	const auto* copy = m_stream->CopyUnchecked(regions, count);
 	m_stream->RecordUnchecked(
 	    [=](vk::CommandBuffer c) { c.copyBuffer(source, destination, count, copy); });
+}
+
+void CommandRecorder::copyBufferWithBarriers(vk::Buffer source, vk::Buffer destination,
+                                             uint32_t count, const vk::BufferCopy* regions,
+                                             vk::PipelineStageFlags2 stages,
+                                             vk::AccessFlags2 write_access,
+                                             vk::AccessFlags2 rw_access, bool barrier_source,
+                                             bool regions_disjoint) const {
+	if (count == 0u) {
+		return;
+	}
+	if (m_stream != nullptr) {
+		m_stream->QueueBufferCopies(source, destination, count, regions, stages, write_access,
+		                            rw_access, barrier_source, regions_disjoint);
+		return;
+	}
+	uint64_t src_start = UINT64_MAX;
+	uint64_t src_end   = 0;
+	uint64_t dst_start = UINT64_MAX;
+	uint64_t dst_end   = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		src_start = std::min(src_start, static_cast<uint64_t>(regions[i].srcOffset));
+		src_end   = std::max(src_end, static_cast<uint64_t>(regions[i].srcOffset + regions[i].size));
+		dst_start = std::min(dst_start, static_cast<uint64_t>(regions[i].dstOffset));
+		dst_end   = std::max(dst_end, static_cast<uint64_t>(regions[i].dstOffset + regions[i].size));
+	}
+	std::array<vk::BufferMemoryBarrier2, 2> barriers {};
+	uint32_t                                barrier_count = 0u;
+	if (barrier_source && source == destination) {
+		const uint64_t lo = std::min(src_start, dst_start);
+		const uint64_t hi = std::max(src_end, dst_end);
+		barriers[barrier_count++] = {
+		    .srcStageMask        = stages,
+		    .srcAccessMask       = write_access,
+		    .dstStageMask        = vk::PipelineStageFlagBits2::eCopy,
+		    .dstAccessMask       = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .buffer              = destination,
+		    .offset              = lo,
+		    .size                = hi - lo};
+	} else {
+		if (barrier_source) {
+			barriers[barrier_count++] = {
+			    .srcStageMask        = stages,
+			    .srcAccessMask       = write_access,
+			    .dstStageMask        = vk::PipelineStageFlagBits2::eCopy,
+			    .dstAccessMask       = vk::AccessFlagBits2::eTransferRead,
+			    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			    .buffer              = source,
+			    .offset              = src_start,
+			    .size                = src_end - src_start};
+		}
+		barriers[barrier_count++] = {
+		    .srcStageMask        = stages,
+		    .srcAccessMask       = write_access,
+		    .dstStageMask        = vk::PipelineStageFlagBits2::eCopy,
+		    .dstAccessMask       = vk::AccessFlagBits2::eTransferWrite,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .buffer              = destination,
+		    .offset              = dst_start,
+		    .size                = dst_end - dst_start};
+	}
+	vk::DependencyInfo before_dep {};
+	before_dep.bufferMemoryBarrierCount = barrier_count;
+	before_dep.pBufferMemoryBarriers    = barriers.data();
+	pipelineBarrier2(before_dep);
+	copyBuffer(source, destination, count, regions);
+	for (uint32_t i = 0; i < barrier_count; ++i) {
+		const bool is_dst_only_or_both = barriers[i].buffer == destination;
+		barriers[i].srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
+		barriers[i].srcAccessMask = is_dst_only_or_both ? vk::AccessFlagBits2::eTransferWrite
+		                                                : vk::AccessFlagBits2::eNone;
+		barriers[i].dstStageMask  = stages;
+		barriers[i].dstAccessMask = is_dst_only_or_both ? rw_access : vk::AccessFlagBits2::eNone;
+	}
+	vk::DependencyInfo after_dep {};
+	after_dep.bufferMemoryBarrierCount = barrier_count;
+	after_dep.pBufferMemoryBarriers    = barriers.data();
+	pipelineBarrier2(after_dep);
 }
 
 void CommandRecorder::copyImage(vk::Image source, vk::ImageLayout source_layout,

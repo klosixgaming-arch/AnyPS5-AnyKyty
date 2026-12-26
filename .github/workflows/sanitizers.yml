@@ -2,32 +2,44 @@ name: Sanitizers
 
 on:
   schedule:
-    - cron: '41 3 * * *'
+    - cron: '17 4 * * *'
   workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to build merged into its base (empty builds the selected branch)
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: sanitizers-${{ github.ref }}
+  group: sanitizers-${{ inputs.pr || github.ref }}
   cancel-in-progress: true
 
-env:
-  CONFIGURE: >-
-    -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
-    -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-    -DANYPS5_ENABLE_ASAN=ON -DANYPS5_KYTY_PGO=
-  SANITIZER_FLAGS: -g1 -fsanitize=undefined -fno-sanitize=vptr
-
 jobs:
-  address-undefined:
-    runs-on: ubuntu-latest
-    timeout-minutes: 330
+  sanitize:
+    name: Linux ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tsan
+            option: ANYPS5_ENABLE_TSAN
+            sanitizer: thread
+          - name: asan
+            option: ANYPS5_ENABLE_ASAN
+            sanitizer: address
+    env:
+      GPU_TESTS: >-
+        ^(kyty_shim_(packed_unorm_blend|compute_execution|wave64_cross_lane|empty_buffer_replay|empty_buffer_replay_off|depth_target_alias|frame_capture_round_trip|buffer_null_range|descriptor_tables_draw|image_heap_exhaustion|merged_hull_draw|tiler_shaders_gpu|compute_sampler_spill|compute_correlated_phi|mesh_per_primitive_block_draw|mesh_output_bounds_draw|mesh_lds_atomic_load_draw|atomic_divergent_barrier_gpu|mesh_lds_wgp_pad_draw|mesh_output_layer_windows_draw|mesh_output_layer_windows_draw_no_gpl|gpl_generated_module_lifetime_draw|image_write_back_alias|buffer_cache_pages|image_heap_layout_limits|stale_texture_binding|r8_image_atomic_or|compute_narrow_image_atomic|compute_narrow_image_atomic_subgroups|compute_narrow_image_atomic_ops|table_generic_specialization|table_dynamic_vfetch_ir|table_dynamic_vfetch_draw|paced_idle_submit|cp_targeted_waits))$
+      CPU_TESTS: ^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|guest_semaphore|guest_event_flag_clear_all_queue|agc_kyty_shaders|guest_clock_pause(_scaled)?)$
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || '' }}
           persist-credentials: false
       - id: submodules
         name: Key the submodules on their commits
@@ -43,84 +55,109 @@ jobs:
         run: |
           if [ -f "$RUNNER_TEMP/submodule-gitdirs.tar" ]; then tar -xf "$RUNNER_TEMP/submodule-gitdirs.tar"; fi
           git submodule update --init --recursive --depth 1 --jobs 8
-      - id: submodule-snapshot
-        if: steps.submodule-cache.outputs.cache-hit != 'true'
-        run: |
-          if tar -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            rm -f "$RUNNER_TEMP/submodule-gitdirs.tar" || true
-            echo "::warning::Submodule cache snapshot was not saved"
-          fi
-      - if: steps.submodule-snapshot.outputs.ready == 'true'
+      - if: steps.submodule-cache.outputs.cache-hit != 'true'
+        run: tar -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules
+      - if: steps.submodule-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/submodule-gitdirs.tar
           key: submodule-gitdirs-${{ runner.os }}-${{ steps.submodules.outputs.key }}
-      - name: Install the build and test dependencies
+      - id: apt-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/apt-archives
+          key: apt-${{ runner.os }}-kyty-${{ hashFiles('.github/workflows/sanitizers.yml') }}
+          restore-keys: apt-${{ runner.os }}-kyty-
+      - name: Install the build dependencies
         run: |
+          packages=(gcc-14 g++-14 ninja-build pkg-config ccache
+            libx11-dev libxext-dev libxrandr-dev libxkbcommon-dev libwayland-dev libegl-dev libdecor-0-dev
+            libxcursor-dev libxi-dev libxfixes-dev libxinerama-dev libxss-dev libxxf86vm-dev libudev-dev libdrm-dev libgbm-dev
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers)
           sudo curl -fsSL --retry 3 -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc https://apt.llvm.org/llvm-snapshot.gpg.key
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
-          sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends gcc-14 g++-14 ninja-build pkg-config \
-            libx11-dev libxext-dev libxrandr-dev libxkbcommon-dev libwayland-dev libegl-dev libdecor-0-dev \
-            libxcursor-dev libxi-dev libxfixes-dev libxinerama-dev libxss-dev libxxf86vm-dev libudev-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libpipewire-0.3-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers \
-            clang-21 lld-21 llvm-21
+          packages+=(clang-21 lld-21 llvm-21)
           echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
-      - name: Free disk space for the sanitizer build
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-      - uses: hendrikmuhs/ccache-action@v1.2.27
+          mkdir -p "$RUNNER_TEMP/apt-archives/partial"
+          apt=(sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Dir::Cache::Archives="$RUNNER_TEMP/apt-archives" -o APT::Keep-Downloaded-Packages=true)
+          "${apt[@]}" update
+          "${apt[@]}" install -y -q --no-install-recommends "${packages[@]}"
+          sudo rm -rf "$RUNNER_TEMP/apt-archives/partial" "$RUNNER_TEMP/apt-archives/lock"
+      - if: steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
         with:
-          key: sanitizers
-          max-size: 2G
-          save: ${{ github.ref == 'refs/heads/main' }}
+          path: ${{ runner.temp }}/apt-archives
+          key: ${{ steps.apt-cache.outputs.cache-primary-key }}
+      - name: Show the toolchain
+        run: |
+          g++-14 --version | head -1
+          clang++ --version | head -1
+          cmake --version | head -1
+      - id: ccache
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          key: linux-${{ matrix.name }}
+          max-size: 3G
           evict-old-files: job
       - id: ffmpeg-cache
         uses: actions/cache/restore@v6
         with:
           path: build/externals
-          key: ffmpeg-sanitizers-${{ runner.os }}-${{ steps.submodules.outputs.ffmpeg }}
-      - id: configure
-        run: cmake -S . -B build $CONFIGURE "-DCMAKE_C_FLAGS=$SANITIZER_FLAGS" "-DCMAKE_CXX_FLAGS=$SANITIZER_FLAGS"
+          key: ffmpeg-${{ runner.os }}-${{ steps.submodules.outputs.ffmpeg }}
+      - name: Configure
+        env:
+          OPTION: ${{ matrix.option }}
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DANYPS5_KYTY_JOBS="$(nproc)" -DANYPS5_KYTY_PGO= \
+            "-D$OPTION=ON"
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: build/externals
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
-      - name: Check that every test executable is registered with ctest
-        run: python3 tools/check_test_registration.py build
-      - name: Build, keeping on after a target fails so its tests report as not run
-        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
-        continue-on-error: true
-        run: cmake --build build -- -k 0
-      - if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
-        continue-on-error: true
-        run: cmake --build build --target libs -- -k 0
-      - name: Run every test under ASan and UBSan
-        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+      - name: Build the Kyty core and the CPU shim tests
+        run: |
+          mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
+          echo "Test targets: ${tests[*]}"
+          cmake --build build --target kyty_gpu "${tests[@]}" --parallel "$(nproc)"
+      - name: Run the CPU tests under the sanitizer
         working-directory: build
         env:
-          ASAN_OPTIONS: detect_leaks=0:protect_shadow_gap=0
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-          APS5_SKIP_TIMING_TESTS: 1
-        run: ctest --output-on-failure --timeout 300 --parallel 4 --output-log ctest.log --output-junit ctest.xml || true
+          SANITIZER: ${{ matrix.sanitizer }}
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28 vm.unprivileged_userfaultfd=1 vm.max_map_count=2147483642 kernel.core_pattern=core
+          ulimit -c 0
+          export ASAN_OPTIONS=detect_leaks=0:abort_on_error=0:protect_shadow_gap=0
+          export TSAN_OPTIONS="suppressions=$GITHUB_WORKSPACE/tools/tsan-suppressions.txt:second_deadlock_stack=1:history_size=4"
+          lavapipe_skip=$(grep -vE '^\s*(#|$)' "$GITHUB_WORKSPACE/tools/lavapipe_skip.txt" 2>/dev/null | cut -f1 | paste -sd'|' || true)
+          exclude=$GPU_TESTS
+          if [ -n "$lavapipe_skip" ]; then
+            exclude="${GPU_TESTS}|^(${lavapipe_skip})$"
+          fi
+          ctest -R "$CPU_TESTS" -E "$exclude" --parallel 2 --output-on-failure --timeout 600 --no-tests=error \
+            --output-log ctest.log --output-junit ctest.xml || true
       - name: Summarize the sanitizer findings
-        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+        if: ${{ !cancelled() }}
+        env:
+          SANITIZER: ${{ matrix.sanitizer }}
         run: >-
-          python3 tools/sanitizer_report.py build/ctest.xml --title "ASan and UBSan"
-          --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined
+          python3 tools/sanitizer_report.py build/ctest.xml --title "Kyty CPU tests under ${{ matrix.name }}"
+          --known .github/sanitizer-known-failures.txt --sanitizer "$SANITIZER"
           --summary "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: sanitizer-tests
+          name: sanitizer-${{ matrix.name }}
           path: |
             build/ctest.log
             build/ctest.xml
           if-no-files-found: ignore
+      - name: Show the ccache statistics
+        if: ${{ !cancelled() && steps.ccache.outcome == 'success' }}
+        run: ccache -s

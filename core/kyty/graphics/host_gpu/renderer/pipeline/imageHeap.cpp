@@ -42,6 +42,8 @@ namespace Slots = ImageHeapSlots;
 
 constexpr uint64_t MinTableBytes            = 64ull * 1024ull;
 constexpr uint32_t LargeTableIdleFrames     = 32;
+constexpr uint32_t IdleListFrames           = 64;
+constexpr uint32_t BufferModifiedUnreadMs   = 1'000;
 constexpr uint32_t ElementMask              = (1u << IR::ImageHeapKindShift) - 1u;
 constexpr uint32_t RefillFrames             = 16;
 constexpr uint32_t EvictFrames              = 64;
@@ -3721,14 +3723,62 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		std::erase_if(m_changes, [&](const Image::HeapChange& change) {
 			const auto id = CurrentImage(change);
 			if (id) {
-				auto& image = textures.m_slot_images[id];
+				auto& image       = textures.m_slot_images[id];
+				bool  skip_update = false;
 				if (change.layout_only && !image.HasPendingHtileClear() && image.stencil_ids.empty()) {
 					image.tick_accessed_last = textures.m_gc_tick;
 				} else {
-					++cost.updates;
-					m_rebind_update_ids.push_back(id);
+					if (const auto by_serial = m_by_serial.find(change.serial);
+					    by_serial != m_by_serial.end()) {
+						Common::SmallVector<uint32_t, 8> live_slots;
+						for (const auto idx: by_serial->second) {
+							const auto& el = m_elements[idx];
+							if (!el.freed && !el.parked && !el.evicting && el.state == State::Live &&
+							    el.serial == change.serial) {
+								live_slots.push_back(idx);
+							}
+						}
+						if (live_slots.size() == 0) {
+							skip_update = true;
+						} else if (image.IsBufferModified() && !image.IsGpuModified() &&
+						           !image.binding.is_target && !image.binding.shader_write &&
+						           !image.binding.is_bound && image.table_pins == 0 &&
+						           image.stencil_ids.empty() && !image.depth_id &&
+						           !image.info.data.Empty() && m_read_seen != 0u) {
+							bool all_unread = true;
+							for (const auto idx: live_slots) {
+								const auto& el = m_elements[idx];
+								if (m_read_stamps.Pending(idx)) {
+									all_unread = false;
+									break;
+								}
+								const uint32_t last = std::max(el.since, m_read_stamps.Stamp(idx));
+								if (last == 0u || m_read_seen <= last ||
+								    m_read_seen - last < BufferModifiedUnreadMs) {
+									all_unread = false;
+									break;
+								}
+							}
+							if (all_unread) {
+								for (const auto idx: live_slots) {
+									m_parking.insert(m_elements[idx].key);
+									Mark(idx, State::Stale);
+								}
+								m_read_stats.parked += live_slots.size();
+								m_read_stats.parked_bytes += image.AccountedSize();
+								stale       = true;
+								skip_update = true;
+							}
+						}
+					}
+					if (!skip_update) {
+						++cost.updates;
+						m_rebind_update_ids.push_back(id);
+					}
 				}
-				NoteAway(change.serial, id);
+				if (!skip_update) {
+					NoteAway(change.serial, id);
+				}
 			}
 			return static_cast<bool>(id);
 		});
@@ -3736,7 +3786,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			textures.UpdateImages(m_rebind_update_ids, true);
 		}
 		lap(cost.update_barriers);
-		stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
+		stale |= ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
 	}
 	const auto resolve = [&](const Element& element) {
 		const auto& profile        = m_profiles[element.key.profile];
@@ -4837,6 +4887,25 @@ void ImageHeap::CollectAt(std::chrono::steady_clock::time_point now) {
 		Retire();
 	}
 	ParkUnread(stamp);
+	{
+		auto& scheduler = m_context.GetCommandScheduler();
+		for (auto it = m_lists.begin(); it != m_lists.end();) {
+			auto& list = it->second;
+			list.idle  = list.draw > m_suspend_draw ? 0u : list.idle + 1u;
+			if (list.active || list.idle < IdleListFrames) {
+				++it;
+				continue;
+			}
+			if (list.shape != nullptr && m_table_profiles[list.shape->profile]) {
+				m_table_list_slots -= list.slots.capacity();
+			}
+			for (size_t slot = 0; slot < list.slots.size(); ++slot) Assign(list, slot, 0u);
+			if (list.buffer != nullptr && scheduler.Active()) {
+				scheduler.DeferOperation([buffer = std::move(list.buffer)] {});
+			}
+			it = m_lists.erase(it);
+		}
+	}
 	{
 		std::scoped_lock lock {m_mutex};
 		if (std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {

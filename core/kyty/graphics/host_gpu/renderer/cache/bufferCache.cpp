@@ -286,6 +286,21 @@ void RecordMirrorDownload(const GraphicContext& graphics, const GuestMirror& mir
 void RecordMirrorUpload(const GraphicContext& graphics, const GuestMirror& mirror,
                         const CommandRecorder& native, vk::Buffer source,
                         std::span<const vk::BufferCopy> copies, const vk::MemoryBarrier2* source_barrier = nullptr) {
+	const auto stages       = Buffer::AccessStages(graphics);
+	const auto write_access = Buffer::WriteAccess(graphics);
+	const auto rw_access    = Buffer::ReadWriteAccess(graphics);
+	if (source_barrier == nullptr) {
+		mirror.ForEachStorageCopy(copies, MirrorCopy::Upload,
+		                          [&](vk::Buffer backing, std::span<const vk::BufferCopy> batch) {
+			                          if (!batch.empty()) {
+				                          native.copyBufferWithBarriers(
+				                              source, backing, static_cast<uint32_t>(batch.size()),
+				                              batch.data(), stages, write_access, rw_access, false,
+				                              false);
+			                          }
+		                          });
+		return;
+	}
 	struct Batch {
 		vk::Buffer backing;
 		size_t     first = 0;
@@ -295,9 +310,6 @@ void RecordMirrorUpload(const GraphicContext& graphics, const GuestMirror& mirro
 	std::vector<vk::BufferCopy>           flat_copies;
 	std::vector<vk::BufferMemoryBarrier2> barriers;
 	flat_copies.reserve(copies.size());
-	const auto stages       = Buffer::AccessStages(graphics);
-	const auto write_access = Buffer::WriteAccess(graphics);
-	const auto rw_access    = Buffer::ReadWriteAccess(graphics);
 	mirror.ForEachStorageCopy(copies, MirrorCopy::Upload, [&](vk::Buffer backing, std::span<const vk::BufferCopy> batch) {
 		const vk::BufferMemoryBarrier2 before {
 		    .srcStageMask        = stages,
@@ -3123,6 +3135,40 @@ std::optional<uint64_t> BufferCache::StreamGuestRange(uint64_t vaddr, uint64_t s
 	}
 	m_stream_buffer.Commit();
 	return offset + (vaddr - base);
+}
+
+std::pair<Buffer*, uint64_t> BufferCache::StreamReadRange(uint64_t vaddr, uint64_t size) {
+	if (size == 0 || !GuestRange {vaddr, size}.Valid()) {
+		return {nullptr, 0};
+	}
+	MaterializeWaitLabels(vaddr, size);
+	if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(vaddr, size);
+	}
+	if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+		return {nullptr, 0};
+	}
+	const auto window = m_scheduler.Context().GetRenderExecutor().DrawWindow();
+	auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
+	if (stream.vaddr == vaddr && stream.size == size && stream.window == window &&
+	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration()) {
+		return {&m_stream_buffer, stream.offset};
+	}
+	const auto alignment =
+	    std::max<uint64_t>(m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 16);
+	auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
+	if (mapped == nullptr) {
+		return {nullptr, 0};
+	}
+	StreamGuestData(mapped, vaddr, size);
+	m_stream_buffer.Commit();
+	stream = {.vaddr            = vaddr,
+	          .size             = size,
+	          .window           = window,
+	          .lap              = m_stream_buffer.Lap(),
+	          .write_generation = GpuWriteGeneration(),
+	          .offset           = offset};
+	return {&m_stream_buffer, offset};
 }
 
 std::optional<uint64_t> BufferCache::FindStreamCopy(uint64_t vaddr, uint64_t size) {

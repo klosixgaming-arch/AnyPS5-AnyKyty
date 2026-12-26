@@ -414,6 +414,175 @@ void RunSingleBufferShader(const Gpu& gpu, const char* label, std::span<const ui
 	gpu.device.destroyDescriptorSetLayout(set_layout);
 }
 
+void RunTwoBufferShader(const Gpu& gpu, const char* label, std::span<const uint32_t> code,
+                        const std::vector<uint32_t>& input_words, uint32_t input_records,
+                        std::vector<uint32_t>& output_words, uint32_t output_records,
+                        uint32_t wave_size, const Recompiler::Spirv::Profile* profile = nullptr,
+                        uint32_t format_bits = 0u, uint32_t* branch_count = nullptr,
+                        uint32_t* phi_count = nullptr) {
+	std::array<uint32_t, UserDataDwords> user_data {};
+	auto in_desc = MakeStructuredBufferDesc(input_words.data(), 16u, input_records, 0u);
+	in_desc[3] |= (format_bits & 0x7fu) << 12u;
+	auto out_desc = MakeStructuredBufferDesc(output_words.data(), 16u, output_records, 0u);
+	std::ranges::copy(in_desc, user_data.begin());
+	std::ranges::copy(out_desc, user_data.begin() + 4u);
+
+	ShaderComputeInputInfo compute;
+	compute.threads_num[0]     = 1u;
+	compute.threads_num[1]     = 1u;
+	compute.threads_num[2]     = 1u;
+	compute.wave_size          = wave_size;
+	compute.host_subgroup_size = HostSubgroup;
+	compute.thread_ids_num     = 1u;
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = wave_size;
+	options.user_data_base     = 0u;
+	options.shader_hash        = 0x28220002u;
+	options.user_data          = user_data;
+	options.input_info.compute = &compute;
+	if (profile != nullptr) {
+		options.profile = profile;
+	}
+
+	const auto                 source     = Recompiler::PrepareShaderSource(code, options);
+	auto                       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto                 plan       = IR::ExtractResourcePlan(translated.program);
+	const IR::SrtRuntime       runtime {.user_data = user_data};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Require(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	        std::string(label) + ": failed to materialize resources");
+	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+	RequireValidSpirv(compiled.spirv, label);
+	if (branch_count != nullptr || phi_count != nullptr) {
+		uint32_t branches = 0u;
+		uint32_t phis     = 0u;
+		for (size_t i = 5u; i < compiled.spirv.size();) {
+			const uint32_t word_count = compiled.spirv[i] >> 16u;
+			const uint32_t opcode     = compiled.spirv[i] & 0xffffu;
+			Require(word_count != 0u && i + word_count <= compiled.spirv.size(), "truncated SPIR-V");
+			if (opcode == static_cast<uint32_t>(spv::OpBranchConditional)) ++branches;
+			if (opcode == static_cast<uint32_t>(spv::OpPhi)) ++phis;
+			i += word_count;
+		}
+		if (branch_count != nullptr) *branch_count = branches;
+		if (phi_count != nullptr) *phi_count = phis;
+	}
+
+	const auto  info         = std::move(compiled.program).TakeCompiledInfo();
+	const auto& layout       = info.bindings;
+	const auto  buffer_count = layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)];
+	Require(buffer_count == 2u, std::string(label) + ": expected 2 buffers");
+	std::vector<uint32_t> shader_data(layout.ShaderDataDwords(), 0u);
+	for (size_t i = 0; i < info.info.user_data_registers.size(); i++) {
+		shader_data[i] = user_data[info.info.user_data_registers[i] - info.user_data_base];
+	}
+	std::vector<HostBuffer>               buffers(buffer_count);
+	std::vector<vk::DescriptorBufferInfo> buf_infos(buffer_count);
+	std::vector<bool>                     written(buffer_count, false);
+	for (const auto& resource: info.info.buffers) {
+		const auto index = resource.descriptor_index;
+		Require(index < buffer_count && !buffers[index].buffer,
+		        std::string(label) + ": invalid buffer descriptor index");
+		const auto& src_words     = resource.written ? output_words : input_words;
+		const uint64_t bytes      = src_words.size() * sizeof(uint32_t);
+		buffers[index]            = CreateHostBuffer(gpu, bytes);
+		written[index]            = resource.written;
+		std::memcpy(buffers[index].mapped, src_words.data(), bytes);
+		shader_data[layout.MemorySizeDword() + index] = static_cast<uint32_t>(bytes);
+		buf_infos[index] = vk::DescriptorBufferInfo {buffers[index].buffer, 0u, VK_WHOLE_SIZE};
+	}
+	Require(IR::WriteSnapshotWords(layout, info.info.buffers, snapshot, shader_data),
+	        std::string(label) + ": WriteSnapshotWords failed");
+	HostBuffer extent_buffer;
+	if (layout.dispatch_thread_dword != IR::PushData::NoStart) {
+		auto* words   = shader_data.data() + layout.dispatch_thread_dword;
+		extent_buffer = CreateHostBuffer(gpu, 16u, vk::BufferUsageFlagBits::eStorageBuffer |
+		                                               vk::BufferUsageFlagBits::eShaderDeviceAddress);
+		vk::BufferDeviceAddressInfo address_info;
+		address_info.buffer = extent_buffer.buffer;
+		const uint32_t direct[3] {0u, 0u, 0u};
+		IR::WriteDispatchExtent(words, direct, gpu.device.getBufferAddress(address_info));
+	}
+	IR::PushData push;
+	std::ranges::copy(shader_data, push.dwords.begin() + layout.push_data_start_dword);
+
+	const vk::DescriptorSetLayoutBinding binding {
+	    IR::NativeBinding(ShaderType::Compute, BindingKind::Buffers), vk::DescriptorType::eStorageBuffer,
+	    buffer_count, vk::ShaderStageFlagBits::eCompute, nullptr};
+	vk::DescriptorSetLayoutCreateInfo set_layout_info {.bindingCount = 1, .pBindings = &binding};
+	const auto set_layout = Checked(gpu.device.createDescriptorSetLayout(set_layout_info), "set layout");
+	const vk::PushConstantRange push_range {vk::ShaderStageFlagBits::eCompute, 0u, IR::NativePushConstantSize};
+	vk::PipelineLayoutCreateInfo pipeline_layout_info {
+	    .setLayoutCount = 1, .pSetLayouts = &set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push_range};
+	const auto pipeline_layout = Checked(gpu.device.createPipelineLayout(pipeline_layout_info), "pipeline layout");
+	vk::ShaderModuleCreateInfo module_info {
+	    .codeSize = compiled.spirv.size() * sizeof(uint32_t), .pCode = compiled.spirv.data()};
+	const auto module = Checked(gpu.device.createShaderModule(module_info), "shader module");
+
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup;
+	vk::ComputePipelineCreateInfo                         pipeline_info;
+	pipeline_info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
+	pipeline_info.stage.module = module;
+	pipeline_info.stage.pName  = "main";
+	if (gpu.subgroup_control && gpu.min_subgroup <= HostSubgroup && HostSubgroup <= gpu.max_subgroup) {
+		subgroup.requiredSubgroupSize = HostSubgroup;
+		pipeline_info.stage.pNext     = &subgroup;
+	}
+	pipeline_info.layout = pipeline_layout;
+	vk::Pipeline pipeline;
+	Checked(gpu.device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr, &pipeline), "compute pipeline");
+
+	const vk::DescriptorPoolSize pool_size {vk::DescriptorType::eStorageBuffer, buffer_count};
+	vk::DescriptorPoolCreateInfo pool_info {.maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pool_size};
+	const auto pool = Checked(gpu.device.createDescriptorPool(pool_info), "descriptor pool");
+	vk::DescriptorSetAllocateInfo set_info {.descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &set_layout};
+	vk::DescriptorSet set;
+	Checked(gpu.device.allocateDescriptorSets(&set_info, &set), "descriptor set");
+	vk::WriteDescriptorSet write {.dstSet          = set,
+	                              .dstBinding      = binding.binding,
+	                              .descriptorCount = buffer_count,
+	                              .descriptorType  = vk::DescriptorType::eStorageBuffer,
+	                              .pBufferInfo     = buf_infos.data()};
+	gpu.device.updateDescriptorSets(1, &write, 0, nullptr);
+
+	vk::CommandPoolCreateInfo command_pool_info {.queueFamilyIndex = gpu.family};
+	const auto command_pool = Checked(gpu.device.createCommandPool(command_pool_info), "command pool");
+	vk::CommandBufferAllocateInfo command_info {
+	    .commandPool = command_pool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1};
+	vk::CommandBuffer command;
+	Checked(gpu.device.allocateCommandBuffers(&command_info, &command), "command buffer");
+	vk::CommandBufferBeginInfo begin {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+	Checked(command.begin(begin), "command begin");
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+	command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout, 0, 1, &set, 0, nullptr);
+	command.pushConstants(pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+	command.dispatch(1u, 1u, 1u);
+	vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+	                           .dstAccessMask = vk::AccessFlagBits::eHostRead};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0,
+	                        nullptr, 0, nullptr);
+	Checked(command.end(), "command end");
+	vk::SubmitInfo submit {.commandBufferCount = 1, .pCommandBuffers = &command};
+	Checked(gpu.queue.submit(1, &submit, nullptr), "queue submit");
+	Checked(gpu.queue.waitIdle(), "queue waitIdle");
+
+	for (uint32_t index = 0; index < buffer_count; index++) {
+		if (written[index]) {
+			std::memcpy(output_words.data(), buffers[index].mapped, output_words.size() * sizeof(uint32_t));
+		}
+		DestroyHostBuffer(gpu, buffers[index]);
+	}
+	if (extent_buffer.buffer) DestroyHostBuffer(gpu, extent_buffer);
+	gpu.device.destroyCommandPool(command_pool);
+	gpu.device.destroyDescriptorPool(pool);
+	gpu.device.destroyPipeline(pipeline);
+	gpu.device.destroyShaderModule(module);
+	gpu.device.destroyPipelineLayout(pipeline_layout);
+	gpu.device.destroyDescriptorSetLayout(set_layout);
+}
+
 struct IrFixture {
 	IR::Program      program;
 	Decoder::Program decoded;
@@ -838,16 +1007,16 @@ void TestSelectGuardedLoadsGpuExecution(const Gpu& gpu) {
 	AppendMubuf(load_code, 0x03u, 12u, 0u, 0u, 0u, true);
 	AppendMubuf(load_code, 0x03u, 16u, 2u, 0u, 0u, true);
 	AppendWait(load_code);
-	AppendMubuf(load_code, 0x1cu, 4u, 1u, 0u, 0u, true);
-	AppendMubuf(load_code, 0x1cu, 5u, 1u, 0u, 4u, true);
-	AppendMubuf(load_code, 0x1cu, 6u, 1u, 0u, 8u, true);
-	AppendMubuf(load_code, 0x1cu, 7u, 1u, 0u, 12u, true);
-	AppendMubuf(load_code, 0x1cu, 8u, 20u, 0u, 0u, true);
-	AppendMubuf(load_code, 0x1cu, 9u, 20u, 0u, 4u, true);
-	AppendMubuf(load_code, 0x1cu, 12u, 20u, 0u, 8u, true);
-	AppendMubuf(load_code, 0x1cu, 15u, 20u, 0u, 12u, true);
-	AppendMubuf(load_code, 0x1cu, 16u, 21u, 0u, 0u, true);
-	AppendMubuf(load_code, 0x1cu, 19u, 21u, 0u, 4u, true);
+	AppendMubuf(load_code, 0x1cu, 4u, 1u, 4u, 0u, true);
+	AppendMubuf(load_code, 0x1cu, 5u, 1u, 4u, 4u, true);
+	AppendMubuf(load_code, 0x1cu, 6u, 1u, 4u, 8u, true);
+	AppendMubuf(load_code, 0x1cu, 7u, 1u, 4u, 12u, true);
+	AppendMubuf(load_code, 0x1cu, 8u, 20u, 4u, 0u, true);
+	AppendMubuf(load_code, 0x1cu, 9u, 20u, 4u, 4u, true);
+	AppendMubuf(load_code, 0x1cu, 12u, 20u, 4u, 8u, true);
+	AppendMubuf(load_code, 0x1cu, 15u, 20u, 4u, 12u, true);
+	AppendMubuf(load_code, 0x1cu, 16u, 21u, 4u, 0u, true);
+	AppendMubuf(load_code, 0x1cu, 19u, 21u, 4u, 4u, true);
 	AppendWait(load_code);
 	AppendEnd(load_code);
 
@@ -864,10 +1033,10 @@ void TestSelectGuardedLoadsGpuExecution(const Gpu& gpu) {
 	uint32_t              branch_phi   = 0u;
 	uint32_t              select_br    = 0u;
 	uint32_t              select_phi   = 0u;
-	RunSingleBufferShader(gpu, "select_guarded_loads_branch", load_code, branch_words, 4u, 0u, 32u,
-	                      &branch_profile, Format32x4Float, &branch_br, &branch_phi);
-	RunSingleBufferShader(gpu, "select_guarded_loads_select", load_code, select_words, 4u, 0u, 32u,
-	                      &select_profile, Format32x4Float, &select_br, &select_phi);
+	RunTwoBufferShader(gpu, "select_guarded_loads_branch", load_code, seed, 4u, branch_words, 4u, 32u,
+	                   &branch_profile, Format32x4Float, &branch_br, &branch_phi);
+	RunTwoBufferShader(gpu, "select_guarded_loads_select", load_code, seed, 4u, select_words, 4u, 32u,
+	                   &select_profile, Format32x4Float, &select_br, &select_phi);
 	Check(select_br < branch_br && select_phi < branch_phi,
 	      "select_guarded_loads did not reduce conditional branches and phis (" +
 	          std::to_string(branch_br) + "/" + std::to_string(branch_phi) + " -> " +
@@ -880,6 +1049,23 @@ void TestSelectGuardedLoadsGpuExecution(const Gpu& gpu) {
 	Check(select_words[10] == seed[0] && select_words[11] == seed[3] && select_words[12] == 0u &&
 	          select_words[13] == 0u,
 	      "formatted xyzw in-bounds/OOB fallback mismatch");
+
+	std::vector<uint32_t> rw_code;
+	AppendVMovU32(rw_code, 0u, 0u);
+	AppendMubuf(rw_code, 0x0cu, 4u, 0u, 0u, 0u, true);
+	AppendWait(rw_code);
+	AppendMubuf(rw_code, 0x1cu, 4u, 0u, 0u, 4u, true);
+	AppendWait(rw_code);
+	AppendEnd(rw_code);
+	std::vector<uint32_t> rw_branch = seed;
+	std::vector<uint32_t> rw_select = seed;
+	uint32_t              rw_cb = 0u, rw_cp = 0u, rw_sb = 0u, rw_sp = 0u;
+	RunSingleBufferShader(gpu, "select_guarded_rw_branch", rw_code, rw_branch, 2u, 0u, 32u,
+	                      &branch_profile, 0u, &rw_cb, &rw_cp);
+	RunSingleBufferShader(gpu, "select_guarded_rw_select", rw_code, rw_select, 2u, 0u, 32u,
+	                      &select_profile, 0u, &rw_sb, &rw_sp);
+	Check(rw_sb == rw_cb && rw_sp == rw_cp && rw_branch == rw_select,
+	      "writable buffer load must keep branch guard");
 
 	std::vector<uint32_t> coherent_code;
 	AppendVMovU32(coherent_code, 0u, 0u);

@@ -177,6 +177,7 @@ public:
 	void               FlushLazyReadback(uint64_t address, uint64_t size, bool mark_consumer = true);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
+	[[nodiscard]] bool CopyImageFromBuffer(uint64_t destination, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size);
@@ -660,6 +661,7 @@ private:
 	void DropPendingMetaClearsAround(uint64_t address, uint64_t size);
 	[[nodiscard]] bool        OverlapsSurfaceMetaLocked(uint64_t address, uint64_t size) const KYTY_REQUIRES(m_lock);
 	[[nodiscard]] bool        MaybePendingMeta(uint64_t address, uint64_t end) const;
+	[[nodiscard]] bool        HasPendingMetaClear(uint64_t address, uint64_t size);
 	static void               AddPendingMetaGranules(std::array<uint64_t, 64>& words, uint64_t address, uint64_t size);
 	void                      TouchImage(Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS;
 	void                      TrackImage(ImageId id);

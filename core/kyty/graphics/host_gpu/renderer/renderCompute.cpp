@@ -255,6 +255,7 @@ bool RenderExecutor::ConsumeReplicate(const ShaderBufferResource& destination, c
 	    m_context.GetTextureCache().IsRegionRegistered(destination.Base48(), count * 4u))
 		return false;
 	auto& buffers = m_context.GetBufferCache();
+	FlushDeferredDispatchBarrier();
 	if (buffers.ReplicateBuffer(destination.Base48(), count, source.Base48(), pattern)) {
 		m_replicated = {destination.Base48(), source.Base48(), count, pattern};
 		return true;
@@ -337,8 +338,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			}
 			const auto format       = destination.Format();
 			const bool valid_format = [&] {
-				if (fill.words == 1) {
-					if (destination.DstSelX() != 4 || source.DstSelX() != 4) return false;
+				if (destination.DstSelX() == 4 && source.DstSelX() == 4) {
 					if (destination.Stride() == 4 &&
 					    (format == Prospero::BufferFormat::k32UInt ||
 					     format == Prospero::BufferFormat::k32SInt ||
@@ -360,25 +360,32 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 						element_size = 1;
 						return true;
 					}
-					return false;
 				}
-				if (destination.Stride() != element_size) return false;
-				if (fill.words == 2) {
-					return destination.DstSelXY() == 0x2cu && source.DstSelXY() == 0x2cu &&
-					       (format == Prospero::BufferFormat::k32_32UInt ||
-					        format == Prospero::BufferFormat::k32_32SInt ||
-					        format == Prospero::BufferFormat::k32_32Float);
+				if (fill.words >= 2 && destination.Stride() == 8 &&
+				    destination.DstSelXY() == 0x2cu && source.DstSelXY() == 0x2cu &&
+				    (format == Prospero::BufferFormat::k32_32UInt ||
+				     format == Prospero::BufferFormat::k32_32SInt ||
+				     format == Prospero::BufferFormat::k32_32Float)) {
+					element_size = 8;
+					return true;
 				}
-				if (fill.words == 3) {
-					return destination.DstSelXYZ() == 0x1acu && source.DstSelXYZ() == 0x1acu &&
-					       (format == Prospero::BufferFormat::k32_32_32UInt ||
-					        format == Prospero::BufferFormat::k32_32_32SInt ||
-					        format == Prospero::BufferFormat::k32_32_32Float);
+				if (fill.words >= 3 && destination.Stride() == 12 &&
+				    destination.DstSelXYZ() == 0x1acu && source.DstSelXYZ() == 0x1acu &&
+				    (format == Prospero::BufferFormat::k32_32_32UInt ||
+				     format == Prospero::BufferFormat::k32_32_32SInt ||
+				     format == Prospero::BufferFormat::k32_32_32Float)) {
+					element_size = 12;
+					return true;
 				}
-				return destination.DstSelXYZW() == 0xfacu && source.DstSelXYZW() == 0xfacu &&
-				       (format == Prospero::BufferFormat::k32_32_32_32UInt ||
-				        format == Prospero::BufferFormat::k32_32_32_32SInt ||
-				        format == Prospero::BufferFormat::k32_32_32_32Float);
+				if (fill.words == 4 && destination.Stride() == 16 &&
+				    destination.DstSelXYZW() == 0xfacu && source.DstSelXYZW() == 0xfacu &&
+				    (format == Prospero::BufferFormat::k32_32_32_32UInt ||
+				     format == Prospero::BufferFormat::k32_32_32_32SInt ||
+				     format == Prospero::BufferFormat::k32_32_32_32Float)) {
+					element_size = 16;
+					return true;
+				}
+				return false;
 			}();
 			if (!valid_format) {
 				return false;
@@ -398,14 +405,17 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			return false;
 		}
 		if (!m_context.IsMapped(destination.Base48(), bytes) ||
-		    !m_context.IsMapped(source.Base48(), bytes) ||
-		    cache.IsRegionRegistered(destination.Base48(), bytes)) {
+		    !m_context.IsMapped(source.Base48(), bytes)) {
 			return false;
 		}
 		if (!FillSourcesDisjoint(resources.buffers, {destination.Base48(), bytes}, fill.resource)) {
 			return false;
 		}
 		m_context.GetOcclusionQueries().WaitForCounters(source.Base48(), bytes);
+		FlushDeferredDispatchBarrier();
+		if (cache.IsRegionRegistered(destination.Base48(), bytes)) {
+			return cache.CopyImageFromBuffer(destination.Base48(), source.Base48(), bytes);
+		}
 		m_context.GetBufferCache().CopyBuffer(destination.Base48(), source.Base48(), bytes, false,
 		                                      false);
 		return true;
@@ -546,10 +556,12 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		if (full_mip) {
 			if (!(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) return false;
+			FlushDeferredDispatchBarrier();
 			const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
 			                                       view.base_layer, 1};
 			cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
 		} else {
+			FlushDeferredDispatchBarrier();
 			const vk::Rect2D rect {{static_cast<int32_t>(off_x), static_cast<int32_t>(off_y)},
 			                       {clear_w, clear_h}};
 			if (!cache.ClearImageRect(command, binding.image_id, image.backing.format,
@@ -595,6 +607,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		    view.layer_count > image.backing.layers - view.base_layer ||
 		    std::max(1u, image.info.extent.width >> view.base_level) != extents[0] ||
 		    std::max(1u, image.info.extent.height >> view.base_level) != extents[1]) return false;
+		FlushDeferredDispatchBarrier();
 		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eStencil, view.base_level,
 		                                       1, view.base_layer, view.layer_count};
 		vk::ClearValue clear {};
@@ -609,6 +622,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	                              size)) {
 		return false;
 	}
+	FlushDeferredDispatchBarrier();
 	const bool image_clear =
 	    cache.ClearImageFromBuffer(command, descriptor.Base48(), size, packed_clear);
 	if (!image_clear) {

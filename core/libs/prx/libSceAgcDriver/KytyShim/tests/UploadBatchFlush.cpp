@@ -254,6 +254,145 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		}
 	}
 
+	{
+		constexpr uint64_t SlotBytes = 256;
+		Buffer             gpu_buf(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
+		                           vk::BufferUsageFlagBits::eTransferSrc |
+		                               vk::BufferUsageFlagBits::eTransferDst,
+		                           SlotBytes * 8);
+		Buffer             upload_buf(graphics, scheduler, MemoryUsage::Upload, 0,
+		                              vk::BufferUsageFlagBits::eTransferSrc, SlotBytes * 4);
+		std::array<uint32_t, 4 * (SlotBytes / sizeof(uint32_t))> init {};
+		for (size_t s = 0; s < 4; ++s) {
+			for (size_t w = 0; w < SlotBytes / sizeof(uint32_t); ++w) {
+				init[s * (SlotBytes / sizeof(uint32_t)) + w] =
+				    0xA0000000u | (static_cast<uint32_t>(s + 1) << 16u) | static_cast<uint32_t>(w);
+			}
+		}
+		std::memcpy(upload_buf.Mapped().data(), init.data(), sizeof(init));
+		upload_buf.Flush(0, sizeof(init));
+
+		auto& cmd = scheduler.Current();
+		gpu_buf.CopyFrom(cmd, upload_buf, 0, 0, SlotBytes);
+		gpu_buf.CopyFrom(cmd, upload_buf, SlotBytes, SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, upload_buf, 2 * SlotBytes, 2 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, upload_buf, 3 * SlotBytes, 3 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, 0, 4 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, 0, 5 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, 4 * SlotBytes, 6 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, SlotBytes, 0, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, 2 * SlotBytes, 5 * SlotBytes, SlotBytes);
+		download.CopyFrom(cmd, gpu_buf, 0, 0, SlotBytes * 7);
+		scheduler.Finish();
+		download.Invalidate(0, SlotBytes * 7);
+
+		const auto* got = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+		const std::array<uint32_t, 7> expect_slot {2u, 2u, 3u, 4u, 1u, 3u, 1u};
+		for (size_t s = 0; s < expect_slot.size(); ++s) {
+			for (size_t w = 0; w < SlotBytes / sizeof(uint32_t); ++w) {
+				const uint32_t expected =
+				    0xA0000000u | (expect_slot[s] << 16u) | static_cast<uint32_t>(w);
+				if (got[s * (SlotBytes / sizeof(uint32_t)) + w] != expected) {
+					return "coalesced GPU buffer copies violated RAW/WAR/WAW/RAR ordering";
+				}
+			}
+		}
+	}
+
+	{
+		constexpr uint64_t StreamBytes = 6336;
+		std::array<uint32_t, StreamBytes / sizeof(uint32_t)> expected_v1 {};
+		std::array<uint32_t, StreamBytes / sizeof(uint32_t)> expected_v2 {};
+		for (size_t i = 0; i < expected_v1.size(); ++i) {
+			expected_v1[i] = 0x51000000u ^ static_cast<uint32_t>(i * 0x9e3779b1u);
+			expected_v2[i] = 0x62000000u ^ static_cast<uint32_t>(i * 0x85ebca6bu);
+		}
+		Libs::LibKernel::Memory::WriteBacking(base, expected_v1.data(), StreamBytes);
+		buffers.InvalidateMemory(base, StreamBytes);
+
+		const uint64_t epoch0 = renderer.PassSyncEpoch();
+		renderer.NoteOperation(100, false, false);
+		const uint64_t epoch1 = renderer.PassSyncEpoch();
+		if (epoch1 != epoch0 + 1) {
+			return "PassSyncEpoch did not advance on new submit_id";
+		}
+		renderer.NoteOperation(100, false, false);
+		if (renderer.PassSyncEpoch() != epoch1) {
+			return "PassSyncEpoch advanced without submit or CPU wait";
+		}
+		renderer.NoteOperation(100, true, false);
+		if (renderer.PassSyncEpoch() != epoch1) {
+			return "PassSyncEpoch advanced on same-queue GPU wait without CPU wait";
+		}
+		renderer.NoteOperation(100, true, true);
+		const uint64_t epoch2 = renderer.PassSyncEpoch();
+		if (epoch2 != epoch1 + 1) {
+			return "PassSyncEpoch did not advance on after_cpu_wait";
+		}
+		renderer.NoteOperation(101, false, false);
+		if (renderer.PassSyncEpoch() != epoch2 + 1) {
+			return "PassSyncEpoch did not advance on submit change";
+		}
+		const uint64_t epoch3 = renderer.PassSyncEpoch();
+
+		auto&       cmd = scheduler.Current();
+		RenderState empty_pass {};
+		empty_pass.width      = 1;
+		empty_pass.height     = 1;
+		empty_pass.num_layers = 1;
+		cmd.BeginRendering(empty_pass);
+		if (!cmd.IsRendering() || renderer.PassSyncEpoch() != epoch3) {
+			return "BeginRendering changed PassSyncEpoch unexpectedly";
+		}
+
+		const auto s1 = buffers.StreamReadRange(base, StreamBytes);
+		if (s1.first == nullptr || buffers.InMirror(s1.first)) {
+			return "StreamReadRange failed to stream CPU-modified index-sized range";
+		}
+		if (!cmd.IsRendering() || renderer.PassSyncEpoch() != epoch3) {
+			return "StreamReadRange broke an active render pass";
+		}
+		const auto s2 = buffers.StreamReadRange(base, StreamBytes);
+		if (s2 != s1) {
+			return "StreamReadRange did not reuse memoized stream copy within the same DrawWindow";
+		}
+		cmd.EndRendering();
+		if (cmd.IsRendering() || renderer.PassSyncEpoch() != epoch3 + 1) {
+			return "EndRendering did not advance PassSyncEpoch";
+		}
+		cmd.EndRendering();
+		if (renderer.PassSyncEpoch() != epoch3 + 1) {
+			return "redundant EndRendering advanced PassSyncEpoch";
+		}
+
+		download.CopyFrom(scheduler.Current(), *s1.first, s1.second, 0, StreamBytes);
+		scheduler.Finish();
+		download.Invalidate(0, StreamBytes);
+		const auto* got_v1 = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+		for (size_t i = 0; i < expected_v1.size(); ++i) {
+			if (got_v1[i] != expected_v1[i]) {
+				return "StreamReadRange copied unexpected initial bytes";
+			}
+		}
+
+		Libs::LibKernel::Memory::WriteBacking(base, expected_v2.data(), StreamBytes);
+		buffers.InvalidateMemory(base, StreamBytes);
+		renderer.GetRenderExecutor().AdvanceDrawWindow();
+		const auto s3 = buffers.StreamReadRange(base, StreamBytes);
+		if (s3.first == nullptr || buffers.InMirror(s3.first)) {
+			return "StreamReadRange failed after DrawWindow advance";
+		}
+		download.CopyFrom(scheduler.Current(), *s3.first, s3.second, 0, StreamBytes);
+		scheduler.Finish();
+		download.Invalidate(0, StreamBytes);
+		const auto* got_v2 = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+		for (size_t i = 0; i < expected_v2.size(); ++i) {
+			if (got_v2[i] != expected_v2[i]) {
+				return "StreamReadRange returned stale bytes after DrawWindow advance";
+			}
+		}
+	}
+
 	return nullptr;
 }
 
