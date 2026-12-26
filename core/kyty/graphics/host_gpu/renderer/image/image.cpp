@@ -520,10 +520,12 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	++uploads;
 	m_scheduler.EndRendering();
+	const auto buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto buf_write_access = Buffer::WriteAccess(m_graphics);
 	vk::BufferMemoryBarrier2 buffer_barrier {};
-	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
-	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+	buffer_barrier.srcStageMask        = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	buffer_barrier.srcAccessMask       = buf_write_access | vk::AccessFlagBits2::eHostWrite;
+	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eCopy;
 	buffer_barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
 	buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -550,11 +552,11 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	command.pipelineBarrier2(dependency);
 	command.copyBufferToImage(buffer, backing.image, TransferDstLayout(),
 	                          static_cast<uint32_t>(copies.size()), copies.data());
-	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
-	buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.dstAccessMask =
-	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
+	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
+	buffer_barrier.dstStageMask  = buf_stages;
+	buffer_barrier.dstAccessMask = vk::AccessFlagBits2::eNone;
+	dependency.dependencyFlags         = {};
 	dependency.imageMemoryBarrierCount = 0;
 	dependency.pImageMemoryBarriers    = nullptr;
 	command.pipelineBarrier2(dependency);
@@ -564,10 +566,12 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
                      uint64_t offset, uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	m_scheduler.EndRendering();
+	const auto buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto buf_write_access = Buffer::WriteAccess(m_graphics);
+	const auto buf_rw_access    = Buffer::ReadWriteAccess(m_graphics);
 	vk::BufferMemoryBarrier2 buffer_barrier {};
-	buffer_barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.srcAccessMask =
-	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	buffer_barrier.srcStageMask        = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	buffer_barrier.srcAccessMask       = buf_write_access | vk::AccessFlagBits2::eHostWrite;
 	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eCopy;
 	buffer_barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferWrite;
 	buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -597,9 +601,9 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
 	                          static_cast<uint32_t>(copies.size()), copies.data());
 	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
 	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-	buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.dstAccessMask =
-	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	buffer_barrier.dstStageMask  = buf_stages;
+	buffer_barrier.dstAccessMask = buf_rw_access;
+	dependency.dependencyFlags         = {};
 	dependency.imageMemoryBarrierCount = 0;
 	dependency.pImageMemoryBarriers    = nullptr;
 	command.pipelineBarrier2(dependency);
