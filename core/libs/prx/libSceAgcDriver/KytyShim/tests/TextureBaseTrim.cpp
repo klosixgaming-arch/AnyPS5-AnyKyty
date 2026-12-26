@@ -948,6 +948,126 @@ void LockFreeInvalidationAndMetaChecks(Fixture& fixture) {
 	      "FindImageFromRange finds exact image and skips unregistered pages");
 }
 
+void PerMipBufferModifiedDiscardAndPartialRefresh(Fixture& fixture) {
+	const auto at = fixture.Region();
+	auto&      textures  = fixture.renderer.GetTextureCache();
+	auto&      buffers   = fixture.renderer.GetBufferCache();
+	auto&      scheduler = fixture.renderer.GetCommandScheduler();
+
+	TextureCache::ImageDesc base_desc {};
+	base_desc.info.data.address     = at;
+	base_desc.info.type             = Prospero::ImageType::kColor2D;
+	base_desc.info.tile_mode        = Prospero::TileMode::kLinear;
+	base_desc.info.guest_format     = Prospero::BufferFormat::k8_8_8_8UNorm;
+	base_desc.info.pixel_format     = vk::Format::eR8G8B8A8Unorm;
+	base_desc.info.extent           = vk::Extent3D {64u, 64u, 1u};
+	base_desc.info.pitch            = 64u;
+	base_desc.info.resources.levels = 4u;
+	base_desc.info.resources.layers = 1u;
+	base_desc.info.UpdateSize();
+	base_desc.type                  = TextureCache::BindingType::Texture;
+	base_desc.view_info.format      = base_desc.info.pixel_format;
+	base_desc.view_info.usage       = vk::ImageUsageFlagBits::eSampled;
+	base_desc.view_info.base_level  = 0u;
+	base_desc.view_info.level_count = 4u;
+
+	const std::vector<uint32_t> init_words(static_cast<size_t>(base_desc.info.data.size / 4u), 0x11223344u);
+	Libs::LibKernel::Memory::WriteBacking(at, init_words.data(), base_desc.info.data.size);
+	(void)fixture.renderer.InvalidateMemory(at, base_desc.info.data.size);
+
+	const auto id = textures.FindImage(base_desc);
+	Check(static_cast<bool>(id), "per-mip discard 4-mip image created");
+	if (!id) return;
+	(void)textures.FindTexture(id, base_desc, false);
+	auto& image = textures.GetImage(id);
+
+	IR::ProvenImageOverwrite overwrite {};
+	overwrite.dmask = 0xfu;
+	IR::ComputeOverwriteDispatch dispatch {};
+	dispatch.threads = {8u, 8u, 1u};
+	TextureCache::ImageDesc storage_desc = base_desc;
+	storage_desc.type                    = TextureCache::BindingType::Storage;
+	storage_desc.view_info.usage         = vk::ImageUsageFlagBits::eStorage;
+	storage_desc.view_info.level_count   = 1u;
+	for (uint32_t mip = 0; mip < 4u; ++mip) {
+		storage_desc.view_info.base_level = mip;
+		const uint32_t mip_w              = 64u >> mip;
+		dispatch.groups                   = {(mip_w + 7u) / 8u, (mip_w + 7u) / 8u, 1u};
+		Check(RenderExecutor::CanDiscardStorageImage(image, storage_desc, overwrite, dispatch),
+		      "CanDiscardStorageImage accepts full-coverage single mip " + std::to_string(mip));
+		if (mip_w > 8u) {
+			auto under = dispatch;
+			under.groups[0] -= 1u;
+			Check(!RenderExecutor::CanDiscardStorageImage(image, storage_desc, overwrite, under),
+			      "CanDiscardStorageImage rejects under-covered mip " + std::to_string(mip));
+		}
+	}
+	TextureCache::ImageDesc multi_storage = storage_desc;
+	multi_storage.view_info.base_level    = 0u;
+	multi_storage.view_info.level_count   = 2u;
+	dispatch.groups                       = {8u, 8u, 1u};
+	Check(!RenderExecutor::CanDiscardStorageImage(image, multi_storage, overwrite, dispatch),
+	      "CanDiscardStorageImage rejects multi-level storage views");
+
+	textures.InvalidateMemoryFromGPU(at, image.info.data.size);
+	Check(image.IsBufferModified() && image.BufferModifiedMips() == 0xfu && !image.IsPartialBufferModified(),
+	      "InvalidateMemoryFromGPU marks all 4 mips buffer-modified");
+	const auto uploads_before = image.uploads;
+	for (uint32_t mip = 0; mip < 4u; ++mip) {
+		storage_desc.view_info.base_level = mip;
+		(void)textures.FindTexture(id, storage_desc, true);
+		Check(image.uploads == uploads_before,
+		      "per-mip storage discard skips upload on mip " + std::to_string(mip));
+		Check(!image.IsMipRangeBufferModified(mip, 1u),
+		      "per-mip storage discard clears dirty bit on mip " + std::to_string(mip));
+		Check(image.IsPartialBufferModified() == (mip < 3u),
+		      "partial buffer-modified state matches remaining dirty mips on mip " + std::to_string(mip));
+		TextureCache::ImageDesc read_mip = base_desc;
+		read_mip.view_info.base_level    = mip;
+		read_mip.view_info.level_count   = 1u;
+		(void)textures.FindTexture(id, read_mip, false);
+		Check(image.uploads == uploads_before,
+		      "single-mip sampled read of clean mip skips upload on mip " + std::to_string(mip));
+	}
+	Check(!image.IsBufferModified() && image.BufferModifiedMips() == 0u,
+	      "discarding all 4 mips clears BufferModified completely");
+	(void)textures.FindTexture(id, base_desc, false);
+	Check(image.uploads == uploads_before, "full-chain sampled read after 4-mip pyramid discard does zero uploads");
+
+	const std::vector<uint32_t> fill_words(static_cast<size_t>(image.info.data.size / 4u), 0x55667788u);
+	Libs::LibKernel::Memory::WriteBacking(at, fill_words.data(), image.info.data.size);
+	buffers.InvalidateMemory(at, image.info.data.size);
+	textures.InvalidateMemoryFromGPU(at, image.info.data.size);
+	Check(image.IsBufferModified() && image.BufferModifiedMips() == 0xfu,
+	      "InvalidateMemoryFromGPU marks all 4 mips buffer-modified before partial refresh test");
+	storage_desc.view_info.base_level = 0u;
+	(void)textures.FindTexture(id, storage_desc, true);
+	Check(image.IsPartialBufferModified() && image.BufferModifiedMips() == 0xeu,
+	      "discarding mip 0 leaves mips 1..3 dirty");
+
+	const vk::ImageSubresourceRange mip0_range {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+	const vk::ClearColorValue       mip0_color {std::array<float, 4> {
+        static_cast<float>(0xdd) / 255.0f, static_cast<float>(0xcc) / 255.0f,
+        static_cast<float>(0xbb) / 255.0f, static_cast<float>(0xaa) / 255.0f}};
+	auto& command = scheduler.Current();
+	command.EndRendering();
+	image.Transit(image.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+	              ImageSubresourceRange {0u, 1u, 0u, 1u}, command.Handle());
+	command.Handle().clearColorImage(image.backing.image, image.TransferDstLayout(), &mip0_color, 1u, &mip0_range);
+
+	(void)textures.FindTexture(id, base_desc, false);
+	Check(!image.IsBufferModified() && image.BufferModifiedMips() == 0u,
+	      "full-chain read flushes remaining dirty mips 1..3 and clears BufferModified");
+	const auto mip0_bytes = fixture.Read(id, 0u);
+	const auto mip1_bytes = fixture.Read(id, 1u);
+	uint32_t   mip0_word  = 0;
+	uint32_t   mip1_word  = 0;
+	std::memcpy(&mip0_word, mip0_bytes.data(), sizeof(mip0_word));
+	std::memcpy(&mip1_word, mip1_bytes.data(), sizeof(mip1_word));
+	Check(mip0_word == 0xaabbccddu, "partial refresh preserves GPU-written mip 0 texels");
+	Check(mip1_word == 0x55667788u, "partial refresh uploads buffer-modified mip 1 texels");
+}
+
 int Replay() {
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -982,6 +1102,7 @@ int Replay() {
 		BatchesUpdateImagesAndDefersHostBarriers(*fixture);
 		AllowsEqualAddressIncompatibleMipOverlap(*fixture);
 		LockFreeInvalidationAndMetaChecks(*fixture);
+		PerMipBufferModifiedDiscardAndPartialRefresh(*fixture);
 		if (enabled) {
 			ReusesCoarserCut(*fixture);
 			CutsAtTheNearestMatchingLevel(*fixture);

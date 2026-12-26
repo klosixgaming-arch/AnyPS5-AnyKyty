@@ -212,15 +212,46 @@ public:
 		return overwritten;
 	}
 
+	[[nodiscard]] uint32_t AllBufferModifiedMips() const noexcept {
+		const uint32_t levels = info.resources.levels;
+		if (levels == 0u || levels >= 32u) return UINT32_MAX;
+		return (1u << levels) - 1u;
+	}
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
+	[[nodiscard]] uint32_t BufferModifiedMips() const noexcept {
+		return m_buffer_modified ? m_buffer_modified_mips : 0u;
+	}
+	[[nodiscard]] bool IsPartialBufferModified() const noexcept {
+		return m_buffer_modified && m_buffer_modified_mips != AllBufferModifiedMips();
+	}
+	[[nodiscard]] bool IsMipRangeBufferModified(uint32_t base_level, uint32_t level_count) const noexcept {
+		if (!m_buffer_modified) return false;
+		if (level_count == 0u || base_level >= 32u) return true;
+		const uint32_t mask = base_level + level_count >= 32u
+		                          ? (~0u << base_level)
+		                          : (((1u << level_count) - 1u) << base_level);
+		return (m_buffer_modified_mips & mask) != 0u;
+	}
 	void               MarkBufferModified() noexcept {
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
-		m_buffer_modified = true;
+		m_buffer_modified      = true;
+		m_buffer_modified_mips = AllBufferModifiedMips();
 		HeapChanged();
+	}
+	void ClearBufferModifiedMip(uint32_t level) noexcept {
+		if (!m_buffer_modified || level >= 32u) return;
+		const uint32_t next = m_buffer_modified_mips & ~(1u << level);
+		if (next == m_buffer_modified_mips) return;
+		m_buffer_modified_mips = next;
+		if (m_buffer_modified_mips == 0u) {
+			m_buffer_modified = false;
+		}
+		StateChanged();
 	}
 	void ClearBufferModified() noexcept {
 		if (m_buffer_modified) {
-			m_buffer_modified = false;
+			m_buffer_modified      = false;
+			m_buffer_modified_mips = 0u;
 			StateChanged();
 		}
 	}
@@ -461,6 +492,7 @@ private:
 	bool              m_gpu_overwritten_by_cpu = false;
 	bool              m_dcc_clear_only         = false;
 	bool              m_buffer_modified        = false;
+	uint32_t          m_buffer_modified_mips   = 0;
 
 	inline static std::atomic<uint64_t> s_next_serial {0};
 	inline static std::atomic<uint64_t> s_cpu_dirty_epoch {1};
