@@ -608,10 +608,12 @@ inline bool IsUnaryCsePureOp(spv::Op opcode) {
 	}
 }
 
+uint32_t ConstantBool(EmitterState& state, bool value);
+
 inline uint32_t Unary(EmitterState& state, spv::Op opcode, uint32_t type, uint32_t value) {
 	if (opcode == spv::OpLogicalNot && state.bool_type != 0u && type == state.bool_type) {
-		if (state.bool_true_id != 0u && value == state.bool_true_id) return state.bool_false_id;
-		if (state.bool_false_id != 0u && value == state.bool_false_id) return state.bool_true_id;
+		if (state.bool_true_id != 0u && value == state.bool_true_id) return ConstantBool(state, false);
+		if (state.bool_false_id != 0u && value == state.bool_false_id) return ConstantBool(state, true);
 	}
 	const bool can_cse = !state.builder.InPrologue() && IsUnaryCsePureOp(opcode);
 	size_t     slot    = 0;
