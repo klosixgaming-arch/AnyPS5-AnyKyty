@@ -657,6 +657,96 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 		for (uint32_t i = 0; i < ImgW * ImgH; ++i) {
 			Require(img_obs[i] == 0xffff0000u, "uncompressed metadata image copy mismatched texel");
 		}
+
+		const auto make_alias_desc = [](uint64_t addr, uint32_t width, uint32_t height) {
+			ImageInfo info {};
+			info.data.address    = addr;
+			info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+			info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+			info.extent          = vk::Extent3D {width, height, 1u};
+			info.pitch           = width;
+			info.bytes_per_block = 4u;
+			info.UpdateSize();
+			ImageViewInfo view {};
+			view.format = info.pixel_format;
+			view.type   = vk::ImageViewType::e2D;
+			view.usage  = vk::ImageUsageFlagBits::eColorAttachment;
+			return TextureCache::ImageDesc {info, view, TextureCache::BindingType::RenderTarget};
+		};
+		auto       stale_exact_desc = make_alias_desc(img_dst, ImgW * 2u, ImgH / 2u);
+		const auto stale_exact_id   = textures.FindImage(stale_exact_desc, true);
+		Require(static_cast<bool>(stale_exact_id) && stale_exact_id != dst_id &&
+		            textures.GetImage(dst_id).registered,
+		        "could not register exact-size stale alias alongside destination");
+		textures.GetImage(stale_exact_id).binding.is_target = true;
+		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
+		        "CopyImageFromBuffer evicted an active render-target alias");
+		Require(textures.GetImage(stale_exact_id).registered,
+		        "active render-target alias was unregistered on aborted copy");
+		textures.GetImage(stale_exact_id).binding.is_target = false;
+
+		clear_img(img_src, {0x00000000u, 0x3f800000u, 0x3f800000u, 0x3f800000u});
+		const bool prev_alias_counters = Common::DebugCounters::Enabled();
+		Common::DebugCounters::SetEnabled(true);
+		const auto downloads_before_exact_alias =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureDownloadBytes);
+		const auto work_before_exact_alias = CommandRecorder::RecordedWorkOps();
+		dispatch_copy(processor, fmtx4_code, make_desc(img_src, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              make_desc(img_dst, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              (ImgW * ImgH) / 64u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_exact_alias,
+		        "exact-size stale alias copy fell back to compute dispatch");
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureDownloadBytes) ==
+		            downloads_before_exact_alias,
+		        "exact-size stale alias eviction triggered unnecessary image download");
+		Common::DebugCounters::SetEnabled(prev_alias_counters);
+		Require(!textures.GetImage(stale_exact_id).registered,
+		        "exact-size stale alias was not evicted by CopyImageFromBuffer");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_dst, img_obs.data(), sizeof(img_obs)),
+		        "could not read back exact-alias copy destination");
+		for (uint32_t i = 0; i < ImgW * ImgH; ++i) {
+			Require(img_obs[i] == 0xffffff00u, "exact-alias copy destination mismatched texel");
+		}
+
+		auto       larger_clean_desc = make_alias_desc(img_dst, ImgW, ImgH * 2u);
+		const auto larger_clean_id   = textures.FindImage(larger_clean_desc, true);
+		Require(static_cast<bool>(larger_clean_id) && larger_clean_id != dst_id &&
+		            textures.GetImage(dst_id).registered && !textures.GetImage(larger_clean_id).IsGpuModified(),
+		        "could not register clean larger stale alias alongside destination");
+		clear_img(img_src, {0x3f800000u, 0x00000000u, 0x00000000u, 0x3f800000u});
+		const auto work_before_larger_clean = CommandRecorder::RecordedWorkOps();
+		dispatch_copy(processor, fmtx4_code, make_desc(img_src, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              make_desc(img_dst, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              (ImgW * ImgH) / 64u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_larger_clean,
+		        "clean larger stale alias copy fell back to compute dispatch");
+		Require(!textures.GetImage(larger_clean_id).registered,
+		        "clean larger stale alias was not evicted by CopyImageFromBuffer");
+		Require(!cache.IsRegionGpuModified(img_dst + ImgW * ImgH * 4u, ImgW * ImgH * 4u),
+		        "clean larger stale alias eviction marked tail bytes GPU-modified in BufferCache");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_dst, img_obs.data(), sizeof(img_obs)),
+		        "could not read back clean larger-alias copy destination");
+		for (uint32_t i = 0; i < ImgW * ImgH; ++i) {
+			Require(img_obs[i] == 0xff0000ffu, "clean larger-alias copy destination mismatched texel");
+		}
+
+		auto       larger_dirty_desc = make_alias_desc(img_dst, ImgW, ImgH * 2u);
+		const auto larger_dirty_id   = textures.FindImage(larger_dirty_desc, true);
+		Require(static_cast<bool>(larger_dirty_id) && larger_dirty_id != dst_id &&
+		            textures.GetImage(dst_id).registered,
+		        "could not register GPU-modified larger alias alongside destination");
+		Require(textures.ClearImageFromBuffer(scheduler.Current(), img_dst, ImgW * ImgH * 2u * 4u, 0xff00ffffu),
+		        "could not clear GPU-modified larger alias at copy destination");
+		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
+		        "CopyImageFromBuffer evicted a GPU-modified extending alias");
+		Require(textures.GetImage(larger_dirty_id).registered,
+		        "GPU-modified extending alias was unregistered on aborted copy");
+		Require(!cache.IsRegionGpuModified(img_dst + ImgW * ImgH * 4u, ImgW * ImgH * 4u),
+		        "aborted GPU-modified extending alias copy marked tail bytes GPU-modified");
 	}
 	Require(sceKernelMunmap(base, 6 * Page) == 0, "could not unmap linear-copy memory");
 }
