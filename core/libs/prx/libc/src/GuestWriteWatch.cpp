@@ -284,7 +284,7 @@ public:
         if (!_registered.load(std::memory_order_acquire) || limit <= address) return -1;
         const Guard lock(_lock);
         const auto page = pageStart(address);
-        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
+        if (page > std::numeric_limits<std::uintptr_t>::max() - PageSize) return -1;
         auto* state = pageState(page);
         if (state != nullptr && (*state & Held) != 0) {
             const int protection = *state & ProtectionBits;
@@ -388,6 +388,7 @@ public:
         if (signal != SIGSEGV || info == nullptr || info->si_code != SEGV_ACCERR || context == nullptr || !_registered.load(std::memory_order_acquire)) return false;
         const int savedErrno = errno;
         const auto page = pageStart(reinterpret_cast<std::uintptr_t>(info->si_addr));
+        if (page > std::numeric_limits<std::uintptr_t>::max() - PageSize) return false;
         const bool write = (static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_ERR] & 2) != 0;
         const auto self = currentThread();
         {
@@ -2146,7 +2147,10 @@ public:
 
     int Protection(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
         const auto page = pageStart(address);
-        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
+        if (page > std::numeric_limits<std::uintptr_t>::max() - _page) {
+            *runEnd = limit;
+            return -1;
+        }
         const Lock lock(_lock);
         auto it = _ranges.upper_bound(page);
         if (_available && it != _ranges.begin() && page < std::prev(it)->second.end) {
@@ -2382,7 +2386,7 @@ private:
 
     bool record(std::uintptr_t address) {
         const auto page = pageStart(address);
-        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
+        if (page > std::numeric_limits<std::uintptr_t>::max() - _page) return false;
         const FaultLock lock(_lock);
         auto it = _ranges.upper_bound(page);
         if (it == _ranges.begin()) return false;
@@ -2413,7 +2417,7 @@ private:
     bool resolveTrap(std::uintptr_t address, bool write) {
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const auto page = pageStart(address);
-        if (page > std::numeric_limits<std::uintptr_t>::max() - PageBytes) return false;
+        if (page > std::numeric_limits<std::uintptr_t>::max() - _page) return false;
         {
             const FaultLock lock(_lock);
             auto* state = pageState(page);
