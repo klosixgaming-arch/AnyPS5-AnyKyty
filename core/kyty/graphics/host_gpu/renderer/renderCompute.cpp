@@ -48,8 +48,10 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
 static void NoteLinkedDispatch(const ShaderModule& module, PipelineCache::Pipeline& pipeline) {
@@ -543,11 +545,25 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		cache.CollectHotPagesOf(binding.image_id);
 		Common::ScopedLock lock {cache.m_lock};
-		auto&              image = cache.GetImage(binding.image_id);
-		const auto&        view  = binding.desc.view_info;
+		auto&              image       = cache.GetImage(binding.image_id);
+		const auto&        view        = binding.desc.view_info;
+		const bool         same_format = view.format == image.backing.format;
+		const bool         mutable_format =
+		    !same_format && !image.info.IsBlock() &&
+		    static_cast<bool>(image.backing.flags & vk::ImageCreateFlagBits::eMutableFormat) &&
+		    vk::planeCount(view.format) == 1u && vk::planeCount(image.backing.format) == 1u &&
+		    vk::blockSize(view.format) != 0u &&
+		    vk::blockSize(view.format) == vk::blockSize(image.backing.format) &&
+		    vk::texelsPerBlock(view.format) == 1u &&
+		    vk::texelsPerBlock(image.backing.format) == 1u &&
+		    std::string_view(vk::compatibilityClass(view.format)) ==
+		        std::string_view(vk::compatibilityClass(image.backing.format)) &&
+		    static_cast<bool>(image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
+		    static_cast<bool>(m_context.GetGraphics().GetFormatProperties(view.format).optimalTilingFeatures &
+		                      vk::FormatFeatureFlagBits::eColorAttachment);
 		if (image.backing.image == nullptr || image.info.IsDepth() || image.info.IsVolume() ||
 		    image.depth_id || image.is_depth_copy || image.is_stencil_copy ||
-		    image.info.samples != 1 || view.format != image.backing.format ||
+		    image.info.samples != 1 || (!same_format && !mutable_format) ||
 		    view.base_level >= image.backing.mip_levels || view.base_layer >= image.backing.layers ||
 		    view.layer_count != 1 ||
 		    std::max(1u, image.info.extent.width >> view.base_level) != mip_w ||
@@ -555,16 +571,16 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			return false;
 		}
 		if (full_mip) {
-			if (!(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) return false;
+			if (same_format && !(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) return false;
 			FlushDeferredDispatchBarrier();
 			const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
 			                                       view.base_layer, 1};
-			cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
+			cache.ClearImage(command, binding.image_id, view.format, range, clear);
 		} else {
 			FlushDeferredDispatchBarrier();
 			const vk::Rect2D rect {{static_cast<int32_t>(off_x), static_cast<int32_t>(off_y)},
 			                       {clear_w, clear_h}};
-			if (!cache.ClearImageRect(command, binding.image_id, image.backing.format,
+			if (!cache.ClearImageRect(command, binding.image_id, view.format,
 			                          view.base_level, view.base_layer, rect, clear)) {
 				return false;
 			}
