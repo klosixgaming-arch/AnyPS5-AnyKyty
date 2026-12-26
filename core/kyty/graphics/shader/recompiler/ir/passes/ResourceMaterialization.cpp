@@ -5871,11 +5871,25 @@ bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runt
 }
 
 bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& snapshot,
-                               ResourceSpecialization& specialization) {
+                               ResourceSpecialization& specialization,
+                               const ResourceSpecialization* expected_heap) {
 	if (snapshot.buffers.size() != program.info.buffers.size() ||
 	    snapshot.images.size() != program.info.images.size() ||
 	    snapshot.samplers.size() != program.info.samplers.size()) {
 		return false;
+	}
+	struct FixedGuard {
+		std::vector<uint8_t>* target = nullptr;
+		std::vector<uint8_t>  saved;
+		~FixedGuard() {
+			if (target != nullptr) *target = std::move(saved);
+		}
+	} fixed_guard;
+	if (expected_heap != nullptr) {
+		auto& fixed        = MaterializationTls().fixed_images;
+		fixed_guard.target = &fixed;
+		fixed_guard.saved  = std::move(fixed);
+		fixed.clear();
 	}
 	specialization.buffers.assign(program.info.buffers.size(), {});
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
@@ -5921,6 +5935,12 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
 	}
 	specialization.images.resize(program.info.images.size());
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		if (expected_heap != nullptr && i < expected_heap->images.size() && expected_heap->images[i].heap) {
+			specialization.images[i] = expected_heap->images[i];
+			snapshot.images[i]       = {.dword_count = 8u};
+			MarkFixedImage(i);
+			continue;
+		}
 		const auto& image  = program.info.images[i];
 		const auto* source = Source(program, image.source);
 		if (source == nullptr || source->indirect_descriptor.has_value() ||
@@ -5937,6 +5957,14 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
 		};
 		if (!ValidImageDescriptor(snapshot.images[i], image.r128)) snapshot.images[i].dwords.fill(0);
 	}
+	if (expected_heap != nullptr) {
+		for (size_t i = program.info.images.size(); i < expected_heap->images.size(); ++i) {
+			if (!expected_heap->images[i].heap) return false;
+			MarkFixedImage(specialization.images.size());
+			specialization.images.push_back(expected_heap->images[i]);
+			snapshot.images.push_back({.dword_count = 8u});
+		}
+	}
 	specialization.samplers.assign(program.info.samplers.size(), {});
 	for (uint32_t i = 0; i < snapshot.samplers.size(); ++i) {
 		const auto& sampler = program.info.samplers[i];
@@ -5952,7 +5980,10 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
 			}
 		}
 	}
-	return BuildResourceSpecialization(program, snapshot, specialization);
+	return BuildResourceSpecialization(
+	    program, snapshot, specialization,
+	    expected_heap != nullptr ? std::span<const uint8_t>(MaterializationTls().fixed_images)
+	                             : std::span<const uint8_t> {});
 }
 
 bool MaterializeDirectResources(const ResourcePlan& program, const SrtRuntime& runtime,

@@ -950,8 +950,17 @@ uint32_t ImageHeapEntry(ValueEmitContext& ctx, const IR::Inst& inst, const IR::I
 		ctx.Fail(inst, "has invalid indirect image key provenance");
 	}
 	const auto key = key_override != 0u ? key_override : ctx.Def(handle->Arg(0));
-	if (state.flattened_srt_variable == 0 || image.indirect_resources.size() < 2u) {
+	if ((!state.program.table_mode && state.flattened_srt_variable == 0) || image.indirect_resources.size() < 2u) {
 		ctx.Fail(inst, "has no indirect image runtime mapping");
+	}
+	uint32_t mapping_offset = image.indirect_mapping_offset;
+	if (state.program.table_mode) {
+		const auto& heaps = state.program.table_plan.heap_images;
+		const auto  found = std::ranges::find(heaps, image.indirect_root, &IR::TablePlan::HeapImage::image_index);
+		if (found == heaps.end()) {
+			ctx.Fail(inst, "has no table image heap mapping");
+		}
+		mapping_offset = state.program.table_plan.HeapImageDword(static_cast<size_t>(found - heaps.begin()));
 	}
 	marked = true;
 	const auto heap_key = IsImageTableArraySource(state, image.source)
@@ -961,11 +970,11 @@ uint32_t ImageHeapEntry(ValueEmitContext& ctx, const IR::Inst& inst, const IR::I
 	    ? EmitImageHeapEntry(state,
 	                         Binary(state, spv::OpShiftLeftLogical, TypeU32(state),
 	                                EmitRecordTableIndex(state, key, ctx.Def(handle->Arg(1)),
-	                                                     image.indirect_mapping_offset,
+	                                                     mapping_offset,
 	                                                     image.indirect_search_iterations),
 	                                ConstantU32(state, 2u)),
-	                         image.indirect_mapping_offset - 3u)
-	    : EmitImageHeapEntry(state, heap_key, image.indirect_mapping_offset);
+	                         mapping_offset - 3u)
+	    : EmitImageHeapEntry(state, heap_key, mapping_offset);
 }
 
 template <typename Emit>

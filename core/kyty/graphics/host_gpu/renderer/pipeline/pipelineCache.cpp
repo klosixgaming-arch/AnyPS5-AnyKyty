@@ -6549,9 +6549,10 @@ PipelineCache::ProgramPlanOf(const ShaderModule& module) const {
 
 bool PipelineCache::SpecializeDirectResources(const ShaderRecompiler::IR::ResourcePlan&     plan,
                                               ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
-                                              ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+                                              ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                              const ShaderRecompiler::IR::ResourceSpecialization* expected_heap) {
 	const ProgramLockGuard lock(m_program_lock);
-	return ShaderRecompiler::IR::SpecializeDirectResources(plan, snapshot, specialization);
+	return ShaderRecompiler::IR::SpecializeDirectResources(plan, snapshot, specialization, expected_heap);
 }
 
 bool PipelineCache::SpecializeTableResources(const ShaderRecompiler::IR::ResourcePlan& plan, const ShaderParams& params,
@@ -6569,10 +6570,16 @@ bool PipelineCache::SpecializeTableResources(const ShaderRecompiler::IR::Resourc
 	    .shader_base                = params.Base(),
 	    .userdata                   = m_image_heap,
 	    .read_specialization_memory = ReadShaderGuestMemory,
+	    .image_heap                 = m_image_heap,
 	};
 	ShaderRecompiler::IR::ResourceSnapshot snapshot;
 	const ProgramLockGuard lock(m_program_lock);
-	return ShaderRecompiler::IR::MaterializeDirectResources(plan, runtime, snapshot, specialization);
+	if (ShaderRecompiler::IR::MaterializeDirectResources(plan, runtime, snapshot, specialization)) return true;
+	if (stage.module != nullptr && stage.module->info.info.uses_image_heap && m_image_heap != nullptr) {
+		snapshot = {};
+		if (ShaderRecompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization)) return true;
+	}
+	return false;
 }
 
 template <typename InputInfo>
