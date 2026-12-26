@@ -174,7 +174,7 @@ And thanks to everyone who tested a game or reported a bug in the [game test iss
 
 ## Credits and licence
 
-<p><a href="https://hangarai.dev"><img src="https://hangarai.dev/logo.svg" alt="HangarAI" height="20" align="absmiddle"></a> AnyKyty is managed, and partly built, with <a href="https://hangarai.dev">HangarAI</a> — a team of Claude Code and Codex agents that plans, codes in parallel and lands checked work together. The maintainers use it to triage issues, review pull requests, measure and integrate; much of the code comes from the contributors in the history.</p>
+<p><a href="https://hangarai.dev"><img src="https://hangarai.dev/logo.svg" alt="HangarAI" height="20" align="absmiddle"></a> AnyKyty is partly built, with <a href="https://hangarai.dev">HangarAI</a> — a team of Claude Code and Codex agents that plans, codes in parallel and lands checked work together. The maintainers use it to triage issues, review pull requests, measure and integrate; much of the code comes from the contributors in the history.</p>
 
 AnyKyty is built on two projects. **[AnyPS5](https://github.com/boykopovar/AnyPS5)** by boykopovar and its contributors gives the relinker and every system library; its own README is [upstream](https://github.com/boykopovar/AnyPS5#readme). **[KytyPS5](https://github.com/KytyPS5/KytyPS5)**, built on Kyty by InoriRus, gives the graphics core, which is maintained in this repository under `core/kyty`.
 
