@@ -85,7 +85,7 @@ public:
 	void               Flush(uint64_t offset, uint64_t size);
 	void               Invalidate(uint64_t offset, uint64_t size);
 	void CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
-	              uint64_t destination_offset, uint64_t size);
+	              uint64_t destination_offset, uint64_t size, bool barrier_source = true);
 	void Fill(uint64_t offset, uint64_t size, uint32_t value);
 
 	[[nodiscard]] static vk::PipelineStageFlags2 AccessStages(const GraphicContext& graphics) noexcept;
