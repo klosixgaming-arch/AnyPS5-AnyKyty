@@ -59,6 +59,10 @@ constexpr std::array<uint32_t, 8> FormattedCopyShader {
 	0x8f088608u, 0x4a000008u, 0xe0002000u, 0x80000100u,
 	0xbf8c3f70u, 0xe0102000u, 0x80010100u, 0xbf810000u,
 };
+constexpr std::array<uint32_t, 8> FormattedCopyX4Shader {
+	0x8f088608u, 0x4a000008u, 0xe00c2000u, 0x80000100u,
+	0xbf8c3f70u, 0xe01c2000u, 0x80010100u, 0xbf810000u,
+};
 constexpr std::array<uint32_t, 8> RawCopyX4Shader {
 	0x8f088608u, 0x4a000008u, 0xe0382000u, 0x80000100u,
 	0xbf8c3f70u, 0xe0782000u, 0x80010100u, 0xbf810000u,
@@ -366,30 +370,48 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 		        "UniformFillKind::Copy did not survive ResourcePlan serialization");
 	};
 	verify_plan(FormattedCopyShader, 1u, 0u);
+	verify_plan(FormattedCopyX4Shader, 4u, 0u);
 	verify_plan(RawCopyX4Shader, 4u, 1u);
 
 	void* guest = nullptr;
-	Require(sceKernelMapFlexibleMemory(&guest, 4 * Page, 0x03, 0) == 0 && guest != nullptr,
+	Require(sceKernelMapFlexibleMemory(&guest, 6 * Page, 0x03, 0) == 0 && guest != nullptr,
 	        "could not map synthetic linear-copy guest memory");
 	const auto base        = reinterpret_cast<uint64_t>(guest);
 	const auto fmt_code    = base;
 	const auto raw_code    = base + 0x100u;
+	const auto fmtx4_code  = base + 0x200u;
+	const auto clear_code  = base + 0x300u;
 	const auto src_addr    = base + Page;
 	const auto dst_addr    = base + 2 * Page;
 	const auto overlap_dst = base + 3 * Page;
+	const auto img_src     = base + 4 * Page;
+	const auto img_dst     = base + 5 * Page;
 	std::memcpy(reinterpret_cast<void*>(fmt_code), FormattedCopyShader.data(),
 	            FormattedCopyShader.size() * sizeof(uint32_t));
 	std::memcpy(reinterpret_cast<void*>(raw_code), RawCopyX4Shader.data(),
 	            RawCopyX4Shader.size() * sizeof(uint32_t));
+	std::memcpy(reinterpret_cast<void*>(fmtx4_code), FormattedCopyX4Shader.data(),
+	            FormattedCopyX4Shader.size() * sizeof(uint32_t));
+	std::memcpy(reinterpret_cast<void*>(clear_code), ColorImage2DClearShader.data(),
+	            ColorImage2DClearShader.size() * sizeof(uint32_t));
 	ShaderMapUserData(fmt_code, {.type = Prospero::ShaderBinaryType::kCs,
 	                             .code_size_bytes =
 	                                 static_cast<uint32_t>(FormattedCopyShader.size() * sizeof(uint32_t))});
 	ShaderMapUserData(raw_code, {.type = Prospero::ShaderBinaryType::kCs,
 	                             .code_size_bytes =
 	                                 static_cast<uint32_t>(RawCopyX4Shader.size() * sizeof(uint32_t))});
+	ShaderMapUserData(fmtx4_code,
+	                  {.type = Prospero::ShaderBinaryType::kCs,
+	                   .code_size_bytes =
+	                       static_cast<uint32_t>(FormattedCopyX4Shader.size() * sizeof(uint32_t))});
+	ShaderMapUserData(clear_code,
+	                  {.type = Prospero::ShaderBinaryType::kCs,
+	                   .code_size_bytes =
+	                       static_cast<uint32_t>(ColorImage2DClearShader.size() * sizeof(uint32_t))});
 
-	const auto make_desc = [](uint64_t addr, uint32_t stride, uint32_t records, uint32_t format) {
-		const uint32_t control = 0x01000facu | ((format & 0x7fu) << 12u) | (1u << 28u);
+	const auto make_desc = [](uint64_t addr, uint32_t stride, uint32_t records, uint32_t format,
+	                          uint32_t dst_sel = 0xfacu) {
+		const uint32_t control = 0x01000000u | (dst_sel & 0xfffu) | ((format & 0x7fu) << 12u) | (1u << 28u);
 		return std::array<uint32_t, 4> {
 		    static_cast<uint32_t>(addr),
 		    static_cast<uint32_t>((addr >> 32u) & 0xffffu) | ((stride & 0x3fffu) << 16u),
@@ -424,9 +446,10 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 		auto& scheduler = renderer.GetCommandScheduler();
 		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
 		auto& cache = renderer.GetBufferCache();
-		Require(renderer.MapMemory(base, 4 * Page), "could not register linear-copy memory");
+		Require(renderer.MapMemory(base, 6 * Page), "could not register linear-copy memory");
 		GpuWritesCleanup cleanup {cache, src_addr, dst_addr};
-		GpuWritesCleanup cleanup2 {cache, overlap_dst};
+		GpuWritesCleanup cleanup2 {cache, overlap_dst, img_src};
+		GpuWritesCleanup cleanup3 {cache, img_dst};
 
 		constexpr uint32_t Count = 100u;
 		std::array<uint32_t, Count + 4u> initial_dst {};
@@ -501,8 +524,83 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 		        "could not read back overlapping fallback copy");
 		Require(fallback_obs[4] == 0x3f800000u,
 		        "mismatched/overlapping fallback copy did not execute on GPU");
+
+		constexpr uint32_t OneChPattern = 0x51a2b3c4u;
+		std::array<uint32_t, Count + 4u> onech_init {};
+		onech_init.fill(Sentinel);
+		Libs::LibKernel::Memory::WriteBacking(dst_addr, onech_init.data(), sizeof(onech_init));
+		const auto [onech_src, onech_off] = cache.ObtainRange(src_addr, Count * sizeof(uint32_t), true);
+		onech_src->Fill(onech_off, Count * sizeof(uint32_t), OneChPattern);
+		(void)cache.CommitWriteTicks();
+		const auto work_before_1ch = CommandRecorder::RecordedWorkOps();
+		dispatch_copy(processor, fmtx4_code, make_desc(src_addr, 4u, Count, Format32UInt, 0x204u),
+		              make_desc(dst_addr, 4u, Count, Format32UInt, 0x204u), 2u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_1ch,
+		        "1-channel xyzw formatted copy fell back to compute dispatch");
+		Complete(scheduler);
+		std::array<uint32_t, Count + 4u> onech_obs {};
+		cache.ReadMemory(dst_addr, sizeof(onech_obs));
+		Require(Libs::LibKernel::Memory::TryReadBacking(dst_addr, onech_obs.data(), sizeof(onech_obs)),
+		        "could not read back 1-channel xyzw formatted copy destination");
+		for (uint32_t i = 0; i < Count; ++i) {
+			Require(onech_obs[i] == OneChPattern, "1-channel xyzw formatted copy mismatched element");
+		}
+		Require(onech_obs[Count] == Sentinel, "1-channel xyzw formatted copy overwrote canary");
+
+		constexpr uint32_t ImgW = 64u;
+		constexpr uint32_t ImgH = 16u;
+		const auto make_img = [](uint64_t addr) {
+			const uint32_t w = ImgW - 1u;
+			const uint32_t h = ImgH - 1u;
+			std::array<uint32_t, 8> dwords {};
+			dwords[0] = static_cast<uint32_t>(addr >> 8u);
+			dwords[1] = static_cast<uint32_t>((addr >> 40u) & 0xffu) |
+			            (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) |
+			            ((w & 3u) << 30u);
+			dwords[2] = ((w >> 2u) & 0xfffu) | (h << 14u);
+			dwords[3] = 0xfacu |
+			            (static_cast<uint32_t>(Prospero::TileMode::kLinear) << 20u) |
+			            (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
+			return dwords;
+		};
+		const auto clear_img = [&](uint64_t addr, const std::array<uint32_t, 4>& rgba) {
+			const auto img_desc = make_img(addr);
+			std::vector<uint32_t> commands {
+			    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(clear_code >> 8u),
+			    static_cast<uint32_t>(clear_code >> 40u),
+			    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, (1u << 7u) | (1u << 8u),
+			    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213,
+			    (16u << 1u) | (1u << 7u) | (1u << 8u) | (1u << 11u),
+			    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 8u, 8u, 1u,
+			    KYTY_PM4(18, Pm4::IT_SET_SH_REG, 0), 0x240,
+			    img_desc[0], img_desc[1], img_desc[2], img_desc[3],
+			    img_desc[4], img_desc[5], img_desc[6], img_desc[7],
+			    rgba[0], rgba[1], rgba[2], rgba[3],
+			    0u, 0u, ImgW, ImgH << 16u,
+			    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), ImgW / 8u, ImgH / 8u, 1u, DispatchMode,
+			};
+			Pm4Execution execution;
+			Require(processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+			        "image clear for image-copy test failed");
+		};
+		clear_img(img_src, {0x3f800000u, 0x00000000u, 0x3f800000u, 0x3f800000u});
+		clear_img(img_dst, {0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u});
+		const auto work_before_img_copy = CommandRecorder::RecordedWorkOps();
+		dispatch_copy(processor, fmtx4_code, make_desc(img_src, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              make_desc(img_dst, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              (ImgW * ImgH) / 64u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_img_copy,
+		        "matching image-to-image compute copy fell back to compute dispatch");
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		std::array<uint32_t, ImgW * ImgH> img_obs {};
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_dst, img_obs.data(), sizeof(img_obs)),
+		        "could not read back image-to-image compute copy destination");
+		for (uint32_t i = 0; i < ImgW * ImgH; ++i) {
+			Require(img_obs[i] == 0xffff00ffu, "image-to-image compute copy mismatched texel");
+		}
 	}
-	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap linear-copy memory");
+	Require(sceKernelMunmap(base, 6 * Page) == 0, "could not unmap linear-copy memory");
 }
 
 void ProbeComputeColorImage2DClear(GraphicContext& graphics) {

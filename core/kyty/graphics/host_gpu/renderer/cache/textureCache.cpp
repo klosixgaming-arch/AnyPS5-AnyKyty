@@ -6026,6 +6026,84 @@ void TextureCache::ApplyPartialBufferCopy(uint64_t address, uint64_t size, const
 	CommitGpuWrite(image);
 }
 
+bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, uint64_t size) {
+	if (size == 0 || destination == source || !GuestRange {destination, size}.Valid() ||
+	    !GuestRange {source, size}.Valid() || !MayHoldRegisteredPages(source, size) ||
+	    !MayHoldRegisteredPages(destination, size)) {
+		return false;
+	}
+	if (m_page_manager.HasHotPages()) {
+		m_scheduler.Context().CollectHotPageWrites(destination, size);
+	}
+	Common::ScopedLock lock {m_lock};
+	ImageId            source_id {};
+	uint64_t           source_sequence = 0;
+	ForEachImageWithAddress(source, [&](ImageId id, Image& image) {
+		if (image.depth_id || !image.registered || image.backing.image == nullptr ||
+		    image.info.data.address != source || image.info.data.size != size ||
+		    !image.IsGpuModified() || image.IsBufferModified() || image.IsCpuDirty() ||
+		    !image.SafeToDownload() || image.info.HasMetadata() || image.info.HasStencil() ||
+		    image.info.IsDepth() || image.info.IsVolume() || image.info.samples != 1 ||
+		    IsPromotedR8(image.info) ||
+		    !(image.backing.usage & vk::ImageUsageFlagBits::eTransferSrc)) {
+			return;
+		}
+		if (!source_id || image.gpu_write_sequence > source_sequence) {
+			source_id       = id;
+			source_sequence = image.gpu_write_sequence;
+		}
+	});
+	if (!source_id) {
+		return false;
+	}
+	const auto& src_info    = m_slot_images[source_id].info;
+	const auto& src_backing = m_slot_images[source_id].backing;
+	const auto  src_block   = vk::blockSize(src_backing.format);
+	Common::SmallVector<ImageId, 8> targets;
+	bool                            partial_overlap = false;
+	ForEachImageInRegion(destination, size, [&](ImageId id, Image& image) {
+		if (image.info.data.address != destination) {
+			partial_overlap = true;
+			return true;
+		}
+		if (image.depth_id || !image.registered || image.backing.image == nullptr ||
+		    image.info.data.size != size || image.info.type != src_info.type ||
+		    image.info.extent != src_info.extent || image.info.resources != src_info.resources ||
+		    image.info.tile_mode != src_info.tile_mode || image.info.samples != src_info.samples ||
+		    image.info.pitch != src_info.pitch ||
+		    image.info.bytes_per_block != src_info.bytes_per_block ||
+		    image.info.GetColorTransform() != src_info.GetColorTransform() ||
+		    image.info.HasMetadata() || image.info.HasStencil() || image.info.IsDepth() ||
+		    image.info.IsVolume() || IsPromotedR8(image.info) ||
+		    image.backing.image_type != src_backing.image_type ||
+		    image.backing.mip_levels != src_backing.mip_levels ||
+		    image.backing.layers != src_backing.layers ||
+		    image.backing.extent != src_backing.extent ||
+		    !(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) {
+			return false;
+		}
+		const bool format_ok = image.backing.format == src_backing.format ||
+		                       (!image.info.IsBlock() && !src_info.IsBlock() &&
+		                        vk::blockSize(image.backing.format) == src_block);
+		if (!format_ok) {
+			return false;
+		}
+		targets.push_back(id);
+		return false;
+	});
+	if (partial_overlap || targets.size() == 0) {
+		return false;
+	}
+	TouchImage(m_slot_images[source_id]);
+	for (const auto target_id: targets) {
+		CopyImage(target_id, source_id);
+		auto& target = m_slot_images[target_id];
+		CommitGpuWrite(target);
+		TouchImage(target);
+	}
+	return true;
+}
+
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
 	Common::ScopedLock lock {m_lock};
 	Common::SmallVector<ImageId, 8> targets;
