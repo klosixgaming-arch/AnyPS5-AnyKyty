@@ -164,11 +164,28 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 			const uint64_t page = address >> 14u;
 			auto&          bp   = state.backing_pages[page & 255u];
 			if (bp.page != page) {
-				bp.ptr  = static_cast<const uint8_t*>(Libs::LibKernel::Memory::FindBackingPointer(page << 14u, 16384u));
+				const auto* ptr =
+				    static_cast<const uint8_t*>(Libs::LibKernel::Memory::FindBackingPointer(page << 14u, 16384u));
+				if (Libs::LibKernel::Memory::BackingEpoch() != cur_backing) {
+					state.backing_pages.fill({});
+					state.backing_epoch = UINT64_MAX;
+					return false;
+				}
+				bp.ptr  = ptr;
 				bp.page = page;
 			}
 			if (bp.ptr != nullptr) {
+				if (Libs::LibKernel::Memory::BackingEpoch() != cur_backing) {
+					state.backing_pages.fill({});
+					state.backing_epoch = UINT64_MAX;
+					return false;
+				}
 				std::memcpy(dst, bp.ptr + (address & 0x3fffu), bytes);
+				if (Libs::LibKernel::Memory::BackingEpoch() != cur_backing) {
+					state.backing_pages.fill({});
+					state.backing_epoch = UINT64_MAX;
+					return false;
+				}
 				return true;
 			}
 		}
@@ -403,6 +420,13 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 		LiveCounters::Add(LiveCounters::ScoutBackingRanges, backed);
 		LiveCounters::Add(LiveCounters::ScoutBackingTickets);
 	}
+#if !defined(_WIN32)
+	if (Libs::LibKernel::Memory::BackingEpoch() != cur_backing) {
+		state.backing_pages.fill({});
+		state.backing_epoch = UINT64_MAX;
+		return Loss::Short;
+	}
+#endif
 	ticket.backing     = static_cast<uint16_t>(backed);
 	ticket.first_page  = state.pages.front() >> 1u;
 	ticket.last_page   = state.pages.back() >> 1u;
