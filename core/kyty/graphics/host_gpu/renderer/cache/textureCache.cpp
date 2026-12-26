@@ -6068,8 +6068,9 @@ void TextureCache::ApplyPartialBufferCopy(uint64_t address, uint64_t size, const
 
 bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, uint64_t size) {
 	if (size == 0 || destination == source || !GuestRange {destination, size}.Valid() ||
-	    !GuestRange {source, size}.Valid() || !MayHoldRegisteredPages(source, size) ||
-	    !MayHoldRegisteredPages(destination, size)) {
+	    !GuestRange {source, size}.Valid() ||
+	    (destination < source + size && source < destination + size) ||
+	    !MayHoldRegisteredPages(source, size) || !MayHoldRegisteredPages(destination, size)) {
 		return false;
 	}
 	if (m_page_manager.HasHotPages()) {
@@ -6104,47 +6105,63 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 	const auto& src_backing = m_slot_images[source_id].backing;
 	const auto  src_block   = vk::blockSize(src_backing.format);
 	Common::SmallVector<ImageId, 8> targets;
+	Common::SmallVector<ImageId, 8> evict_aliases;
 	bool                            partial_overlap = false;
 	ForEachImageInRegion(destination, size, [&](ImageId id, Image& image) {
 		if (!image.registered) {
 			return false;
 		}
-		if (image.info.data.address != destination) {
+		const bool exact_compatible =
+		    id != source_id && image.info.data.address == destination && !image.depth_id &&
+		    image.backing.image != nullptr && image.info.data.size == size &&
+		    image.info.type == src_info.type && image.info.extent == src_info.extent &&
+		    image.info.resources == src_info.resources && image.info.tile_mode == src_info.tile_mode &&
+		    image.info.samples == src_info.samples && image.info.pitch == src_info.pitch &&
+		    image.info.bytes_per_block == src_info.bytes_per_block &&
+		    image.info.GetColorTransform() == src_info.GetColorTransform() &&
+		    image.info.metadata.compression == VideoOutCompression::Uncompressed &&
+		    (!image.info.HasMetadata() || image.info.metadata.range.Empty() ||
+		     !HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size)) &&
+		    !image.info.HasStencil() && !image.info.IsDepth() && !image.info.IsVolume() &&
+		    !IsPromotedR8(image.info) && image.backing.image_type == src_backing.image_type &&
+		    image.backing.mip_levels == src_backing.mip_levels &&
+		    image.backing.layers == src_backing.layers && image.backing.extent == src_backing.extent &&
+		    static_cast<bool>(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst) &&
+		    (image.backing.format == src_backing.format ||
+		     (!image.info.IsBlock() && !src_info.IsBlock() &&
+		      vk::blockSize(image.backing.format) == src_block));
+		if (exact_compatible) {
+			targets.push_back(id);
+			return false;
+		}
+		const bool fully_covered =
+		    image.info.data.address >= destination && image.info.data.End() <= destination + size;
+		const bool has_pending_meta =
+		    image.info.HasMetadata() && !image.info.metadata.range.Empty() &&
+		    HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size);
+		const bool evictable =
+		    id != source_id && !image.depth_id && !image.binding.is_target && !image.binding.is_bound &&
+		    !image.binding.shader_write && image.table_pins == 0 && !image.usage.video_out &&
+		    !image.HasPendingHtileClear() && image.stencil_ids.empty() &&
+		    (fully_covered || (!image.IsGpuModified() && !has_pending_meta && image.readback_begin == 0 &&
+		                       !m_download_images.contains(id)));
+		if (!evictable) {
 			partial_overlap = true;
 			return true;
 		}
-		if (image.depth_id || image.backing.image == nullptr ||
-		    image.info.data.size != size || image.info.type != src_info.type ||
-		    image.info.extent != src_info.extent || image.info.resources != src_info.resources ||
-		    image.info.tile_mode != src_info.tile_mode || image.info.samples != src_info.samples ||
-		    image.info.pitch != src_info.pitch ||
-		    image.info.bytes_per_block != src_info.bytes_per_block ||
-		    image.info.GetColorTransform() != src_info.GetColorTransform() ||
-		    image.info.metadata.compression != VideoOutCompression::Uncompressed ||
-		    (image.info.HasMetadata() && !image.info.metadata.range.Empty() &&
-		     HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size)) ||
-		    image.info.HasStencil() || image.info.IsDepth() ||
-		    image.info.IsVolume() || IsPromotedR8(image.info) ||
-		    image.backing.image_type != src_backing.image_type ||
-		    image.backing.mip_levels != src_backing.mip_levels ||
-		    image.backing.layers != src_backing.layers ||
-		    image.backing.extent != src_backing.extent ||
-		    !(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) {
-			partial_overlap = true;
-			return true;
-		}
-		const bool format_ok = image.backing.format == src_backing.format ||
-		                       (!image.info.IsBlock() && !src_info.IsBlock() &&
-		                        vk::blockSize(image.backing.format) == src_block);
-		if (!format_ok) {
-			partial_overlap = true;
-			return true;
-		}
-		targets.push_back(id);
+		evict_aliases.push_back(id);
 		return false;
 	});
 	if (partial_overlap || targets.size() == 0) {
 		return false;
+	}
+	for (const auto alias_id: evict_aliases) {
+		auto& alias = m_slot_images[alias_id];
+		if (!alias.registered) {
+			continue;
+		}
+		alias.StateChanged();
+		FreeImage(alias_id);
 	}
 	auto& source_image = m_slot_images[source_id];
 	TouchImage(source_image);
