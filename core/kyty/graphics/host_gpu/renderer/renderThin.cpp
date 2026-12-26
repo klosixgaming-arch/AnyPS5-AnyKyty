@@ -610,6 +610,7 @@ bool RenderExecutor::PrepareThinStageResources(
 	const auto  uni_count    = layout.descriptor_counts[static_cast<size_t>(BindingKind::UniformBuffers)];
 	buffers_out.assign(buf_count, vk::DescriptorBufferInfo {nullptr, 0, vk::WholeSize});
 	uniforms_out.assign(uni_count, vk::DescriptorBufferInfo {nullptr, 0, vk::WholeSize});
+	const BufferCache::ScopedUploadBatch upload_batch(buffer_cache);
 	for (uint32_t r = 0; r < program.info.buffers.size(); ++r) {
 		const auto& resource = program.info.buffers[r];
 		const auto  slot     = resource.descriptor_index;
