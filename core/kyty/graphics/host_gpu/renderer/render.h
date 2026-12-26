@@ -1216,11 +1216,15 @@ private:
 	                                     PreparedVertexBuffers& prepared);
 	void ResolveDrawTargets(CommandBuffer& buffer, uint32_t mrt_mask, bool capture_key);
 	[[nodiscard]] bool MatchThinTargets(const HW::Context& hw, uint32_t mrt_mask, const RenderState& rendering,
-	                                    uint32_t target_count, std::span<const uint32_t> target_images);
+	                                    uint32_t target_count, std::span<const uint32_t> target_images,
+	                                    std::span<const uint64_t> target_serials,
+	                                    std::span<const vk::AccessFlags2> target_access,
+	                                    std::span<const uint32_t> bound_image_ids);
 	[[nodiscard]] bool PrepareThinTargets(CommandBuffer& buffer, uint32_t mrt_mask, bool ps_active,
 	                                      const RenderState& learned_rendering, uint32_t target_count,
 	                                      uint32_t color_count, std::span<const uint32_t> target_images,
 	                                      std::span<const uint64_t> target_serials,
+	                                      std::span<const vk::AccessFlags2> target_access,
 	                                      std::span<const uint32_t> bound_image_ids, RenderState& rendering_out,
 	                                      bool& targets_acquired);
 	void CommitThinTargets(const RenderState& rendering, uint32_t target_count,

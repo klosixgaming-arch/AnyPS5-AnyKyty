@@ -2512,6 +2512,7 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	if (!PrepareThinTargets(buffer, bound.mrt_mask, bound.ps_active, bound.rendering, bound.target_count,
 	                        bound.color_count, std::span {bound.target_images.data(), bound.target_count},
 	                        std::span {bound.target_serials.data(), bound.target_count},
+	                        std::span {bound.target_access.data(), bound.target_count},
 	                        std::span {bound_image_ids.data(), bound_image_count}, live_rendering,
 	                        targets_acquired)) {
 		op->m_learning_bound_draw = true;
@@ -2734,6 +2735,7 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (!PrepareThinTargets(buffer, bound.mrt_mask, bound.ps_active, bound.rendering, bound.target_count,
 	                        bound.color_count, std::span {bound.target_images.data(), bound.target_count},
 	                        std::span {bound.target_serials.data(), bound.target_count},
+	                        std::span {bound.target_access.data(), bound.target_count},
 	                        std::span {bound_image_ids.data(), bound_image_count}, live_rendering,
 	                        targets_acquired)) {
 		op->m_learning_resolved_draw = true;
@@ -2948,7 +2950,7 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	if (bound.has_ancillary) {
 		bound.ancillary_prim_type = AncillaryPrimitiveType(ucfg, state, false);
 	}
-	bound.vertex_writes       = HasShaderBufferWrites(vs_info.stage);
+	bound.vertex_writes       = HasShaderSideEffects(vs_info.stage);
 	bound.shader_write_stages = shader_write_stages;
 	bound.image_set_epoch     = texture_cache.ImageSetEpoch();
 	bound.touched_tick        = texture_cache.m_gc_tick;

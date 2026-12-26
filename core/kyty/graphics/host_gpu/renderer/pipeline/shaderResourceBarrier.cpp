@@ -62,7 +62,7 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 	const auto& program   = runtime.module->info;
 	const auto& resources = *runtime.resources;
 	EXIT_IF(resources.buffers.size() != program.info.buffers.size());
-	if (program.has_address_writes) {
+	if (program.has_address_writes || program.info.uses_gds) {
 		return true;
 	}
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
@@ -73,6 +73,19 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 		ShaderBufferResource descriptor;
 		std::memcpy(descriptor.fields, value.dwords.data(), sizeof(descriptor.fields));
 		if (descriptor.Base48() != 0 && descriptor.NumRecords() != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool HasShaderSideEffects(const ShaderStageRuntime& runtime) {
+	if (HasShaderBufferWrites(runtime)) {
+		return true;
+	}
+	const auto& program = runtime.module->info;
+	for (const auto& image: program.info.images) {
+		if (image.written) {
 			return true;
 		}
 	}

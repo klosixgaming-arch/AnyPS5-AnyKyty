@@ -249,7 +249,8 @@ bool RenderExecutor::ConsumeReplicate(const ShaderBufferResource& destination, c
 		        format == Prospero::BufferFormat::k32SInt ||
 		        format == Prospero::BufferFormat::k32Float);
 	};
-	if (!plain(destination) || !plain(source) || destination.Format() != source.Format() ||
+	if (count == 0 || pattern == 0 || !plain(destination) || !plain(source) ||
+	    destination.Format() != source.Format() ||
 	    destination.DstSelX() != source.DstSelX() || uint64_t {group_x} * 64u < count ||
 	    count > destination.NumRecords() || pattern > source.NumRecords() ||
 	    !m_context.IsMapped(destination.Base48(), count * 4u) ||
@@ -257,6 +258,7 @@ bool RenderExecutor::ConsumeReplicate(const ShaderBufferResource& destination, c
 	    m_context.GetTextureCache().IsRegionRegistered(destination.Base48(), count * 4u))
 		return false;
 	auto& buffers = m_context.GetBufferCache();
+	m_context.GetOcclusionQueries().WaitForCounters(source.Base48(), pattern * 4u);
 	FlushDeferredDispatchBarrier();
 	if (buffers.ReplicateBuffer(destination.Base48(), count, source.Base48(), pattern)) {
 		m_replicated = {destination.Base48(), source.Base48(), count, pattern};
@@ -425,7 +427,9 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Replicate) {
 		if (!(mode == 0x41u && !input.dispatch_thread_dimensions &&
 		      input.threads_num[0] == 64 && input.threads_num[1] == 1 && input.threads_num[2] == 1 &&
-		      group_y == 1 && group_z == 1))
+		      group_y == 1 && group_z == 1 &&
+		      fill.resource < resources.buffers.size() && fill.source < resources.buffers.size() &&
+		      fill.resource != fill.source))
 			return false;
 		const auto destination =
 		    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.resource]);
