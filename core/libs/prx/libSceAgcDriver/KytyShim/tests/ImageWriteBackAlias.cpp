@@ -958,6 +958,96 @@ const char* CheckLayeredColorClear(GraphicContext& graphics, uint64_t address) {
 	return nullptr;
 }
 
+const char* CheckAppliedColorClearDedup(GraphicContext& graphics, uint64_t address) {
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures  = renderer.GetTextureCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	constexpr uint32_t Width  = 64u;
+	constexpr uint32_t Height = 16u;
+	auto make_desc = [&](uint32_t w, uint32_t h) {
+		TextureCache::ImageDesc desc {};
+		desc.info.data.address    = address;
+		desc.info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+		desc.info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+		desc.info.extent          = vk::Extent3D {w, h, 1u};
+		desc.info.pitch           = w;
+		desc.info.bytes_per_block = 4u;
+		desc.info.UpdateSize();
+		desc.view_info.format = desc.info.pixel_format;
+		desc.view_info.type   = vk::ImageViewType::e2D;
+		desc.view_info.usage  = vk::ImageUsageFlagBits::eColorAttachment;
+		desc.type             = TextureCache::BindingType::RenderTarget;
+		return desc;
+	};
+	auto desc_a = make_desc(Width, Height);
+	auto desc_b = make_desc(Width * 2u, Height / 2u);
+	const auto id_a = textures.FindImage(desc_a, true);
+	const auto id_b = textures.FindImage(desc_b, true);
+	if (!id_a || !id_b || id_a == id_b) {
+		return "could not register two color clear dedup aliases";
+	}
+	auto& img_a = textures.GetImage(id_a);
+	auto& img_b = textures.GetImage(id_b);
+	const uint64_t bytes = desc_a.info.data.size;
+	if (!textures.ClearImageFromBuffer(scheduler.Current(), address, bytes, 0u)) {
+		return "initial color clear from buffer failed";
+	}
+	const auto writes_a0 = img_a.write_count;
+	const auto writes_b0 = img_b.write_count;
+	const auto seq_b0    = img_b.gpu_write_sequence;
+	if (writes_a0 == 0 || writes_b0 == 0) {
+		return "initial color clear did not record writes on both aliases";
+	}
+	if (!textures.ClearImageFromBuffer(scheduler.Current(), address, bytes, 0u)) {
+		return "repeated identical color clear failed";
+	}
+	if (img_a.write_count != writes_a0 || img_b.write_count != writes_b0) {
+		return "repeated identical color clear did not deduplicate untouched aliases";
+	}
+	if (img_b.gpu_write_sequence <= seq_b0) {
+		return "deduplicated full-image color clear did not advance gpu_write_sequence";
+	}
+	img_a.Transit(img_a.PreferredLayout(vk::ImageLayout::eColorAttachmentOptimal),
+	              vk::AccessFlagBits2::eColorAttachmentWrite, {}, scheduler.Current().Handle());
+	const auto writes_a1 = img_a.write_count;
+	if (!textures.ClearImageFromBuffer(scheduler.Current(), address, bytes, 0u)) {
+		return "color clear after single-alias render write failed";
+	}
+	if (img_a.write_count != writes_a1 + 1u || img_b.write_count != writes_b0) {
+		return "color clear did not selectively re-clear only the modified alias";
+	}
+	const auto writes_a2 = img_a.write_count;
+	if (!textures.ClearImageFromBuffer(scheduler.Current(), address, bytes, 0xffffffffu)) {
+		return "different-value color clear failed";
+	}
+	if (img_a.write_count != writes_a2 + 1u || img_b.write_count != writes_b0 + 1u) {
+		return "different-value color clear was incorrectly skipped";
+	}
+	const auto writes_b2 = img_b.write_count;
+	textures.InvalidateMemoryFromGPU(address, bytes);
+	if (!textures.ClearImageFromBuffer(scheduler.Current(), address, bytes, 0xffffffffu)) {
+		return "color clear after BufferModified invalidation failed";
+	}
+	if (img_b.write_count != writes_b2 + 1u) {
+		return "color clear skipped a BufferModified image";
+	}
+	Buffer output(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, bytes);
+	const std::array copies {
+	    vk::BufferImageCopy {0, 0, 0, {vk::ImageAspectFlagBits::eColor, 0, 0, 1}, {}, desc_b.info.extent}};
+	img_b.Download(copies, output.Handle(), 0, bytes);
+	scheduler.Finish();
+	output.Invalidate(0, bytes);
+	const auto* pixels = reinterpret_cast<const uint32_t*>(output.Mapped().data());
+	if (!std::all_of(pixels, pixels + Width * Height, [](uint32_t px) { return px == 0xffffffffu; })) {
+		return "color clear dedup readback mismatched expected clear color";
+	}
+	return nullptr;
+}
+
 const char* CheckRepeatedDetile(GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -2072,6 +2162,7 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 		} else {
 			const auto depth_address = reinterpret_cast<uint64_t>(depth_guest);
 			failure = CheckLayeredColorClear(graphics, depth_address);
+			if (failure == nullptr) failure = CheckAppliedColorClearDedup(graphics, depth_address + 0x80000);
 			if (failure == nullptr) failure = CheckRepeatedDetile(graphics, depth_address);
 			if (failure == nullptr) failure = CheckHtileClearBeforeRead(graphics, depth_address);
 			if (failure == nullptr) failure = CheckFilledMetaClearReachesBind(graphics, depth_address);
