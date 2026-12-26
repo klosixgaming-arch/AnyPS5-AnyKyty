@@ -25,8 +25,12 @@ uint32_t              EmitBitCastU16F16(EmitterState& state, uint32_t arg0);
 uint32_t              EmitBitCastF16U16(EmitterState& state, uint32_t arg0);
 inline constexpr auto EmitConvertU32U16 = EmitIdentity;
 inline constexpr auto EmitConvertU32U8  = EmitIdentity;
-EMIT_NATIVE(BitCastU32F32, OpBitcast, U32, uint32_t)
-EMIT_NATIVE(BitCastF32U32, OpBitcast, F32, uint32_t)
+inline uint32_t EmitBitCastU32F32(EmitterState& state, uint32_t value) {
+	return EmitTrackedBitcast(state, TypeU32(state), TypeF32(state), value);
+}
+inline uint32_t EmitBitCastF32U32(EmitterState& state, uint32_t value) {
+	return EmitTrackedBitcast(state, TypeF32(state), TypeU32(state), value);
+}
 EMIT_NATIVE(BitCastU64F64, OpBitcast, U64, uint32_t)
 EMIT_NATIVE(BitCastF64U64, OpBitcast, F64, uint32_t)
 uint32_t              EmitConvertU16U32(EmitterState& state, uint32_t arg0);
@@ -65,8 +69,12 @@ EMIT_NATIVE(BitFieldInsert, OpBitFieldInsert, U32, uint32_t, uint32_t, uint32_t,
 EMIT_NATIVE(BitFieldUExtract, OpBitFieldUExtract, U32, uint32_t, uint32_t, uint32_t)
 EMIT_NATIVE(BitFieldSExtract, OpBitFieldSExtract, U32, uint32_t, uint32_t, uint32_t)
 EMIT_SELECT(SelectU1, U1)
-EMIT_NATIVE(SelectU32, OpSelect, U32, uint32_t, uint32_t, uint32_t)
-EMIT_NATIVE(SelectF32, OpSelect, F32, uint32_t, uint32_t, uint32_t)
+inline uint32_t EmitSelectU32(EmitterState& state, uint32_t cond, uint32_t t, uint32_t f) {
+	return EmitTrackedSelect(state, TypeU32(state), cond, t, f);
+}
+inline uint32_t EmitSelectF32(EmitterState& state, uint32_t cond, uint32_t t, uint32_t f) {
+	return EmitTrackedSelect(state, TypeF32(state), cond, t, f);
+}
 EMIT_SELECT(SelectF64, F64)
 EMIT_BINARY(IAdd32, OpIAdd, U32)
 EMIT_BINARY(ISub32, OpISub, U32)
@@ -242,7 +250,7 @@ uint32_t EmitFloatCompareZero32(EmitterState& state, uint32_t value) {
 		return Binary(state, spv::OpFUnordGreaterThan, TypeBool(state), value,
 		              ConstantF32(state, NegMinBits));
 	} else {
-		const auto magnitude = EmitGlsl<GLSLstd450FAbs, IR::Type::F32>(state, value);
+		const auto magnitude = EmitFAbsValue(state, value);
 		if constexpr (opcode == spv::OpFOrdEqual) {
 			return Binary(state, spv::OpFOrdLessThan, TypeBool(state), magnitude,
 			              ConstantF32(state, PosMinBits));

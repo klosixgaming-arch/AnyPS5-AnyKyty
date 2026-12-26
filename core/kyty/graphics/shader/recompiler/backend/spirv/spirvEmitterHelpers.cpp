@@ -99,10 +99,20 @@ uint32_t EmitSubgroupLocalInvocationId(EmitterState& state) {
 	if (state.subgroup_local_invocation_id_variable == 0) {
 		EXIT("SubgroupLocalInvocationId was not declared before SPIR-V function emission\n");
 	}
+	const bool can_cse = !state.builder.InPrologue();
+	const uint64_t epoch = can_cse ? state.builder.LabelEpoch() : 0u;
+	if (can_cse && state.subgroup_id_cache.epoch == epoch &&
+	    state.subgroup_id_cache.lane_half == state.lane_half) {
+		return state.subgroup_id_cache.result;
+	}
 	const auto value = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value,
 	                          state.subgroup_local_invocation_id_variable);
-	return state.lane_half == 0 ? value : EmitAddU32(state, value, ConstantU32(state, 32));
+	const auto result = state.lane_half == 0 ? value : EmitAddU32(state, value, ConstantU32(state, 32));
+	if (can_cse) {
+		state.subgroup_id_cache = {epoch, state.lane_half, result};
+	}
+	return result;
 }
 
 uint32_t InputVariableForKind(const EmitterState& state, IR::StageInputKind kind) {
@@ -142,15 +152,25 @@ uint32_t EmitLocalInvocationIndex(EmitterState& state) {
 	if (variable == 0) {
 		return ConstantU32(state, 0);
 	}
+	const bool can_cse = !state.builder.InPrologue();
+	const uint64_t epoch = can_cse ? state.builder.LabelEpoch() : 0u;
+	if (can_cse && state.local_index_cache.epoch == epoch &&
+	    state.local_index_cache.lane_half == state.lane_half) {
+		return state.local_index_cache.result;
+	}
 	const auto value = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, variable);
+	uint32_t result = value;
 	if (state.lane_count == 2) {
 		const auto wave_base =
 		    EmitBinaryU32(state, spv::OpBitwiseAnd, value, ConstantU32(state, ~31u));
-		return EmitAddU32(state, EmitAddU32(state, value, wave_base),
-		                  ConstantU32(state, state.lane_half * 32));
+		result = EmitAddU32(state, EmitAddU32(state, value, wave_base),
+		                    ConstantU32(state, state.lane_half * 32));
 	}
-	return value;
+	if (can_cse) {
+		state.local_index_cache = {epoch, state.lane_half, result};
+	}
+	return result;
 }
 
 uint32_t EmitVertexParameterComponentU32(EmitterState& state, const InputBinding& input,

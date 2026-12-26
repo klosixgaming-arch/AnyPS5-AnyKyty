@@ -285,9 +285,36 @@ struct EmitterState {
 		uint32_t false_val = 0;
 		uint32_t result    = 0;
 	};
+	struct ShaderDataCseSlot {
+		uint64_t epoch  = 0;
+		uint32_t dword  = 0;
+		uint32_t result = 0;
+	};
+	struct BitcastInverseSlot {
+		uint64_t epoch    = 0;
+		uint32_t dst      = 0;
+		uint32_t src_type = 0;
+		uint32_t src      = 0;
+	};
+	struct UnaryKeyCseSlot {
+		uint64_t epoch  = 0;
+		uint32_t value  = 0;
+		uint32_t result = 0;
+	};
+	struct InvocationIdCacheSlot {
+		uint64_t epoch     = 0;
+		uint32_t lane_half = 0;
+		uint32_t result    = 0;
+	};
 	std::array<BinaryCseSlot, 64>                    binary_cse {};
 	std::array<UnaryCseSlot, 64>                     unary_cse {};
 	std::array<SelectCseSlot, 64>                    select_cse {};
+	std::array<ShaderDataCseSlot, 64>                shader_data_cse {};
+	std::array<BitcastInverseSlot, 64>               bitcast_inverse {};
+	std::array<UnaryKeyCseSlot, 64>                  flush_f32_cse {};
+	std::array<UnaryKeyCseSlot, 64>                  fabs_f32_cse {};
+	InvocationIdCacheSlot                            subgroup_id_cache {};
+	InvocationIdCacheSlot                            local_index_cache {};
 	std::array<uint32_t, 3>                          bool_vector_types {};
 	std::array<uint32_t, 3>                          u32_vector_types {};
 	std::array<uint32_t, 3>                          i32_vector_types {};
@@ -1116,8 +1143,48 @@ uint32_t EmitMemoryElementPointer(EmitterState& state, const MemoryResourceAcces
 uint32_t EmitStorageBufferElementPointer(EmitterState& state, const MemoryResourceAccess& access,
                                          uint32_t index, uint32_t pointer_type);
 
-inline constexpr auto EmitTBufferSelectF32 =
-    EmitNative<spv::OpSelect, IR::Type::F32, uint32_t, uint32_t, uint32_t>;
+inline uint32_t EmitTrackedBitcast(EmitterState& state, uint32_t dst_type, uint32_t src_type,
+                                   uint32_t value) {
+	const bool can_cse = !state.builder.InPrologue();
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t probe_h = value * 0x9e3779b1u;
+		const size_t   probe   = (probe_h ^ (probe_h >> 16u)) & (state.bitcast_inverse.size() - 1u);
+		const auto&    entry   = state.bitcast_inverse[probe];
+		if (entry.epoch == epoch && entry.dst == value && entry.src_type == dst_type) {
+			if (state.profile.f32_product_no_contraction && state.f32_products.contains(value)) {
+				state.f32_products.insert(entry.src);
+			}
+			return entry.src;
+		}
+	}
+	const auto result = Unary(state, spv::OpBitcast, dst_type, value);
+	if (can_cse) {
+		const uint32_t store_h = result * 0x9e3779b1u;
+		const size_t   store   = (store_h ^ (store_h >> 16u)) & (state.bitcast_inverse.size() - 1u);
+		state.bitcast_inverse[store] = {epoch, result, src_type, value};
+	}
+	if (state.profile.f32_product_no_contraction && state.f32_products.contains(value)) {
+		state.f32_products.insert(result);
+	}
+	return result;
+}
+
+inline uint32_t EmitTrackedSelect(EmitterState& state, uint32_t type, uint32_t condition,
+                                  uint32_t true_value, uint32_t false_value) {
+	const auto result = Select(state, type, condition, true_value, false_value);
+	if (state.profile.f32_product_no_contraction &&
+	    (state.f32_products.contains(true_value) || state.f32_products.contains(false_value))) {
+		state.f32_products.insert(result);
+	}
+	return result;
+}
+
+inline uint32_t EmitTBufferSelectF32(EmitterState& state, uint32_t condition, uint32_t true_value,
+                                     uint32_t false_value) {
+	return EmitTrackedSelect(state, TypeF32(state), condition, true_value, false_value);
+}
 
 bool IsSignedFormatComponent(Format::ComponentType type);
 
@@ -1148,8 +1215,10 @@ uint32_t EmitDsFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_
 
 uint32_t EmitDsSwizzleTargetLane(EmitterState& state, uint32_t subid, uint32_t control);
 
-inline constexpr auto EmitSelectValueU32 =
-    EmitNative<spv::OpSelect, IR::Type::U32, uint32_t, uint32_t, uint32_t>;
+inline uint32_t EmitSelectValueU32(EmitterState& state, uint32_t condition, uint32_t true_value,
+                                    uint32_t false_value) {
+	return EmitTrackedSelect(state, TypeU32(state), condition, true_value, false_value);
+}
 
 uint32_t EmitAndConstant(EmitterState& state, uint32_t value, uint32_t mask);
 
@@ -1160,9 +1229,13 @@ inline uint32_t EmitOrU32(EmitterState& state, uint32_t lhs, uint32_t rhs) {
 uint32_t EmitCompareU32Constant(EmitterState& state, spv::Op opcode, uint32_t value,
                                 uint32_t constant);
 
-inline constexpr auto EmitBitcastF32ToU32 = EmitNative<spv::OpBitcast, IR::Type::U32, uint32_t>;
+inline uint32_t EmitBitcastF32ToU32(EmitterState& state, uint32_t value) {
+	return EmitTrackedBitcast(state, TypeU32(state), TypeF32(state), value);
+}
 
-inline constexpr auto EmitBitcastU32ToF32 = EmitNative<spv::OpBitcast, IR::Type::F32, uint32_t>;
+inline uint32_t EmitBitcastU32ToF32(EmitterState& state, uint32_t value) {
+	return EmitTrackedBitcast(state, TypeF32(state), TypeU32(state), value);
+}
 
 inline uint32_t EmitAndU32(EmitterState& state, uint32_t lhs, uint32_t rhs) {
 	return Binary(state, spv::OpBitwiseAnd, TypeU32(state), lhs, rhs);
@@ -1197,7 +1270,25 @@ uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signe
 
 inline constexpr auto EmitFNegateValue = EmitNative<spv::OpFNegate, IR::Type::F32, uint32_t>;
 
-inline constexpr auto EmitFAbsValue = EmitGlsl<GLSLstd450FAbs, IR::Type::F32, uint32_t>;
+inline uint32_t EmitFAbsValue(EmitterState& state, uint32_t value) {
+	const bool can_cse = !state.builder.InPrologue();
+	size_t     slot    = 0;
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t h = value * 0x9e3779b1u;
+		slot = (h ^ (h >> 16u)) & (state.fabs_f32_cse.size() - 1u);
+		const auto& entry = state.fabs_f32_cse[slot];
+		if (entry.epoch == epoch && entry.value == value) {
+			return entry.result;
+		}
+	}
+	const auto result = EmitGlsl<GLSLstd450FAbs, IR::Type::F32>(state, value);
+	if (can_cse) {
+		state.fabs_f32_cse[slot] = {epoch, value, result};
+	}
+	return result;
+}
 
 uint32_t EmitF16BitsToF32(EmitterState& state, uint32_t bits);
 uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits);
