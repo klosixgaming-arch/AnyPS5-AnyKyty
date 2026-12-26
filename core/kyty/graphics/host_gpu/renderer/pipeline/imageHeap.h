@@ -176,8 +176,9 @@ private:
 		bool     freed       = false;
 		bool     evicting    = false;
 		bool     parked      = false;
-		bool     dcc_settled = false;
-		bool     dcc_watched = false;
+		bool     dcc_settled     = false;
+		bool     dcc_watched     = false;
+		bool     deferred_update = false;
 	};
 
 	struct Candidate {
@@ -434,7 +435,8 @@ private:
 		size_t                   order       = 0;
 		uint64_t                 draw        = 0;
 		uint32_t                 idle        = 0;
-		uint32_t                 dcc_active_count = 0;
+		uint32_t                 dcc_active_count      = 0;
+		uint32_t                 deferred_update_count = 0;
 	};
 
 	struct ListCopy {
@@ -557,6 +559,7 @@ private:
 	void     PushDccActive(DccEntry&& entry);
 	void     EraseDccActiveAt(size_t pos);
 	void     SetElementTable(uint32_t index, bool value);
+	void     SetElementDeferredUpdate(uint32_t index, bool value);
 	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
 	static void        ExpandWatchedBounds(GuestPageFilter& filter, const Discovery& last,
 	                                       const TextureCache::ColorClearWatchAliases& aliases) noexcept;
@@ -719,6 +722,7 @@ private:
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
 	bool                                                                m_away_dirty = false;
 	std::vector<ImageId>                                                m_rebind_update_ids;
+	std::vector<std::pair<uint64_t, ImageId>>                           m_promoted_deferred;
 	std::vector<DccEntry>                                               m_rebind_demoted;
 	std::vector<ImageId>                                                m_rebind_refresh;
 	std::vector<Image::HeapChange>                                      m_commit_keep;

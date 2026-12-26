@@ -1065,6 +1065,7 @@ void ImageHeap::Forget(uint32_t index) {
 }
 
 void ImageHeap::UnpinImage(uint32_t index) {
+	SetElementDeferredUpdate(index, false);
 	const auto& element = m_elements[index];
 	if (!element.image) return;
 	const auto found = m_by_serial.find(element.serial);
@@ -1415,12 +1416,14 @@ void ImageHeap::Link(List& list, size_t slot, uint32_t entry) {
 	list.uses[slot]    = static_cast<uint32_t>(element_uses.size());
 	element_uses.push_back({.list = &list, .slot = static_cast<uint32_t>(slot)});
 	if (m_elements[index].dcc_active_pos != UINT32_MAX) ++list.dcc_active_count;
+	if (m_elements[index].deferred_update) ++list.deferred_update_count;
 }
 
 void ImageHeap::Unlink(List& list, size_t slot, uint32_t entry) {
 	const auto index = entry & ElementMask;
 	if (index == 0u) return;
 	if (m_elements[index].dcc_active_pos != UINT32_MAX) --list.dcc_active_count;
+	if (m_elements[index].deferred_update) --list.deferred_update_count;
 	auto&      element_uses = m_uses[index];
 	const auto position     = list.uses[slot];
 	const auto moved        = element_uses.back();
@@ -1552,6 +1555,7 @@ void ImageHeap::Retire() {
 }
 
 void ImageHeap::Mark(uint32_t index, State state) {
+	SetElementDeferredUpdate(index, false);
 	auto& element = m_elements[index];
 	element.state = state;
 	if (element.dcc_active_pos != UINT32_MAX) m_dcc_active_needs_sweep = true;
@@ -3188,10 +3192,27 @@ bool WatchedChunkCpuEpochFor(const BufferCache& buffers, IterFn&& all_watched, u
 
 }
 
+void ImageHeap::SetElementDeferredUpdate(uint32_t index, bool value) {
+	auto& element = m_elements[index];
+	if (element.deferred_update == value) return;
+	element.deferred_update = value;
+	if (value) {
+		for (const auto& use: m_uses[index]) ++use.list->deferred_update_count;
+	} else {
+		for (const auto& use: m_uses[index]) --use.list->deferred_update_count;
+	}
+}
+
 void ImageHeap::SetElementTable(uint32_t index, bool value) {
 	auto& element = m_elements[index];
 	if (element.table == value) return;
 	element.table = value;
+	if (value && element.deferred_update) {
+		SetElementDeferredUpdate(index, false);
+		if (!element.freed && element.state == State::Live && element.image) {
+			m_promoted_deferred.emplace_back(element.serial, element.image);
+		}
+	}
 	if (element.dcc_active_pos != UINT32_MAX) {
 		if (value) {
 			++m_dcc_active_table_count;
@@ -3715,11 +3736,12 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	};
 	if (m_check) FinishChecks();
 	TakeChanges();
-	bool stale = false;
-	if (!m_changes.empty()) {
+	bool       stale       = false;
+	const bool had_changes = !m_changes.empty();
+	m_rebind_update_ids.clear();
+	if (had_changes) {
 		m_rebind_stats.changes += m_changes.size();
 		cost.changes += m_changes.size();
-		m_rebind_update_ids.clear();
 		std::erase_if(m_changes, [&](const Image::HeapChange& change) {
 			const auto id = CurrentImage(change);
 			if (id) {
@@ -3728,18 +3750,38 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				if (change.layout_only && !image.HasPendingHtileClear() && image.stencil_ids.empty()) {
 					image.tick_accessed_last = textures.m_gc_tick;
 				} else {
-					if (const auto by_serial = m_by_serial.find(change.serial);
-					    by_serial != m_by_serial.end()) {
-						Common::SmallVector<uint32_t, 8> live_slots;
+					const auto                       by_serial    = m_by_serial.find(change.serial);
+					const bool                       have_serial  = by_serial != m_by_serial.end();
+					bool                             all_inactive = false;
+					Common::SmallVector<uint32_t, 8> live_slots;
+					if (have_serial) {
+						all_inactive = true;
 						for (const auto idx: by_serial->second) {
 							const auto& el = m_elements[idx];
-							if (!el.freed && !el.parked && !el.evicting && el.state == State::Live &&
-							    el.serial == change.serial) {
-								live_slots.push_back(idx);
+							if (el.freed || el.parked || el.state != State::Live || el.serial != change.serial) {
+								continue;
+							}
+							if (el.evicting) {
+								all_inactive = false;
+								continue;
+							}
+							live_slots.push_back(idx);
+							if (all_inactive) {
+								if (el.table) {
+									all_inactive = false;
+								} else {
+									for (const auto& use: m_uses[idx]) {
+										if (use.list->active) {
+											all_inactive = false;
+											break;
+										}
+									}
+								}
 							}
 						}
 						if (live_slots.size() == 0) {
-							skip_update = true;
+							all_inactive = false;
+							skip_update  = true;
 						} else if (image.IsBufferModified() && !image.IsGpuModified() &&
 						           !image.binding.is_target && !image.binding.shader_write &&
 						           !image.binding.is_bound && image.table_pins == 0 &&
@@ -3771,7 +3813,12 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 							}
 						}
 					}
+					if (!skip_update && all_inactive) {
+						for (const auto idx: live_slots) SetElementDeferredUpdate(idx, true);
+						skip_update = true;
+					}
 					if (!skip_update) {
+						for (const auto idx: live_slots) SetElementDeferredUpdate(idx, false);
 						++cost.updates;
 						m_rebind_update_ids.push_back(id);
 					}
@@ -3782,10 +3829,79 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			}
 			return static_cast<bool>(id);
 		});
-		if (!m_rebind_update_ids.empty()) {
-			textures.UpdateImages(m_rebind_update_ids, true);
+	}
+	const auto clear_deferred_serial = [&](uint64_t serial, uint32_t fallback_index) {
+		if (const auto by_serial = m_by_serial.find(serial); by_serial != m_by_serial.end()) {
+			for (const auto peer: by_serial->second) {
+				if (m_elements[peer].deferred_update && m_elements[peer].serial == serial) {
+					SetElementDeferredUpdate(peer, false);
+				}
+			}
+		} else if (fallback_index != 0u) {
+			SetElementDeferredUpdate(fallback_index, false);
 		}
+	};
+	const auto needs_deferred_update = [](const Image& image) {
+		return image.IsBufferModified() || image.IsCpuDirty() || !image.IsTracked() ||
+		       image.HasPendingHtileClear() || !image.stencil_ids.empty();
+	};
+	if (!m_promoted_deferred.empty()) {
+		for (const auto& [serial, id]: m_promoted_deferred) {
+			clear_deferred_serial(serial, 0u);
+			auto* image = textures.m_slot_images.try_get(id);
+			if (image == nullptr || image->serial != serial || !image->registered || image->depth_id) {
+				continue;
+			}
+			if (needs_deferred_update(*image)) {
+				if (std::ranges::find(m_rebind_update_ids, id) == m_rebind_update_ids.end()) {
+					++cost.updates;
+					m_rebind_update_ids.push_back(id);
+				}
+			} else {
+				image->tick_accessed_last = textures.m_gc_tick;
+			}
+			NoteAway(serial, id);
+		}
+		m_promoted_deferred.clear();
+	}
+	if (!m_active_lists.empty()) {
+		for (const auto* list: m_active_lists) {
+			if (list->deferred_update_count == 0u) continue;
+			for (const uint32_t slot_entry: list->slots) {
+				const auto index = slot_entry & ElementMask;
+				if (index == 0u || !m_elements[index].deferred_update) continue;
+				const auto serial = m_elements[index].serial;
+				const auto id     = m_elements[index].image;
+				clear_deferred_serial(serial, index);
+				const auto& el = m_elements[index];
+				if (!el.freed && !el.parked && el.state == State::Live && id) {
+					auto* image = textures.m_slot_images.try_get(id);
+					if (image == nullptr || image->serial != serial || !image->registered || image->depth_id) {
+						Mark(index, State::Stale);
+						stale = true;
+					} else {
+						if (needs_deferred_update(*image)) {
+							if (std::ranges::find(m_rebind_update_ids, id) == m_rebind_update_ids.end()) {
+								++cost.updates;
+								m_rebind_update_ids.push_back(id);
+							}
+						} else {
+							image->tick_accessed_last = textures.m_gc_tick;
+						}
+						NoteAway(serial, id);
+					}
+				}
+				if (list->deferred_update_count == 0u) break;
+			}
+		}
+	}
+	if (!m_rebind_update_ids.empty()) {
+		textures.UpdateImages(m_rebind_update_ids, true);
+	}
+	if (had_changes || !m_rebind_update_ids.empty()) {
 		lap(cost.update_barriers);
+	}
+	if (had_changes) {
 		stale |= ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
 	}
 	const auto resolve = [&](const Element& element) {
@@ -4598,6 +4714,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		std::vector<Bound> bound;
 		m_rebind_refresh.clear();
 		const auto pin = [&](uint32_t index, TextureBinding& binding) {
+			SetElementDeferredUpdate(index, false);
 			auto& element = m_elements[index];
 			auto& image   = textures.GetImage(binding.image_id);
 			if (element.image != binding.image_id || element.serial != image.serial) {
