@@ -2094,6 +2094,271 @@ bool F32RangeAndSelectCse() {
 	return true;
 }
 
+bool SpirvEmitterCseAndRuntimeAddr() {
+	namespace Recompiler = KytyFuzz::Recompiler;
+	namespace IR         = KytyFuzz::IR;
+	namespace Gfx        = KytyFuzz::Gfx;
+	const auto compile   = [](std::span<const uint32_t> words, std::vector<uint32_t>& spirv) -> bool {
+		Common::SoftExitScope soft;
+		auto                  profile = KytyFuzz::Profile();
+		profile.float_min_max         = Recompiler::Spirv::FloatMinMax::OtherNanSelect;
+		profile.relaxed_float         = false;
+		std::vector<uint32_t> user_data(16u, 0u);
+		user_data[8]  = 0x10000u;
+		user_data[9]  = 0u;
+		user_data[10] = 4096u;
+		user_data[11] = 0xfacu | (4u << 12u) | (1u << 24u) | (3u << 28u);
+		Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = 64;
+		compute.host_subgroup_size = 64;
+		compute.threads_num[0]     = 64;
+		compute.threads_num[1]     = 1;
+		compute.threads_num[2]     = 1;
+		compute.thread_ids_num     = 1;
+		Recompiler::CompileOptions options;
+		options.stage              = KytyFuzz::ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x99f32005ull;
+		options.profile            = &profile;
+		options.user_data          = user_data;
+		options.input_info.compute = &compute;
+		const auto source     = Recompiler::PrepareShaderSource(words, options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		IR::ResourceSpecialization specialization;
+		specialization.buffers.resize(translated.program.info.buffers.size());
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		std::string validation;
+		if (compiled.spirv.empty() || !KytyFuzz::Valid(compiled.spirv, validation)) {
+			std::printf("spirv-emitter-cse-and-runtime-addr: FAILED invalid SPIR-V: %s\n", validation.c_str());
+			return false;
+		}
+		spirv = std::move(compiled.spirv);
+		return true;
+	};
+	struct Counts {
+		uint32_t fabs          = 0;
+		uint32_t fmul_zero     = 0;
+		uint32_t push_loads    = 0;
+		uint32_t mask_align4   = 0;
+		uint32_t mask_low2     = 0;
+	};
+	const auto scan = [](const std::vector<uint32_t>& spirv) -> Counts {
+		Counts c {};
+		std::set<uint32_t> f32_zero_ids;
+		std::set<uint32_t> u32_mask_align4_ids;
+		std::set<uint32_t> u32_mask_low2_ids;
+		std::set<uint32_t> push_ptr_types;
+		std::set<uint32_t> push_vars;
+		std::set<uint32_t> push_ptrs;
+		for (size_t off = 5u; off < spirv.size();) {
+			const uint32_t cnt = spirv[off] >> 16u;
+			if (cnt == 0u || off + cnt > spirv.size()) break;
+			const auto op = static_cast<spv::Op>(spirv[off] & 0xffffu);
+			if (op == spv::OpConstant && cnt == 4u && spirv[off + 3u] == 0u) {
+				f32_zero_ids.insert(spirv[off + 2u]);
+			} else if (op == spv::OpConstant && cnt == 4u && spirv[off + 3u] == ~3u) {
+				u32_mask_align4_ids.insert(spirv[off + 2u]);
+			} else if (op == spv::OpConstant && cnt == 4u && spirv[off + 3u] == 3u) {
+				u32_mask_low2_ids.insert(spirv[off + 2u]);
+			} else if (op == spv::OpTypePointer && cnt == 4u && spirv[off + 2u] == spv::StorageClassPushConstant) {
+				push_ptr_types.insert(spirv[off + 1u]);
+			} else if (op == spv::OpVariable && cnt >= 4u && spirv[off + 3u] == spv::StorageClassPushConstant) {
+				push_vars.insert(spirv[off + 2u]);
+			} else if (op == spv::OpAccessChain && cnt >= 4u &&
+			           (push_vars.contains(spirv[off + 3u]) || push_ptr_types.contains(spirv[off + 1u]))) {
+				push_ptrs.insert(spirv[off + 2u]);
+			} else if (op == spv::OpLoad && cnt >= 4u && push_ptrs.contains(spirv[off + 3u])) {
+				++c.push_loads;
+			} else if (op == spv::OpExtInst && cnt >= 6u && spirv[off + 4u] == GLSLstd450FAbs) {
+				++c.fabs;
+			} else if (op == spv::OpFMul && cnt == 5u &&
+			           (f32_zero_ids.contains(spirv[off + 3u]) || f32_zero_ids.contains(spirv[off + 4u]))) {
+				++c.fmul_zero;
+			} else if (op == spv::OpBitwiseAnd && cnt == 5u) {
+				if (u32_mask_align4_ids.contains(spirv[off + 4u])) ++c.mask_align4;
+				if (u32_mask_low2_ids.contains(spirv[off + 4u])) ++c.mask_low2;
+			}
+			off += cnt;
+		}
+		return c;
+	};
+	const std::vector<uint32_t> shared_denorm_flush {
+	    0x7e000200u, 0x7e085500u, 0x7e0a6700u, 0x06080b04u,
+	    0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> bitcast_cancel_and_fabs_cse {
+	    0x7e000200u, 0x7e020281u, 0x7e085500u, 0x7c040080u, 0x020a0280u, 0x06080b04u,
+	    0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> s0_once {
+	    0x7e000200u, 0x06080100u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> s0_twice {
+	    0x7e000200u, 0x7e020200u, 0x06080300u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	std::vector<uint32_t> spv;
+	if (!compile(shared_denorm_flush, spv)) return false;
+	const auto c1 = scan(spv);
+	if (c1.fabs != 1u || c1.fmul_zero != 1u) {
+		std::printf("spirv-emitter-cse-and-runtime-addr: FAILED shared_denorm_flush fabs=%u fmul_zero=%u\n",
+		            c1.fabs, c1.fmul_zero);
+		return false;
+	}
+	if (!compile(bitcast_cancel_and_fabs_cse, spv)) return false;
+	const auto c2 = scan(spv);
+	if (c2.fabs != 1u) {
+		std::printf("spirv-emitter-cse-and-runtime-addr: FAILED bitcast_cancel_and_fabs_cse fabs=%u\n", c2.fabs);
+		return false;
+	}
+	if (!compile(s0_once, spv)) return false;
+	const auto c3a = scan(spv);
+	if (!compile(s0_twice, spv)) return false;
+	const auto c3b = scan(spv);
+	if (c3b.push_loads != c3a.push_loads) {
+		std::printf("spirv-emitter-cse-and-runtime-addr: FAILED shader_data_cse once=%u twice=%u\n",
+		            c3a.push_loads, c3b.push_loads);
+		return false;
+	}
+	{
+		Common::SoftExitScope soft;
+		IR::Program program;
+		program.stage           = Gfx::ShaderType::Compute;
+		program.wave_size       = 64u;
+		program.user_data_count = 16u;
+		program.block_storage.push_back(std::make_unique<IR::Block>());
+		auto& block = *program.block_storage.back();
+		program.blocks.push_back(&block);
+		block.terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+		auto& s8  = block.AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(8u))});
+		auto& s9  = block.AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(9u))});
+		auto& s10 = block.AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(10u))});
+		auto& s11 = block.AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(11u))});
+		auto& buf = block.AppendNewInst(IR::ValueOpcode::GetBufferResource,
+		                                {IR::Value(&s8), IR::Value(&s9), IR::Value(&s10), IR::Value(&s11)});
+		IR::MemoryInfo mem {};
+		mem.kind        = IR::ResourceKind::Buffer;
+		mem.resource    = 0u;
+		mem.data_dwords = 1u;
+		mem.idxen       = true;
+		mem.offen       = true;
+		mem.offset      = 0u;
+		program.memory_info.push_back(mem);
+		auto& idx = block.AppendNewInst(IR::ValueOpcode::GetBuiltin,
+		                                {IR::Value(static_cast<uint32_t>(IR::StageInputKind::GlobalInvocationId)),
+		                                 IR::Value(0u)});
+		auto& val = block.AppendNewInst(IR::ValueOpcode::LoadBufferU32,
+		                                {IR::Value(&buf), IR::Value(&idx), IR::Value(0u), IR::Value(0u),
+		                                 IR::Value(true)},
+		                                std::bit_cast<uint64_t>(IR::MemoryFlags {.index = 0u}));
+		IR::MemoryInfo store_mem = mem;
+		program.memory_info.push_back(store_mem);
+		block.AppendNewInst(IR::ValueOpcode::StoreBufferU32,
+		                    {IR::Value(&buf), IR::Value(&idx), IR::Value(4u), IR::Value(0u),
+		                     IR::Value(&val), IR::Value(true)},
+		                    std::bit_cast<uint64_t>(IR::MemoryFlags {.index = 1u}));
+		IR::BufferResource br {};
+		br.source           = UINT32_MAX;
+		br.descriptor_index = 0u;
+		br.packed_stride    = IR::RuntimeBufferAddressing | IR::RuntimeBufferStride | IR::ExactBufferBounds;
+		br.written          = true;
+		program.info.buffers.push_back(br);
+		Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = 64u;
+		compute.host_subgroup_size = 64u;
+		compute.threads_num[0]     = 64u;
+		compute.threads_num[1]     = 1u;
+		compute.threads_num[2]     = 1u;
+		compute.thread_ids_num     = 1u;
+		program.srt_plan_complete          = true;
+		program.resource_tracking_complete = true;
+		IR::CollectShaderInfo(program, {.compute = &compute});
+		if (!program.info.buffers.empty()) {
+			program.info.buffers[0].source        = UINT32_MAX;
+			program.info.buffers[0].packed_stride =
+			    IR::RuntimeBufferAddressing | IR::RuntimeBufferStride | IR::ExactBufferBounds;
+		}
+		const auto profile = KytyFuzz::Profile();
+		const auto rt_spv  = Recompiler::Spirv::EmitProgram(program, {.compute = &compute}, 0u, profile);
+		std::string validation;
+		if (rt_spv.empty() || !KytyFuzz::Valid(rt_spv, validation)) {
+			std::printf("spirv-emitter-cse-and-runtime-addr: FAILED runtime_addr invalid SPIR-V: %s\n",
+			            validation.c_str());
+			return false;
+		}
+		const auto c4 = scan(rt_spv);
+		if (c4.mask_align4 != 0u || c4.mask_low2 != 0u) {
+			std::printf("spirv-emitter-cse-and-runtime-addr: FAILED runtime_addr_unswizzled align4=%u low2=%u\n",
+			            c4.mask_align4, c4.mask_low2);
+			return false;
+		}
+	}
+	{
+		const auto emit_bitcast_chain = [](bool with_chain, uint32_t& out_bitcasts) -> bool {
+			Common::SoftExitScope soft;
+			IR::Program program;
+			program.stage     = Gfx::ShaderType::Pixel;
+			program.wave_size = 64u;
+			program.block_storage.push_back(std::make_unique<IR::Block>());
+			auto& block = *program.block_storage.back();
+			program.blocks.push_back(&block);
+			block.terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+			auto& u0 = block.AppendNewInst(
+			    IR::ValueOpcode::GetBuiltin,
+			    {IR::Value(static_cast<uint32_t>(IR::StageInputKind::FragCoord)), IR::Value(0u)});
+			IR::Value result(&u0);
+			if (with_chain) {
+				auto& f1 = block.AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&u0)});
+				auto& u2 = block.AppendNewInst(IR::ValueOpcode::BitCastU32F32, {IR::Value(&f1)});
+				auto& f3 = block.AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&u2)});
+				auto& u4 = block.AppendNewInst(IR::ValueOpcode::BitCastU32F32, {IR::Value(&f3)});
+				result   = IR::Value(&u4);
+			}
+			auto& out = block.AppendNewInst(
+			    IR::ValueOpcode::CompositeConstructU32x4,
+			    {result, IR::Value(0u), IR::Value(0u), IR::Value(0x3f800000u)});
+			program.export_info.push_back({IR::ExportTargetKind::Mrt, 0u, 0xfu, false, false});
+			block.AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out), IR::Value(true)},
+			                    std::bit_cast<uint64_t>(IR::ExportFlags {.index = 0u}));
+			Gfx::ShaderPixelInputInfo pixel {};
+			pixel.wave_size             = 64u;
+			pixel.target_shader_mask    = 0xfu;
+			pixel.target_output_mode[0] = 9u;
+			pixel.target_export_mapping.fill({});
+			program.srt_plan_complete          = true;
+			program.resource_tracking_complete = true;
+			IR::CollectShaderInfo(program, {.pixel = &pixel});
+			const auto profile = KytyFuzz::Profile();
+			const auto bc_spv  = Recompiler::Spirv::EmitProgram(program, {.pixel = &pixel},
+			                                                    IR::PushData::PixelStart, profile);
+			std::string validation;
+			if (bc_spv.empty() || !KytyFuzz::Valid(bc_spv, validation)) {
+				std::printf("spirv-emitter-cse-and-runtime-addr: FAILED bitcast_roundtrip invalid SPIR-V: %s\n",
+				            validation.c_str());
+				return false;
+			}
+			out_bitcasts = 0u;
+			for (size_t off = 5u; off < bc_spv.size();) {
+				const uint32_t cnt = bc_spv[off] >> 16u;
+				if (cnt == 0u || off + cnt > bc_spv.size()) break;
+				if (static_cast<spv::Op>(bc_spv[off] & 0xffffu) == spv::OpBitcast) ++out_bitcasts;
+				off += cnt;
+			}
+			return true;
+		};
+		uint32_t base_bitcasts  = 0u;
+		uint32_t chain_bitcasts = 0u;
+		if (!emit_bitcast_chain(false, base_bitcasts) || !emit_bitcast_chain(true, chain_bitcasts)) {
+			return false;
+		}
+		if (chain_bitcasts > base_bitcasts + 1u) {
+			std::printf("spirv-emitter-cse-and-runtime-addr: FAILED bitcast_roundtrip_cancel base=%u chain=%u\n",
+			            base_bitcasts, chain_bitcasts);
+			return false;
+		}
+	}
+	return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -2259,6 +2524,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!F32RangeAndSelectCse()) return 1;
 		std::printf("f32-range-and-select-cse: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "spirv-emitter-cse-and-runtime-addr") {
+		found = true;
+		if (!SpirvEmitterCseAndRuntimeAddr()) return 1;
+		std::printf("spirv-emitter-cse-and-runtime-addr: ok\n");
 	}
 	if (!found) {
 		std::printf("kyty_shim_recompiler_robustness: unknown case %s\n", argv[1]);

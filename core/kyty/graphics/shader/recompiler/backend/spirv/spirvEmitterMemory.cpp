@@ -140,6 +140,13 @@ uint32_t RuntimeBufferAddress(EmitterState& state, EmitterState::BufferBounds& b
 		});
 	}
 	if (immediate != 0u) offset = Binary(state, spv::OpIAdd, u32, offset, ConstantU32(state, immediate));
+	if (bounds.swizzle_shift == ConstantU32(state, 0)) {
+		const auto scaled = index == ConstantU32(state, 0)
+		                        ? ConstantU32(state, 0)
+		                        : Binary(state, spv::OpIMul, u32, index, stride);
+		const auto address = Binary(state, spv::OpIAdd, u32, scaled, offset);
+		return Binary(state, spv::OpIAdd, u32, address, soffset);
+	}
 	const auto shift = bounds.swizzle_shift;
 	const auto record = Binary(state, spv::OpIAdd, u32,
 	                           Binary(state, spv::OpIMul, u32,

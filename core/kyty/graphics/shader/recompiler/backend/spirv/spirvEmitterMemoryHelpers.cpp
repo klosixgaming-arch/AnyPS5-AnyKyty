@@ -29,13 +29,27 @@ uint32_t EmitShaderDataDwordLoad(EmitterState& state, uint32_t dword_index) {
 	if (state.program.bindings.UsesPushData()) {
 		dword_index += state.program.bindings.push_data_start_dword;
 	}
-	return EmitShaderDataDwordLoadAt(state, ConstantU32(state, dword_index));
+	const bool can_cse = !state.builder.InPrologue();
+	size_t     slot    = 0;
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t h = dword_index * 0x9e3779b1u;
+		slot = (h ^ (h >> 16u)) & (state.shader_data_cse.size() - 1u);
+		const auto& entry = state.shader_data_cse[slot];
+		if (entry.epoch == epoch && entry.dword == dword_index) {
+			return entry.result;
+		}
+	}
+	const auto result = EmitShaderDataDwordLoadAt(state, ConstantU32(state, dword_index));
+	if (can_cse) {
+		state.shader_data_cse[slot] = {epoch, dword_index, result};
+	}
+	return result;
 }
 
 uint32_t EmitBinaryU32(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32_t rhs) {
-	const auto ret = state.builder.AllocateId();
-	state.builder.AddFunction(opcode, TypeU32(state), ret, lhs, rhs);
-	return ret;
+	return Binary(state, opcode, TypeU32(state), lhs, rhs);
 }
 
 uint32_t LoadUniformBufferWord(EmitterState& state, uint32_t uniform_index, uint32_t element) {
@@ -602,9 +616,7 @@ MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::
 
 uint32_t EmitMemoryElementInBounds(EmitterState& state, const MemoryResourceAccess& access,
                                    uint32_t index) {
-	const auto in_bounds = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), in_bounds, index, access.length);
-	return in_bounds;
+	return Binary(state, spv::OpULessThan, TypeBool(state), index, access.length);
 }
 
 uint32_t EmitStorageElementInBounds(EmitterState& state, const MemoryResourceAccess& access,

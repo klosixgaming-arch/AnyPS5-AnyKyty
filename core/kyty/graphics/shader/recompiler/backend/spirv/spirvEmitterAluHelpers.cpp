@@ -548,13 +548,27 @@ uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value) {
 	if (state.profile.relaxed_float) {
 		return value;
 	}
-	const auto magnitude = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpExtInst, TypeF32(state), magnitude, GlslStd450(state),
-	                          GLSLstd450FAbs, value);
+	const bool can_cse = !state.builder.InPrologue();
+	size_t     slot    = 0;
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t h = value * 0x9e3779b1u;
+		slot = (h ^ (h >> 16u)) & (state.flush_f32_cse.size() - 1u);
+		const auto& entry = state.flush_f32_cse[slot];
+		if (entry.epoch == epoch && entry.value == value) {
+			return entry.result;
+		}
+	}
+	const auto magnitude = EmitFAbsValue(state, value);
 	const auto denormal = Binary(state, spv::OpFOrdLessThan, TypeBool(state), magnitude,
 	                             ConstantF32(state, 0x00800000u));
-	return Select(state, TypeF32(state), denormal,
-	              Binary(state, spv::OpFMul, TypeF32(state), value, ConstantF32(state, 0)), value);
+	const auto result = Select(state, TypeF32(state), denormal,
+	                           Binary(state, spv::OpFMul, TypeF32(state), value, ConstantF32(state, 0)), value);
+	if (can_cse) {
+		state.flush_f32_cse[slot] = {epoch, value, result};
+	}
+	return result;
 }
 
 uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signed_zero) {
