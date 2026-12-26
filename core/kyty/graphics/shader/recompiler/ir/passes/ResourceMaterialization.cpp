@@ -2907,7 +2907,7 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 				continue;
 			}
 			if (term.kind == CFG::TerminatorKind::ConditionalBranch && early_out_pred.IsEmpty()) {
-				const auto* cond = block->condition.ResolveInstruction();
+				const auto* cond = block->condition.Resolve().TryInstruction();
 				if (cond == nullptr || cond->GetOpcode() != ValueOpcode::ConditionRef) return {};
 				const auto kind = cond->Flags<CFG::BranchCondition>();
 				if (kind != CFG::BranchCondition::ExecNonZero) {
@@ -2955,7 +2955,7 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 			return {};
 		const auto& image = program.info.images[memory.resource];
 		if (image.read || image.atomic || image.mip_mode != ImageMipMode::None) return {};
-		const auto* address = store->Arg(1).ResolveInstruction();
+		const auto* address = store->Arg(1).Resolve().TryInstruction();
 		if (address == nullptr || address->GetOpcode() != ValueOpcode::MakeImageAddress) return {};
 		if (memory.dmask == 1 && memory.image_dimension == Decoder::ImageDimension::Dim2DArray &&
 		    store->Arg(3).Resolve() == Value(true) && early_out_pred.IsEmpty()) {
@@ -2969,7 +2969,7 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 				}
 				result.fill.group_stride[axis] = static_cast<uint32_t>((*index)[2]);
 			}
-			const auto* values = store->Arg(2).ResolveInstruction();
+			const auto* values = store->Arg(2).Resolve().TryInstruction();
 			if (values == nullptr || values->GetOpcode() != ValueOpcode::CompositeConstructU32x4)
 				return {};
 			result.fill.kind  = UniformFillKind::Image;
@@ -3106,7 +3106,7 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 					if (elem == nullptr || elem->GetOpcode() != extracts[words - 2] ||
 					    elem->Arg(1).Resolve() != Value(i))
 						return {};
-					const auto* source_inst = elem->Arg(0).ResolveInstruction();
+					const auto* source_inst = elem->Arg(0).Resolve().TryInstruction();
 					if (source_inst == nullptr || (common != nullptr && common != source_inst)) return {};
 					common = source_inst;
 				}
@@ -3218,7 +3218,7 @@ static std::vector<ImageOverwritePlan> AnalyzeImageOverwrites(const Program& pro
 			}
 			if (term.kind == CFG::TerminatorKind::ConditionalBranch && early_out_pred.IsEmpty() &&
 			    !block_has_image_write(main_block)) {
-				const auto* cond = main_block->condition.ResolveInstruction();
+				const auto* cond = main_block->condition.Resolve().TryInstruction();
 				if (cond != nullptr && cond->GetOpcode() == ValueOpcode::ConditionRef) {
 					const auto kind = cond->Flags<CFG::BranchCondition>();
 					if (kind == CFG::BranchCondition::ExecNonZero) {
@@ -3316,7 +3316,7 @@ static std::vector<ImageOverwritePlan> AnalyzeImageOverwrites(const Program& pro
 			    program.descriptor_sources[image.source].indirect_descriptor.has_value()) {
 				continue;
 			}
-			const auto* address = inst.Arg(1).ResolveInstruction();
+			const auto* address = inst.Arg(1).Resolve().TryInstruction();
 			if (address == nullptr || address->GetOpcode() != ValueOpcode::MakeImageAddress) continue;
 			const Value guard = inst.Arg(3).Resolve();
 			const auto  resolve_u32 = [&](Value value) {
