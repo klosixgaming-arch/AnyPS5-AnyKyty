@@ -51,6 +51,17 @@ struct ImageHeapReadsTestAccess {
 	static uint32_t ReadStamp(const ImageHeap& heap, uint32_t slot) { return heap.m_read_stamps.Stamp(slot); }
 
 	static Image* Find(TextureCache& textures, ImageId id) { return textures.m_slot_images.try_get(id); }
+	static void   ClearColorUnorm(TextureCache& textures, CommandBuffer& command, ImageId id, vk::Format format,
+	                              uint8_t value) {
+		Common::ScopedLock              lock {textures.m_lock};
+		vk::ClearValue                  clear {};
+		clear.color.float32[0] = static_cast<float>(value) / 255.0f;
+		clear.color.float32[1] = 0.0f;
+		clear.color.float32[2] = 0.0f;
+		clear.color.float32[3] = 1.0f;
+		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+		textures.ClearImage(command, id, format, range, clear);
+	}
 
 	static void Pressure(GraphicContext& graphics, uint64_t budget, uint64_t usage) {
 		graphics.m_memory_override_enabled = true;
@@ -1131,6 +1142,153 @@ void CheckReads(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	            static_cast<unsigned long long>(heap.Reads().readbacks));
 }
 
+void CheckDeferredListUpdates(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	if (!renderer.MapMemory(address, bytes)) {
+		Check(false, "map backing for deferred list update check");
+		return;
+	}
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto& heap     = renderer.GetImageHeap();
+	auto& buffers  = renderer.GetBufferCache();
+	auto& textures = renderer.GetTextureCache();
+	auto& executor = renderer.GetRenderExecutor();
+	RenderExecutorTestAccess::Reset(executor);
+
+	const uint64_t base_a = address + 0x20000u;
+	const uint64_t base_b = address + 0x24000u;
+	const auto     val_a  = HeapTexture(base_a);
+	const auto     val_b  = HeapTexture(base_b);
+	const auto     write_texels = [&](uint64_t base, uint8_t value) {
+		std::array<uint8_t, TexelCount> data {};
+		data.fill(value);
+		Libs::LibKernel::Memory::WriteBacking(base, data.data(), TexelCount);
+		buffers.InvalidateMemory(base, TexelCount);
+	};
+	write_texels(base_a, 0x22u);
+	write_texels(base_b, 0x33u);
+
+	IR::ImageResource root;
+	root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	int                                owner_a = 0;
+	int                                owner_b = 0;
+	std::array<IR::DescriptorValue, 1> vals_a {val_a};
+	std::array<IR::DescriptorValue, 1> vals_b {val_b};
+	const IR::ImageHeapList            list_a {.owner = &owner_a, .resource = 0u, .root = &root, .values = vals_a};
+	const IR::ImageHeapList            list_b {.owner = &owner_b, .resource = 0u, .root = &root, .values = vals_b};
+	IR::ImageHeapView                  view_a {};
+	IR::ImageHeapView                  view_b {};
+
+	Kernel kernel;
+	if (!MakeKernel(graphics, scheduler, kernel, Lanes)) {
+		Check(false, "create pipelines for deferred list update check");
+		return;
+	}
+
+	heap.BeginDraw();
+	Check(heap.AcquireList(list_a, view_a), "acquire list A initially");
+	heap.Rebind(executor);
+	const auto slot_a = Access::Slot(heap, val_a);
+	const auto id_a   = slot_a != 0u ? Access::ImageOf(heap, slot_a) : ImageId {};
+	auto*      img_a  = id_a ? Access::Find(textures, id_a) : nullptr;
+	Check(slot_a != 0u && img_a != nullptr, "list A resolves to a live image");
+	if (img_a == nullptr) {
+		scheduler.Finish();
+		renderer.UnmapMemory(address, bytes);
+		return;
+	}
+	Run(heap, scheduler, kernel, kernel.plain, slot_a, slot_a, 1u, 1u);
+	Wait(scheduler);
+	Check(SameTexel(Lanes0(kernel)[0], 0x22u), "list A samples initial texel value");
+
+	heap.BeginDraw();
+	Check(heap.AcquireList(list_b, view_b), "acquire list B initially");
+	heap.Rebind(executor);
+	const auto slot_b = Access::Slot(heap, val_b);
+	Check(slot_b != 0u, "list B resolves to a live slot");
+	Run(heap, scheduler, kernel, kernel.plain, slot_b, slot_b, 1u, 1u);
+	Wait(scheduler);
+	Check(SameTexel(Lanes0(kernel)[0], 0x33u), "list B samples initial texel value");
+
+	write_texels(base_a, 0x77u);
+	const auto uploads_before = img_a->uploads;
+	const auto updates_before = Access::Updates(heap);
+	img_a->MarkBufferModified();
+
+	heap.BeginDraw();
+	Check(heap.AcquireList(list_b, view_b), "re-acquire list B while list A is inactive");
+	heap.Rebind(executor);
+	Check(img_a->uploads == uploads_before && Access::Updates(heap) == updates_before && img_a->IsBufferModified(),
+	      "inactive list-only BufferModified image is deferred without uploading");
+	Run(heap, scheduler, kernel, kernel.plain, slot_b, slot_b, 1u, 1u);
+	Wait(scheduler);
+
+	Access::ClearColorUnorm(textures, scheduler.Current(), id_a, img_a->backing.format, 0xAAu);
+	heap.BeginDraw();
+	Check(heap.AcquireList(list_a, view_a), "re-acquire list A after full GPU overwrite");
+	heap.Rebind(executor);
+	Check(img_a->uploads == uploads_before && Access::Updates(heap) == updates_before && !img_a->IsBufferModified(),
+	      "deferred inactive list-only image skipped upload after GPU overwrite");
+	Run(heap, scheduler, kernel, kernel.plain, slot_a, slot_a, 1u, 1u);
+	Wait(scheduler);
+	Check(SameTexel(Lanes0(kernel)[0], 0xAAu), "list A samples GPU-overwritten texel cleanly after deferred skip");
+
+	write_texels(base_a, 0x55u);
+	img_a->MarkBufferModified();
+	heap.BeginDraw();
+	Check(heap.AcquireList(list_b, view_b), "run unrelated list B after second BufferModified");
+	heap.Rebind(executor);
+	Check(img_a->uploads == uploads_before && Access::Updates(heap) == updates_before && img_a->IsBufferModified(),
+	      "second inactive BufferModified stays deferred during unrelated list B");
+	Run(heap, scheduler, kernel, kernel.plain, slot_b, slot_b, 1u, 1u);
+	Wait(scheduler);
+
+	heap.BeginDraw();
+	Check(heap.AcquireList(list_a, view_a), "activate list A to flush deferred BufferModified");
+	heap.Rebind(executor);
+	Check(img_a->uploads == uploads_before + 1u && !img_a->IsBufferModified(),
+	      "activating list A flushes deferred BufferModified upload once");
+	Run(heap, scheduler, kernel, kernel.plain, slot_a, slot_a, 1u, 1u);
+	Wait(scheduler);
+	Check(SameTexel(Lanes0(kernel)[0], 0x55u), "list A samples newly uploaded BufferModified texel");
+
+	write_texels(base_a, 0xCCu);
+	const auto uploads_before_promote = img_a->uploads;
+	img_a->MarkBufferModified();
+	heap.BeginDraw();
+	Check(heap.AcquireList(list_b, view_b), "defer list A before bindless table promotion");
+	heap.Rebind(executor);
+	Check(img_a->uploads == uploads_before_promote && img_a->IsBufferModified(),
+	      "list A update stays deferred before table promotion");
+	Run(heap, scheduler, kernel, kernel.plain, slot_b, slot_b, 1u, 1u);
+	Wait(scheduler);
+
+	Libs::LibKernel::Memory::WriteBacking(address, val_a.dwords.data(), sizeof(val_a.dwords));
+	buffers.InvalidateMemory(address, sizeof(val_a.dwords));
+	const auto                 profile = IR::ImageTableHeapProfile(root, false);
+	const IR::ImageHeapRequest table_req {.base  = address,
+	                                      .size  = 32u,
+	                                      .step  = 32u,
+	                                      .count = 1u,
+	                                      .root  = &profile,
+	                                      .table = true};
+	IR::ImageHeapView table_view {};
+	heap.BeginDraw();
+	Check(heap.Acquire(table_req, table_view), "acquire bindless table promoting deferred list element");
+	heap.Rebind(executor);
+	Check(img_a->uploads == uploads_before_promote + 1u && !img_a->IsBufferModified(),
+	      "promoting deferred list element to bindless table flushes upload");
+	Run(heap, scheduler, kernel, kernel.plain, slot_a, slot_a, 1u, 1u);
+	Wait(scheduler);
+	Check(SameTexel(Lanes0(kernel)[0], 0xCCu), "promoted table element samples updated BufferModified texel");
+
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
+}
+
 std::vector<uint32_t> SlotWords(CommandScheduler& scheduler, GraphicContext& graphics, const ImageHeap& heap,
                                 uint64_t slots, uint32_t count) {
 	const auto* source = Access::SlotBuffer(heap, slots);
@@ -2021,6 +2179,7 @@ extern "C" int RunKytyImageHeapReadsTest(int argc, char** argv) {
 		CheckFixedArms(gpu.graphics, address, bytes);
 	} else {
 		CheckReads(gpu.graphics, address, bytes);
+		CheckDeferredListUpdates(gpu.graphics, address, bytes);
 	}
 	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");
 	return Finish();
