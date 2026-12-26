@@ -23,8 +23,8 @@ uint32_t              EmitConvertF16F32(EmitterState& state, uint32_t arg0);
 uint32_t              EmitF32ToF16Bits(EmitterState& state, uint32_t arg0);
 uint32_t              EmitConvertF32F16(EmitterState& state, uint32_t arg0);
 uint32_t              EmitConvertF32F16Lane(EmitterState& state, uint32_t bits, IR::Value lane);
-uint32_t              EmitConvertS32F32(EmitterState& state, uint32_t arg0);
-uint32_t              EmitConvertU32F32(EmitterState& state, uint32_t arg0);
+uint32_t              EmitConvertS32F32(ValueEmitContext& ctx, IR::Value arg0);
+uint32_t              EmitConvertU32F32(ValueEmitContext& ctx, IR::Value arg0);
 EMIT_NATIVE(ConvertF32S32, OpConvertSToF, F32, uint32_t)
 EMIT_NATIVE(ConvertF64S32, OpConvertSToF, F64, uint32_t)
 uint32_t              EmitConvertF32F64(EmitterState& state, uint32_t arg0);

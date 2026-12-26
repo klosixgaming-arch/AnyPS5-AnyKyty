@@ -57,7 +57,14 @@ uint32_t EmitFMinMax3(ValueEmitContext& ctx, IR::Value a, IR::Value b, IR::Value
 	return EmitMinMaxF32Value(ctx.state, ab, ctx.Def(c), max_value, ab_non_nan || IsKnownNonNanF32(c));
 }
 
-uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
+uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value, bool known_non_nan,
+                      bool known_unit_range) {
+	if (known_unit_range) {
+		return signed_value
+		           ? Unary(state, spv::OpBitcast, TypeU32(state),
+		                   Unary(state, spv::OpConvertFToS, TypeI32(state), src))
+		           : Unary(state, spv::OpConvertFToU, TypeU32(state), src);
+	}
 	const auto clamped =
 	    EmitExt(state, TypeF32(state), GLSLstd450NClamp,
 	            {src, ConstantF32(state, signed_value ? 0xcf000000u : 0u),
@@ -71,6 +78,7 @@ uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
 	const auto high =
 	    Select(state, TypeU32(state), above,
 	           ConstantU32(state, signed_value ? 0x7fffffffu : 0xffffffffu), converted);
+	if (known_non_nan) return high;
 	return Select(state, TypeU32(state), Unary(state, spv::OpIsNan, TypeBool(state), src),
 	              ConstantU32(state, 0), high);
 }
@@ -457,12 +465,16 @@ uint32_t EmitFPNeg16(EmitterState& state, uint32_t arg0) {
 	return HalfOperation(state, spv::OpFNegate, 0, {arg0}, false);
 }
 
-uint32_t EmitConvertS32F32(EmitterState& state, uint32_t arg0) {
-	return EmitF32ToU32(state, arg0, true);
+uint32_t EmitConvertS32F32(ValueEmitContext& ctx, IR::Value arg0) {
+	const auto* inst = arg0.Resolve().TryInstruction();
+	const bool  unit = inst != nullptr && inst->GetOpcode() == IR::ValueOpcode::FPSaturate32;
+	return EmitF32ToU32(ctx.state, ctx.Def(arg0), true, unit || IsKnownNonNanF32(arg0), unit);
 }
 
-uint32_t EmitConvertU32F32(EmitterState& state, uint32_t arg0) {
-	return EmitF32ToU32(state, arg0, false);
+uint32_t EmitConvertU32F32(ValueEmitContext& ctx, IR::Value arg0) {
+	const auto* inst = arg0.Resolve().TryInstruction();
+	const bool  unit = inst != nullptr && inst->GetOpcode() == IR::ValueOpcode::FPSaturate32;
+	return EmitF32ToU32(ctx.state, ctx.Def(arg0), false, unit || IsKnownNonNanF32(arg0), unit);
 }
 
 uint32_t EmitConvertF32F64(EmitterState& state, uint32_t arg0) {
