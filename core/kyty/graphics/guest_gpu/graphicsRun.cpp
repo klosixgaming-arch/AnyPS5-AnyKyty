@@ -1260,7 +1260,8 @@ GpuOperation CommandProcessor::MakeOperation(GpuOperationKind kind) {
 	operation.num_instances = m_num_instances;
 	operation.after_wait     = std::exchange(m_wait_since_operation, false);
 	operation.after_cpu_wait = std::exchange(m_cpu_wait_since_operation, false);
-	operation.guest_sync     = std::exchange(m_acquire_since_operation, false) || operation.after_wait;
+	operation.after_acquire  = std::exchange(m_acquire_since_operation, false);
+	operation.guest_sync     = operation.after_acquire || operation.after_wait;
 	operation.clean         = m_draw_observer != nullptr &&
 	                          (kind == GpuOperationKind::DrawIndex || kind == GpuOperationKind::DrawAuto ||
 	                           kind == GpuOperationKind::DrawIndirect) &&
@@ -1482,7 +1483,8 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
 		if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 		if (GetScheduler().NeedsBegin()) BindState(operation.state);
-		m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.after_cpu_wait);
+		m_renderer.NoteOperation(operation.submit_id, operation.after_wait,
+		                         operation.after_cpu_wait || operation.after_acquire);
 		auto& executor = m_renderer.GetRenderExecutor();
 		if (operation.after_wait || operation.guest_sync) {
 			executor.InvalidateRenderTargetMemo();
@@ -1509,7 +1511,8 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 	BindState(operation.state);
 	m_renderer.GetRenderExecutor().SetTableTicket(operation.table_ticket);
-	m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.after_cpu_wait);
+	m_renderer.NoteOperation(operation.submit_id, operation.after_wait,
+	                         operation.after_cpu_wait || operation.after_acquire);
 	auto& executor = m_renderer.GetRenderExecutor();
 	executor.UseContextId(operation.state.context_id, operation.state.user_config_id);
 	executor.BeginGuestOperation(static_cast<uint32_t>(m_interrupt_event_id),
