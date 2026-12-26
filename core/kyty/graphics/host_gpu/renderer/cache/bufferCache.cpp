@@ -845,7 +845,7 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vad
 	const auto block      = Common::AlignDown(page, FaultBlockSize);
 	const bool command    = m_memory_tracker.IsCommandBlock(page);
 	const bool segment    = !command && m_memory_tracker.IsSegmentBlock(page);
-	const bool open_block = command || segment;
+	const bool open_block = (command || segment) && !m_texture_cache.MayHoldRegisteredPages(block, FaultBlockSize);
 	const auto owner_of   = [&](bool gpu, bool tracked) {
 		return command   ? WriteFaultOwner::CommandBuffer
 		       : segment ? WriteFaultOwner::CommandSegment
