@@ -96,7 +96,7 @@ void Translator::ADD_U32(const Decoder::Instruction& inst, bool vector, bool use
 	}
 	WriteOperand(DestinationOperand(inst), result);
 	if (vector) {
-		WriteVectorMask(inst.dst2, carry);
+		WriteVectorMask(inst, inst.dst2, carry);
 	} else {
 		ir.SetScc(carry);
 	}
@@ -109,7 +109,7 @@ void Translator::SUB_U32(const Decoder::Instruction& inst, bool vector, bool rev
 	const auto borrow = ir.UGreaterThan(rhs, lhs);
 	WriteOperand(DestinationOperand(inst), result);
 	if (vector) {
-		WriteVectorMask(inst.dst2, borrow);
+		WriteVectorMask(inst, inst.dst2, borrow);
 	} else {
 		ir.SetScc(borrow);
 	}
@@ -127,7 +127,7 @@ void Translator::SUBB_U32(const Decoder::Instruction& inst, bool vector, bool re
 	const auto borrow    = ir.LogicalOr(borrow0, borrow1);
 	WriteOperand(DestinationOperand(inst), result);
 	if (vector) {
-		WriteVectorMask(inst.dst2, borrow);
+		WriteVectorMask(inst, inst.dst2, borrow);
 	} else {
 		ir.SetScc(borrow);
 	}

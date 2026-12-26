@@ -1248,8 +1248,21 @@ void DecodeVopcDpp(uint32_t pc, std::span<const uint32_t> code, uint32_t word_in
 	DecodeScalarSource(src0 + 256u, pc, inst.src0);
 	inst.dst.kind = IsVopcCompareExec(inst.opcode) ? OperandKind::ExecLo : OperandKind::VccLo;
 	ApplyDppModifier(inst.src0, modifier, code[word_index] & 0x1ffu);
-	inst.src1.negate   = ((modifier >> 22u) & 0x1u) != 0u;
-	inst.src1.absolute = ((modifier >> 23u) & 0x1u) != 0u;
+	if (!inst.src0.dpp8) {
+		inst.src1.negate   = ((modifier >> 22u) & 0x1u) != 0u;
+		inst.src1.absolute = ((modifier >> 23u) & 0x1u) != 0u;
+	}
+	const bool is_class = inst.opcode == Opcode::V_CMP_CLASS_F32 ||
+	                      inst.opcode == Opcode::V_CMPX_CLASS_F32 ||
+	                      inst.opcode == Opcode::V_CMP_CLASS_F16 ||
+	                      inst.opcode == Opcode::V_CMPX_CLASS_F16;
+	if ((!IsVopcFloatCompareOpcode(inst.opcode) &&
+	     (inst.src0.negate || inst.src0.absolute || inst.src1.negate || inst.src1.absolute)) ||
+	    (is_class && (inst.src1.negate || inst.src1.absolute))) {
+		SetUnsupported(inst, Family::VOPC, opcode,
+		               "VOPC DPP integer source modifiers are not supported");
+		return;
+	}
 	inst.src_count     = 2;
 	ReadLiteralOperands(code, word_index, inst);
 }
