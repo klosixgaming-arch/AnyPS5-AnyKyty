@@ -288,10 +288,12 @@ void MemoryBarrier(const CommandRecorder& command, vk::PipelineStageFlags2 src_s
 	command.pipelineBarrier2(dependency);
 }
 
-void UpdateBuffer(const CommandRecorder& command, StreamBuffer& upload, vk::Buffer buffer, uint64_t offset,
-                  const void* data, uint32_t size) {
+void UpdateBuffer(CommandRecorder& command, CommandScheduler& scheduler, StreamBuffer& upload,
+                  vk::Buffer buffer, uint64_t offset, const void* data, uint32_t size) {
 	EXIT_IF(size == 0 || size > 65536 || (size & 3u) != 0 || (offset & 3u) != 0);
-	const vk::BufferCopy region {upload.Copy(data, size, 4), offset, size};
+	const auto src_offset = upload.Copy(data, size, 4);
+	command               = scheduler.Current().Handle();
+	const vk::BufferCopy region {src_offset, offset, size};
 	command.copyBuffer(upload.Handle(), buffer, 1, &region);
 }
 
@@ -1468,7 +1470,7 @@ void RayTracing::AnnounceWalks(std::span<const uint64_t> blases) {
 	m_walks_announced = true;
 }
 
-bool RayTracing::RecordBuilds(const CommandRecorder& command) {
+bool RayTracing::RecordBuilds(CommandRecorder& command) {
 	bool gathered = false;
 	for (uint32_t batch = 0; batch < MaxBuildBatches; batch++) {
 		if (batch != 0) {
@@ -1604,7 +1606,7 @@ void RayTracing::ReadPhases(const Readback& readback) {
 	g_prepare_stats.build_ns.Add(static_cast<uint64_t>(static_cast<double>(build_ticks) * m_phase_ns));
 }
 
-bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_only, bool& gathered_out) {
+bool RayTracing::RecordBuildBatch(CommandRecorder& command, bool urgent_only, bool& gathered_out) {
 	auto&                 readback  = m_readbacks[m_readback_index];
 	const uint32_t        first_job = readback.build_count;
 	std::vector<Job>      jobs, gather_jobs;
@@ -1728,10 +1730,10 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 		                     .blas_va     = slot.blas_va,
 		                     .root        = slot.root,
 		                     .leaf_count  = slot.leaf_count};
-		UpdateBuffer(command, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride, &info, sizeof(info));
+		UpdateBuffer(command, m_scheduler, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride, &info, sizeof(info));
 		if (slot.table_index != UINT32_MAX) {
 			const uint32_t encoded = index + 1;
-			UpdateBuffer(command, *m_upload, m_table->Handle(), uint64_t {slot.table_index} * TableStride + 8,
+			UpdateBuffer(command, m_scheduler, *m_upload, m_table->Handle(), uint64_t {slot.table_index} * TableStride + 8,
 			             &encoded, sizeof(encoded));
 		}
 		if (!slot.layout.empty()) {
@@ -1758,12 +1760,12 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 	}
 	for (size_t done = 0; done < layouts.size();) {
 		const auto chunk = std::min<size_t>(layouts.size() - done, 4096);
-		UpdateBuffer(command, *m_upload, m_layouts->Handle(), uint64_t {done} * 16, &layouts[done],
+		UpdateBuffer(command, m_scheduler, *m_upload, m_layouts->Handle(), uint64_t {done} * 16, &layouts[done],
 		             static_cast<uint32_t>(chunk * 16));
 		done += chunk;
 	}
 	const auto jobs_base = m_jobs->BufferDeviceAddress() + uint64_t {first_job} * JobStride;
-	UpdateBuffer(command, *m_upload, m_jobs->Handle(), uint64_t {first_job} * JobStride, jobs.data(),
+	UpdateBuffer(command, m_scheduler, *m_upload, m_jobs->Handle(), uint64_t {first_job} * JobStride, jobs.data(),
 	             static_cast<uint32_t>(jobs.size() * JobStride));
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
 	              vk::PipelineStageFlagBits2::eComputeShader,
@@ -1885,7 +1887,7 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 	}
 	constexpr uint32_t built = 1;
 	for (const auto index: slots) {
-		UpdateBuffer(command, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride + offsetof(SlotInfo, state),
+		UpdateBuffer(command, m_scheduler, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride + offsetof(SlotInfo, state),
 		             &built, sizeof(built));
 		m_slot_list[index]->built       = true;
 		m_slot_list[index]->built_frame = m_walk_frame;
@@ -1900,11 +1902,12 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
                                const TlasSource& source, const vk::DescriptorBufferInfo& flattened_srt,
                                uint64_t frame, uint64_t shader_hash, bool count_rays, bool per_lane,
                                uint32_t context) {
+	CommandRecorder cmd = command;
 	if (!m_enabled || context >= MaxContexts) {
 		return;
 	}
 	if (!source.program.empty() && user_pointer == 0) {
-		InvalidateContext(command, context);
+		InvalidateContext(cmd, context);
 		return;
 	}
 	if (!EnsureSlots()) {
@@ -1927,6 +1930,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 			m_scheduler.PopPendingOperations(true);
 		}
 	}
+	cmd = m_scheduler.Current().Handle();
 	readback.build_count = 0;
 	readback.build_slot  = UINT32_MAX;
 	readback.used_limit  = 0;
@@ -1959,7 +1963,8 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	compactions.clear();
 	moved.clear();
 	host_writes.clear();
-	std::vector<std::pair<uint32_t, SlotInfo>> reallocated;
+	std::vector<std::pair<uint32_t, SlotInfo>>                        reallocated;
+	std::vector<std::pair<vk::AccelerationStructureKHR, Allocation>> retired_compactions;
 	{
 		Common::LockGuard lock(m_mutex);
 		m_walk_frame = frame;
@@ -2109,7 +2114,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 				address_info.accelerationStructure = compact_handle;
 				const auto compact_address = m_graphics.device.getAccelerationStructureAddressKHR(address_info);
 				const auto old_handle      = slot.handle;
-				RetireStorageOnly(old_handle, slot.storage);
+				retired_compactions.emplace_back(old_handle, slot.storage);
 				slot.storage    = compact_storage;
 				slot.handle     = compact_handle;
 				slot.as_address = compact_address;
@@ -2145,10 +2150,11 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 		}
 		readback.build_slot = build_slot;
 	}
-	StampPhase(command, 0);
+	cmd = m_scheduler.Current().Handle();
+	StampPhase(cmd, 0);
 	m_prepare_id++;
 
-	MemoryBarrier(command, vk::PipelineStageFlagBits2::eAllCommands,
+	MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eAllCommands,
 	              vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
 	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
 	                  AsBuildStage,
@@ -2158,15 +2164,15 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	if (!m_cleared) {
 		m_cleared = true;
 		for (const auto* buffer: {m_table.get(), m_slots.get(), m_context_table.get()}) {
-			command.fillBuffer(buffer->Handle(), 0, buffer->Size(), 0);
+			cmd.fillBuffer(buffer->Handle(), 0, buffer->Size(), 0);
 		}
-		UpdateBuffer(command, *m_upload, m_buffer_cache.GetFaultBuffer()->Handle(),
+		UpdateBuffer(cmd, m_scheduler, *m_upload, m_buffer_cache.GetFaultBuffer()->Handle(),
 		             BufferCache::RT_CONTEXT_OFFSET, &m_context_address,
 		             sizeof(m_context_address));
 	}
 	const auto forget = [&](uint32_t table_index) {
 		const std::array<uint64_t, 2> tombstone {TableTombstone, 0};
-		UpdateBuffer(command, *m_upload, m_table->Handle(), uint64_t {table_index} * TableStride, tombstone.data(),
+		UpdateBuffer(cmd, m_scheduler, *m_upload, m_table->Handle(), uint64_t {table_index} * TableStride, tombstone.data(),
 		             sizeof(tombstone));
 	};
 	for (const auto index: retry) {
@@ -2174,7 +2180,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	}
 	for (const auto& [index, table_index]: evicted) {
 		constexpr SlotInfo cleared {};
-		UpdateBuffer(command, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride, &cleared, sizeof(cleared));
+		UpdateBuffer(cmd, m_scheduler, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride, &cleared, sizeof(cleared));
 		if (table_index != UINT32_MAX) {
 			forget(table_index);
 		}
@@ -2182,20 +2188,20 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	for (const auto& [index, key, encoded]: host_writes) {
 		const std::array<uint32_t, 4> entry {static_cast<uint32_t>(key), static_cast<uint32_t>(key >> 32u),
 		                                     encoded, 0};
-		UpdateBuffer(command, *m_upload, m_table->Handle(), uint64_t {TableEntries + index} * TableStride, entry.data(),
+		UpdateBuffer(cmd, m_scheduler, *m_upload, m_table->Handle(), uint64_t {TableEntries + index} * TableStride, entry.data(),
 		             sizeof(entry));
 	}
 	for (const auto& [index, info]: reallocated) {
-		UpdateBuffer(command, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride, &info, sizeof(info));
+		UpdateBuffer(cmd, m_scheduler, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride, &info, sizeof(info));
 	}
 	for (const auto& [index, address]: compacted_addresses) {
-		UpdateBuffer(command, *m_upload, m_slots->Handle(),
+		UpdateBuffer(cmd, m_scheduler, *m_upload, m_slots->Handle(),
 		             uint64_t {index} * SlotStride + offsetof(SlotInfo, as_address), &address, sizeof(address));
 	}
 	if (!compactions.empty()) {
-		const auto* copies        = command.CopyArray(compactions.data(), compactions.size());
+		const auto* copies        = cmd.CopyArray(compactions.data(), compactions.size());
 		const auto  compact_count = static_cast<uint32_t>(compactions.size());
-		command.Custom([copies, compact_count](vk::CommandBuffer c) {
+		cmd.Custom([copies, compact_count](vk::CommandBuffer c) {
 			for (uint32_t i = 0; i < compact_count; i++) {
 				vk::CopyAccelerationStructureInfoKHR copy_info {};
 				copy_info.src  = copies[i].src;
@@ -2205,8 +2211,14 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 			}
 		});
 	}
-	command.fillBuffer(m_walk_state->Handle(), 0, StateSize, 0);
-	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer | AsBuildStage,
+	if (!retired_compactions.empty()) {
+		Common::LockGuard lock(m_mutex);
+		for (const auto& [old_handle, old_storage]: retired_compactions) {
+			RetireStorageOnly(old_handle, old_storage);
+		}
+	}
+	cmd.fillBuffer(m_walk_state->Handle(), 0, StateSize, 0);
+	MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eTransfer | AsBuildStage,
 	              vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
 	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
 	                  AsBuildStage,
@@ -2222,8 +2234,8 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	                                                  in_srt(source.header_slots[1]));
 	const uint64_t given           = in_user ? UserDataHeader(user_pointer) : source.header;
 	if (header_given) {
-		UpdateBuffer(command, *m_upload, m_walk_state->Handle(), offsetof(RtState, header_va), &given, sizeof(given));
-		MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+		UpdateBuffer(cmd, m_scheduler, *m_upload, m_walk_state->Handle(), offsetof(RtState, header_va), &given, sizeof(given));
+		MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
 		              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer,
 		              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
 		                  vk::AccessFlagBits2::eTransferWrite);
@@ -2234,9 +2246,9 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 		    {flattened_srt.offset + uint64_t {source.header_slots[1]} * sizeof(uint32_t),
 		     offsetof(RtState, header_va) + sizeof(uint32_t), sizeof(uint32_t)},
 		}};
-		command.copyBuffer(flattened_srt.buffer, m_walk_state->Handle(), static_cast<uint32_t>(words.size()),
-		                   words.data());
-		MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+		cmd.copyBuffer(flattened_srt.buffer, m_walk_state->Handle(), static_cast<uint32_t>(words.size()),
+		               words.data());
+		MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
 		              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer,
 		              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
 		                  vk::AccessFlagBits2::eTransferWrite);
@@ -2254,21 +2266,21 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 		writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[i].pBufferInfo     = &infos[i];
 	}
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_blas_layout, 0, WalkBindings,
-	                             writes.data());
+	cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_blas_layout, 0, WalkBindings,
+	                         writes.data());
 
 	m_blas_flags = (((source.layout[3] >> BlasNodeCountBit) & 1u) != 0 ? BlasNodeCountAt80 : 0u) |
 	               (psr ? BlasPsrHeader : 0u);
-	const bool gathered = RecordBuilds(command);
+	const bool gathered = RecordBuilds(cmd);
 	m_walks_announced = false;
-	StampPhase(command, 1);
+	StampPhase(cmd, 1);
 
-	command.fillBuffer(m_instances->Handle(), 0, uint64_t {tlas_count} * InstanceStride, 0);
-	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+	cmd.fillBuffer(m_instances->Handle(), 0, uint64_t {tlas_count} * InstanceStride, 0);
+	MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
 	              vk::PipelineStageFlagBits2::eComputeShader,
 	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_tlas_layout, 0, WalkBindings,
-	                             writes.data());
+	cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_tlas_layout, 0, WalkBindings,
+	                         writes.data());
 
 	if (PrepareLogEnabled()) {
 		g_prepare_stats.prepares.Add(1);
@@ -2294,40 +2306,40 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	    .verify            = 1u | (count_rays ? 2u : 0u) | (per_lane ? 4u : 0u) | 8u,
 	    .layout            = source.layout,
 	};
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_tlas_pipeline);
-	command.pushConstants(m_tlas_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(tlas_push),
-	                      &tlas_push);
-	command.dispatch(1, 1, 1);
-	MemoryBarrier(command, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
+	cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_tlas_pipeline);
+	cmd.pushConstants(m_tlas_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(tlas_push),
+	                  &tlas_push);
+	cmd.dispatch(1, 1, 1);
+	MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
 	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eDrawIndirect |
 	                  AsBuildStage,
 	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
 	                  vk::AccessFlagBits2::eIndirectCommandRead);
-	StampPhase(command, 2);
+	StampPhase(cmd, 2);
 
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_blas_pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_blas_layout, 0, WalkBindings,
-	                             writes.data());
+	cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_blas_pipeline);
+	cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_blas_layout, 0, WalkBindings,
+	                         writes.data());
 	BlasPush blas_push {m_missing->BufferDeviceAddress(), m_pool->BufferDeviceAddress(),
 	                    m_slots->BufferDeviceAddress(),   m_walk_state->BufferDeviceAddress(),
 	                    m_changed->BufferDeviceAddress(), ModeCount,
 	                    PoolCapacity,                     0,
 	                    ChangedCapacity,                  m_prepare_id,
 	                    m_blas_flags};
-	command.pushConstants(m_blas_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(blas_push),
-	                      &blas_push);
-	command.dispatchIndirect(m_walk_state->Handle(), StateDispatch);
+	cmd.pushConstants(m_blas_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(blas_push),
+	                  &blas_push);
+	cmd.dispatchIndirect(m_walk_state->Handle(), StateDispatch);
 	blas_push.jobs = m_verify_list->BufferDeviceAddress();
 	blas_push.mode = ModeVerify;
-	command.pushConstants(m_blas_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(blas_push),
-	                      &blas_push);
-	command.dispatchIndirect(m_walk_state->Handle(), StateVerify);
+	cmd.pushConstants(m_blas_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(blas_push),
+	                  &blas_push);
+	cmd.dispatchIndirect(m_walk_state->Handle(), StateVerify);
 
 	{
 		const auto handle    = tlas_object.handle;
 		const auto instances = m_instances->BufferDeviceAddress();
 		const auto scratch   = m_build_scratch->BufferDeviceAddress();
-		command.Custom([handle, instances, scratch, tlas_count](vk::CommandBuffer c) {
+		cmd.Custom([handle, instances, scratch, tlas_count](vk::CommandBuffer c) {
 			vk::AccelerationStructureGeometryKHR geometry {};
 			geometry.geometryType = vk::GeometryTypeKHR::eInstances;
 			geometry.geometry.instances.sType =
@@ -2347,15 +2359,15 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 			const auto* range_pointer = &range;
 			c.buildAccelerationStructuresKHR(1, &info, &range_pointer);
 		});
-		StampBuild(command);
+		StampBuild(cmd);
 	}
-	MemoryBarrier(command, AsBuildStage | vk::PipelineStageFlagBits2::eComputeShader,
+	MemoryBarrier(cmd, AsBuildStage | vk::PipelineStageFlagBits2::eComputeShader,
 	              vk::AccessFlagBits2::eAccelerationStructureWriteKHR | vk::AccessFlagBits2::eShaderWrite,
 	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eAllGraphics |
 	                  vk::PipelineStageFlagBits2::eTransfer,
 	              vk::AccessFlagBits2::eAccelerationStructureReadKHR | vk::AccessFlagBits2::eShaderRead |
 	                  vk::AccessFlagBits2::eTransferRead);
-	StampPhase(command, 3);
+	StampPhase(cmd, 3);
 
 	const uint64_t       base         = readback.offset;
 	const auto           dst          = m_readback_buffer->Handle();
@@ -2363,13 +2375,13 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	const vk::BufferCopy state_copy {0, base, StateSize};
 	const vk::BufferCopy missing_copy {0, base + ReadbackMissing, uint64_t {MissingCapacity} * MissingStride};
 	const vk::BufferCopy changed_copy {0, base + ReadbackChanged, uint64_t {ChangedCapacity} * 4};
-	command.copyBuffer(m_walk_state->Handle(), dst, 1, &state_copy);
-	command.copyBuffer(m_missing->Handle(), dst, 1, &missing_copy);
+	cmd.copyBuffer(m_walk_state->Handle(), dst, 1, &state_copy);
+	cmd.copyBuffer(m_missing->Handle(), dst, 1, &missing_copy);
 	if (readback.build_count != 0) {
 		auto&                build_rb = m_build_readbacks[readback.build_slot];
 		const vk::BufferCopy jobs_copy {0, build_rb.offset, uint64_t {readback.build_count} * JobStride};
 		const auto           build_dst = m_build_readback_buffer->Handle();
-		command.copyBuffer(m_jobs->Handle(), build_dst, 1, &jobs_copy);
+		cmd.copyBuffer(m_jobs->Handle(), build_dst, 1, &jobs_copy);
 		if (m_build_readback_barrier_tick != current_tick) {
 			m_scheduler.Current().DeferHostReadBarrier(build_dst, vk::PipelineStageFlagBits::eTransfer,
 			                                           vk::AccessFlagBits::eTransferWrite);
@@ -2380,19 +2392,19 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	} else {
 		readback.build_slot = UINT32_MAX;
 	}
-	command.copyBuffer(m_changed->Handle(), dst, 1, &changed_copy);
+	cmd.copyBuffer(m_changed->Handle(), dst, 1, &changed_copy);
 	if (used_limit != 0) {
 		const vk::BufferCopy used_copy {0, base + ReadbackUsed, uint64_t {used_limit} * 4};
-		command.copyBuffer(m_verify_list->Handle(), dst, 1, &used_copy);
+		cmd.copyBuffer(m_verify_list->Handle(), dst, 1, &used_copy);
 	}
-	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, {},
+	MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eTransfer, {},
 	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer, {});
 	if (m_readback_barrier_tick != current_tick) {
 		m_scheduler.Current().DeferHostReadBarrier(dst, vk::PipelineStageFlagBits::eTransfer,
 		                                           vk::AccessFlagBits::eTransferWrite);
 		m_readback_barrier_tick = current_tick;
 	}
-	StampPhase(command, 4);
+	StampPhase(cmd, 4);
 	readback.tick        = current_tick;
 	readback.used_limit  = used_limit;
 	readback.prepare_id  = m_prepare_id;
@@ -2877,10 +2889,11 @@ void RayTracing::RecordHleRefit(const CommandRecorder& command, std::span<const 
 			}
 		}
 	}
+	CommandRecorder cmd = command;
 	const auto upload = [&](uint64_t offset, const uint8_t* data, uint64_t size) {
 		for (uint64_t done = 0; done < size;) {
 			const auto chunk = static_cast<uint32_t>(std::min<uint64_t>(size - done, 65536));
-			UpdateBuffer(command, *m_upload, m_hle_jobs->Handle(), offset + done, data + done, chunk);
+			UpdateBuffer(cmd, m_scheduler, *m_upload, m_hle_jobs->Handle(), offset + done, data + done, chunk);
 			done += chunk;
 		}
 	};
@@ -2896,7 +2909,7 @@ void RayTracing::RecordHleRefit(const CommandRecorder& command, std::span<const 
 		const uint64_t geometry_bytes = uint64_t {HleRefitGeometryStride} * batch_geometries.size();
 		const uint64_t blas_offset    = (geometry_bytes + 255u) & ~uint64_t {255};
 		const uint64_t blas_bytes     = uint64_t {HleRefitBlasStride} * batch_blases.size();
-		MemoryBarrier(command, vk::PipelineStageFlagBits2::eAllCommands,
+		MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eAllCommands,
 		              vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
 		              vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eComputeShader,
 		              vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderRead |
@@ -2911,12 +2924,12 @@ void RayTracing::RecordHleRefit(const CommandRecorder& command, std::span<const 
 			}
 			upload(blas_offset, reinterpret_cast<const uint8_t*>(blas_jobs.data()), blas_bytes);
 		}
-		command.fillBuffer(m_hle_state->Handle(), 0, HleRefitStateSize, 0);
-		MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+		cmd.fillBuffer(m_hle_state->Handle(), 0, HleRefitStateSize, 0);
+		MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
 		              vk::PipelineStageFlagBits2::eComputeShader,
 		              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
-		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_hle_refit_pipeline);
-		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_hle_refit_layout, 0, 1, &write);
+		cmd.bindPipeline(vk::PipelineBindPoint::eCompute, m_hle_refit_pipeline);
+		cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_hle_refit_layout, 0, 1, &write);
 		HleRefitPush push {jobs,
 		                   m_hle_pool->BufferDeviceAddress(),
 		                   m_hle_state->BufferDeviceAddress(),
@@ -2925,9 +2938,9 @@ void RayTracing::RecordHleRefit(const CommandRecorder& command, std::span<const 
 		                   HleRefitPoolCapacity,
 		                   header_layout};
 		if (!batch_geometries.empty()) {
-			command.pushConstants(m_hle_refit_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
-			command.dispatch(static_cast<uint32_t>(batch_geometries.size()), 1, 1);
-			MemoryBarrier(command, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
+			cmd.pushConstants(m_hle_refit_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+			cmd.dispatch(static_cast<uint32_t>(batch_geometries.size()), 1, 1);
+			MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
 			              vk::PipelineStageFlagBits2::eComputeShader,
 			              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
 		}
@@ -2935,10 +2948,10 @@ void RayTracing::RecordHleRefit(const CommandRecorder& command, std::span<const 
 			push.jobs      = jobs + blas_offset;
 			push.mode      = arguments ? 2 : 1;
 			push.job_count = static_cast<uint32_t>(batch_blases.size());
-			command.pushConstants(m_hle_refit_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
-			command.dispatch(static_cast<uint32_t>(batch_blases.size()), 1, 1);
+			cmd.pushConstants(m_hle_refit_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+			cmd.dispatch(static_cast<uint32_t>(batch_blases.size()), 1, 1);
 		}
-		MemoryBarrier(command, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
+		MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
 		              vk::PipelineStageFlagBits2::eAllCommands,
 		              vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
 	};

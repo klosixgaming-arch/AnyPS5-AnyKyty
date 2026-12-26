@@ -394,6 +394,9 @@ void OcclusionQueries::ReleaseSlots(uint64_t end_slot, bool force) {
 	if (!m_holds.empty()) {
 		end = std::min(end, m_holds.front().slot);
 	}
+	if (m_active_reader_slot != UINT64_MAX) {
+		end = std::min(end, m_active_reader_slot);
+	}
 	if (end > m_reset_slot &&
 	    (force || end - m_reset_slot >= ResetBatchSlots ||
 	     m_segments.Capacity() - m_segments.UsedSlots() < ResetBatchSlots * 2u)) {
@@ -592,6 +595,23 @@ void OcclusionQueries::WriteForReaders() {
 	uint64_t                  first_slot = 0;
 	uint64_t                  end_slot   = 0;
 	uint64_t                  wait_tick  = 0;
+	struct ActiveReaderGuard {
+		std::mutex& mutex;
+		uint64_t&   slot;
+		bool        active = false;
+		void ReleaseLocked() noexcept {
+			if (active) {
+				slot   = UINT64_MAX;
+				active = false;
+			}
+		}
+		~ActiveReaderGuard() {
+			if (active) {
+				std::lock_guard lock(mutex);
+				slot = UINT64_MAX;
+			}
+		}
+	} reader_guard {m_mutex, m_active_reader_slot};
 	{
 		std::lock_guard lock(m_mutex);
 		if (!m_pending.empty() && m_pending.front().seq <= last_seq) {
@@ -611,9 +631,13 @@ void OcclusionQueries::WriteForReaders() {
 					     .slot_count = static_cast<uint32_t>(dump.end_slot - dump.first_slot),
 					     .uncounted  = dump.uncounted ? 1u : 0u});
 				}
+				m_active_reader_slot = first_slot;
+				reader_guard.active  = true;
 				const auto tick = scheduler.CurrentTick();
 				if (m_holds.empty() || m_holds.back().tick != tick) {
 					m_holds.push_back({.tick = tick, .slot = first_slot});
+				} else {
+					m_holds.back().slot = std::min(m_holds.back().slot, first_slot);
 				}
 			}
 		}
@@ -697,7 +721,13 @@ void OcclusionQueries::WriteForReaders() {
 		const auto      tick = scheduler.CurrentTick();
 		if (m_holds.empty() || m_holds.back().tick != tick) {
 			m_holds.push_back({.tick = tick, .slot = first_slot});
+		} else {
+			m_holds.back().slot = std::min(m_holds.back().slot, first_slot);
 		}
+		reader_guard.ReleaseLocked();
+	} else if (reader_guard.active) {
+		std::lock_guard lock(m_mutex);
+		reader_guard.ReleaseLocked();
 	}
 	auto&      command = scheduler.Current();
 	command.EndRendering();

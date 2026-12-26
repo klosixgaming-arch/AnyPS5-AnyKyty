@@ -217,6 +217,7 @@ private:
 	uint64_t                    m_published_slot = 0;
 	uint64_t                    m_reset_slot     = 0;
 	std::deque<SlotHold>        m_holds;
+	uint64_t                    m_active_reader_slot = UINT64_MAX;
 	uint64_t                    m_dump_seq      = 0;
 	uint64_t                    m_publish_calls = 0;
 	uint64_t                    m_reset_calls   = 0;
