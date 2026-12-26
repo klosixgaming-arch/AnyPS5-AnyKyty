@@ -926,7 +926,8 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 	if (opcode == spv::OpAtomicCompareExchange) {
 		auto desired    = ctx.Arg(inst, inst.NumArgs() - 3);
 		auto comparator = ctx.Arg(inst, inst.NumArgs() - 2);
-		if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap32) {
+		if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap32 ||
+		    inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap64) {
 			std::swap(desired, comparator);
 		}
 		const auto unequal_semantics =
@@ -935,7 +936,7 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 		              spv::MemorySemanticsAcquireMask
 		        : ((semantics & spv::MemorySemanticsReleaseMask) != 0 ? spv::MemorySemanticsMaskNone
 		                                                              : semantics);
-		ctx.state.builder.AddFunction(spv::OpAtomicCompareExchange, TypeU32(ctx.state), old, pointer,
+		ctx.state.builder.AddFunction(spv::OpAtomicCompareExchange, type, old, pointer,
 		                              ConstantU32(ctx.state, scope), ConstantU32(ctx.state, semantics),
 		                              ConstantU32(ctx.state, unequal_semantics), desired, comparator);
 	} else {

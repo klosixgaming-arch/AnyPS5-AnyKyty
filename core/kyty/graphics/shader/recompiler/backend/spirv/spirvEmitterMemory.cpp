@@ -4878,9 +4878,7 @@ uint32_t EmitPrivateAtomic32Value(ValueEmitContext& ctx, const IR::Inst& inst, u
 
 uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& mem = ctx.Memory(inst);
-	if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::FlatLocal) {
-		ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
-	}
+	EmitLdsLaneSync(ctx.state, mem, true);
 	if (mem.kind == IR::ResourceKind::IndirectBuffer) return AtomicIndirectBuffer(ctx, inst);
 	const UnorderedUpdateScope unordered(ctx.state, UnorderedSharedUpdate(inst));
 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
@@ -4927,9 +4925,9 @@ uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
-	auto& state = ctx.state;
-	state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
-	const auto& mem = ctx.Memory(inst);
+	auto&       state = ctx.state;
+	const auto& mem   = ctx.Memory(inst);
+	EmitLdsLaneSync(state, mem, true);
 	EnsureLdsStorage(state);
 	const auto address = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
 	                            ByteAddress(ctx, inst, mem), ConstantU32(state, 0xfff8u));
@@ -5019,8 +5017,8 @@ uint32_t EmitBufferFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 void EmitSharedFloatAtomic(ValueEmitContext& ctx, const IR::Inst& inst) {
-	ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
-	const auto& mem          = ctx.Memory(inst);
+	const auto& mem = ctx.Memory(inst);
+	EmitLdsLaneSync(ctx.state, mem, true);
 	const bool  max_value = inst.GetOpcode() == IR::ValueOpcode::SharedAtomicFMax32;
 	const UnorderedUpdateScope unordered(
 	    ctx.state, inst.HasUses() ? std::nullopt
@@ -5038,6 +5036,7 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 		return ctx.other_half->Def(IR::Value(const_cast<IR::Inst*>(&inst)));
 	}
 	const auto mem           = ctx.Memory(inst);
+	EmitLdsLaneSync(state, mem, true);
 	const auto offset        = mem.offset & 0xfffcu;
 	auto       address       = ConstantU32(state, offset);
 	uint32_t   region_bounds = 0;
@@ -5092,12 +5091,18 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 			    Binary(state, append ? spv::OpIAdd : spv::OpISub, TypeU32(state), value, count));
 			return value;
 		}
+		const bool workgroup_lds =
+		    mem.kind == IR::ResourceKind::Lds && state.lds_storage_class == spv::StorageClassWorkgroup;
+		const auto semantics =
+		    workgroup_lds
+		        ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
+		        : spv::MemorySemanticsMaskNone;
 		state.builder.AddFunction(append ? spv::OpAtomicIAdd : spv::OpAtomicISub, TypeU32(state),
 		                          value, pointer,
 		                          ConstantU32(state, mem.kind == IR::ResourceKind::Gds
 		                                                 ? spv::ScopeDevice
 		                                                 : spv::ScopeWorkgroup),
-		                          ConstantU32(state, spv::MemorySemanticsMaskNone), count);
+		                          ConstantU32(state, semantics), count);
 		return value;
 	});
 	const auto result = state.builder.AllocateId();
@@ -5307,16 +5312,18 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitSharedIncDec(ValueEmitContext& ctx, const IR::Inst& inst) {
-	ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+	const auto& mem = ctx.Memory(inst);
+	EmitLdsLaneSync(ctx.state, mem, true);
 	const auto replacement   =
 	    inst.GetOpcode() == IR::ValueOpcode::SharedAtomicInc32 ? AtomicIncrement : AtomicDecrement;
-	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst), replacement);
+	return EmitAtomicUpdate(ctx, inst, mem, replacement);
 }
 
 void EmitSharedAtomicMaskedOr32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	ctx.state.lds_sync_state = EmitterState::LdsSyncState::Dirty;
+	const auto& mem = ctx.Memory(inst);
+	EmitLdsLaneSync(ctx.state, mem, true);
 	const auto keep = Unary(ctx.state, spv::OpNot, TypeU32(ctx.state), ctx.Arg(inst, 1));
-	EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
+	EmitAtomicUpdate(ctx, inst, mem,
 	                 [keep](EmitterState& state, uint32_t old, uint32_t value) {
 		                 return Binary(state, spv::OpBitwiseOr, TypeU32(state),
 		                               Binary(state, spv::OpBitwiseAnd, TypeU32(state), old, keep), value);
