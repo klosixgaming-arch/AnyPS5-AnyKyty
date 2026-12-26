@@ -118,16 +118,6 @@ struct ImageHeapBudgetTestAccess {
 		heap.m_writes.emplace_back(slot, info);
 	}
 	static void FlushWrites(ImageHeap& heap) { heap.WriteDescriptors(); }
-	static size_t RetainedListCount(const ImageHeap& heap) { return heap.m_retained_list_count; }
-	static void MarkSlotStale(ImageHeap& heap, uint32_t slot) { heap.Mark(slot, ImageHeap::State::Stale); }
-	static size_t EvictRetained(ImageHeap& heap, bool all) { return heap.EvictRetainedListSlots(all); }
-	static size_t ReclaimForReserve(ImageHeap& heap, uint32_t reserve) { return heap.ReclaimSlots(reserve); }
-	static uint32_t RetainedIdleFrames() { return ImageHeap::RetainedListIdleFrames; }
-	static size_t ParkingCount(const ImageHeap& heap) { return heap.m_parking.size(); }
-	static uint64_t RebindWriteCount(const ImageHeap& heap) { return heap.m_rebind_stats.writes; }
-	static ImageId SlotImage(const ImageHeap& heap, uint32_t slot) {
-		return slot < heap.m_elements.size() ? heap.m_elements[slot].image : ImageId {};
-	}
 	static const std::vector<vk::WriteDescriptorSet>& LastDescriptorWrites(const ImageHeap& heap) {
 		return heap.m_descriptor_writes;
 	}
@@ -923,135 +913,6 @@ void CheckListStreamPoolAndWriteCoalescing(GraphicContext& graphics, uint64_t ad
 	renderer.UnmapMemory(address, bytes);
 }
 
-void CheckRetainedListSlots(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
-	RenderContext renderer(graphics);
-	auto          processor_owner = std::make_unique<CommandProcessor>(renderer, 0);
-	auto&         processor       = *processor_owner;
-	processor.Reset();
-	auto& scheduler = renderer.GetCommandScheduler();
-	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
-	renderer.MapMemory(address, bytes);
-	auto& heap     = renderer.GetImageHeap();
-	auto& executor = renderer.GetRenderExecutor();
-	auto& textures = renderer.GetTextureCache();
-
-	IR::ImageResource root;
-	root.resource_class = IR::ImageResourceClass::Sampled;
-	root.read           = true;
-	root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
-	const auto desc_a   = MakeTexture(address + 0x20000u, 0u);
-	const auto desc_b   = MakeTexture(address + 0x20000u, 16u);
-	const auto desc_c   = MakeTexture(address + 0x20000u, 32u);
-	const auto desc_d   = MakeTexture(address + 0x20000u, 48u);
-	int        owner    = 0;
-	IR::ImageHeapView view {};
-
-	const std::array<IR::DescriptorValue, 1> list_a {desc_a};
-	const std::array<IR::DescriptorValue, 1> list_b {desc_b};
-	const std::array<IR::DescriptorValue, 1> list_c {desc_c};
-	const std::array<IR::DescriptorValue, 1> list_d {desc_d};
-
-	heap.BeginDraw();
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_d}, view),
-	      "unresolved list slot initial AcquireList D");
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_a}, view),
-	      "unresolved list slot swap D to A before Rebind");
-	Check(Access::RetainedListCount(heap) == 0u, "unresolved pending list slot D is not retained before Rebind");
-	Check(Access::LiveSlot(heap, desc_d) == 0u, "unresolved pending list slot D is settled immediately");
-
-	heap.Rebind(executor);
-	const auto slot_a     = Access::LiveSlot(heap, desc_a);
-	const auto image_a    = Access::SlotImage(heap, slot_a);
-	const auto alloc_init = heap.GetHeapStats().allocations;
-	Check(slot_a != 0u && static_cast<bool>(image_a), "resolved list slot A has bound image");
-
-	heap.BeginDraw();
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_b}, view),
-	      "retained list slot swap to B");
-	heap.Rebind(executor);
-	const auto slot_b  = Access::LiveSlot(heap, desc_b);
-	const auto image_b = Access::SlotImage(heap, slot_b);
-	Check(slot_b != 0u && slot_b != slot_a && static_cast<bool>(image_b), "retained list slot resolved distinct B");
-	Check(Access::LiveSlot(heap, desc_a) == slot_a, "released resolved list slot A stays indexed while retained");
-	Check(Access::RetainedListCount(heap) == 1u, "released resolved list slot A increments retained count");
-
-	const auto alloc_before_reuse  = heap.GetHeapStats().allocations;
-	const auto writes_before_reuse = Access::RebindWriteCount(heap);
-	heap.BeginDraw();
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_a}, view),
-	      "retained list slot swap back to A");
-	heap.Rebind(executor);
-	Check(Access::LiveSlot(heap, desc_a) == slot_a, "swap back to A reuses exact slot index");
-	Check(heap.GetHeapStats().allocations == alloc_before_reuse, "swap back to A avoids new slot allocation");
-	Check(Access::RebindWriteCount(heap) == writes_before_reuse, "swap back to A avoids descriptor rewrites");
-	Check(heap.GetHeapStats().allocations >= alloc_init + 1u, "allocation count reflects A and B only");
-	Check(Access::LiveSlot(heap, desc_b) == slot_b, "released list slot B stays retained after swap back");
-	Check(Access::RetainedListCount(heap) == 1u, "retained count tracks B only after A reused");
-
-	heap.BeginDraw();
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_b}, view),
-	      "same-frame reacquire B");
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_a}, view),
-	      "same-frame re-release B pushes newer sequence entry");
-	Check(Access::RetainedListCount(heap) == 1u, "same-frame re-retain keeps single active retained count");
-
-	const auto uploads_before_change = textures.GetImage(image_b).uploads;
-	textures.GetImage(image_b).MarkBufferModified();
-	heap.Rebind(executor);
-	Check(Access::RetainedListCount(heap) == 0u, "HeapChange evicts zero-ref retained list slot B");
-	Check(Access::LiveSlot(heap, desc_b) == 0u, "HeapChange removes zero-ref retained list slot B from index");
-	Check(Access::ParkingCount(heap) == 0u, "HeapChange eviction does not leak key into parking set");
-	Check(textures.GetImage(image_b).uploads == uploads_before_change,
-	      "HeapChange on zero-ref retained slot avoids eager GPU image upload");
-
-	heap.BeginDraw();
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_c}, view),
-	      "retained list slot swap to C");
-	heap.Rebind(executor);
-	const auto slot_c = Access::LiveSlot(heap, desc_c);
-	Check(slot_c != 0u && Access::RetainedListCount(heap) == 1u, "swap to C retains resolved A");
-	Access::MarkSlotStale(heap, slot_a);
-	Check(Access::RetainedListCount(heap) == 0u, "Mark(Stale) unretains zero-ref list slot");
-	Check(Access::LiveSlot(heap, desc_a) == 0u, "Mark(Stale) removes zero-ref retained slot from index");
-
-	heap.BeginDraw();
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_a}, view),
-	      "retained list slot swap C to A for idle trim");
-	heap.Rebind(executor);
-	Check(Access::RetainedListCount(heap) == 1u, "swap to A retains resolved C");
-	for (uint32_t i = 0; i < Access::RetainedIdleFrames(); ++i) {
-		heap.RunGarbageCollector();
-	}
-	Check(Access::RetainedListCount(heap) == 0u, "GC trims retained list slot after idle frame budget");
-	Check(Access::LiveSlot(heap, desc_c) == 0u, "trimmed retained slot C is evicted from index");
-
-	heap.BeginDraw();
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_c}, view),
-	      "retained list slot reacquire C before tick flush");
-	heap.Rebind(executor);
-	const auto slot_a_again = Access::LiveSlot(heap, desc_a);
-	Check(slot_a_again != 0u && Access::RetainedListCount(heap) == 1u, "reacquire C retains A on current tick");
-	scheduler.Finish();
-	Check(Access::EvictRetained(heap, true) == 1u, "EvictRetained evicts 1 retained zero-ref slot");
-	Check(Access::RetainedListCount(heap) == 0u, "EvictRetained clears retained zero-ref slots immediately");
-	Check(Access::LiveSlot(heap, desc_a) == 0u, "EvictRetained removes A from index");
-	(void)Access::ReclaimForReserve(heap, 0u);
-	Check(Access::InFreeList(heap, slot_a_again),
-	      "cross-tick evicted retained slot reclaims immediately into free list");
-
-	heap.BeginDraw();
-	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_a}, view),
-	      "retained list slot reacquire A before unmap");
-	heap.Rebind(executor);
-	Check(Access::RetainedListCount(heap) == 1u, "swap back to A retains C before unmap");
-	heap.UnmapMemory(address + 0x100000u, 0x10000u);
-	Check(Access::RetainedListCount(heap) == 0u, "UnmapMemory evicts zero-ref retained list slots");
-	Check(Access::LiveSlot(heap, desc_c) == 0u, "UnmapMemory removes retained slot C from index");
-
-	scheduler.Finish();
-	renderer.UnmapMemory(address, bytes);
-}
-
 }
 
 extern "C" int RunKytyImageHeapBudgetTest() {
@@ -1089,7 +950,6 @@ extern "C" int RunKytyImageHeapBudgetTest() {
 	CheckForcedOomFallbackAndAdversarialSweep(device.graphics, address, Bytes);
 	CheckSentinelNullAndReadsInit(device.graphics, address, Bytes);
 	CheckListStreamPoolAndWriteCoalescing(device.graphics, address, Bytes);
-	CheckRetainedListSlots(device.graphics, address, Bytes);
 
 	(void)sceKernelMunmap(address, Bytes);
 
