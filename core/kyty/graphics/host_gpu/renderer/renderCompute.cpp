@@ -949,7 +949,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		if (program.info.uses_image_heap) {
 			m_context.GetImageHeap().Rebind(*this);
 		}
-		RebindImages(bindings);
+		const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
+		    .groups                = {thread_group_x, thread_group_y, thread_group_z},
+		    .threads               = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]},
+		    .dispatch_threads      = {input_info.dispatch_threads_num[0], input_info.dispatch_threads_num[1],
+		                              input_info.dispatch_threads_num[2]},
+		    .use_thread_dimensions = use_thread_dimensions};
+		RebindImages(bindings, rt_pass == 0 ? &overwrite_dispatch : nullptr);
 		BindSharedMemory(m_context, input_info, bindings);
 		const uint64_t invocations_x = use_thread_dimensions ? 0u
 		    : uint64_t {input_info.threads_num[0]} * thread_group_x;
@@ -1647,7 +1653,15 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (program.info.uses_image_heap) {
 			m_context.GetImageHeap().Rebind(*this);
 		}
-		RebindImages(bindings);
+		const auto                                           limits = MaxWorkGroups(m_context.GetGraphics());
+		const bool                                           unclamped_cpu =
+		    rt_pass == 0 && cpu_args && args.x <= limits[0] && args.y <= limits[1] && args.z <= limits[2];
+		const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
+		    .groups                = {args.x, args.y, args.z},
+		    .threads               = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]},
+		    .dispatch_threads      = {},
+		    .use_thread_dimensions = false};
+		RebindImages(bindings, unclamped_cpu ? &overwrite_dispatch : nullptr);
 		RebindBuffers(bindings);
 		m_context.GetOcclusionQueries().WriteForReaders();
 		const bool counted = PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings, rt_pass == 1,

@@ -1141,6 +1141,15 @@ struct UniformFillPlan {
 	std::array<Value, 2> image_extents;
 };
 
+struct ImageOverwritePlan {
+	uint32_t                resource    = 0;
+	std::array<uint32_t, 2> tile_size {};
+	uint32_t                dmask       = 0;
+	uint32_t                bound_flags = 0;
+	std::array<Value, 2>    image_offsets;
+	std::array<Value, 2>    image_extents;
+};
+
 enum class DescriptorRefresh : uint8_t { None, Buffer, Image };
 
 constexpr uint32_t DescriptorRefreshMask(DescriptorRefresh kind, uint32_t word) {
@@ -1184,6 +1193,7 @@ struct ResourcePlan {
 	std::vector<uint8_t>                buffer_vector_access;
 	std::vector<uint8_t>                buffer_feeds_descriptors;
 	UniformFillPlan                     uniform_fill;
+	std::vector<ImageOverwritePlan>     image_overwrites;
 	std::vector<DescriptorRefresh>      descriptor_refresh;
 	std::vector<uint32_t>               descriptor_word_flat;
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code;

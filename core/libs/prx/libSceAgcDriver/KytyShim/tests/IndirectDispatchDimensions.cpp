@@ -910,6 +910,259 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap 2D-color-clear memory");
 }
 
+void ProbeComputeProvenImageOverwrite(GraphicContext& graphics) {
+	namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+	namespace IR         = Recompiler::IR;
+	constexpr std::array<uint32_t, 20> BoundedOverwriteShader {
+	    0x8f108310u, 0x8f118311u, 0x4a000010u, 0x4a020211u,
+	    0x9392ff0fu, 0x00100010u, 0x7d880212u, 0x87fe6a7eu,
+	    0x7d88000eu, 0x87fe6a7eu, 0xbf880008u, 0x4a04000cu,
+	    0x4a06020du, 0x4a080300u, 0x7e0a0209u, 0x7e0c020au,
+	    0x7e0e020bu, 0xf0201f08u, 0x00000402u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 23> SubTile2x2OverwriteShader {
+	    0x8f108410u, 0x8f118411u, 0x4a000010u, 0x4a020211u,
+	    0x7e080300u, 0x7e0a0301u, 0x7e0c0208u, 0x7e0e0209u,
+	    0x4a100088u, 0x7e120301u, 0x7e140300u, 0x4a160288u,
+	    0x7e180308u, 0x7e1a030bu,
+	    0xf0201f08u, 0x00000400u,
+	    0xf0201f08u, 0x00000408u,
+	    0xf0201f08u, 0x0000040au,
+	    0xf0201f08u, 0x0000040cu,
+	    0xbf810000u,
+	};
+	{
+		ShaderComputeInputInfo info {};
+		info.wave_size          = 64;
+		info.host_subgroup_size = 32;
+		info.threads_num[0]     = 8;
+		info.threads_num[1]     = 8;
+		info.threads_num[2]     = 1;
+		info.thread_ids_num     = 2;
+		info.group_id[0]        = true;
+		info.group_id[1]        = true;
+		info.workgroup_register = 16;
+		std::array<uint32_t, 16> user_data {};
+		Recompiler::CompileOptions options;
+		options.stage              = ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x29301ull;
+		options.user_data          = user_data;
+		options.input_info.compute = &info;
+		const std::vector<uint32_t> code1(BoundedOverwriteShader.begin(), BoundedOverwriteShader.end());
+		const auto                  src1   = Recompiler::PrepareShaderSource(code1, options);
+		auto                        trans1 = Recompiler::TranslateProgram(src1.decoded, options);
+		const auto                  plan1  = IR::ExtractResourcePlan(trans1.program);
+		Require(plan1.uniform_fill.fill.kind == IR::UniformFillKind::None &&
+		            plan1.image_overwrites.size() == 1u && plan1.image_overwrites[0].resource == 0u &&
+		            plan1.image_overwrites[0].tile_size[0] == 8u &&
+		            plan1.image_overwrites[0].tile_size[1] == 8u &&
+		            (plan1.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::BoundedXFlag) != 0u &&
+		            (plan1.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::BoundedYFlag) != 0u &&
+		            !plan1.image_overwrites[0].image_offsets[0].IsEmpty() &&
+		            !plan1.image_overwrites[0].image_offsets[1].IsEmpty() &&
+		            !plan1.image_overwrites[0].image_extents[0].IsEmpty() &&
+		            !plan1.image_overwrites[0].image_extents[1].IsEmpty(),
+		        "bounded 1x1 storage overwrite shader was not recognized");
+		std::vector<uint8_t> bytes1;
+		IR::EncodeFailure    failure;
+		IR::ResourcePlan     rt1;
+		Require(IR::SaveResourcePlan(plan1, bytes1, failure) && IR::LoadResourcePlan(bytes1, rt1) &&
+		            rt1.image_overwrites.size() == 1u &&
+		            rt1.image_overwrites[0].tile_size == plan1.image_overwrites[0].tile_size &&
+		            rt1.image_overwrites[0].bound_flags == plan1.image_overwrites[0].bound_flags,
+		        "bounded 1x1 ImageOverwritePlan did not survive ResourcePlan serialization");
+
+		options.shader_hash = 0x29302ull;
+		const std::vector<uint32_t> code2(SubTile2x2OverwriteShader.begin(), SubTile2x2OverwriteShader.end());
+		const auto                  src2   = Recompiler::PrepareShaderSource(code2, options);
+		auto                        trans2 = Recompiler::TranslateProgram(src2.decoded, options);
+		const auto                  plan2  = IR::ExtractResourcePlan(trans2.program);
+		Require(plan2.uniform_fill.fill.kind == IR::UniformFillKind::None &&
+		            plan2.image_overwrites.size() == 1u && plan2.image_overwrites[0].resource == 0u &&
+		            plan2.image_overwrites[0].tile_size[0] == 16u &&
+		            plan2.image_overwrites[0].tile_size[1] == 16u &&
+		            (((plan2.image_overwrites[0].bound_flags >> IR::ProvenImageOverwrite::SubTilesXShift) &
+		              IR::ProvenImageOverwrite::SubTilesMask) +
+		             1u) == 2u &&
+		            (((plan2.image_overwrites[0].bound_flags >> IR::ProvenImageOverwrite::SubTilesYShift) &
+		              IR::ProvenImageOverwrite::SubTilesMask) +
+		             1u) == 2u,
+		        "2x2 sub-tile storage overwrite shader was not recognized");
+		std::vector<uint8_t> bytes2;
+		IR::ResourcePlan     rt2;
+		Require(IR::SaveResourcePlan(plan2, bytes2, failure) && IR::LoadResourcePlan(bytes2, rt2) &&
+		            rt2.image_overwrites.size() == 1u &&
+		            rt2.image_overwrites[0].tile_size == plan2.image_overwrites[0].tile_size &&
+		            rt2.image_overwrites[0].bound_flags == plan2.image_overwrites[0].bound_flags,
+		        "2x2 sub-tile ImageOverwritePlan did not survive ResourcePlan serialization");
+	}
+
+	constexpr uint32_t Width  = 32u;
+	constexpr uint32_t Height = 16u;
+	constexpr uint64_t ImgBytes = uint64_t {Width} * Height * 16u;
+	void*              guest    = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 4 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map synthetic proven-overwrite guest memory");
+	const auto base         = reinterpret_cast<uint64_t>(guest);
+	const auto code1_addr   = base;
+	const auto code2_addr   = base + 256u;
+	const auto img1_addr    = base + Page;
+	const auto img2_addr    = base + 2 * Page;
+	std::memcpy(reinterpret_cast<void*>(code1_addr), BoundedOverwriteShader.data(),
+	            BoundedOverwriteShader.size() * sizeof(uint32_t));
+	std::memcpy(reinterpret_cast<void*>(code2_addr), SubTile2x2OverwriteShader.data(),
+	            SubTile2x2OverwriteShader.size() * sizeof(uint32_t));
+	ShaderMapUserData(code1_addr,
+	                  {.type            = Prospero::ShaderBinaryType::kCs,
+	                   .code_size_bytes = static_cast<uint32_t>(BoundedOverwriteShader.size() * sizeof(uint32_t))});
+	ShaderMapUserData(code2_addr,
+	                  {.type            = Prospero::ShaderBinaryType::kCs,
+	                   .code_size_bytes = static_cast<uint32_t>(SubTile2x2OverwriteShader.size() * sizeof(uint32_t))});
+
+	const auto make_img = [](uint64_t addr) {
+		const uint32_t w = Width - 1u;
+		const uint32_t h = Height - 1u;
+		std::array<uint32_t, 8> dwords {};
+		dwords[0] = static_cast<uint32_t>(addr >> 8u);
+		dwords[1] = static_cast<uint32_t>((addr >> 40u) & 0xffu) |
+		            (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32UInt) << 20u) | ((w & 3u) << 30u);
+		dwords[2] = ((w >> 2u) & 0xfffu) | (h << 14u);
+		dwords[3] = 0xfacu | (static_cast<uint32_t>(Prospero::TileMode::kLinear) << 20u) |
+		            (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
+		return dwords;
+	};
+	const auto dispatch_shader = [](CommandProcessor& processor, uint64_t pc,
+	                                const std::array<uint32_t, 8>& img_desc,
+	                                const std::array<uint32_t, 8>& params, uint32_t gx, uint32_t gy) {
+		std::vector<uint32_t> commands {
+		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(pc >> 8u),
+		    static_cast<uint32_t>(pc >> 40u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, (1u << 7u) | (1u << 8u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213, (16u << 1u) | (1u << 7u) | (1u << 8u) | (1u << 11u),
+		    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 8u, 8u, 1u,
+		    KYTY_PM4(18, Pm4::IT_SET_SH_REG, 0), 0x240,
+		    img_desc[0], img_desc[1], img_desc[2], img_desc[3],
+		    img_desc[4], img_desc[5], img_desc[6], img_desc[7],
+		    params[0], params[1], params[2], params[3],
+		    params[4], params[5], params[6], params[7],
+		    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), gx, gy, 1u, DispatchMode,
+		};
+		Pm4Execution execution;
+		Require(processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+		        "proven-overwrite dispatch did not finish recording");
+	};
+
+	const bool prev_counters = Common::DebugCounters::Enabled();
+	Common::DebugCounters::SetEnabled(true);
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& cache    = renderer.GetBufferCache();
+		auto& textures = renderer.GetTextureCache();
+		Require(renderer.MapMemory(base, 4 * Page), "could not register proven-overwrite memory");
+		GpuWritesCleanup cleanup {cache, img1_addr, img2_addr};
+
+		std::array<uint32_t, Width * Height * 4u> seed {};
+		seed.fill(0xdeadbeefu);
+		Libs::LibKernel::Memory::WriteBacking(img1_addr, seed.data(), sizeof(seed));
+		Libs::LibKernel::Memory::WriteBacking(img2_addr, seed.data(), sizeof(seed));
+
+		const auto desc1 = make_img(img1_addr);
+		const auto desc2 = make_img(img2_addr);
+		const std::array<uint32_t, 8> full_params1 {0u, 0x11110001u, 0x22220002u, 0x33330003u, 0u, 0u, Width,
+		                                            Height << 16u};
+		const auto uploads_before_init1 =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+		dispatch_shader(processor, code1_addr, desc1, full_params1, Width / 8u, Height / 8u);
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) ==
+		            uploads_before_init1,
+		        "1x1 full-overwrite storage shader unexpectedly uploaded initial contents");
+		cache.FillBuffer(img1_addr, ImgBytes, 0xdeadbeefu, false);
+		textures.InvalidateMemoryFromGPU(img1_addr, ImgBytes);
+		const auto uploads_before_bm1 =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+		dispatch_shader(processor, code1_addr, desc1, full_params1, Width / 8u, Height / 8u);
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) ==
+		            uploads_before_bm1,
+		        "1x1 full-overwrite storage shader unexpectedly uploaded BufferModified contents");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		std::array<uint32_t, Width * Height * 4u> obs1 {};
+		Require(Libs::LibKernel::Memory::TryReadBacking(img1_addr, obs1.data(), sizeof(obs1)),
+		        "could not read back 1x1 proven-overwrite image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const size_t idx = (size_t {y} * Width + x) * 4u;
+				Require(obs1[idx + 0u] == x + y && obs1[idx + 1u] == 0x11110001u &&
+				            obs1[idx + 2u] == 0x22220002u && obs1[idx + 3u] == 0x33330003u,
+				        "1x1 full-overwrite storage shader wrote wrong texel");
+			}
+		}
+
+		cache.FillBuffer(img1_addr, ImgBytes, 0xfeedfaceu, false);
+		textures.InvalidateMemoryFromGPU(img1_addr, ImgBytes);
+		const std::array<uint32_t, 8> partial_params {0u, 0xaaaa0001u, 0xbbbb0002u, 0xcccc0003u, 0u, 0u, Width / 2u,
+		                                              Height << 16u};
+		const auto uploads_before_partial =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+		dispatch_shader(processor, code1_addr, desc1, partial_params, Width / 8u, Height / 8u);
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) >
+		            uploads_before_partial,
+		        "partial-bound storage overwrite skipped required BufferModified upload");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img1_addr, obs1.data(), sizeof(obs1)),
+		        "could not read back partial-bound overwrite image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const size_t idx = (size_t {y} * Width + x) * 4u;
+				if (x < Width / 2u) {
+					Require(obs1[idx + 0u] == x + y && obs1[idx + 1u] == 0xaaaa0001u &&
+					            obs1[idx + 2u] == 0xbbbb0002u && obs1[idx + 3u] == 0xcccc0003u,
+					        "partial-bound overwrite wrote wrong left-half texel");
+				} else {
+					Require(obs1[idx + 0u] == 0xfeedfaceu && obs1[idx + 1u] == 0xfeedfaceu &&
+					            obs1[idx + 2u] == 0xfeedfaceu && obs1[idx + 3u] == 0xfeedfaceu,
+					        "partial-bound overwrite corrupted preserved right-half BufferModified texel");
+				}
+			}
+		}
+
+		const std::array<uint32_t, 8> params2 {0x44440004u, 0x55550005u, 0u, 0u, 0u, 0u, 0u, 0u};
+		const auto uploads_before_2x2 =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+		dispatch_shader(processor, code2_addr, desc2, params2, Width / 16u, Height / 16u);
+		cache.FillBuffer(img2_addr, ImgBytes, 0xdeadbeefu, false);
+		textures.InvalidateMemoryFromGPU(img2_addr, ImgBytes);
+		dispatch_shader(processor, code2_addr, desc2, params2, Width / 16u, Height / 16u);
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) ==
+		            uploads_before_2x2,
+		        "2x2 sub-tile full-overwrite storage shader unexpectedly uploaded image contents");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		std::array<uint32_t, Width * Height * 4u> obs2 {};
+		Require(Libs::LibKernel::Memory::TryReadBacking(img2_addr, obs2.data(), sizeof(obs2)),
+		        "could not read back 2x2 sub-tile proven-overwrite image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const size_t   idx = (size_t {y} * Width + x) * 4u;
+				const uint32_t bx  = (x & ~15u) | (x & 7u);
+				const uint32_t by  = (y & ~15u) | (y & 7u);
+				Require(obs2[idx + 0u] == bx && obs2[idx + 1u] == by && obs2[idx + 2u] == 0x44440004u &&
+				            obs2[idx + 3u] == 0x55550005u,
+				        "2x2 sub-tile full-overwrite storage shader wrote wrong texel");
+			}
+		}
+	}
+	Common::DebugCounters::SetEnabled(prev_counters);
+	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap proven-overwrite memory");
+}
+
 }
 
 extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
@@ -930,6 +1183,7 @@ extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
 			ProbeBulkClearReadback(gpu.graphics);
 			ProbeComputeLinearBufferCopy(gpu.graphics);
 			ProbeComputeColorImage2DClear(gpu.graphics);
+			ProbeComputeProvenImageOverwrite(gpu.graphics);
 		} else {
 			Probe(gpu.graphics);
 		}

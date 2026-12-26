@@ -1036,6 +1036,10 @@ void WalkerCompiler::Consume(std::vector<std::vector<uint32_t>>& gates) {
 		for (const auto value: fill.image_offsets) AddOutput(value, UINT32_MAX);
 		for (const auto value: fill.image_extents) AddOutput(value, UINT32_MAX);
 	}
+	for (const auto& overwrite: m_plan.image_overwrites) {
+		for (const auto value: overwrite.image_offsets) AddOutput(value, UINT32_MAX);
+		for (const auto value: overwrite.image_extents) AddOutput(value, UINT32_MAX);
+	}
 }
 
 void WalkerCompiler::FindFlatOnlyNodes(std::span<const Operand> conditions,

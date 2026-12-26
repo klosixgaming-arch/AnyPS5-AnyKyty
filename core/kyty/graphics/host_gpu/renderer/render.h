@@ -392,7 +392,11 @@ public:
 	void FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0,
 	                                             const ShaderRecompiler::IR::BufferReachDispatch* dispatch = nullptr);
-	void                           RebindImages(PreparedBindings& bindings);
+	void                           RebindImages(PreparedBindings& bindings,
+	                                            const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch = nullptr);
+	[[nodiscard]] static bool      CanDiscardStorageImage(const Image& image, const TextureCache::ImageDesc& desc,
+	                                                      const ShaderRecompiler::IR::ProvenImageOverwrite& overwrite,
+	                                                      const ShaderRecompiler::IR::ComputeOverwriteDispatch& dispatch);
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
@@ -1226,10 +1230,14 @@ private:
 	                                      std::span<uint32_t> target_images, std::span<uint64_t> target_serials,
 	                                      std::span<vk::ImageLayout> target_layouts,
 	                                      std::span<vk::AccessFlags2> target_access);
-	[[nodiscard]] bool ValidateBoundImages(std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch,
-	                                         bool check_view);
-	[[nodiscard]] bool ValidateBoundStageResources(GuestReadLog& reads, const std::vector<BoundBufferSpec>& buffers,
-	                                               std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch);
+	[[nodiscard]] bool ValidateBoundImages(
+	    std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch, bool check_view,
+	    const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch = nullptr,
+	    const std::vector<ShaderRecompiler::IR::ProvenImageOverwrite>* live_overwrites = nullptr);
+	[[nodiscard]] bool ValidateBoundStageResources(
+	    GuestReadLog& reads, const std::vector<BoundBufferSpec>& buffers, std::vector<BoundImageSpec>& images,
+	    uint64_t& image_set_epoch,
+	    const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch = nullptr);
 	void EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vector<BoundImageSpec>& images,
 	                                uint64_t& touched_tick);
 	[[nodiscard]] bool CaptureStageResources(const PreparedBindings& bindings,

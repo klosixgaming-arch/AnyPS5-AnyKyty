@@ -35,6 +35,32 @@ struct UniformFill {
 	bool operator==(const UniformFill&) const = default;
 };
 
+struct ProvenImageOverwrite {
+	static constexpr uint32_t BoundedXFlag   = 1u << 0u;
+	static constexpr uint32_t InclusiveXFlag = 1u << 1u;
+	static constexpr uint32_t BoundedYFlag   = 1u << 2u;
+	static constexpr uint32_t InclusiveYFlag = 1u << 3u;
+	static constexpr uint32_t SubTilesXShift = 4u;
+	static constexpr uint32_t SubTilesYShift = 6u;
+	static constexpr uint32_t SubTilesMask   = 3u;
+
+	uint32_t                resource     = 0;
+	std::array<uint32_t, 2> tile_size {};
+	uint32_t                dmask        = 0;
+	uint32_t                bound_flags  = 0;
+	std::array<uint32_t, 2> image_offset {};
+	std::array<uint32_t, 2> image_extent {};
+
+	[[nodiscard]] uint32_t SubTilesX() const noexcept {
+		return ((bound_flags >> SubTilesXShift) & SubTilesMask) + 1u;
+	}
+	[[nodiscard]] uint32_t SubTilesY() const noexcept {
+		return ((bound_flags >> SubTilesYShift) & SubTilesMask) + 1u;
+	}
+
+	bool operator==(const ProvenImageOverwrite&) const = default;
+};
+
 struct ImageTableSnapshot {
 	uint64_t                     base         = 0;
 	uint64_t                     size         = 0;
@@ -70,6 +96,7 @@ struct ResourceSnapshot {
 	std::vector<uint32_t>        user_data;
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;
+	std::vector<ProvenImageOverwrite> image_overwrites;
 	mutable std::vector<GpuFlatLoad> gpu_flat_loads;
 };
 

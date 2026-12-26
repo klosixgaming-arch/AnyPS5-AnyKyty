@@ -3741,7 +3741,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 	return true;
 }
 
-void TextureCache::RefreshImage(ImageId id) {
+void TextureCache::RefreshImage(ImageId id, bool discard_contents) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id &&
 	    (m_slot_images[image.depth_id].info.metadata.stencil_compressed ||
@@ -3749,6 +3749,25 @@ void TextureCache::RefreshImage(ImageId id) {
 		return;
 	}
 	TrackImage(id);
+	if (discard_contents && !image.depth_id && !image.info.IsDepth() && !image.info.HasStencil() &&
+	    !image.info.IsVolume() && image.info.samples == 1 &&
+	    image.info.metadata.compression == VideoOutCompression::Uncompressed &&
+	    (!image.info.HasMetadata() || image.info.metadata.range.Empty() ||
+	     !HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size))) {
+		if (image.IsBufferModified() || image.IsCpuDirty() || image.IsMaybeCpuDirty()) {
+			if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
+				TrackImage(id);
+			}
+			image.ClearBufferModified();
+			image.applied_clears.clear();
+			if (image.ConsumeGpuOverwrittenByCpu()) {
+				image.ClearGpuModified();
+			}
+			image.RefreshComplete();
+			SyncGpuModifiedPages(image);
+		}
+		return;
+	}
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
 		SyncGpuModifiedPages(image);
@@ -4912,6 +4931,11 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
 
 vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc,
                                        std::source_location caller) {
+	return FindTexture(id, desc, false, caller);
+}
+
+vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc, bool discard_contents,
+                                       std::source_location caller) {
 	if (desc.type == BindingType::Storage) {
 		CollectHotPagesOf(id);
 	}
@@ -4937,7 +4961,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc,
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: texture requires rediscovery before final acquisition\n");
 	}
-	RefreshImage(id);
+	RefreshImage(id, discard_contents && desc.type == BindingType::Storage);
 	MaterializeHtileClear(id);
 	if (image.info.HasStencil() &&
 	    desc.info.data.address >= image.info.stencil.address &&

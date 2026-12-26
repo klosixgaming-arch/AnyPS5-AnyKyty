@@ -63,6 +63,9 @@ struct RenderExecutor::BoundImageSpec {
 	bool                    storage        = false;
 	bool                    has_color_meta = false;
 	bool                    is_depth       = false;
+	uint32_t                overwrite_root = UINT32_MAX;
+	bool                    has_overwrite  = false;
+	ShaderRecompiler::IR::ProvenImageOverwrite overwrite {};
 	uint64_t                clear_memo     = 0;
 	TextureCache::ImageDesc desc {};
 };
@@ -573,28 +576,19 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 			op->m_refusals       = entry->refusals;
 			return false;
 		}
-		auto& bound = *entry_ptr;
+		auto& bound         = *entry_ptr;
+		auto& texture_cache = m_context.GetTextureCache();
 		if ((args_addr != 0 && bound.args_addr != args_addr) || m_context.GetOcclusionQueries().Counting() ||
 		    (args_addr != 0 &&
-		     m_context.GetOcclusionQueries().MayPrepareRead(args_addr, sizeof(vk::DispatchIndirectCommand))) ||
-		    !ValidateBoundStageResources(bound.reads, bound.buffers, bound.images, bound.image_set_epoch)) {
+		     m_context.GetOcclusionQueries().MayPrepareRead(args_addr, sizeof(vk::DispatchIndirectCommand)))) {
 			op->m_learning_bound = true;
 			op->m_refusals       = entry->refusals;
 			return false;
 		}
-		auto& texture_cache = m_context.GetTextureCache();
 		for (const auto& buf: bound.buffers) {
 			if (buf.written && buf.address != 0 && buf.size != 0 && texture_cache.CoversMeta(buf.address, buf.size)) {
 				return false;
 			}
-		}
-		for (const auto& buf: bound.buffers) {
-			if (buf.written && buf.address != 0 && buf.size != 0) {
-				texture_cache.InvalidateMemoryFromGPU(buf.address, buf.size);
-			}
-		}
-		if (bound.uses_hack_marks) {
-			m_context.PrepareHackMarks();
 		}
 		uint32_t group_counts[3] {groups[0], groups[1], groups[2]};
 		if (bound.thread_dimensions && args_addr == 0) {
@@ -604,6 +598,32 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 				const auto size    = std::max(sizes[axis], 1u);
 				group_counts[axis] = groups[axis] / size + (groups[axis] % size != 0u);
 			}
+		}
+		const auto& limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount;
+		const bool  can_overwrite_dispatch =
+		    args_addr == 0 ||
+		    (cpu_args && indirect_args.x <= std::max(limits[0], 1u) && indirect_args.y <= std::max(limits[1], 1u) &&
+		     indirect_args.z <= std::max(limits[2], 1u));
+		const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
+		    .groups                = args_addr == 0 ? std::array<uint32_t, 3> {group_counts[0], group_counts[1], group_counts[2]}
+		                                            : std::array<uint32_t, 3> {indirect_args.x, indirect_args.y, indirect_args.z},
+		    .threads               = {cs_regs.cs_regs.num_thread_x, cs_regs.cs_regs.num_thread_y,
+		                              cs_regs.cs_regs.num_thread_z},
+		    .dispatch_threads      = {groups[0], groups[1], groups[2]},
+		    .use_thread_dimensions = args_addr == 0 && bound.thread_dimensions};
+		if (!ValidateBoundStageResources(bound.reads, bound.buffers, bound.images, bound.image_set_epoch,
+		                                 can_overwrite_dispatch ? &overwrite_dispatch : nullptr)) {
+			op->m_learning_bound = true;
+			op->m_refusals       = entry->refusals;
+			return false;
+		}
+		for (const auto& buf: bound.buffers) {
+			if (buf.written && buf.address != 0 && buf.size != 0) {
+				texture_cache.InvalidateMemoryFromGPU(buf.address, buf.size);
+			}
+		}
+		if (bound.uses_hack_marks) {
+			m_context.PrepareHackMarks();
 		}
 		std::array<uint32_t, 64>  stack_shader_data;
 		std::vector<uint32_t>     heap_shader_data;
@@ -1170,7 +1190,20 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 		}
 		m_context.GetImageHeap().Rebind(*this);
 	}
-	if (!ValidateBoundImages(bound.images, bound.image_set_epoch, true)) {
+	const auto& limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount;
+	const bool  can_overwrite_dispatch =
+	    args_addr == 0 ||
+	    (cpu_args && indirect_args.x <= std::max(limits[0], 1u) && indirect_args.y <= std::max(limits[1], 1u) &&
+	     indirect_args.z <= std::max(limits[2], 1u));
+	const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
+	    .groups                = args_addr == 0 ? std::array<uint32_t, 3> {groups[0], groups[1], groups[2]}
+	                                            : std::array<uint32_t, 3> {indirect_args.x, indirect_args.y, indirect_args.z},
+	    .threads               = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]},
+	    .dispatch_threads      = {input_info.dispatch_threads_num[0], input_info.dispatch_threads_num[1],
+	                              input_info.dispatch_threads_num[2]},
+	    .use_thread_dimensions = args_addr == 0 && input_info.dispatch_thread_dimensions};
+	if (!ValidateBoundImages(bound.images, bound.image_set_epoch, true,
+	                         can_overwrite_dispatch ? &overwrite_dispatch : nullptr, &snapshot.image_overwrites)) {
 		if (!m_bound_images.empty()) {
 			UnbindThinImages();
 		}
@@ -1356,8 +1389,10 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	}
 }
 
-bool RenderExecutor::ValidateBoundImages(std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch,
-                                         bool check_view) {
+bool RenderExecutor::ValidateBoundImages(
+    std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch, bool check_view,
+    const ShaderRecompiler::IR::ComputeOverwriteDispatch*           overwrite_dispatch,
+    const std::vector<ShaderRecompiler::IR::ProvenImageOverwrite>* live_overwrites) {
 	auto&      texture_cache = m_context.GetTextureCache();
 	const auto set_epoch     = texture_cache.ImageSetEpoch();
 	const bool set_moved     = image_set_epoch != set_epoch;
@@ -1415,10 +1450,54 @@ bool RenderExecutor::ValidateBoundImages(std::vector<BoundImageSpec>& images, ui
 		if (img.is_depth && texture_cache.HasPendingHtileClear(img.image_id, *image)) {
 			return false;
 		}
+	}
+	for (size_t i = 0; i < images.size(); ++i) {
+		auto& img = images[i];
+		if (!img.image_id) {
+			continue;
+		}
 		if (!img.storage && texture_cache.ImageVersion(img.image_id) == img.image_version) {
 			continue;
 		}
-		const auto view = texture_cache.FindTexture(img.image_id, img.desc);
+		bool discard_contents = false;
+		if (overwrite_dispatch != nullptr && img.storage && img.overwrite_root != UINT32_MAX) {
+			const ShaderRecompiler::IR::ProvenImageOverwrite* matched = nullptr;
+			if (live_overwrites != nullptr) {
+				for (const auto& ow: *live_overwrites) {
+					if (ow.resource == img.overwrite_root) {
+						matched = &ow;
+						break;
+					}
+				}
+			} else if (img.has_overwrite) {
+				matched = &img.overwrite;
+			}
+			if (matched != nullptr) {
+				bool        aliased = false;
+				const auto& dst_rng = img.desc.info.data;
+				for (size_t j = 0; j < images.size(); ++j) {
+					if (j == i || !images[j].image_id) {
+						continue;
+					}
+					const auto& other_rng = images[j].desc.info.data;
+					const bool  overlaps  = dst_rng.size != 0u && other_rng.size != 0u &&
+					                       (dst_rng.address < other_rng.address
+					                            ? other_rng.address - dst_rng.address < dst_rng.size
+					                            : dst_rng.address - other_rng.address < other_rng.size);
+					if (images[j].image_id == img.image_id || overlaps) {
+						aliased = true;
+						break;
+					}
+				}
+				if (!aliased) {
+					const auto* image = texture_cache.m_slot_images.try_get(img.image_id);
+					if (image != nullptr && CanDiscardStorageImage(*image, img.desc, *matched, *overwrite_dispatch)) {
+						discard_contents = true;
+					}
+				}
+			}
+		}
+		const auto view = texture_cache.FindTexture(img.image_id, img.desc, discard_contents);
 		if (view != img.image_view) {
 			return false;
 		}
@@ -1428,8 +1507,9 @@ bool RenderExecutor::ValidateBoundImages(std::vector<BoundImageSpec>& images, ui
 	return true;
 }
 
-bool RenderExecutor::ValidateBoundStageResources(GuestReadLog& reads, const std::vector<BoundBufferSpec>& buffers,
-                                                 std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch) {
+bool RenderExecutor::ValidateBoundStageResources(
+    GuestReadLog& reads, const std::vector<BoundBufferSpec>& buffers, std::vector<BoundImageSpec>& images,
+    uint64_t& image_set_epoch, const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch) {
 	if (!reads.StillValid() || reads.HasDescriptorRefresh()) {
 		return false;
 	}
@@ -1460,7 +1540,7 @@ bool RenderExecutor::ValidateBoundStageResources(GuestReadLog& reads, const std:
 			return false;
 		}
 	}
-	return ValidateBoundImages(images, image_set_epoch, true);
+	return ValidateBoundImages(images, image_set_epoch, true, overwrite_dispatch);
 }
 
 void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vector<BoundImageSpec>& images,
@@ -1679,7 +1759,28 @@ bool RenderExecutor::CaptureStageResources(const PreparedBindings& bindings, std
 					return false;
 				}
 			}
-			const auto& view = desc.view_info;
+			const auto& view           = desc.view_info;
+			uint32_t    overwrite_root = UINT32_MAX;
+			bool        has_overwrite  = false;
+			ShaderRecompiler::IR::ProvenImageOverwrite overwrite {};
+			if (storage && program.stage == ShaderType::Compute &&
+			    resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage && !resource.read &&
+			    !resource.atomic &&
+			    (resource.indirect_root == ShaderRecompiler::IR::ImageResource::NoIndirectImage ||
+			     resource.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank)) {
+				overwrite_root = resource.indirect_root == ShaderRecompiler::IR::ImageResource::NoIndirectImage
+				                     ? i
+				                     : resource.indirect_root;
+				if (bindings.runtime->resources != nullptr) {
+					for (const auto& ow: bindings.runtime->resources->image_overwrites) {
+						if (ow.resource == overwrite_root) {
+							has_overwrite = true;
+							overwrite     = ow;
+							break;
+						}
+					}
+				}
+			}
 			images_out.push_back({.image_id        = binding.image_id,
 			                      .image_serial    = image->serial,
 			                      .image_version   = texture_cache.ImageVersion(binding.image_id),
@@ -1692,6 +1793,9 @@ bool RenderExecutor::CaptureStageResources(const PreparedBindings& bindings, std
 			                      .storage         = storage,
 			                      .has_color_meta  = color_meta,
 			                      .is_depth        = is_depth,
+			                      .overwrite_root  = overwrite_root,
+			                      .has_overwrite   = has_overwrite,
+			                      .overwrite       = overwrite,
 			                      .desc            = desc});
 		} else {
 			images_out.push_back({.data_addr       = desc.info.data.address,
