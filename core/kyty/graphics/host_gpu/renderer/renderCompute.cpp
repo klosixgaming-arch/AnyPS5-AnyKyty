@@ -337,8 +337,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			}
 			const auto format       = destination.Format();
 			const bool valid_format = [&] {
-				if (fill.words == 1) {
-					if (destination.DstSelX() != 4 || source.DstSelX() != 4) return false;
+				if (destination.DstSelX() == 4 && source.DstSelX() == 4) {
 					if (destination.Stride() == 4 &&
 					    (format == Prospero::BufferFormat::k32UInt ||
 					     format == Prospero::BufferFormat::k32SInt ||
@@ -360,25 +359,32 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 						element_size = 1;
 						return true;
 					}
-					return false;
 				}
-				if (destination.Stride() != element_size) return false;
-				if (fill.words == 2) {
-					return destination.DstSelXY() == 0x2cu && source.DstSelXY() == 0x2cu &&
-					       (format == Prospero::BufferFormat::k32_32UInt ||
-					        format == Prospero::BufferFormat::k32_32SInt ||
-					        format == Prospero::BufferFormat::k32_32Float);
+				if (fill.words >= 2 && destination.Stride() == 8 &&
+				    destination.DstSelXY() == 0x2cu && source.DstSelXY() == 0x2cu &&
+				    (format == Prospero::BufferFormat::k32_32UInt ||
+				     format == Prospero::BufferFormat::k32_32SInt ||
+				     format == Prospero::BufferFormat::k32_32Float)) {
+					element_size = 8;
+					return true;
 				}
-				if (fill.words == 3) {
-					return destination.DstSelXYZ() == 0x1acu && source.DstSelXYZ() == 0x1acu &&
-					       (format == Prospero::BufferFormat::k32_32_32UInt ||
-					        format == Prospero::BufferFormat::k32_32_32SInt ||
-					        format == Prospero::BufferFormat::k32_32_32Float);
+				if (fill.words >= 3 && destination.Stride() == 12 &&
+				    destination.DstSelXYZ() == 0x1acu && source.DstSelXYZ() == 0x1acu &&
+				    (format == Prospero::BufferFormat::k32_32_32UInt ||
+				     format == Prospero::BufferFormat::k32_32_32SInt ||
+				     format == Prospero::BufferFormat::k32_32_32Float)) {
+					element_size = 12;
+					return true;
 				}
-				return destination.DstSelXYZW() == 0xfacu && source.DstSelXYZW() == 0xfacu &&
-				       (format == Prospero::BufferFormat::k32_32_32_32UInt ||
-				        format == Prospero::BufferFormat::k32_32_32_32SInt ||
-				        format == Prospero::BufferFormat::k32_32_32_32Float);
+				if (fill.words == 4 && destination.Stride() == 16 &&
+				    destination.DstSelXYZW() == 0xfacu && source.DstSelXYZW() == 0xfacu &&
+				    (format == Prospero::BufferFormat::k32_32_32_32UInt ||
+				     format == Prospero::BufferFormat::k32_32_32_32SInt ||
+				     format == Prospero::BufferFormat::k32_32_32_32Float)) {
+					element_size = 16;
+					return true;
+				}
+				return false;
 			}();
 			if (!valid_format) {
 				return false;
@@ -398,14 +404,16 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			return false;
 		}
 		if (!m_context.IsMapped(destination.Base48(), bytes) ||
-		    !m_context.IsMapped(source.Base48(), bytes) ||
-		    cache.IsRegionRegistered(destination.Base48(), bytes)) {
+		    !m_context.IsMapped(source.Base48(), bytes)) {
 			return false;
 		}
 		if (!FillSourcesDisjoint(resources.buffers, {destination.Base48(), bytes}, fill.resource)) {
 			return false;
 		}
 		m_context.GetOcclusionQueries().WaitForCounters(source.Base48(), bytes);
+		if (cache.IsRegionRegistered(destination.Base48(), bytes)) {
+			return cache.CopyImageFromBuffer(destination.Base48(), source.Base48(), bytes);
+		}
 		m_context.GetBufferCache().CopyBuffer(destination.Base48(), source.Base48(), bytes, false,
 		                                      false);
 		return true;
