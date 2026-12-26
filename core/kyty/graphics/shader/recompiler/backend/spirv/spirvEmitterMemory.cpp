@@ -1014,16 +1014,20 @@ static GuardStrategy LoadGuardStrategy(const EmitterState& state,
 	    resource.kind == IR::ResourceKind::Buffer || resource.kind == IR::ResourceKind::ScalarBuffer;
 	const bool coherent = (resource.memory_access & spv::MemoryAccessVolatileMask) != 0;
 	return state.profile.select_guarded_loads && state.profile.robust_buffer_access && robust_kind &&
-	               resource.object_pointer != 0u && !resource.physical && !resource.non_uniform && !coherent
+	               resource.speculative_read && resource.object_pointer != 0u && !resource.physical &&
+	               !resource.non_uniform && !coherent
 	           ? GuardStrategy::Select
 	           : GuardStrategy::Branch;
 }
 
 static GuardStrategy AccessGuardStrategy(const EmitterState& state, const IR::MemoryInfo& mem) {
-	const bool direct_buffer = !state.program.table_mode && mem.kind == IR::ResourceKind::Buffer &&
-	                           !mem.coherent &&
-	                           state.program.info.buffers.at(mem.resource).indirect_root != mem.resource;
-	return state.profile.select_guarded_loads && state.profile.robust_buffer_access && direct_buffer
+	if (!state.profile.select_guarded_loads || !state.profile.robust_buffer_access ||
+	    state.program.table_mode || mem.kind != IR::ResourceKind::Buffer || mem.coherent ||
+	    mem.resource >= state.program.info.buffers.size()) {
+		return GuardStrategy::Branch;
+	}
+	const auto& info = state.program.info.buffers[mem.resource];
+	return !info.written && !info.atomic && info.indirect_root != mem.resource
 	           ? GuardStrategy::Select
 	           : GuardStrategy::Branch;
 }
