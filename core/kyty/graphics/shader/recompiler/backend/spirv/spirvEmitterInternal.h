@@ -268,7 +268,15 @@ struct EmitterState {
 		uint32_t rhs    = 0;
 		uint32_t result = 0;
 	};
+	struct UnaryCseSlot {
+		uint64_t epoch  = 0;
+		uint32_t opcode = 0;
+		uint32_t type   = 0;
+		uint32_t value  = 0;
+		uint32_t result = 0;
+	};
 	std::array<BinaryCseSlot, 64>                    binary_cse {};
+	std::array<UnaryCseSlot, 64>                     unary_cse {};
 	std::array<uint32_t, 3>                          bool_vector_types {};
 	std::array<uint32_t, 3>                          u32_vector_types {};
 	std::array<uint32_t, 3>                          i32_vector_types {};
@@ -586,9 +594,44 @@ uint32_t EmitGlsl(EmitterState& state, Args... args) {
 	return EmitNative<spv::OpExtInst, type>(state, GlslStd450(state), opcode, args...);
 }
 
+inline bool IsUnaryCsePureOp(spv::Op opcode) {
+	switch (opcode) {
+		case spv::OpBitcast:
+		case spv::OpUConvert:
+		case spv::OpSConvert:
+		case spv::OpLogicalNot:
+		case spv::OpNot:
+		case spv::OpIsNan:
+			return true;
+		default:
+			return false;
+	}
+}
+
 inline uint32_t Unary(EmitterState& state, spv::Op opcode, uint32_t type, uint32_t value) {
+	if (opcode == spv::OpLogicalNot && state.bool_type != 0u && type == state.bool_type) {
+		if (state.bool_true_id != 0u && value == state.bool_true_id) return state.bool_false_id;
+		if (state.bool_false_id != 0u && value == state.bool_false_id) return state.bool_true_id;
+	}
+	const bool can_cse = !state.builder.InPrologue() && IsUnaryCsePureOp(opcode);
+	size_t     slot    = 0;
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t h = (static_cast<uint32_t>(opcode) * 0x9e3779b1u) ^ (type * 0x85ebca6bu) ^
+		                   (value * 0xc2b2ae35u);
+		slot = (h ^ (h >> 16u)) & (state.unary_cse.size() - 1u);
+		const auto& entry = state.unary_cse[slot];
+		if (entry.epoch == epoch && entry.opcode == static_cast<uint32_t>(opcode) &&
+		    entry.type == type && entry.value == value) {
+			return entry.result;
+		}
+	}
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(opcode, type, result, value);
+	if (can_cse) {
+		state.unary_cse[slot] = {epoch, static_cast<uint32_t>(opcode), type, value, result};
+	}
 	return result;
 }
 
@@ -921,7 +964,9 @@ uint32_t EmitBallotLaneActiveBool(EmitterState& state, uint32_t ballot, uint32_t
 
 uint32_t EmitSubgroupLaneActiveBool(EmitterState& state, uint32_t lane);
 
-inline constexpr auto EmitAddU32 = EmitNative<spv::OpIAdd, IR::Type::U32, uint32_t, uint32_t>;
+inline uint32_t EmitAddU32(EmitterState& state, uint32_t lhs, uint32_t rhs) {
+	return Binary(state, spv::OpIAdd, TypeU32(state), lhs, rhs);
+}
 
 uint32_t EmitBinaryU32(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32_t rhs);
 
@@ -1029,7 +1074,9 @@ inline constexpr auto EmitSelectValueU32 =
 
 uint32_t EmitAndConstant(EmitterState& state, uint32_t value, uint32_t mask);
 
-inline constexpr auto EmitOrU32 = EmitNative<spv::OpBitwiseOr, IR::Type::U32, uint32_t, uint32_t>;
+inline uint32_t EmitOrU32(EmitterState& state, uint32_t lhs, uint32_t rhs) {
+	return Binary(state, spv::OpBitwiseOr, TypeU32(state), lhs, rhs);
+}
 
 uint32_t EmitCompareU32Constant(EmitterState& state, spv::Op opcode, uint32_t value,
                                 uint32_t constant);
@@ -1038,15 +1085,21 @@ inline constexpr auto EmitBitcastF32ToU32 = EmitNative<spv::OpBitcast, IR::Type:
 
 inline constexpr auto EmitBitcastU32ToF32 = EmitNative<spv::OpBitcast, IR::Type::F32, uint32_t>;
 
-inline constexpr auto EmitAndU32 = EmitNative<spv::OpBitwiseAnd, IR::Type::U32, uint32_t, uint32_t>;
+inline uint32_t EmitAndU32(EmitterState& state, uint32_t lhs, uint32_t rhs) {
+	return Binary(state, spv::OpBitwiseAnd, TypeU32(state), lhs, rhs);
+}
 
-inline constexpr auto EmitLogicalAndBool =
-    EmitNative<spv::OpLogicalAnd, IR::Type::U1, uint32_t, uint32_t>;
+inline uint32_t EmitLogicalAndBool(EmitterState& state, uint32_t lhs, uint32_t rhs) {
+	return Binary(state, spv::OpLogicalAnd, TypeBool(state), lhs, rhs);
+}
 
-inline constexpr auto EmitLogicalOrBool =
-    EmitNative<spv::OpLogicalOr, IR::Type::U1, uint32_t, uint32_t>;
+inline uint32_t EmitLogicalOrBool(EmitterState& state, uint32_t lhs, uint32_t rhs) {
+	return Binary(state, spv::OpLogicalOr, TypeBool(state), lhs, rhs);
+}
 
-inline constexpr auto EmitLogicalNotBool = EmitNative<spv::OpLogicalNot, IR::Type::U1, uint32_t>;
+inline uint32_t EmitLogicalNotBool(EmitterState& state, uint32_t value) {
+	return Unary(state, spv::OpLogicalNot, TypeBool(state), value);
+}
 
 F32Class EmitClassifyF32Bits(EmitterState& state, uint32_t bits);
 
@@ -1174,6 +1227,7 @@ void EmitIfCondition(EmitterState& state, uint32_t condition, Fn&& fn) {
 		fn();
 		return;
 	}
+	if (condition == ConstantBool(state, false)) return;
 	const auto then_label  = state.builder.AllocateId();
 	const auto merge_label = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
@@ -1188,6 +1242,7 @@ template <typename Fn>
 uint32_t EmitValueOrDefaultIfCondition(EmitterState& state, uint32_t condition, uint32_t type,
                                        uint32_t default_value, Fn&& fn) {
 	if (condition == ConstantBool(state, true)) return fn();
+	if (condition == ConstantBool(state, false)) return default_value;
 	const auto then_label  = state.builder.AllocateId();
 	const auto header     = state.current_label;
 	const auto merge_label = state.builder.AllocateId();
@@ -1245,6 +1300,8 @@ uint32_t EmitGuardedValue(EmitterState& state, GuardStrategy strategy, uint32_t 
 
 template <typename Then, typename Else>
 uint32_t EmitValueIfElse(EmitterState& state, uint32_t condition, uint32_t type, Then&& then_fn, Else&& else_fn) {
+	if (condition == ConstantBool(state, true)) return then_fn();
+	if (condition == ConstantBool(state, false)) return else_fn();
 	const auto then_label  = state.builder.AllocateId();
 	const auto else_label  = state.builder.AllocateId();
 	const auto merge_label = state.builder.AllocateId();

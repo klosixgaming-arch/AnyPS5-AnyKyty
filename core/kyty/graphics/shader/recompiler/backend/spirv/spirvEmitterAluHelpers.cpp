@@ -6,17 +6,12 @@
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
 uint32_t EmitAndConstant(EmitterState& state, uint32_t value, uint32_t mask) {
-	const auto ret = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), ret, value,
-	                          ConstantU32(state, mask));
-	return ret;
+	return Binary(state, spv::OpBitwiseAnd, TypeU32(state), value, ConstantU32(state, mask));
 }
 
 uint32_t EmitCompareU32Constant(EmitterState& state, spv::Op opcode, uint32_t value,
                                 uint32_t constant) {
-	const auto ret = state.builder.AllocateId();
-	state.builder.AddFunction(opcode, TypeBool(state), ret, value, ConstantU32(state, constant));
-	return ret;
+	return Binary(state, opcode, TypeBool(state), value, ConstantU32(state, constant));
 }
 
 F32Class EmitClassifyF32Bits(EmitterState& state, uint32_t bits) {
