@@ -854,6 +854,7 @@ private:
 	void                      BindImage(ImageId id, bool storage);
 	TableImageRef             BindRenderTarget(ImageId id);
 	void                      ResetBindings();
+	void                      UnbindThinImages();
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
 	                                                     const CommandBuffer&          buffer);
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
@@ -1198,7 +1199,8 @@ private:
 	    const ShaderStageRuntime& runtime, std::span<const uint32_t> clip_planes, uint32_t clip_plane_dwords,
 	    uint32_t clip_plane_dword, std::span<const uint32_t> draw_words, std::span<const uint32_t> dispatch_threads,
 	    std::vector<uint32_t>& shader_data_out, std::vector<vk::DescriptorBufferInfo>& buffers_out,
-	    std::vector<vk::DescriptorBufferInfo>& uniforms_out, std::vector<std::pair<uint64_t, uint64_t>>& written_ranges);
+	    std::vector<vk::DescriptorBufferInfo>& uniforms_out, std::vector<std::pair<uint64_t, uint64_t>>& written_ranges,
+	    const ShaderRecompiler::IR::BufferReachDispatch* reach_dispatch = nullptr);
 	void CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntry& bound, const HW::ComputeShaderInfo& cs_regs,
 	                        const uint32_t (&groups)[3], uint64_t args_addr, bool cpu_args,
 	                        const vk::DispatchIndirectCommand& indirect_args,
@@ -1236,7 +1238,8 @@ private:
 	                                         std::vector<uint32_t>& shader_data_out,
 	                                         std::vector<vk::DescriptorBufferInfo>& resolved_buffers_out,
 	                                         std::vector<vk::DescriptorBufferInfo>& resolved_uniforms_out,
-	                                         bool allow_stream_remap);
+	                                         bool allow_stream_remap, bool* has_reach_out = nullptr,
+	                                         bool allow_image_heap = false, bool allow_color_meta = false);
 	[[nodiscard]] bool AppendStageToSet(const PreparedBindings& bindings, uint32_t stage_slot,
 	                                    std::span<const vk::DescriptorBufferInfo> resolved_buffers,
 	                                    std::span<const vk::DescriptorBufferInfo> resolved_uniforms,

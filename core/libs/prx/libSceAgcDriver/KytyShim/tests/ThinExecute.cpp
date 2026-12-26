@@ -583,7 +583,11 @@ void BoundDispatch() {
 		      "bound dispatch classifies GPU flat loads and refuses");
 	}
 	reject([](auto& f) { f.image_tables = true; }, "image tables");
-	reject([](auto& f) { f.image_heap = true; }, "image heap");
+	{
+		auto copy       = eligible;
+		copy.image_heap = true;
+		Check(Thin::CanServeBoundDispatch(copy), "bound dispatch accepts image heap");
+	}
 	reject([](auto& f) { f.lds_storage = true; }, "LDS storage");
 	reject([](auto& f) { f.gds = true; }, "GDS");
 	reject([](auto& f) { f.ray_tracing = true; }, "ray tracing");
