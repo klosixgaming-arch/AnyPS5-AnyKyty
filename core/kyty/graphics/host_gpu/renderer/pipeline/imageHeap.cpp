@@ -938,6 +938,7 @@ uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key, bool
 	if (index == 0u) return 0u;
 	uint32_t   arm   = 0;
 	(void)Arm(shape, kind, key.value, UINT32_MAX, arm);
+	UnretainListSlot(index, false);
 	++m_elements[index].refs;
 	return arm << IR::ImageHeapKindShift | index;
 }
@@ -965,11 +966,13 @@ uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t re
 		if (unpark && element.parked) {
 			const uint32_t stale = found->second;
 			element.parked       = false;
+			UnretainListSlot(stale, true);
 			++m_read_stats.unparked;
 			Mark(stale, State::Stale);
 			if (unparked != nullptr) *unparked = true;
 			return Entry(key, kind, table, reserve, speculative, false, nullptr);
 		}
+		if (table) UnretainListSlot(found->second, false);
 		if (element.speculative && !speculative) {
 			element.speculative = false;
 			if (!element.image && !element.parked &&
@@ -1050,7 +1053,7 @@ void ImageHeap::Hash(uint32_t index) {
 
 void ImageHeap::Settle(uint32_t index) {
 	const auto& element = m_elements[index];
-	if (element.freed || element.table || element.refs != 0u) return;
+	if (element.freed || element.table || element.refs != 0u || element.retained) return;
 	Forget(index);
 	Free(index);
 }
@@ -1086,6 +1089,7 @@ void ImageHeap::UnpinImage(uint32_t index) {
 
 void ImageHeap::Free(uint32_t index) {
 	if (m_elements[index].freed) return;
+	UnretainListSlot(index, true);
 	UnpinImage(index);
 	m_elements[index].freed = true;
 	if (m_elements[index].dcc_active_pos != UINT32_MAX) m_dcc_active_needs_sweep = true;
@@ -1514,7 +1518,103 @@ void ImageHeap::UploadLists(CommandBuffer& buffer) {
 void ImageHeap::Release(uint32_t entry) {
 	const auto index = entry & ElementMask;
 	if (index == 0u || --m_elements[index].refs != 0u) return;
+	const auto& element = m_elements[index];
+	if (!element.freed && !element.table && element.state == State::Live && !element.parked &&
+	    !element.evicting && element.image && element.key.value.dword_count != 0u && !m_pressure &&
+	    !m_crowded && FreeSlots(0u) >= m_slots_kept_for_lists) {
+		RetainListSlot(index);
+		return;
+	}
 	Settle(index);
+}
+
+void ImageHeap::RetainListSlot(uint32_t index) {
+	auto& element = m_elements[index];
+	if (element.retained) return;
+	auto&      scheduler   = m_context.GetCommandScheduler();
+	const auto seq         = ++m_retained_list_seq;
+	element.retained       = true;
+	element.retained_frame = m_frame;
+	element.retained_seq   = seq;
+	element.retire_tick    = scheduler.Active() ? scheduler.CurrentTick() : UINT64_MAX;
+	m_retained_list_slots.push_back({index, m_frame, seq});
+	++m_retained_list_count;
+	if (m_retained_list_slots.size() > MaxRetainedListSlots * 4u) {
+		std::erase_if(m_retained_list_slots, [&](const RetainedListSlot& entry) {
+			const auto& item = m_elements[entry.index];
+			return item.freed || !item.retained || item.table || item.refs != 0u ||
+			       item.retained_seq != entry.seq;
+		});
+	}
+	if (m_retained_list_count > MaxRetainedListSlots) {
+		(void)EvictRetainedListSlots(false);
+	}
+}
+
+void ImageHeap::UnretainListSlot(uint32_t index, bool keep_retire_tick) {
+	auto& element = m_elements[index];
+	if (!element.retained) return;
+	element.retained = false;
+	if (!keep_retire_tick) {
+		element.retire_tick = UINT64_MAX;
+	}
+	--m_retained_list_count;
+}
+
+size_t ImageHeap::EvictRetainedListSlots(bool all) {
+	size_t evicted = 0;
+	while (!m_retained_list_slots.empty() && (all || m_retained_list_count > MaxRetainedListSlots)) {
+		const auto entry = m_retained_list_slots.front();
+		m_retained_list_slots.pop_front();
+		const auto& element = m_elements[entry.index];
+		if (element.freed || !element.retained || element.table || element.refs != 0u ||
+		    element.retained_seq != entry.seq) {
+			continue;
+		}
+		UnretainListSlot(entry.index, true);
+		Settle(entry.index);
+		++evicted;
+	}
+	return evicted;
+}
+
+void ImageHeap::TrimRetainedListSlots() {
+	while (!m_retained_list_slots.empty()) {
+		const auto  entry   = m_retained_list_slots.front();
+		const auto& element = m_elements[entry.index];
+		if (element.freed || !element.retained || element.table || element.refs != 0u ||
+		    element.retained_seq != entry.seq) {
+			m_retained_list_slots.pop_front();
+			continue;
+		}
+		if (FrameAge(m_frame, entry.frame) < RetainedListIdleFrames) break;
+		m_retained_list_slots.pop_front();
+		UnretainListSlot(entry.index, true);
+		Settle(entry.index);
+	}
+}
+
+void ImageHeap::EvictRetainedForChanges() {
+	if (m_retained_list_count == 0u || m_changes.empty()) return;
+	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
+		const auto found = m_by_serial.find(change.serial);
+		if (found == m_by_serial.end()) return false;
+		Common::SmallVector<uint32_t, 4> victims;
+		for (const auto index: found->second) {
+			const auto& element = m_elements[index];
+			if (!element.freed && element.retained && !element.table && element.refs == 0u &&
+			    element.serial == change.serial) {
+				victims.push_back(index);
+			}
+		}
+		if (victims.size() == 0) return false;
+		for (const auto index: victims) {
+			if (m_elements[index].freed || !m_elements[index].retained) continue;
+			UnretainListSlot(index, true);
+			Settle(index);
+		}
+		return m_by_serial.find(change.serial) == m_by_serial.end();
+	});
 }
 
 void ImageHeap::Retire() {
@@ -1544,11 +1644,13 @@ void ImageHeap::Retire() {
 	}
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) {
-		if (m_retired.empty() || tick >= m_retired.back().first) {
-			m_retired.emplace_back(tick, index);
+		const auto stored    = m_elements[index].retire_tick;
+		const auto slot_tick = stored != UINT64_MAX ? std::min(stored, tick) : tick;
+		if (m_retired.empty() || slot_tick >= m_retired.back().first) {
+			m_retired.emplace_back(slot_tick, index);
 		} else {
-			const auto pos = std::ranges::upper_bound(m_retired, tick, {}, &std::pair<uint64_t, uint32_t>::first);
-			m_retired.emplace(pos, tick, index);
+			const auto pos = std::ranges::upper_bound(m_retired, slot_tick, {}, &std::pair<uint64_t, uint32_t>::first);
+			m_retired.emplace(pos, slot_tick, index);
 		}
 	}
 	m_released.clear();
@@ -1558,6 +1660,7 @@ void ImageHeap::Mark(uint32_t index, State state) {
 	SetElementDeferredUpdate(index, false);
 	auto& element = m_elements[index];
 	element.state = state;
+	if (element.retained) UnretainListSlot(index, true);
 	if (element.dcc_active_pos != UINT32_MAX) m_dcc_active_needs_sweep = true;
 	if (element.dcc_settled) m_dcc_settled_dirty = true;
 	if (element.dcc_watched) m_dcc_watched_dirty = true;
@@ -1566,7 +1669,10 @@ void ImageHeap::Mark(uint32_t index, State state) {
 	    found != m_index.end() && found->second == index) {
 		m_index.erase(found);
 	}
-	if (!element.table) return;
+	if (!element.table) {
+		if (element.refs == 0u) Settle(index);
+		return;
+	}
 	SetElementTable(index, false);
 	for (const auto profile: element.table_profiles) {
 		if (element.hashed) (void)m_directory.Erase(element.key.value.dwords, profile);
@@ -1590,7 +1696,7 @@ bool ImageHeap::ForEachChanged(Fn&& fn) {
 		if (found == m_by_serial.end()) continue;
 		for (const auto index: found->second) {
 			const auto& element = m_elements[index];
-			if (!element.freed && (element.table || element.refs != 0u) && element.image &&
+			if (!element.freed && (element.table || element.refs != 0u || element.retained) && element.image &&
 			    element.serial == change.serial) {
 				m_changed.push_back(index);
 			}
@@ -1602,7 +1708,7 @@ bool ImageHeap::ForEachChanged(Fn&& fn) {
 		std::vector<uint32_t> expected;
 		for (uint32_t index = 1; index < m_elements.size(); ++index) {
 			const auto& element = m_elements[index];
-			if (!element.freed && (element.table || element.refs != 0u) && element.image &&
+			if (!element.freed && (element.table || element.refs != 0u || element.retained) && element.image &&
 			    std::ranges::binary_search(m_changes, element.serial, {}, &Image::HeapChange::serial)) {
 				expected.push_back(index);
 			}
@@ -1687,6 +1793,7 @@ void ImageHeap::TakeChanges() {
 		const auto [first, last] = std::ranges::unique(m_changes, {}, &Image::HeapChange::serial);
 		m_changes.erase(first, last);
 	}
+	EvictRetainedForChanges();
 }
 
 ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
@@ -1751,7 +1858,12 @@ bool ImageHeap::FitsFreeSlots(View& view) {
 	uint64_t    probes  = 0;
 	for (const auto& range: m_ranges) probes += range.end - range.begin;
 	if (probes <= FreeSlots(reserve)) return true;
-	const auto available = ReclaimSlots(reserve);
+	auto available = ReclaimSlots(reserve);
+	if (probes > available && m_retained_list_count != 0u) {
+		if (EvictRetainedListSlots(true) != 0u) {
+			available = ReclaimSlots(reserve);
+		}
+	}
 	if (!CouldFit(view.demand, available)) return false;
 	if (probes <= available) return true;
 	const auto&                     profile   = m_profiles[shape.profile];
@@ -1796,11 +1908,20 @@ uint32_t ImageHeap::Allocate(uint32_t reserve) {
 	reclaim();
 	const auto retire_reserve = reserve == 0u ? m_slots_kept_from_tables : reserve;
 	if (FreeSlots(retire_reserve) == 0u) {
+		if (m_retained_list_count != 0u) {
+			(void)EvictRetainedListSlots(true);
+		}
 		Retire();
 		reclaim();
 		if (reserve == 0u && m_free.empty() && m_elements.size() == m_capacity && !m_retired.empty() &&
 		    m_retired.front().first < scheduler.CurrentTick()) {
 			scheduler.Wait(m_retired.front().first);
+			reclaim();
+		}
+	}
+	if (FreeSlots(reserve) == 0u && reserve != 0u && m_retained_list_count != 0u) {
+		if (EvictRetainedListSlots(true) != 0u) {
+			Retire();
 			reclaim();
 		}
 	}
@@ -1810,6 +1931,12 @@ uint32_t ImageHeap::Allocate(uint32_t reserve) {
 		m_pressure_needed = std::max<uint32_t>(m_pressure_needed, 1u);
 		if (FrameBefore(m_frame, m_sweep_frame)) m_sweep_frame = m_frame;
 		return 0u;
+	}
+	if (m_free.empty() && m_elements.size() == m_capacity && m_retained_list_count != 0u) {
+		if (EvictRetainedListSlots(true) != 0u) {
+			Retire();
+			reclaim();
+		}
 	}
 	if (m_free.empty()) {
 		if (m_elements.size() == m_capacity) {
@@ -3922,6 +4049,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		const auto& element = m_elements[index];
 		if (element.generation != last.generation || element.state != State::Live || element.freed) return true;
 		if (element.evicting) return false;
+		if (element.retained && !element.table && element.refs == 0u) {
+			UnretainListSlot(index, true);
+			Settle(index);
+			return true;
+		}
 		bool settled = false;
 		bool watched = false;
 		const bool kept = dcc != nullptr ? ReuseDcc(*dcc, settled, watched, cache, deferred_out) : [&] {
@@ -4963,6 +5095,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 }
 
 void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
+	if (m_retained_list_count != 0u) (void)EvictRetainedListSlots(true);
 	TakeChanges();
 	const auto other = [&](const Image::HeapChange& change) {
 		return change.data.Empty() || !ImageRangeOverlaps(change.data, {address, size});
@@ -4998,12 +5131,16 @@ void ImageHeap::CollectAt(std::chrono::steady_clock::time_point now) {
 	if (std::exchange(m_capacity_changed, false)) ++m_capacity_epoch;
 	const auto stamp = ReadStamp(now);
 	TakeReads();
+	TrimRetainedListSlots();
 	if (m_context.GetCommandScheduler().Active()) {
 		AdvanceSweep();
 		RecordReads(stamp);
 		Retire();
 	}
 	ParkUnread(stamp);
+	if (m_context.GetCommandScheduler().Active() && !m_released.empty()) {
+		Retire();
+	}
 	{
 		auto& scheduler = m_context.GetCommandScheduler();
 		for (auto it = m_lists.begin(); it != m_lists.end();) {
@@ -5169,6 +5306,7 @@ void ImageHeap::ParkUnread(uint32_t stamp) {
 	const auto usage = local.usage - std::min(local.usage, releasing + m_context.GetGraphics().LocalBlockSpace());
 	m_pressure = usage * 100u >= local.target * (m_pressure ? ParkStopPercent : ParkPercent);
 	m_crowded  = usage >= GraphicContext::HeapImageThreshold(local.target, m_crowded);
+	if ((m_pressure || m_crowded) && m_retained_list_count != 0u) (void)EvictRetainedListSlots(true);
 	if (!m_pressure) {
 		if (usage > SoftParkFloorBytes && stamp - m_idle_park_check >= IdleParkCheckMs &&
 		    m_read_seen > IdleUnreadMs) {
@@ -5199,6 +5337,7 @@ void ImageHeap::ParkUnread(uint32_t stamp) {
 }
 
 void ImageHeap::ParkLeastRead(uint64_t wanted, uint32_t cutoff_override, uint64_t max_bytes, size_t max_parks) {
+	if (m_retained_list_count != 0u) (void)EvictRetainedListSlots(true);
 	auto&      textures    = m_context.GetTextureCache();
 	const auto cutoff      = cutoff_override != 0u ? cutoff_override : CrowdedCutoff();
 	const auto byte_budget = std::min(max_bytes, MaxCrowdedParkBytes);

@@ -162,15 +162,19 @@ private:
 		std::vector<uint32_t> table_profiles;
 		Key      key;
 		ImageId  image;
-		uint64_t serial      = 0;
-		uint32_t kind        = 0;
-		uint32_t refs        = 0;
-		uint32_t born        = 0;
-		uint32_t since       = 0;
-		uint32_t generation  = 0;
+		uint64_t serial         = 0;
+		uint64_t retained_seq   = 0;
+		uint64_t retire_tick    = UINT64_MAX;
+		uint32_t kind           = 0;
+		uint32_t refs           = 0;
+		uint32_t born           = 0;
+		uint32_t since          = 0;
+		uint32_t retained_frame = 0;
+		uint32_t generation     = 0;
 		uint32_t dcc_active_pos = UINT32_MAX;
 		State    state       = State::Live;
 		bool     table       = false;
+		bool     retained    = false;
 		bool     speculative = false;
 		bool     hashed      = false;
 		bool     freed       = false;
@@ -575,6 +579,11 @@ private:
 	void     UploadLists(CommandBuffer& buffer);
 	void     RetireListStreams(CommandScheduler& scheduler);
 	void     Release(uint32_t entry);
+	void     RetainListSlot(uint32_t index);
+	void     UnretainListSlot(uint32_t index, bool keep_retire_tick);
+	size_t   EvictRetainedListSlots(bool all);
+	void     TrimRetainedListSlots();
+	void     EvictRetainedForChanges();
 	void     Retire();
 	void     Mark(uint32_t index, State state);
 	template <typename Fn>
@@ -662,6 +671,16 @@ private:
 	std::vector<uint32_t>                                               m_free;
 	std::vector<uint32_t>                                               m_pending;
 	std::vector<uint32_t>                                               m_released;
+	static constexpr uint32_t                                           RetainedListIdleFrames = 4u;
+	static constexpr size_t                                             MaxRetainedListSlots   = 1024u;
+	struct RetainedListSlot {
+		uint32_t index = 0;
+		uint32_t frame = 0;
+		uint64_t seq   = 0;
+	};
+	std::deque<RetainedListSlot>                                        m_retained_list_slots;
+	size_t                                                              m_retained_list_count = 0;
+	uint64_t                                                            m_retained_list_seq   = 0;
 	std::vector<Discovery>                                              m_held;
 	std::vector<uint32_t>                                               m_declined;
 	std::vector<DccEntry>                                               m_dcc_active;
