@@ -50,6 +50,15 @@ struct UploadBatchFlushTestAccess {
 			cache.FlushUploadBatch();
 		}
 	}
+
+	static void MarkGpuModified(BufferCache& cache, uint64_t addr, uint64_t size) {
+		(void)cache.ObtainSynchronizedRange(addr, size, false, false);
+		cache.m_memory_tracker.MarkRegionAsGpuModifiedUnlessCpuDirty(addr, size, [](uint64_t, uint64_t) {});
+	}
+
+	static void UnmarkGpuModified(BufferCache& cache, uint64_t addr, uint64_t size) {
+		cache.m_memory_tracker.UnmarkRegionAsGpuModified(addr, size);
+	}
 };
 
 }
@@ -390,6 +399,40 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 			if (got_v2[i] != expected_v2[i]) {
 				return "StreamReadRange returned stale bytes after DrawWindow advance";
 			}
+		}
+
+		constexpr uint64_t MidDrawBytes = 24u * 1024u;
+		std::vector<uint32_t> mid_data(MidDrawBytes / sizeof(uint32_t));
+		for (size_t i = 0; i < mid_data.size(); ++i) {
+			mid_data[i] = 0x7a000000u ^ static_cast<uint32_t>(i * 0x9e3779b1u);
+		}
+		const uint64_t mid_addr = base + Region;
+		Libs::LibKernel::Memory::WriteBacking(mid_addr, mid_data.data(), MidDrawBytes);
+		buffers.InvalidateMemory(mid_addr, MidDrawBytes);
+		renderer.GetRenderExecutor().AdvanceDrawWindow();
+		auto& pass_cmd = scheduler.Current();
+		pass_cmd.BeginRendering(empty_pass);
+		const uint64_t epoch_mid = renderer.PassSyncEpoch();
+		const auto     mid_stream = buffers.StreamReadRange(mid_addr, MidDrawBytes);
+		if (mid_stream.first == nullptr || buffers.InMirror(mid_stream.first) ||
+		    !pass_cmd.IsRendering() || renderer.PassSyncEpoch() != epoch_mid) {
+			return "in-pass 24 KiB StreamReadRange failed or broke the active render pass";
+		}
+		pass_cmd.EndRendering();
+		download.CopyFrom(scheduler.Current(), *mid_stream.first, mid_stream.second, 0, MidDrawBytes);
+		scheduler.Finish();
+		download.Invalidate(0, MidDrawBytes);
+		const auto* got_mid = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+		for (size_t i = 0; i < mid_data.size(); ++i) {
+			if (got_mid[i] != mid_data[i]) {
+				return "in-pass 24 KiB StreamReadRange copied unexpected bytes";
+			}
+		}
+		Access::MarkGpuModified(buffers, mid_addr, MidDrawBytes);
+		const auto gpu_mod_stream = buffers.StreamReadRange(mid_addr, MidDrawBytes);
+		Access::UnmarkGpuModified(buffers, mid_addr, MidDrawBytes);
+		if (gpu_mod_stream.first != nullptr) {
+			return "StreamReadRange streamed a GPU-modified range";
 		}
 	}
 

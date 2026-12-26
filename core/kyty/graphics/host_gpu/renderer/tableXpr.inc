@@ -2611,7 +2611,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	for (size_t first = 0; first < commands.size();) {
 		size_t count = 1;
 		while (first + count < commands.size() && commands[first + count] == commands[first] + count * stride) ++count;
-		const auto [owner, offset] = obtain(table.args, commands[first], count * stride, [] {});
+		const auto arg_bytes = count * stride;
+		const bool stream_args =
+		    !m_context.GetOcclusionQueries().MayPrepareRead(commands[first], arg_bytes);
+		const auto [owner, offset] = obtain(table.args, commands[first], arg_bytes, [] {}, stream_args);
 		if (owner == nullptr) return Spec::Refuse("table: arguments buffer"), TableResult::Native;
 		arguments[groups]   = {owner, offset};
 		group_sizes[groups] = static_cast<uint32_t>(count);
