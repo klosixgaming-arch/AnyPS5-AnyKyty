@@ -1531,11 +1531,23 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 	}
 	const auto merged_ranges = std::span(ranges).first(merged_count);
 
-	auto& cache = buffer.GetContext().GetBufferCache();
+	auto&       cache     = buffer.GetContext().GetBufferCache();
+	const auto& occlusion = buffer.GetContext().GetOcclusionQueries();
+	const bool  in_pass   = buffer.IsRendering();
 	for (auto& range: merged_ranges) {
 		const auto size =
 		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
 		range.acquired_end = range.base_address + size;
+		if (in_pass && size > BufferCache::CACHING_PAGESIZE && size <= uint64_t {64} * 1024u &&
+		    !occlusion.MayPrepareRead(range.base_address, size) &&
+		    cache.IsRegionCpuModified(range.base_address, size) &&
+		    !cache.IsRegionGpuModified(range.base_address, size)) {
+			if (const auto streamed = cache.StreamReadRange(range.base_address, size);
+			    streamed.first != nullptr) {
+				std::tie(range.buffer, range.offset) = streamed;
+				continue;
+			}
+		}
 		std::tie(range.buffer, range.offset) = cache.ObtainRange(range.base_address, size, false);
 	}
 
@@ -2151,10 +2163,20 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		prepared.offset = cache.StreamUpload(source.host_data, source.size, 16);
 		prepared.buffer = stream.Handle();
 	} else {
-		auto [buffer_ptr, offset] =
-		    buffer.GetContext().GetBufferCache().ObtainRange(source.address, source.size, false);
-		prepared.buffer = buffer_ptr->Handle();
-		prepared.offset = offset;
+		auto&                        cache = buffer.GetContext().GetBufferCache();
+		std::pair<Buffer*, uint64_t> acquired {};
+		if (buffer.IsRendering() && source.size > BufferCache::CACHING_PAGESIZE &&
+		    source.size <= uint64_t {64} * 1024u &&
+		    !buffer.GetContext().GetOcclusionQueries().MayPrepareRead(source.address, source.size) &&
+		    cache.IsRegionCpuModified(source.address, source.size) &&
+		    !cache.IsRegionGpuModified(source.address, source.size)) {
+			acquired = cache.StreamReadRange(source.address, source.size);
+		}
+		if (acquired.first == nullptr) {
+			acquired = cache.ObtainRange(source.address, source.size, false);
+		}
+		prepared.buffer = acquired.first->Handle();
+		prepared.offset = acquired.second;
 	}
 	return prepared;
 }
@@ -2649,24 +2671,34 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	std::pair<Buffer*, uint64_t> args_buffer {};
 	std::pair<Buffer*, uint64_t> count_buffer {};
 	{
-		const BufferCache::ScopedUploadBatch upload_batch(m_context.GetBufferCache());
+		auto&       cache     = m_context.GetBufferCache();
+		const auto& occlusion = m_context.GetOcclusionQueries();
+		const auto  obtain_in_pass = [&](uint64_t addr, uint64_t sz) -> std::pair<Buffer*, uint64_t> {
+			if (buffer.IsRendering() && sz > BufferCache::CACHING_PAGESIZE &&
+			    sz <= uint64_t {64} * 1024u && !occlusion.MayPrepareRead(addr, sz) &&
+			    cache.IsRegionCpuModified(addr, sz) && !cache.IsRegionGpuModified(addr, sz)) {
+				if (const auto streamed = cache.StreamReadRange(addr, sz); streamed.first != nullptr) {
+					return streamed;
+				}
+			}
+			return cache.ObtainRange(addr, sz, false);
+		};
+		const BufferCache::ScopedUploadBatch upload_batch(cache);
 		if (!mesh_active) {
 			AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
 			index_binding = PrepareIndexBuffer(buffer, index_source);
 		} else if (draw.indexed) {
-			const auto [indices, offset] =
-			    m_context.GetBufferCache().ObtainRange(index_begin, index_end - index_begin, false);
+			const auto [indices, offset] = obtain_in_pass(index_begin, index_end - index_begin);
 			mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
 		}
 		if (emit.indirect.address != 0) {
 			const auto size = static_cast<uint64_t>(emit.indirect.count - 1) * emit.indirect.stride +
 			                  (draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 			                                : sizeof(vk::DrawIndirectCommand));
-			args_buffer = m_context.GetBufferCache().ObtainRange(emit.indirect.address, size, false);
+			args_buffer = obtain_in_pass(emit.indirect.address, size);
 			EXIT_IF((args_buffer.second & 3u) != 0);
 			if (emit.indirect.count_address != 0) {
-				count_buffer = m_context.GetBufferCache().ObtainRange(emit.indirect.count_address,
-				                                                       sizeof(uint32_t), false);
+				count_buffer = obtain_in_pass(emit.indirect.count_address, sizeof(uint32_t));
 				EXIT_IF(count_buffer.first == nullptr || (count_buffer.second & 3u) != 0);
 			}
 		}

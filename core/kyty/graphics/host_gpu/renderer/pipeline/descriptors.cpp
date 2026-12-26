@@ -5468,9 +5468,11 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 }
 
 void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) {
-	constexpr uint64_t MaxRange = 16384;
-	constexpr uint64_t MaxGap   = 4096;
-	constexpr uint64_t MaxSpan  = 65536;
+	auto&              scheduler = m_context.GetCommandScheduler();
+	const bool         in_pass   = scheduler.Active() && scheduler.Current().IsRendering();
+	const uint64_t     max_range = in_pass ? uint64_t {65536} : uint64_t {16384};
+	constexpr uint64_t MaxGap    = 4096;
+	constexpr uint64_t MaxSpan   = 65536;
 	m_draw_stream_read_count    = 0;
 	std::array<std::pair<uint64_t, uint64_t>, 8> written {};
 	uint32_t                                     written_count = 0;
@@ -5490,7 +5492,7 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 				written[written_count++] = {source.address, source.address + source.size};
 				continue;
 			}
-			if (source.size > MaxRange || m_draw_stream_read_count == m_draw_stream_reads.size() ||
+			if (source.size > max_range || m_draw_stream_read_count == m_draw_stream_reads.size() ||
 			    (resource.formatted && !cache.NoImageStartsAt(source.address)) ||
 			    queries.MayPrepareRead(source.address, source.size) ||
 			    !cache.IsRegionCpuModified(source.address, source.size)) {
@@ -5538,6 +5540,18 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 				m_draw_stream_reads[i].offset = *offset + (m_draw_stream_reads[i].address - begin);
 				cache.NoteStreamCopy(m_draw_stream_reads[i].address, m_draw_stream_reads[i].size,
 				                     m_draw_stream_reads[i].offset);
+			}
+		} else if (in_pass) {
+			const auto& graphics  = m_context.GetGraphics();
+			const auto  alignment = std::max<uint64_t>(
+			    graphics.StorageMinAlignment(),
+			    graphics.GetPhysicalDeviceProperties().limits.minUniformBufferOffsetAlignment);
+			for (uint32_t i = first; i < last; i++) {
+				const auto streamed =
+				    cache.StreamReadRange(m_draw_stream_reads[i].address, m_draw_stream_reads[i].size);
+				if (streamed.first != nullptr && (streamed.second & (alignment - 1)) == 0) {
+					m_draw_stream_reads[i].offset = streamed.second;
+				}
 			}
 		}
 		first = last;
