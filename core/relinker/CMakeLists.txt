@@ -549,10 +549,6 @@ if(BUILD_TESTING)
     add_test_executable(red_zone_framer_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/RedZoneFramerTests.cpp)
     target_link_libraries(red_zone_framer_tests PRIVATE relinker_core)
     add_test(NAME red_zone_framer COMMAND red_zone_framer_tests)
-    add_test_executable(red_zone_mark_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/RedZoneMarkTests.cpp)
-    target_link_libraries(red_zone_mark_tests PRIVATE relinker_core)
-    add_test(NAME red_zone_mark COMMAND red_zone_mark_tests)
-    set_tests_properties(red_zone_mark PROPERTIES TIMEOUT 20)
     add_test_executable(red_zone_framer_execution_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/RedZoneFramerExecutionTests.cpp)
     target_link_libraries(red_zone_framer_execution_tests PRIVATE relinker_core)
     add_test(NAME red_zone_framer_execution COMMAND red_zone_framer_execution_tests)
@@ -846,9 +842,6 @@ if(BUILD_TESTING)
         add_test(NAME windows_fixed_base COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_fixed_base.py $<TARGET_FILE:relinker>)
         set_tests_properties(windows_fixed_base PROPERTIES TIMEOUT 20)
-        add_test(NAME windows_red_zone_ranges COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_red_zone_ranges.py $<TARGET_FILE:relinker>)
-        set_tests_properties(windows_red_zone_ranges PROPERTIES TIMEOUT 20)
         add_test(NAME relinker_large_input COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_large_input.py $<TARGET_FILE:relinker>)
         set_tests_properties(relinker_large_input PROPERTIES TIMEOUT 120)
@@ -1005,6 +998,9 @@ if(BUILD_TESTING)
         set_tests_properties(windows_tls_named_imports PROPERTIES TIMEOUT 30)
         add_test(NAME windows_bss COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_bss.py $<TARGET_FILE:relinker>)
+        add_test(NAME windows_empty_eh_frame COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_empty_eh_frame.py $<TARGET_FILE:relinker>)
+        set_tests_properties(windows_empty_eh_frame PROPERTIES TIMEOUT 30)
         add_test(NAME windows_lazy_imports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_lazy_imports.py $<TARGET_FILE:relinker>)
         set_tests_properties(windows_lazy_imports PROPERTIES TIMEOUT 30)

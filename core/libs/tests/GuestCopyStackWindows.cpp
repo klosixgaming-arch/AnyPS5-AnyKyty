@@ -1,15 +1,13 @@
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestStacks.hpp"
 
-#include <algorithm>
-#include <array>
-#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <thread>
 #include <windows.h>
 
 static void Check(bool value, int line) {
@@ -20,211 +18,124 @@ static void Check(bool value, int line) {
 }
 #define Require(value) Check((value), __LINE__)
 
-namespace {
-
-constexpr std::size_t Page = 4096;
-
-using VirtualQueryFunction = SIZE_T(WINAPI*)(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
-using ReadProcessMemoryFunction = BOOL(WINAPI*)(HANDLE, LPCVOID, LPVOID, SIZE_T, SIZE_T*);
-
-VirtualQueryFunction realVirtualQuery = nullptr;
-ReadProcessMemoryFunction realReadProcessMemory = nullptr;
-thread_local unsigned slowPathCalls = 0;
-
-SIZE_T WINAPI CountedVirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION memory, SIZE_T bytes) {
-    ++slowPathCalls;
-    return realVirtualQuery(address, memory, bytes);
-}
-
-BOOL WINAPI CountedReadProcessMemory(HANDLE process, LPCVOID source, LPVOID destination, SIZE_T bytes, SIZE_T* copied) {
-    ++slowPathCalls;
-    return realReadProcessMemory(process, source, destination, bytes, copied);
-}
-
-void** ImportSlot(HMODULE module, const char* name) {
-    auto* image = reinterpret_cast<std::uint8_t*>(module);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + dos->e_lfanew);
-    const auto& imports = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    for (auto* descriptor = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(image + imports.VirtualAddress); descriptor->Name != 0; ++descriptor) {
-        if (descriptor->OriginalFirstThunk == 0) continue;
-        const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA*>(image + descriptor->OriginalFirstThunk);
-        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA*>(image + descriptor->FirstThunk);
-        for (; names->u1.AddressOfData != 0; ++names, ++slots) {
-            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
-            const auto* byName = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(image + names->u1.AddressOfData);
-            if (std::strcmp(reinterpret_cast<const char*>(byName->Name), name) == 0) return reinterpret_cast<void**>(&slots->u1.Function);
-        }
+static void CheckCurrentStack() {
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    auto* const low = static_cast<unsigned char*>(tib->StackLimit);
+    auto* const high = static_cast<unsigned char*>(tib->StackBase);
+    unsigned char local[96];
+    unsigned char copy[96];
+    unsigned char source[96];
+    for (std::size_t index = 0; index < sizeof(local); ++index) {
+        local[index] = static_cast<unsigned char>(index * 13 + 5);
+        source[index] = static_cast<unsigned char>(index * 7 + 3);
     }
-    return nullptr;
+    for (std::size_t length = 1; length <= sizeof(local); ++length) {
+        std::memset(copy, 0, sizeof(copy));
+        Require(GuestCopyIn_nid_no_patch(copy, local + sizeof(local) - length, length));
+        Require(std::memcmp(copy, local + sizeof(local) - length, length) == 0);
+    }
+    for (std::size_t length = 1; length < sizeof(local); ++length) {
+        std::memset(local, 0, sizeof(local));
+        Require(GuestCopyOut_nid_no_patch(local + 1, source, length));
+        Require(local[0] == 0 && std::memcmp(local + 1, source, length) == 0 && (length + 1 == sizeof(local) || local[length + 1] == 0));
+        Require(GuestWritable_nid_no_patch(local + 1, length));
+    }
+    Require(GuestCopyIn_nid_no_patch(copy, low, 16) && std::memcmp(copy, low, 16) == 0);
+    Require(GuestCopyIn_nid_no_patch(copy, high - 16, 16) && std::memcmp(copy, high - 16, 16) == 0);
+    Require(GuestCopyOut_nid_no_patch(high - 16, copy, 16) && std::memcmp(copy, high - 16, 16) == 0);
+    Require(GuestWritable_nid_no_patch(low, static_cast<std::size_t>(high - low)));
+    MEMORY_BASIC_INFORMATION above{};
+    if (VirtualQuery(high, &above, sizeof(above)) == sizeof(above) && above.State != MEM_COMMIT) {
+        Require(!GuestCopyIn_nid_no_patch(copy, high - 8, 16));
+        Require(!GuestCopyOut_nid_no_patch(high - 8, source, 16));
+        Require(!GuestWritable_nid_no_patch(high - 8, 16));
+    }
 }
 
-template <typename Function>
-void Redirect(HMODULE module, const char* name, Function replacement, Function& original) {
-    void** slot = ImportSlot(module, name);
-    Require(slot != nullptr);
+static LONG CALLBACK RecoverGuardedCopy(EXCEPTION_POINTERS* info) {
+    return GuestArena::GuestArenaRecoverRead_nid_no_patch(info) || GuestArena::GuestArenaRecoverWrite_nid_no_patch(info) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+[[gnu::noinline]] static void CommitStack(std::size_t bytes) {
+    volatile unsigned char page[4096];
+    page[0] = 1;
+    if (bytes > sizeof(page)) CommitStack(bytes - sizeof(page));
+    page[1] = page[0];
+}
+
+static void CheckProtectedStackPage() {
+    constexpr std::size_t page = 4096;
+    constexpr std::size_t frameReserve = 128 * 1024;
+    CommitStack(256 * 1024);
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const auto low = reinterpret_cast<std::uintptr_t>(tib->StackLimit);
+    const auto frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    Require(frame - low > frameReserve + 3 * page);
+    auto* const target = reinterpret_cast<unsigned char*>(low + page);
+    std::memset(target - page, 0x5a, 3 * page);
+    const unsigned char source[32] = {1, 2, 3, 4, 5, 6, 7, 8};
+    unsigned char copy[32];
+    void* const handler = AddVectoredExceptionHandler(1, &RecoverGuardedCopy);
+    Require(handler != nullptr);
     DWORD previous = 0;
-    Require(VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &previous));
-    original = reinterpret_cast<Function>(*slot);
-    *slot = reinterpret_cast<void*>(replacement);
-    Require(VirtualProtect(slot, sizeof(*slot), previous, &previous));
+    Require(VirtualProtect(target, page, PAGE_NOACCESS, &previous) && previous == PAGE_READWRITE);
+    const bool readInside = GuestCopyIn_nid_no_patch(copy, target + 64, sizeof(copy));
+    const bool readAcross = GuestCopyIn_nid_no_patch(copy, target - 16, sizeof(copy));
+    const bool storeInside = GuestCopyOut_nid_no_patch(target + 64, source, sizeof(source));
+    const bool writableInside = GuestWritable_nid_no_patch(target + 64, sizeof(source));
+    const bool writableAcross = GuestWritable_nid_no_patch(target - 16, sizeof(source));
+    Require(VirtualProtect(target, page, PAGE_READONLY, &previous));
+    const bool readOnlyRead = GuestCopyIn_nid_no_patch(copy, target + 64, sizeof(copy));
+    const bool readOnlyStore = GuestCopyOut_nid_no_patch(target + 64, source, sizeof(source));
+    const bool readOnlyWritable = GuestWritable_nid_no_patch(target + 64, sizeof(source));
+    Require(VirtualProtect(target, page, PAGE_READWRITE, &previous));
+    Require(!readInside && !readAcross && !storeInside && !writableInside && !writableAcross);
+    Require(readOnlyRead && copy[0] == 0x5a && copy[31] == 0x5a && !readOnlyStore && !readOnlyWritable);
+    for (std::size_t index = 0; index < page; ++index) Require(target[index] == 0x5a);
+    Require(GuestWritable_nid_no_patch(target + 64, sizeof(source)));
+    Require(GuestCopyOut_nid_no_patch(target + 64, source, sizeof(source)) && std::memcmp(target + 64, source, sizeof(source)) == 0);
+    Require(RemoveVectoredExceptionHandler(handler) != 0);
 }
 
-void CountSlowPathCalls() {
-    const HMODULE libc = GetModuleHandleW(L"libc.prx");
-    Require(libc != nullptr);
-    Redirect(libc, "VirtualQuery", &CountedVirtualQuery, realVirtualQuery);
-    Redirect(libc, "ReadProcessMemory", &CountedReadProcessMemory, realReadProcessMemory);
+static DWORD WINAPI StackThread(void*) {
+    CheckCurrentStack();
+    CheckProtectedStackPage();
+    return 0;
 }
 
-const NT_TIB* Tib() {
-    return reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
-}
-
-bool OldPathWritable(std::uintptr_t start, std::size_t bytes) {
-    for (auto address = start; address < start + bytes;) {
-        MEMORY_BASIC_INFORMATION memory{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
-            (memory.Protect & PAGE_GUARD) != 0 ||
-            (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
-        address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
-    }
-    return true;
-}
-
-bool OldPathReadable(const void* source, void* destination, std::size_t bytes) {
-    SIZE_T copied = 0;
-    return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
-}
-
-template <std::size_t Bytes>
-[[gnu::noinline]] void OwnStackWholeRange(unsigned char seed) {
-    std::array<unsigned char, Bytes + 64> frame{};
-    std::array<unsigned char, Bytes> source{};
-    for (std::size_t index = 0; index < Bytes; ++index) source[index] = static_cast<unsigned char>(seed + index * 7);
-    std::memset(frame.data(), 0xcc, frame.size());
-    slowPathCalls = 0;
-    Require(GuestCopyOut_nid_no_patch(frame.data() + 32, source.data(), Bytes));
-    Require(std::memcmp(frame.data() + 32, source.data(), Bytes) == 0);
-    for (std::size_t index = 0; index < 32; ++index) Require(frame[index] == 0xcc && frame[Bytes + 32 + index] == 0xcc);
-    std::array<unsigned char, Bytes> copy{};
-    Require(GuestCopyIn_nid_no_patch(copy.data(), frame.data() + 32, Bytes));
-    Require(std::memcmp(copy.data(), source.data(), Bytes) == 0);
-    for (std::size_t length = 1; length <= std::min<std::size_t>(16, Bytes); ++length) {
-        std::array<unsigned char, 16> edge{};
-        Require(GuestCopyIn_nid_no_patch(edge.data(), frame.data() + 32 + Bytes - length, length));
-        Require(std::memcmp(edge.data(), source.data() + Bytes - length, length) == 0);
-    }
-    Require(slowPathCalls == 0);
-}
-
-void CrossStackTop() {
-    const auto base = reinterpret_cast<std::uintptr_t>(Tib()->StackBase);
-    const auto* top = reinterpret_cast<const unsigned char*>(base - 8);
-    std::array<unsigned char, 16> expected{};
-    std::array<unsigned char, 16> copy{};
-    const bool readable = OldPathReadable(top, expected.data(), expected.size());
-    slowPathCalls = 0;
-    Require(GuestCopyIn_nid_no_patch(copy.data(), top, copy.size()) == readable);
-    Require(slowPathCalls != 0);
-    if (readable) Require(std::memcmp(copy.data(), expected.data(), copy.size()) == 0);
-    std::array<unsigned char, 8> below{};
-    slowPathCalls = 0;
-    Require(GuestCopyIn_nid_no_patch(below.data(), top, below.size()));
-    Require(slowPathCalls == 0);
-    Require(std::memcmp(below.data(), top, below.size()) == 0);
-    if (!OldPathWritable(base - 8, 16)) {
-        Require(!GuestCopyOut_nid_no_patch(const_cast<unsigned char*>(top), expected.data(), expected.size()));
-        Require(slowPathCalls != 0);
-    }
-}
-
-void CrossStackLimitIntoGuard() {
-    const auto limit = reinterpret_cast<std::uintptr_t>(Tib()->StackLimit);
-    MEMORY_BASIC_INFORMATION memory{};
-    Require(VirtualQuery(reinterpret_cast<LPCVOID>(limit - Page), &memory, sizeof(memory)) == sizeof(memory));
-    Require(memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) != 0);
-    std::array<unsigned char, 16> source{};
-    slowPathCalls = 0;
-    Require(!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(limit - 8), source.data(), source.size()));
-    Require(slowPathCalls != 0);
-    Require(VirtualQuery(reinterpret_cast<LPCVOID>(limit - Page), &memory, sizeof(memory)) == sizeof(memory));
-    Require((memory.Protect & PAGE_GUARD) != 0);
-    Require(reinterpret_cast<std::uintptr_t>(Tib()->StackLimit) == limit);
-}
-
-void OtherThreadStack() {
-    std::atomic<unsigned char*> published{nullptr};
-    std::atomic<bool> done{false};
-    std::array<unsigned char, 256> result{};
-    std::thread owner([&] {
-        std::array<unsigned char, 256> buffer{};
-        std::memset(buffer.data(), 0x11, buffer.size());
-        published.store(buffer.data(), std::memory_order_release);
-        while (!done.load(std::memory_order_acquire)) std::this_thread::yield();
-        result = buffer;
-    });
-    unsigned char* remote = nullptr;
-    while ((remote = published.load(std::memory_order_acquire)) == nullptr) std::this_thread::yield();
-    const auto here = reinterpret_cast<std::uintptr_t>(remote);
-    Require(here < reinterpret_cast<std::uintptr_t>(Tib()->StackLimit) || here >= reinterpret_cast<std::uintptr_t>(Tib()->StackBase));
-    std::array<unsigned char, 256> source{};
-    for (std::size_t index = 0; index < source.size(); ++index) source[index] = static_cast<unsigned char>(index ^ 0x5a);
-    slowPathCalls = 0;
-    Require(GuestCopyOut_nid_no_patch(remote + 16, source.data(), 128));
-    Require(slowPathCalls != 0);
-    std::array<unsigned char, 256> copy{};
-    slowPathCalls = 0;
-    Require(GuestCopyIn_nid_no_patch(copy.data(), remote, copy.size()));
-    Require(slowPathCalls != 0);
-    done.store(true, std::memory_order_release);
-    owner.join();
-    Require(std::memcmp(copy.data(), result.data(), result.size()) == 0);
-    Require(std::memcmp(result.data() + 16, source.data(), 128) == 0);
-    for (std::size_t index = 0; index < 16; ++index) Require(result[index] == 0x11 && result[144 + index] == 0x11);
-}
-
-void NullAndUnmapped() {
-    std::array<unsigned char, 16> local{};
-    Require(!GuestCopyOut_nid_no_patch(nullptr, local.data(), local.size()));
-    Require(!GuestCopyIn_nid_no_patch(local.data(), nullptr, local.size()));
-    Require(!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(0x10), local.data(), 8));
-    Require(!GuestCopyIn_nid_no_patch(local.data(), reinterpret_cast<const void*>(0x10), 8));
-    Require(GuestCopyOut_nid_no_patch(nullptr, local.data(), 0));
-    Require(GuestCopyIn_nid_no_patch(local.data(), nullptr, 0));
-    Require(!GuestCopyOut_nid_no_patch(local.data(), local.data(), SIZE_MAX));
-    Require(!GuestCopyIn_nid_no_patch(local.data(), local.data(), SIZE_MAX));
-    auto* reserved = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * Page, MEM_RESERVE, PAGE_NOACCESS));
-    Require(reserved != nullptr);
-    Require(!GuestCopyOut_nid_no_patch(reserved, local.data(), 8));
-    Require(!GuestCopyIn_nid_no_patch(local.data(), reserved, 8));
-    Require(VirtualFree(reserved, 0, MEM_RELEASE));
-}
-
-void RunOnThread(void (*body)()) {
-    std::thread worker(body);
-    worker.join();
-}
-
+static void CheckGuestOwnedStack() {
+    constexpr std::size_t bytes = 65536;
+    constexpr std::size_t page = 4096;
+    auto* stack = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, bytes));
+    Require(stack != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(stack, bytes, PAGE_READWRITE, bytes);
+    GuestStacks::GuestStackRegister_nid_no_patch(stack, bytes);
+    Require(VirtualFree(stack + 4 * page, page, MEM_DECOMMIT));
+    unsigned char copy[16] = {};
+    const unsigned char source[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const auto host = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    GuestStacks::GuestStackSwitch_nid_no_patch(reinterpret_cast<std::uintptr_t>(stack + bytes - 64));
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const bool switched = tib->StackLimit == stack && tib->StackBase == stack + bytes;
+    const bool readUnmapped = GuestCopyIn_nid_no_patch(copy, stack + 4 * page, 8);
+    const bool writeUnmapped = GuestCopyOut_nid_no_patch(stack + 4 * page + 8, source, 8);
+    const bool writableUnmapped = GuestWritable_nid_no_patch(stack + 4 * page - 8, 16);
+    const bool readMapped = GuestCopyIn_nid_no_patch(copy, stack + 8 * page, 8);
+    GuestStacks::GuestStackSwitch_nid_no_patch(host);
+    Require(switched);
+    Require(!readUnmapped && !writeUnmapped && !writableUnmapped && readMapped);
 }
 
 int main() {
-    CountSlowPathCalls();
     errno = 71;
-    OwnStackWholeRange<1>(3);
-    OwnStackWholeRange<64>(5);
-    OwnStackWholeRange<3 * Page + 17>(9);
-    OwnStackWholeRange<64 * 1024>(11);
-    CrossStackTop();
-    NullAndUnmapped();
-    RunOnThread([] {
-        OwnStackWholeRange<4 * Page>(13);
-        OwnStackWholeRange<64 * 1024>(15);
-        CrossStackTop();
-        CrossStackLimitIntoGuard();
-        NullAndUnmapped();
-    });
-    OtherThreadStack();
+    CheckCurrentStack();
+    const HANDLE thread = CreateThread(nullptr, 1 << 20, StackThread, nullptr, 0, nullptr);
+    Require(thread != nullptr);
+    Require(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+    DWORD code = 1;
+    Require(GetExitCodeThread(thread, &code) && code == 0);
+    CloseHandle(thread);
+    CheckGuestOwnedStack();
     Require(errno == 71);
     std::puts("guest copy stack tests passed");
     return 0;

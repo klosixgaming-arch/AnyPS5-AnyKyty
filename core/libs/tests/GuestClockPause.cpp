@@ -186,6 +186,304 @@ static void ProcessElapsedClockFollowsThePause() {
     Require(before <= resumedMicros && resumedMicros <= after);
 }
 
+static void SleepWithoutPauseTakesRealTime() {
+    const auto before = KernelGuestClockPausedNanos_nid_no_patch();
+    const auto start = Clock::now();
+    Require(sceKernelUsleep_nid_postfix(50000) == 0);
+    Require(RealNanos(Clock::now() - start) >= 50 * Millisecond);
+    Require(KernelGuestClockPausedNanos_nid_no_patch() == before);
+}
+
+static constexpr std::uint64_t NotSleeping = UINT64_MAX;
+
+static std::atomic<std::uint64_t> sleepEntry{NotSleeping};
+static std::atomic<bool> wokeAfterPause{false};
+
+static void ObserveSleep(bool woke) {
+    if (woke) {
+        wokeAfterPause.store(true);
+        return;
+    }
+    std::uint64_t expected = NotSleeping;
+    sleepEntry.compare_exchange_strong(expected, GuestNanos());
+}
+
+static void* APS5_VABI CancellableSleepWorker(void*) {
+    usleep_nid_postfix(20000);
+    return nullptr;
+}
+
+static void* APS5_VABI CompleteUsleepWorker(void*) {
+    sceKernelUsleep_nid_postfix(20000);
+    return nullptr;
+}
+
+static void* APS5_VABI CompleteNanosleepWorker(void*) {
+    const KernelTimespec request{0, 20000000};
+    sceKernelNanosleep(&request, nullptr);
+    return nullptr;
+}
+
+static void CancelSleepDuringPause(PthreadEntry entry, bool cancelBeforeResume) {
+    sleepEntry.store(NotSleeping);
+    wokeAfterPause.store(false);
+    Pthread worker = nullptr;
+    KernelPauseGuestClock_nid_no_patch();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
+    Require(pthread_create_nid_postfix(&worker, nullptr, entry, nullptr) == 0);
+    const auto observeDeadline = Clock::now() + std::chrono::seconds(2);
+    while (!wokeAfterPause.load() && Clock::now() < observeDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool waitingForResume = wokeAfterPause.load();
+    Require(pthread_cancel_nid_postfix(worker) == 0);
+    KernelTimespec deadline{};
+    Require(clock_gettime_nid_postfix(0, &deadline) == 0);
+    ++deadline.tv_sec;
+    void* result = nullptr;
+    const int joined = pthread_timedjoin_np_nid_postfix(worker, &result, &deadline);
+    KernelResumeGuestClock_nid_no_patch();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    if (joined != 0) Require(pthread_join_nid_postfix(worker, &result) == 0);
+    Require(waitingForResume && (joined == 0) == cancelBeforeResume && result == reinterpret_cast<void*>(std::uintptr_t{1}));
+}
+
+static void CancelSleepBeforeClockResumes() {
+    CancelSleepDuringPause(CancellableSleepWorker, true);
+}
+
+static void CancelledKernelSleepsWaitForTheClockResume() {
+    CancelSleepDuringPause(CompleteUsleepWorker, false);
+    CancelSleepDuringPause(CompleteNanosleepWorker, false);
+}
+
+template <class TSleep>
+static bool SleepWhilePauserRunsOnce(TSleep sleep, std::uint64_t requested, std::uint64_t pauseNanos) {
+    sleepEntry.store(NotSleeping);
+    wokeAfterPause.store(false);
+    std::atomic<bool> returned{false};
+    std::uint64_t pausedAt = NotSleeping;
+    std::uint64_t enteredAt = NotSleeping;
+    Clock::time_point resumingAt;
+    std::thread pauser([&] {
+        while ((enteredAt = sleepEntry.load()) == NotSleeping) {
+            if (returned.load()) return;
+            std::this_thread::yield();
+        }
+        while (GuestNanos() < enteredAt + requested / 4) std::this_thread::yield();
+        KernelPauseGuestClock_nid_no_patch();
+        pausedAt = GuestNanos();
+        while (!wokeAfterPause.load() && !returned.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::nanoseconds(pauseNanos));
+        resumingAt = Clock::now();
+        KernelResumeGuestClock_nid_no_patch();
+    });
+    const auto guestStart = GuestNanos();
+    const auto start = Clock::now();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
+    sleep();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    const auto end = Clock::now();
+    const auto guestEnd = GuestNanos();
+    returned.store(true);
+    pauser.join();
+    Require(guestEnd - guestStart >= requested);
+    Require(RealNanos(end - start) >= requested);
+    if (pausedAt == NotSleeping || pausedAt >= enteredAt + requested) return false;
+    Require(wokeAfterPause.load());
+    Require(end >= resumingAt);
+    return true;
+}
+
+template <class TSleep>
+static void SleepWhilePauserRuns(TSleep sleep, std::uint64_t requested, std::uint64_t pauseNanos) {
+    for (unsigned attempt = 0; !SleepWhilePauserRunsOnce(sleep, requested, pauseNanos); ++attempt) Require(attempt < 4);
+}
+
+static void SleepSpanningPauseWaitsOutThePause() {
+    SleepWhilePauserRuns([] { Require(sceKernelUsleep_nid_postfix(100000) == 0); }, 100 * Millisecond, 150 * Millisecond);
+}
+
+static void NanosleepSpanningPauseWaitsOutThePause() {
+    SleepWhilePauserRuns([] {
+        const KernelTimespec request{0, 60000000};
+        Require(nanosleep_nid_postfix(&request, nullptr) == 0);
+    }, 60 * Millisecond, 100 * Millisecond);
+}
+
+static void LibcxxSleepForSpanningPauseWaitsOutThePause() {
+    SleepWhilePauserRuns([] {
+        const std::int64_t nanos = 50 * Millisecond;
+        _ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE_nid_postfix(&nanos);
+    }, 50 * Millisecond, 200 * Millisecond);
+}
+
+static void SleepStartedInNestedPauseWaitsForTheOuterResume() {
+    KernelPauseGuestClock_nid_no_patch();
+    KernelPauseGuestClock_nid_no_patch();
+    const auto held = GuestNanos();
+    sleepEntry.store(NotSleeping);
+    wokeAfterPause.store(false);
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
+    std::uint64_t guestStart = 0;
+    std::uint64_t guestEnd = 0;
+    Clock::time_point end;
+    std::thread sleeper([&] {
+        guestStart = GuestNanos();
+        Require(usleep_nid_postfix(20000) == 0);
+        end = Clock::now();
+        guestEnd = GuestNanos();
+    });
+    const auto timeout = Clock::now() + std::chrono::seconds(5);
+    while (sleepEntry.load() == NotSleeping || !wokeAfterPause.load()) {
+        Require(Clock::now() < timeout);
+        std::this_thread::yield();
+    }
+    Require(sleepEntry.load() == held);
+    KernelResumeGuestClock_nid_no_patch();
+    Require(GuestNanos() == held);
+    const auto resumingAt = Clock::now();
+    KernelResumeGuestClock_nid_no_patch();
+    sleeper.join();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    Require(end > resumingAt);
+    Require(RealNanos(end - resumingAt) >= 20 * Millisecond);
+    Require(guestEnd - guestStart >= 20 * Millisecond);
+}
+
+static void SpinReal(std::uint64_t nanos) {
+    const auto end = Clock::now() + std::chrono::nanoseconds(nanos);
+    while (Clock::now() < end) std::this_thread::yield();
+}
+
+static void SpinGuest(std::uint64_t nanos) {
+    const auto start = GuestNanos();
+    while (GuestNanos() - start < nanos) std::this_thread::yield();
+}
+
+static void PauseFor(std::uint64_t nanos) {
+    KernelPauseGuestClock_nid_no_patch();
+    SpinReal(nanos);
+    KernelResumeGuestClock_nid_no_patch();
+}
+
+static void SatisfiedSleepDoesNotSleepThePauseAgain() {
+    unsigned calls = 0;
+    const auto start = GuestNanos();
+    SleepGuestNanos(Millisecond, false, [&](std::uint64_t nanos) {
+        ++calls;
+        SpinGuest(nanos);
+        PauseFor(100 * Millisecond);
+    });
+    Require(calls == 1);
+    Require(GuestNanos() - start >= Millisecond);
+}
+
+static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
+    constexpr std::uint64_t requested = 500 * Millisecond;
+    unsigned calls = 0;
+    std::uint64_t firstEntry = 0;
+    std::uint64_t afterFirst = 0;
+    std::uint64_t secondEntry = 0;
+    std::uint64_t second = 0;
+    const auto before = GuestNanos();
+    SleepGuestNanos(requested, false, [&](std::uint64_t nanos) {
+        switch (++calls) {
+        case 1:
+            firstEntry = GuestNanos();
+            Require(nanos == requested);
+            PauseFor(60 * Millisecond);
+            PauseFor(60 * Millisecond);
+            afterFirst = GuestNanos();
+            break;
+        case 2:
+            secondEntry = GuestNanos();
+            second = nanos;
+            break;
+        default:
+            Require(calls == 3 && nanos <= second);
+            SpinGuest(nanos);
+            break;
+        }
+    });
+    Require(calls == 3);
+    Require(second <= firstEntry + requested - afterFirst);
+    Require(second >= before + requested - secondEntry);
+    Require(GuestNanos() - before >= requested);
+}
+
+static void ResumeWaitEndsWithTheObservedPause() {
+    KernelPauseGuestClock_nid_no_patch();
+    const auto first = KernelGuestClockPauseGeneration_nid_no_patch();
+    KernelResumeGuestClock_nid_no_patch();
+    KernelWaitGuestClockResume_nid_no_patch(first, UINT64_MAX, false);
+    KernelPauseGuestClock_nid_no_patch();
+    Require(KernelGuestClockPauseGeneration_nid_no_patch() != first);
+    KernelWaitGuestClockResume_nid_no_patch(first, UINT64_MAX, false);
+    KernelResumeGuestClock_nid_no_patch();
+}
+
+static void ResumeWaitEndsAtAPassedDeadline() {
+    KernelPauseGuestClock_nid_no_patch();
+    const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+    const auto frozen = GuestNanos();
+    KernelWaitGuestClockResume_nid_no_patch(generation, frozen, false);
+    Require(GuestNanos() == frozen);
+    KernelResumeGuestClock_nid_no_patch();
+}
+
+static bool SleepEndsWhenItsDeadlinePassesBetweenTwoPausesOnce() {
+    constexpr std::uint64_t requested = 200 * Millisecond;
+    std::atomic<bool> firstPaused{false};
+    std::atomic<bool> secondSleep{false};
+    std::atomic<bool> secondPaused{false};
+    std::atomic<bool> done{false};
+    std::uint64_t firstEntry = 0;
+    bool returnedDuringSecond = false;
+    std::thread pauser([&] {
+        while (!firstPaused.load()) std::this_thread::yield();
+        while (!secondSleep.load() && !done.load()) {
+            KernelResumeGuestClock_nid_no_patch();
+            KernelPauseGuestClock_nid_no_patch();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        KernelResumeGuestClock_nid_no_patch();
+        if (!secondSleep.load()) return;
+        while (GuestNanos() < firstEntry + requested) std::this_thread::yield();
+        KernelPauseGuestClock_nid_no_patch();
+        secondPaused.store(true);
+        const auto giveUp = Clock::now() + std::chrono::seconds(5);
+        while (!done.load() && Clock::now() < giveUp) std::this_thread::yield();
+        returnedDuringSecond = done.load();
+        KernelResumeGuestClock_nid_no_patch();
+    });
+    KernelPauseGuestClock_nid_no_patch();
+    const auto before = GuestNanos();
+    unsigned calls = 0;
+    SleepGuestNanos(requested, false, [&](std::uint64_t) {
+        if (++calls != 1) {
+            secondSleep.store(true);
+            while (!secondPaused.load()) std::this_thread::yield();
+            return;
+        }
+        firstEntry = GuestNanos();
+        SpinReal(Millisecond);
+        firstPaused.store(true);
+    });
+    const auto after = GuestNanos();
+    done.store(true);
+    pauser.join();
+    Require(after - before >= requested);
+    if (calls == 1) return false;
+    Require(calls == 2);
+    Require(returnedDuringSecond);
+    return true;
+}
+
+static void SleepEndsWhenItsDeadlinePassesBetweenTwoPauses() {
+    for (unsigned attempt = 0; !SleepEndsWhenItsDeadlinePassesBetweenTwoPausesOnce(); ++attempt) Require(attempt < 4);
+}
+
 static void MonotonicClocksAgree() {
     const auto outerStart = MonotonicNanos();
     const auto innerStart = sceKernelGetProcessTime();
@@ -236,5 +534,17 @@ int main(int argc, char** argv) {
     ProcessElapsedClockFollowsThePause();
     ClockStaysMonotonicWhileToggled();
     TimedConditionExcludesPausedTime();
+    SleepWithoutPauseTakesRealTime();
+    CancelSleepBeforeClockResumes();
+    CancelledKernelSleepsWaitForTheClockResume();
+    SleepSpanningPauseWaitsOutThePause();
+    SleepStartedInNestedPauseWaitsForTheOuterResume();
+    NanosleepSpanningPauseWaitsOutThePause();
+    LibcxxSleepForSpanningPauseWaitsOutThePause();
+    SatisfiedSleepDoesNotSleepThePauseAgain();
+    SleepSpanningTwoPausesRetriesAnEarlyWake();
+    ResumeWaitEndsWithTheObservedPause();
+    ResumeWaitEndsAtAPassedDeadline();
+    SleepEndsWhenItsDeadlinePassesBetweenTwoPauses();
     return 0;
 }

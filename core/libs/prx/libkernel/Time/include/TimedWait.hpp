@@ -31,6 +31,14 @@ void SetGuestClockSource(const GuestClockSource* source);
 void FollowGuestClock();
 bool GuestClockPaused();
 bool FollowsGuestClock();
+
+class HostClockScope {
+public:
+    HostClockScope();
+    ~HostClockScope();
+    HostClockScope(const HostClockScope&) = delete;
+    HostClockScope& operator=(const HostClockScope&) = delete;
+};
 std::uint64_t NowNanos();
 std::uint64_t GuestNanos();
 std::uint64_t ClockNanos();
@@ -115,6 +123,7 @@ public:
     DeliverableWait& operator=(const DeliverableWait&) = delete;
 };
 #endif
+void ReleaseAbandonedWaits();
 
 struct ThreadExitCleanupNode {
     ThreadExitCleanupNode* next = nullptr;
@@ -155,7 +164,6 @@ Waiter* BeginPark(const void* key);
 bool FinishPark(const void* key, Waiter* waiter, const std::uint64_t* deadlineNanos);
 void CancelPark(const void* key, Waiter* waiter);
 void Unpark(const void* key);
-void ReleaseAbandonedWaits();
 
 template <class TTryLock>
 bool ParkAcquire(const void* key, TTryLock tryLock, const std::uint64_t* deadlineNanos) {
@@ -202,7 +210,9 @@ private:
 class Condition {
 public:
     Condition() {
+#ifdef _WIN32
         if (Coarse()) coarse.emplace();
+#endif
     }
     ~Condition() = default;
     Condition(const Condition&) = delete;
@@ -221,11 +231,22 @@ public:
             lock.lock();
             return;
         }
-#endif
         CoarseWaiter registered{coarseWaiters};
         const int savedErrno = errno;
         coarse->wait(lock);
         errno = savedErrno;
+#else
+        Waiter* waiter;
+        {
+            DeliveryDeferral deferral;
+            waiter = enqueue();
+            lock.unlock();
+        }
+        DeliverDeferred();
+        waitSignal(waiter);
+        lock.lock();
+        retireWaiter(waiter);
+#endif
     }
 
     template <class TLock>
@@ -238,7 +259,6 @@ public:
             lock.lock();
             return signaled;
         }
-#endif
         CoarseWaiter registered{coarseWaiters};
         const int savedErrno = errno;
         bool signaled = false;
@@ -251,6 +271,19 @@ public:
         }
         errno = savedErrno;
         return signaled;
+#else
+        Waiter* waiter;
+        {
+            DeliveryDeferral deferral;
+            waiter = enqueue();
+            lock.unlock();
+        }
+        DeliverDeferred();
+        const bool signaled = waitSignalUntil(waiter, deadlineNanos);
+        lock.lock();
+        retireWaiter(waiter);
+        return signaled;
+#endif
     }
 
     template <class TLock, class TPredicate>
@@ -267,13 +300,13 @@ public:
     }
 
 private:
+#ifdef _WIN32
     struct CoarseWaiter {
         std::atomic<std::uint32_t>& count;
         explicit CoarseWaiter(std::atomic<std::uint32_t>& counter) : count(counter) { count.fetch_add(1, std::memory_order_seq_cst); }
         ~CoarseWaiter() { count.fetch_sub(1, std::memory_order_release); }
     };
 
-#ifdef _WIN32
     friend void ReleaseAbandonedWaits();
 
     Waiter* enqueue();
@@ -285,9 +318,22 @@ private:
     QueueLock queueLock;
     Waiter* head = nullptr;
     Waiter* tail = nullptr;
-#endif
     std::atomic<std::uint32_t> coarseWaiters{0};
     std::optional<std::condition_variable_any> coarse;
+#else
+    friend void ReleaseAbandonedWaits();
+
+    Waiter* enqueue();
+    void unlink(Waiter* waiter);
+    void abandon(Waiter* waiter);
+    void waitSignal(Waiter* waiter);
+    bool waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos);
+    void retireWaiter(Waiter* waiter);
+
+    std::mutex queueLock;
+    Waiter* head = nullptr;
+    Waiter* tail = nullptr;
+#endif
 };
 
 #ifdef _WIN32

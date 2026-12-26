@@ -1060,6 +1060,12 @@ if(BUILD_TESTING)
             PASS_REGULAR_EXPRESSION "C\\+\\+ exception St9bad_alloc raised on thread [0-9]+ cannot be delivered: 0x[0-9a-f]+ undeliverable_host_exception_tests\\.exe\\+0x[0-9a-f]+ has no unwind data")
     endif()
 
+    if(MINGW AND Python3_Interpreter_FOUND AND ANYPS5_MINGW_DWARF_EXCEPTIONS)
+        add_test(NAME mingw_unwind_probe COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tools/check_mingw_unwind.py --compiler ${CMAKE_CXX_COMPILER} --dwarf 1)
+        set_tests_properties(mingw_unwind_probe PROPERTIES TIMEOUT 30)
+    endif()
+
     add_test_executable(guest_kernel_sys_uuid_tests tests/GuestKernelSysUuid.cpp)
     target_include_directories(guest_kernel_sys_uuid_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(guest_kernel_sys_uuid_tests PRIVATE libkernel_sys libkernel libc)
@@ -1520,15 +1526,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_rudp_poll PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceRudp>")
     endif()
-    add_test_executable(guest_rudp_poll_drain_tests tests/GuestRudpPollDrain.cpp)
+    add_test_executable(guest_rudp_poll_drain_tests tests/GuestRudpPollDrain.cpp prx/libkernel/Time/TimedWait.cpp)
     target_include_directories(guest_rudp_poll_drain_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(guest_rudp_poll_drain_tests PRIVATE libSceRudp libc)
+    target_link_libraries(guest_rudp_poll_drain_tests PRIVATE libSceNet libc)
     configure_windows_unwind(guest_rudp_poll_drain_tests)
     add_test(NAME guest_rudp_poll_drain COMMAND guest_rudp_poll_drain_tests)
     set_tests_properties(guest_rudp_poll_drain PROPERTIES TIMEOUT 60)
     if(WIN32)
         set_tests_properties(guest_rudp_poll_drain PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceRudp>")
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNet>")
     endif()
     if(WIN32)
         add_test_executable(rudp_poll_wait_exception_tests tests/RudpPollWaitException.cpp
@@ -1728,12 +1734,12 @@ if(BUILD_TESTING)
 
     add_test_executable(guest_np_cpp_web_api_intrusive_ptr_tests tests/GuestNpCppWebApiIntrusivePtr.cpp)
     target_include_directories(guest_np_cpp_web_api_intrusive_ptr_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(guest_np_cpp_web_api_intrusive_ptr_tests PRIVATE libSceNpCppWebApi libc)
+    target_link_libraries(guest_np_cpp_web_api_intrusive_ptr_tests PRIVATE libSceNpCppWebApi libc libkernel)
     configure_windows_unwind(guest_np_cpp_web_api_intrusive_ptr_tests)
     add_test(NAME guest_np_cpp_web_api_intrusive_ptr COMMAND guest_np_cpp_web_api_intrusive_ptr_tests)
     if(WIN32)
         set_tests_properties(guest_np_cpp_web_api_intrusive_ptr PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>")
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 
     add_test_executable(guest_np_cpp_web_api_friends_tests tests/GuestNpCppWebApiFriends.cpp)

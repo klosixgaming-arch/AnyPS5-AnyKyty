@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <functional>
 #include <memory>
 #include <new>
 #include <limits>
@@ -865,6 +866,8 @@ void DirectMemorySetMapAdmission_nid_no_patch(DirectMemoryMapAdmission admit) {
 }
 #endif
 
+void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len);
+
 namespace {
 
 constexpr int GuestMapFixedFlag = 0x10;
@@ -1621,30 +1624,34 @@ void SplitPhysicalSpan(std::uint64_t at) {
     span->second.end = at;
 }
 
+std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::uintptr_t, DirectMapping>::iterator mapping);
+
 std::map<std::uintptr_t, DirectMapping>::iterator InsertMapping(std::uintptr_t base, DirectMapping mapping) {
     const auto [inserted, added] = g_directMappings.emplace(base, std::move(mapping));
     if (!added) throw std::runtime_error("direct mapping inserted over a live one");
     const auto first = inserted->second.phys;
     const auto last = first + (inserted->second.end - base);
-    SplitPhysicalSpan(first);
-    SplitPhysicalSpan(last);
-    auto span = g_physicalSpans.lower_bound(first);
-    for (auto cursor = first; cursor < last; ++span) {
-        if (span == g_physicalSpans.end() || span->first > cursor) span = g_physicalSpans.emplace_hint(span, cursor, PhysicalSpan{span == g_physicalSpans.end() ? last : std::min(last, span->first), {}});
-        auto& bases = span->second.bases;
-        bases.insert(std::upper_bound(bases.begin(), bases.end(), base), base);
-        cursor = span->second.end;
+    try {
+        SplitPhysicalSpan(first);
+        SplitPhysicalSpan(last);
+        auto span = g_physicalSpans.lower_bound(first);
+        for (auto cursor = first; cursor < last; ++span) {
+            if (span == g_physicalSpans.end() || span->first > cursor) span = g_physicalSpans.emplace_hint(span, cursor, PhysicalSpan{span == g_physicalSpans.end() ? last : std::min(last, span->first), {}});
+            auto& bases = span->second.bases;
+            bases.insert(std::upper_bound(bases.begin(), bases.end(), base), base);
+            cursor = span->second.end;
+        }
+    } catch (...) {
+        RemoveMapping(inserted);
+        throw;
     }
     return inserted;
 }
 
-std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::uintptr_t, DirectMapping>::iterator mapping) {
-    const auto base = mapping->first;
-    const auto first = mapping->second.phys;
-    const auto last = first + (mapping->second.end - base);
+void ForgetSpans(std::uintptr_t base, std::uint64_t first, std::uint64_t last) {
     for (auto span = g_physicalSpans.lower_bound(first); span != g_physicalSpans.end() && span->first < last;) {
         auto& bases = span->second.bases;
-        bases.erase(std::lower_bound(bases.begin(), bases.end(), base));
+        std::erase(bases, base);
         span = bases.empty() ? g_physicalSpans.erase(span) : std::next(span);
     }
     for (auto span = g_physicalSpans.lower_bound(first); span != g_physicalSpans.end() && span->first <= last;) {
@@ -1658,6 +1665,10 @@ std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::ui
         }
         ++span;
     }
+}
+
+std::map<std::uintptr_t, DirectMapping>::iterator RemoveMapping(std::map<std::uintptr_t, DirectMapping>::iterator mapping) {
+    ForgetSpans(mapping->first, mapping->second.phys, mapping->second.phys + (mapping->second.end - mapping->first));
     return g_directMappings.erase(mapping);
 }
 
@@ -1673,13 +1684,17 @@ std::vector<std::uintptr_t> MappingsSharingPhys(std::uint64_t first, std::uint64
 void EraseMappings(std::uintptr_t start, std::uintptr_t end) {
     auto it = g_directMappings.lower_bound(start);
     if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
-    while (it != g_directMappings.end() && it->first < end) {
-        const auto base = it->first;
-        const auto mapping = it->second;
-        it = RemoveMapping(it);
-        if (base < start) InsertMapping(base, DirectMapping{start, mapping.phys, mapping.nativeProtection, mapping.backing});
-        if (mapping.end > end) it = InsertMapping(end, DirectMapping{mapping.end, mapping.phys + end - base, mapping.nativeProtection, mapping.backing});
+    if (it == g_directMappings.end() || it->first >= end) return;
+    const auto headPhys = it->second.phys + (start - it->first);
+    if (it->first < start) SplitPhysicalSpan(headPhys);
+    const auto& [lastBase, last] = *std::prev(g_directMappings.lower_bound(end));
+    if (last.end > end) InsertMapping(end, DirectMapping{last.end, last.phys + end - lastBase, last.nativeProtection, last.backing});
+    if (it->first < start) {
+        ForgetSpans(it->first, headPhys, it->second.phys + (it->second.end - it->first));
+        it->second.end = start;
+        ++it;
     }
+    while (it != g_directMappings.end() && it->first < end) it = RemoveMapping(it);
 }
 
 void SplitPhysicalBlock(std::uint64_t at) {
@@ -2031,13 +2046,23 @@ void RegisterSharedBacking() {
 }
 #endif
 
-void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int nativeProt, bool records = true) {
+void RequireMappable([[maybe_unused]] std::uintptr_t address, std::size_t len, std::uint64_t phys) {
     ValidatePhysicalRange(phys, len);
     RequireNotReleasing(phys, len);
-    if (records) EraseMappings(address, address + len);
 #ifdef __EMSCRIPTEN__
-    if (records && !MappingsSharingPhys(phys, phys + len).empty()) throw std::system_error(ENOTSUP, std::generic_category(), "WebAssembly memory cannot map one direct memory range at two addresses");
+    for (const auto base : MappingsSharingPhys(phys, phys + len)) {
+        const auto& mapping = g_directMappings.at(base);
+        const auto first = std::max(phys, mapping.phys);
+        const auto last = std::min(phys + len, mapping.phys + (mapping.end - base));
+        const auto view = base + (first - mapping.phys);
+        if (first < last && (view < address || view + (last - first) > address + len)) throw std::system_error(ENOTSUP, std::generic_category(), "WebAssembly memory cannot map one direct memory range at two addresses");
+    }
 #endif
+}
+
+void AddMapping(std::uintptr_t address, std::size_t len, std::uint64_t phys, int nativeProt, bool records = true) {
+    RequireMappable(address, len, phys);
+    if (records) EraseMappings(address, address + len);
     const auto last = phys + len;
     auto it = g_physBlocks.upper_bound(phys);
     --it;
@@ -2114,7 +2139,8 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
     Trace("remap fixed %p+0x%zx prot=0x%x phys=0x%llx", addr, len, prot, static_cast<long long>(physStart));
     const auto nativeProtection = LinuxProtFromSce(prot);
     const bool gpu = RegistersGpu(prot, zero);
-    mutation.Protect(addr, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0, [&] {
+    bool replaced = false;
+    const auto replace = [&] {
         const auto address = reinterpret_cast<std::uintptr_t>(addr);
 #if defined(__linux__)
         ForgetFlexibleFiles(address, address + len);
@@ -2129,9 +2155,13 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
                 AddMapping(address, len, phys, nativeProtection, false);
                 return;
             }
+            RequireMappable(address, len, phys);
+            EraseMappings(address, address + len);
+            replaced = true;
             AddMapping(address, len, phys, nativeProtection);
         } else {
             EraseMappings(address, address + len);
+            replaced = true;
 #ifdef _WIN32
             if (zero) {
 #if defined(ANYPS5_KYTY)
@@ -2168,7 +2198,13 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
 #endif
 #endif
         }
-    });
+    };
+    try {
+        mutation.Protect(addr, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0, replace);
+    } catch (...) {
+        if (replaced) UnmapRegistered(mutation, addr, len);
+        throw;
+    }
     if (gpu) mutation.NoteGpuMapping(addr, len);
     DropRangeNames(reinterpret_cast<std::uintptr_t>(addr), len);
     return true;
@@ -2636,23 +2672,17 @@ private:
     std::size_t m_bytes = 0;
 };
 
-int MapDirectRecorded(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
-    ValidateOutput(addr);
-    ValidateAlignment(alignment);
-    if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
-    if (*addr != nullptr) GuestWriteWatch::GuestWriteWatchSettleReads_nid_postfix(*addr, len);
-    if (physStart < 0 || (static_cast<std::uint64_t>(physStart) & (PS5_PAGE_SIZE - 1)) != 0 || static_cast<std::uint64_t>(physStart) >= DIRECT_MEMORY_SIZE || len > DIRECT_MEMORY_SIZE - static_cast<std::uint64_t>(physStart)) {
-        return SCE_KERNEL_ERROR_EINVAL;
-    }
-    if ((prot & ~0x3F7) == 0 && (prot & GuestProtCpuExecute) != 0) return SCE_KERNEL_ERROR_EINVAL;
-    RequireFixedTarget(*addr, len, flags, alignment, prot);
-    const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
-    if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
-    GuestAllocations::Mutation mutation;
-    PendingMapAdmission admission;
+std::atomic<void (*)()> g_retypePause{nullptr};
+
+static void PauseBeforeRetype() {
+    if (const auto pause = g_retypePause.load(std::memory_order_acquire)) pause();
+}
+
+static int MapHeldDirect(GuestAllocations::Mutation& mutation, void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
     if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     void* placed = *addr;
     flags = PlaceHintInReservation(&placed, len, flags, alignment);
+    PendingMapAdmission admission;
     if ((flags & GuestMapFixedFlag) != 0 && !admission.Admit(placed, len)) return SCE_KERNEL_ERROR_ENOMEM;
     if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, physStart)) {
         EraseReservations(placed, len);
@@ -2752,13 +2782,35 @@ static void PopulateDirectMapping(std::uintptr_t address, std::size_t mappedByte
 #endif
 
 int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment) {
-    const int result = MapDirectRecorded(addr, len, prot, flags, physStart, alignment);
+    return DoMapDirect(addr, len, prot, flags, physStart, alignment, KeepMemoryType);
+}
+
+int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType) {
+    ValidateOutput(addr);
+    ValidateAlignment(alignment);
+    if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    if (*addr != nullptr) GuestWriteWatch::GuestWriteWatchSettleReads_nid_postfix(*addr, len);
+    if (physStart < 0 || (static_cast<std::uint64_t>(physStart) & (PS5_PAGE_SIZE - 1)) != 0 || static_cast<std::uint64_t>(physStart) >= DIRECT_MEMORY_SIZE || len > DIRECT_MEMORY_SIZE - static_cast<std::uint64_t>(physStart)) {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    if ((prot & ~0x3F7) == 0 && (prot & GuestProtCpuExecute) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    RequireFixedTarget(*addr, len, flags, alignment, prot);
+    const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
+    if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
+    auto spares = memoryType == KeepMemoryType ? DirectMemoryBlocks{} : DirectMemoryRetypeSpares();
+    GuestAllocations::Mutation mutation;
+    const int result = MapHeldDirect(mutation, addr, len, prot, flags, physStart, alignment);
+    if (result != 0) return result;
+    if (memoryType != KeepMemoryType) {
+        PauseBeforeRetype();
+        DirectMemoryRetypeWithSpares(physStart, len, memoryType, spares);
+    }
 #if defined(__linux__) && defined(ANYPS5_KYTY)
-    if (result == 0) PopulateDirectMapping(reinterpret_cast<std::uintptr_t>(*addr), len, LinuxProtFromSce(prot));
+    PopulateDirectMapping(reinterpret_cast<std::uintptr_t>(*addr), len, LinuxProtFromSce(prot));
 #elif defined(_WIN32) && defined(ANYPS5_KYTY)
-    if (result == 0) PopulateDirectMapping(reinterpret_cast<std::uintptr_t>(*addr), len);
+    PopulateDirectMapping(reinterpret_cast<std::uintptr_t>(*addr), len);
 #endif
-    return result;
+    return 0;
 }
 
 static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t alignment, bool exclusive, bool zero) {
@@ -3128,7 +3180,7 @@ static int FindImagesOverlapping(dl_phdr_info* image, std::size_t, void* data) {
 }
 #endif
 
-int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment) {
+static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment, const std::function<void()>& updateWhileRegistryHeld) {
     Trace("protect %p+0x%zx prot=0x%x", addr, len, prot);
     if (addr != nullptr && len != 0) GuestWriteWatch::GuestWriteWatchSettleReads_nid_postfix(addr, len);
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
@@ -3246,14 +3298,16 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, 
         RecordProtection(span, spanBytes, prot);
         MovePoolCommitment(span, spanBytes, commitment);
     }
+    if (updateWhileRegistryHeld) updateWhileRegistryHeld();
     return 0;
 }
 
-std::atomic<void (*)()> g_retypePause{nullptr};
+int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment) {
+    return ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, {});
+}
 
-int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, PoolCommitment commitment) {
-    const int result = DoMprotect(addr, len, prot, requireMappedStart, commitment);
-    if (result != 0) return result;
+static void RetypeMappedRange(const void* addr, size_t len, int type) {
+    PauseBeforeRetype();
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
     const auto first = address & ~pageMask;
@@ -3268,8 +3322,16 @@ int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requir
         const auto high = std::min(it->second.end, end);
         physical.emplace_back(it->second.phys + low - it->first, high - low);
     }
-    if (const auto pause = g_retypePause.load(std::memory_order_acquire)) pause();
     for (const auto& [phys, bytes] : physical) DirectMemoryRetypeLocked(pool, static_cast<int64_t>(phys), bytes, type);
+}
+
+int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, PoolCommitment commitment) {
+    bool retyped = false;
+    const int result = ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, [&] {
+        RetypeMappedRange(addr, len, type);
+        retyped = true;
+    });
+    if (result == 0 && !retyped) RetypeMappedRange(addr, len, type);
     return result;
 }
 
