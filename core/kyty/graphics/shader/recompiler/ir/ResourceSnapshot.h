@@ -36,13 +36,16 @@ struct UniformFill {
 };
 
 struct ProvenImageOverwrite {
-	static constexpr uint32_t BoundedXFlag   = 1u << 0u;
-	static constexpr uint32_t InclusiveXFlag = 1u << 1u;
-	static constexpr uint32_t BoundedYFlag   = 1u << 2u;
-	static constexpr uint32_t InclusiveYFlag = 1u << 3u;
-	static constexpr uint32_t SubTilesXShift = 4u;
-	static constexpr uint32_t SubTilesYShift = 6u;
-	static constexpr uint32_t SubTilesMask   = 3u;
+	static constexpr uint32_t BoundedXFlag        = 1u << 0u;
+	static constexpr uint32_t InclusiveXFlag      = 1u << 1u;
+	static constexpr uint32_t BoundedYFlag        = 1u << 2u;
+	static constexpr uint32_t InclusiveYFlag      = 1u << 3u;
+	static constexpr uint32_t SubTilesXShift      = 4u;
+	static constexpr uint32_t SubTilesYShift      = 6u;
+	static constexpr uint32_t SubTilesMask        = 3u;
+	static constexpr uint32_t SignedXFlag         = 1u << 8u;
+	static constexpr uint32_t SignedYFlag         = 1u << 9u;
+	static constexpr uint32_t SwizzledLocal1DFlag = 1u << 10u;
 
 	uint32_t                resource     = 0;
 	std::array<uint32_t, 2> tile_size {};

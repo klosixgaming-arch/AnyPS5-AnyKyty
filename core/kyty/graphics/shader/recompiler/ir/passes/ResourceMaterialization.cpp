@@ -3254,13 +3254,13 @@ static std::vector<ImageOverwritePlan> AnalyzeImageOverwrites(const Program& pro
 			}
 		}
 	}
-	const auto post_dominates_main = [&](uint32_t target_idx) {
-		if (reachable[target_idx] == 0u) return false;
-		const auto* main_idx = block_indices.Find(main_block);
-		if (main_idx == nullptr) return false;
-		if (*main_idx == target_idx) return true;
-		std::vector<uint8_t>     seen(program.blocks.size(), 0u);
-		std::vector<const Block*> stack {main_block};
+	const auto post_dominates = [&](const Block* start_block, uint32_t target_idx) {
+		if (start_block == nullptr) return false;
+		const auto* start_idx = block_indices.Find(start_block);
+		if (start_idx == nullptr) return false;
+		if (*start_idx == target_idx) return true;
+		std::vector<uint8_t>      seen(program.blocks.size(), 0u);
+		std::vector<const Block*> stack {start_block};
 		while (!stack.empty()) {
 			const auto* cur = stack.back();
 			stack.pop_back();
@@ -3282,27 +3282,346 @@ static std::vector<ImageOverwritePlan> AnalyzeImageOverwrites(const Program& pro
 		}
 		return true;
 	};
+	struct ExecGuardBranch {
+		const Block* true_block = nullptr;
+		Value        pred;
+	};
+	std::vector<ExecGuardBranch> exec_branches;
+	for (uint32_t bi = 0; bi < program.blocks.size(); ++bi) {
+		if (reachable[bi] == 0u) continue;
+		const auto* blk = program.blocks[bi];
+		if (blk->terminator.kind != CFG::TerminatorKind::ConditionalBranch ||
+		    blk->terminator.true_block == nullptr) {
+			continue;
+		}
+		const auto* cond = blk->condition.Resolve().TryInstruction();
+		if (cond == nullptr || cond->GetOpcode() != ValueOpcode::ConditionRef ||
+		    cond->Flags<CFG::BranchCondition>() != CFG::BranchCondition::ExecNonZero) {
+			continue;
+		}
+		if (post_dominates(main_block, bi)) {
+			exec_branches.push_back({blk->terminator.true_block, cond->Arg(0).Resolve()});
+		}
+	}
+	const auto block_guaranteed_for_guard = [&](uint32_t bi, Value guard) {
+		if (reachable[bi] == 0u) return false;
+		if (post_dominates(main_block, bi)) return true;
+		for (const auto& br: exec_branches) {
+			if (GuardImplies(guard, br.pred) && post_dominates(br.true_block, bi)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	struct RawWrite {
+		uint32_t                resource = 0;
+		std::array<uint32_t, 2> group_stride {};
+		std::array<uint32_t, 2> sub_offset {};
+		std::array<Value, 2>    image_offsets {};
+		std::array<Value, 2>    local_exprs {};
+		bool                    swizzled_1d = false;
+		Value                   guard;
+		uint32_t                dmask = 0;
+	};
 	struct StoreRecord {
 		uint32_t                resource = 0;
 		std::array<uint32_t, 2> group_stride {};
 		std::array<uint32_t, 2> sub_offset {};
 		std::array<Value, 2>    image_offsets {};
 		std::array<Value, 2>    image_extents {};
+		std::array<Value, 2>    local_exprs {};
+		bool                    swizzled_1d = false;
 		uint32_t                bound_flags = 0;
 		uint32_t                dmask       = 0;
 	};
-	std::vector<StoreRecord> records;
+	auto eval_local_1d = [](auto&& self, Value value, uint32_t lane, const auto& resolve_u32,
+	                        uint32_t& out, bool& used_local, uint32_t depth) -> bool {
+		if (depth > 12u) return false;
+		value = resolve_u32(value);
+		if (value.IsEmpty()) return false;
+		if (value.IsImmediate()) {
+			if (value.GetType() != Type::U32) return false;
+			out = value.U32();
+			return true;
+		}
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr) return false;
+		switch (inst->GetOpcode()) {
+			case ValueOpcode::GetBuiltin:
+				if (inst->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)) &&
+				    inst->Arg(1) == Value(0u)) {
+					out        = lane;
+					used_local = true;
+					return true;
+				}
+				return false;
+			case ValueOpcode::BitwiseAnd32:
+			case ValueOpcode::BitwiseOr32:
+			case ValueOpcode::BitwiseXor32:
+			case ValueOpcode::IAdd32:
+			case ValueOpcode::ISub32:
+			case ValueOpcode::ShiftLeftLogical32:
+			case ValueOpcode::ShiftRightLogical32: {
+				uint32_t a = 0;
+				uint32_t b = 0;
+				if (!self(self, inst->Arg(0), lane, resolve_u32, a, used_local, depth + 1u) ||
+				    !self(self, inst->Arg(1), lane, resolve_u32, b, used_local, depth + 1u)) {
+					return false;
+				}
+				switch (inst->GetOpcode()) {
+					case ValueOpcode::BitwiseAnd32: out = a & b; return true;
+					case ValueOpcode::BitwiseOr32: out = a | b; return true;
+					case ValueOpcode::BitwiseXor32: out = a ^ b; return true;
+					case ValueOpcode::IAdd32: out = a + b; return true;
+					case ValueOpcode::ISub32: out = a - b; return true;
+					case ValueOpcode::ShiftLeftLogical32: out = a << (b & 31u); return true;
+					case ValueOpcode::ShiftRightLogical32: out = a >> (b & 31u); return true;
+					default: return false;
+				}
+			}
+			case ValueOpcode::BitFieldUExtract: {
+				uint32_t src = 0;
+				uint32_t off = 0;
+				uint32_t cnt = 0;
+				if (!self(self, inst->Arg(0), lane, resolve_u32, src, used_local, depth + 1u) ||
+				    !self(self, inst->Arg(1), lane, resolve_u32, off, used_local, depth + 1u) ||
+				    !self(self, inst->Arg(2), lane, resolve_u32, cnt, used_local, depth + 1u)) {
+					return false;
+				}
+				if (off >= 32u || cnt == 0u) {
+					out = 0u;
+				} else if (cnt >= 32u - off) {
+					out = src >> off;
+				} else {
+					out = (src >> off) & ((uint32_t {1} << cnt) - 1u);
+				}
+				return true;
+			}
+			default: return false;
+		}
+	};
+	auto extract_half16 = [](auto&& self, Value value, uint32_t half, const auto& resolve_u32,
+	                         uint32_t depth) -> Value {
+		if (depth > 16u) return {};
+		value = resolve_u32(value);
+		if (value.IsEmpty()) return {};
+		if (const auto* inst = value.TryInstruction(); inst != nullptr) {
+			const auto op = inst->GetOpcode();
+			if (op == ValueOpcode::BitFieldInsert) {
+				const Value off_v = resolve_u32(inst->Arg(2));
+				const Value cnt_v = resolve_u32(inst->Arg(3));
+				if (off_v.IsImmediate() && off_v.GetType() == Type::U32 && cnt_v.IsImmediate() &&
+				    cnt_v.GetType() == Type::U32) {
+					const uint32_t off = off_v.U32();
+					const uint32_t cnt = cnt_v.U32();
+					const uint32_t lo  = half * 16u;
+					const uint32_t hi  = lo + 16u;
+					if (off == lo && cnt == 16u) {
+						return self(self, inst->Arg(1), 0u, resolve_u32, depth + 1u);
+					}
+					if (cnt == 0u || off >= hi || (off <= 32u && cnt <= 32u - off && off + cnt <= lo)) {
+						return self(self, inst->Arg(0), half, resolve_u32, depth + 1u);
+					}
+				}
+			} else if (op == ValueOpcode::InsertF16Lane) {
+				const Value lane_v = resolve_u32(inst->Arg(2));
+				if (lane_v.IsImmediate() && lane_v.GetType() == Type::U32 && lane_v.U32() != half) {
+					return self(self, inst->Arg(0), half, resolve_u32, depth + 1u);
+				}
+			} else if (op == ValueOpcode::BitFieldUExtract && half == 0u) {
+				const Value off_v = resolve_u32(inst->Arg(1));
+				const Value cnt_v = resolve_u32(inst->Arg(2));
+				if (off_v.IsImmediate() && off_v.GetType() == Type::U32 && cnt_v.IsImmediate() &&
+				    cnt_v.GetType() == Type::U32 && cnt_v.U32() == 16u) {
+					if (off_v.U32() == 0u) return self(self, inst->Arg(0), 0u, resolve_u32, depth + 1u);
+					if (off_v.U32() == 16u) return self(self, inst->Arg(0), 1u, resolve_u32, depth + 1u);
+				}
+			} else if (op == ValueOpcode::BitwiseAnd32 && half == 0u) {
+				const Value a = resolve_u32(inst->Arg(0));
+				const Value b = resolve_u32(inst->Arg(1));
+				if (a.IsImmediate() && a.GetType() == Type::U32 && a.U32() == 0xffffu) {
+					return self(self, b, 0u, resolve_u32, depth + 1u);
+				}
+				if (b.IsImmediate() && b.GetType() == Type::U32 && b.U32() == 0xffffu) {
+					return self(self, a, 0u, resolve_u32, depth + 1u);
+				}
+			} else if (op == ValueOpcode::ShiftRightLogical32 && half == 0u) {
+				const Value s = resolve_u32(inst->Arg(1));
+				if (s.IsImmediate() && s.GetType() == Type::U32 && s.U32() == 16u) {
+					return self(self, inst->Arg(0), 1u, resolve_u32, depth + 1u);
+				}
+			} else if (op == ValueOpcode::BitwiseOr32) {
+				const auto try_or = [&](Value hi_cand, Value lo_cand) -> Value {
+					const auto* sh = resolve_u32(hi_cand).TryInstruction();
+					if (sh == nullptr || sh->GetOpcode() != ValueOpcode::ShiftLeftLogical32) return {};
+					const Value sv = resolve_u32(sh->Arg(1));
+					if (!sv.IsImmediate() || sv.GetType() != Type::U32 || sv.U32() != 16u) return {};
+					const Value lv     = resolve_u32(lo_cand);
+					bool        lo_u16 = lv.IsImmediate() && lv.GetType() == Type::U32 && lv.U32() <= 0xffffu;
+					if (!lo_u16) {
+						if (const auto* li = lv.TryInstruction(); li != nullptr) {
+							if (li->GetOpcode() == ValueOpcode::BitFieldUExtract) {
+								const Value ov = resolve_u32(li->Arg(1));
+								const Value cv = resolve_u32(li->Arg(2));
+								lo_u16         = ov.IsImmediate() && ov.GetType() == Type::U32 && ov.U32() == 0u &&
+								         cv.IsImmediate() && cv.GetType() == Type::U32 && cv.U32() <= 16u;
+							} else if (li->GetOpcode() == ValueOpcode::BitwiseAnd32) {
+								const Value m0 = resolve_u32(li->Arg(0));
+								const Value m1 = resolve_u32(li->Arg(1));
+								lo_u16         = (m0.IsImmediate() && m0.GetType() == Type::U32 && m0.U32() <= 0xffffu) ||
+								         (m1.IsImmediate() && m1.GetType() == Type::U32 && m1.U32() <= 0xffffu);
+							}
+						}
+					}
+					if (!lo_u16) return {};
+					return half == 1u ? self(self, sh->Arg(0), 0u, resolve_u32, depth + 1u)
+					                  : self(self, lv, 0u, resolve_u32, depth + 1u);
+				};
+				if (const Value r = try_or(inst->Arg(0), inst->Arg(1)); !r.IsEmpty()) return r;
+				if (const Value r = try_or(inst->Arg(1), inst->Arg(0)); !r.IsEmpty()) return r;
+			}
+		}
+		return half == 0u ? value : Value {};
+	};
+	const auto make_resolve_u32 = [&](Value guard) {
+		return [guard, early_out_pred](Value value) {
+			for (uint32_t depth = 0; depth <= 32u; ++depth) {
+				value = value.Resolve();
+				const auto* node = value.TryInstruction();
+				if (node == nullptr || node->GetOpcode() != ValueOpcode::SelectU32) return value;
+				const Value cond = node->Arg(0);
+				if (!GuardImplies(guard, cond) &&
+				    (early_out_pred.IsEmpty() || !GuardImplies(early_out_pred, cond))) {
+					return value;
+				}
+				value = node->Arg(1);
+			}
+			return Value {};
+		};
+	};
+	const auto match_base_with = [&](const auto& resolve_u32, Value value, uint32_t axis, uint32_t& sub_off,
+	                                 uint32_t& stride) -> bool {
+		if (const auto fill = AffineIndex<3>(
+		        value, resolve_u32,
+		        [axis](Value at) -> std::optional<size_t> {
+			        const auto* node = at.TryInstruction();
+			        if (node == nullptr || node->GetOpcode() != ValueOpcode::GetBuiltin ||
+			            node->Arg(1) != Value(axis)) {
+				        return {};
+			        }
+			        if (node->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId))) {
+				        return 1u;
+			        }
+			        if (node->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::WorkgroupId))) {
+				        return 2u;
+			        }
+			        return {};
+		        });
+		    fill && (*fill)[1] == 1u && (*fill)[2] != 0u && (*fill)[0] < (*fill)[2]) {
+			sub_off = static_cast<uint32_t>((*fill)[0]);
+			stride  = static_cast<uint32_t>((*fill)[2]);
+			return true;
+		}
+		if (const auto global = AffineIndex<2>(
+		        value, resolve_u32,
+		        [axis](Value at) -> std::optional<size_t> {
+			        const auto* node = at.TryInstruction();
+			        if (node == nullptr || node->GetOpcode() != ValueOpcode::GetBuiltin ||
+			            node->Arg(1) != Value(axis) ||
+			            node->Arg(0) != Value(static_cast<uint32_t>(StageInputKind::GlobalInvocationId))) {
+				        return {};
+			        }
+			        return 1u;
+		        });
+		    global && (*global)[0] == 0u && (*global)[1] == 1u) {
+			sub_off = 0u;
+			stride  = 0u;
+			return true;
+		}
+		return false;
+	};
+	const auto match_swizzled_axis = [&](const auto& resolve_u32, Value coord, uint32_t axis, uint32_t& sub_off,
+	                                     uint32_t& stride, Value& local_expr, Value& image_offset) -> bool {
+		std::vector<Value> terms;
+		auto collect_add = [&](auto&& self, Value v, uint32_t depth) -> bool {
+			v = resolve_u32(v);
+			if (v.IsEmpty()) return false;
+			if (depth < 6u) {
+				if (const auto* inst = v.TryInstruction();
+				    inst != nullptr && inst->GetOpcode() == ValueOpcode::IAdd32) {
+					return self(self, inst->Arg(0), depth + 1u) && self(self, inst->Arg(1), depth + 1u);
+				}
+			}
+			if (terms.size() >= 6u) return false;
+			terms.push_back(v);
+			return true;
+		};
+		if (!collect_add(collect_add, coord, 0u)) return false;
+		uint64_t const_sum = 0;
+		bool     have_wg   = false;
+		bool     have_loc  = false;
+		bool     have_off  = false;
+		stride             = 0;
+		local_expr         = {};
+		image_offset       = {};
+		for (const auto term: terms) {
+			if (term.IsImmediate()) {
+				if (term.GetType() != Type::U32) return false;
+				const_sum += term.U32();
+				continue;
+			}
+			if (!have_wg) {
+				if (const auto wg = AffineIndex<2>(
+				        term, resolve_u32,
+				        [axis](Value at) -> std::optional<size_t> {
+					        const auto* node = at.TryInstruction();
+					        if (node == nullptr || node->GetOpcode() != ValueOpcode::GetBuiltin ||
+					            node->Arg(1) != Value(axis) ||
+					            node->Arg(0) != Value(static_cast<uint32_t>(StageInputKind::WorkgroupId))) {
+						        return {};
+					        }
+					        return 1u;
+				        });
+				    wg && (*wg)[1] != 0u && (*wg)[1] <= 64u) {
+					const_sum += (*wg)[0];
+					stride  = static_cast<uint32_t>((*wg)[1]);
+					have_wg = true;
+					continue;
+				}
+			}
+			uint32_t probe      = 0;
+			bool     used_local = false;
+			if (!have_loc && eval_local_1d(eval_local_1d, term, 0u, resolve_u32, probe, used_local, 0u) &&
+			    used_local) {
+				local_expr = term;
+				have_loc   = true;
+				continue;
+			}
+			if (!have_off && term.GetType() == Type::U32 &&
+			    ValidateRuntimeValue(program, term, RuntimeValueType::Integer)) {
+				image_offset = term;
+				have_off     = true;
+				continue;
+			}
+			return false;
+		}
+		if (!have_wg || !have_loc || stride == 0u || const_sum >= stride) return false;
+		sub_off = static_cast<uint32_t>(const_sum);
+		return true;
+	};
+	std::vector<RawWrite> raw_writes;
 	for (uint32_t bi = 0; bi < program.blocks.size(); ++bi) {
-		if (reachable[bi] == 0u || !block_has_image_write(program.blocks[bi]) || !post_dominates_main(bi)) continue;
+		if (reachable[bi] == 0u || !block_has_image_write(program.blocks[bi])) continue;
 		for (const auto& inst: *program.blocks[bi]) {
 			if (inst.GetOpcode() != ValueOpcode::ImageWrite) continue;
 			const auto mem_idx = inst.Flags<MemoryFlags>().index;
 			if (mem_idx >= program.memory_info.size()) continue;
 			const auto& memory = program.memory_info[mem_idx];
+			const bool  is_a16 = memory.image_sample_flags == Decoder::ImageSampleFlagA16;
 			if (memory.planning_only || memory.kind != ResourceKind::Image ||
 			    memory.resource >= program.info.images.size() ||
 			    memory.image_dimension != Decoder::ImageDimension::Dim2D || memory.image_has_mip ||
-			    memory.image_sample_flags != 0u || memory.image_r128 || memory.dmask == 0u) {
+			    (memory.image_sample_flags != 0u && !is_a16) || memory.image_r128 || memory.dmask == 0u) {
 				continue;
 			}
 			const auto& image = program.info.images[memory.resource];
@@ -3316,156 +3635,274 @@ static std::vector<ImageOverwritePlan> AnalyzeImageOverwrites(const Program& pro
 			    program.descriptor_sources[image.source].indirect_descriptor.has_value()) {
 				continue;
 			}
+			const Value guard = inst.Arg(3).Resolve();
+			if (!block_guaranteed_for_guard(bi, guard)) continue;
 			const auto* address = inst.Arg(1).Resolve().TryInstruction();
 			if (address == nullptr || address->GetOpcode() != ValueOpcode::MakeImageAddress) continue;
-			const Value guard = inst.Arg(3).Resolve();
-			const auto  resolve_u32 = [&](Value value) {
-                for (uint32_t depth = 0; depth <= 32u; ++depth) {
-                    value = value.Resolve();
-                    const auto* node = value.TryInstruction();
-                    if (node == nullptr || node->GetOpcode() != ValueOpcode::SelectU32) return value;
-                    const Value cond = node->Arg(0);
-                    if (!GuardImplies(guard, cond) &&
-                        (early_out_pred.IsEmpty() || !GuardImplies(early_out_pred, cond))) {
-                        return value;
-                    }
-                    value = node->Arg(1);
-                }
-                return Value {};
-			};
-			const auto match_base = [&](Value value, uint32_t axis, uint32_t& sub_off, uint32_t& stride) -> bool {
-				if (const auto fill = AffineIndex<3>(
-				        value, resolve_u32,
-				        [axis](Value at) -> std::optional<size_t> {
-					        const auto* node = at.TryInstruction();
-					        if (node == nullptr || node->GetOpcode() != ValueOpcode::GetBuiltin ||
-					            node->Arg(1) != Value(axis)) {
-						        return {};
-					        }
-					        if (node->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId))) {
-						        return 1u;
-					        }
-					        if (node->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::WorkgroupId))) {
-						        return 2u;
-					        }
-					        return {};
-				        });
-				    fill && (*fill)[1] == 1u && (*fill)[2] != 0u && (*fill)[0] < (*fill)[2]) {
-					sub_off = static_cast<uint32_t>((*fill)[0]);
-					stride  = static_cast<uint32_t>((*fill)[2]);
-					return true;
-				}
-				if (const auto global = AffineIndex<2>(
-				        value, resolve_u32,
-				        [axis](Value at) -> std::optional<size_t> {
-					        const auto* node = at.TryInstruction();
-					        if (node == nullptr || node->GetOpcode() != ValueOpcode::GetBuiltin ||
-					            node->Arg(1) != Value(axis) ||
-					            node->Arg(0) != Value(static_cast<uint32_t>(StageInputKind::GlobalInvocationId))) {
-						        return {};
-					        }
-					        return 1u;
-				        });
-				    global && (*global)[0] == 0u && (*global)[1] == 1u) {
-					sub_off = 0u;
-					stride  = 0u;
-					return true;
-				}
-				return false;
-			};
-			StoreRecord rec {};
-			rec.resource = memory.resource;
-			rec.dmask    = memory.dmask;
+			const auto             resolve_u32 = make_resolve_u32(guard);
+			std::array<Value, 2>   coords {};
+			if (is_a16) {
+				coords[0] = extract_half16(extract_half16, address->Arg(0), 0u, resolve_u32, 0u);
+				coords[1] = extract_half16(extract_half16, address->Arg(0), 1u, resolve_u32, 0u);
+				if (coords[0].IsEmpty() || coords[1].IsEmpty()) continue;
+			} else {
+				coords[0] = resolve_u32(address->Arg(0));
+				coords[1] = resolve_u32(address->Arg(1));
+			}
+			RawWrite rw {};
+			rw.resource = memory.resource;
+			rw.guard    = guard;
+			rw.dmask    = memory.dmask;
 			bool coord_ok = true;
 			for (uint32_t axis = 0; axis < 2u; ++axis) {
-				const Value coord = resolve_u32(address->Arg(axis));
-				if (match_base(coord, axis, rec.sub_offset[axis], rec.group_stride[axis])) continue;
+				const Value coord = coords[axis];
+				if (match_base_with(resolve_u32, coord, axis, rw.sub_offset[axis], rw.group_stride[axis])) continue;
 				const auto* add = coord.TryInstruction();
-				if (add == nullptr || add->GetOpcode() != ValueOpcode::IAdd32) {
+				bool        matched_std = false;
+				if (add != nullptr && add->GetOpcode() == ValueOpcode::IAdd32) {
+					const auto try_add = [&](Value idx_val, Value off_val) {
+						uint32_t sub = 0;
+						uint32_t str = 0;
+						if (!match_base_with(resolve_u32, idx_val, axis, sub, str)) return false;
+						const Value off = resolve_u32(off_val);
+						if (off.GetType() != Type::U32 ||
+						    !ValidateRuntimeValue(program, off, RuntimeValueType::Integer)) {
+							return false;
+						}
+						rw.sub_offset[axis]    = sub;
+						rw.group_stride[axis]  = str;
+						rw.image_offsets[axis] = off;
+						return true;
+					};
+					matched_std = try_add(add->Arg(0), add->Arg(1)) || try_add(add->Arg(1), add->Arg(0));
+				}
+				if (!matched_std) {
 					coord_ok = false;
 					break;
 				}
-				const auto try_add = [&](Value idx_val, Value off_val) {
-					uint32_t sub = 0;
-					uint32_t str = 0;
-					if (!match_base(idx_val, axis, sub, str)) return false;
-					const Value off = resolve_u32(off_val);
-					if (off.GetType() != Type::U32 ||
-					    !ValidateRuntimeValue(program, off, RuntimeValueType::Integer)) {
-						return false;
-					}
-					rec.sub_offset[axis]    = sub;
-					rec.group_stride[axis]  = str;
-					rec.image_offsets[axis] = off;
-					return true;
-				};
-				if (!try_add(add->Arg(0), add->Arg(1)) && !try_add(add->Arg(1), add->Arg(0))) {
-					coord_ok = false;
-					break;
+			}
+			if (!coord_ok) {
+				rw.sub_offset    = {};
+				rw.group_stride  = {};
+				rw.image_offsets = {};
+				rw.local_exprs   = {};
+				if (match_swizzled_axis(resolve_u32, coords[0], 0u, rw.sub_offset[0], rw.group_stride[0],
+				                        rw.local_exprs[0], rw.image_offsets[0]) &&
+				    match_swizzled_axis(resolve_u32, coords[1], 1u, rw.sub_offset[1], rw.group_stride[1],
+				                        rw.local_exprs[1], rw.image_offsets[1])) {
+					rw.swizzled_1d = true;
+					coord_ok       = true;
 				}
 			}
 			if (!coord_ok) continue;
-			std::vector<Value> conjuncts;
-			CollectAndConjuncts(guard, conjuncts);
-			if (!early_out_pred.IsEmpty()) CollectAndConjuncts(early_out_pred, conjuncts);
-			bool guard_ok = true;
-			for (const auto term: conjuncts) {
-				if (IsFullDispatchPredicate(term)) continue;
-				const auto* cmp = term.TryInstruction();
-				if (cmp == nullptr) {
-					guard_ok = false;
-					break;
-				}
-				const auto op = cmp->GetOpcode();
-				const bool strict =
-				    op == ValueOpcode::ULessThan32 || op == ValueOpcode::UGreaterThan32;
-				const bool inclusive =
-				    op == ValueOpcode::ULessThanEqual32 || op == ValueOpcode::UGreaterThanEqual32;
-				if (!strict && !inclusive) {
-					guard_ok = false;
-					break;
-				}
-				const bool coord_first =
-				    op == ValueOpcode::ULessThan32 || op == ValueOpcode::ULessThanEqual32;
-				const Value coord_val = coord_first ? cmp->Arg(0) : cmp->Arg(1);
-				const Value bound_val = resolve_u32(coord_first ? cmp->Arg(1) : cmp->Arg(0));
-				if (bound_val.GetType() != Type::U32 ||
-				    !ValidateRuntimeValue(program, bound_val, RuntimeValueType::Integer)) {
-					guard_ok = false;
-					break;
-				}
-				bool matched = false;
-				for (uint32_t axis = 0; axis < 2u; ++axis) {
-					uint32_t sub = 0;
-					uint32_t str = 0;
-					if (!match_base(coord_val, axis, sub, str) || sub != rec.sub_offset[axis] ||
-					    str != rec.group_stride[axis]) {
-						continue;
-					}
-					const uint32_t bounded_bit =
-					    axis == 0u ? ProvenImageOverwrite::BoundedXFlag : ProvenImageOverwrite::BoundedYFlag;
-					const uint32_t inclusive_bit =
-					    axis == 0u ? ProvenImageOverwrite::InclusiveXFlag : ProvenImageOverwrite::InclusiveYFlag;
-					if ((rec.bound_flags & bounded_bit) != 0u &&
-					    (rec.image_extents[axis] != bound_val ||
-					     ((rec.bound_flags & inclusive_bit) != 0u) != inclusive)) {
-						guard_ok = false;
-						break;
-					}
-					rec.image_extents[axis] = bound_val;
-					rec.bound_flags |= bounded_bit;
-					if (inclusive) rec.bound_flags |= inclusive_bit;
-					matched = true;
-					break;
-				}
-				if (!guard_ok || !matched) {
-					guard_ok = false;
-					break;
+			raw_writes.push_back(rw);
+		}
+	}
+	const auto is_logical_not_of = [](Value cand, Value target) {
+		const auto* inst = cand.Resolve().TryInstruction();
+		return inst != nullptr && inst->GetOpcode() == ValueOpcode::LogicalNot &&
+		       inst->Arg(0).Resolve() == target.Resolve();
+	};
+	const auto split_logical_and = [](Value value, Value& a, Value& b) {
+		const auto* inst = value.Resolve().TryInstruction();
+		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::LogicalAnd) return false;
+		a = inst->Arg(0).Resolve();
+		b = inst->Arg(1).Resolve();
+		return true;
+	};
+	const auto try_merge_guards = [&](Value g1, Value g2, Value& merged) -> bool {
+		g1 = g1.Resolve();
+		g2 = g2.Resolve();
+		if (is_logical_not_of(g2, g1) || is_logical_not_of(g1, g2)) {
+			merged = Value(true);
+			return true;
+		}
+		Value a1, b1, a2, b2;
+		if (!split_logical_and(g1, a1, b1) || !split_logical_and(g2, a2, b2)) return false;
+		const std::array<std::pair<Value, Value>, 2> p1 {{{a1, b1}, {b1, a1}}};
+		const std::array<std::pair<Value, Value>, 2> p2 {{{a2, b2}, {b2, a2}}};
+		for (const auto& [base1, rem1]: p1) {
+			for (const auto& [base2, rem2]: p2) {
+				if (base1 != base2) continue;
+				if (is_logical_not_of(rem2, rem1) || is_logical_not_of(rem1, rem2) ||
+				    is_logical_not_of(rem2, g1) || is_logical_not_of(rem1, g2)) {
+					merged = base1;
+					return true;
 				}
 			}
-			if (!guard_ok) continue;
-			records.push_back(rec);
 		}
+		return false;
+	};
+	const size_t raw_base_count = raw_writes.size();
+	for (size_t i = 0; i < raw_base_count; ++i) {
+		for (size_t j = i + 1u; j < raw_base_count; ++j) {
+			const auto& a = raw_writes[i];
+			const auto& b = raw_writes[j];
+			if (a.resource != b.resource || a.group_stride != b.group_stride ||
+			    a.sub_offset != b.sub_offset || a.image_offsets != b.image_offsets ||
+			    a.local_exprs != b.local_exprs || a.swizzled_1d != b.swizzled_1d) {
+				continue;
+			}
+			const uint32_t combined_dmask = a.dmask & b.dmask;
+			if (combined_dmask == 0u) continue;
+			Value merged_guard;
+			if (try_merge_guards(a.guard, b.guard, merged_guard)) {
+				RawWrite syn = a;
+				syn.guard    = merged_guard;
+				syn.dmask    = combined_dmask;
+				raw_writes.push_back(syn);
+			}
+		}
+	}
+	struct BoundTerm {
+		Value value;
+		bool  negated = false;
+	};
+	auto collect_bound_terms = [](auto&& self, Value pred, bool negated, std::vector<BoundTerm>& out,
+	                              uint32_t depth) -> void {
+		pred = pred.Resolve();
+		if (pred.IsEmpty() || depth > 16u) return;
+		if (!negated) {
+			if (pred == Value(true) || IsFullDispatchPredicate(pred)) return;
+			if (const auto* inst = pred.TryInstruction(); inst != nullptr) {
+				if (inst->GetOpcode() == ValueOpcode::LogicalAnd) {
+					self(self, inst->Arg(0), false, out, depth + 1u);
+					self(self, inst->Arg(1), false, out, depth + 1u);
+					return;
+				}
+				if (inst->GetOpcode() == ValueOpcode::LogicalNot) {
+					self(self, inst->Arg(0), true, out, depth + 1u);
+					return;
+				}
+			}
+			out.push_back({pred, false});
+			return;
+		}
+		if (pred == Value(false)) return;
+		if (const auto* inst = pred.TryInstruction(); inst != nullptr) {
+			if (inst->GetOpcode() == ValueOpcode::LogicalOr) {
+				self(self, inst->Arg(0), true, out, depth + 1u);
+				self(self, inst->Arg(1), true, out, depth + 1u);
+				return;
+			}
+			if (inst->GetOpcode() == ValueOpcode::LogicalNot) {
+				self(self, inst->Arg(0), false, out, depth + 1u);
+				return;
+			}
+			if (inst->GetOpcode() == ValueOpcode::LogicalAnd) {
+				const Value a = inst->Arg(0).Resolve();
+				const Value b = inst->Arg(1).Resolve();
+				if (IsFullDispatchPredicate(a)) {
+					self(self, b, true, out, depth + 1u);
+					return;
+				}
+				if (IsFullDispatchPredicate(b)) {
+					self(self, a, true, out, depth + 1u);
+					return;
+				}
+			}
+		}
+		out.push_back({pred, true});
+	};
+	std::vector<StoreRecord> records;
+	for (const auto& rw: raw_writes) {
+		const auto             resolve_u32 = make_resolve_u32(rw.guard);
+		std::vector<BoundTerm> terms;
+		collect_bound_terms(collect_bound_terms, rw.guard, false, terms, 0u);
+		if (!early_out_pred.IsEmpty()) {
+			collect_bound_terms(collect_bound_terms, early_out_pred, false, terms, 0u);
+		}
+		StoreRecord rec {};
+		rec.resource      = rw.resource;
+		rec.group_stride  = rw.group_stride;
+		rec.sub_offset    = rw.sub_offset;
+		rec.image_offsets = rw.image_offsets;
+		rec.local_exprs   = rw.local_exprs;
+		rec.swizzled_1d   = rw.swizzled_1d;
+		rec.dmask         = rw.dmask;
+		bool guard_ok     = true;
+		for (const auto& item: terms) {
+			const auto* cmp = item.value.TryInstruction();
+			if (cmp == nullptr) {
+				guard_ok = false;
+				break;
+			}
+			auto op = cmp->GetOpcode();
+			if (item.negated) {
+				switch (op) {
+					case ValueOpcode::ULessThan32: op = ValueOpcode::UGreaterThanEqual32; break;
+					case ValueOpcode::ULessThanEqual32: op = ValueOpcode::UGreaterThan32; break;
+					case ValueOpcode::UGreaterThan32: op = ValueOpcode::ULessThanEqual32; break;
+					case ValueOpcode::UGreaterThanEqual32: op = ValueOpcode::ULessThan32; break;
+					case ValueOpcode::SLessThan32: op = ValueOpcode::SGreaterThanEqual32; break;
+					case ValueOpcode::SLessThanEqual32: op = ValueOpcode::SGreaterThan32; break;
+					case ValueOpcode::SGreaterThan32: op = ValueOpcode::SLessThanEqual32; break;
+					case ValueOpcode::SGreaterThanEqual32: op = ValueOpcode::SLessThan32; break;
+					default: op = ValueOpcode::Void; break;
+				}
+			}
+			const bool is_signed = op == ValueOpcode::SLessThan32 || op == ValueOpcode::SGreaterThan32 ||
+			                       op == ValueOpcode::SLessThanEqual32 || op == ValueOpcode::SGreaterThanEqual32;
+			const bool strict = op == ValueOpcode::ULessThan32 || op == ValueOpcode::UGreaterThan32 ||
+			                    op == ValueOpcode::SLessThan32 || op == ValueOpcode::SGreaterThan32;
+			const bool inclusive = op == ValueOpcode::ULessThanEqual32 || op == ValueOpcode::UGreaterThanEqual32 ||
+			                       op == ValueOpcode::SLessThanEqual32 || op == ValueOpcode::SGreaterThanEqual32;
+			if (!strict && !inclusive) {
+				guard_ok = false;
+				break;
+			}
+			const bool coord_first = op == ValueOpcode::ULessThan32 || op == ValueOpcode::ULessThanEqual32 ||
+			                         op == ValueOpcode::SLessThan32 || op == ValueOpcode::SLessThanEqual32;
+			const Value coord_val = coord_first ? cmp->Arg(0) : cmp->Arg(1);
+			const Value bound_val = resolve_u32(coord_first ? cmp->Arg(1) : cmp->Arg(0));
+			if (bound_val.GetType() != Type::U32 ||
+			    !ValidateRuntimeValue(program, bound_val, RuntimeValueType::Any)) {
+				guard_ok = false;
+				break;
+			}
+			bool matched = false;
+			for (uint32_t axis = 0; axis < 2u; ++axis) {
+				uint32_t sub = 0;
+				uint32_t str = 0;
+				bool     axis_match = false;
+				if (!rec.swizzled_1d) {
+					axis_match = match_base_with(resolve_u32, coord_val, axis, sub, str) &&
+					             sub == rec.sub_offset[axis] && str == rec.group_stride[axis];
+				} else {
+					Value loc_cand;
+					Value off_cand;
+					axis_match = match_swizzled_axis(resolve_u32, coord_val, axis, sub, str, loc_cand, off_cand) &&
+					             sub == rec.sub_offset[axis] && str == rec.group_stride[axis] &&
+					             loc_cand == rec.local_exprs[axis] && off_cand == rec.image_offsets[axis];
+				}
+				if (!axis_match) continue;
+				const uint32_t bounded_bit =
+				    axis == 0u ? ProvenImageOverwrite::BoundedXFlag : ProvenImageOverwrite::BoundedYFlag;
+				const uint32_t inclusive_bit =
+				    axis == 0u ? ProvenImageOverwrite::InclusiveXFlag : ProvenImageOverwrite::InclusiveYFlag;
+				const uint32_t signed_bit =
+				    axis == 0u ? ProvenImageOverwrite::SignedXFlag : ProvenImageOverwrite::SignedYFlag;
+				if ((rec.bound_flags & bounded_bit) != 0u &&
+				    (rec.image_extents[axis] != bound_val ||
+				     ((rec.bound_flags & inclusive_bit) != 0u) != inclusive ||
+				     ((rec.bound_flags & signed_bit) != 0u) != is_signed)) {
+					guard_ok = false;
+					break;
+				}
+				rec.image_extents[axis] = bound_val;
+				rec.bound_flags |= bounded_bit;
+				if (inclusive) rec.bound_flags |= inclusive_bit;
+				if (is_signed) rec.bound_flags |= signed_bit;
+				matched = true;
+				break;
+			}
+			if (!guard_ok || !matched) {
+				guard_ok = false;
+				break;
+			}
+		}
+		if (!guard_ok) continue;
+		records.push_back(rec);
 	}
 	std::vector<ImageOverwritePlan> plans;
 	std::vector<uint8_t>            done(program.info.images.size(), 0u);
@@ -3477,11 +3914,12 @@ static std::vector<ImageOverwritePlan> AnalyzeImageOverwrites(const Program& pro
 			const auto& cand = records[j];
 			if (cand.resource == base.resource && cand.group_stride == base.group_stride &&
 			    cand.image_offsets == base.image_offsets && cand.image_extents == base.image_extents &&
-			    cand.bound_flags == base.bound_flags) {
+			    cand.bound_flags == base.bound_flags && cand.swizzled_1d == base.swizzled_1d &&
+			    cand.local_exprs == base.local_exprs) {
 				group.push_back(&cand);
 			}
 		}
-		if (base.group_stride[0] == 0u || base.group_stride[1] == 0u) {
+		if (!base.swizzled_1d && (base.group_stride[0] == 0u || base.group_stride[1] == 0u)) {
 			const StoreRecord* zero = nullptr;
 			for (const auto* item: group) {
 				if (item->sub_offset[0] == 0u && item->sub_offset[1] == 0u) {
@@ -3514,6 +3952,33 @@ static std::vector<ImageOverwritePlan> AnalyzeImageOverwrites(const Program& pro
 		const uint32_t kx = base.group_stride[0] / step_x;
 		const uint32_t ky = base.group_stride[1] / step_y;
 		if (kx == 0u || kx > 4u || ky == 0u || ky > 4u) continue;
+		if (base.swizzled_1d) {
+			const uint32_t area = step_x * step_y;
+			if (step_x > 64u || step_y > 64u || area == 0u || area > 256u) continue;
+			const auto             plain_resolve = [](Value v) { return v.Resolve(); };
+			std::array<uint64_t, 4> seen_pts {};
+			bool                   bijective = true;
+			for (uint32_t lane = 0; lane < area; ++lane) {
+				uint32_t lx     = 0;
+				uint32_t ly     = 0;
+				bool     used_x = false;
+				bool     used_y = false;
+				if (!eval_local_1d(eval_local_1d, base.local_exprs[0], lane, plain_resolve, lx, used_x, 0u) ||
+				    !eval_local_1d(eval_local_1d, base.local_exprs[1], lane, plain_resolve, ly, used_y, 0u) ||
+				    lx >= step_x || ly >= step_y) {
+					bijective = false;
+					break;
+				}
+				const uint32_t bit  = ly * step_x + lx;
+				const uint64_t mask = uint64_t {1} << (bit & 63u);
+				if ((seen_pts[bit >> 6u] & mask) != 0u) {
+					bijective = false;
+					break;
+				}
+				seen_pts[bit >> 6u] |= mask;
+			}
+			if (!bijective) continue;
+		}
 		uint32_t combined_dmask = 0xfu;
 		bool     all_covered    = true;
 		for (uint32_t iy = 0; iy < ky && all_covered; ++iy) {
@@ -3536,7 +4001,8 @@ static std::vector<ImageOverwritePlan> AnalyzeImageOverwrites(const Program& pro
 		const uint32_t encoded_flags =
 		    base.bound_flags |
 		    ((kx - 1u) << ProvenImageOverwrite::SubTilesXShift) |
-		    ((ky - 1u) << ProvenImageOverwrite::SubTilesYShift);
+		    ((ky - 1u) << ProvenImageOverwrite::SubTilesYShift) |
+		    (base.swizzled_1d ? ProvenImageOverwrite::SwizzledLocal1DFlag : 0u);
 		plans.push_back({
 		    .resource      = base.resource,
 		    .tile_size     = base.group_stride,
@@ -3559,19 +4025,34 @@ static void EvaluateImageOverwrites(const ResourcePlan& program, ResourceSnapsho
 		bool     ok    = true;
 		if (!plan.image_offsets[0].IsEmpty()) ok = ok && WalkedValue(program, plan.image_offsets[0], off_x);
 		if (!plan.image_offsets[1].IsEmpty()) ok = ok && WalkedValue(program, plan.image_offsets[1], off_y);
-		if (!plan.image_extents[0].IsEmpty()) {
-			ok = ok && WalkedValue(program, plan.image_extents[0], ext_x);
-			if (ok && (plan.bound_flags & ProvenImageOverwrite::InclusiveXFlag) != 0u) {
-				ok = ext_x != UINT32_MAX;
-				if (ok) ++ext_x;
+		const auto resolve_extent = [&](Value expr, uint32_t inclusive_bit, uint32_t signed_bit,
+		                                uint32_t& out) -> bool {
+			if (!WalkedValue(program, expr, out)) return false;
+			const bool inclusive = (plan.bound_flags & inclusive_bit) != 0u;
+			if ((plan.bound_flags & signed_bit) != 0u) {
+				const int32_t signed_val = static_cast<int32_t>(out);
+				if (inclusive) {
+					if (signed_val < 0) return false;
+					out = static_cast<uint32_t>(signed_val) + 1u;
+					return true;
+				}
+				if (signed_val <= 0) return false;
+				out = static_cast<uint32_t>(signed_val);
+				return true;
 			}
+			if (inclusive) {
+				if (out == UINT32_MAX) return false;
+				++out;
+			}
+			return true;
+		};
+		if (!plan.image_extents[0].IsEmpty()) {
+			ok = ok && resolve_extent(plan.image_extents[0], ProvenImageOverwrite::InclusiveXFlag,
+			                          ProvenImageOverwrite::SignedXFlag, ext_x);
 		}
 		if (!plan.image_extents[1].IsEmpty()) {
-			ok = ok && WalkedValue(program, plan.image_extents[1], ext_y);
-			if (ok && (plan.bound_flags & ProvenImageOverwrite::InclusiveYFlag) != 0u) {
-				ok = ext_y != UINT32_MAX;
-				if (ok) ++ext_y;
-			}
+			ok = ok && resolve_extent(plan.image_extents[1], ProvenImageOverwrite::InclusiveYFlag,
+			                          ProvenImageOverwrite::SignedYFlag, ext_y);
 		}
 		if (ok) {
 			snapshot.image_overwrites.push_back({

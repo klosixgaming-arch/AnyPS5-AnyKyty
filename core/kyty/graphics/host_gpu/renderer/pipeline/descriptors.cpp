@@ -5175,15 +5175,27 @@ bool RenderExecutor::CanDiscardStorageImage(const Image& image, const TextureCac
 	    dispatch.threads[1] == 0u) {
 		return false;
 	}
-	const uint32_t kx = overwrite.SubTilesX();
-	const uint32_t ky = overwrite.SubTilesY();
-	if (dispatch.use_thread_dimensions && (kx != 1u || ky != 1u)) {
+	const uint32_t kx          = overwrite.SubTilesX();
+	const uint32_t ky          = overwrite.SubTilesY();
+	const bool     swizzled_1d = (overwrite.bound_flags & ShaderRecompiler::IR::ProvenImageOverwrite::SwizzledLocal1DFlag) != 0u;
+	if (dispatch.use_thread_dimensions && (swizzled_1d || kx != 1u || ky != 1u)) {
 		return false;
 	}
 	const uint64_t eff_tile_x = overwrite.tile_size[0] == 0u ? dispatch.threads[0] : overwrite.tile_size[0];
 	const uint64_t eff_tile_y = overwrite.tile_size[1] == 0u ? dispatch.threads[1] : overwrite.tile_size[1];
-	if (eff_tile_x != uint64_t {kx} * dispatch.threads[0] ||
-	    eff_tile_y != uint64_t {ky} * dispatch.threads[1]) {
+	if (swizzled_1d) {
+		if (dispatch.threads[1] != 1u || dispatch.threads[2] != 1u || overwrite.tile_size[0] == 0u ||
+		    overwrite.tile_size[1] == 0u || overwrite.tile_size[0] % kx != 0u ||
+		    overwrite.tile_size[1] % ky != 0u) {
+			return false;
+		}
+		const uint64_t local_w = overwrite.tile_size[0] / kx;
+		const uint64_t local_h = overwrite.tile_size[1] / ky;
+		if (uint64_t {dispatch.threads[0]} != local_w * local_h) {
+			return false;
+		}
+	} else if (eff_tile_x != uint64_t {kx} * dispatch.threads[0] ||
+	           eff_tile_y != uint64_t {ky} * dispatch.threads[1]) {
 		return false;
 	}
 	uint64_t cov_x = dispatch.use_thread_dimensions ? uint64_t {dispatch.dispatch_threads[0]}
