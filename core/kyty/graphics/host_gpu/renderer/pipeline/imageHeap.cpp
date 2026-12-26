@@ -3933,6 +3933,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		const auto& element = m_elements[index];
 		if (element.generation != last.generation || element.state != State::Live || element.freed) return true;
 		if (element.evicting) return false;
+		if (element.retained && !element.table && element.refs == 0u) {
+			UnretainListSlot(index, true);
+			Settle(index);
+			return true;
+		}
 		bool settled = false;
 		bool watched = false;
 		const bool kept = dcc != nullptr ? ReuseDcc(*dcc, settled, watched, cache, deferred_out) : [&] {
@@ -4973,6 +4978,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 }
 
 void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
+	if (m_retained_list_count != 0u) (void)EvictRetainedListSlots(true);
 	TakeChanges();
 	const auto other = [&](const Image::HeapChange& change) {
 		return change.data.Empty() || !ImageRangeOverlaps(change.data, {address, size});

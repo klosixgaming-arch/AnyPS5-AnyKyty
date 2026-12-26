@@ -1039,6 +1039,15 @@ void CheckRetainedListSlots(GraphicContext& graphics, uint64_t address, uint64_t
 	Check(Access::InFreeList(heap, slot_a_again),
 	      "cross-tick evicted retained slot reclaims immediately into free list");
 
+	heap.BeginDraw();
+	Check(heap.AcquireList({.owner = &owner, .resource = 0u, .root = &root, .values = list_a}, view),
+	      "retained list slot reacquire A before unmap");
+	heap.Rebind(executor);
+	Check(Access::RetainedListCount(heap) == 1u, "swap back to A retains C before unmap");
+	heap.UnmapMemory(address + 0x100000u, 0x10000u);
+	Check(Access::RetainedListCount(heap) == 0u, "UnmapMemory evicts zero-ref retained list slots");
+	Check(Access::LiveSlot(heap, desc_c) == 0u, "UnmapMemory removes retained slot C from index");
+
 	scheduler.Finish();
 	renderer.UnmapMemory(address, bytes);
 }
