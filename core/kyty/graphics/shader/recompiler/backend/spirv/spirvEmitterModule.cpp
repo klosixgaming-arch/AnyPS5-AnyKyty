@@ -647,6 +647,18 @@ uint32_t ConstantU32(EmitterState& state, uint32_t value) {
 		}
 		return state.u32_zero_id;
 	}
+	if (value == 1u) {
+		if (state.u32_one_id == 0u) {
+			state.u32_one_id = state.builder.Constant(spv::OpConstant, TypeU32(state), 1u);
+		}
+		return state.u32_one_id;
+	}
+	if (value == 0xffffffffu) {
+		if (state.u32_all_ones_id == 0u) {
+			state.u32_all_ones_id = state.builder.Constant(spv::OpConstant, TypeU32(state), 0xffffffffu);
+		}
+		return state.u32_all_ones_id;
+	}
 	return state.builder.Constant(spv::OpConstant, TypeU32(state), value);
 }
 

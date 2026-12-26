@@ -256,8 +256,10 @@ struct EmitterState {
 	uint32_t                                        u32_pair_type = 0;
 	uint32_t                                        i32_pair_type = 0;
 	uint32_t                                        function_type = 0;
-	uint32_t                                        u32_zero_id   = 0;
-	uint32_t                                        u64_zero_id   = 0;
+	uint32_t                                        u32_zero_id     = 0;
+	uint32_t                                        u32_one_id      = 0;
+	uint32_t                                        u32_all_ones_id = 0;
+	uint32_t                                        u64_zero_id     = 0;
 	uint32_t                                        bool_true_id  = 0;
 	uint32_t                                        bool_false_id = 0;
 	struct BinaryCseSlot {
@@ -275,8 +277,17 @@ struct EmitterState {
 		uint32_t value  = 0;
 		uint32_t result = 0;
 	};
+	struct SelectCseSlot {
+		uint64_t epoch     = 0;
+		uint32_t type      = 0;
+		uint32_t cond      = 0;
+		uint32_t true_val  = 0;
+		uint32_t false_val = 0;
+		uint32_t result    = 0;
+	};
 	std::array<BinaryCseSlot, 64>                    binary_cse {};
 	std::array<UnaryCseSlot, 64>                     unary_cse {};
+	std::array<SelectCseSlot, 64>                    select_cse {};
 	std::array<uint32_t, 3>                          bool_vector_types {};
 	std::array<uint32_t, 3>                          u32_vector_types {};
 	std::array<uint32_t, 3>                          i32_vector_types {};
@@ -656,6 +667,8 @@ inline bool IsBinaryCsePureOp(spv::Op opcode) {
 		case spv::OpShiftRightArithmetic:
 		case spv::OpLogicalAnd:
 		case spv::OpLogicalOr:
+		case spv::OpLogicalEqual:
+		case spv::OpLogicalNotEqual:
 		case spv::OpIEqual:
 		case spv::OpINotEqual:
 		case spv::OpULessThan:
@@ -666,6 +679,18 @@ inline bool IsBinaryCsePureOp(spv::Op opcode) {
 		case spv::OpSLessThanEqual:
 		case spv::OpSGreaterThan:
 		case spv::OpSGreaterThanEqual:
+		case spv::OpFOrdEqual:
+		case spv::OpFOrdNotEqual:
+		case spv::OpFOrdLessThan:
+		case spv::OpFOrdLessThanEqual:
+		case spv::OpFOrdGreaterThan:
+		case spv::OpFOrdGreaterThanEqual:
+		case spv::OpFUnordEqual:
+		case spv::OpFUnordNotEqual:
+		case spv::OpFUnordLessThan:
+		case spv::OpFUnordLessThanEqual:
+		case spv::OpFUnordGreaterThan:
+		case spv::OpFUnordGreaterThanEqual:
 			return true;
 		default:
 			return false;
@@ -681,8 +706,14 @@ inline bool IsBinaryCseCommutative(spv::Op opcode) {
 		case spv::OpBitwiseXor:
 		case spv::OpLogicalAnd:
 		case spv::OpLogicalOr:
+		case spv::OpLogicalEqual:
+		case spv::OpLogicalNotEqual:
 		case spv::OpIEqual:
 		case spv::OpINotEqual:
+		case spv::OpFOrdEqual:
+		case spv::OpFOrdNotEqual:
+		case spv::OpFUnordEqual:
+		case spv::OpFUnordNotEqual:
 			return true;
 		default:
 			return false;
@@ -709,11 +740,22 @@ inline uint32_t Binary(EmitterState& state, spv::Op opcode, uint32_t type, uint3
 				if (lhs == rhs) return zero_id;
 			}
 			break;
+		case spv::OpIMul:
+			if (zero_id != 0u && (lhs == zero_id || rhs == zero_id)) return zero_id;
+			if (is_u32 && state.u32_one_id != 0u) {
+				if (lhs == state.u32_one_id) return rhs;
+				if (rhs == state.u32_one_id) return lhs;
+			}
+			break;
 		case spv::OpBitwiseOr:
 			if (lhs == rhs) return lhs;
 			if (zero_id != 0u) {
 				if (lhs == zero_id) return rhs;
 				if (rhs == zero_id) return lhs;
+			}
+			if (is_u32 && state.u32_all_ones_id != 0u &&
+			    (lhs == state.u32_all_ones_id || rhs == state.u32_all_ones_id)) {
+				return state.u32_all_ones_id;
 			}
 			break;
 		case spv::OpBitwiseXor:
@@ -726,6 +768,10 @@ inline uint32_t Binary(EmitterState& state, spv::Op opcode, uint32_t type, uint3
 		case spv::OpBitwiseAnd:
 			if (lhs == rhs) return lhs;
 			if (zero_id != 0u && (lhs == zero_id || rhs == zero_id)) return zero_id;
+			if (is_u32 && state.u32_all_ones_id != 0u) {
+				if (lhs == state.u32_all_ones_id) return rhs;
+				if (rhs == state.u32_all_ones_id) return lhs;
+			}
 			break;
 		case spv::OpShiftLeftLogical:
 		case spv::OpShiftRightLogical:
@@ -802,8 +848,39 @@ inline uint32_t Select(EmitterState& state, uint32_t type, uint32_t condition, u
 	if (true_value == false_value) return true_value;
 	if (state.bool_true_id != 0u && condition == state.bool_true_id) return true_value;
 	if (state.bool_false_id != 0u && condition == state.bool_false_id) return false_value;
+	if (state.bool_type != 0u && type == state.bool_type) {
+		if (state.bool_true_id != 0u && state.bool_false_id != 0u) {
+			if (true_value == state.bool_true_id && false_value == state.bool_false_id) return condition;
+			if (true_value == state.bool_false_id && false_value == state.bool_true_id) {
+				return Unary(state, spv::OpLogicalNot, type, condition);
+			}
+		}
+		if (state.bool_true_id != 0u && true_value == state.bool_true_id) {
+			return Binary(state, spv::OpLogicalOr, type, condition, false_value);
+		}
+		if (state.bool_false_id != 0u && false_value == state.bool_false_id) {
+			return Binary(state, spv::OpLogicalAnd, type, condition, true_value);
+		}
+	}
+	const bool can_cse = !state.builder.InPrologue();
+	size_t     slot    = 0;
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t h = (type * 0x9e3779b1u) ^ (condition * 0x85ebca6bu) ^
+		                   (true_value * 0xc2b2ae35u) ^ (false_value * 0x27d4eb2fu);
+		slot = (h ^ (h >> 16u)) & (state.select_cse.size() - 1u);
+		const auto& entry = state.select_cse[slot];
+		if (entry.epoch == epoch && entry.type == type && entry.cond == condition &&
+		    entry.true_val == true_value && entry.false_val == false_value) {
+			return entry.result;
+		}
+	}
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpSelect, type, result, condition, true_value, false_value);
+	if (can_cse) {
+		state.select_cse[slot] = {epoch, type, condition, true_value, false_value, result};
+	}
 	return result;
 }
 
@@ -1111,6 +1188,7 @@ uint32_t EmitClassMaskF16(ValueEmitContext& ctx, uint32_t bits, IR::Value mask);
 uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value,
                             bool any_non_nan = false);
 
+bool TryF32Range(IR::Value value, double& lo, double& hi, uint32_t depth = 0);
 bool IsKnownNonNanF32(IR::Value value, uint32_t depth = 0);
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value);

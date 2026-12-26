@@ -136,11 +136,18 @@ EMIT_BINARY(LogicalOr, OpLogicalOr, U1)
 EMIT_BINARY(LogicalAnd, OpLogicalAnd, U1)
 EMIT_NATIVE(LogicalXor, OpLogicalNotEqual, U1, uint32_t, uint32_t)
 EMIT_UNARY(LogicalNot, OpLogicalNot, U1)
+inline constexpr double kMinNormalF32 = static_cast<double>(std::bit_cast<float>(0x00800000u));
+
 inline bool MayBeF32Denorm(IR::Value value, uint32_t depth = 0u) {
 	value = value.Resolve();
 	if (value.IsImmediate()) {
 		const auto magnitude = std::bit_cast<uint32_t>(value.F32Value()) & 0x7fffffffu;
 		return magnitude != 0u && magnitude < 0x00800000u;
+	}
+	double lo = 0.0;
+	double hi = 0.0;
+	if (TryF32Range(value, lo, hi, depth) && (lo >= kMinNormalF32 || hi <= -kMinNormalF32)) {
+		return false;
 	}
 	if (depth >= 4u) return true;
 	const auto* inst = value.TryInstruction();
@@ -211,43 +218,43 @@ uint32_t EmitFloatCompareZero32(EmitterState& state, uint32_t value) {
 	constexpr uint32_t PosMinBits = 0x00800000u;
 	constexpr uint32_t NegMinBits = 0x80800000u;
 	if constexpr (opcode == spv::OpFOrdLessThan) {
-		return EmitNative<spv::OpFOrdLessThanEqual, IR::Type::U1>(state, value,
-		                                                          ConstantF32(state, NegMinBits));
+		return Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), value,
+		              ConstantF32(state, NegMinBits));
 	} else if constexpr (opcode == spv::OpFOrdLessThanEqual) {
-		return EmitNative<spv::OpFOrdLessThan, IR::Type::U1>(state, value,
-		                                                     ConstantF32(state, PosMinBits));
+		return Binary(state, spv::OpFOrdLessThan, TypeBool(state), value,
+		              ConstantF32(state, PosMinBits));
 	} else if constexpr (opcode == spv::OpFOrdGreaterThan) {
-		return EmitNative<spv::OpFOrdGreaterThanEqual, IR::Type::U1>(state, value,
-		                                                             ConstantF32(state, PosMinBits));
+		return Binary(state, spv::OpFOrdGreaterThanEqual, TypeBool(state), value,
+		              ConstantF32(state, PosMinBits));
 	} else if constexpr (opcode == spv::OpFOrdGreaterThanEqual) {
-		return EmitNative<spv::OpFOrdGreaterThan, IR::Type::U1>(state, value,
-		                                                        ConstantF32(state, NegMinBits));
+		return Binary(state, spv::OpFOrdGreaterThan, TypeBool(state), value,
+		              ConstantF32(state, NegMinBits));
 	} else if constexpr (opcode == spv::OpFUnordLessThan) {
-		return EmitNative<spv::OpFUnordLessThanEqual, IR::Type::U1>(state, value,
-		                                                            ConstantF32(state, NegMinBits));
+		return Binary(state, spv::OpFUnordLessThanEqual, TypeBool(state), value,
+		              ConstantF32(state, NegMinBits));
 	} else if constexpr (opcode == spv::OpFUnordLessThanEqual) {
-		return EmitNative<spv::OpFUnordLessThan, IR::Type::U1>(state, value,
-		                                                       ConstantF32(state, PosMinBits));
+		return Binary(state, spv::OpFUnordLessThan, TypeBool(state), value,
+		              ConstantF32(state, PosMinBits));
 	} else if constexpr (opcode == spv::OpFUnordGreaterThan) {
-		return EmitNative<spv::OpFUnordGreaterThanEqual, IR::Type::U1>(
-		    state, value, ConstantF32(state, PosMinBits));
+		return Binary(state, spv::OpFUnordGreaterThanEqual, TypeBool(state),
+		              value, ConstantF32(state, PosMinBits));
 	} else if constexpr (opcode == spv::OpFUnordGreaterThanEqual) {
-		return EmitNative<spv::OpFUnordGreaterThan, IR::Type::U1>(state, value,
-		                                                          ConstantF32(state, NegMinBits));
+		return Binary(state, spv::OpFUnordGreaterThan, TypeBool(state), value,
+		              ConstantF32(state, NegMinBits));
 	} else {
 		const auto magnitude = EmitGlsl<GLSLstd450FAbs, IR::Type::F32>(state, value);
 		if constexpr (opcode == spv::OpFOrdEqual) {
-			return EmitNative<spv::OpFOrdLessThan, IR::Type::U1>(state, magnitude,
-			                                                     ConstantF32(state, PosMinBits));
+			return Binary(state, spv::OpFOrdLessThan, TypeBool(state), magnitude,
+			              ConstantF32(state, PosMinBits));
 		} else if constexpr (opcode == spv::OpFUnordEqual) {
-			return EmitNative<spv::OpFUnordLessThan, IR::Type::U1>(state, magnitude,
-			                                                       ConstantF32(state, PosMinBits));
+			return Binary(state, spv::OpFUnordLessThan, TypeBool(state), magnitude,
+			              ConstantF32(state, PosMinBits));
 		} else if constexpr (opcode == spv::OpFOrdNotEqual) {
-			return EmitNative<spv::OpFOrdGreaterThanEqual, IR::Type::U1>(
-			    state, magnitude, ConstantF32(state, PosMinBits));
+			return Binary(state, spv::OpFOrdGreaterThanEqual, TypeBool(state),
+			              magnitude, ConstantF32(state, PosMinBits));
 		} else {
-			return EmitNative<spv::OpFUnordGreaterThanEqual, IR::Type::U1>(
-			    state, magnitude, ConstantF32(state, PosMinBits));
+			return Binary(state, spv::OpFUnordGreaterThanEqual, TypeBool(state),
+			              magnitude, ConstantF32(state, PosMinBits));
 		}
 	}
 }
@@ -270,12 +277,16 @@ uint32_t EmitFloatCompare32(ValueEmitContext& ctx, const IR::Inst& inst) {
 			                                                            ctx.Arg(inst, 1));
 		}
 	}
-	const auto nonzero_immediate = [&](size_t index) {
+	const auto nonzero_normal = [&](size_t index) {
 		const auto value = inst.Arg(index).Resolve();
-		return value.IsImmediate() &&
-		       (std::bit_cast<uint32_t>(value.F32Value()) & 0x7fffffffu) >= 0x00800000u;
+		if (value.IsImmediate()) {
+			return (std::bit_cast<uint32_t>(value.F32Value()) & 0x7fffffffu) >= 0x00800000u;
+		}
+		double lo = 0.0;
+		double hi = 0.0;
+		return TryF32Range(value, lo, hi) && (lo >= kMinNormalF32 || hi <= -kMinNormalF32);
 	};
-	const bool flush_values = flush && !nonzero_immediate(0) && !nonzero_immediate(1);
+	const bool flush_values = flush && !nonzero_normal(0) && !nonzero_normal(1);
 	const auto operand = [&](size_t index) {
 		const auto value = inst.Arg(index).Resolve();
 		if (flush && value.IsImmediate()) {
@@ -288,7 +299,7 @@ uint32_t EmitFloatCompare32(ValueEmitContext& ctx, const IR::Inst& inst) {
 		           ? EmitFlushF32DenormToSignedZero(ctx.state, id)
 		           : id;
 	};
-	return EmitNative<opcode, IR::Type::U1>(ctx.state, operand(0), operand(1));
+	return Binary(ctx.state, opcode, TypeBool(ctx.state), operand(0), operand(1));
 }
 inline constexpr auto EmitFPOrdEqual32 = EmitFloatCompare32<spv::OpFOrdEqual>;
 EMIT_NATIVE(FPOrdEqual64, OpFOrdEqual, U1, uint32_t, uint32_t)

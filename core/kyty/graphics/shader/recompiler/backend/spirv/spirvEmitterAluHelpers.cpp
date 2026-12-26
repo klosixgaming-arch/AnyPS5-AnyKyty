@@ -1,7 +1,10 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
+#include <limits>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
@@ -159,6 +162,214 @@ static bool TryNonNanF32Bits(IR::Value value, uint32_t& bits) {
 	return false;
 }
 
+bool TryF32Range(IR::Value value, double& lo, double& hi, uint32_t depth) {
+	if (depth >= 6u) return false;
+	uint32_t bits = 0;
+	if (TryNonNanF32Bits(value, bits)) {
+		const float f = std::bit_cast<float>(bits);
+		if (std::isfinite(f)) {
+			lo = hi = static_cast<double>(f);
+			return true;
+		}
+		return false;
+	}
+	const auto* inst = value.Resolve().TryInstruction();
+	if (inst == nullptr) return false;
+	const auto widen_f32 = [](double a, double b, double& out_lo, double& out_hi) {
+		if (!std::isfinite(a) || !std::isfinite(b) || std::abs(a) > 1e38 || std::abs(b) > 1e38) {
+			return false;
+		}
+		out_lo = static_cast<double>(std::nextafter(static_cast<float>(a), -std::numeric_limits<float>::infinity()));
+		out_hi = static_cast<double>(std::nextafter(static_cast<float>(b), std::numeric_limits<float>::infinity()));
+		return std::isfinite(out_lo) && std::isfinite(out_hi);
+	};
+	double l0 = 0.0;
+	double h0 = 0.0;
+	double l1 = 0.0;
+	double h1 = 0.0;
+	double l2 = 0.0;
+	double h2 = 0.0;
+	switch (inst->GetOpcode()) {
+		case IR::ValueOpcode::FPSaturate32:
+			lo = 0.0;
+			hi = 1.0;
+			return true;
+		case IR::ValueOpcode::ConvertF32U32:
+			lo = 0.0;
+			hi = 4294967296.0;
+			return true;
+		case IR::ValueOpcode::ConvertF32S32:
+			lo = -2147483648.0;
+			hi = 2147483648.0;
+			return true;
+		case IR::ValueOpcode::FPAbs32:
+			if (!TryF32Range(inst->Arg(0), l0, h0, depth + 1u)) return false;
+			lo = (l0 >= 0.0) ? l0 : (h0 <= 0.0 ? -h0 : 0.0);
+			hi = std::max(std::abs(l0), std::abs(h0));
+			return true;
+		case IR::ValueOpcode::FPNeg32:
+			if (!TryF32Range(inst->Arg(0), l0, h0, depth + 1u)) return false;
+			lo = -h0;
+			hi = -l0;
+			return true;
+		case IR::ValueOpcode::FPFloor32:
+			if (!TryF32Range(inst->Arg(0), l0, h0, depth + 1u)) return false;
+			lo = std::floor(l0);
+			hi = std::floor(h0);
+			return true;
+		case IR::ValueOpcode::FPCeil32:
+			if (!TryF32Range(inst->Arg(0), l0, h0, depth + 1u)) return false;
+			lo = std::ceil(l0);
+			hi = std::ceil(h0);
+			return true;
+		case IR::ValueOpcode::FPTrunc32:
+			if (!TryF32Range(inst->Arg(0), l0, h0, depth + 1u)) return false;
+			lo = std::trunc(l0);
+			hi = std::trunc(h0);
+			return true;
+		case IR::ValueOpcode::FPRoundEven32:
+			if (!TryF32Range(inst->Arg(0), l0, h0, depth + 1u)) return false;
+			lo = std::floor(l0);
+			hi = std::ceil(h0);
+			return true;
+		case IR::ValueOpcode::FPMin32: {
+			const bool ok0 = TryF32Range(inst->Arg(0), l0, h0, depth + 1u);
+			const bool ok1 = TryF32Range(inst->Arg(1), l1, h1, depth + 1u);
+			if (ok0 && ok1) {
+				lo = std::min(l0, l1);
+				hi = std::min(h0, h1);
+				return true;
+			}
+			if (ok0) {
+				lo = -std::numeric_limits<double>::infinity();
+				hi = h0;
+				return true;
+			}
+			if (ok1) {
+				lo = -std::numeric_limits<double>::infinity();
+				hi = h1;
+				return true;
+			}
+			return false;
+		}
+		case IR::ValueOpcode::FPMax32: {
+			const bool ok0 = TryF32Range(inst->Arg(0), l0, h0, depth + 1u);
+			const bool ok1 = TryF32Range(inst->Arg(1), l1, h1, depth + 1u);
+			if (ok0 && ok1) {
+				lo = std::max(l0, l1);
+				hi = std::max(h0, h1);
+				return true;
+			}
+			if (ok0) {
+				lo = l0;
+				hi = std::numeric_limits<double>::infinity();
+				return true;
+			}
+			if (ok1) {
+				lo = l1;
+				hi = std::numeric_limits<double>::infinity();
+				return true;
+			}
+			return false;
+		}
+		case IR::ValueOpcode::FPMinTri32: {
+			const bool ok0 = TryF32Range(inst->Arg(0), l0, h0, depth + 1u);
+			const bool ok1 = TryF32Range(inst->Arg(1), l1, h1, depth + 1u);
+			const bool ok2 = TryF32Range(inst->Arg(2), l2, h2, depth + 1u);
+			if (!ok0 && !ok1 && !ok2) return false;
+			double out_hi = std::numeric_limits<double>::infinity();
+			if (ok0) out_hi = std::min(out_hi, h0);
+			if (ok1) out_hi = std::min(out_hi, h1);
+			if (ok2) out_hi = std::min(out_hi, h2);
+			lo = (ok0 && ok1 && ok2) ? std::min({l0, l1, l2}) : -std::numeric_limits<double>::infinity();
+			hi = out_hi;
+			return true;
+		}
+		case IR::ValueOpcode::FPMaxTri32: {
+			const bool ok0 = TryF32Range(inst->Arg(0), l0, h0, depth + 1u);
+			const bool ok1 = TryF32Range(inst->Arg(1), l1, h1, depth + 1u);
+			const bool ok2 = TryF32Range(inst->Arg(2), l2, h2, depth + 1u);
+			if (!ok0 && !ok1 && !ok2) return false;
+			double out_lo = -std::numeric_limits<double>::infinity();
+			if (ok0) out_lo = std::max(out_lo, l0);
+			if (ok1) out_lo = std::max(out_lo, l1);
+			if (ok2) out_lo = std::max(out_lo, l2);
+			lo = out_lo;
+			hi = (ok0 && ok1 && ok2) ? std::max({h0, h1, h2}) : std::numeric_limits<double>::infinity();
+			return true;
+		}
+		case IR::ValueOpcode::FPMedTri32: {
+			const std::array<bool, 3>   ok {TryF32Range(inst->Arg(0), l0, h0, depth + 1u),
+			                                TryF32Range(inst->Arg(1), l1, h1, depth + 1u),
+			                                TryF32Range(inst->Arg(2), l2, h2, depth + 1u)};
+			const std::array<double, 3> ls {l0, l1, l2};
+			const std::array<double, 3> hs {h0, h1, h2};
+			uint32_t finite_count = 0;
+			double   out_lo       = std::numeric_limits<double>::infinity();
+			double   out_hi       = -std::numeric_limits<double>::infinity();
+			for (uint32_t i = 0; i < 3u; ++i) {
+				if (ok[i] && std::isfinite(ls[i]) && std::isfinite(hs[i])) {
+					out_lo = std::min(out_lo, ls[i]);
+					out_hi = std::max(out_hi, hs[i]);
+					++finite_count;
+				}
+			}
+			if (finite_count < 2u) return false;
+			lo = out_lo;
+			hi = out_hi;
+			return true;
+		}
+		case IR::ValueOpcode::FPAdd32:
+			if (!TryF32Range(inst->Arg(0), l0, h0, depth + 1u) ||
+			    !TryF32Range(inst->Arg(1), l1, h1, depth + 1u) ||
+			    !std::isfinite(l0) || !std::isfinite(h0) || !std::isfinite(l1) || !std::isfinite(h1)) {
+				return false;
+			}
+			return widen_f32(l0 + l1, h0 + h1, lo, hi);
+		case IR::ValueOpcode::FPMul32: {
+			if (!TryF32Range(inst->Arg(0), l0, h0, depth + 1u) ||
+			    !TryF32Range(inst->Arg(1), l1, h1, depth + 1u) ||
+			    !std::isfinite(l0) || !std::isfinite(h0) || !std::isfinite(l1) || !std::isfinite(h1)) {
+				return false;
+			}
+			const double p0 = l0 * l1;
+			const double p1 = l0 * h1;
+			const double p2 = h0 * l1;
+			const double p3 = h0 * h1;
+			return widen_f32(std::min({p0, p1, p2, p3}), std::max({p0, p1, p2, p3}), lo, hi);
+		}
+		case IR::ValueOpcode::FPFma32: {
+			if (!TryF32Range(inst->Arg(0), l0, h0, depth + 1u) ||
+			    !TryF32Range(inst->Arg(1), l1, h1, depth + 1u) ||
+			    !TryF32Range(inst->Arg(2), l2, h2, depth + 1u) ||
+			    !std::isfinite(l0) || !std::isfinite(h0) || !std::isfinite(l1) || !std::isfinite(h1) ||
+			    !std::isfinite(l2) || !std::isfinite(h2)) {
+				return false;
+			}
+			const double p0 = l0 * l1;
+			const double p1 = l0 * h1;
+			const double p2 = h0 * l1;
+			const double p3 = h0 * h1;
+			return widen_f32(std::min({p0, p1, p2, p3}) + l2, std::max({p0, p1, p2, p3}) + h2, lo, hi);
+		}
+		case IR::ValueOpcode::SelectF32:
+			if (!TryF32Range(inst->Arg(1), l1, h1, depth + 1u) ||
+			    !TryF32Range(inst->Arg(2), l2, h2, depth + 1u)) {
+				return false;
+			}
+			lo = std::min(l1, l2);
+			hi = std::max(h1, h2);
+			return true;
+		case IR::ValueOpcode::BitCastF32U32: {
+			const auto* inner = inst->Arg(0).Resolve().TryInstruction();
+			return inner != nullptr && inner->GetOpcode() == IR::ValueOpcode::BitCastU32F32 &&
+			       TryF32Range(inner->Arg(0), lo, hi, depth + 1u);
+		}
+		default:
+			return false;
+	}
+}
+
 bool IsKnownNonNanF32(IR::Value value, uint32_t depth) {
 	uint32_t bits = 0;
 	if (TryNonNanF32Bits(value, bits)) return true;
@@ -171,7 +382,18 @@ bool IsKnownNonNanF32(IR::Value value, uint32_t depth) {
 			return true;
 		case IR::ValueOpcode::FPAbs32:
 		case IR::ValueOpcode::FPNeg32:
+		case IR::ValueOpcode::FPFloor32:
+		case IR::ValueOpcode::FPCeil32:
+		case IR::ValueOpcode::FPTrunc32:
+		case IR::ValueOpcode::FPRoundEven32:
 			return IsKnownNonNanF32(inst->Arg(0), depth + 1u);
+		case IR::ValueOpcode::FPAdd32:
+		case IR::ValueOpcode::FPMul32:
+		case IR::ValueOpcode::FPFma32: {
+			double lo = 0.0;
+			double hi = 0.0;
+			return TryF32Range(value, lo, hi, depth + 1u);
+		}
 		case IR::ValueOpcode::FPMin32:
 		case IR::ValueOpcode::FPMax32:
 			return IsKnownNonNanF32(inst->Arg(0), depth + 1u) ||
