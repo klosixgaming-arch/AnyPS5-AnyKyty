@@ -1448,17 +1448,20 @@ static void MaybeSubmitWhenIdle(CommandScheduler& scheduler, uint64_t recorded_o
 	}
 	state.work_ops += static_cast<uint32_t>(
 	    std::min<uint64_t>(recorded_ops, UINT32_MAX - state.work_ops));
+	const uint32_t min_ops = scheduler.Current().IsRendering() ? MinWorkOpsInPass : MinWorkOps;
+	if (submitted + 1 != tick) {
+		return;
+	}
+	if (state.first_work_ns != 0 && state.work_ops < min_ops && (state.work_ops & 31u) != 0u) {
+		return;
+	}
 	const auto now = Common::SteadyNs();
 	if (state.first_work_ns == 0) {
 		state.first_work_ns = now;
 	}
-	if (submitted + 1 != tick) {
-		return;
-	}
 	if (state.last_flush_ns != 0 && now - state.last_flush_ns < MinFlushGapNs) {
 		return;
 	}
-	const uint32_t min_ops = scheduler.Current().IsRendering() ? MinWorkOpsInPass : MinWorkOps;
 	if (state.work_ops < min_ops && now - state.first_work_ns < MaxHoldNs) {
 		return;
 	}
@@ -1508,7 +1511,13 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		m_renderer.GetBufferCache().CommitWriteTicks();
 		return;
 	}
-	m_renderer.GetBufferCache().PaceGuestMirror();
+	const bool is_draw = operation.kind == GpuOperationKind::DrawIndex ||
+	                     operation.kind == GpuOperationKind::DrawAuto ||
+	                     operation.kind == GpuOperationKind::DrawIndirect;
+	static thread_local uint32_t draw_pace = 0;
+	if (!is_draw || (++draw_pace & 63u) == 0u) {
+		m_renderer.GetBufferCache().PaceGuestMirror();
+	}
 	StallSnapshot::NoteOperation(GetScheduler().CurrentTick(), OperationName(operation.kind),
 	                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
 	if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
@@ -1521,16 +1530,12 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	executor.BeginGuestOperation(static_cast<uint32_t>(m_interrupt_event_id),
 	                             operation.kind == GpuOperationKind::DispatchDirect ||
 	                                 operation.kind == GpuOperationKind::DispatchIndirect,
-	                             operation.kind == GpuOperationKind::DrawIndex ||
-	                                 operation.kind == GpuOperationKind::DrawAuto ||
-	                                 operation.kind == GpuOperationKind::DrawIndirect,
+	                             is_draw,
 	                             operation.guest_sync);
 	if (operation.after_wait) {
 		executor.InvalidateRenderTargetMemo();
 	}
-	if (operation.kind != GpuOperationKind::DrawIndex &&
-	    operation.kind != GpuOperationKind::DrawAuto &&
-	    operation.kind != GpuOperationKind::DrawIndirect) {
+	if (!is_draw) {
 		executor.InvalidateRenderTargetMemo();
 		m_renderer.AdvancePassSyncEpoch();
 		if (auto* copies = GetScheduler().HostCopies();

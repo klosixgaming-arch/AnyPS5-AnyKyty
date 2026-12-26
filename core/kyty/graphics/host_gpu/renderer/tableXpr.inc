@@ -298,6 +298,8 @@ struct RenderExecutor::TablePair {
 	std::array<std::vector<std::vector<uint32_t>>, 2>               heap_fixed_kinds;
 	std::array<std::vector<std::vector<uint32_t>>, 2>               heap_samplers;
 	bool                                                            uses_image_heap = false;
+	bool                                                            uses_dma = false;
+	std::array<bool, 2>                                             has_written_buffers {};
 };
 
 struct RenderExecutor::TableXpr {
@@ -476,9 +478,11 @@ struct RenderExecutor::TableXpr {
 		uint64_t mod_epoch = 0;
 		uint64_t last_changed_global = 0;
 		uint64_t checked_seq = 0;
+		uint64_t checked_global = 0;
 	};
 	std::array<RegionClean, 256> region_clean {};
 	uint64_t                     region_clean_seq = 1;
+	uint64_t                     region_clean_registration = UINT64_MAX;
 	uint64_t                     ring_epoch = 1;
 	uint64_t                     ring_window = UINT64_MAX;
 	uint64_t                     ring_gpu_gen = UINT64_MAX;
@@ -528,6 +532,7 @@ void RenderExecutor::TableReset(TablePair& pair) {
 	table.spec_valid = {};
 	table.spec_tables = {};
 	table.spec_plans = {};
+	++table.region_clean_seq;
 	++table.epoch;
 	pair = {.vs = pair.vs, .ps = pair.ps, .start_instance = pair.start_instance, .generation = pair.generation,
 	        .roles = std::move(pair.roles), .portable = pair.portable};
@@ -1766,10 +1771,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	};
 	const vk::DeviceAddress null_device = upload.BufferDeviceAddress();
 	const auto word_of = [](const std::array<uint32_t, 4>& words4) -> std::pair<uint32_t, uint32_t> {
-		ShaderBufferResource descriptor;
-		std::copy_n(words4.begin(), 4, descriptor.fields);
-		if (descriptor.Type() != 0) return {0, 0};
-		return {words4[3], descriptor.Stride()};
+		if ((words4[3] >> 30u) != 0u) return {0u, 0u};
+		return {words4[3], (words4[1] >> 16u) & 0x3fffu};
 	};
 	const auto requested_of = [](const std::array<uint32_t, 4>& words4) -> uint64_t {
 		ShaderBufferResource descriptor;
@@ -1816,7 +1819,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	const uint64_t pass_epoch      = m_context.PassSyncEpoch();
 	const uint64_t mapping_epoch   = m_context.MappingEpoch();
 	if (pass_sync_track) table.pending_pass_synced.clear();
-	++table.region_clean_seq;
+	if (table.region_clean_registration != registration) {
+		table.region_clean_registration = registration;
+		++table.region_clean_seq;
+	}
 	const auto sync_ring_epoch = [&]() {
 		const auto cur_window  = DrawWindow();
 		const auto cur_gpu_gen = buffer_cache.GpuWriteGeneration();
@@ -1841,16 +1847,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		auto& rc = table.region_clean[region & 255u];
 		if (rc.region != region) {
 			const auto mod = buffer_cache.CpuModificationEpoch(address, 1u);
-			rc = {region, mod, cur_global_cpu, table.region_clean_seq};
+			rc = {region, mod, cur_global_cpu, table.region_clean_seq, cur_global_cpu};
 			return false;
 		}
-		if (rc.checked_seq != table.region_clean_seq) {
+		if (rc.checked_seq != table.region_clean_seq || rc.checked_global != cur_global_cpu || rc.mod_epoch == 0u) {
 			const auto mod = buffer_cache.CpuModificationEpoch(address, 1u);
 			if (mod != rc.mod_epoch || mod == 0u) {
 				rc.mod_epoch = mod;
 				rc.last_changed_global = cur_global_cpu;
 			}
 			rc.checked_seq = table.region_clean_seq;
+			rc.checked_global = cur_global_cpu;
 		}
 		return rc.mod_epoch != 0u && rc.last_changed_global < held_global;
 	};
@@ -1907,14 +1914,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			table.spec_portable[st] = pair.portable[st];
 			table.spec_valid[st] = 0u;
 		}
-		bool        has_written = false;
-		for (size_t i = 0; i < plan.buffers.size(); ++i) {
-			const auto& resource = program.info.buffers[i];
-			if (resource.live && (resource.written || resource.atomic)) {
-				has_written = true;
-				break;
-			}
-		}
+		const bool has_written = pair.has_written_buffers[st];
 		const size_t passes = has_written ? 2 * plan.buffers.size() : plan.buffers.size();
 		for (size_t n = 0; n < passes; ++n) {
 			const auto  i         = has_written ? (n < plan.buffers.size() ? n : n - plan.buffers.size()) : n;
@@ -1972,6 +1972,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					const auto [owner, offset] = buffer_cache.ObtainRange(address, size, true, formatted);
 					registration = buffer_cache.RegistrationEpoch();
 					region_epochs.fill({UINT64_MAX, 0});
+					table.region_clean_registration = registration;
 					++table.region_clean_seq;
 					sync_ring_epoch();
 					cur_gpu_gen = table.ring_gpu_gen;
@@ -2153,6 +2154,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						const auto [owner, offset] = buffer_cache.ObtainRange(address, size, false, formatted);
 						registration = buffer_cache.RegistrationEpoch();
 						region_epochs.fill({UINT64_MAX, 0});
+						table.region_clean_registration = registration;
 						++table.region_clean_seq;
 						sync_ring_epoch();
 						cur_gpu_gen = table.ring_gpu_gen;
@@ -2677,8 +2679,12 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		}
 		return cpu_epoch(address, size);
 	};
-	const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
-	++table.region_clean_seq;
+	const uint64_t cur_global_cpu    = RegionManager::GlobalCpuModificationEpoch();
+	const auto     draw_registration = buffer_cache.RegistrationEpoch();
+	if (table.region_clean_registration != draw_registration) {
+		table.region_clean_registration = draw_registration;
+		++table.region_clean_seq;
+	}
 	const auto region_still_clean = [&](uint64_t address, uint64_t size, uint64_t held_global) -> bool {
 		if (held_global == 0u) return false;
 		const uint64_t region = address / TRACKER_REGION_SIZE;
@@ -2686,16 +2692,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		auto& rc = table.region_clean[region & 255u];
 		if (rc.region != region) {
 			const auto mod = buffer_cache.CpuModificationEpoch(address, 1u);
-			rc = {region, mod, cur_global_cpu, table.region_clean_seq};
+			rc = {region, mod, cur_global_cpu, table.region_clean_seq, cur_global_cpu};
 			return false;
 		}
-		if (rc.checked_seq != table.region_clean_seq) {
+		if (rc.checked_seq != table.region_clean_seq || rc.checked_global != cur_global_cpu || rc.mod_epoch == 0u) {
 			const auto mod = buffer_cache.CpuModificationEpoch(address, 1u);
 			if (mod != rc.mod_epoch || mod == 0u) {
 				rc.mod_epoch = mod;
 				rc.last_changed_global = cur_global_cpu;
 			}
 			rc.checked_seq = table.region_clean_seq;
+			rc.checked_global = cur_global_cpu;
 		}
 		return rc.mod_epoch != 0u && rc.last_changed_global < held_global;
 	};
@@ -2736,6 +2743,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		const auto registration_before = buffer_cache.RegistrationEpoch();
 		const auto result = buffer_cache.ObtainRange(address, size, false);
 		region_epochs.fill({UINT64_MAX, 0});
+		table.region_clean_registration = buffer_cache.RegistrationEpoch();
 		++table.region_clean_seq;
 		if (buffer_cache.InMirror(result.first)) {
 			if (spec == nullptr && Role() == 0 && size > uint64_t {64} * 1024u) {
@@ -2768,7 +2776,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (spec_state == nullptr) {
 		upload_batch.emplace(buffer_cache);
 	}
-	TablePrepareBda(active, user_data);
+	if (active.uses_dma) TablePrepareBda(active, user_data);
 	auto&          scheduler       = m_context.GetCommandScheduler();
 	auto&          dynamic         = scheduler.GetDynamicState();
 	const uint64_t start_tick      = scheduler.CurrentTick();
@@ -3121,6 +3129,8 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 	using Kind  = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto& table = *m_table_xpr;
 	pair.uses_image_heap = false;
+	pair.uses_dma = false;
+	pair.has_written_buffers = {};
 	std::array<TableFlatStage, 2> flat_forms;
 	for (uint32_t st = 0; st < 2; ++st) {
 		pair.heap_profiles[st].clear();
@@ -3129,6 +3139,14 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 		if (pair.programs[st] == nullptr) continue;
 		const auto&           program = *pair.programs[st];
 		const auto&           plan    = program.table_plan;
+		if (program.info.uses_dma) pair.uses_dma = true;
+		for (size_t i = 0; i < plan.buffers.size(); ++i) {
+			const auto& resource = program.info.buffers[i];
+			if (resource.live && (resource.written || resource.atomic)) {
+				pair.has_written_buffers[st] = true;
+				break;
+			}
+		}
 		if (!plan.heap_images.empty()) {
 			pair.uses_image_heap = true;
 			pair.heap_profiles[st].reserve(plan.heap_images.size());
@@ -3713,6 +3731,7 @@ uint64_t TableNoteTime(TableTimeKind kind, uint64_t started) noexcept {
 using TableCounts = std::vector<std::pair<std::string_view, uint64_t>>;
 
 TableCounts TableTake(TableCount::Kind kind) {
+	TableCount::FlushLocal(kind);
 	TableCounts counts;
 	for (auto& slot: TableCount::g_slots[kind]) {
 		const char* what = slot.what.load(std::memory_order_acquire);

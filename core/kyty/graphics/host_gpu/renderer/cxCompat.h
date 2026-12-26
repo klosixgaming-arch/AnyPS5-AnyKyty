@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 extern "C++" {
 inline volatile std::atomic_uint32_t kyty_local_table_xpr_mode {2};
@@ -22,10 +23,11 @@ struct Slot {
 	std::atomic<const char*> what {nullptr};
 	std::atomic<uint64_t>    count {0};
 };
-inline constexpr size_t                            Slots = 256;
+inline constexpr size_t                            Slots          = 256;
+inline constexpr size_t                            LocalSlots     = 32;
+inline constexpr uint64_t                          LocalFlushAt   = 64;
 inline std::array<std::array<Slot, Slots>, Kinds> g_slots {};
-inline void Add(const char* what, Kind kind = Event, uint64_t n = 1) noexcept {
-	if (what == nullptr || n == 0) return;
+inline Slot* ResolveSlot(const char* what, Kind kind) noexcept {
 	auto&  slots = g_slots[kind];
 	size_t at    = (reinterpret_cast<uintptr_t>(what) * 0x9e3779b97f4a7c15ull) >> 56u;
 	for (size_t probe = 0; probe < Slots; ++probe, at = (at + 1) & (Slots - 1)) {
@@ -33,9 +35,58 @@ inline void Add(const char* what, Kind kind = Event, uint64_t n = 1) noexcept {
 		const char* held = slot.what.load(std::memory_order_acquire);
 		if (held == nullptr && slot.what.compare_exchange_strong(held, what, std::memory_order_acq_rel)) held = what;
 		if (held == what) {
-			slot.count.fetch_add(n, std::memory_order_relaxed);
-			return;
+			return &slot;
 		}
+	}
+	return nullptr;
+}
+struct LocalSlot {
+	const char* what    = nullptr;
+	Slot*       target  = nullptr;
+	uint64_t    pending = 0;
+};
+struct LocalCache {
+	std::array<std::array<LocalSlot, LocalSlots>, Kinds> slots {};
+	~LocalCache() {
+		for (uint32_t k = 0; k < Kinds; ++k) Flush(static_cast<Kind>(k));
+	}
+	void Flush(Kind kind) noexcept {
+		for (auto& local: slots[kind]) {
+			if (local.target != nullptr && local.pending != 0u) {
+				local.target->count.fetch_add(std::exchange(local.pending, 0u), std::memory_order_relaxed);
+			}
+		}
+	}
+};
+inline LocalCache& ThreadCache() noexcept {
+	static thread_local LocalCache cache {};
+	return cache;
+}
+inline void FlushLocal(Kind kind) noexcept {
+	ThreadCache().Flush(kind);
+}
+inline void Add(const char* what, Kind kind = Event, uint64_t n = 1) noexcept {
+	if (what == nullptr || n == 0) return;
+	const size_t local_at = (reinterpret_cast<uintptr_t>(what) * 0x9e3779b97f4a7c15ull) >> 59u;
+	auto&        local    = ThreadCache().slots[kind][local_at];
+	if (local.what == what && local.target != nullptr) {
+		local.pending += n;
+		if (local.pending >= LocalFlushAt) {
+			local.target->count.fetch_add(std::exchange(local.pending, 0u), std::memory_order_relaxed);
+		}
+		return;
+	}
+	if (local.target != nullptr && local.pending != 0u) {
+		local.target->count.fetch_add(std::exchange(local.pending, 0u), std::memory_order_relaxed);
+	}
+	Slot* target = ResolveSlot(what, kind);
+	if (target == nullptr) {
+		local = {};
+		return;
+	}
+	local = {what, target, n};
+	if (local.pending >= LocalFlushAt) {
+		local.target->count.fetch_add(std::exchange(local.pending, 0u), std::memory_order_relaxed);
 	}
 }
 inline uint64_t TableNow() noexcept {
