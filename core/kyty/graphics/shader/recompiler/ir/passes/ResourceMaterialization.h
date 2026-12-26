@@ -251,7 +251,8 @@ bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& sn
                          ResourceSpecialization&                             widened);
 #endif
 bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& snapshot,
-                               ResourceSpecialization& specialization);
+                               ResourceSpecialization& specialization,
+                               const ResourceSpecialization* expected_heap = nullptr);
 bool MaterializeDirectResources(const ResourcePlan& program, const SrtRuntime& runtime,
                                 ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 

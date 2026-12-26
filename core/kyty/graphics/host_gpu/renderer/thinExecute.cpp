@@ -331,20 +331,20 @@ RefusalMask Classify(const ProgramFacts& facts) {
 	return refusals;
 }
 
-static bool CanServeBoundOperation(const ProgramFacts& facts, uint64_t allowed_kinds) {
+static bool CanServeBoundOperation(const ProgramFacts& facts, uint64_t allowed_kinds, bool allow_image_heap) {
 	return facts.pipeline_ready && !facts.indexed_buffer_reads &&
 	       (facts.descriptor_mask & ~allowed_kinds) == 0 && !facts.gpu_flat_loads && !facts.image_tables &&
-	       !facts.image_heap && !facts.lds_storage && !facts.gds && !facts.ray_tracing &&
+	       (allow_image_heap || !facts.image_heap) && !facts.lds_storage && !facts.gds && !facts.ray_tracing &&
 	       !facts.write_targets && !facts.uniform_fill && !facts.consumed_on_cpu && !facts.ordered_append &&
 	       !facts.checked;
 }
 
 bool CanServeBoundDispatch(const ProgramFacts& facts) {
-	return CanServeBoundOperation(facts, BoundDispatchKinds());
+	return CanServeBoundOperation(facts, BoundDispatchKinds(), true);
 }
 
 bool CanServeBoundDraw(const ProgramFacts& facts) {
-	return CanServeBoundOperation(facts, BoundDrawKinds());
+	return CanServeBoundOperation(facts, BoundDrawKinds(), true);
 }
 
 bool MakePushPlan(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t user_sgpr_count, PushPlan& plan) {

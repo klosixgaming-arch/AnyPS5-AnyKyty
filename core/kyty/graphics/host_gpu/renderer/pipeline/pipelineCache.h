@@ -807,7 +807,8 @@ public:
 	ProgramPlanOf(const ShaderModule& module) const;
 	bool SpecializeDirectResources(const ShaderRecompiler::IR::ResourcePlan&     plan,
 	                               ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
-	                               ShaderRecompiler::IR::ResourceSpecialization& specialization);
+	                               ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	                               const ShaderRecompiler::IR::ResourceSpecialization* expected_heap = nullptr);
 	bool SpecializeTableResources(const ShaderRecompiler::IR::ResourcePlan& plan, const ShaderParams& params,
 	                              const ShaderStageRuntime& stage,
 	                              ShaderRecompiler::IR::ResourceSpecialization& specialization);

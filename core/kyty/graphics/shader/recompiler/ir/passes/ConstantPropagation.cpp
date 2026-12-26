@@ -1053,18 +1053,23 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			const auto insert = Arg(inst, 1);
 			const auto offset = Arg(inst, 2);
 			const auto count  = Arg(inst, 3);
-			if (IsImmediate(base, Type::U32) && IsImmediate(insert, Type::U32) &&
-			    IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32) &&
+			if (IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32) &&
 			    offset.U32() <= 32u && count.U32() <= 32u - offset.U32()) {
 				if (count.U32() == 0u) {
 					Replace(inst, base);
 					return;
 				}
-				const auto mask = count.U32() == 32u
-				                      ? UINT32_MAX
-				                      : ((uint32_t {1} << count.U32()) - 1u) << offset.U32();
-				Replace(inst,
-				        Value((base.U32() & ~mask) | ((insert.U32() << offset.U32()) & mask)));
+				if (offset.U32() == 0u && count.U32() == 32u) {
+					Replace(inst, insert);
+					return;
+				}
+				if (IsImmediate(base, Type::U32) && IsImmediate(insert, Type::U32)) {
+					const auto mask = count.U32() == 32u
+					                      ? UINT32_MAX
+					                      : ((uint32_t {1} << count.U32()) - 1u) << offset.U32();
+					Replace(inst, Value((base.U32() & ~mask) |
+					                    ((insert.U32() << offset.U32()) & mask)));
+				}
 			}
 			return;
 		}
@@ -1073,7 +1078,40 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			const auto value  = Arg(inst, 0);
 			const auto offset = Arg(inst, 1);
 			const auto count  = Arg(inst, 2);
+			if (IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32) &&
+			    offset.U32() <= 32u && count.U32() <= 32u - offset.U32()) {
+				if (count.U32() == 0u) {
+					Replace(inst, Value(0u));
+					return;
+				}
+				if (offset.U32() == 0u && count.U32() == 32u) {
+					Replace(inst, value);
+					return;
+				}
+			}
 			auto* source = value.TryInstruction();
+			if (source != nullptr && source->GetOpcode() == ValueOpcode::BitFieldInsert &&
+			    IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32) &&
+			    offset.U32() <= 32u && count.U32() <= 32u - offset.U32()) {
+				const auto ins_off = Arg(*source, 2);
+				const auto ins_cnt = Arg(*source, 3);
+				if (IsImmediate(ins_off, Type::U32) && IsImmediate(ins_cnt, Type::U32) &&
+				    ins_off.U32() <= 32u && ins_cnt.U32() <= 32u - ins_off.U32()) {
+					const uint32_t off     = offset.U32();
+					const uint32_t cnt     = count.U32();
+					const uint32_t i_off   = ins_off.U32();
+					const uint32_t i_cnt   = ins_cnt.U32();
+					if (off >= i_off && off + cnt <= i_off + i_cnt) {
+						set_arg(0, Arg(*source, 1));
+						set_arg(1, Value(off - i_off));
+						return;
+					}
+					if (off + cnt <= i_off || off >= i_off + i_cnt) {
+						set_arg(0, Arg(*source, 0));
+						return;
+					}
+				}
+			}
 			if (source != nullptr && source->GetOpcode() == ValueOpcode::ShiftLeftLogical32 &&
 			    IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32)) {
 				const auto shift = Arg(*source, 1);
@@ -1230,8 +1268,24 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			return;
 		}
 		case ValueOpcode::IMul32:
-			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a * b; })) {
-				ReplaceBinaryIdentity(inst, Type::U32, 1u);
+			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a * b; }) &&
+			    !ReplaceBinaryIdentity(inst, Type::U32, 1u)) {
+				for (uint32_t arm = 0; arm < 2u; ++arm) {
+					const auto factor = Arg(inst, arm);
+					if (!IsImmediate(factor, Type::U32)) continue;
+					const uint32_t k = factor.U32();
+					if (k == 0u) {
+						Replace(inst, Value(0u));
+						return;
+					}
+					if (std::has_single_bit(k)) {
+						const uint32_t shift = static_cast<uint32_t>(std::countr_zero(k));
+						Replace(inst, Value(&*worklist.Prepend(
+						                  block, instruction, ValueOpcode::ShiftLeftLogical32,
+						                  {Arg(inst, arm ^ 1u), Value(shift)})));
+						return;
+					}
+				}
 			}
 			return;
 		case ValueOpcode::WqmU64: {
@@ -1254,7 +1308,46 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			if (IsImmediate(rhs, Type::U32) && rhs.U32() == 1u) {
 				Replace(inst, Arg(inst, 0));
 			} else if (IsImmediate(rhs, Type::U32) && rhs.U32() != 0u) {
-				FoldBinary(inst, [](uint32_t a, uint32_t b) { return a / b; });
+				if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a / b; }) &&
+				    std::has_single_bit(rhs.U32())) {
+					const uint32_t shift = static_cast<uint32_t>(std::countr_zero(rhs.U32()));
+					Replace(inst, Value(&*worklist.Prepend(
+					                  block, instruction, ValueOpcode::ShiftRightLogical32,
+					                  {Arg(inst, 0), Value(shift)})));
+				}
+			}
+			return;
+		}
+		case ValueOpcode::FPAbs32: {
+			const auto value = Arg(inst, 0);
+			if (IsImmediate(value, Type::F32)) {
+				const uint32_t bits = std::bit_cast<uint32_t>(value.F32Value()) & 0x7fffffffu;
+				Replace(inst, Value::F32(std::bit_cast<float>(bits)));
+			} else if (const auto* src = value.TryInstruction(); src != nullptr) {
+				if (src->GetOpcode() == ValueOpcode::FPAbs32) {
+					Replace(inst, value);
+				} else if (src->GetOpcode() == ValueOpcode::FPNeg32) {
+					set_arg(0, Arg(*src, 0));
+				}
+			}
+			return;
+		}
+		case ValueOpcode::FPNeg32: {
+			const auto value = Arg(inst, 0);
+			if (IsImmediate(value, Type::F32)) {
+				const uint32_t bits = std::bit_cast<uint32_t>(value.F32Value()) ^ 0x80000000u;
+				Replace(inst, Value::F32(std::bit_cast<float>(bits)));
+			} else if (const auto* src = value.TryInstruction();
+			           src != nullptr && src->GetOpcode() == ValueOpcode::FPNeg32) {
+				Replace(inst, Arg(*src, 0));
+			}
+			return;
+		}
+		case ValueOpcode::FPSaturate32: {
+			const auto value = Arg(inst, 0);
+			if (const auto* src = value.TryInstruction();
+			    src != nullptr && src->GetOpcode() == ValueOpcode::FPSaturate32) {
+				Replace(inst, value);
 			}
 			return;
 		}

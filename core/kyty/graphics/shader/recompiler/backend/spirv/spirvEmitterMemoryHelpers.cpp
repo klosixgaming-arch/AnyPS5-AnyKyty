@@ -57,14 +57,26 @@ static uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
 	return value;
 }
 
+static uint32_t LoadImageHeapWord(EmitterState& state, uint32_t index) {
+	if (state.program.table_mode) {
+		const auto address = Binary(state, spv::OpIAdd, TypeU64(state), state.table_block,
+		                            ConstantU64(state, uint64_t {index} * 4u));
+		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address);
+		const auto value   = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, spv::MemoryAccessAlignedMask, 4u);
+		return value;
+	}
+	return LoadFlattenedSrt(state, ConstantU32(state, index));
+}
+
 static EmitterState::ImageHeapHeader LoadImageHeapHeader(EmitterState& state, uint32_t mapping_offset) {
 	if (const auto found = state.image_heap_headers.find(mapping_offset);
 	    found != state.image_heap_headers.end()) {
 		return found->second;
 	}
-	const auto slot_count = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset));
-	const auto slots_lo   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 1u));
-	const auto slots_hi   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 2u));
+	const auto slot_count = LoadImageHeapWord(state, mapping_offset);
+	const auto slots_lo   = LoadImageHeapWord(state, mapping_offset + 1u);
+	const auto slots_hi   = LoadImageHeapWord(state, mapping_offset + 2u);
 	return {.slot_count = slot_count, .base_ptr = PackU64(state, slots_lo, slots_hi)};
 }
 
@@ -92,13 +104,19 @@ static void PreloadImageHeapResource(EmitterState& state, uint32_t resource) {
 	const bool direct       = IsDirectHeapImage(state, image);
 	const bool record_table = !direct && IsRecordTableSource(state, image.source);
 	if (record_table && image.indirect_mapping_offset < 3u) return;
-	const uint32_t mapping_offset =
+	uint32_t mapping_offset =
 	    record_table ? image.indirect_mapping_offset - 3u : image.indirect_mapping_offset;
+	if (state.program.table_mode) {
+		const auto& heaps = state.program.table_plan.heap_images;
+		const auto  found = std::ranges::find(heaps, resource, &IR::TablePlan::HeapImage::image_index);
+		if (found == heaps.end()) return;
+		mapping_offset = state.program.table_plan.HeapImageDword(static_cast<size_t>(found - heaps.begin()));
+	}
 	auto [it, inserted] = state.image_heap_headers.try_emplace(mapping_offset);
 	if (inserted) {
-		const auto slot_count = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset));
-		const auto slots_lo   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 1u));
-		const auto slots_hi   = LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + 2u));
+		const auto slot_count = LoadImageHeapWord(state, mapping_offset);
+		const auto slots_lo   = LoadImageHeapWord(state, mapping_offset + 1u);
+		const auto slots_hi   = LoadImageHeapWord(state, mapping_offset + 2u);
 		it->second = {.slot_count = slot_count, .base_ptr = PackU64(state, slots_lo, slots_hi)};
 	}
 	if (direct && !state.direct_image_heap_entries.contains(mapping_offset)) {
@@ -118,7 +136,7 @@ void ClearImageHeapBindings(EmitterState& state) {
 
 void EmitImageHeapBindings(EmitterState& state, std::span<const IR::Block* const> blocks) {
 	ClearImageHeapBindings(state);
-	if (state.flattened_srt_variable == 0) return;
+	if (state.program.table_mode ? state.table_block == 0u : state.flattened_srt_variable == 0u) return;
 	for (const auto* block: blocks) {
 		for (const auto& inst: *block) {
 			if (IR::ImageOpcodeInfoOf(inst.GetOpcode()).access == IR::ImageAccess::None) continue;

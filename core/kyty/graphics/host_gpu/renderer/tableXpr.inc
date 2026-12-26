@@ -58,11 +58,13 @@ const ShaderRecompiler::IR::ResourceSnapshot g_table_no_resources {};
 
 }
 
-static bool TableReadRun(uint64_t address, uint32_t count, uint32_t* out) {
+static bool TableReadRun(RenderContext& context, uint64_t address, uint32_t count, uint32_t* out) {
 	const uint64_t bytes = uint64_t {count} * 4u;
 	if ((address & 3u) != 0 || !GuestRange {address, bytes}.Valid()) return false;
-	if (Libs::LibKernel::Memory::MayFaultOnGpuRead(address, bytes))
+	if (Libs::LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) {
+		if (context.GetBufferCache().HasGpuDirtyBytes(address, bytes)) return false;
 		return Libs::LibKernel::Memory::TryReadAroundGpuWrites(address, out, bytes);
+	}
 	return Libs::LibKernel::Memory::TryReadBacking(address, out, bytes);
 }
 
@@ -291,6 +293,9 @@ struct RenderExecutor::TablePair {
 	TablePair* next = nullptr;
 	uint64_t used_frame = 0;
 	uint64_t scout_version = 0;
+	std::array<std::vector<ShaderRecompiler::IR::ImageResource>, 2> heap_profiles;
+	std::array<std::vector<std::vector<uint32_t>>, 2>               heap_fixed_kinds;
+	bool                                                            uses_image_heap = false;
 };
 
 struct RenderExecutor::TableXpr {
@@ -838,8 +843,12 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 			std::copy_n(words.begin() + static_cast<std::ptrdiff_t>(at), count, value.dwords.begin());
 			at += count;
 		};
-		snapshot.images.resize(plan.images.size());
-		for (size_t i = 0; i < plan.images.size(); ++i) take(plan.images[i].count, snapshot.images[i]);
+		const auto base_images = pair.plans[st]->info.images.size();
+		snapshot.images.resize(base_images);
+		for (size_t i = 0; i < base_images; ++i) {
+			if (plan.images[i].count != 0) take(plan.images[i].count, snapshot.images[i]);
+			else snapshot.images[i] = {.dword_count = 8u};
+		}
 		snapshot.samplers.resize(plan.samplers.size());
 		for (size_t i = 0; i < plan.samplers.size(); ++i) take(plan.samplers[i].count, snapshot.samplers[i]);
 		snapshot.flattened_srt.clear();
@@ -851,7 +860,9 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 		snapshot.image_tables.clear();
 		snapshot.uniform_fill = {};
 		auto& specialization = table.specialization;
-		if (!m_context.GetPipelineCache().SpecializeDirectResources(*pair.plans[st], snapshot, specialization))
+		if (!m_context.GetPipelineCache().SpecializeDirectResources(
+		        *pair.plans[st], snapshot, specialization,
+		        pair.uses_image_heap ? &pair.tables[st]->specialization : nullptr))
 			return refuse("resources that do not specialize");
 		if (specialization.images != pair.tables[st]->specialization.images ||
 		    specialization.samplers != pair.tables[st]->specialization.samplers)
@@ -964,6 +975,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 		if (prepared.images.size() != program.info.images.size()) return refuse("image count");
 		for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 			const auto& resource = program.info.images[i];
+			if (resource.heap) continue;
 			const auto& texture  = prepared.images[i];
 			if (texture.image_id && resource.mip_count != (texture.mip_views.empty() ? 1u : texture.mip_views.size()))
 				return refuse("image mips");
@@ -1264,7 +1276,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
                     return true;
                 }
             }
-            return TableReadRun(address, count, out);
+            return TableReadRun(context, address, count, out);
 		}
 	} reader {m_context};
 	const auto locate = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
@@ -1566,7 +1578,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		if (address / TRACKER_REGION_SIZE == (address + size - 1) / TRACKER_REGION_SIZE) {
 			return buffer_cache.RangeWrittenModificationEpoch(address, size);
 		}
-		return buffer_cache.CpuModificationEpoch(address, size);
+		return buffer_cache.CpuDirtyEpoch(address, size) | (uint64_t {1} << 63u);
 	};
 	const auto range_clean = [&](uint64_t address, uint64_t size, bool check_deferred) {
 		if (check_deferred) {
@@ -1615,6 +1627,11 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	if (table.gathered != &pair) TableGather(pair, user_data);
 	table.gathered = nullptr;
 	auto* const spec = Spec::Current();
+	if (pair.uses_image_heap) {
+		if (spec != nullptr) return Spec::Refuse("blocks: image heap"), false;
+		m_context.GetImageHeap().BeginDraw();
+	}
+	using Kind = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto        registration = buffer_cache.RegistrationEpoch();
 	const auto  cur_global_cpu = RegionManager::CpuDirtyEpoch();
 	auto* const host_copies    = spec == nullptr && upload.IsCoherent() && GuestGpu::IsGpuThread()
@@ -1628,7 +1645,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		bool        has_written = false;
 		for (size_t i = 0; i < plan.buffers.size(); ++i) {
 			const auto& resource = program.info.buffers[i];
-			if (resource.written || resource.atomic) {
+			if (resource.live && (resource.written || resource.atomic)) {
 				has_written = true;
 				break;
 			}
@@ -1638,6 +1655,16 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			const auto  i         = has_written ? (n < plan.buffers.size() ? n : n - plan.buffers.size()) : n;
 			const auto& words4    = entries[i].first;
 			const auto& resource  = program.info.buffers[i];
+			if (!resource.live) {
+				if (!has_written || n < plan.buffers.size()) {
+					block[plan.BufferDword(i)]     = static_cast<uint32_t>(null_device);
+					block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(null_device >> 32u);
+					block[plan.BufferDword(i) + 2] = 0u;
+					block[plan.BufferDword(i) + 3] = 0u;
+					block[plan.BufferDword(i) + 4] = 0u;
+				}
+				continue;
+			}
 			const bool  formatted = resource.formatted;
 			if (has_written && (resource.written || resource.atomic) != (n < plan.buffers.size())) continue;
 			if (!specialized(st, i, words4)) {
@@ -1832,6 +1859,106 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[plan.BufferDword(i) + 3] = word;
 			block[plan.BufferDword(i) + 4] = stride;
 		}
+		for (size_t h = 0; h < plan.heap_images.size(); ++h) {
+			const auto& heap = plan.heap_images[h];
+			const auto  eval_word = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> uint32_t {
+				if (operand.kind == Kind::Immediate) return operand.value;
+				if (operand.kind == Kind::Slot) return block[operand.value];
+				if (operand.kind == Kind::Eval) return table.evals[st][operand.value];
+				if (TableCodeOperand(operand)) return TableCodeWord(operand, st == 0 ? pair.vs : pair.ps);
+				const auto index = operand.value - program.user_data_base;
+				return index < user_data[st].size() ? user_data[st][index] : 0u;
+			};
+			std::array<uint32_t, 4> tw {};
+			for (uint32_t w = 0; w < heap.table_word_count; ++w) tw[w] = eval_word(heap.table_words[w]);
+			auto& image_heap = m_context.GetImageHeap();
+			ShaderRecompiler::IR::ImageHeapView view {};
+			bool ok = false;
+			if (heap.table_array) {
+				ShaderBufferResource tbl;
+				std::copy_n(tw.begin(), 4, tbl.fields);
+				if (tbl.Type() != 0u) tbl = {};
+				const auto base = tbl.Base48();
+				const auto size = tbl.GetSize();
+				const auto entries =
+				    std::min<uint64_t>(size > heap.table_offset ? (size - heap.table_offset) / 32u : 0u,
+				                       uint64_t {heap.table_mask >> 5u} + 1u);
+				if (entries > ShaderRecompiler::IR::ImageTableEntryLimit)
+					return Spec::Refuse("blocks: image heap"), false;
+				if (entries == 0u) {
+					ok = image_heap.NullSlots(view);
+				} else {
+					ok = image_heap.Acquire({.base  = base,
+					                         .size  = size,
+					                         .step  = 32u,
+					                         .first = heap.table_offset,
+					                         .count = entries,
+					                         .root  = &pair.heap_profiles[st][h],
+					                         .table = true},
+					                        view);
+				}
+			} else {
+				uint64_t table_base = 0;
+				uint64_t table_size = 0;
+				uint64_t step       = 0;
+				uint64_t first      = 0;
+				bool     use_null   = false;
+				if (heap.table_word_count == 2u) {
+					if (!heap.has_table_maximum || heap.table_stride == 0u)
+						return Spec::Refuse("blocks: image heap"), false;
+					table_base = ((uint64_t {tw[1]} << 32u) | tw[0]) + uint64_t {heap.table_offset} +
+					             (heap.table_immediate & ~3u);
+					table_size = (uint64_t {heap.table_maximum} + 1u) * heap.table_stride;
+					step       = heap.table_stride;
+					first      = 0u;
+				} else {
+					ShaderBufferResource tbl;
+					std::copy_n(tw.begin(), 4, tbl.fields);
+					table_base = tbl.Base48();
+					table_size = tbl.GetSize();
+					if (!heap.table_scalar && tbl.Format() == Prospero::BufferFormat::kInvalid) {
+						use_null = true;
+					} else {
+						if (heap.table_record_bytes != 0u &&
+						    (tbl.Type() != 0u || tbl.SwizzleEnabled() || tbl.AddTid() || tbl.OutOfBounds() != 0u ||
+						     (table_base & 3u) != 0u || (tbl.Stride() & 3u) != 0u ||
+						     tbl.Stride() < heap.table_record_bytes))
+							return Spec::Refuse("blocks: image heap"), false;
+						const bool affine = heap.table_stride != 0u;
+						step  = heap.has_table_maximum ? heap.table_stride
+						      : affine ? std::max(uint64_t {1} << std::countr_zero(heap.table_stride), uint64_t {4})
+						               : 4u;
+						if (step == 0u) return Spec::Refuse("blocks: image heap"), false;
+						first = ((heap.has_table_maximum ? uint64_t {heap.table_offset}
+						                                 : uint64_t {heap.table_offset} % step) &
+						         ~uint64_t {3}) +
+						        (heap.table_immediate & ~3u);
+					}
+				}
+				if (use_null) {
+					ok = image_heap.NullSlots(view);
+				} else {
+					if (table_size > UINT32_MAX) return Spec::Refuse("blocks: image heap"), false;
+					uint64_t domain = heap.has_table_maximum ? uint64_t {heap.table_maximum} + 1u : (uint64_t {1} << 32u);
+					if (!heap.has_table_maximum) domain /= step;
+					const auto count =
+					    table_size >= first + 4u ? std::min((table_size - first - 4u) / step + 1u, domain) : 0u;
+					if (count == 0u) {
+						ok = image_heap.NullSlots(view);
+					} else {
+						ok = image_heap.Acquire({table_base, table_size, step, first, count,
+						                         &pair.heap_profiles[st][h], false, pair.heap_fixed_kinds[st][h],
+						                         heap.byte_keys},
+						                        view);
+					}
+				}
+			}
+			if (!ok) return Spec::Refuse("blocks: image heap"), false;
+			const auto at = plan.HeapImageDword(h);
+			block[at]     = view.slot_count;
+			block[at + 1] = static_cast<uint32_t>(view.slots);
+			block[at + 2] = static_cast<uint32_t>(view.slots >> 32u);
+		}
 		if (plan.BlockDwords() != 0) {
 			const auto bytes = block.size() * sizeof(uint32_t);
 			std::optional<uint64_t> copied;
@@ -1928,7 +2055,7 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_b
 
 template <typename Pair>
 static void TableScoutPublish(Pair& pair) {
-	if (!Scout::Running() || pair.programs[0] == nullptr) return;
+	if (!Scout::Running() || pair.programs[0] == nullptr || pair.uses_image_heap) return;
 	auto view    = std::make_unique<Scout::View>();
 	view->key    = {pair.vs, pair.ps, static_cast<uint32_t>(pair.start_instance)};
 	view->stages = pair.programs[1] != nullptr ? 2u : 1u;
@@ -2235,6 +2362,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	};
 	std::array<vk::DeviceAddress, 2> blocks {};
 	vk::PipelineStageFlags           write_stages {};
+	std::optional<BufferCache::ScopedUploadBatch> upload_batch;
+	if (spec_state == nullptr) {
+		upload_batch.emplace(buffer_cache);
+	}
 	TablePrepareBda(active, user_data);
 	const auto registration = buffer_cache.RegistrationEpoch();
 	if (!TableBlocks(active, user_data, blocks, &write_stages))
@@ -2269,6 +2400,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		});
 		if (indices.first == nullptr) return Spec::Refuse("table: index buffer"), TableResult::Native;
 	}
+	upload_batch.reset();
 	if (buffer_cache.RegistrationEpoch() != registration)
 		return LiveCounters::Add(LiveCounters::TableRegistered), Spec::Refuse("table: buffers registered"), TableResult::Native;
 	if (spec_state != nullptr && spec_state->refused != nullptr) return TableResult::Native;
@@ -2278,6 +2410,29 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	auto       vk_buffer    = buffer.Handle();
 	const bool same_command = emit.generation == dynamic.Generation();
 	auto&      texture_cache = m_context.GetTextureCache();
+	struct TableTargetGuard {
+		TextureCache&           cache;
+		std::array<ImageId, 16> ids {};
+		uint32_t                count = 0;
+		~TableTargetGuard() {
+			for (uint32_t i = 0; i < count; ++i) {
+				if (auto* image = cache.m_slot_images.try_get(ids[i]); image != nullptr) {
+					image->binding.is_target = false;
+				}
+			}
+		}
+	} target_guard {texture_cache};
+	if (variant.pipeline != nullptr && variant.pipeline->uses_image_heap) {
+		for (const auto& target: draw_state.targets) {
+			auto* image = texture_cache.m_slot_images.try_get(target.id);
+			if (image != nullptr && image->serial == target.serial && !image->binding.is_target &&
+			    target_guard.count < target_guard.ids.size()) {
+				image->binding.is_target               = true;
+				target_guard.ids[target_guard.count++] = target.id;
+			}
+		}
+		m_context.GetImageHeap().Rebind(*this);
+	}
 	const auto images_epoch  = texture_cache.ImagesEpoch();
 	const bool own           = spec_state == nullptr;
 	const bool read_after_write = set->read_after_write;
@@ -2367,8 +2522,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		const auto post_images_epoch = texture_cache.ImagesEpoch();
 		const bool due_transit = !own || set->transit_epoch != post_images_epoch || set->transit_state != &draw_state ||
 		                         read_after_write;
-		if (due_transit && !TableTransit(*set, vk_buffer, &draw_state))
-			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
+		if (due_transit) {
+			if (!TableTransit(*set, vk_buffer, &draw_state))
+				return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
+		}
 		if (own) {
 			draw_state.emitted_epoch = set->transit_epoch = texture_cache.ImagesEpoch();
 			set->transit_state       = &draw_state;
@@ -2388,6 +2545,9 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (write_stages && !buffer.HasPendingShaderWrites()) {
 		buffer.EndRendering();
 		ShaderWriteHazardBarrier(vk_buffer, write_stages);
+	}
+	if (variant.pipeline->uses_image_heap) {
+		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, variant.pipeline->pipeline_layout);
 	}
 	if (htile_clear_target != nullptr) {
 		auto clear_view        = htile_clear_target->view;
@@ -2509,10 +2669,30 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 void RenderExecutor::TableRuns(TablePair& pair) {
 	using Kind  = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto& table = *m_table_xpr;
+	pair.uses_image_heap = false;
 	std::array<TableFlatStage, 2> flat_forms;
 	for (uint32_t st = 0; st < 2; ++st) {
+		pair.heap_profiles[st].clear();
+		pair.heap_fixed_kinds[st].clear();
 		if (pair.programs[st] == nullptr) continue;
-		const auto&           plan = pair.programs[st]->table_plan;
+		const auto&           program = *pair.programs[st];
+		const auto&           plan    = program.table_plan;
+		if (!plan.heap_images.empty()) {
+			pair.uses_image_heap = true;
+			pair.heap_profiles[st].reserve(plan.heap_images.size());
+			pair.heap_fixed_kinds[st].reserve(plan.heap_images.size());
+			for (const auto& heap: plan.heap_images) {
+				const auto& root = program.info.images[heap.image_index];
+				pair.heap_profiles[st].push_back(
+				    heap.table_array ? ShaderRecompiler::IR::ImageTableHeapProfile(root, root.skip_degamma) : root);
+				auto& kinds = pair.heap_fixed_kinds[st].emplace_back();
+				kinds.reserve(root.indirect_resources.size() > 1 ? root.indirect_resources.size() - 1 : 0);
+				for (size_t k = 1; k < root.indirect_resources.size(); ++k) {
+					const auto& child = program.info.images[root.indirect_resources[k]];
+					kinds.push_back(1u + static_cast<uint32_t>(child.numeric_class) * 2u + (child.cube ? 1u : 0u));
+				}
+			}
+		}
 		std::vector<uint32_t> levels(plan.slots.size(), 0);
 		const auto            same = [](const ShaderRecompiler::IR::TablePlan::Operand& a,
 		                     const ShaderRecompiler::IR::TablePlan::Operand& b) {
@@ -2541,7 +2721,6 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 		}
 		std::ranges::stable_sort(pair.runs[st], {}, &TablePair::Run::level);
 		table.addresses.resize(std::max(table.addresses.size(), pair.runs[st].size()));
-		const auto& program = *pair.programs[st];
 		auto&       flat    = flat_forms[st];
 		flat.constants.push_back(0);
 		const auto flat_of = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> TableFlatStage::Operand {

@@ -235,13 +235,15 @@ void RayQueryInitSkipAabbsSpirv() {
     const IR::Value b_true(true);
     const IR::Value b_false(false);
     IR::Block block;
+    auto& alpha_inst = block.AppendNewInst(IR::ValueOpcode::LaneId);
+    const IR::Value alpha_dyn(&alpha_inst);
     auto& init_all = block.AppendNewInst(
         IR::ValueOpcode::RayQueryInit,
         {u0, u0, u0, f1, u0, u0, f1, u0, u0, u0, u0, b_true, b_true, b_false, b_true},
         IR::RayQueryFlags(0u, IR::RayQueryInitAllCandidates));
     auto& init_std = block.AppendNewInst(
         IR::ValueOpcode::RayQueryInit,
-        {u0, u0, u0, f1, u0, u0, f1, u0, u0, u0, u0, b_true, b_true, b_false, b_true},
+        {u0, u0, u0, f1, u0, u0, f1, u0, u0, u0, alpha_dyn, b_true, b_true, b_false, b_true},
         IR::RayQueryFlags(0u, 0u));
     IR::Program program;
     program.blocks.push_back(&block);
@@ -260,6 +262,9 @@ void RayQueryInitSkipAabbsSpirv() {
                         spv::FunctionControlMaskNone, Emit::TypeFunction(state));
     Emit::EmitLabel(state, state.entry_label);
     Emit::DeclareRayQueryVariables(state);
+    const auto alpha_id = builder.AllocateId();
+    builder.AddFunction(spv::OpUndef, Emit::TypeU32(state), alpha_id);
+    ctx.Define(alpha_inst, alpha_id);
     Emit::EmitRayQueryInit(ctx, init_all);
     Emit::EmitRayQueryInit(ctx, init_std);
     builder.AddFunction(spv::OpReturn);

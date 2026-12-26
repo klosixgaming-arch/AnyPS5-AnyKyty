@@ -1771,6 +1771,111 @@ bool NonNanF32MinMaxAndMed3() {
 	return true;
 }
 
+bool F32ToIntFastPaths() {
+	namespace Recompiler = KytyFuzz::Recompiler;
+	namespace IR         = KytyFuzz::IR;
+	namespace Gfx        = KytyFuzz::Gfx;
+	const auto compile   = [](std::span<const uint32_t> words, std::vector<uint32_t>& spirv) -> bool {
+		Common::SoftExitScope soft;
+		auto                  profile = KytyFuzz::Profile();
+		profile.float_min_max         = Recompiler::Spirv::FloatMinMax::OtherNanSelect;
+		profile.relaxed_float         = false;
+		std::vector<uint32_t> user_data(16u, 0u);
+		user_data[8]  = 0x10000u;
+		user_data[9]  = 0u;
+		user_data[10] = 4096u;
+		user_data[11] = 0xfacu | (4u << 12u) | (1u << 24u) | (3u << 28u);
+		Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = 64;
+		compute.host_subgroup_size = 64;
+		compute.threads_num[0]     = 64;
+		compute.threads_num[1]     = 1;
+		compute.threads_num[2]     = 1;
+		compute.thread_ids_num     = 1;
+		Recompiler::CompileOptions options;
+		options.stage              = KytyFuzz::ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x99f32002ull;
+		options.profile            = &profile;
+		options.user_data          = user_data;
+		options.input_info.compute = &compute;
+		const auto source     = Recompiler::PrepareShaderSource(words, options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		IR::ResourceSpecialization specialization;
+		specialization.buffers.resize(translated.program.info.buffers.size());
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		std::string validation;
+		if (compiled.spirv.empty() || !KytyFuzz::Valid(compiled.spirv, validation)) {
+			std::printf("f32-to-int-fast-paths: FAILED invalid SPIR-V: %s\n", validation.c_str());
+			return false;
+		}
+		spirv = std::move(compiled.spirv);
+		return true;
+	};
+	struct Counts {
+		uint32_t isnan  = 0;
+		uint32_t nclamp = 0;
+		uint32_t f2u    = 0;
+		uint32_t f2s    = 0;
+	};
+	const auto scan = [](const std::vector<uint32_t>& spirv) -> Counts {
+		Counts c {};
+		for (size_t off = 5u; off < spirv.size();) {
+			const uint32_t cnt = spirv[off] >> 16u;
+			if (cnt == 0u || off + cnt > spirv.size()) break;
+			const auto op = static_cast<spv::Op>(spirv[off] & 0xffffu);
+			if (op == spv::OpIsNan) ++c.isnan;
+			else if (op == spv::OpConvertFToU) ++c.f2u;
+			else if (op == spv::OpConvertFToS) ++c.f2s;
+			else if (op == spv::OpExtInst && cnt >= 6u && spirv[off + 4u] == 81u) ++c.nclamp;
+			off += cnt;
+		}
+		return c;
+	};
+	const std::vector<uint32_t> sat_u32 {
+	    0x7e000200u, 0xd5038004u, 0x00010100u, 0x7e080f04u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> sat_s32 {
+	    0x7e000200u, 0xd5038004u, 0x00010100u, 0x7e081104u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> non_nan_u32 {
+	    0x7e000200u, 0x20080080u, 0x7e080f04u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> raw_u32 {
+	    0x7e000200u, 0x7e080f00u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	std::vector<uint32_t> spv;
+	if (!compile(sat_u32, spv)) return false;
+	const auto c1 = scan(spv);
+	if (c1.isnan != 0u || c1.nclamp != 1u || c1.f2u != 1u) {
+		std::printf("f32-to-int-fast-paths: FAILED sat_u32 isnan=%u nclamp=%u f2u=%u\n",
+		            c1.isnan, c1.nclamp, c1.f2u);
+		return false;
+	}
+	if (!compile(sat_s32, spv)) return false;
+	const auto c2 = scan(spv);
+	if (c2.isnan != 0u || c2.nclamp != 1u || c2.f2s != 1u) {
+		std::printf("f32-to-int-fast-paths: FAILED sat_s32 isnan=%u nclamp=%u f2s=%u\n",
+		            c2.isnan, c2.nclamp, c2.f2s);
+		return false;
+	}
+	if (!compile(non_nan_u32, spv)) return false;
+	const auto c3 = scan(spv);
+	if (c3.isnan != 0u || c3.nclamp != 1u || c3.f2u != 1u) {
+		std::printf("f32-to-int-fast-paths: FAILED non_nan_u32 isnan=%u nclamp=%u f2u=%u\n",
+		            c3.isnan, c3.nclamp, c3.f2u);
+		return false;
+	}
+	if (!compile(raw_u32, spv)) return false;
+	const auto c4 = scan(spv);
+	if (c4.isnan != 1u || c4.nclamp != 1u || c4.f2u != 1u) {
+		std::printf("f32-to-int-fast-paths: FAILED raw_u32 isnan=%u nclamp=%u f2u=%u\n",
+		            c4.isnan, c4.nclamp, c4.f2u);
+		return false;
+	}
+	return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1921,6 +2026,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!NonNanF32MinMaxAndMed3()) return 1;
 		std::printf("non-nan-f32-minmax-med3: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "f32-to-int-fast-paths") {
+		found = true;
+		if (!F32ToIntFastPaths()) return 1;
+		std::printf("f32-to-int-fast-paths: ok\n");
 	}
 	if (!found) {
 		std::printf("kyty_shim_recompiler_robustness: unknown case %s\n", argv[1]);

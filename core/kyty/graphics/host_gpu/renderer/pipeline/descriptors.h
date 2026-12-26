@@ -13,11 +13,16 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
 
 namespace Libs::Graphics {
+
+namespace ShaderRecompiler::IR {
+struct BufferReachDispatch;
+}
 
 struct ShaderStageRuntime;
 
@@ -227,6 +232,11 @@ template <typename T>
                                                    bool r128 = false);
 void ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,
                             const ShaderTextureResource& descriptor, uint64_t size);
+[[nodiscard]] std::optional<GuestRange>
+ComputeBufferReachRange(const ShaderRecompiler::IR::CompiledShaderInfo& program, size_t index,
+                        const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
+                        const PreparedBindings::BufferSource& source,
+                        const ShaderRecompiler::IR::BufferReachDispatch& dispatch);
 
 }
 

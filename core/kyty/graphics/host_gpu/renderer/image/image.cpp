@@ -217,10 +217,17 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
 		emitted = false;
 		return true;
 	}
+	constexpr vk::PipelineStageFlags2 SharedReadStages =
+	    vk::PipelineStageFlagBits2::ePreRasterizationShaders |
+	    vk::PipelineStageFlagBits2::eFragmentShader |
+	    vk::PipelineStageFlagBits2::eComputeShader |
+	    vk::PipelineStageFlagBits2::eAllTransfer;
+	constexpr vk::AccessFlags2 SharedReadAccess =
+	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead;
 	const vk::PipelineStageFlags2 barrier_stage =
-	    shared_read ? vk::PipelineStageFlagBits2::eAllCommands : destination_stage;
+	    shared_read ? SharedReadStages : destination_stage;
 	const vk::AccessFlags2 barrier_access =
-	    shared_read ? vk::AccessFlagBits2::eMemoryRead : destination_access;
+	    shared_read ? SharedReadAccess : destination_access;
 	out_barrier                                 = {};
 	out_barrier.srcStageMask                    = state.pl_stage;
 	out_barrier.srcAccessMask                   = state.access_mask;
@@ -296,10 +303,17 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 	const bool shared_read = m_graphics.unified_image_layouts_enabled &&
 	                         destination_layout == vk::ImageLayout::eGeneral && destination_access &&
 	                         !(destination_access & ~ReaderAccess);
+	constexpr vk::PipelineStageFlags2 SharedReadStages =
+	    vk::PipelineStageFlagBits2::ePreRasterizationShaders |
+	    vk::PipelineStageFlagBits2::eFragmentShader |
+	    vk::PipelineStageFlagBits2::eComputeShader |
+	    vk::PipelineStageFlagBits2::eAllTransfer;
+	constexpr vk::AccessFlags2 SharedReadAccess =
+	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead;
 	const vk::PipelineStageFlags2 barrier_stage =
-	    shared_read ? vk::PipelineStageFlagBits2::eAllCommands : destination_stage;
+	    shared_read ? SharedReadStages : destination_stage;
 	const vk::AccessFlags2 barrier_access =
-	    shared_read ? vk::AccessFlagBits2::eMemoryRead : destination_access;
+	    shared_read ? SharedReadAccess : destination_access;
 	VulkanImageState combined {destination_stage, destination_access, destination_layout};
 	bool             subresource_changed = false;
 	const auto       merge_readers       = [&](VulkanImageState& previous) {
@@ -520,10 +534,12 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	++uploads;
 	m_scheduler.EndRendering();
+	const auto buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto buf_write_access = Buffer::WriteAccess(m_graphics);
 	vk::BufferMemoryBarrier2 buffer_barrier {};
-	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
-	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+	buffer_barrier.srcStageMask        = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	buffer_barrier.srcAccessMask       = buf_write_access | vk::AccessFlagBits2::eHostWrite;
+	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eCopy;
 	buffer_barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
 	buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -550,11 +566,11 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	command.pipelineBarrier2(dependency);
 	command.copyBufferToImage(buffer, backing.image, TransferDstLayout(),
 	                          static_cast<uint32_t>(copies.size()), copies.data());
-	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
-	buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.dstAccessMask =
-	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
+	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
+	buffer_barrier.dstStageMask  = buf_stages;
+	buffer_barrier.dstAccessMask = vk::AccessFlagBits2::eNone;
+	dependency.dependencyFlags         = {};
 	dependency.imageMemoryBarrierCount = 0;
 	dependency.pImageMemoryBarriers    = nullptr;
 	command.pipelineBarrier2(dependency);
@@ -564,10 +580,12 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
                      uint64_t offset, uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	m_scheduler.EndRendering();
+	const auto buf_stages       = Buffer::AccessStages(m_graphics);
+	const auto buf_write_access = Buffer::WriteAccess(m_graphics);
+	const auto buf_rw_access    = Buffer::ReadWriteAccess(m_graphics);
 	vk::BufferMemoryBarrier2 buffer_barrier {};
-	buffer_barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.srcAccessMask =
-	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	buffer_barrier.srcStageMask        = buf_stages | vk::PipelineStageFlagBits2::eHost;
+	buffer_barrier.srcAccessMask       = buf_write_access | vk::AccessFlagBits2::eHostWrite;
 	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eCopy;
 	buffer_barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferWrite;
 	buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -597,9 +615,9 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
 	                          static_cast<uint32_t>(copies.size()), copies.data());
 	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
 	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-	buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.dstAccessMask =
-	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	buffer_barrier.dstStageMask  = buf_stages;
+	buffer_barrier.dstAccessMask = buf_rw_access;
+	dependency.dependencyFlags         = {};
 	dependency.imageMemoryBarrierCount = 0;
 	dependency.pImageMemoryBarriers    = nullptr;
 	command.pipelineBarrier2(dependency);

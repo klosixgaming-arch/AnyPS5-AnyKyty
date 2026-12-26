@@ -353,6 +353,22 @@ void TableGraphicsModuleRoundTrips() {
                                   {TablePlan::Operand::Kind::Immediate, 0u},
                                   {TablePlan::Operand::Kind::Immediate, 4u},
                                   {TablePlan::Operand::Kind::Immediate, 0u}}});
+        table.heap_images.push_back({.image_index        = 1u,
+                                     .table_word_count   = 4u,
+                                     .table_words        = {{{TablePlan::Operand::Kind::UserData, 10},
+                                                             {TablePlan::Operand::Kind::UserData, 11},
+                                                             {TablePlan::Operand::Kind::UserData, 12},
+                                                             {TablePlan::Operand::Kind::UserData, 13}}},
+                                     .table_offset       = 32u,
+                                     .table_immediate    = 4u,
+                                     .table_stride       = 8u,
+                                     .table_record_bytes = 8u,
+                                     .table_mask         = 0xffu,
+                                     .table_maximum      = 63u,
+                                     .has_table_maximum  = true,
+                                     .table_scalar       = true,
+                                     .table_array        = false,
+                                     .byte_keys          = true});
         table.cpu.push_back(1);
         table.gpu.push_back(1);
         module.specialization.samplers.emplace_back().indirect_root = 2;

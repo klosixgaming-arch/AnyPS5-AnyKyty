@@ -398,10 +398,10 @@ BoundBufferWrites(const ShaderRecompiler::IR::BufferResource& resource, uint64_t
 static constexpr uint64_t BufferReachMinimum = uint64_t {4} << 20u;
 static constexpr uint64_t BufferReachNotice  = uint64_t {256} << 20u;
 
-static std::optional<GuestRange> BufferReachRange(const ShaderRecompiler::IR::CompiledShaderInfo& program, size_t index,
-                                                  const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
-                                                  const PreparedBindings::BufferSource& source,
-                                                  const ShaderRecompiler::IR::BufferReachDispatch& dispatch) {
+std::optional<GuestRange> ComputeBufferReachRange(const ShaderRecompiler::IR::CompiledShaderInfo& program, size_t index,
+                                                   const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
+                                                   const PreparedBindings::BufferSource& source,
+                                                   const ShaderRecompiler::IR::BufferReachDispatch& dispatch) {
 	namespace IR         = ShaderRecompiler::IR;
 	const auto& resource = program.info.buffers[index];
 	if (resource.reach.empty() || source.address == 0 || source.size < BufferReachMinimum || index >= snapshot.buffers.size()) {
@@ -3104,7 +3104,21 @@ void RenderExecutor::BeginGuestOperation(uint32_t queue, bool dispatch, bool dra
 		m_shader_write_deferred = false;
 		m_context.GetCommandScheduler().EndRendering();
 	}
-	if (m_deferred_barrier && dispatch && !guest_sync && queue == m_deferred_barrier_queue) {
+	if (m_deferred_barrier && dispatch) {
+		if (guest_sync || queue != m_deferred_barrier_queue) {
+			const vk::MemoryBarrier2 barrier {
+			    .srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader,
+			    .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+			    .dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader |
+			                     vk::PipelineStageFlagBits2::eDrawIndirect,
+			    .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+			                     vk::AccessFlagBits2::eShaderWrite |
+			                     vk::AccessFlagBits2::eUniformRead |
+			                     vk::AccessFlagBits2::eIndirectCommandRead};
+			scheduler.Current().Handle().pipelineBarrier2(
+			    vk::DependencyInfo {}.setMemoryBarriers(barrier));
+			m_deferred_barrier_queue = queue;
+		}
 		m_dispatch_chained = true;
 		return;
 	}
@@ -4987,7 +5001,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		} else {
 			std::optional<GuestRange> reach;
 			if (dispatch != nullptr) {
-				reach = BufferReachRange(program, i, snapshot, source, *dispatch);
+				reach = ComputeBufferReachRange(program, i, snapshot, source, *dispatch);
 				if (reach && source.size >= BufferReachNotice) NoteBufferReach(program, i, source, *reach);
 			}
 			const uint64_t reach_addr = reach ? reach->address : 0u;

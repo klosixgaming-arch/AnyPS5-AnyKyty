@@ -887,6 +887,66 @@ void TestFloatCompare32ZeroDenorm(const Gpu& gpu, uint32_t wave_size) {
 	}
 }
 
+void TestConvertF32ToIntFastPaths(Gpu& gpu, uint32_t wave_size) {
+	const std::array<uint32_t, 16> pool {
+	    0x00000000u, 0x80000000u, 0x3f000000u, 0x3f7fffffu,
+	    0x3f800000u, 0x3fc00000u, 0x40000000u, 0xbf800000u,
+	    0x4effffffu, 0x4f000000u, 0x4f7fffffu, 0x4f800000u,
+	    0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc01234u,
+	};
+	std::vector<uint32_t> code;
+	AppendVop2(code, 0x1au, 10u, 0x82u, 0u);
+	AppendMubuf(code, 0x0cu, 1u, 10u, 0u, 0u);
+	AppendWait(code);
+	code.push_back(0xd5038002u);
+	code.push_back(0x00010101u);
+	AppendVop1(code, 0x07u, 4u, Vgpr(2u));
+	AppendVop1(code, 0x08u, 5u, Vgpr(2u));
+	AppendVop2(code, 0x10u, 3u, InlineZero, 1u);
+	AppendVop1(code, 0x07u, 6u, Vgpr(3u));
+	AppendVop1(code, 0x08u, 7u, Vgpr(3u));
+	AppendMubuf(code, 0x1cu, 4u, 10u, 4u, 0u);
+	AppendMubuf(code, 0x1cu, 5u, 10u, 4u, 4u);
+	AppendMubuf(code, 0x1cu, 6u, 10u, 4u, 8u);
+	AppendMubuf(code, 0x1cu, 7u, 10u, 4u, 12u);
+	AppendEnd(code);
+
+	constexpr uint32_t count = 16u;
+	std::vector<uint32_t> input(count * 4u, 0u);
+	std::vector<uint32_t> output(count * 4u, 0xdeadbeefu);
+	for (uint32_t i = 0; i < count; ++i) input[i * 4u] = pool[i];
+	CompileAndRun(gpu, "ConvertF32ToIntFastPaths", code, input, output, count, wave_size);
+
+	const auto cvt_u32 = [](float v) -> uint32_t {
+		if (std::isnan(v) || v <= 0.0f) return 0u;
+		if (v >= 4294967296.0f) return 0xffffffffu;
+		return static_cast<uint32_t>(v);
+	};
+	const auto cvt_s32 = [](float v) -> uint32_t {
+		if (std::isnan(v)) return 0u;
+		if (v <= -2147483648.0f) return 0x80000000u;
+		if (v >= 2147483648.0f) return 0x7fffffffu;
+		return static_cast<uint32_t>(static_cast<int32_t>(v));
+	};
+	for (uint32_t i = 0; i < count; ++i) {
+		const float x   = std::bit_cast<float>(pool[i]);
+		const float sat = std::isnan(x) ? 0.0f : std::clamp(x, 0.0f, 1.0f);
+		const float mx  = std::isnan(x) ? 0.0f : std::max(x, 0.0f);
+		Check(output[i * 4u + 0u] == cvt_u32(sat),
+		      "cvt_sat_u32 row " + std::to_string(i) + " bits=" + Hex(pool[i]) +
+		          " got=" + Hex(output[i * 4u + 0u]) + " exp=" + Hex(cvt_u32(sat)));
+		Check(output[i * 4u + 1u] == cvt_s32(sat),
+		      "cvt_sat_s32 row " + std::to_string(i) + " bits=" + Hex(pool[i]) +
+		          " got=" + Hex(output[i * 4u + 1u]) + " exp=" + Hex(cvt_s32(sat)));
+		Check(output[i * 4u + 2u] == cvt_u32(mx),
+		      "cvt_max_u32 row " + std::to_string(i) + " bits=" + Hex(pool[i]) +
+		          " got=" + Hex(output[i * 4u + 2u]) + " exp=" + Hex(cvt_u32(mx)));
+		Check(output[i * 4u + 3u] == cvt_s32(mx),
+		      "cvt_max_s32 row " + std::to_string(i) + " bits=" + Hex(pool[i]) +
+		          " got=" + Hex(output[i * 4u + 3u]) + " exp=" + Hex(cvt_s32(mx)));
+	}
+}
+
 }
 
 int main() {
@@ -902,6 +962,7 @@ int main() {
 		TestRsqF64(gpu, wave);
 		TestVop2DppReversedSource1(gpu, wave);
 		TestFloatCompare32ZeroDenorm(gpu, wave);
+		TestConvertF32ToIntFastPaths(gpu, wave);
 	}
 	CloseGpu(gpu);
 	if (g_failures != 0) {

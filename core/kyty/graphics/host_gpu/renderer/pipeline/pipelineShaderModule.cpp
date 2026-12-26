@@ -141,6 +141,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .compute_derivative_linear = graphics.compute_derivative_linear_enabled,
 	        .lds_lane_sync          = LdsLaneSyncEnabled(),
 	        .native_float16         = graphics.shader_float16_enabled,
+	        .float16_rte            = graphics.shader_float16_rte_enabled,
 	        .f32_product_no_contraction = F32ProductNoContractionEnabled(),
 	        .subgroup_arithmetic = bool(operations & vk::SubgroupFeatureFlagBits::eArithmetic),
 	        .subgroup_ballot     = bool(operations & vk::SubgroupFeatureFlagBits::eBallot),
