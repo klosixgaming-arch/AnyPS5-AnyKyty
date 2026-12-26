@@ -719,8 +719,9 @@ void RequireLimits() {
 	RequireRefusal(hull({.point_store = {0xe0781008u, HullPoints[16]}}),
 	               "stores to the off-chip ring outside its own control point's record",
 	               "a merged hull program storing past its control point's record");
-	RequireRefusal(hull({.loop = {0x7e1402c0u, 0xb01c0002u, 0x7d88281cu, 0xbe98246au, 0xbe9a047eu,
-	                              0xd8d80000u, 0x0600000au, 0xbefe0418u, 0x7e140280u, 0xbefe041au,
+	RequireRefusal(hull({.factor_head = {0x7e300309u, FactorMoves[1], FactorMoves[2]},
+	                     .loop = {0x7e1402c0u, 0xb01c0002u, 0x7d88281cu, 0xbe98246au, 0xbe9a047eu,
+	                              0xd8d80000u, 0x0900000au, 0xbefe0418u, 0x7e140280u, 0xbefe041au,
 	                              0x7e1402c0u, 0xbefe0418u, 0x801cc11cu, 0xbf07801cu, 0xbf85fff3u}}),
 	               "through an address that is not a constant offset in a control point record",
 	               "a merged hull program reading LDS in a loop at an address the loop rewrites "
