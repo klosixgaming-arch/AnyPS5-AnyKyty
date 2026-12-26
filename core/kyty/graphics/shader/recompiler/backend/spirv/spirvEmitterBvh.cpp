@@ -198,7 +198,10 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 	for (uint32_t child = 0; child < boxes.size(); ++child) {
 		const auto& box = boxes[child];
 		Vec3 near, far;
+		auto valid = ConstantBool(s, true);
 		for (uint32_t axis = 0; axis < 3; ++axis) {
+			valid = Binary(s, spv::OpLogicalAnd, b, valid,
+			    Binary(s, spv::OpFOrdLessThanEqual, b, box[axis], box[axis + 3]));
 			const auto lo = Binary(s, spv::OpFMul, f,
 			    Binary(s, spv::OpFSub, f, box[axis], origin[axis]), inverse[axis]);
 			const auto hi = Binary(s, spv::OpFMul, f,
@@ -206,18 +209,19 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 			near[axis] = Select(s, f, forward[axis], lo, hi);
 			far[axis] = Select(s, f, forward[axis], hi, lo);
 		}
-		const auto entry = EmitGlsl<GLSLstd450FMax, IR::Type::F32>(s,
-		    EmitGlsl<GLSLstd450FMax, IR::Type::F32>(s, near[0], near[1]), near[2]);
-		const auto exit = EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s,
-		    EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s, far[0], far[1]), far[2]);
+		const auto entry = EmitGlsl<GLSLstd450NMax, IR::Type::F32>(s,
+		    EmitGlsl<GLSLstd450NMax, IR::Type::F32>(s, near[0], near[1]), near[2]);
+		const auto exit = EmitGlsl<GLSLstd450NMin, IR::Type::F32>(s,
+		    EmitGlsl<GLSLstd450NMin, IR::Type::F32>(s, far[0], far[1]), far[2]);
 		const auto bits = Unary(s, spv::OpBitcast, u, Select(s, f,
 		    Binary(s, spv::OpFOrdEqual, b, exit, zero), zero, exit));
 		const auto grown_bits = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s,
 		    Binary(s, spv::OpIAdd, u, bits, grow), ConstantU32(s, 0x7f800000));
 		const auto grown = Unary(s, spv::OpBitcast, f, grown_bits);
-		auto hit = Binary(s, spv::OpLogicalAnd, b,
-		    Binary(s, spv::OpFOrdGreaterThanEqual, b, exit, zero),
-		    Binary(s, spv::OpFOrdLessThan, b, entry, extent));
+		auto hit = Binary(s, spv::OpLogicalAnd, b, valid,
+		    Binary(s, spv::OpLogicalAnd, b,
+		        Binary(s, spv::OpFOrdGreaterThanEqual, b, exit, zero),
+		        Binary(s, spv::OpFOrdLessThan, b, entry, extent)));
 		hit = Binary(s, spv::OpLogicalAnd, b, hit,
 		    Binary(s, spv::OpFOrdLessThanEqual, b, entry, grown));
 		depths[child] = Unary(s, spv::OpBitcast, u, Select(s, f, hit,

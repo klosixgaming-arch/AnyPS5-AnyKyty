@@ -257,9 +257,14 @@ void EmitSetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 			ctx.state.builder.AddFunction(spv::OpBitcast, TypeF32(ctx.state), floating, value);
 			value = floating;
 			if (ctx.state.input_info.vertex->tess.partitioning == 1u) {
-				const auto log = EmitGlsl<GLSLstd450Log2, IR::Type::F32>(ctx.state, value);
+				const auto positive = Binary(ctx.state, spv::OpFOrdGreaterThan, TypeBool(ctx.state),
+				                             value, ConstantF32Value(ctx.state, 0.0f));
+				const auto clamped  = EmitGlsl<GLSLstd450NMax, IR::Type::F32>(
+				    ctx.state, value, ConstantF32Value(ctx.state, 1.0f));
+				const auto log = EmitGlsl<GLSLstd450Log2, IR::Type::F32>(ctx.state, clamped);
 				const auto up  = EmitGlsl<GLSLstd450Ceil, IR::Type::F32>(ctx.state, log);
-				value          = EmitGlsl<GLSLstd450Exp2, IR::Type::F32>(ctx.state, up);
+				const auto pow = EmitGlsl<GLSLstd450Exp2, IR::Type::F32>(ctx.state, up);
+				value          = Select(ctx.state, TypeF32(ctx.state), positive, pow, value);
 			}
 		}
 		ctx.state.builder.AddFunction(spv::OpStore, TessellationPointer(ctx, inst), value);
