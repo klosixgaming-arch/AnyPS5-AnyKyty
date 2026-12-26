@@ -49,6 +49,10 @@ struct RenderExecutor::BoundBufferSpec {
 	bool                     written   = false;
 	bool                     formatted = false;
 	vk::DescriptorBufferInfo expected {};
+	mutable uint32_t         cache_gen        = 0;
+	mutable uint64_t         cpu_epoch        = 0;
+	mutable uint64_t         global_cpu_epoch = 0;
+	mutable uint64_t         gpu_epoch        = 0;
 };
 
 struct RenderExecutor::BoundImageSpec {
@@ -765,8 +769,8 @@ bool RenderExecutor::PrepareThinStageResources(
 		const auto cur_mapping      = m_context.MappingEpoch();
 		const auto cur_backing      = LibKernel::Memory::BackingEpoch();
 		const auto cur_registration = buffer_cache.RegistrationEpoch();
-		if (cur_frame != m_compute_buffer_view_frame || cur_mapping != m_compute_buffer_view_mapping ||
-		    cur_backing != m_compute_buffer_view_backing ||
+		if (m_compute_buffer_view_gen == 0u || cur_frame != m_compute_buffer_view_frame ||
+		    cur_mapping != m_compute_buffer_view_mapping || cur_backing != m_compute_buffer_view_backing ||
 		    cur_registration != m_compute_buffer_view_registration) {
 			if (++m_compute_buffer_view_gen == 0u) {
 				std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
@@ -781,6 +785,7 @@ bool RenderExecutor::PrepareThinStageResources(
 		}
 	}
 	const BufferCache::ScopedUploadBatch upload_batch(buffer_cache);
+	auto* const                          mirror = buffer_cache.GetGuestMirror();
 	for (uint32_t r = 0; r < program.info.buffers.size(); ++r) {
 		const auto& resource = program.info.buffers[r];
 		const auto  slot     = resource.descriptor_index;
@@ -837,7 +842,6 @@ bool RenderExecutor::PrepareThinStageResources(
 					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
 					    entry.flags == flags) {
 						buffer_cache.MaterializeWaitLabels(lookup_addr, lookup_size);
-						auto* mirror = buffer_cache.GetGuestMirror();
 						if (mirror != nullptr && !mirror->HasSpoiled() && mirror->Starved() == 0) {
 							const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 							bool           cpu_clean      = entry.global_cpu_epoch == cur_global_cpu;
@@ -1513,6 +1517,9 @@ bool RenderExecutor::ValidateBoundStageResources(
 	if (!reads.StillValid() || reads.HasDescriptorRefresh()) {
 		return false;
 	}
+	if (buffers.empty()) {
+		return ValidateBoundImages(images, image_set_epoch, true, overwrite_dispatch);
+	}
 	const auto& occlusion = m_context.GetOcclusionQueries();
 	for (const auto& buf: buffers) {
 		if (buf.address != 0 && buf.size != 0 && occlusion.MayPrepareRead(buf.address, buf.size)) {
@@ -1522,22 +1529,93 @@ bool RenderExecutor::ValidateBoundStageResources(
 	if (!ValidateBoundImages(images, image_set_epoch, false)) {
 		return false;
 	}
-	auto&      buffer_cache = m_context.GetBufferCache();
-	const auto max_range    = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
-	for (const auto& buf: buffers) {
-		vk::DescriptorBufferInfo actual {nullptr, 0, vk::WholeSize};
-		if (buf.address != 0 && buf.size != 0) {
-			const auto [obtained, offset] = buffer_cache.ObtainRange(
-			    buf.address, buf.size, buf.written, buf.formatted, ObtainFrom::Any, HeapWriteSource::Shader);
-			const auto aligned_offset = Common::AlignDown(offset, buf.alignment);
-			const auto adjustment     = offset - aligned_offset;
-			if (adjustment >= 256 || buf.size > max_range - adjustment) {
+	auto&      buffer_cache       = m_context.GetBufferCache();
+	const auto max_range          = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	const auto sync_buffer_view_gen = [&] {
+		const auto cur_frame        = m_context.FrameNumber();
+		const auto cur_mapping      = m_context.MappingEpoch();
+		const auto cur_backing      = LibKernel::Memory::BackingEpoch();
+		const auto cur_registration = buffer_cache.RegistrationEpoch();
+		if (m_compute_buffer_view_gen == 0u || cur_frame != m_compute_buffer_view_frame ||
+		    cur_mapping != m_compute_buffer_view_mapping || cur_backing != m_compute_buffer_view_backing ||
+		    cur_registration != m_compute_buffer_view_registration) {
+			if (++m_compute_buffer_view_gen == 0u) {
+				std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
+				          std::array<ComputeBufferView, 2> {});
+				m_compute_buffer_view_way = {};
+				m_compute_buffer_view_gen = 1u;
+			}
+			m_compute_buffer_view_frame        = cur_frame;
+			m_compute_buffer_view_mapping      = cur_mapping;
+			m_compute_buffer_view_backing      = cur_backing;
+			m_compute_buffer_view_registration = cur_registration;
+		}
+	};
+	sync_buffer_view_gen();
+	{
+		const BufferCache::ScopedUploadBatch upload_batch(buffer_cache);
+		auto* const                          mirror     = buffer_cache.GetGuestMirror();
+		auto*                                mirror_buf = buffer_cache.MirrorBuffer();
+		for (const auto& buf: buffers) {
+			vk::DescriptorBufferInfo actual {nullptr, 0, vk::WholeSize};
+			if (buf.address != 0 && buf.size != 0) {
+				const bool ro_eligible = !buf.written && mirror != nullptr && mirror_buf != nullptr &&
+				                         buf.expected.buffer == mirror_buf->Handle() &&
+				                         (!buf.formatted || buffer_cache.NoImageStartsAt(buf.address));
+				if (ro_eligible && buf.cache_gen != 0u && buf.cache_gen == m_compute_buffer_view_gen) {
+					buffer_cache.MaterializeWaitLabels(buf.address, buf.size);
+					if (!mirror->HasSpoiled() && mirror->Starved() == 0) {
+						const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
+						bool           cpu_clean      = buf.global_cpu_epoch == cur_global_cpu;
+						if (!cpu_clean && !buffer_cache.IsRegionCpuDirty(buf.address, buf.size)) {
+							const uint64_t mod_epoch = buffer_cache.CpuModificationEpoch(buf.address, buf.size);
+							if (mod_epoch != 0u && buf.cpu_epoch == mod_epoch) {
+								buf.global_cpu_epoch = cur_global_cpu;
+								cpu_clean            = true;
+							}
+						}
+						if (cpu_clean) {
+							const uint64_t gpu_epoch = buffer_cache.GpuWriteGeneration();
+							if (buf.gpu_epoch == gpu_epoch ||
+							    buffer_cache.GpuUnwrittenSince(buf.gpu_epoch, buf.address, buf.size)) {
+								mirror->Use(buf.address, buf.size);
+								buf.gpu_epoch = gpu_epoch;
+								++m_ro_buffer_cache_hits;
+								continue;
+							}
+						}
+					}
+				}
+				const auto [obtained, offset] = buffer_cache.ObtainRange(
+				    buf.address, buf.size, buf.written, buf.formatted, ObtainFrom::Any, HeapWriteSource::Shader);
+				const auto aligned_offset = Common::AlignDown(offset, buf.alignment);
+				const auto adjustment     = offset - aligned_offset;
+				if (adjustment >= 256 || buf.size > max_range - adjustment) {
+					return false;
+				}
+				actual = vk::DescriptorBufferInfo {obtained->Handle(), aligned_offset, buf.size + adjustment};
+				if (actual != buf.expected) {
+					return false;
+				}
+				if (buffer_cache.RegistrationEpoch() != m_compute_buffer_view_registration) {
+					sync_buffer_view_gen();
+					mirror_buf = buffer_cache.MirrorBuffer();
+				}
+				if (!buf.written && mirror != nullptr && mirror_buf != nullptr &&
+				    actual.buffer == mirror_buf->Handle() &&
+				    (!buf.formatted || buffer_cache.NoImageStartsAt(buf.address))) {
+					const uint64_t insert_global_cpu = RegionManager::GlobalCpuModificationEpoch();
+					const uint64_t insert_cpu_epoch  = buffer_cache.CpuModificationEpoch(buf.address, buf.size);
+					if (insert_cpu_epoch != 0u && !buffer_cache.IsRegionCpuDirty(buf.address, buf.size)) {
+						buf.cache_gen        = m_compute_buffer_view_gen;
+						buf.cpu_epoch        = insert_cpu_epoch;
+						buf.global_cpu_epoch = insert_global_cpu;
+						buf.gpu_epoch        = buffer_cache.GpuWriteGeneration();
+					}
+				}
+			} else if (actual != buf.expected) {
 				return false;
 			}
-			actual = vk::DescriptorBufferInfo {obtained->Handle(), aligned_offset, buf.size + adjustment};
-		}
-		if (actual != buf.expected) {
-			return false;
 		}
 	}
 	return ValidateBoundImages(images, image_set_epoch, true, overwrite_dispatch);
@@ -2416,40 +2494,42 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	if (bound.vertex_ranges.size() > range_buffers.size()) {
 		return false;
 	}
-	for (size_t i = 0; i < bound.vertex_ranges.size(); ++i) {
-		const auto& vr               = bound.vertex_ranges[i];
-		const auto [buf_ptr, offset] = buffer_cache.ObtainRange(vr.base_address, vr.size, false);
-		range_buffers[i]             = buf_ptr->Handle();
-		range_offsets[i]             = offset;
-	}
 	PreparedVertexBuffers vertex_bindings {};
-	vertex_bindings.count  = bound.vertex_count;
-	vk::Buffer null_buffer = nullptr;
-	for (uint32_t i = 0; i < bound.vertex_count; ++i) {
-		const auto& vb = bound.vertex_bindings[i];
-		if (vb.range_index == UINT32_MAX) {
-			if (null_buffer == nullptr) {
-				null_buffer = buffer_cache.GetNullBuffer().Handle();
-			}
-			vertex_bindings.buffers[i] = null_buffer;
-			vertex_bindings.offsets[i] = 0;
-			vertex_bindings.sizes[i]   = 0;
-		} else {
-			vertex_bindings.buffers[i] = range_buffers[vb.range_index];
-			vertex_bindings.offsets[i] = range_offsets[vb.range_index] + vb.offset_delta;
-			vertex_bindings.sizes[i]   = vb.bound_size;
+	vk::Buffer            index_vk_buffer = nullptr;
+	vk::DeviceSize        index_offset    = 0;
+	vk::IndexType         index_type      = vk::IndexType::eUint16;
+	{
+		const BufferCache::ScopedUploadBatch upload_batch(buffer_cache);
+		for (size_t i = 0; i < bound.vertex_ranges.size(); ++i) {
+			const auto& vr               = bound.vertex_ranges[i];
+			const auto [buf_ptr, offset] = buffer_cache.ObtainRange(vr.base_address, vr.size, false);
+			range_buffers[i]             = buf_ptr->Handle();
+			range_offsets[i]             = offset;
 		}
-	}
-
-	vk::Buffer     index_vk_buffer = nullptr;
-	vk::DeviceSize index_offset    = 0;
-	vk::IndexType  index_type      = vk::IndexType::eUint16;
-	if (draw.indexed && index_source.size != 0) {
-		index_type                   = index_source.guest_element_size == 4 ? vk::IndexType::eUint32
-		                                                                    : vk::IndexType::eUint16;
-		const auto [buf_ptr, offset] = buffer_cache.ObtainRange(index_source.address, index_source.size, false);
-		index_vk_buffer              = buf_ptr->Handle();
-		index_offset                 = offset;
+		vertex_bindings.count  = bound.vertex_count;
+		vk::Buffer null_buffer = nullptr;
+		for (uint32_t i = 0; i < bound.vertex_count; ++i) {
+			const auto& vb = bound.vertex_bindings[i];
+			if (vb.range_index == UINT32_MAX) {
+				if (null_buffer == nullptr) {
+					null_buffer = buffer_cache.GetNullBuffer().Handle();
+				}
+				vertex_bindings.buffers[i] = null_buffer;
+				vertex_bindings.offsets[i] = 0;
+				vertex_bindings.sizes[i]   = 0;
+			} else {
+				vertex_bindings.buffers[i] = range_buffers[vb.range_index];
+				vertex_bindings.offsets[i] = range_offsets[vb.range_index] + vb.offset_delta;
+				vertex_bindings.sizes[i]   = vb.bound_size;
+			}
+		}
+		if (draw.indexed && index_source.size != 0) {
+			index_type                   = index_source.guest_element_size == 4 ? vk::IndexType::eUint32
+			                                                                    : vk::IndexType::eUint16;
+			const auto [buf_ptr, offset] = buffer_cache.ObtainRange(index_source.address, index_source.size, false);
+			index_vk_buffer              = buf_ptr->Handle();
+			index_offset                 = offset;
+		}
 	}
 	std::pair<Buffer*, uint64_t> args_buffer {};
 	std::pair<Buffer*, uint64_t> count_buffer {};
