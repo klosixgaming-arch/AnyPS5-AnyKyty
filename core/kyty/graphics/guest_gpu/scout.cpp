@@ -116,8 +116,14 @@ void RetireView(View* view) {
 }
 
 struct State {
-	std::array<uint64_t, 256> mapped {};
-	uint64_t                  mapping_epoch = UINT64_MAX;
+	std::array<uint64_t, 2048> mapped {};
+	uint64_t                   mapping_epoch = UINT64_MAX;
+	struct BackingPage {
+		uint64_t       page = UINT64_MAX;
+		const uint8_t* ptr  = nullptr;
+	};
+	std::array<BackingPage, 256> backing_pages {};
+	uint64_t                     backing_epoch = UINT64_MAX;
 	uint64_t                  constant      = 0;
 	uint64_t                  fence         = 0;
 	std::array<std::pair<uint64_t, uint32_t>, 256> draws {};
@@ -127,7 +133,12 @@ struct State {
 	std::vector<std::array<uint64_t, 3>>           ranges;
 	std::vector<std::pair<uint64_t, uint64_t>>     eval_ranges;
 	std::vector<uint64_t>                          pages;
-	std::array<std::vector<std::pair<std::array<uint32_t, 4>, uint32_t>>, 2> entries;
+	struct Entry {
+		std::array<uint32_t, 4> words {};
+		uint32_t                index = UINT32_MAX;
+	};
+	std::array<std::vector<Entry>, 2>    entries;
+	std::array<std::vector<uint32_t>, 2> heap_words;
 };
 
 enum class Loss { None, Refused, Short, TooBig };
@@ -140,6 +151,31 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 		state.mapped.fill(UINT64_MAX);
 		state.mapping_epoch = epoch;
 	}
+#if !defined(_WIN32)
+	const auto cur_backing = Libs::LibKernel::Memory::BackingEpoch();
+	if (cur_backing != state.backing_epoch) {
+		state.backing_pages.fill({});
+		state.backing_epoch = cur_backing;
+	}
+#endif
+	const auto read_backing = [&](uint64_t address, void* dst, uint64_t bytes, bool watched) -> bool {
+#if !defined(_WIN32)
+		if (bytes != 0 && ((address ^ (address + bytes - 1u)) >> 14u) == 0u) {
+			const uint64_t page = address >> 14u;
+			auto&          bp   = state.backing_pages[page & 255u];
+			if (bp.page != page) {
+				bp.ptr  = static_cast<const uint8_t*>(Libs::LibKernel::Memory::FindBackingPointer(page << 14u, 16384u));
+				bp.page = page;
+			}
+			if (bp.ptr != nullptr) {
+				std::memcpy(dst, bp.ptr + (address & 0x3fffu), bytes);
+				return true;
+			}
+		}
+#endif
+		return watched ? Libs::LibKernel::Memory::TryReadBackingToHost(address, dst, bytes)
+		               : Read(dst, address, bytes);
+	};
 	ticket.mapping_epoch = epoch;
 	ticket.written = g_write_clock.load(std::memory_order_acquire);
 	ticket.version       = view.version;
@@ -155,6 +191,7 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 	ticket.user_words    = {view.stage[0].user_words, view.stage[1].user_words};
 	ticket.slot_words    = {};
 	ticket.buffers       = {};
+	ticket.heap_words    = {};
 	state.words.clear();
 	state.lod_stats.clear();
 	state.ranges.clear();
@@ -174,17 +211,21 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
                              static_cast<uint64_t>(int64_t {immediate});
         const auto end = address + count * 4ull;
         for (auto page = address >> 14u; page <= (end - 1) >> 14u; ++page) {
-            auto& seen = state.mapped[page & 255u];
+            auto& seen = state.mapped[page & 2047u];
             if (seen == page) continue;
             if (!Libs::LibKernel::Memory::IsFullyMapped(page << 14u, 16384)) return Loss::Refused;
             seen = page;
         }
         watched = false;
+        uint64_t clear_granule = UINT64_MAX;
         for (auto page = address >> 12u; page <= (end - 1) >> 12u; ++page) {
             const auto granule = page >> (PageManager::READ_GRANULE_BITS - 12u);
+            if (granule == clear_granule) continue;
             if ((page << 12u) < TRACKER_ADDRESS_SIZE &&
-                ((granules[granule / 64u].load(std::memory_order_acquire) >> (granule % 64u)) & 1u) == 0)
+                ((granules[granule / 64u].load(std::memory_order_acquire) >> (granule % 64u)) & 1u) == 0) {
+                clear_granule = granule;
                 continue;
+            }
             if (resources.HasReadWatchers(page << 12u, 4096)) {
                 watched = true;
                 break;
@@ -220,8 +261,7 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 			for (auto i = begin; i < end; ++i) {
 				const auto& run   = stage.runs[i];
 				const auto& range = state.ranges[first_range + (i - begin)];
-				if (range[2] != 0 ? !Libs::LibKernel::Memory::TryReadBackingToHost(range[0], slots.data() + run.first, range[1])
-				                  : !Read(slots.data() + run.first, range[0], range[1]))
+				if (!read_backing(range[0], slots.data() + run.first, range[1], range[2] != 0))
 					return Loss::Short;
 			}
 			begin = end;
@@ -241,7 +281,7 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 					return loss;
 				if (watched) return Loss::Refused;
 				state.eval_ranges.emplace_back(address, 4ull);
-				if (!Read(&evals[i], address, 4ull))
+				if (!read_backing(address, &evals[i], 4ull, false))
 					return Loss::Short;
 			} else {
 				evals[i] = ShaderRecompiler::IR::TablePlan::EvalAlu(opcode, get(op.args[0]), get(op.args[1]),
@@ -268,18 +308,29 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 		auto& entries = state.entries[st];
 		entries.resize(stage.buffers);
 		for (uint32_t i = 0; i < stage.buffers; ++i) {
-			auto& [words4, index] = entries[i];
-			for (uint32_t w = 0; w < 4; ++w) words4[w] = get(stage.buffer_words[4 * i + w]);
-			index = static_cast<uint32_t>(XXH3_64bits(words4.data(), sizeof(words4)) & (ResolvedEntries - 1));
+			auto&                   entry = entries[i];
+			std::array<uint32_t, 4> fresh;
+			for (uint32_t w = 0; w < 4; ++w) fresh[w] = get(stage.buffer_words[4 * i + w]);
+			if (entry.index == UINT32_MAX || entry.words != fresh) {
+				entry.words = fresh;
+				entry.index = static_cast<uint32_t>(XXH3_64bits(fresh.data(), sizeof(fresh)) & (ResolvedEntries - 1));
+			}
 		}
+		auto& heap_words = state.heap_words[st];
+		heap_words.resize(stage.heap_words.size());
+		for (size_t i = 0; i < stage.heap_words.size(); ++i) heap_words[i] = get(stage.heap_words[i]);
 	}
 	state.pages.clear();
 	for (const auto& [address, bytes, watched]: state.ranges)
-		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page)
-			state.pages.push_back(page << 1u | (watched != 0 ? 0u : 1u));
+		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page) {
+			const uint64_t entry = page << 1u | (watched != 0 ? 0u : 1u);
+			if (state.pages.empty() || state.pages.back() != entry) state.pages.push_back(entry);
+		}
 	for (const auto& [address, bytes]: state.eval_ranges)
-		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page)
-			state.pages.push_back(page << 1u | 1u);
+		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page) {
+			const uint64_t entry = page << 1u | 1u;
+			if (state.pages.empty() || state.pages.back() != entry) state.pages.push_back(entry);
+		}
 	if (state.pages.size() <= 16) {
 		for (size_t i = 1; i < state.pages.size(); ++i) {
 			const auto v = state.pages[i];
@@ -301,7 +352,8 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 	state.pages.resize(kept);
 	uint32_t need = static_cast<uint32_t>(state.words.size() + state.lod_stats.size() + 2 * state.pages.size() + 3 * backed);
 	for (uint32_t st = 0; st < view.stages; ++st)
-		need += view.stage[st].slot_words + 5 * view.stage[st].buffers + static_cast<uint32_t>(view.stage[st].segments.size());
+		need += view.stage[st].slot_words + 5 * view.stage[st].buffers +
+		        static_cast<uint32_t>(view.stage[st].segments.size() + view.stage[st].heap_words.size());
 	if (need > Ticket::Capacity || state.pages.empty()) return Loss::TooBig;
 	auto* out = ticket.data;
 	for (uint32_t st = 0; st < view.stages; ++st) {
@@ -319,11 +371,15 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 	out = std::copy(state.words.begin(), state.words.end(), out);
 	out = std::copy(state.lod_stats.begin(), state.lod_stats.end(), out);
 	for (uint32_t st = 0; st < view.stages; ++st) {
-		for (const auto& [words4, index]: state.entries[st]) {
-			out    = std::copy(words4.begin(), words4.end(), out);
-			*out++ = index;
+		for (const auto& entry: state.entries[st]) {
+			out    = std::copy(entry.words.begin(), entry.words.end(), out);
+			*out++ = entry.index;
 		}
 		ticket.buffers[st] = static_cast<uint16_t>(view.stage[st].buffers);
+	}
+	for (uint32_t st = 0; st < view.stages; ++st) {
+		out = std::copy(state.heap_words[st].begin(), state.heap_words[st].end(), out);
+		ticket.heap_words[st] = static_cast<uint16_t>(state.heap_words[st].size());
 	}
 	for (const auto entry: state.pages) {
 		const auto page = entry >> 1u;
