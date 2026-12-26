@@ -714,6 +714,12 @@ private:
 	void                                          NoteDeviceAddressWriteTick() noexcept;
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_current_ranges {};
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_ever_ranges {};
+	std::atomic<uint32_t>                         m_gpu_line_current_range_limit {0};
+	std::atomic<uint32_t>                         m_gpu_line_ever_range_count {0};
+	std::atomic<uint64_t>                         m_gpu_line_current_min {UINT64_MAX};
+	std::atomic<uint64_t>                         m_gpu_line_current_max {0};
+	std::atomic<uint64_t>                         m_gpu_line_ever_min {UINT64_MAX};
+	std::atomic<uint64_t>                         m_gpu_line_ever_max {0};
 	std::atomic<uint64_t>                         m_gpu_line_gen {0};
 	std::atomic<bool>                             m_gpu_line_current_overflow {false};
 	std::atomic<bool>                             m_gpu_line_ever_overflow {false};
