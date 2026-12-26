@@ -304,6 +304,121 @@ void TestDispatchBoundSelectsShareStrippedGuardAndForward() {
 	            forwarded, select_count);
 }
 
+void TestMaskedSelectPolarityAndIfElseCollapse() {
+	{
+		std::vector<std::unique_ptr<IR::Block>> storage;
+		storage.push_back(std::make_unique<IR::Block>());
+		auto*         block = storage.back().get();
+		IR::BlockList blocks {block};
+
+		auto& lane      = block->AppendNewInst(IR::ValueOpcode::LaneId, {});
+		auto& exec      = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(0u)});
+		auto& cond      = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(1u)});
+		auto& not_cond  = block->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&cond)});
+		auto& exec_if   = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&exec), IR::Value(&cond)});
+		auto& exec_else = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&exec), IR::Value(&not_cond)});
+		auto& v0        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(10u)});
+		auto& v1        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(20u)});
+		auto& v2        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(30u)});
+		auto& init      = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(40u)});
+		auto& r_if      = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                       {IR::Value(&exec_if), IR::Value(&v1), IR::Value(&v0)});
+		auto& r_final   = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                       {IR::Value(&exec_else), IR::Value(&v2), IR::Value(&r_if)});
+		auto& out       = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                       {IR::Value(&exec), IR::Value(&r_final), IR::Value(&init)});
+		block->AppendNewInst(IR::ValueOpcode::ReferenceU32, {IR::Value(&out)});
+
+		const uint32_t replaced = IR::EliminateMaskedSelects(blocks);
+		Check(replaced == 1u, "expected if/else double select to collapse 1 select");
+		Check(r_final.Arg(2).Resolve() == IR::Value(&v1),
+		      "expected r_if under negated exec_else and exec to collapse to true arm v1");
+		Check(out.Arg(1).Resolve() == IR::Value(&r_final),
+		      "expected r_final NOT to be replaced");
+		DestroyBlocks(storage);
+	}
+	{
+		std::vector<std::unique_ptr<IR::Block>> storage;
+		storage.push_back(std::make_unique<IR::Block>());
+		auto*         block = storage.back().get();
+		IR::BlockList blocks {block};
+
+		auto& lane        = block->AppendNewInst(IR::ValueOpcode::LaneId, {});
+		auto& exec        = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(0u)});
+		auto& cond        = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(1u)});
+		auto& not_cond    = block->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&cond)});
+		auto& exec_if     = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&exec), IR::Value(&cond)});
+		auto& exec_else   = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&exec), IR::Value(&not_cond)});
+		auto& v0          = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(10u)});
+		auto& v1          = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(20u)});
+		auto& init        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(30u)});
+		auto& sel_if      = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                         {IR::Value(&exec_if), IR::Value(&v1), IR::Value(&v0)});
+		auto& use_in_else = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&sel_if), IR::Value(7u)});
+		auto& out         = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                         {IR::Value(&exec_else), IR::Value(&use_in_else), IR::Value(&init)});
+		block->AppendNewInst(IR::ValueOpcode::ReferenceU32, {IR::Value(&out)});
+
+		const uint32_t replaced = IR::EliminateMaskedSelects(blocks);
+		Check(replaced == 1u, "expected refuted select inside else branch to collapse");
+		Check(use_in_else.Arg(0).Resolve() == IR::Value(&v0),
+		      "expected refuted sel_if inside else branch to resolve to false arm v0");
+		DestroyBlocks(storage);
+	}
+	{
+		std::vector<std::unique_ptr<IR::Block>> storage;
+		storage.push_back(std::make_unique<IR::Block>());
+		auto*         block = storage.back().get();
+		IR::BlockList blocks {block};
+
+		auto& lane      = block->AppendNewInst(IR::ValueOpcode::LaneId, {});
+		auto& exec      = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(0u)});
+		auto& cond      = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(1u)});
+		auto& not_cond  = block->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&cond)});
+		auto& exec_if   = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&exec), IR::Value(&cond)});
+		auto& exec_else = block->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&exec), IR::Value(&not_cond)});
+		auto& v0        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(10u)});
+		auto& v1        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(20u)});
+		auto& v2        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(30u)});
+		auto& r_if      = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                       {IR::Value(&exec_if), IR::Value(&v1), IR::Value(&v0)});
+		auto& r_final   = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                       {IR::Value(&exec_else), IR::Value(&v2), IR::Value(&r_if)});
+		block->AppendNewInst(IR::ValueOpcode::ReferenceU32, {IR::Value(&r_final)});
+
+		const uint32_t replaced = IR::EliminateMaskedSelects(blocks);
+		Check(replaced == 0u, "expected unconditional if/else double select NOT to collapse");
+		Check(r_final.Arg(2).Resolve() == IR::Value(&r_if),
+		      "expected r_if preserved without outer exec demand");
+		DestroyBlocks(storage);
+	}
+	{
+		std::vector<std::unique_ptr<IR::Block>> storage;
+		storage.push_back(std::make_unique<IR::Block>());
+		auto*         block = storage.back().get();
+		IR::BlockList blocks {block};
+
+		auto& lane      = block->AppendNewInst(IR::ValueOpcode::LaneId, {});
+		auto& cond      = block->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&lane), IR::Value(1u)});
+		auto& not_cond  = block->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&cond)});
+		auto& v0        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(10u)});
+		auto& v1        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(20u)});
+		auto& v2        = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&lane), IR::Value(30u)});
+		auto& sel_inner = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                       {IR::Value(&cond), IR::Value(&v1), IR::Value(&v0)});
+		auto& alu       = block->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&sel_inner), IR::Value(3u)});
+		auto& sel_outer = block->AppendNewInst(IR::ValueOpcode::SelectU32,
+		                                       {IR::Value(&not_cond), IR::Value(&v2), IR::Value(&alu)});
+		block->AppendNewInst(IR::ValueOpcode::ReferenceU32, {IR::Value(&sel_outer)});
+
+		const uint32_t forwarded = IR::ForwardGuardedSelects(blocks);
+		Check(forwarded == 1u, "expected LogicalNot false-arm guard to forward 1 select");
+		Check(alu.Arg(0).Resolve() == IR::Value(&v1),
+		      "expected alu inside LogicalNot false arm to read true arm v1 directly");
+		DestroyBlocks(storage);
+	}
+}
+
 void TestZeroSelectFastExit() {
 	std::vector<std::unique_ptr<IR::Block>> storage;
 	storage.push_back(std::make_unique<IR::Block>());
@@ -326,6 +441,7 @@ int main() {
 	TestPinnedBranchConditionConsumerNotMiscompiled();
 	TestSelectF64Forwarded();
 	TestDispatchBoundSelectsShareStrippedGuardAndForward();
+	TestMaskedSelectPolarityAndIfElseCollapse();
 	TestZeroSelectFastExit();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u failures\n", Name, g_failures);

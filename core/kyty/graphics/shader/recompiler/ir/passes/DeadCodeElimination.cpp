@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -11,6 +12,12 @@
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
 namespace {
+
+static_assert(alignof(Inst) >= 2u);
+
+uintptr_t MakeLiteral(const Inst* inst, bool negated) {
+	return reinterpret_cast<uintptr_t>(inst) | (negated ? uintptr_t {1} : uintptr_t {0});
+}
 
 struct ConditionSet {
 	static constexpr size_t InlineCapacity = 4;
@@ -22,52 +29,52 @@ struct ConditionSet {
 		overflow.clear();
 	}
 
-	const Inst* const* begin() const {
+	const uintptr_t* begin() const {
 		return total <= InlineCapacity ? inline_items.data() : overflow.data();
 	}
-	const Inst* const* end() const { return begin() + total; }
+	const uintptr_t* end() const { return begin() + total; }
 
-	void insert_sorted(const Inst* inst) {
+	void insert_sorted(uintptr_t literal) {
 		if (total <= InlineCapacity) {
 			for (size_t i = 0; i < total; ++i) {
-				if (inline_items[i] == inst) return;
-				if (inline_items[i] > inst) {
+				if (inline_items[i] == literal) return;
+				if (inline_items[i] > literal) {
 					if (total < InlineCapacity) {
 						for (size_t j = total; j > i; --j) {
 							inline_items[j] = inline_items[j - 1];
 						}
-						inline_items[i] = inst;
+						inline_items[i] = literal;
 						++total;
 						return;
 					}
-					spill_and_insert(i, inst);
+					spill_and_insert(i, literal);
 					return;
 				}
 			}
 			if (total < InlineCapacity) {
-				inline_items[total++] = inst;
+				inline_items[total++] = literal;
 				return;
 			}
-			spill_and_insert(total, inst);
+			spill_and_insert(total, literal);
 			return;
 		}
-		const auto found = std::ranges::lower_bound(overflow, inst);
-		if (found == overflow.end() || *found != inst) {
-			overflow.insert(found, inst);
+		const auto found = std::ranges::lower_bound(overflow, literal);
+		if (found == overflow.end() || *found != literal) {
+			overflow.insert(found, literal);
 			total = overflow.size();
 		}
 	}
 
-	bool contains(const Inst* inst) const {
+	bool contains(uintptr_t literal) const {
 		const auto* b = begin();
 		const auto* e = end();
 		if (total <= InlineCapacity) {
 			for (size_t i = 0; i < total; ++i) {
-				if (b[i] == inst) return true;
+				if (b[i] == literal) return true;
 			}
 			return false;
 		}
-		return std::binary_search(b, e, inst);
+		return std::binary_search(b, e, literal);
 	}
 
 	bool intersect_with(const ConditionSet& other) {
@@ -83,7 +90,7 @@ struct ConditionSet {
 			total = write;
 			return total != before;
 		}
-		std::erase_if(overflow, [&](const Inst* c) { return !other.contains(c); });
+		std::erase_if(overflow, [&](uintptr_t c) { return !other.contains(c); });
 		total = overflow.size();
 		if (total <= InlineCapacity) {
 			for (size_t i = 0; i < total; ++i) {
@@ -99,17 +106,17 @@ struct ConditionSet {
 	}
 
 private:
-	void spill_and_insert(size_t pos, const Inst* inst) {
+	void spill_and_insert(size_t pos, uintptr_t literal) {
 		overflow.reserve(InlineCapacity + 4);
 		overflow.assign(inline_items.begin(), inline_items.begin() + pos);
-		overflow.push_back(inst);
+		overflow.push_back(literal);
 		overflow.insert(overflow.end(), inline_items.begin() + pos, inline_items.begin() + total);
 		total = overflow.size();
 	}
 
-	std::array<const Inst*, InlineCapacity> inline_items {};
-	std::vector<const Inst*>                overflow;
-	size_t                                  total = 0;
+	std::array<uintptr_t, InlineCapacity> inline_items {};
+	std::vector<uintptr_t>                overflow;
+	size_t                                total = 0;
 };
 
 struct Demand {
@@ -578,7 +585,67 @@ bool IsPredicatedPerLane(const Inst& inst) {
 	       AddressOpcodeInfoOf(op).access != AddressAccess::None;
 }
 
-void AddConditions(Value condition, ConditionSet& conditions) {
+bool IsRefutedBy(Value condition, const ConditionSet& known, uint32_t depth = 0);
+
+bool IsImpliedBy(Value condition, const ConditionSet& known, uint32_t depth = 0) {
+	condition = condition.Resolve();
+	if (condition.IsImmediate()) {
+		return condition.GetType() == Type::U1 && condition.U1();
+	}
+	if (depth >= 16u) {
+		return false;
+	}
+	const auto* inst = condition.TryInstruction();
+	if (inst == nullptr) {
+		return false;
+	}
+	if (known.contains(MakeLiteral(inst, false))) {
+		return true;
+	}
+	switch (inst->GetOpcode()) {
+		case ValueOpcode::LogicalNot: return IsRefutedBy(inst->Arg(0), known, depth + 1u);
+		case ValueOpcode::LogicalAnd:
+			return IsImpliedBy(inst->Arg(0), known, depth + 1u) &&
+			       IsImpliedBy(inst->Arg(1), known, depth + 1u);
+		case ValueOpcode::LogicalOr:
+			return IsImpliedBy(inst->Arg(0), known, depth + 1u) ||
+			       IsImpliedBy(inst->Arg(1), known, depth + 1u);
+		default: return false;
+	}
+}
+
+bool IsRefutedBy(Value condition, const ConditionSet& known, uint32_t depth) {
+	condition = condition.Resolve();
+	if (condition.IsImmediate()) {
+		return condition.GetType() == Type::U1 && !condition.U1();
+	}
+	if (depth >= 16u) {
+		return false;
+	}
+	const auto* inst = condition.TryInstruction();
+	if (inst == nullptr) {
+		return false;
+	}
+	if (known.contains(MakeLiteral(inst, true))) {
+		return true;
+	}
+	switch (inst->GetOpcode()) {
+		case ValueOpcode::LogicalNot: return IsImpliedBy(inst->Arg(0), known, depth + 1u);
+		case ValueOpcode::LogicalAnd:
+			return IsRefutedBy(inst->Arg(0), known, depth + 1u) ||
+			       IsRefutedBy(inst->Arg(1), known, depth + 1u);
+		case ValueOpcode::LogicalOr:
+			return IsRefutedBy(inst->Arg(0), known, depth + 1u) &&
+			       IsRefutedBy(inst->Arg(1), known, depth + 1u);
+		default: return false;
+	}
+}
+
+void AddConditions(Value condition, bool negated, ConditionSet& conditions,
+                   const ConditionSet* known = nullptr, uint32_t depth = 0) {
+	if (depth >= 16u) {
+		return;
+	}
 	condition = condition.Resolve();
 	if (condition.IsImmediate()) {
 		return;
@@ -587,12 +654,46 @@ void AddConditions(Value condition, ConditionSet& conditions) {
 	if (inst == nullptr) {
 		return;
 	}
-	if (inst->GetOpcode() == ValueOpcode::LogicalAnd) {
-		AddConditions(inst->Arg(0), conditions);
-		AddConditions(inst->Arg(1), conditions);
+	const auto op = inst->GetOpcode();
+	if (op == ValueOpcode::LogicalNot) {
+		AddConditions(inst->Arg(0), !negated, conditions, known, depth + 1u);
 		return;
 	}
-	conditions.insert_sorted(inst);
+	if (!negated && op == ValueOpcode::LogicalAnd) {
+		AddConditions(inst->Arg(0), false, conditions, known, depth + 1u);
+		AddConditions(inst->Arg(1), false, conditions, known, depth + 1u);
+		return;
+	}
+	if (negated && op == ValueOpcode::LogicalOr) {
+		AddConditions(inst->Arg(0), true, conditions, known, depth + 1u);
+		AddConditions(inst->Arg(1), true, conditions, known, depth + 1u);
+		return;
+	}
+	if (negated && op == ValueOpcode::LogicalAnd) {
+		conditions.insert_sorted(MakeLiteral(inst, true));
+		if (known != nullptr) {
+			if (IsImpliedBy(inst->Arg(0), *known)) {
+				AddConditions(inst->Arg(1), true, conditions, known, depth + 1u);
+			}
+			if (IsImpliedBy(inst->Arg(1), *known)) {
+				AddConditions(inst->Arg(0), true, conditions, known, depth + 1u);
+			}
+		}
+		return;
+	}
+	if (!negated && op == ValueOpcode::LogicalOr) {
+		conditions.insert_sorted(MakeLiteral(inst, false));
+		if (known != nullptr) {
+			if (IsRefutedBy(inst->Arg(0), *known)) {
+				AddConditions(inst->Arg(1), false, conditions, known, depth + 1u);
+			}
+			if (IsRefutedBy(inst->Arg(1), *known)) {
+				AddConditions(inst->Arg(0), false, conditions, known, depth + 1u);
+			}
+		}
+		return;
+	}
+	conditions.insert_sorted(MakeLiteral(inst, negated));
 }
 
 bool IsSelectOpcode(ValueOpcode op) {
@@ -713,12 +814,23 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 					entry.changed = false;
 					scratch       = entry.conditions;
 					const bool select = IsSelectOpcode(op);
-					for (size_t arg = 0; arg < inst->NumArgs(); arg++) {
-						if (select && arg == 1) {
-							scratch_chosen = scratch;
-							AddConditions(inst->Arg(0), scratch_chosen);
-							changed |= meet(inst->Arg(arg), scratch_chosen);
+					if (select) {
+						const auto cond = inst->Arg(0);
+						if (IsImpliedBy(cond, scratch)) {
+							changed |= meet(inst->Arg(1), scratch);
+						} else if (IsRefutedBy(cond, scratch)) {
+							changed |= meet(inst->Arg(2), scratch);
 						} else {
+							changed |= meet(cond, scratch);
+							scratch_chosen = scratch;
+							AddConditions(cond, false, scratch_chosen, &scratch);
+							changed |= meet(inst->Arg(1), scratch_chosen);
+							scratch_chosen = scratch;
+							AddConditions(cond, true, scratch_chosen, &scratch);
+							changed |= meet(inst->Arg(2), scratch_chosen);
+						}
+					} else {
+						for (size_t arg = 0; arg < inst->NumArgs(); arg++) {
 							changed |= meet(inst->Arg(arg), scratch);
 						}
 					}
@@ -727,7 +839,7 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 				} else if (IsPredicatedPerLane(*inst) && !is_external(*inst, demand_for(&*inst))) {
 					const auto predicate = inst->Arg(inst->NumArgs() - 1);
 					scratch.clear();
-					AddConditions(predicate, scratch);
+					AddConditions(predicate, false, scratch);
 					for (size_t arg = 0; arg + 1 < inst->NumArgs(); arg++) {
 						changed |= meet(inst->Arg(arg), scratch);
 					}
@@ -749,10 +861,11 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 			if (!entry.reached || is_external(inst, entry)) {
 				continue;
 			}
-			scratch.clear();
-			AddConditions(inst.Arg(0), scratch);
-			if (!scratch.empty() && entry.conditions.includes(scratch)) {
+			if (IsImpliedBy(inst.Arg(0), entry.conditions)) {
 				inst.ReplaceUsesWith(inst.Arg(1).Resolve());
+				replaced++;
+			} else if (IsRefutedBy(inst.Arg(0), entry.conditions)) {
+				inst.ReplaceUsesWith(inst.Arg(2).Resolve());
 				replaced++;
 			}
 		}

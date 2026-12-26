@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <array>
-#include <unordered_map>
-#include <unordered_set>
+#include <cstdint>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -97,29 +97,59 @@ bool GuardRefutes(Value guard, Value target) {
 
 class LaneGuards {
 public:
+	explicit LaneGuards(const BlockList& blocks): m_blocks(blocks) {
+		size_t inst_count = 0;
+		for (auto* block: m_blocks) {
+			for (auto& inst: *block) {
+				inst.SetDefinition(0, static_cast<uint32_t>(++inst_count));
+			}
+		}
+		m_guards.resize(inst_count);
+		m_pinned.assign(inst_count, 0u);
+	}
+
+	~LaneGuards() {
+		for (auto* block: m_blocks) {
+			for (auto& inst: *block) {
+				inst.SetDefinition(0, 0u);
+			}
+		}
+	}
+
+	LaneGuards(const LaneGuards&)            = delete;
+	LaneGuards& operator=(const LaneGuards&) = delete;
+
 	void PinBlockRoots(const BlockList& blocks) {
 		for (const auto* block: blocks) {
 			for (const auto& root: {block->condition, block->indirect_target}) {
 				if (const auto* inst = root.Resolve().TryInstruction(); inst != nullptr) {
-					m_pinned.insert(inst);
+					const auto slot = inst->Definition(0);
+					if (slot != 0u && slot <= m_pinned.size()) {
+						m_pinned[slot - 1u] = 1u;
+					}
 				}
 			}
 		}
 	}
 
 	void RecordGuardOf(const Inst& inst) {
-		if (m_pinned.contains(&inst) || !IsForwardableLaneLocal(inst.GetOpcode()) || !inst.HasUses()) return;
+		const auto slot = inst.Definition(0);
+		if (slot == 0u || slot > m_pinned.size() || m_pinned[slot - 1u] != 0u ||
+		    !IsForwardableLaneLocal(inst.GetOpcode()) || !inst.HasUses()) {
+			return;
+		}
 		for (const auto& guard: Guards(inst.Uses().front())) {
 			uint32_t budget = 32u;
 			if (const auto common = FindCommonImpliedGuard(inst, guard, budget); !common.IsEmpty()) {
-				m_guards.emplace(&inst, common);
+				m_guards[slot - 1u] = common;
 				return;
 			}
 		}
 	}
 
 	bool ForwardIfEveryUseAllows(Inst& select) const {
-		if (m_pinned.contains(&select)) return false;
+		const auto slot = select.Definition(0);
+		if (slot != 0u && slot <= m_pinned.size() && m_pinned[slot - 1u] != 0u) return false;
 		const auto condition   = select.Arg(0).Resolve();
 		const auto reads_false = [&](const Use& use) {
 			if (use.user->Parent() == nullptr) return false;
@@ -168,9 +198,20 @@ private:
 	[[nodiscard]] std::array<Value, 2> Guards(const Use& use) const {
 		const auto* user = use.user;
 		if (user->Parent() == nullptr || !IsForwardableLaneLocal(user->GetOpcode())) return {};
-		const auto found = m_guards.find(user);
-		return {IsSelect(user->GetOpcode()) && use.operand == 1 ? user->Arg(0) : Value {},
-		        found != m_guards.end() ? found->second : Value {}};
+		Value select_guard {};
+		if (IsSelect(user->GetOpcode())) {
+			if (use.operand == 1) {
+				select_guard = user->Arg(0);
+			} else if (use.operand == 2) {
+				if (const auto* c_inst = user->Arg(0).Resolve().TryInstruction();
+				    c_inst != nullptr && c_inst->GetOpcode() == ValueOpcode::LogicalNot) {
+					select_guard = c_inst->Arg(0);
+				}
+			}
+		}
+		const auto  slot  = user->Definition(0);
+		const Value known = slot != 0u && slot <= m_guards.size() ? m_guards[slot - 1u] : Value {};
+		return {select_guard, known};
 	}
 
 	[[nodiscard]] bool IsGuardedBy(const Use& use, const Value& condition) const {
@@ -183,8 +224,9 @@ private:
 		return GuardRefutes(guards[0], condition) || GuardRefutes(guards[1], condition);
 	}
 
-	std::unordered_map<const Inst*, Value> m_guards;
-	std::unordered_set<const Inst*>        m_pinned;
+	const BlockList&     m_blocks;
+	std::vector<Value>   m_guards;
+	std::vector<uint8_t> m_pinned;
 };
 
 }
@@ -201,7 +243,7 @@ uint32_t ForwardGuardedSelects(const BlockList& blocks) {
 		if (has_select) break;
 	}
 	if (!has_select) return 0u;
-	LaneGuards guards;
+	LaneGuards guards(blocks);
 	guards.PinBlockRoots(blocks);
 	uint32_t forwarded = 0u;
 	for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
