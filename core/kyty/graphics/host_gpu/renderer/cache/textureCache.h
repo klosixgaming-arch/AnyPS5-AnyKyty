@@ -700,7 +700,8 @@ private:
 	                                                ImageId cached) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source, ImageAllocation allocation)
 	    KYTY_REQUIRES(m_lock);
-	void                        RefreshImage(ImageId id, bool discard_contents = false);
+	void                        RefreshImage(ImageId id, bool discard_contents = false,
+	                                         uint32_t view_base_level = 0, uint32_t view_level_count = 0);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
@@ -709,11 +710,11 @@ private:
 	bool                        QueueRefresh(ImageId id);
 	void                        UploadImages(std::vector<ImageId>& ids);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
-	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	void UploadImage(Image& image, Buffer& source, uint64_t source_offset, uint32_t dirty_mips = UINT32_MAX);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
-	void CommitGpuWrite(Image& image);
+	void CommitGpuWrite(Image& image, bool preserve_buffer_modified = false);
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) KYTY_REQUIRES(m_lock);
 	bool ClearImageRect(CommandBuffer& command, ImageId id, vk::Format format, uint32_t level,

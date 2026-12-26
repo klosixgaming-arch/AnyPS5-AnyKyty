@@ -2729,7 +2729,7 @@ bool TextureCache::CanDownload(const Image& image) const {
 	       info.LinearSize() != 0;
 }
 
-void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset, uint32_t dirty_mips) {
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto& info        = image.info;
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
@@ -2758,15 +2758,31 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 			const auto copies = info.BufferCopies(0);
 			auto promoted = m_tiler.GetScratchBuffer(R8HostBytes(info.LinearSize()), linear.buffer);
 			ConvertR8Copies(m_tiler, linear, promoted, copies, TileManager::R8Direction::Promote);
-			const auto host_copies = R8HostCopies(copies);
-			destination.Upload(host_copies, promoted.buffer, promoted.offset, promoted.size);
-			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
-			                           info.LinearSize());
+			auto host_copies = R8HostCopies(copies);
+			if (dirty_mips != UINT32_MAX) {
+				std::erase_if(host_copies, [&](const vk::BufferImageCopy& copy) {
+					return copy.imageSubresource.mipLevel < 32u &&
+					       (dirty_mips & (1u << copy.imageSubresource.mipLevel)) == 0u;
+				});
+			}
+			if (!host_copies.empty()) {
+				destination.Upload(host_copies, promoted.buffer, promoted.offset, promoted.size);
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
+				                           info.LinearSize());
+			}
 			return;
 		}
-		const auto copies = info.BufferCopies(linear.offset);
-		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
-		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+		auto copies = info.BufferCopies(linear.offset);
+		if (dirty_mips != UINT32_MAX) {
+			std::erase_if(copies, [&](const vk::BufferImageCopy& copy) {
+				return copy.imageSubresource.mipLevel < 32u &&
+				       (dirty_mips & (1u << copy.imageSubresource.mipLevel)) == 0u;
+			});
+		}
+		if (!copies.empty()) {
+			destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+		}
 		return;
 	}
 
@@ -2875,7 +2891,10 @@ void TextureCache::InitializeImage(ImageId id) {
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
-		UploadImage(image, *source, source_offset);
+		const uint32_t dirty_mips = (!image.IsDefinitelyCpuDirty() && image.IsPartialBufferModified())
+		                                ? image.BufferModifiedMips()
+		                                : UINT32_MAX;
+		UploadImage(image, *source, source_offset, dirty_mips);
 		image.ClearBufferModified();
 		if (image.ConsumeGpuOverwrittenByCpu()) {
 			image.ClearGpuModified();
@@ -3741,7 +3760,8 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 	return true;
 }
 
-void TextureCache::RefreshImage(ImageId id, bool discard_contents) {
+void TextureCache::RefreshImage(ImageId id, bool discard_contents, uint32_t view_base_level,
+                                uint32_t view_level_count) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id &&
 	    (m_slot_images[image.depth_id].info.metadata.stencil_compressed ||
@@ -3754,23 +3774,56 @@ void TextureCache::RefreshImage(ImageId id, bool discard_contents) {
 	    image.info.metadata.compression == VideoOutCompression::Uncompressed &&
 	    (!image.info.HasMetadata() || image.info.metadata.range.Empty() ||
 	     !HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size))) {
-		if (image.IsBufferModified() || image.IsCpuDirty() || image.IsMaybeCpuDirty()) {
-			if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
-				TrackImage(id);
+		if (image.info.resources.levels == 1u) {
+			if (image.IsBufferModified() || image.IsCpuDirty() || image.IsMaybeCpuDirty()) {
+				if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
+					TrackImage(id);
+				}
+				image.ClearBufferModified();
+				image.applied_clears.clear();
+				if (image.ConsumeGpuOverwrittenByCpu()) {
+					image.ClearGpuModified();
+				}
+				image.RefreshComplete();
+				SyncGpuModifiedPages(image);
 			}
-			image.ClearBufferModified();
-			image.applied_clears.clear();
-			if (image.ConsumeGpuOverwrittenByCpu()) {
-				image.ClearGpuModified();
-			}
-			image.RefreshComplete();
-			SyncGpuModifiedPages(image);
+			return;
 		}
-		return;
+		if (view_level_count == 1u && view_base_level < image.info.resources.levels && view_base_level < 32u) {
+			if (image.IsMaybeCpuDirty()) {
+				image.ResolveMaybeCpuHash(image.HashGuestEdges());
+				SyncGpuModifiedPages(image);
+			}
+			if (!image.IsDefinitelyCpuDirty()) {
+				if (image.IsMipRangeBufferModified(view_base_level, 1u)) {
+					if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
+						TrackImage(id);
+					}
+					if (!image.IsDefinitelyCpuDirty()) {
+						image.ClearBufferModifiedMip(view_base_level);
+						image.applied_clears.clear();
+						if (!image.IsBufferModified()) {
+							if (image.ConsumeGpuOverwrittenByCpu()) {
+								image.ClearGpuModified();
+							}
+							image.RefreshComplete();
+						}
+						SyncGpuModifiedPages(image);
+						return;
+					}
+				} else {
+					return;
+				}
+			}
+		}
 	}
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
 		SyncGpuModifiedPages(image);
+	}
+	if (!discard_contents && view_level_count != 0u && !image.IsDefinitelyCpuDirty() &&
+	    !image.IsMipRangeBufferModified(view_base_level, view_level_count)) {
+		return;
 	}
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
@@ -4669,7 +4722,7 @@ bool TextureCache::QueueRefresh(ImageId id) {
 	}
 	const auto binding = UploadBinding(image);
 	if (image.info.samples > 1 || binding == BindingType::DepthTarget || image.IsPartiallyCpuDirty() ||
-	    IsPromotedR8(image.info) ||
+	    image.IsPartialBufferModified() || IsPromotedR8(image.info) ||
 	    (!image.info.IsTiled() && image.info.GetColorTransform() != ColorTransform::None) ||
 	    (!image.IsBufferModified() && image.write_count == 0 && IsTargetImage(image) && WasDiscardedTarget(image))) {
 		InitializeImage(id);
@@ -4961,7 +5014,8 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc, bool 
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: texture requires rediscovery before final acquisition\n");
 	}
-	RefreshImage(id, discard_contents && desc.type == BindingType::Storage);
+	RefreshImage(id, discard_contents && desc.type == BindingType::Storage, desc.view_info.base_level,
+	             desc.view_info.level_count);
 	MaterializeHtileClear(id);
 	if (image.info.HasStencil() &&
 	    desc.info.data.address >= image.info.stencil.address &&
@@ -4973,7 +5027,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc, bool 
 	switch (desc.type) {
 		case BindingType::Texture: break;
 		case BindingType::Storage:
-			CommitGpuWrite(image);
+			CommitGpuWrite(image, image.IsPartialBufferModified());
 			TrackImageDownload(id, image);
 			break;
 		default: EXIT("TextureCache: invalid texture binding\n");
@@ -5134,11 +5188,13 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 	}
 }
 
-void TextureCache::CommitGpuWrite(Image& image) {
+void TextureCache::CommitGpuWrite(Image& image, bool preserve_buffer_modified) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
-	image.ClearBufferModified();
+	if (!preserve_buffer_modified) {
+		image.ClearBufferModified();
+	}
 	image.RefreshComplete();
 	image.MarkGpuModified();
 	SyncGpuModifiedPages(image);

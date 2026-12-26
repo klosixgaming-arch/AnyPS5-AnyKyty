@@ -5196,20 +5196,24 @@ bool RenderExecutor::CanDiscardStorageImage(const Image& image, const TextureCac
 	if ((overwrite.bound_flags & ShaderRecompiler::IR::ProvenImageOverwrite::BoundedYFlag) != 0u) {
 		cov_y = std::min<uint64_t>(cov_y, overwrite.image_extent[1]);
 	}
-	if (cov_x < image.info.extent.width || cov_y < image.info.extent.height) {
+	const auto& view = desc.view_info;
+	if (view.base_level >= image.info.resources.levels || view.base_level >= 32u || view.level_count != 1u ||
+	    view.base_layer != 0u || view.layer_count != 1u || image.info.TransferLayers() != 1u) {
 		return false;
 	}
+	const uint32_t mip_width  = std::max(1u, image.info.extent.width >> view.base_level);
+	const uint32_t mip_height = std::max(1u, image.info.extent.height >> view.base_level);
+	if (cov_x < mip_width || cov_y < mip_height) {
+		return false;
+	}
+	const bool extent_ok =
+	    (desc.info.extent.width == image.info.extent.width && desc.info.extent.height == image.info.extent.height) ||
+	    (view.base_level != 0u && desc.info.extent.width == mip_width && desc.info.extent.height == mip_height);
 	if (image.backing.image == nullptr || image.info.IsDepth() || image.info.HasStencil() || image.info.IsVolume() ||
 	    image.depth_id || image.is_depth_copy || image.is_stencil_copy || image.info.samples != 1 ||
 	    image.info.metadata.compression != VideoOutCompression::Uncompressed || image.info.IsBlock() ||
 	    desc.info.IsBlock() || IsPromotedR8(image.info) || image.binding.force_general ||
-	    image.info.extent.depth != 1u || desc.info.extent.width != image.info.extent.width ||
-	    desc.info.extent.height != image.info.extent.height) {
-		return false;
-	}
-	const auto& view = desc.view_info;
-	if (view.base_level != 0u || view.level_count != 1u || image.info.resources.levels != 1u ||
-	    view.base_layer != 0u || view.layer_count != 1u || image.info.TransferLayers() != 1u) {
+	    image.info.extent.depth != 1u || !extent_ok) {
 		return false;
 	}
 	if (view.type != vk::ImageViewType::e2D && view.type != vk::ImageViewType::e2DArray) {
