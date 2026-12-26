@@ -73,8 +73,7 @@ uint64_t                   g_recycled_bytes = 0;
 std::vector<RecycledImage> g_recycled_spilled;
 uint64_t                   g_recycled_spilled_bytes = 0;
 std::atomic<uint32_t>      g_current_frame {0};
-std::atomic<int64_t>       g_last_vma_budget_refresh_ns {0};
-constexpr int64_t          VmaBudgetRefreshIntervalNs = 250'000'000;
+constexpr int64_t          VmaBudgetRefreshIntervalNs = 100'000'000;
 std::atomic<size_t>        g_recycled_count {0};
 std::atomic<uint32_t>      g_recycled_oldest_frame {0};
 std::atomic<size_t>        g_recycled_spilled_count {0};
@@ -424,7 +423,7 @@ void GraphicContext::DestroyAllocator() {
 	}
 	DestroyRecycledImages(allocator, spill_allocator);
 	g_current_frame.store(0u, std::memory_order_relaxed);
-	g_last_vma_budget_refresh_ns.store(0, std::memory_order_relaxed);
+	m_last_vma_budget_refresh_ns.store(0, std::memory_order_relaxed);
 	if (small_texture_pool != nullptr) {
 		vmaDestroyPool(allocator, small_texture_pool);
 		small_texture_pool             = nullptr;
@@ -448,9 +447,10 @@ void GraphicContext::AdvanceFrame(uint32_t frame) {
 	const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                        std::chrono::steady_clock::now().time_since_epoch())
 	                        .count();
-	const auto last_ns = g_last_vma_budget_refresh_ns.load(std::memory_order_relaxed);
-	if (last_ns == 0 || now_ns < last_ns || now_ns - last_ns >= VmaBudgetRefreshIntervalNs) {
-		g_last_vma_budget_refresh_ns.store(now_ns, std::memory_order_relaxed);
+	const auto last_ns = m_last_vma_budget_refresh_ns.load(std::memory_order_relaxed);
+	if (last_ns == 0 || now_ns < last_ns || now_ns - last_ns >= VmaBudgetRefreshIntervalNs ||
+	    IsLowVramDiscreteGpu() || LocalMemoryCrowded()) {
+		m_last_vma_budget_refresh_ns.store(now_ns, std::memory_order_relaxed);
 		if (allocator != nullptr) {
 			vmaSetCurrentFrameIndex(allocator, frame);
 		}

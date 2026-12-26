@@ -288,6 +288,7 @@ private:
 	std::atomic<bool>     m_memory_override_enabled {false};
 	std::atomic<uint64_t> m_memory_budget_override {0};
 	std::atomic<uint64_t> m_memory_usage_override {0};
+	std::atomic<int64_t>  m_last_vma_budget_refresh_ns {0};
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;
