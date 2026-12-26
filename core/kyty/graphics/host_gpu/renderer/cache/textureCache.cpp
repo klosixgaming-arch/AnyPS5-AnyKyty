@@ -6058,7 +6058,11 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 		if (image.depth_id || !image.registered || image.backing.image == nullptr ||
 		    image.info.data.address != source || image.info.data.size != size ||
 		    !image.IsGpuModified() || image.IsBufferModified() || image.IsCpuDirty() ||
-		    !image.SafeToDownload() || image.info.HasMetadata() || image.info.HasStencil() ||
+		    !image.SafeToDownload() ||
+		    image.info.metadata.compression != VideoOutCompression::Uncompressed ||
+		    (image.info.HasMetadata() && !image.info.metadata.range.Empty() &&
+		     HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size)) ||
+		    image.info.HasStencil() ||
 		    image.info.IsDepth() || image.info.IsVolume() || image.info.samples != 1 ||
 		    IsPromotedR8(image.info) ||
 		    !(image.backing.usage & vk::ImageUsageFlagBits::eTransferSrc)) {
@@ -6089,7 +6093,8 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 		    image.info.pitch != src_info.pitch ||
 		    image.info.bytes_per_block != src_info.bytes_per_block ||
 		    image.info.GetColorTransform() != src_info.GetColorTransform() ||
-		    image.info.HasMetadata() || image.info.HasStencil() || image.info.IsDepth() ||
+		    image.info.metadata.compression != VideoOutCompression::Uncompressed ||
+		    image.info.HasStencil() || image.info.IsDepth() ||
 		    image.info.IsVolume() || IsPromotedR8(image.info) ||
 		    image.backing.image_type != src_backing.image_type ||
 		    image.backing.mip_levels != src_backing.mip_levels ||
@@ -6115,6 +6120,9 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 		CopyImage(target_id, source_id);
 		auto& target = m_slot_images[target_id];
 		CommitGpuWrite(target);
+		if (target.info.HasMetadata() && !target.info.metadata.range.Empty()) {
+			DropPendingMetaClears(target.info.metadata.range.address, target.info.metadata.range.size);
+		}
 		TouchImage(target);
 	}
 	return true;
@@ -6612,6 +6620,26 @@ void TextureCache::UpdatePendingMetaBoundsLocked() {
 		m_pending_meta_end.store(last_address + last.size, std::memory_order_relaxed);
 	}
 	m_pending_meta_count.store(m_pending_meta_clears.size(), std::memory_order_release);
+}
+
+bool TextureCache::HasPendingMetaClear(uint64_t address, uint64_t size) {
+	if (size == 0 || m_pending_meta_count.load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	const uint64_t end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	if (end <= m_pending_meta_begin.load(std::memory_order_relaxed) ||
+	    address >= m_pending_meta_end.load(std::memory_order_relaxed) || !MaybePendingMeta(address, end)) {
+		return false;
+	}
+	Common::ScopedLock lock {m_pending_meta_lock};
+	auto               it = m_pending_meta_clears.lower_bound(address);
+	if (it != m_pending_meta_clears.begin()) {
+		const auto previous = std::prev(it);
+		if (previous->first + previous->second.size > address) {
+			return true;
+		}
+	}
+	return it != m_pending_meta_clears.end() && it->first < end;
 }
 
 void TextureCache::DropPendingMetaClears(uint64_t address, uint64_t size) {
