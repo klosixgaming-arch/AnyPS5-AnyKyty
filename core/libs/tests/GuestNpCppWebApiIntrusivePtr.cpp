@@ -789,7 +789,6 @@ static void TestTerminateReleasesArena() {
     Require(fresh.currentInuseSize == 0);
     auto* reused = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));
     Require(reused != nullptr);
-    NpCppWebApiContextDeallocate(&context, body);
     NpCppWebApiContextDeallocate(&context, reused);
     Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
     std::size_t available = 0;

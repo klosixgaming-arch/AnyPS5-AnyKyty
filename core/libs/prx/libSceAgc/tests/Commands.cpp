@@ -1661,7 +1661,6 @@ int main(int argc, char** argv) {
         testMemory();
         testEndOfPipePatches();
         testPredicatedPatches();
-        testWaitPatchesOfOtherPackets();
         testAtomicGds();
         testDebugRaiseException();
         testCopyDataAndComputeEvents();

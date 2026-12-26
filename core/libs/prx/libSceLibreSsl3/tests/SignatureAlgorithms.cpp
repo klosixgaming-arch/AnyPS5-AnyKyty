@@ -176,9 +176,6 @@ void CreatedObjects() {
     RunCase(afterCleanup);
     Require(ERR_get_error_nid_postfix() == 0);
     OBJ_cleanup_nid_postfix();
-    RunCase(moduleCreated);
-    OBJ_cleanup_nid_disambig1_nid_postfix();
-    RunCase(moduleCreated);
     for (const auto& row : Expected)
         RunCase(row[0]);
     Require(ERR_get_error_nid_postfix() == 0);

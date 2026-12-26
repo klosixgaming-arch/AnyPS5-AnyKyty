@@ -1,14 +1,15 @@
-#include "prx/libSceRudp/include/Api.hpp"
-#include "SceTypes.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
+#include <latch>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -62,11 +63,8 @@ struct Condition : TimedWait::Condition {
 
 namespace {
 
-constexpr int NotInitialized = static_cast<int>(0x80770001u);
 constexpr int Cancelled = static_cast<int>(0x80770014u);
-constexpr int InvalidPoll = static_cast<int>(0x8077001Fu);
 constexpr std::uint64_t Forever = std::numeric_limits<std::uint64_t>::max();
-constexpr int Rounds = 20;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -74,34 +72,30 @@ void Require(bool condition, const char* message) {
     std::abort();
 }
 
-struct Round {
-    int callResult;
-    int backWhenReturned;
-    std::vector<int> results;
-};
-
 template <typename Call>
-Round RunRound(int poll, const std::vector<std::uint64_t>& timeouts, Call call) {
-    std::atomic<int> entering{0};
-    std::atomic<int> back{0};
-    std::vector<int> results(timeouts.size(), 0);
+void CheckDrain(std::initializer_list<std::uint64_t> timeouts, Call call) {
+    const int poll = sceRudpPollCreate(1);
+    Require(poll > 0, "sceRudpPollCreate failed");
+    std::latch registered(static_cast<std::ptrdiff_t>(timeouts.size()));
     std::vector<std::thread> waiters;
-    for (std::size_t index = 0; index < timeouts.size(); ++index) {
-        waiters.emplace_back([&, index] {
+    for (const auto timeout : timeouts) {
+        waiters.emplace_back([poll, timeout, &registered] {
+            ObservedWait::registered = &registered;
             std::array<RudpPollEvent, 4> events{};
-            entering.fetch_add(1);
-            results[index] = sceRudpPollWait(poll, events.data(), static_cast<std::uint32_t>(events.size()), timeouts[index]);
-            back.fetch_add(1);
+            const int result = sceRudpPollWait(poll, events.data(), events.size(), timeout);
+            Require(result == Cancelled, "a poll waiter did not return 0x80770014");
         });
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (entering.load() != static_cast<int>(timeouts.size()) && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const int callResult = call();
-    const int backWhenReturned = back.load();
+    registered.wait();
+    ObservedWait::blocked = false;
+    call(poll);
+    Require(ObservedWait::blocked, "teardown did not wait for the registered waiters");
+    {
+        std::lock_guard lock(g_mutex);
+        Require(!g_polls.contains(poll), "teardown left the poll registered");
+        Require(!g_polls_leaving.contains(poll), "teardown returned with waiters still registered");
+    }
     for (auto& waiter : waiters) waiter.join();
-    return {callResult, backWhenReturned, results};
 }
 
 void CheckCancelWhileDraining() {
