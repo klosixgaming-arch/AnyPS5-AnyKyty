@@ -202,7 +202,7 @@ public:
 	Psr::Shader ComputePsrShader(uint64_t data_addr);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
 	std::optional<bool> CompareMemory(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
-	                                  bool wait = false);
+	                                  bool wait = false, bool* same_queue_gpu_wait = nullptr);
 
 	void Execute(GpuOperation& operation);
 
@@ -341,6 +341,7 @@ private:
 	const bool                          m_labels_around_gpu_writes = LabelsAroundGpuWrites();
 #endif
 	bool m_wait_since_operation = false;
+	bool m_cpu_wait_since_operation = false;
 	bool m_acquire_since_operation = true;
 
 public:
