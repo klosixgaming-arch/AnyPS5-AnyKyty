@@ -58,11 +58,13 @@ const ShaderRecompiler::IR::ResourceSnapshot g_table_no_resources {};
 
 }
 
-static bool TableReadRun(uint64_t address, uint32_t count, uint32_t* out) {
+static bool TableReadRun(RenderContext& context, uint64_t address, uint32_t count, uint32_t* out) {
 	const uint64_t bytes = uint64_t {count} * 4u;
 	if ((address & 3u) != 0 || !GuestRange {address, bytes}.Valid()) return false;
-	if (Libs::LibKernel::Memory::MayFaultOnGpuRead(address, bytes))
+	if (Libs::LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) {
+		if (context.GetBufferCache().HasGpuDirtyBytes(address, bytes)) return false;
 		return Libs::LibKernel::Memory::TryReadAroundGpuWrites(address, out, bytes);
+	}
 	return Libs::LibKernel::Memory::TryReadBacking(address, out, bytes);
 }
 
@@ -1274,7 +1276,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
                     return true;
                 }
             }
-            return TableReadRun(address, count, out);
+            return TableReadRun(context, address, count, out);
 		}
 	} reader {m_context};
 	const auto locate = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
