@@ -144,6 +144,7 @@ void CommandBuffer::EndRendering() const {
 		m_context.GetOcclusionQueries().OnEndRendering(recorder);
 		recorder.endRendering();
 		m_rendering = false;
+		m_context.AdvancePassSyncEpoch();
 	}
 	if (m_pending_shader_writes) {
 		ShaderWriteBarrier(Handle(), std::exchange(m_pending_shader_writes, {}));

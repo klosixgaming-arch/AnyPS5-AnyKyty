@@ -160,6 +160,7 @@ public:
 	void EnsureRangeContents(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NoImageStartsAt(uint64_t vaddr) const noexcept;
 	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept { return buffer != nullptr && buffer == m_storage.get(); }
+	[[nodiscard]] Buffer* MirrorBuffer() const noexcept { return m_storage.get(); }
 	[[nodiscard]] std::pair<uint64_t, uint64_t> OwnedRun(uint64_t vaddr, uint64_t size, uint64_t low, uint64_t high) const;
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainRange(uint64_t vaddr, uint64_t size, bool is_written,
 	                                                       bool       is_texel_buffer = false,
@@ -185,6 +186,7 @@ public:
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainRangeForImage(uint64_t vaddr, uint64_t size);
 	void StreamGuestData(uint8_t* destination, uint64_t vaddr, uint64_t size);
 	[[nodiscard]] std::optional<uint64_t> StreamGuestRange(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] std::pair<Buffer*, uint64_t> StreamReadRange(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] std::optional<uint64_t> FindStreamCopy(uint64_t vaddr, uint64_t size);
 	void NoteStreamCopy(uint64_t vaddr, uint64_t size, uint64_t offset);
 	void SetStreamInPlace(bool in_place) noexcept { m_stream_in_place = in_place; }

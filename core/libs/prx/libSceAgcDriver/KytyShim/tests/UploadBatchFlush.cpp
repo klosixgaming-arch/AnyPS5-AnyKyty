@@ -299,6 +299,95 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		}
 	}
 
+	{
+		constexpr uint64_t StreamBytes = 6336;
+		std::array<uint32_t, StreamBytes / sizeof(uint32_t)> expected_v1 {};
+		std::array<uint32_t, StreamBytes / sizeof(uint32_t)> expected_v2 {};
+		for (size_t i = 0; i < expected_v1.size(); ++i) {
+			expected_v1[i] = 0x51000000u ^ static_cast<uint32_t>(i * 0x9e3779b1u);
+			expected_v2[i] = 0x62000000u ^ static_cast<uint32_t>(i * 0x85ebca6bu);
+		}
+		Libs::LibKernel::Memory::WriteBacking(base, expected_v1.data(), StreamBytes);
+		buffers.InvalidateMemory(base, StreamBytes);
+
+		const uint64_t epoch0 = renderer.PassSyncEpoch();
+		renderer.NoteOperation(100, false, false);
+		const uint64_t epoch1 = renderer.PassSyncEpoch();
+		if (epoch1 != epoch0 + 1) {
+			return "PassSyncEpoch did not advance on new submit_id";
+		}
+		renderer.NoteOperation(100, false, false);
+		if (renderer.PassSyncEpoch() != epoch1) {
+			return "PassSyncEpoch advanced without submit, wait, or guest_sync";
+		}
+		renderer.NoteOperation(100, false, true);
+		if (renderer.PassSyncEpoch() != epoch1 + 1) {
+			return "PassSyncEpoch did not advance on guest_sync";
+		}
+		renderer.NoteOperation(100, true, false);
+		const uint64_t epoch2 = renderer.PassSyncEpoch();
+		if (epoch2 != epoch1 + 2) {
+			return "PassSyncEpoch did not advance on after_wait";
+		}
+
+		auto&       cmd = scheduler.Current();
+		RenderState empty_pass {};
+		empty_pass.width      = 1;
+		empty_pass.height     = 1;
+		empty_pass.num_layers = 1;
+		cmd.BeginRendering(empty_pass);
+		if (!cmd.IsRendering() || renderer.PassSyncEpoch() != epoch2) {
+			return "BeginRendering changed PassSyncEpoch unexpectedly";
+		}
+
+		const auto s1 = buffers.StreamReadRange(base, StreamBytes);
+		if (s1.first == nullptr || buffers.InMirror(s1.first)) {
+			return "StreamReadRange failed to stream CPU-modified index-sized range";
+		}
+		if (!cmd.IsRendering() || renderer.PassSyncEpoch() != epoch2) {
+			return "StreamReadRange broke an active render pass";
+		}
+		const auto s2 = buffers.StreamReadRange(base, StreamBytes);
+		if (s2 != s1) {
+			return "StreamReadRange did not reuse memoized stream copy within the same DrawWindow";
+		}
+		cmd.EndRendering();
+		if (cmd.IsRendering() || renderer.PassSyncEpoch() != epoch2 + 1) {
+			return "EndRendering did not advance PassSyncEpoch";
+		}
+		cmd.EndRendering();
+		if (renderer.PassSyncEpoch() != epoch2 + 1) {
+			return "redundant EndRendering advanced PassSyncEpoch";
+		}
+
+		download.CopyFrom(scheduler.Current(), *s1.first, s1.second, 0, StreamBytes);
+		scheduler.Finish();
+		download.Invalidate(0, StreamBytes);
+		const auto* got_v1 = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+		for (size_t i = 0; i < expected_v1.size(); ++i) {
+			if (got_v1[i] != expected_v1[i]) {
+				return "StreamReadRange copied unexpected initial bytes";
+			}
+		}
+
+		Libs::LibKernel::Memory::WriteBacking(base, expected_v2.data(), StreamBytes);
+		buffers.InvalidateMemory(base, StreamBytes);
+		renderer.GetRenderExecutor().AdvanceDrawWindow();
+		const auto s3 = buffers.StreamReadRange(base, StreamBytes);
+		if (s3.first == nullptr || buffers.InMirror(s3.first)) {
+			return "StreamReadRange failed after DrawWindow advance";
+		}
+		download.CopyFrom(scheduler.Current(), *s3.first, s3.second, 0, StreamBytes);
+		scheduler.Finish();
+		download.Invalidate(0, StreamBytes);
+		const auto* got_v2 = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+		for (size_t i = 0; i < expected_v2.size(); ++i) {
+			if (got_v2[i] != expected_v2[i]) {
+				return "StreamReadRange returned stale bytes after DrawWindow advance";
+			}
+		}
+	}
+
 	return nullptr;
 }
 
