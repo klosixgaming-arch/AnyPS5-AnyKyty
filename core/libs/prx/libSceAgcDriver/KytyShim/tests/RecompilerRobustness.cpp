@@ -1948,6 +1948,152 @@ bool DenormElisionMinMaxSat() {
 	return true;
 }
 
+bool F32RangeAndSelectCse() {
+	namespace Recompiler = KytyFuzz::Recompiler;
+	namespace IR         = KytyFuzz::IR;
+	namespace Gfx        = KytyFuzz::Gfx;
+	const auto compile   = [](std::span<const uint32_t> words, std::vector<uint32_t>& spirv) -> bool {
+		Common::SoftExitScope soft;
+		auto                  profile = KytyFuzz::Profile();
+		profile.float_min_max         = Recompiler::Spirv::FloatMinMax::OtherNanSelect;
+		profile.relaxed_float         = false;
+		std::vector<uint32_t> user_data(16u, 0u);
+		user_data[8]  = 0x10000u;
+		user_data[9]  = 0u;
+		user_data[10] = 4096u;
+		user_data[11] = 0xfacu | (4u << 12u) | (1u << 24u) | (3u << 28u);
+		Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = 64;
+		compute.host_subgroup_size = 64;
+		compute.threads_num[0]     = 64;
+		compute.threads_num[1]     = 1;
+		compute.threads_num[2]     = 1;
+		compute.thread_ids_num     = 1;
+		Recompiler::CompileOptions options;
+		options.stage              = KytyFuzz::ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x99f32004ull;
+		options.profile            = &profile;
+		options.user_data          = user_data;
+		options.input_info.compute = &compute;
+		const auto source     = Recompiler::PrepareShaderSource(words, options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		IR::ResourceSpecialization specialization;
+		specialization.buffers.resize(translated.program.info.buffers.size());
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		std::string validation;
+		if (compiled.spirv.empty() || !KytyFuzz::Valid(compiled.spirv, validation)) {
+			std::printf("f32-range-and-select-cse: FAILED invalid SPIR-V: %s\n", validation.c_str());
+			return false;
+		}
+		spirv = std::move(compiled.spirv);
+		return true;
+	};
+	struct Counts {
+		uint32_t isnan          = 0;
+		uint32_t nclamp         = 0;
+		uint32_t nmax           = 0;
+		uint32_t select         = 0;
+		uint32_t fge            = 0;
+		uint32_t fabs           = 0;
+		uint32_t min_norm_const = 0;
+	};
+	const auto scan = [](const std::vector<uint32_t>& spirv) -> Counts {
+		Counts c {};
+		for (size_t off = 5u; off < spirv.size();) {
+			const uint32_t cnt = spirv[off] >> 16u;
+			if (cnt == 0u || off + cnt > spirv.size()) break;
+			const auto op = static_cast<spv::Op>(spirv[off] & 0xffffu);
+			if (op == spv::OpIsNan) ++c.isnan;
+			else if (op == spv::OpSelect) ++c.select;
+			else if (op == spv::OpFOrdGreaterThanEqual) ++c.fge;
+			else if (op == spv::OpConstant && cnt == 4u && spirv[off + 3u] == 0x00800000u) ++c.min_norm_const;
+			else if (op == spv::OpExtInst && cnt >= 6u && spirv[off + 4u] == GLSLstd450FAbs) ++c.fabs;
+			else if (op == spv::OpExtInst && cnt >= 6u && spirv[off + 4u] == 81u) ++c.nclamp;
+			else if (op == spv::OpExtInst && cnt >= 6u && spirv[off + 4u] == 80u) ++c.nmax;
+			off += cnt;
+		}
+		return c;
+	};
+	const std::vector<uint32_t> sat_mul_add_u32 {
+	    0x7e000200u, 0xd5038004u, 0x00010100u, 0x100808ffu, 0x437f0000u, 0x060808f2u, 0x7e080f04u,
+	    0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> clamp_s32 {
+	    0x7e000200u, 0x200800ffu, 0xc2c80000u, 0x1e0808ffu, 0x42c80000u, 0x7e081104u,
+	    0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> med3_u32 {
+	    0x7e000200u, 0x7e0202ffu, 0x447fc000u, 0xd5570004u, 0x04050100u, 0x7e080f04u,
+	    0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> overflow_u32 {
+	    0x7e000200u, 0xd5038004u, 0x00010100u, 0x100808ffu, 0x4f9502f9u, 0x7e080f04u,
+	    0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> lower_only_u32 {
+	    0x7e000200u, 0xd5038004u, 0x00010100u, 0x060808f3u, 0x7e080f04u,
+	    0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> rcp_ge_one {
+	    0x7e000200u, 0xd5038004u, 0x00010100u, 0x060808f4u, 0x7e085504u,
+	    0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	const std::vector<uint32_t> cmp_ge_one {
+	    0x7e000200u, 0x7e020281u, 0xd5038004u, 0x00010100u, 0x060808f2u,
+	    0x7c020900u, 0x02080280u, 0xe0780000u, 0x80020400u, 0xbf810000u,
+	};
+	std::vector<uint32_t> spv;
+	if (!compile(sat_mul_add_u32, spv)) return false;
+	const auto c1 = scan(spv);
+	if (c1.nclamp != 1u || c1.isnan != 0u || c1.fge != 0u) {
+		std::printf("f32-range-and-select-cse: FAILED sat_mul_add_u32 nclamp=%u isnan=%u fge=%u\n",
+		            c1.nclamp, c1.isnan, c1.fge);
+		return false;
+	}
+	if (!compile(clamp_s32, spv)) return false;
+	const auto c2 = scan(spv);
+	if (c2.nclamp != 0u || c2.isnan != 0u || c2.fge != 0u) {
+		std::printf("f32-range-and-select-cse: FAILED clamp_s32 nclamp=%u isnan=%u fge=%u select=%u\n",
+		            c2.nclamp, c2.isnan, c2.fge, c2.select);
+		return false;
+	}
+	if (!compile(med3_u32, spv)) return false;
+	const auto c3 = scan(spv);
+	if (c3.nclamp != 0u || c3.isnan != 0u || c3.fge != 0u) {
+		std::printf("f32-range-and-select-cse: FAILED med3_u32 nclamp=%u isnan=%u fge=%u select=%u\n",
+		            c3.nclamp, c3.isnan, c3.fge, c3.select);
+		return false;
+	}
+	if (!compile(overflow_u32, spv)) return false;
+	const auto c4 = scan(spv);
+	if (c4.fge == 0u) {
+		std::printf("f32-range-and-select-cse: FAILED overflow_u32 lost upper-bound guard\n");
+		return false;
+	}
+	if (!compile(lower_only_u32, spv)) return false;
+	const auto c5 = scan(spv);
+	if (c5.nmax == 0u || c5.fge != 0u || c5.isnan != 0u) {
+		std::printf("f32-range-and-select-cse: FAILED lower_only_u32 nmax=%u fge=%u isnan=%u\n",
+		            c5.nmax, c5.fge, c5.isnan);
+		return false;
+	}
+	if (!compile(rcp_ge_one, spv)) return false;
+	const auto c6 = scan(spv);
+	if (c6.min_norm_const != 0u) {
+		std::printf("f32-range-and-select-cse: FAILED rcp_ge_one still emitted denorm flush\n");
+		return false;
+	}
+	if (!compile(cmp_ge_one, spv)) return false;
+	const auto c7 = scan(spv);
+	if (c7.fabs != 0u || c7.min_norm_const != 0u) {
+		std::printf("f32-range-and-select-cse: FAILED cmp_ge_one fabs=%u min_norm_const=%u\n",
+		            c7.fabs, c7.min_norm_const);
+		return false;
+	}
+	return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -2108,6 +2254,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!DenormElisionMinMaxSat()) return 1;
 		std::printf("denorm-elision-minmax-sat: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "f32-range-and-select-cse") {
+		found = true;
+		if (!F32RangeAndSelectCse()) return 1;
+		std::printf("f32-range-and-select-cse: ok\n");
 	}
 	if (!found) {
 		std::printf("kyty_shim_recompiler_robustness: unknown case %s\n", argv[1]);
