@@ -5447,11 +5447,21 @@ bool TextureCache::ClearImageRect(CommandBuffer& command, ImageId id, vk::Format
 	    static_cast<uint64_t>(rect.offset.y) + rect.extent.height > mip_h) {
 		return false;
 	}
+	const bool full_image = level == 0u && image.info.resources.levels == 1u &&
+	                        layer == 0u && image.backing.layers == 1u &&
+	                        rect.offset.x == 0 && rect.offset.y == 0 &&
+	                        rect.extent.width == mip_w && rect.extent.height == mip_h;
 	TrackImage(id);
 	if (image.IsBufferModified() || image.IsCpuDirty()) {
-		InitializeImage(id);
-		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
-			EXIT("TextureCache: image rect clear retained guest ownership\n");
+		if (full_image) {
+			if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
+				TrackImage(id);
+			}
+		} else {
+			InitializeImage(id);
+			if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
+				EXIT("TextureCache: image rect clear retained guest ownership\n");
+			}
 		}
 	}
 	command.EndRendering();

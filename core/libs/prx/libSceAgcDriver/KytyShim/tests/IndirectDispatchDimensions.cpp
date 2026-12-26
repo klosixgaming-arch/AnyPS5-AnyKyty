@@ -734,6 +734,7 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 	const auto inc_code_addr = base + 256u;
 	const auto img_unorm     = base + Page;
 	const auto img_uint      = base + 2 * Page;
+	const auto img_srgb      = base + 3 * Page;
 	std::memcpy(reinterpret_cast<void*>(code_addr), ColorImage2DClearShader.data(),
 	            ColorImage2DClearShader.size() * sizeof(uint32_t));
 	auto inclusive_clear_shader = ColorImage2DClearShader;
@@ -906,6 +907,78 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 				}
 			}
 		}
+
+		std::array<uint32_t, Width * Height> srgb_seed {};
+		srgb_seed.fill(0x11223344u);
+		Libs::LibKernel::Memory::WriteBacking(img_srgb, srgb_seed.data(), sizeof(srgb_seed));
+		ImageInfo srgb_info {};
+		srgb_info.data.address    = img_srgb;
+		srgb_info.pixel_format    = vk::Format::eR8G8B8A8Srgb;
+		srgb_info.guest_format    = Prospero::BufferFormat::k8_8_8_8Srgb;
+		srgb_info.extent          = vk::Extent3D {Width, Height, 1u};
+		srgb_info.pitch           = Width;
+		srgb_info.bytes_per_block = 4u;
+		srgb_info.tile_mode       = Prospero::TileMode::kLinear;
+		srgb_info.UpdateSize();
+		ImageViewInfo srgb_view {};
+		srgb_view.format = vk::Format::eR8G8B8A8Srgb;
+		srgb_view.type   = vk::ImageViewType::e2D;
+		srgb_view.usage  = vk::ImageUsageFlagBits::eColorAttachment;
+		TextureCache::ImageDesc srgb_desc {srgb_info, srgb_view, TextureCache::BindingType::RenderTarget};
+		const auto              srgb_id = renderer.GetTextureCache().FindImage(srgb_desc, true);
+		Require(static_cast<bool>(srgb_id), "could not pre-register sRGB backing image");
+
+		const auto srgb_unorm_desc = make_img(img_srgb, Prospero::BufferFormat::k8_8_8_8UNorm, 0xfacu);
+		const std::array<uint32_t, 4> srgb_full_color {0x3f800000u, 0x3f000000u, 0x3e800000u, 0x3f800000u};
+		const auto work_before_srgb_full = CommandRecorder::RecordedWorkOps();
+		dispatch_clear(processor, srgb_unorm_desc, srgb_full_color, 0u, 0u, Width, Height, Width / 8u,
+		               Height / 8u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_srgb_full,
+		        "mutable-format full-mip 2D color clear fell back to compute dispatch");
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		std::array<uint32_t, Width * Height> srgb_obs {};
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_srgb, srgb_obs.data(), sizeof(srgb_obs)),
+		        "could not read back mutable-format full-mip clear image");
+		for (uint32_t i = 0; i < Width * Height; ++i) {
+			const uint32_t p = srgb_obs[i];
+			const uint32_t r = p & 0xffu;
+			const uint32_t g = (p >> 8u) & 0xffu;
+			const uint32_t b = (p >> 16u) & 0xffu;
+			const uint32_t a = (p >> 24u) & 0xffu;
+			Require(r == 0xffu && (g == 0x7fu || g == 0x80u) && (b == 0x3fu || b == 0x40u) && a == 0xffu,
+			        "mutable-format full-mip clear wrote wrong bytes or applied sRGB encoding");
+		}
+
+		const std::array<uint32_t, 4> srgb_sub_color {0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u};
+		const auto work_before_srgb_sub = CommandRecorder::RecordedWorkOps();
+		dispatch_clear(processor, srgb_unorm_desc, srgb_sub_color, 4u, 4u, 8u, 8u, 1u, 1u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_srgb_sub,
+		        "mutable-format sub-rect 2D color clear fell back to compute dispatch");
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_srgb, srgb_obs.data(), sizeof(srgb_obs)),
+		        "could not read back mutable-format sub-rect clear image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const uint32_t p      = srgb_obs[y * Width + x];
+				const uint32_t r      = p & 0xffu;
+				const uint32_t g      = (p >> 8u) & 0xffu;
+				const uint32_t b      = (p >> 16u) & 0xffu;
+				const uint32_t a      = (p >> 24u) & 0xffu;
+				const bool     inside = x >= 4u && x < 12u && y >= 4u && y < 12u;
+				if (inside) {
+					Require((r == 0x3fu || r == 0x40u) && (g == 0x7fu || g == 0x80u) &&
+					            (b == 0xbfu || b == 0xc0u) && a == 0xffu,
+					        "mutable-format sub-rect clear produced wrong interior texel");
+				} else {
+					Require(r == 0xffu && (g == 0x7fu || g == 0x80u) && (b == 0x3fu || b == 0x40u) &&
+					            a == 0xffu,
+					        "mutable-format sub-rect clear modified exterior texel");
+				}
+			}
+		}
+		IndirectDispatchTestAccess::DiscardGpuWrites(cache, img_srgb, Page);
 	}
 	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap 2D-color-clear memory");
 }
