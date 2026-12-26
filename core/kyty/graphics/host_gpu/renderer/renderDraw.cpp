@@ -2643,29 +2643,32 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	    });
 	const bool store_template =
 	    template_key != 0 && (draw_template != nullptr ? !template_held : !DrawTemplateRefused(template_key));
-	PreparedVertexBuffers vertex_bindings;
-	PreparedIndexBuffer   index_binding;
-	vk::DeviceAddress     mesh_indices = 0;
-	if (!mesh_active) {
-		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
-		index_binding = PrepareIndexBuffer(buffer, index_source);
-	} else if (draw.indexed) {
-		const auto [indices, offset] =
-		    m_context.GetBufferCache().ObtainRange(index_begin, index_end - index_begin, false);
-		mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
-	}
+	PreparedVertexBuffers        vertex_bindings;
+	PreparedIndexBuffer          index_binding;
+	vk::DeviceAddress            mesh_indices = 0;
 	std::pair<Buffer*, uint64_t> args_buffer {};
 	std::pair<Buffer*, uint64_t> count_buffer {};
-	if (emit.indirect.address != 0) {
-		const auto size = static_cast<uint64_t>(emit.indirect.count - 1) * emit.indirect.stride +
-		                  (draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
-		                                : sizeof(vk::DrawIndirectCommand));
-		args_buffer = m_context.GetBufferCache().ObtainRange(emit.indirect.address, size, false);
-		EXIT_IF((args_buffer.second & 3u) != 0);
-		if (emit.indirect.count_address != 0) {
-			count_buffer = m_context.GetBufferCache().ObtainRange(emit.indirect.count_address,
-			                                                       sizeof(uint32_t), false);
-			EXIT_IF(count_buffer.first == nullptr || (count_buffer.second & 3u) != 0);
+	{
+		const BufferCache::ScopedUploadBatch upload_batch(m_context.GetBufferCache());
+		if (!mesh_active) {
+			AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
+			index_binding = PrepareIndexBuffer(buffer, index_source);
+		} else if (draw.indexed) {
+			const auto [indices, offset] =
+			    m_context.GetBufferCache().ObtainRange(index_begin, index_end - index_begin, false);
+			mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
+		}
+		if (emit.indirect.address != 0) {
+			const auto size = static_cast<uint64_t>(emit.indirect.count - 1) * emit.indirect.stride +
+			                  (draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
+			                                : sizeof(vk::DrawIndirectCommand));
+			args_buffer = m_context.GetBufferCache().ObtainRange(emit.indirect.address, size, false);
+			EXIT_IF((args_buffer.second & 3u) != 0);
+			if (emit.indirect.count_address != 0) {
+				count_buffer = m_context.GetBufferCache().ObtainRange(emit.indirect.count_address,
+				                                                       sizeof(uint32_t), false);
+				EXIT_IF(count_buffer.first == nullptr || (count_buffer.second & 3u) != 0);
+			}
 		}
 	}
 	vk::ImageAspectFlags feedback_aspects;

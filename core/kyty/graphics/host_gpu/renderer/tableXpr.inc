@@ -2235,6 +2235,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	};
 	std::array<vk::DeviceAddress, 2> blocks {};
 	vk::PipelineStageFlags           write_stages {};
+	std::optional<BufferCache::ScopedUploadBatch> upload_batch;
+	if (spec_state == nullptr) {
+		upload_batch.emplace(buffer_cache);
+	}
 	TablePrepareBda(active, user_data);
 	const auto registration = buffer_cache.RegistrationEpoch();
 	if (!TableBlocks(active, user_data, blocks, &write_stages))
@@ -2269,6 +2273,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		});
 		if (indices.first == nullptr) return Spec::Refuse("table: index buffer"), TableResult::Native;
 	}
+	upload_batch.reset();
 	if (buffer_cache.RegistrationEpoch() != registration)
 		return LiveCounters::Add(LiveCounters::TableRegistered), Spec::Refuse("table: buffers registered"), TableResult::Native;
 	if (spec_state != nullptr && spec_state->refused != nullptr) return TableResult::Native;

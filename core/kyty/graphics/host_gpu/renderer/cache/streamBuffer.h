@@ -88,6 +88,10 @@ public:
 	              uint64_t destination_offset, uint64_t size);
 	void Fill(uint64_t offset, uint64_t size, uint32_t value);
 
+	[[nodiscard]] static vk::PipelineStageFlags2 AccessStages(const GraphicContext& graphics) noexcept;
+	[[nodiscard]] static vk::AccessFlags2        WriteAccess(const GraphicContext& graphics) noexcept;
+	[[nodiscard]] static vk::AccessFlags2        ReadWriteAccess(const GraphicContext& graphics) noexcept;
+
 protected:
 	[[nodiscard]] GraphicContext&   Graphics() const noexcept { return *m_graphics; }
 	[[nodiscard]] CommandScheduler& Scheduler() const noexcept { return *m_scheduler; }
