@@ -1815,6 +1815,43 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	auto* const host_copies    = spec == nullptr && upload.IsCoherent() && GuestGpu::IsGpuThread()
 	                                 ? m_context.GetCommandScheduler().HostCopies()
 	                                 : nullptr;
+	const auto upload_stage_block = [&](uint32_t s, bool allow_dedup) -> bool {
+		const auto& stage_block = table.blocks[s];
+		const auto  bytes       = stage_block.size() * sizeof(uint32_t);
+		const bool  dedup       = spec == nullptr && Role() == 0;
+		const auto  cur_tick    = dedup ? m_context.GetCommandScheduler().CurrentTick() : 0u;
+		const auto  cur_lap     = dedup ? upload.Lap() : 0u;
+		auto&       cached      = table.block_upload[s];
+		if (dedup && allow_dedup && cached.tick == cur_tick && cached.lap == cur_lap &&
+		    cached.words.size() == stage_block.size() &&
+		    std::memcmp(cached.words.data(), stage_block.data(), bytes) == 0) {
+			blocks[s] = cached.device;
+			return true;
+		}
+		std::optional<uint64_t> copied;
+		if (host_copies != nullptr) {
+			if (auto [mapped, offset] = upload.Map(bytes, 16); mapped != nullptr) {
+				host_copies->CopyInline(mapped, stage_block.data(), bytes);
+				upload.Commit();
+				copied = offset;
+			}
+		} else {
+			copied = spec == nullptr ? std::optional<uint64_t> {upload.Copy(stage_block.data(), bytes, 16)}
+			                         : upload.TryCopy(stage_block.data(), bytes, 16);
+		}
+		if (!copied) return false;
+		blocks[s] = upload.BufferDeviceAddress() + *copied;
+		if (dedup) {
+			cached.tick   = m_context.GetCommandScheduler().CurrentTick();
+			cached.lap    = upload.Lap();
+			cached.device = blocks[s];
+			cached.words.assign(stage_block.begin(), stage_block.end());
+		}
+		return true;
+	};
+	bool     st0_has_block = false;
+	uint64_t st0_tick      = 0u;
+	uint64_t st0_lap       = 0u;
 	for (uint32_t st = 0; st < stages; ++st) {
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
@@ -2226,37 +2263,23 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[at + 1] = static_cast<uint32_t>(view.slots);
 			block[at + 2] = static_cast<uint32_t>(view.slots >> 32u);
 		}
+		if (!plan.heap_images.empty() && st + 1u < stages) {
+			sync_ring_epoch();
+			cur_gpu_gen = table.ring_gpu_gen;
+			cur_mirror  = buffer_cache.MirrorBuffer();
+		}
 		if (plan.BlockDwords() != 0) {
-			const auto bytes    = block.size() * sizeof(uint32_t);
-			const bool dedup    = spec == nullptr && Role() == 0;
-			const auto cur_tick = dedup ? m_context.GetCommandScheduler().CurrentTick() : 0u;
-			const auto cur_lap  = dedup ? upload.Lap() : 0u;
-			auto&      cached   = table.block_upload[st];
-			if (dedup && cached.tick == cur_tick && cached.lap == cur_lap && cached.words.size() == block.size() &&
-			    std::memcmp(cached.words.data(), block.data(), bytes) == 0) {
-				blocks[st] = cached.device;
-			} else {
-				std::optional<uint64_t> copied;
-				if (host_copies != nullptr) {
-					if (auto [mapped, offset] = upload.Map(bytes, 16); mapped != nullptr) {
-						host_copies->CopyInline(mapped, block.data(), bytes);
-						upload.Commit();
-						copied = offset;
-					}
-				} else {
-					copied = spec == nullptr ? std::optional<uint64_t> {upload.Copy(block.data(), bytes, 16)}
-					                         : upload.TryCopy(block.data(), bytes, 16);
-				}
-				if (!copied) return Spec::Refuse("table: upload ring busy"), false;
-				blocks[st] = upload.BufferDeviceAddress() + *copied;
-				if (dedup) {
-					cached.tick   = cur_tick;
-					cached.lap    = upload.Lap();
-					cached.device = blocks[st];
-					cached.words.assign(block.begin(), block.end());
-				}
+			if (!upload_stage_block(st, true)) return Spec::Refuse("table: upload ring busy"), false;
+			if (st == 0u) {
+				st0_has_block = true;
+				st0_tick      = m_context.GetCommandScheduler().CurrentTick();
+				st0_lap       = upload.Lap();
 			}
 		}
+	}
+	if (stages > 1u && st0_has_block &&
+	    (upload.Lap() != st0_lap || m_context.GetCommandScheduler().CurrentTick() != st0_tick)) {
+		if (!upload_stage_block(0u, false)) return Spec::Refuse("table: upload ring busy"), false;
 	}
 	return true;
 }
