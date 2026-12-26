@@ -691,6 +691,7 @@ void RenderContext::NoteCompletionWrite(uint64_t vaddr, uint64_t size, bool note
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_strict_watch.InvalidateMemory(vaddr, size);
 	m_bda_generation.fetch_add(1, std::memory_order_release);
+	AdvancePassSyncEpoch();
 	const bool avoid_blocking = CommandScheduler::InDeferredOperation() && !GuestGpu::IsGpuThread() &&
 	                            m_gpu != nullptr && !m_gpu->IsStopping();
 	const auto handle_clean = [&](uint64_t sub_begin, uint64_t sub_size) {
@@ -769,10 +770,15 @@ void RenderContext::PrepareGpuWrite(const void* destination, uint64_t size) noex
 	if (size == 0 || !GuestRange {vaddr, size}.Valid()) {
 		return;
 	}
+	bool watched = false;
 	for (auto page = vaddr & ~(page_size - 1); page < vaddr + size; page += page_size) {
 		if (m_page_manager.IsWatched(page)) {
+			watched = true;
 			(void)HandleFault(PageFaultAccess::Write, std::max(page, vaddr));
 		}
+	}
+	if (watched) {
+		AdvancePassSyncEpoch();
 	}
 }
 
