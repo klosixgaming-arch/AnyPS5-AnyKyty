@@ -344,7 +344,7 @@ bool CanServeBoundDispatch(const ProgramFacts& facts) {
 }
 
 bool CanServeBoundDraw(const ProgramFacts& facts) {
-	return CanServeBoundOperation(facts, BoundDrawKinds(), false);
+	return CanServeBoundOperation(facts, BoundDrawKinds(), true);
 }
 
 bool MakePushPlan(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t user_sgpr_count, PushPlan& plan) {

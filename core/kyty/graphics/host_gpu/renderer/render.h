@@ -1239,7 +1239,8 @@ private:
 	                                         std::vector<vk::DescriptorBufferInfo>& resolved_buffers_out,
 	                                         std::vector<vk::DescriptorBufferInfo>& resolved_uniforms_out,
 	                                         bool allow_stream_remap, bool* has_reach_out = nullptr,
-	                                         bool allow_image_heap = false, bool allow_color_meta = false);
+	                                         bool allow_image_heap = false, bool allow_color_meta = false,
+	                                         bool allow_depth = false);
 	[[nodiscard]] bool AppendStageToSet(const PreparedBindings& bindings, uint32_t stage_slot,
 	                                    std::span<const vk::DescriptorBufferInfo> resolved_buffers,
 	                                    std::span<const vk::DescriptorBufferInfo> resolved_uniforms,

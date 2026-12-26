@@ -61,6 +61,7 @@ struct RenderExecutor::BoundImageSpec {
 	ImageSubresourceRange   range {};
 	bool                    storage        = false;
 	bool                    has_color_meta = false;
+	bool                    is_depth       = false;
 	uint64_t                clear_memo     = 0;
 	TextureCache::ImageDesc desc {};
 };
@@ -154,6 +155,7 @@ struct RenderExecutor::BoundDrawEntry {
 	bool                                                              uses_dma                 = false;
 	bool                                                              bda_writes               = false;
 	bool                                                              uses_hack_marks          = false;
+	bool                                                              uses_image_heap          = false;
 	vk::PipelineStageFlags                                            shader_write_stages      = {};
 	GuestReadLog                                                      reads;
 	std::vector<RenderExecutor::BoundBufferSpec>                      buffers;
@@ -624,7 +626,7 @@ bool RenderExecutor::PrepareThinStageResources(
 	const auto  uni_count     = layout.descriptor_counts[static_cast<size_t>(BindingKind::UniformBuffers)];
 	buffers_out.assign(buf_count, vk::DescriptorBufferInfo {nullptr, 0, vk::WholeSize});
 	uniforms_out.assign(uni_count, vk::DescriptorBufferInfo {nullptr, 0, vk::WholeSize});
-	if (program.stage == ShaderType::Compute && !program.info.buffers.empty()) {
+	if (!program.info.buffers.empty()) {
 		const auto cur_frame        = m_context.FrameNumber();
 		const auto cur_mapping      = m_context.MappingEpoch();
 		const auto cur_backing      = LibKernel::Memory::BackingEpoch();
@@ -685,7 +687,7 @@ bool RenderExecutor::PrepareThinStageResources(
 			const uint32_t flags       = (resource.uniform_index != UINT32_MAX ? 1u : 0u) |
 			                             (resource.formatted ? 2u : 0u);
 			const bool use_ro_cache =
-			    program.stage == ShaderType::Compute && !resource.written &&
+			    !resource.written &&
 			    (!resource.formatted ||
 			     (buffer_cache.NoImageStartsAt(address) && (!reach || buffer_cache.NoImageStartsAt(reach_addr)))) &&
 			    GuestRange {lookup_addr, lookup_size}.Valid();
@@ -932,8 +934,7 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	auto& thin = OwnThin();
 	auto* op   = thin.current;
 	if (op == nullptr || op->m_dispatch_bound_ineligible || m_dispatch_resource_key == 0 ||
-	    m_resolved_reads == nullptr || m_resolved_reads->MayHaveReadGpuWrites() ||
-	    m_resolved_reads->ReadAroundGpuWrites() || m_resolved_reads->HasDescriptorRefresh() ||
+	    m_resolved_reads == nullptr || m_resolved_reads->HasDescriptorRefresh() ||
 	    m_context.GetOcclusionQueries().Counting() || m_refused_fill.address != 0) {
 		return false;
 	}
@@ -1113,8 +1114,17 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	const bool has_color_meta = std::ranges::any_of(bindings.images, [](const auto& binding) {
 	    return binding.desc.info.metadata.kind != ImageMetadataKind::None;
 	});
-	entry.resolved_only    = facts.image_heap || program_has_reach || has_color_meta || program.info.uses_dma ||
-	                         !program.info.address_bases.empty() || !program.info.user_address_bases.empty();
+	auto&      texture_cache   = m_context.GetTextureCache();
+	const bool has_depth_image = std::ranges::any_of(bindings.images, [&](const auto& binding) {
+		if (!binding.image_id) return false;
+		const auto* img = texture_cache.m_slot_images.try_get(binding.image_id);
+		return img != nullptr && img->info.IsDepth();
+	});
+	const bool gpu_written_reads = m_resolved_reads != nullptr &&
+	                               (m_resolved_reads->MayHaveReadGpuWrites() || m_resolved_reads->ReadAroundGpuWrites());
+	entry.resolved_only    = facts.image_heap || program_has_reach || has_color_meta || has_depth_image ||
+	                         gpu_written_reads || program.info.uses_dma || !program.info.address_bases.empty() ||
+	                         !program.info.user_address_bases.empty();
 	entry.learned          = m_context.FrameNumber();
 	plan.pipeline          = pipeline.pipeline;
 	plan.last_use          = &pipeline.last_use;
@@ -1133,9 +1143,7 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	    entry.refusals == 0 || !entry.bound_eligible) {
 		return;
 	}
-	if (m_resolved_reads == nullptr || m_resolved_reads->Failed() || m_resolved_reads->MayHaveReadGpuWrites() ||
-	    m_resolved_reads->ReadAroundGpuWrites() || m_resolved_reads->HasDescriptorRefresh() ||
-	    m_resolved_reads->WordCount() > 1024u) {
+	if (m_resolved_reads == nullptr || m_resolved_reads->Failed() || m_resolved_reads->HasDescriptorRefresh()) {
 		return;
 	}
 	if (pipeline.split_sets || pipeline.uses_runtime_tables || pipeline.native_bindings ||
@@ -1145,12 +1153,11 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	const uint32_t non_heap_images = static_cast<uint32_t>(std::ranges::count_if(
 	    program.info.images, [](const auto& image) { return !image.heap; }));
 	if (!program.info.indexed_buffer_reads.empty() || bindings.images.size() != program.info.images.size() ||
-	    non_heap_images > 32u || !bindings.table_images.empty() || !bindings.runtime_table_images.empty() ||
+	    non_heap_images > 64u || !bindings.table_images.empty() || !bindings.runtime_table_images.empty() ||
 	    m_context.GetOcclusionQueries().Counting()) {
 		return;
 	}
 
-	auto& texture_cache      = m_context.GetTextureCache();
 	BoundDispatchEntry bound;
 	bound.learned            = entry.learned;
 	bound.args_addr          = input_info.indirect_args_address;
@@ -1167,7 +1174,6 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	    (program.bindings.descriptor_mask & (uint64_t {1} << static_cast<uint32_t>(BindingKind::FaultBuffer))) != 0;
 	bound.uses_image_heap    = pipeline.uses_image_heap || program.info.uses_image_heap;
 	bound.module             = input_info.stage.module;
-	bound.reads              = *m_resolved_reads;
 	bound.image_set_epoch    = texture_cache.ImageSetEpoch();
 	bound.touched_tick       = texture_cache.m_gc_tick;
 	bound.set.set_index      = 0u;
@@ -1179,7 +1185,7 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	std::vector<vk::DescriptorBufferInfo> resolved_uniforms;
 	bool                                  has_reach = false;
 	if (!CaptureStageResources(bindings, bound.buffers, bound.images, resolved_shader_data, resolved_buffers,
-	                           resolved_uniforms, true, &has_reach, bound.uses_image_heap, true) ||
+	                           resolved_uniforms, true, &has_reach, bound.uses_image_heap, true, true) ||
 	    !Thin::MakeBoundDrawStagePush(program, resolved_shader_data, bound.stage_push) ||
 	    !AppendStageToSet(bindings, 0u, resolved_buffers, resolved_uniforms, resolved_shader_data, bound.set)) {
 		return;
@@ -1192,7 +1198,8 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	const bool store_resolved = was_learning_resolved && m_dispatch_resource_key != 0 &&
 	                            m_dispatch_resource_key == op->m_resolved_dispatch_key.resource_key;
 	const bool store_bound = (was_learning || was_learning_bound) && !bound.uses_dma && !bound.uses_image_heap &&
-	                         !has_reach && !has_color_meta && program.info.address_bases.empty() &&
+	                         !has_reach && !has_color_meta && !has_depth_image && !gpu_written_reads &&
+	                         m_resolved_reads->WordCount() <= 1024u && program.info.address_bases.empty() &&
 	                         program.info.user_address_bases.empty();
 	if (store_bound) {
 		const auto key = Thin::MakeBoundDispatchKey(
@@ -1203,8 +1210,11 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 			thin.bound_table.clear();
 		}
 		if (store_resolved) {
-			thin.bound_table.insert_or_assign(key, bound);
+			auto bound_copy = bound;
+			bound_copy.reads = *m_resolved_reads;
+			thin.bound_table.insert_or_assign(key, std::move(bound_copy));
 		} else {
+			bound.reads = *m_resolved_reads;
 			thin.bound_table.insert_or_assign(key, std::move(bound));
 		}
 	}
@@ -1249,6 +1259,14 @@ bool RenderExecutor::ValidateBoundImages(std::vector<BoundImageSpec>& images, ui
 					return false;
 				}
 			}
+			if (img.is_depth) {
+				const auto& meta_range = img.desc.info.metadata.range;
+				if (texture_cache.HasPendingHtileClear(img.image_id, *image) ||
+				    (set_moved && img.desc.info.metadata.kind == ImageMetadataKind::Htile && meta_range.size != 0 &&
+				     TemplateRangeEpoch(meta_range.address, meta_range.size) > image_set_epoch)) {
+					return false;
+				}
+			}
 		}
 		return true;
 	}
@@ -1265,6 +1283,9 @@ bool RenderExecutor::ValidateBoundImages(std::vector<BoundImageSpec>& images, ui
 		if (img.has_color_meta &&
 		    (!image->CoversColorMetadata(img.desc.info) ||
 		     !texture_cache.ColorClearSettled(img.desc, img.clear_memo))) {
+			return false;
+		}
+		if (img.is_depth && texture_cache.HasPendingHtileClear(img.image_id, *image)) {
 			return false;
 		}
 		if (!img.storage && texture_cache.ImageVersion(img.image_id) == img.image_version) {
@@ -1386,7 +1407,7 @@ bool RenderExecutor::CaptureStageResources(const PreparedBindings& bindings, std
                                            std::vector<vk::DescriptorBufferInfo>& resolved_buffers_out,
                                            std::vector<vk::DescriptorBufferInfo>& resolved_uniforms_out,
                                            bool allow_stream_remap, bool* has_reach_out, bool allow_image_heap,
-                                           bool allow_color_meta) {
+                                           bool allow_color_meta, bool allow_depth) {
 	const auto& program       = bindings.runtime->module->info;
 	const auto& graphics      = m_context.GetGraphics();
 	const auto& limits        = graphics.GetPhysicalDeviceProperties().limits;
@@ -1480,31 +1501,47 @@ bool RenderExecutor::CaptureStageResources(const PreparedBindings& bindings, std
 		}
 		const bool color_meta = desc.info.metadata.kind == ImageMetadataKind::Dcc ||
 		                        desc.info.metadata.kind == ImageMetadataKind::Cmask;
+		const bool htile_meta = desc.info.metadata.kind == ImageMetadataKind::Htile;
 		if (resource.table_capacity != 0u ||
 		    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic || !binding.mip_views.empty() ||
 		    resource.mip_count > 1u || desc.info.HasStencil() ||
 		    (desc.info.metadata.kind != ImageMetadataKind::None &&
-		     (!allow_color_meta || !color_meta || !binding.image_id))) {
+		     (!binding.image_id || (!(color_meta && allow_color_meta) && !(htile_meta && allow_depth))))) {
 			return false;
 		}
 		const bool storage = resource.written;
 		if (binding.image_id) {
 			const auto* image = texture_cache.m_slot_images.try_get(binding.image_id);
 			if (image == nullptr || !image->registered || image->binding.needs_rebind || image->binding.is_target ||
-			    image->binding.force_general || image->info.IsDepth() || image->info.HasStencil() ||
-			    image->is_depth_copy || image->is_stencil_copy || image->depth_id) {
+			    image->binding.force_general || image->is_depth_copy || image->is_stencil_copy || image->depth_id) {
 				return false;
 			}
-			const bool image_meta_ok =
-			    color_meta
-			        ? ((image->info.metadata.kind == ImageMetadataKind::None ||
-			            image->info.metadata.kind == ImageMetadataKind::Dcc ||
-			            image->info.metadata.kind == ImageMetadataKind::Cmask) &&
-			           desc.info.data.address == image->info.data.address &&
-			           image->CoversColorMetadata(desc.info))
-			        : image->info.metadata.kind == ImageMetadataKind::None;
-			if (!image_meta_ok) {
-				return false;
+			const bool is_depth = image->info.IsDepth();
+			if (is_depth) {
+				const bool reads_stencil = image->info.HasStencil() &&
+				                           desc.info.data.address >= image->info.stencil.address &&
+				                           desc.info.data.End() <= image->info.stencil.End();
+				if (!allow_depth || storage || reads_stencil || color_meta ||
+				    texture_cache.HasPendingHtileClear(binding.image_id, *image) ||
+				    (image->info.metadata.kind != ImageMetadataKind::None &&
+				     image->info.metadata.kind != ImageMetadataKind::Htile)) {
+					return false;
+				}
+			} else {
+				if (image->info.HasStencil() || htile_meta) {
+					return false;
+				}
+				const bool image_meta_ok =
+				    color_meta
+				        ? ((image->info.metadata.kind == ImageMetadataKind::None ||
+				            image->info.metadata.kind == ImageMetadataKind::Dcc ||
+				            image->info.metadata.kind == ImageMetadataKind::Cmask) &&
+				           desc.info.data.address == image->info.data.address &&
+				           image->CoversColorMetadata(desc.info))
+				        : image->info.metadata.kind == ImageMetadataKind::None;
+				if (!image_meta_ok) {
+					return false;
+				}
 			}
 			const auto expected_layout = storage ? vk::ImageLayout::eGeneral : image->ReadLayout();
 			if (binding.layout != expected_layout) {
@@ -1527,6 +1564,7 @@ bool RenderExecutor::CaptureStageResources(const PreparedBindings& bindings, std
 			                                          view.layer_count},
 			                      .storage         = storage,
 			                      .has_color_meta  = color_meta,
+			                      .is_depth        = is_depth,
 			                      .desc            = desc});
 		} else {
 			images_out.push_back({.data_addr       = desc.info.data.address,
@@ -1693,9 +1731,12 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 	const auto                               stream = buffer_cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
 	bool                                     needs_buffer_patch = false;
 	for (uint32_t slot = 0; slot < 2u; ++slot) {
+		const bool has_srt_binding =
+		    set.stage_srt_info_offset[slot] != UINT32_MAX ||
+		    set.stage_srt_uniform_info_offset[slot] != UINT32_MAX;
 		if ((!stage_buffer_overrides[slot].empty() && set.stage_buffers_info_offset[slot] != UINT32_MAX) ||
 		    (!stage_uniform_overrides[slot].empty() && set.stage_uniforms_info_offset[slot] != UINT32_MAX) ||
-		    !stage_srt_overrides[slot].empty() || !set.stage_srt_words[slot].empty() ||
+		    (has_srt_binding && (!stage_srt_overrides[slot].empty() || !set.stage_srt_words[slot].empty())) ||
 		    set.stage_shader_data_info_offset[slot] != UINT32_MAX ||
 		    set.stage_mip_stats_info_offset[slot] != UINT32_MAX ||
 		    set.stage_fault_buffer_info_offset[slot] != UINT32_MAX) {
@@ -1725,24 +1766,29 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 				std::ranges::copy(stage_uniform_overrides[slot],
 				                  local_buffers + set.stage_uniforms_info_offset[slot]);
 			}
-			const std::span<const uint32_t> srt_words =
-			    !stage_srt_overrides[slot].empty() ? stage_srt_overrides[slot]
-			                                       : std::span<const uint32_t> {set.stage_srt_words[slot]};
-			if (!srt_words.empty()) {
-				const auto bytes  = srt_words.size_bytes();
-				const auto offset = buffer_cache.StreamUpload(srt_words.data(), bytes, 256);
-				const vk::DescriptorBufferInfo srt_view {
-				    stream, offset,
-				    set.stage_srt_uniform[slot] ? std::min<vk::DeviceSize>(bytes, limits.maxUniformBufferRange) : bytes};
-				if (set.stage_srt_info_offset[slot] != UINT32_MAX) {
-					local_buffers[set.stage_srt_info_offset[slot]] = srt_view;
-				}
-				if (set.stage_srt_uniform_info_offset[slot] != UINT32_MAX) {
-					auto uniform_view  = srt_view;
-					uniform_view.range = std::min(
-					    std::min<vk::DeviceSize>(uniform_view.range, ShaderRecompiler::IR::UniformBufferBytes),
-					    vk::DeviceSize {limits.maxUniformBufferRange});
-					local_buffers[set.stage_srt_uniform_info_offset[slot]] = uniform_view;
+			const bool has_srt_binding =
+			    set.stage_srt_info_offset[slot] != UINT32_MAX ||
+			    set.stage_srt_uniform_info_offset[slot] != UINT32_MAX;
+			if (has_srt_binding) {
+				const std::span<const uint32_t> srt_words =
+				    !stage_srt_overrides[slot].empty() ? stage_srt_overrides[slot]
+				                                       : std::span<const uint32_t> {set.stage_srt_words[slot]};
+				if (!srt_words.empty()) {
+					const auto bytes  = srt_words.size_bytes();
+					const auto offset = buffer_cache.StreamUpload(srt_words.data(), bytes, 256);
+					const vk::DescriptorBufferInfo srt_view {
+					    stream, offset,
+					    set.stage_srt_uniform[slot] ? std::min<vk::DeviceSize>(bytes, limits.maxUniformBufferRange) : bytes};
+					if (set.stage_srt_info_offset[slot] != UINT32_MAX) {
+						local_buffers[set.stage_srt_info_offset[slot]] = srt_view;
+					}
+					if (set.stage_srt_uniform_info_offset[slot] != UINT32_MAX) {
+						auto uniform_view  = srt_view;
+						uniform_view.range = std::min(
+						    std::min<vk::DeviceSize>(uniform_view.range, ShaderRecompiler::IR::UniformBufferBytes),
+						    vk::DeviceSize {limits.maxUniformBufferRange});
+						local_buffers[set.stage_srt_uniform_info_offset[slot]] = uniform_view;
+					}
 				}
 			}
 			if (set.stage_shader_data_info_offset[slot] != UINT32_MAX) {
@@ -1890,6 +1936,9 @@ void RenderExecutor::CommitThinDraw(
 		                  std::span {bound.target_access.data(), bound.target_count});
 	}
 	EmitBoundImagesAndBarriers(buffer, bound.images, bound.touched_tick);
+	if (bound.uses_image_heap) {
+		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, bound.layout);
+	}
 
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
@@ -2120,7 +2169,7 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	                                   ? 0
 	                                   : static_cast<int32_t>(ucfg.GetIndexOffset()) + base_vertex;
 	const uint32_t emit_instance = 0u;
-	std::array<uint32_t, 32> bound_image_ids {};
+	std::array<uint32_t, 64> bound_image_ids {};
 	uint32_t                 bound_image_count = 0;
 	if (bound.images.size() > bound_image_ids.size()) {
 		return false;
@@ -2168,7 +2217,6 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto& thin = OwnThin();
 	auto* op   = thin.current;
 	if (op == nullptr || m_draw_resource_key == 0 || m_resolved_reads == nullptr ||
-	    m_resolved_reads->MayHaveReadGpuWrites() || m_resolved_reads->ReadAroundGpuWrites() ||
 	    m_resolved_reads->HasDescriptorRefresh()) {
 		return false;
 	}
@@ -2219,6 +2267,9 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 		return false;
 	}
 	auto&      bound = *entry_ptr;
+	if (bound.uses_image_heap && m_resolved_programs == nullptr) {
+		return false;
+	}
 	const auto& vp   = hw.GetScreenViewport();
 	if ((vp.screen_scissor_right <= vp.screen_scissor_left || vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
 	    !bound.vertex_writes) {
@@ -2233,8 +2284,7 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 	    (indirect.address != 0 && (!vs_info.indirect_draw || vs_info.indirect_offsets != indirect.offsets))) {
 		return false;
 	}
-	if (!ValidateBoundImages(bound.images, bound.image_set_epoch, false) ||
-	    !ValidateBoundImages(bound.images, bound.image_set_epoch, true)) {
+	if (!ValidateBoundImages(bound.images, bound.image_set_epoch, false)) {
 		op->m_learning_resolved_draw = true;
 		return false;
 	}
@@ -2339,7 +2389,7 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 	                                   ? 0
 	                                   : static_cast<int32_t>(ucfg.GetIndexOffset()) + base_vertex;
 	const uint32_t emit_instance = 0u;
-	std::array<uint32_t, 32> bound_image_ids {};
+	std::array<uint32_t, 64> bound_image_ids {};
 	uint32_t                 bound_image_count = 0;
 	if (bound.images.size() > bound_image_ids.size()) {
 		return false;
@@ -2356,8 +2406,15 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 			return false;
 		}
 	}
-	for (const auto& [addr, sz]: written_ranges) {
-		texture_cache.InvalidateMemoryFromGPU(addr, sz);
+	if (bound.uses_image_heap) {
+		m_context.GetImageHeap().BeginDraw();
+		if (!m_resolved_programs->AcquireDeferredHeap(m_context.GetImageHeap())) {
+			return false;
+		}
+		for (uint32_t s = 0; s < bound.stage_count; ++s) {
+			const auto& runtime    = s == 0 ? vs_info.stage : state.ps_input_info.stage;
+			stage_srt_overrides[s] = runtime.resources->flattened_srt;
+		}
 	}
 	RenderState live_rendering {};
 	bool        targets_acquired = false;
@@ -2369,6 +2426,23 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 		op->m_learning_resolved_draw = true;
 		return false;
 	}
+	if (bound.uses_image_heap) {
+		for (const auto& img: bound.images) {
+			if (img.image_id) {
+				BindImage(img.image_id, img.storage);
+			}
+		}
+		m_context.GetImageHeap().Rebind(*this);
+	}
+	if (!ValidateBoundImages(bound.images, bound.image_set_epoch, true)) {
+		ResetBindings();
+		op->m_learning_resolved_draw = true;
+		return false;
+	}
+	for (const auto& [addr, sz]: written_ranges) {
+		texture_cache.InvalidateMemoryFromGPU(addr, sz);
+	}
+	m_resolved_programs = nullptr;
 	CommitThinDraw(buffer, bound, live_rendering, targets_acquired, draw, vertex_bindings, index_vk_buffer,
 	               index_offset, index_type, args_buffer, count_buffer, indirect, stage_data_spans,
 	               stage_srt_overrides, stage_buffer_overrides, stage_uniform_overrides, vertex_offset, emit_instance);
@@ -2397,13 +2471,10 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	    m_context.GetOcclusionQueries().Counting()) {
 		return;
 	}
-	if (pipeline.uses_image_heap || pipeline.uses_runtime_tables || pipeline.native_bindings ||
-	    pipeline.pipeline == nullptr || (!pipeline.uses_push_descriptors && pipeline.descriptor_set_layout == nullptr)) {
+	if (pipeline.uses_runtime_tables || pipeline.native_bindings || pipeline.pipeline == nullptr) {
 		return;
 	}
-	if (m_resolved_reads == nullptr || m_resolved_reads->Failed() || m_resolved_reads->MayHaveReadGpuWrites() ||
-	    m_resolved_reads->ReadAroundGpuWrites() || m_resolved_reads->HasDescriptorRefresh() ||
-	    m_resolved_reads->WordCount() > 1024u) {
+	if (m_resolved_reads == nullptr || m_resolved_reads->Failed() || m_resolved_reads->HasDescriptorRefresh()) {
 		return;
 	}
 	const auto& ucfg = buffer.GetUserConfig();
@@ -2423,6 +2494,7 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	bool uses_dma        = false;
 	bool bda_writes      = false;
 	bool uses_hack_marks = false;
+	bool uses_image_heap = pipeline.uses_image_heap;
 	for (const auto* prepared: stages) {
 		const auto& runtime = *prepared->runtime;
 		const auto& program = runtime.module->info;
@@ -2433,11 +2505,14 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 		     !prepared->flattened_srt_known);
 		Thin::NotePipeline(facts, pipeline.pipeline != nullptr, pipeline.uses_image_heap);
 		facts.lds_storage = prepared->shared_memory.buffer != nullptr;
+		const uint32_t non_heap_images = static_cast<uint32_t>(std::ranges::count_if(
+		    program.info.images, [](const auto& image) { return !image.heap; }));
 		if (!Thin::CanServeBoundDraw(facts) || !program.info.indexed_buffer_reads.empty() ||
-		    prepared->images.size() != program.info.images.size() || prepared->images.size() > 32u ||
+		    prepared->images.size() != program.info.images.size() || non_heap_images > 64u ||
 		    !prepared->table_images.empty() || !prepared->runtime_table_images.empty()) {
 			return;
 		}
+		uses_image_heap |= program.info.uses_image_heap;
 		uses_dma |= program.info.uses_dma;
 		bda_writes |= program.has_address_writes;
 		uses_hack_marks |=
@@ -2449,6 +2524,7 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	bound.uses_dma        = uses_dma;
 	bound.bda_writes      = bda_writes;
 	bound.uses_hack_marks = uses_hack_marks;
+	bound.uses_image_heap = uses_image_heap;
 	if (!CaptureThinTargets(rendering, bound.target_count, bound.color_count, bound.target_images,
 	                        bound.target_serials, bound.target_layouts, bound.target_access)) {
 		return;
@@ -2462,66 +2538,83 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 		return;
 	}
 	bound.vertex_count = vertex_bindings.count;
-	struct RangeWork {
-		uint64_t addr;
-		uint64_t end;
-	};
-	std::array<RangeWork, PreparedVertexBuffers::MaxBuffers> work_ranges {};
-	uint32_t                                                 work_count = 0;
-	for (uint32_t i = 0; i < bound.vertex_count; ++i) {
-		if (vertex_bindings.sizes[i] == 0) {
-			continue;
-		}
-		const uint64_t addr = vs_info.buffers[i].addr;
-		const uint64_t size = vertex_bindings.sizes[i];
-		if (addr == 0 || size > UINT64_MAX - addr) {
-			return;
-		}
-		work_ranges[work_count++] = {addr, addr + size};
-	}
-	std::sort(work_ranges.begin(), work_ranges.begin() + work_count,
-	          [](const RangeWork& a, const RangeWork& b) { return a.addr < b.addr; });
-	uint32_t merged_count = 0;
-	for (uint32_t i = 0; i < work_count; ++i) {
-		const auto& r = work_ranges[i];
-		if (merged_count != 0 && work_ranges[merged_count - 1].end >= r.addr) {
-			work_ranges[merged_count - 1].end = std::max(work_ranges[merged_count - 1].end, r.end);
-		} else {
-			work_ranges[merged_count++] = r;
-		}
-	}
-	if (merged_count > 16u) {
-		return;
-	}
-	bound.vertex_ranges.reserve(merged_count);
-	for (uint32_t i = 0; i < merged_count; ++i) {
-		const auto clamped = Libs::LibKernel::Memory::ClampRangeSize(work_ranges[i].addr,
-		                                                            work_ranges[i].end - work_ranges[i].addr);
-		if (clamped == 0) {
-			return;
-		}
-		bound.vertex_ranges.push_back({work_ranges[i].addr, clamped});
-	}
-	for (uint32_t i = 0; i < bound.vertex_count; ++i) {
-		if (vertex_bindings.sizes[i] == 0) {
-			bound.vertex_bindings[i] = {};
-			continue;
-		}
-		const uint64_t addr = vs_info.buffers[i].addr;
-		uint32_t       idx  = UINT32_MAX;
-		for (uint32_t r = 0; r < bound.vertex_ranges.size(); ++r) {
-			const auto& vr = bound.vertex_ranges[r];
-			if (addr >= vr.base_address && addr < vr.base_address + vr.size) {
-				idx = r;
+	bool can_store_bound = learn_bound && !bound.uses_dma && !bound.uses_image_heap &&
+	                       !m_resolved_reads->MayHaveReadGpuWrites() && !m_resolved_reads->ReadAroundGpuWrites() &&
+	                       m_resolved_reads->WordCount() <= 1024u;
+	if (can_store_bound) {
+		struct RangeWork {
+			uint64_t addr;
+			uint64_t end;
+		};
+		std::array<RangeWork, PreparedVertexBuffers::MaxBuffers> work_ranges {};
+		uint32_t                                                 work_count = 0;
+		for (uint32_t i = 0; i < bound.vertex_count; ++i) {
+			if (vertex_bindings.sizes[i] == 0) {
+				continue;
+			}
+			const uint64_t addr = vs_info.buffers[i].addr;
+			const uint64_t size = vertex_bindings.sizes[i];
+			if (addr == 0 || size > UINT64_MAX - addr) {
+				can_store_bound = false;
 				break;
 			}
+			work_ranges[work_count++] = {addr, addr + size};
 		}
-		if (idx == UINT32_MAX) {
-			return;
+		if (can_store_bound) {
+			std::sort(work_ranges.begin(), work_ranges.begin() + work_count,
+			          [](const RangeWork& a, const RangeWork& b) { return a.addr < b.addr; });
+			uint32_t merged_count = 0;
+			for (uint32_t i = 0; i < work_count; ++i) {
+				const auto& r = work_ranges[i];
+				if (merged_count != 0 && work_ranges[merged_count - 1].end >= r.addr) {
+					work_ranges[merged_count - 1].end = std::max(work_ranges[merged_count - 1].end, r.end);
+				} else {
+					work_ranges[merged_count++] = r;
+				}
+			}
+			if (merged_count > 16u) {
+				can_store_bound = false;
+			} else {
+				bound.vertex_ranges.reserve(merged_count);
+				for (uint32_t i = 0; i < merged_count; ++i) {
+					const auto clamped = Libs::LibKernel::Memory::ClampRangeSize(
+					    work_ranges[i].addr, work_ranges[i].end - work_ranges[i].addr);
+					if (clamped == 0) {
+						can_store_bound = false;
+						break;
+					}
+					bound.vertex_ranges.push_back({work_ranges[i].addr, clamped});
+				}
+			}
 		}
-		bound.vertex_bindings[i] = {.range_index  = idx,
-		                            .offset_delta = addr - bound.vertex_ranges[idx].base_address,
-		                            .bound_size   = vertex_bindings.sizes[i]};
+		if (can_store_bound) {
+			for (uint32_t i = 0; i < bound.vertex_count; ++i) {
+				if (vertex_bindings.sizes[i] == 0) {
+					bound.vertex_bindings[i] = {};
+					continue;
+				}
+				const uint64_t addr = vs_info.buffers[i].addr;
+				uint32_t       idx  = UINT32_MAX;
+				for (uint32_t r = 0; r < bound.vertex_ranges.size(); ++r) {
+					const auto& vr = bound.vertex_ranges[r];
+					if (addr >= vr.base_address && addr < vr.base_address + vr.size) {
+						idx = r;
+						break;
+					}
+				}
+				if (idx == UINT32_MAX) {
+					can_store_bound = false;
+					break;
+				}
+				bound.vertex_bindings[i] = {.range_index  = idx,
+				                            .offset_delta = addr - bound.vertex_ranges[idx].base_address,
+				                            .bound_size   = vertex_bindings.sizes[i]};
+			}
+		}
+		if (!can_store_bound) {
+			bound.vertex_ranges.clear();
+			bound.vertex_bindings = {};
+		}
 	}
 
 	auto&       texture_cache = m_context.GetTextureCache();
@@ -2544,7 +2637,6 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	}
 	bound.vertex_writes       = HasShaderBufferWrites(vs_info.stage);
 	bound.shader_write_stages = shader_write_stages;
-	bound.reads               = *m_resolved_reads;
 	bound.image_set_epoch     = texture_cache.ImageSetEpoch();
 	bound.touched_tick        = texture_cache.m_gc_tick;
 	bound.rendering           = rendering;
@@ -2574,7 +2666,8 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 		std::vector<vk::DescriptorBufferInfo> resolved_buffers;
 		std::vector<vk::DescriptorBufferInfo> resolved_uniforms;
 		if (!CaptureStageResources(prepared, bound.buffers, bound.images, resolved_shader_data,
-		                           resolved_buffers, resolved_uniforms, true)) {
+		                           resolved_buffers, resolved_uniforms, true, nullptr, bound.uses_image_heap,
+		                           true, true)) {
 			return;
 		}
 		if (!Thin::MakeBoundDrawStagePush(program, resolved_shader_data, bound.stage_push[s])) {
@@ -2588,14 +2681,21 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 			return;
 		}
 	}
+	if (bound.images.size() > 64u) {
+		return;
+	}
 	for (uint32_t i = 0; i < bound.set_count; ++i) {
 		if (!bound.sets[i].writes_spec.empty() && !bound.sets[i].uses_push_descriptors &&
 		    bound.sets[i].descriptor_set_layout == nullptr) {
 			return;
 		}
 	}
+	const bool has_special_image = std::ranges::any_of(bound.images, [](const auto& img) {
+		return img.has_color_meta || img.is_depth;
+	});
+	can_store_bound = can_store_bound && !has_special_image;
 
-	if (learn_bound && !bound.uses_dma && !op->m_draw_key.has_value()) {
+	if (can_store_bound && !op->m_draw_key.has_value()) {
 		const auto& hw       = buffer.GetRegisters();
 		const auto& sh       = buffer.GetShaders();
 		const auto  ctx_key  = CachedContextKey(m_context_id, hw, thin.last_context_id, thin.last_context_key);
@@ -2619,7 +2719,7 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	                            m_draw_resource_key == op->m_resolved_draw_key->resource_key;
 	const auto* const vs_mod = bound.modules[0];
 	const auto* const ps_mod = bound.ps_active ? bound.modules[1] : nullptr;
-	if (learn_bound && !bound.uses_dma) {
+	if (can_store_bound) {
 		if (thin.draw_table.size() >= BoundDrawEntry::MaxEntries && !thin.draw_table.contains(*op->m_draw_key)) {
 			thin.last_draw_key   = nullptr;
 			thin.last_draw_entry = nullptr;
@@ -2629,8 +2729,11 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 		BloomSet(thin.draw_shader_bloom,
 		         DrawShaderBloomHash(op->m_draw_key->es_data_addr, op->m_draw_key->ps_data_addr));
 		if (store_resolved) {
-			thin.draw_table.insert_or_assign(*op->m_draw_key, bound);
+			auto bound_copy  = bound;
+			bound_copy.reads = *m_resolved_reads;
+			thin.draw_table.insert_or_assign(*op->m_draw_key, std::move(bound_copy));
 		} else {
+			bound.reads = *m_resolved_reads;
 			thin.draw_table.insert_or_assign(*op->m_draw_key, std::move(bound));
 		}
 	}
