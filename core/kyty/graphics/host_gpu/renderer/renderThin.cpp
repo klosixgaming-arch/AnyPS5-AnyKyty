@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -98,6 +99,15 @@ struct RenderExecutor::BoundSetSpec {
 	uint32_t                              stage_buffers_count[2] {};
 	uint32_t                              stage_uniforms_info_offset[2] {UINT32_MAX, UINT32_MAX};
 	uint32_t                              stage_uniforms_count[2] {};
+	vk::DescriptorUpdateTemplate          update_template = nullptr;
+	std::vector<uint8_t>                  template_data;
+	uint32_t                              stage_srt_tpl_offset[2] {UINT32_MAX, UINT32_MAX};
+	uint32_t                              stage_srt_uniform_tpl_offset[2] {UINT32_MAX, UINT32_MAX};
+	uint32_t                              stage_shader_data_tpl_offset[2] {UINT32_MAX, UINT32_MAX};
+	uint32_t                              stage_mip_stats_tpl_offset[2] {UINT32_MAX, UINT32_MAX};
+	uint32_t                              stage_fault_buffer_tpl_offset[2] {UINT32_MAX, UINT32_MAX};
+	uint32_t                              stage_buffers_tpl_offset[2] {UINT32_MAX, UINT32_MAX};
+	uint32_t                              stage_uniforms_tpl_offset[2] {UINT32_MAX, UINT32_MAX};
 };
 
 struct RenderExecutor::BoundDispatchEntry {
@@ -214,6 +224,91 @@ constexpr bool BloomMayContain(const std::array<uint64_t, 16>& bits, uint64_t h)
 	return ((bits[b0 >> 6u] >> (b0 & 63u)) & 1u) != 0u && ((bits[b1 >> 6u] >> (b1 & 63u)) & 1u) != 0u;
 }
 
+template <typename SetSpec>
+void BuildBoundSetTemplate(vk::Device device,
+                           std::unordered_map<uint64_t, vk::DescriptorUpdateTemplate>& cache,
+                           vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
+                           SetSpec& set) {
+	set.update_template = nullptr;
+	set.template_data.clear();
+	if (set.writes_spec.empty() || layout == nullptr ||
+	    (!set.uses_push_descriptors && set.descriptor_set_layout == nullptr)) {
+		return;
+	}
+	std::vector<vk::DescriptorUpdateTemplateEntry> entries;
+	entries.reserve(set.writes_spec.size());
+	for (const auto& spec: set.writes_spec) {
+		if (spec.count == 0u || spec.count > UINT16_MAX) {
+			set.template_data.clear();
+			return;
+		}
+		const size_t stride = spec.is_image ? sizeof(vk::DescriptorImageInfo) : sizeof(vk::DescriptorBufferInfo);
+		const size_t offset = (set.template_data.size() + 7u) & ~size_t {7};
+		const size_t bytes  = stride * spec.count;
+		set.template_data.resize(offset + bytes);
+		const void* src = spec.is_image
+		                      ? static_cast<const void*>(set.image_infos.data() + spec.offset)
+		                      : static_cast<const void*>(set.buffer_infos.data() + spec.offset);
+		std::memcpy(set.template_data.data() + offset, src, bytes);
+		entries.push_back({spec.binding, 0u, spec.count, spec.type, offset, stride});
+	}
+	const auto map_buffer_offset = [&](uint32_t info_offset, uint32_t& out_offset) -> bool {
+		if (info_offset == UINT32_MAX) {
+			out_offset = UINT32_MAX;
+			return true;
+		}
+		for (size_t i = 0; i < set.writes_spec.size(); ++i) {
+			const auto& spec = set.writes_spec[i];
+			if (!spec.is_image && info_offset >= spec.offset && info_offset < spec.offset + spec.count) {
+				out_offset = static_cast<uint32_t>(
+				    entries[i].offset +
+				    static_cast<size_t>(info_offset - spec.offset) * sizeof(vk::DescriptorBufferInfo));
+				return true;
+			}
+		}
+		return false;
+	};
+	for (uint32_t slot = 0; slot < 2u; ++slot) {
+		if (!map_buffer_offset(set.stage_srt_info_offset[slot], set.stage_srt_tpl_offset[slot]) ||
+		    !map_buffer_offset(set.stage_srt_uniform_info_offset[slot], set.stage_srt_uniform_tpl_offset[slot]) ||
+		    !map_buffer_offset(set.stage_shader_data_info_offset[slot], set.stage_shader_data_tpl_offset[slot]) ||
+		    !map_buffer_offset(set.stage_mip_stats_info_offset[slot], set.stage_mip_stats_tpl_offset[slot]) ||
+		    !map_buffer_offset(set.stage_fault_buffer_info_offset[slot], set.stage_fault_buffer_tpl_offset[slot]) ||
+		    !map_buffer_offset(set.stage_buffers_info_offset[slot], set.stage_buffers_tpl_offset[slot]) ||
+		    !map_buffer_offset(set.stage_uniforms_info_offset[slot], set.stage_uniforms_tpl_offset[slot])) {
+			set.template_data.clear();
+			return;
+		}
+	}
+	const std::array<uint64_t, 5> owner {
+	    reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(layout)),
+	    reinterpret_cast<uint64_t>(static_cast<VkDescriptorSetLayout>(set.descriptor_set_layout)),
+	    set.set_index,
+	    static_cast<uint64_t>(bind_point),
+	    set.uses_push_descriptors ? 1u : 0u};
+	uint64_t hash = XXH3_64bits(entries.data(), entries.size() * sizeof(vk::DescriptorUpdateTemplateEntry));
+	hash          = XXH3_64bits_withSeed(owner.data(), sizeof(owner), hash);
+	auto& update_template = cache[hash];
+	if (!update_template) {
+		vk::DescriptorUpdateTemplateCreateInfo create {};
+		create.descriptorUpdateEntryCount = static_cast<uint32_t>(entries.size());
+		create.pDescriptorUpdateEntries   = entries.data();
+		create.templateType               = set.uses_push_descriptors
+		                                        ? vk::DescriptorUpdateTemplateType::ePushDescriptors
+		                                        : vk::DescriptorUpdateTemplateType::eDescriptorSet;
+		create.descriptorSetLayout        = set.descriptor_set_layout;
+		create.pipelineBindPoint          = bind_point;
+		create.pipelineLayout             = layout;
+		create.set                        = set.set_index;
+		if (device.createDescriptorUpdateTemplate(&create, nullptr, &update_template) != vk::Result::eSuccess) {
+			update_template = nullptr;
+			set.template_data.clear();
+			return;
+		}
+	}
+	set.update_template = update_template;
+}
+
 }
 
 struct RenderExecutor::ThinDispatches {
@@ -310,6 +405,25 @@ void RenderExecutor::InvalidatePipelines(std::span<const vk::Pipeline> retired, 
 				}
 			}
 			m_commit_templates.clear();
+			if (m_thin) {
+				auto& thin = *m_thin;
+				for (auto& [key, entry]: thin.bound_table) {
+					entry.set.update_template = nullptr;
+				}
+				for (auto& [key, entry]: thin.resolved_dispatch_table) {
+					entry.set.update_template = nullptr;
+				}
+				for (auto& [key, entry]: thin.draw_table) {
+					for (uint32_t i = 0; i < entry.set_count; ++i) {
+						entry.sets[i].update_template = nullptr;
+					}
+				}
+				for (auto& [key, entry]: thin.resolved_draw_table) {
+					for (uint32_t i = 0; i < entry.set_count; ++i) {
+						entry.sets[i].update_template = nullptr;
+					}
+				}
+			}
 			if (!retired_templates.empty()) {
 				m_context.GetCommandScheduler().DeferHostOperation(
 				    [device = m_context.GetGraphics().device,
@@ -1201,6 +1315,10 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	                         !has_reach && !has_color_meta && !has_depth_image && !gpu_written_reads &&
 	                         m_resolved_reads->WordCount() <= 1024u && program.info.address_bases.empty() &&
 	                         program.info.user_address_bases.empty();
+	if ((store_bound || store_resolved) && TemplateCommitsSupported()) {
+		BuildBoundSetTemplate(m_context.GetGraphics().device, m_commit_templates, vk::PipelineBindPoint::eCompute,
+		                      bound.layout, bound.set);
+	}
 	if (store_bound) {
 		const auto key = Thin::MakeBoundDispatchKey(
 		    op->m_key, std::span<const uint32_t> {cs_regs.cs_user_sgpr.value, user_sgprs});
@@ -1726,10 +1844,7 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 	if (set.writes_spec.empty()) {
 		return;
 	}
-	auto&                                    buffer_cache = m_context.GetBufferCache();
-	const auto&                              limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
-	const auto                               stream = buffer_cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
-	bool                                     needs_buffer_patch = false;
+	bool needs_buffer_patch = false;
 	for (uint32_t slot = 0; slot < 2u; ++slot) {
 		const bool has_srt_binding =
 		    set.stage_srt_info_offset[slot] != UINT32_MAX ||
@@ -1744,10 +1859,95 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 			break;
 		}
 	}
+	if (set.update_template != nullptr) {
+		alignas(8) std::array<uint8_t, 1024> stack_tpl;
+		const size_t                         tpl_size = set.template_data.size();
+		const void*                          tpl_ptr  = set.template_data.data();
+		if (needs_buffer_patch) {
+			uint8_t* local_tpl;
+			if (tpl_size <= stack_tpl.size()) {
+				local_tpl = stack_tpl.data();
+			} else {
+				m_commit_data.resize(tpl_size);
+				local_tpl = m_commit_data.data();
+			}
+			std::memcpy(local_tpl, set.template_data.data(), tpl_size);
+			auto&       buffer_cache = m_context.GetBufferCache();
+			const auto& limits       = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
+			const auto  stream       = buffer_cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
+			for (uint32_t slot = 0; slot < 2u; ++slot) {
+				if (!stage_buffer_overrides[slot].empty() && set.stage_buffers_tpl_offset[slot] != UINT32_MAX) {
+					std::memcpy(local_tpl + set.stage_buffers_tpl_offset[slot],
+					            stage_buffer_overrides[slot].data(), stage_buffer_overrides[slot].size_bytes());
+				}
+				if (!stage_uniform_overrides[slot].empty() && set.stage_uniforms_tpl_offset[slot] != UINT32_MAX) {
+					std::memcpy(local_tpl + set.stage_uniforms_tpl_offset[slot],
+					            stage_uniform_overrides[slot].data(), stage_uniform_overrides[slot].size_bytes());
+				}
+				const bool has_srt_binding =
+				    set.stage_srt_tpl_offset[slot] != UINT32_MAX ||
+				    set.stage_srt_uniform_tpl_offset[slot] != UINT32_MAX;
+				if (has_srt_binding) {
+					const std::span<const uint32_t> srt_words =
+					    !stage_srt_overrides[slot].empty() ? stage_srt_overrides[slot]
+					                                       : std::span<const uint32_t> {set.stage_srt_words[slot]};
+					if (!srt_words.empty()) {
+						const auto bytes  = srt_words.size_bytes();
+						const auto offset = buffer_cache.StreamUpload(srt_words.data(), bytes, 256);
+						const vk::DescriptorBufferInfo srt_view {
+						    stream, offset,
+						    set.stage_srt_uniform[slot] ? std::min<vk::DeviceSize>(bytes, limits.maxUniformBufferRange)
+						                                : bytes};
+						if (set.stage_srt_tpl_offset[slot] != UINT32_MAX) {
+							std::memcpy(local_tpl + set.stage_srt_tpl_offset[slot], &srt_view, sizeof(srt_view));
+						}
+						if (set.stage_srt_uniform_tpl_offset[slot] != UINT32_MAX) {
+							auto uniform_view  = srt_view;
+							uniform_view.range = std::min(
+							    std::min<vk::DeviceSize>(uniform_view.range, ShaderRecompiler::IR::UniformBufferBytes),
+							    vk::DeviceSize {limits.maxUniformBufferRange});
+							std::memcpy(local_tpl + set.stage_srt_uniform_tpl_offset[slot], &uniform_view,
+							            sizeof(uniform_view));
+						}
+					}
+				}
+				if (set.stage_shader_data_tpl_offset[slot] != UINT32_MAX) {
+					const auto bytes  = stage_shader_data[slot].size_bytes();
+					const auto offset = buffer_cache.StreamUpload(stage_shader_data[slot].data(), bytes, 256);
+					const vk::DescriptorBufferInfo view {stream, offset, bytes};
+					std::memcpy(local_tpl + set.stage_shader_data_tpl_offset[slot], &view, sizeof(view));
+				}
+				if (set.stage_mip_stats_tpl_offset[slot] != UINT32_MAX) {
+					const auto&                    counters = m_context.GetLodStats().CounterBuffer();
+					const vk::DescriptorBufferInfo view {counters.Handle(), 0, counters.Size()};
+					std::memcpy(local_tpl + set.stage_mip_stats_tpl_offset[slot], &view, sizeof(view));
+				}
+				if (set.stage_fault_buffer_tpl_offset[slot] != UINT32_MAX) {
+					const auto*                    fault = buffer_cache.GetFaultBuffer();
+					const vk::DescriptorBufferInfo view {fault->Handle(), 0, fault->Size()};
+					std::memcpy(local_tpl + set.stage_fault_buffer_tpl_offset[slot], &view, sizeof(view));
+				}
+			}
+			tpl_ptr = local_tpl;
+		}
+		const auto vk_buffer = buffer.Handle();
+		if (set.uses_push_descriptors) {
+			vk_buffer.pushDescriptorSetWithTemplateKHR(set.update_template, layout, set.set_index, tpl_ptr, tpl_size);
+		} else {
+			const auto dst_set = m_context.GetDescriptorHeap().Commit(set.descriptor_set_layout);
+			vk_buffer.updateWithTemplateAndBindDescriptorSet(m_context.GetGraphics().device, set.update_template,
+			                                                 bind_point, layout, set.set_index, dst_set,
+			                                                 tpl_ptr, tpl_size);
+		}
+		return;
+	}
 	std::array<vk::DescriptorBufferInfo, 32> stack_buffers;
 	std::vector<vk::DescriptorBufferInfo>    heap_buffers;
 	const vk::DescriptorBufferInfo*          buffer_data = set.buffer_infos.data();
 	if (needs_buffer_patch) {
+		auto&                     buffer_cache = m_context.GetBufferCache();
+		const auto&               limits       = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
+		const auto                stream       = buffer_cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
 		const size_t              n = set.buffer_infos.size();
 		vk::DescriptorBufferInfo* local_buffers;
 		if (n <= stack_buffers.size()) {
@@ -2719,6 +2919,12 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	                            m_draw_resource_key == op->m_resolved_draw_key->resource_key;
 	const auto* const vs_mod = bound.modules[0];
 	const auto* const ps_mod = bound.ps_active ? bound.modules[1] : nullptr;
+	if ((can_store_bound || store_resolved) && TemplateCommitsSupported()) {
+		for (uint32_t i = 0; i < bound.set_count; ++i) {
+			BuildBoundSetTemplate(m_context.GetGraphics().device, m_commit_templates, vk::PipelineBindPoint::eGraphics,
+			                      bound.layout, bound.sets[i]);
+		}
+	}
 	if (can_store_bound) {
 		if (thin.draw_table.size() >= BoundDrawEntry::MaxEntries && !thin.draw_table.contains(*op->m_draw_key)) {
 			thin.last_draw_key   = nullptr;
