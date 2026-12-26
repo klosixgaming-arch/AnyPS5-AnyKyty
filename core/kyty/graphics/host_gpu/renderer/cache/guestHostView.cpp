@@ -2007,7 +2007,7 @@ Buffer& GuestHostView::Chunk(uint64_t index) {
 		chunk->Fill(0, chunk->Size(), 0);
 		const uint64_t address = chunk->BufferDeviceAddress();
 		const auto     source  = m_staging.Copy(&address, sizeof(address), sizeof(address));
-		m_root->CopyFrom(m_scheduler.Current(), m_staging, source, index * sizeof(uint64_t), sizeof(address));
+		m_root->CopyFrom(m_scheduler.Current(), m_staging, source, index * sizeof(uint64_t), sizeof(address), false);
 	}
 	return *chunk;
 }
@@ -2036,7 +2036,7 @@ void GuestHostView::WriteEntries(const Imported& import, bool present) {
 				m_words[index] = import.address + (at - import.guest) + (index << PageBits);
 			}
 			const auto source = m_staging.Copy(m_words.data(), count * sizeof(uint64_t), sizeof(uint64_t));
-			chunk.CopyFrom(m_scheduler.Current(), m_staging, source, first * sizeof(uint64_t), count * sizeof(uint64_t));
+			chunk.CopyFrom(m_scheduler.Current(), m_staging, source, first * sizeof(uint64_t), count * sizeof(uint64_t), false);
 		} else {
 			chunk.Fill(first * sizeof(uint64_t), count * sizeof(uint64_t), 0);
 		}
@@ -2098,7 +2098,7 @@ void GuestHostView::WriteEntriesBatch(std::span<const Imported> batch) {
 		auto&      chunk  = Chunk(runs[0].chunk_idx);
 		const auto bytes  = runs[0].word_count * sizeof(uint64_t);
 		const auto source = m_staging.Copy(m_words.data() + runs[0].word_offset, bytes, sizeof(uint64_t));
-		chunk.CopyFrom(m_scheduler.Current(), m_staging, source, runs[0].first * sizeof(uint64_t), bytes);
+		chunk.CopyFrom(m_scheduler.Current(), m_staging, source, runs[0].first * sizeof(uint64_t), bytes, false);
 		m_words.clear();
 		return;
 	}

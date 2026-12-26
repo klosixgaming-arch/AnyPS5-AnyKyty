@@ -241,6 +241,84 @@ const char* CheckLockFreeDirtyBytesAndInFlightSnapshot(BufferCache& buffers, uin
 	return nullptr;
 }
 
+const char* CheckCopyBufferStreamsCpuSource(GraphicContext& graphics, CommandScheduler& scheduler,
+                                            BufferCache& buffers, uint64_t block) {
+	constexpr uint64_t SmallBytes = 416u;
+	constexpr uint64_t MedBytes   = 8192u;
+	const uint64_t     src_small  = block + 8 * Page;
+	const uint64_t     dst_small  = block + 9 * Page;
+	const uint64_t     src_med    = block + 10 * Page;
+	const uint64_t     dst_med    = block + 12 * Page;
+	const uint64_t     dst_chain  = block + 14 * Page;
+
+	std::array<uint32_t, SmallBytes / sizeof(uint32_t)> small_v1 {};
+	std::array<uint32_t, SmallBytes / sizeof(uint32_t)> small_v2 {};
+	for (size_t i = 0; i < small_v1.size(); ++i) {
+		small_v1[i] = 0x31000000u ^ static_cast<uint32_t>(i * 0x9e3779b1u);
+		small_v2[i] = 0x42000000u ^ static_cast<uint32_t>(i * 0x85ebca6bu);
+	}
+	std::vector<uint32_t> med_v1(MedBytes / sizeof(uint32_t));
+	for (size_t i = 0; i < med_v1.size(); ++i) {
+		med_v1[i] = 0x73000000u ^ static_cast<uint32_t>(i * 0x27d4eb2du);
+	}
+
+	Libs::LibKernel::Memory::WriteBacking(src_small, small_v1.data(), SmallBytes);
+	Libs::LibKernel::Memory::WriteBacking(src_med, med_v1.data(), MedBytes);
+	buffers.InvalidateMemory(src_small, Page);
+	buffers.InvalidateMemory(src_med, MedBytes);
+
+	buffers.CopyBuffer(dst_small, src_small, SmallBytes, false, false, true);
+	buffers.CopyBuffer(dst_med, src_med, MedBytes, false, false, true);
+
+	if (!buffers.IsRegionCpuDirty(src_med, MedBytes)) {
+		return "CopyBuffer uploaded CPU-dirty 8 KiB source to mirror instead of streaming directly";
+	}
+
+	buffers.CopyBuffer(dst_chain, dst_small, SmallBytes, false, false, true);
+
+	Buffer download(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst,
+	                MedBytes);
+	const auto [dst_med_buf, dst_med_off] = buffers.ObtainRange(dst_med, MedBytes, false, false);
+	download.CopyFrom(scheduler.Current(), *dst_med_buf, dst_med_off, 0, MedBytes);
+	scheduler.Finish();
+	download.Invalidate(0, MedBytes);
+	const auto* got_med = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+	for (size_t i = 0; i < med_v1.size(); ++i) {
+		if (got_med[i] != med_v1[i]) {
+			return "streamed 8 KiB CopyBuffer produced mismatched GPU bytes";
+		}
+	}
+
+	const auto [chain_buf, chain_off] = buffers.ObtainRange(dst_chain, SmallBytes, false, false);
+	download.CopyFrom(scheduler.Current(), *chain_buf, chain_off, 0, SmallBytes);
+	scheduler.Finish();
+	download.Invalidate(0, SmallBytes);
+	const auto* got_chain = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+	for (size_t i = 0; i < small_v1.size(); ++i) {
+		if (got_chain[i] != small_v1[i]) {
+			return "chained GPU-modified CopyBuffer failed to preserve RAW ordering";
+		}
+	}
+
+	Libs::LibKernel::Memory::WriteBacking(src_small, small_v2.data(), SmallBytes);
+	buffers.CopyBuffer(dst_small, src_small, SmallBytes, false, false, true);
+	const auto [dst_sm_buf, dst_sm_off] = buffers.ObtainRange(dst_small, SmallBytes, false, false);
+	download.CopyFrom(scheduler.Current(), *dst_sm_buf, dst_sm_off, 0, SmallBytes);
+	scheduler.Finish();
+	download.Invalidate(0, SmallBytes);
+	const auto* got_v2 = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+	for (size_t i = 0; i < small_v2.size(); ++i) {
+		if (got_v2[i] != small_v2[i]) {
+			return "CopyBuffer returned stale bytes after CPU update to source";
+		}
+	}
+
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, dst_small, Page, dst_small, dst_small + Page);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, dst_med, MedBytes, dst_med, dst_med + MedBytes);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, dst_chain, Page, dst_chain, dst_chain + Page);
+	return nullptr;
+}
+
 const char* CheckUnreadMirrorLineExpiration(CommandScheduler& scheduler, BufferCache& buffers, uint64_t block) {
 	const auto cold_line = block + 6 * Page;
 	const auto hot_line  = block + 7 * Page;
@@ -1903,6 +1981,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckUnreadMirrorLineExpiration(scheduler, buffers, first));
+	}
+	if (failures == 0) {
+		failures += Report(CheckCopyBufferStreamsCpuSource(graphics, scheduler, buffers, first));
 	}
 	if (failures == 0) {
 		auto&      watch  = renderer.GetStrictWatch();

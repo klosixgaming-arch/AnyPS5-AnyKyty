@@ -680,7 +680,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	static_assert(sizeof(metadata) == HOST_TABLE_OFFSET + sizeof(uint64_t) && sizeof(metadata) <= RESIDENCY_OFFSET);
 	EXIT_IF(m_host_view->TableAddress() == 0);
 	const auto source = m_staging_buffer.Copy(metadata, sizeof(metadata), alignof(uint64_t));
-	GetFaultBuffer()->CopyFrom(m_scheduler.Current(), m_staging_buffer, source, 0, sizeof(metadata));
+	GetFaultBuffer()->CopyFrom(m_scheduler.Current(), m_staging_buffer, source, 0, sizeof(metadata), false);
 	m_residency_words.resize(RESIDENCY_SIZE / sizeof(uint32_t));
 	m_scheduler.SetSubmitHook(
 	    [](void* self, CommandBuffer& command, SubmitInfo& submit) {
@@ -2855,7 +2855,7 @@ void BufferCache::SetResident(uint64_t begin, uint64_t end, bool resident) {
 	const auto bytes = (finish - changed) * sizeof(uint32_t);
 	const auto source = m_staging_buffer.Copy(m_residency_words.data() + changed, bytes, sizeof(uint32_t));
 	GetFaultBuffer()->CopyFrom(m_scheduler.Current(), m_staging_buffer, source,
-	                           RESIDENCY_OFFSET + changed * sizeof(uint32_t), bytes);
+	                           RESIDENCY_OFFSET + changed * sizeof(uint32_t), bytes, false);
 }
 
 void BufferCache::NoteBlockRegions(uint64_t begin, uint64_t end, bool insert) {
@@ -3589,18 +3589,62 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		return;
 	}
 
-	auto& command = m_scheduler.Current();
 	if (dst_memory) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
 	}
-	auto [src, src_offset] = src_memory ? ObtainRange(src_vaddr, size, false, true)
-	                                    : std::pair {&m_gds_buffer, src_vaddr};
-	auto [dst, dst_offset] = dst_memory ? ObtainRange(dst_vaddr, size, true, true)
-	                                    : std::pair {&m_gds_buffer, dst_vaddr};
+	bool can_stream_src = false;
+	if (src_memory) {
+		constexpr uint64_t MaxStreamCopyBytes = 64u * 1024u;
+		const bool         overlaps = dst_memory && src_vaddr < dst_vaddr + size && dst_vaddr < src_vaddr + size;
+		if (!overlaps && size <= MaxStreamCopyBytes && !IsRegionGpuModified(src_vaddr, size) &&
+		    !m_texture_cache.FindImageFromRange(src_vaddr, size) &&
+		    m_texture_cache.WriteBackTick(src_vaddr, size) == 0 &&
+		    (size <= CACHING_PAGESIZE || m_memory_tracker.IsRegionCpuModified(src_vaddr, size))) {
+			MaterializeWaitLabels(src_vaddr, size);
+			if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+				m_resources->ApplyReplayedWrites(src_vaddr, size);
+			}
+			can_stream_src = !IsRegionGpuModified(src_vaddr, size);
+		}
+	}
+	std::pair<Buffer*, uint64_t> src_pair {&m_gds_buffer, src_vaddr};
+	std::pair<Buffer*, uint64_t> dst_pair {&m_gds_buffer, dst_vaddr};
+	bool                         src_is_stream = false;
+	if (can_stream_src) {
+		dst_pair = dst_memory ? ObtainRange(dst_vaddr, size, true, true) : std::pair {&m_gds_buffer, dst_vaddr};
+		const auto [mapped, offset] = m_stream_buffer.Map(size, 16);
+		EXIT_IF(mapped == nullptr);
+		if (const void* backing = Libs::LibKernel::Memory::FindBackingPointer(src_vaddr, size)) {
+			if (auto* copies = m_scheduler.HostCopies();
+			    copies != nullptr && m_stream_buffer.IsCoherent() && GuestGpu::IsGpuThread()) {
+				copies->CopyInline(mapped, backing, size);
+			} else {
+				std::memcpy(mapped, backing, size);
+			}
+		} else if (!LibKernel::Memory::TryReadBacking(src_vaddr, mapped, size) &&
+		           !LibKernel::Memory::CopySparseMemory(src_vaddr, mapped, size)) {
+			EXIT("BufferCache: failed to read sparse guest buffer memory at 0x%" PRIx64
+			     " size 0x%" PRIx64 "\n",
+			     src_vaddr, size);
+		}
+		m_stream_buffer.Commit();
+		src_pair      = {&m_stream_buffer, offset};
+		src_is_stream = true;
+	} else {
+		if (src_memory) {
+			src_pair      = ObtainRange(src_vaddr, size, false, true);
+			src_is_stream = src_pair.first == &m_stream_buffer;
+		}
+		if (dst_memory) {
+			dst_pair = ObtainRange(dst_vaddr, size, true, true);
+		}
+	}
+	auto [src, src_offset] = src_pair;
+	auto [dst, dst_offset] = dst_pair;
 	if (dst_memory) {
 		m_texture_cache.ProtectPendingImageWriteBacks(dst_vaddr, size);
 	}
-	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
+	dst->CopyFrom(m_scheduler.Current(), *src, src_offset, dst_offset, size, !src_is_stream);
 	if (dst_memory) {
 		m_texture_cache.ApplyPartialBufferCopy(dst_vaddr, size, *dst, dst_offset);
 	}
@@ -3804,7 +3848,7 @@ void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t 
 	if (m_upload_batching) RecordUploadBatch();
 	m_texture_cache.ProtectPendingImageWriteBacks(address, size);
 	const auto source_offset = StreamUpload(data, size, sizeof(uint32_t));
-	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, size);
+	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, size, false);
 	m_texture_cache.ApplyPartialBufferCopy(address, size, *buffer, offset);
 }
 

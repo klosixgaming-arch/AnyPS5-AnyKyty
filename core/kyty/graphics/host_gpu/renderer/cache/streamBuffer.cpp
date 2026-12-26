@@ -484,7 +484,7 @@ vk::AccessFlags2 Buffer::ReadWriteAccess(const GraphicContext& graphics) noexcep
 }
 
 void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
-                      uint64_t destination_offset, uint64_t size) {
+                      uint64_t destination_offset, uint64_t size, bool barrier_source) {
 	if (size == 0 || !source.HoldsOffsets(source_offset, size) || !HoldsOffsets(destination_offset, size)) {
 		EXIT("Buffer: invalid copy range\n");
 	}
@@ -498,7 +498,7 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 	const auto           rw_access    = ReadWriteAccess(Graphics());
 	const vk::BufferCopy copy {source_offset, destination_offset, size};
 	command.Handle().copyBufferWithBarriers(source.Handle(), Handle(), 1u, &copy, stages,
-	                                        write_access, rw_access, true, true);
+	                                        write_access, rw_access, barrier_source, true);
 }
 
 void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
