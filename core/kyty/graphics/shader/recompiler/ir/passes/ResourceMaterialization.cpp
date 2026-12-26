@@ -3157,6 +3157,435 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 	return result;
 }
 
+static std::vector<ImageOverwritePlan> AnalyzeImageOverwrites(const Program& program) {
+	if (program.stage != ShaderType::Compute || program.blocks.empty() || program.table_mode ||
+	    program.dispatcher_fallback || program.info.images.empty()) {
+		return {};
+	}
+	PtrMap<const Block*, uint32_t> block_indices;
+	block_indices.Reserve(program.blocks.size());
+	for (uint32_t i = 0; i < program.blocks.size(); ++i) {
+		const auto* block = program.blocks[i];
+		if (block == nullptr || !block_indices.Insert(block, i)) return {};
+		const auto kind = block->terminator.kind;
+		if (kind != CFG::TerminatorKind::Branch && kind != CFG::TerminatorKind::ConditionalBranch &&
+		    kind != CFG::TerminatorKind::Return) {
+			return {};
+		}
+	}
+	const auto block_has_image_write = [](const Block* block) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == ValueOpcode::ImageWrite) return true;
+		}
+		return false;
+	};
+	const auto skip_is_clean = [&](const Block* start) {
+		std::vector<uint8_t>     seen(program.blocks.size(), 0u);
+		std::vector<const Block*> stack {start};
+		while (!stack.empty()) {
+			const auto* cur = stack.back();
+			stack.pop_back();
+			const auto* idx = block_indices.Find(cur);
+			if (idx == nullptr) return false;
+			if (seen[*idx] != 0u) continue;
+			seen[*idx] = 1u;
+			if (block_has_image_write(cur)) return false;
+			const auto& term = cur->terminator;
+			if (term.kind == CFG::TerminatorKind::Branch) {
+				if (term.true_block == nullptr) return false;
+				stack.push_back(term.true_block);
+			} else if (term.kind == CFG::TerminatorKind::ConditionalBranch) {
+				if (term.true_block == nullptr || term.false_block == nullptr) return false;
+				stack.push_back(term.true_block);
+				stack.push_back(term.false_block);
+			}
+		}
+		return true;
+	};
+	const Block* main_block = program.blocks.front();
+	Value        early_out_pred;
+	{
+		std::vector<uint8_t> walked(program.blocks.size(), 0u);
+		while (main_block != nullptr) {
+			const auto* idx = block_indices.Find(main_block);
+			if (idx == nullptr || walked[*idx] != 0u) return {};
+			walked[*idx] = 1u;
+			const auto& term = main_block->terminator;
+			if (term.kind == CFG::TerminatorKind::Branch) {
+				if (block_has_image_write(main_block)) break;
+				main_block = term.true_block;
+				continue;
+			}
+			if (term.kind == CFG::TerminatorKind::ConditionalBranch && early_out_pred.IsEmpty() &&
+			    !block_has_image_write(main_block)) {
+				const auto* cond = main_block->condition.ResolveInstruction();
+				if (cond != nullptr && cond->GetOpcode() == ValueOpcode::ConditionRef) {
+					const auto kind = cond->Flags<CFG::BranchCondition>();
+					if (kind == CFG::BranchCondition::ExecNonZero) {
+						const Block* active = term.true_block;
+						const Block* skip   = term.false_block;
+						if (active != nullptr && skip != nullptr && active != skip && skip_is_clean(skip)) {
+							early_out_pred = cond->Arg(0).Resolve();
+							main_block     = active;
+							continue;
+						}
+					}
+				}
+			}
+			break;
+		}
+	}
+	if (main_block == nullptr) return {};
+	std::vector<uint8_t> reachable(program.blocks.size(), 0u);
+	{
+		std::vector<const Block*> stack {main_block};
+		while (!stack.empty()) {
+			const auto* cur = stack.back();
+			stack.pop_back();
+			const auto* idx = block_indices.Find(cur);
+			if (idx == nullptr || reachable[*idx] != 0u) continue;
+			reachable[*idx] = 1u;
+			const auto& term = cur->terminator;
+			if (term.kind == CFG::TerminatorKind::Branch && term.true_block != nullptr) {
+				stack.push_back(term.true_block);
+			} else if (term.kind == CFG::TerminatorKind::ConditionalBranch) {
+				if (term.true_block != nullptr) stack.push_back(term.true_block);
+				if (term.false_block != nullptr) stack.push_back(term.false_block);
+			}
+		}
+	}
+	const auto post_dominates_main = [&](uint32_t target_idx) {
+		if (reachable[target_idx] == 0u) return false;
+		const auto* main_idx = block_indices.Find(main_block);
+		if (main_idx == nullptr) return false;
+		if (*main_idx == target_idx) return true;
+		std::vector<uint8_t>     seen(program.blocks.size(), 0u);
+		std::vector<const Block*> stack {main_block};
+		while (!stack.empty()) {
+			const auto* cur = stack.back();
+			stack.pop_back();
+			const auto* idx = block_indices.Find(cur);
+			if (idx == nullptr || *idx == target_idx || seen[*idx] != 0u) continue;
+			seen[*idx] = 1u;
+			const auto& term = cur->terminator;
+			if (term.kind == CFG::TerminatorKind::Return) return false;
+			if (term.kind == CFG::TerminatorKind::Branch) {
+				if (term.true_block == nullptr) return false;
+				stack.push_back(term.true_block);
+			} else if (term.kind == CFG::TerminatorKind::ConditionalBranch) {
+				if (term.true_block == nullptr || term.false_block == nullptr) return false;
+				stack.push_back(term.true_block);
+				stack.push_back(term.false_block);
+			} else {
+				return false;
+			}
+		}
+		return true;
+	};
+	struct StoreRecord {
+		uint32_t                resource = 0;
+		std::array<uint32_t, 2> group_stride {};
+		std::array<uint32_t, 2> sub_offset {};
+		std::array<Value, 2>    image_offsets {};
+		std::array<Value, 2>    image_extents {};
+		uint32_t                bound_flags = 0;
+		uint32_t                dmask       = 0;
+	};
+	std::vector<StoreRecord> records;
+	for (uint32_t bi = 0; bi < program.blocks.size(); ++bi) {
+		if (reachable[bi] == 0u || !block_has_image_write(program.blocks[bi]) || !post_dominates_main(bi)) continue;
+		for (const auto& inst: *program.blocks[bi]) {
+			if (inst.GetOpcode() != ValueOpcode::ImageWrite) continue;
+			const auto mem_idx = inst.Flags<MemoryFlags>().index;
+			if (mem_idx >= program.memory_info.size()) continue;
+			const auto& memory = program.memory_info[mem_idx];
+			if (memory.planning_only || memory.kind != ResourceKind::Image ||
+			    memory.resource >= program.info.images.size() ||
+			    memory.image_dimension != Decoder::ImageDimension::Dim2D || memory.image_has_mip ||
+			    memory.image_sample_flags != 0u || memory.image_r128 || memory.dmask == 0u) {
+				continue;
+			}
+			const auto& image = program.info.images[memory.resource];
+			if (image.resource_class != ImageResourceClass::Storage || !image.written || image.read ||
+			    image.atomic || image.mip_mode != ImageMipMode::None || image.cube || image.heap ||
+			    image.table_capacity != 0u || image.dimension != Decoder::ImageDimension::Dim2D ||
+			    image.paired_view != ImageResource::NoIndirectImage ||
+			    (image.indirect_root != ImageResource::NoIndirectImage &&
+			     image.indirect_mapping_offset != RuntimeImageBank) ||
+			    image.source >= program.descriptor_sources.size() ||
+			    program.descriptor_sources[image.source].indirect_descriptor.has_value()) {
+				continue;
+			}
+			const auto* address = inst.Arg(1).ResolveInstruction();
+			if (address == nullptr || address->GetOpcode() != ValueOpcode::MakeImageAddress) continue;
+			const Value guard = inst.Arg(3).Resolve();
+			const auto  resolve_u32 = [&](Value value) {
+                for (uint32_t depth = 0; depth <= 32u; ++depth) {
+                    value = value.Resolve();
+                    const auto* node = value.TryInstruction();
+                    if (node == nullptr || node->GetOpcode() != ValueOpcode::SelectU32) return value;
+                    const Value cond = node->Arg(0);
+                    if (!GuardImplies(guard, cond) &&
+                        (early_out_pred.IsEmpty() || !GuardImplies(early_out_pred, cond))) {
+                        return value;
+                    }
+                    value = node->Arg(1);
+                }
+                return Value {};
+			};
+			const auto match_base = [&](Value value, uint32_t axis, uint32_t& sub_off, uint32_t& stride) -> bool {
+				if (const auto fill = AffineIndex<3>(
+				        value, resolve_u32,
+				        [axis](Value at) -> std::optional<size_t> {
+					        const auto* node = at.TryInstruction();
+					        if (node == nullptr || node->GetOpcode() != ValueOpcode::GetBuiltin ||
+					            node->Arg(1) != Value(axis)) {
+						        return {};
+					        }
+					        if (node->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId))) {
+						        return 1u;
+					        }
+					        if (node->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::WorkgroupId))) {
+						        return 2u;
+					        }
+					        return {};
+				        });
+				    fill && (*fill)[1] == 1u && (*fill)[2] != 0u && (*fill)[0] < (*fill)[2]) {
+					sub_off = static_cast<uint32_t>((*fill)[0]);
+					stride  = static_cast<uint32_t>((*fill)[2]);
+					return true;
+				}
+				if (const auto global = AffineIndex<2>(
+				        value, resolve_u32,
+				        [axis](Value at) -> std::optional<size_t> {
+					        const auto* node = at.TryInstruction();
+					        if (node == nullptr || node->GetOpcode() != ValueOpcode::GetBuiltin ||
+					            node->Arg(1) != Value(axis) ||
+					            node->Arg(0) != Value(static_cast<uint32_t>(StageInputKind::GlobalInvocationId))) {
+						        return {};
+					        }
+					        return 1u;
+				        });
+				    global && (*global)[0] == 0u && (*global)[1] == 1u) {
+					sub_off = 0u;
+					stride  = 0u;
+					return true;
+				}
+				return false;
+			};
+			StoreRecord rec {};
+			rec.resource = memory.resource;
+			rec.dmask    = memory.dmask;
+			bool coord_ok = true;
+			for (uint32_t axis = 0; axis < 2u; ++axis) {
+				const Value coord = resolve_u32(address->Arg(axis));
+				if (match_base(coord, axis, rec.sub_offset[axis], rec.group_stride[axis])) continue;
+				const auto* add = coord.TryInstruction();
+				if (add == nullptr || add->GetOpcode() != ValueOpcode::IAdd32) {
+					coord_ok = false;
+					break;
+				}
+				const auto try_add = [&](Value idx_val, Value off_val) {
+					uint32_t sub = 0;
+					uint32_t str = 0;
+					if (!match_base(idx_val, axis, sub, str)) return false;
+					const Value off = resolve_u32(off_val);
+					if (off.GetType() != Type::U32 ||
+					    !ValidateRuntimeValue(program, off, RuntimeValueType::Integer)) {
+						return false;
+					}
+					rec.sub_offset[axis]    = sub;
+					rec.group_stride[axis]  = str;
+					rec.image_offsets[axis] = off;
+					return true;
+				};
+				if (!try_add(add->Arg(0), add->Arg(1)) && !try_add(add->Arg(1), add->Arg(0))) {
+					coord_ok = false;
+					break;
+				}
+			}
+			if (!coord_ok) continue;
+			std::vector<Value> conjuncts;
+			CollectAndConjuncts(guard, conjuncts);
+			if (!early_out_pred.IsEmpty()) CollectAndConjuncts(early_out_pred, conjuncts);
+			bool guard_ok = true;
+			for (const auto term: conjuncts) {
+				if (IsFullDispatchPredicate(term)) continue;
+				const auto* cmp = term.TryInstruction();
+				if (cmp == nullptr) {
+					guard_ok = false;
+					break;
+				}
+				const auto op = cmp->GetOpcode();
+				const bool strict =
+				    op == ValueOpcode::ULessThan32 || op == ValueOpcode::UGreaterThan32;
+				const bool inclusive =
+				    op == ValueOpcode::ULessThanEqual32 || op == ValueOpcode::UGreaterThanEqual32;
+				if (!strict && !inclusive) {
+					guard_ok = false;
+					break;
+				}
+				const bool coord_first =
+				    op == ValueOpcode::ULessThan32 || op == ValueOpcode::ULessThanEqual32;
+				const Value coord_val = coord_first ? cmp->Arg(0) : cmp->Arg(1);
+				const Value bound_val = resolve_u32(coord_first ? cmp->Arg(1) : cmp->Arg(0));
+				if (bound_val.GetType() != Type::U32 ||
+				    !ValidateRuntimeValue(program, bound_val, RuntimeValueType::Integer)) {
+					guard_ok = false;
+					break;
+				}
+				bool matched = false;
+				for (uint32_t axis = 0; axis < 2u; ++axis) {
+					uint32_t sub = 0;
+					uint32_t str = 0;
+					if (!match_base(coord_val, axis, sub, str) || sub != rec.sub_offset[axis] ||
+					    str != rec.group_stride[axis]) {
+						continue;
+					}
+					const uint32_t bounded_bit =
+					    axis == 0u ? ProvenImageOverwrite::BoundedXFlag : ProvenImageOverwrite::BoundedYFlag;
+					const uint32_t inclusive_bit =
+					    axis == 0u ? ProvenImageOverwrite::InclusiveXFlag : ProvenImageOverwrite::InclusiveYFlag;
+					if ((rec.bound_flags & bounded_bit) != 0u &&
+					    (rec.image_extents[axis] != bound_val ||
+					     ((rec.bound_flags & inclusive_bit) != 0u) != inclusive)) {
+						guard_ok = false;
+						break;
+					}
+					rec.image_extents[axis] = bound_val;
+					rec.bound_flags |= bounded_bit;
+					if (inclusive) rec.bound_flags |= inclusive_bit;
+					matched = true;
+					break;
+				}
+				if (!guard_ok || !matched) {
+					guard_ok = false;
+					break;
+				}
+			}
+			if (!guard_ok) continue;
+			records.push_back(rec);
+		}
+	}
+	std::vector<ImageOverwritePlan> plans;
+	std::vector<uint8_t>            done(program.info.images.size(), 0u);
+	for (size_t i = 0; i < records.size(); ++i) {
+		const auto& base = records[i];
+		if (done[base.resource] != 0u) continue;
+		std::vector<const StoreRecord*> group;
+		for (size_t j = i; j < records.size(); ++j) {
+			const auto& cand = records[j];
+			if (cand.resource == base.resource && cand.group_stride == base.group_stride &&
+			    cand.image_offsets == base.image_offsets && cand.image_extents == base.image_extents &&
+			    cand.bound_flags == base.bound_flags) {
+				group.push_back(&cand);
+			}
+		}
+		if (base.group_stride[0] == 0u || base.group_stride[1] == 0u) {
+			const StoreRecord* zero = nullptr;
+			for (const auto* item: group) {
+				if (item->sub_offset[0] == 0u && item->sub_offset[1] == 0u) {
+					zero = item;
+					break;
+				}
+			}
+			if (zero == nullptr) continue;
+			done[base.resource] = 1u;
+			plans.push_back({
+			    .resource      = base.resource,
+			    .tile_size     = base.group_stride,
+			    .dmask         = zero->dmask,
+			    .bound_flags   = base.bound_flags,
+			    .image_offsets = base.image_offsets,
+			    .image_extents = base.image_extents,
+			});
+			continue;
+		}
+		uint32_t step_x = base.group_stride[0];
+		uint32_t step_y = base.group_stride[1];
+		for (const auto* item: group) {
+			if (item->sub_offset[0] != 0u) step_x = std::min(step_x, item->sub_offset[0]);
+			if (item->sub_offset[1] != 0u) step_y = std::min(step_y, item->sub_offset[1]);
+		}
+		if (step_x == 0u || step_y == 0u || base.group_stride[0] % step_x != 0u ||
+		    base.group_stride[1] % step_y != 0u) {
+			continue;
+		}
+		const uint32_t kx = base.group_stride[0] / step_x;
+		const uint32_t ky = base.group_stride[1] / step_y;
+		if (kx == 0u || kx > 4u || ky == 0u || ky > 4u) continue;
+		uint32_t combined_dmask = 0xfu;
+		bool     all_covered    = true;
+		for (uint32_t iy = 0; iy < ky && all_covered; ++iy) {
+			for (uint32_t ix = 0; ix < kx; ++ix) {
+				const uint32_t ox    = ix * step_x;
+				const uint32_t oy    = iy * step_y;
+				uint32_t       dmask = 0u;
+				for (const auto* item: group) {
+					if (item->sub_offset[0] == ox && item->sub_offset[1] == oy) dmask |= item->dmask;
+				}
+				if (dmask == 0u) {
+					all_covered = false;
+					break;
+				}
+				combined_dmask &= dmask;
+			}
+		}
+		if (!all_covered) continue;
+		done[base.resource] = 1u;
+		const uint32_t encoded_flags =
+		    base.bound_flags |
+		    ((kx - 1u) << ProvenImageOverwrite::SubTilesXShift) |
+		    ((ky - 1u) << ProvenImageOverwrite::SubTilesYShift);
+		plans.push_back({
+		    .resource      = base.resource,
+		    .tile_size     = base.group_stride,
+		    .dmask         = combined_dmask != 0u ? combined_dmask : 1u,
+		    .bound_flags   = encoded_flags,
+		    .image_offsets = base.image_offsets,
+		    .image_extents = base.image_extents,
+		});
+	}
+	return plans;
+}
+
+static void EvaluateImageOverwrites(const ResourcePlan& program, ResourceSnapshot& snapshot) {
+	snapshot.image_overwrites.clear();
+	for (const auto& plan: program.image_overwrites) {
+		uint32_t off_x = 0;
+		uint32_t off_y = 0;
+		uint32_t ext_x = 0;
+		uint32_t ext_y = 0;
+		bool     ok    = true;
+		if (!plan.image_offsets[0].IsEmpty()) ok = ok && WalkedValue(program, plan.image_offsets[0], off_x);
+		if (!plan.image_offsets[1].IsEmpty()) ok = ok && WalkedValue(program, plan.image_offsets[1], off_y);
+		if (!plan.image_extents[0].IsEmpty()) {
+			ok = ok && WalkedValue(program, plan.image_extents[0], ext_x);
+			if (ok && (plan.bound_flags & ProvenImageOverwrite::InclusiveXFlag) != 0u) {
+				ok = ext_x != UINT32_MAX;
+				if (ok) ++ext_x;
+			}
+		}
+		if (!plan.image_extents[1].IsEmpty()) {
+			ok = ok && WalkedValue(program, plan.image_extents[1], ext_y);
+			if (ok && (plan.bound_flags & ProvenImageOverwrite::InclusiveYFlag) != 0u) {
+				ok = ext_y != UINT32_MAX;
+				if (ok) ++ext_y;
+			}
+		}
+		if (ok) {
+			snapshot.image_overwrites.push_back({
+			    .resource     = plan.resource,
+			    .tile_size    = plan.tile_size,
+			    .dmask        = plan.dmask,
+			    .bound_flags  = plan.bound_flags,
+			    .image_offset = {off_x, off_y},
+			    .image_extent = {ext_x, ext_y},
+			});
+		}
+	}
+}
+
 static bool DerivePlanState(ResourcePlan& plan, bool defer_walker = false) {
 	for (const auto group: plan.selector_groups) {
 		if (group == plan.selector_keys.size()) plan.selector_keys.emplace_back();
@@ -3449,6 +3878,12 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.uniform_fill.element_count = Clone(plan.uniform_fill.element_count);
 	for (auto& value: plan.uniform_fill.image_offsets) value = Clone(value);
 	for (auto& value: plan.uniform_fill.image_extents) value = Clone(value);
+	plan.image_overwrites = !program.image_overwrites.empty()
+	    ? program.image_overwrites : AnalyzeImageOverwrites(program);
+	for (auto& overwrite: plan.image_overwrites) {
+		for (auto& value: overwrite.image_offsets) value = Clone(value);
+		for (auto& value: overwrite.image_extents) value = Clone(value);
+	}
 	plan.capture_specialization_reads |=
 	    capture_indirect_reads || capture_control_reads || !plan.source_reads.empty();
 	const bool scalar_plan_reads = std::ranges::all_of(plan.value_storage, [&](const Inst& node) {
@@ -4818,6 +5253,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 		snapshot.uniform_fill.value = stored[0];
 		snapshot.uniform_fill.bounded_elements = elements;
 	}
+	EvaluateImageOverwrites(program, snapshot);
 	const auto program_failed = [&](std::string_view message) {
 		return SpecializationFail(fmt::format("{} hash=0x{:016x} stage={} shader_base=0x{:x}", message,
 		    program.shader_hash, static_cast<uint32_t>(program.stage), runtime.shader_base));
@@ -5873,7 +6309,8 @@ bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runt
                                 ResourceSpecialization& live, const ResourceSpecialization& generic) {
 	if (plan.resource_tracking_complete && plan.srt_plan_complete && plan.descriptor_sources.empty() &&
 	    plan.srt_reads.empty() && plan.source_reads.empty() && !plan.capture_specialization_reads &&
-	    plan.uniform_fill.fill.kind == UniformFillKind::None && runtime.call_words.empty() &&
+	    plan.uniform_fill.fill.kind == UniformFillKind::None && plan.image_overwrites.empty() &&
+	    runtime.call_words.empty() &&
 	    generic.buffers.empty() && generic.images.empty() && generic.samplers.empty()) {
 		ReadySrtWalker(plan);
 		if (runtime.user_data.size() < plan.srt_user_data) return false;
@@ -6064,6 +6501,7 @@ bool MaterializeDirectResources(const ResourcePlan& program, const SrtRuntime& r
 		if (!evaluate(program.info.samplers[i].source, snapshot.samplers[i])) return false;
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+	EvaluateImageOverwrites(program, snapshot);
 	return SpecializeDirectResources(program, snapshot, specialization);
 }
 
@@ -7179,6 +7617,7 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 		aligned->user_data            = snapshot.user_data;
 		aligned->specialization_reads = snapshot.specialization_reads;
 		aligned->uniform_fill         = snapshot.uniform_fill;
+		aligned->image_overwrites     = snapshot.image_overwrites;
 		aligned->gpu_flat_loads       = snapshot.gpu_flat_loads;
 	}
 	return true;

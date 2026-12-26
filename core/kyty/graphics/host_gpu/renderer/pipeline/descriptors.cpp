@@ -53,6 +53,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -5166,7 +5167,62 @@ void RenderExecutor::CompleteShaderData(PreparedBindings& prepared, std::span<co
 	std::copy_n(draw_words.begin(), layout.draw_word_count, prepared.shader_data.begin() + layout.DrawWordDword());
 }
 
-void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+bool RenderExecutor::CanDiscardStorageImage(const Image& image, const TextureCache::ImageDesc& desc,
+                                            const ShaderRecompiler::IR::ProvenImageOverwrite&     overwrite,
+                                            const ShaderRecompiler::IR::ComputeOverwriteDispatch& dispatch) {
+	if (desc.type != TextureCache::BindingType::Storage || overwrite.dmask == 0u ||
+	    overwrite.image_offset[0] != 0u || overwrite.image_offset[1] != 0u || dispatch.threads[0] == 0u ||
+	    dispatch.threads[1] == 0u) {
+		return false;
+	}
+	const uint32_t kx = overwrite.SubTilesX();
+	const uint32_t ky = overwrite.SubTilesY();
+	if (dispatch.use_thread_dimensions && (kx != 1u || ky != 1u)) {
+		return false;
+	}
+	const uint64_t eff_tile_x = overwrite.tile_size[0] == 0u ? dispatch.threads[0] : overwrite.tile_size[0];
+	const uint64_t eff_tile_y = overwrite.tile_size[1] == 0u ? dispatch.threads[1] : overwrite.tile_size[1];
+	if (eff_tile_x != uint64_t {kx} * dispatch.threads[0] ||
+	    eff_tile_y != uint64_t {ky} * dispatch.threads[1]) {
+		return false;
+	}
+	uint64_t cov_x = dispatch.use_thread_dimensions ? uint64_t {dispatch.dispatch_threads[0]}
+	                                                : uint64_t {dispatch.groups[0]} * eff_tile_x;
+	uint64_t cov_y = dispatch.use_thread_dimensions ? uint64_t {dispatch.dispatch_threads[1]}
+	                                                : uint64_t {dispatch.groups[1]} * eff_tile_y;
+	if ((overwrite.bound_flags & ShaderRecompiler::IR::ProvenImageOverwrite::BoundedXFlag) != 0u) {
+		cov_x = std::min<uint64_t>(cov_x, overwrite.image_extent[0]);
+	}
+	if ((overwrite.bound_flags & ShaderRecompiler::IR::ProvenImageOverwrite::BoundedYFlag) != 0u) {
+		cov_y = std::min<uint64_t>(cov_y, overwrite.image_extent[1]);
+	}
+	if (cov_x < image.info.extent.width || cov_y < image.info.extent.height) {
+		return false;
+	}
+	if (image.backing.image == nullptr || image.info.IsDepth() || image.info.HasStencil() || image.info.IsVolume() ||
+	    image.depth_id || image.is_depth_copy || image.is_stencil_copy || image.info.samples != 1 ||
+	    image.info.metadata.compression != VideoOutCompression::Uncompressed || image.info.IsBlock() ||
+	    desc.info.IsBlock() || IsPromotedR8(image.info) || image.binding.force_general ||
+	    image.info.extent.depth != 1u || desc.info.extent.width != image.info.extent.width ||
+	    desc.info.extent.height != image.info.extent.height) {
+		return false;
+	}
+	const auto& view = desc.view_info;
+	if (view.base_level != 0u || view.level_count != 1u || image.info.resources.levels != 1u ||
+	    view.base_layer != 0u || view.layer_count != 1u || image.info.TransferLayers() != 1u) {
+		return false;
+	}
+	if (view.type != vk::ImageViewType::e2D && view.type != vk::ImageViewType::e2DArray) {
+		return false;
+	}
+	const auto view_block    = vk::blockSize(view.format);
+	const auto backing_block = vk::blockSize(image.backing.format);
+	return view_block != 0u && view_block == backing_block && vk::texelsPerBlock(view.format) == 1u &&
+	       vk::texelsPerBlock(image.backing.format) == 1u;
+}
+
+void RenderExecutor::RebindImages(PreparedBindings&                                     prepared,
+                                  const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch) {
 	KYTY_PROFILER_FUNCTION();
 	KYTY_FRAME_STAGE(BindImages);
 	const auto& program       = prepared.runtime->module->info;
@@ -5174,6 +5230,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	const Common::HackNotice::ScopedShader shader_scope(program.shader_hash);
 	auto&       images        = prepared.images;
 	auto&       texture_cache = m_context.GetTextureCache();
+	const bool  allow_overwrite_discard = overwrite_dispatch != nullptr && !snapshot.image_overwrites.empty() &&
+	                                     prepared.table_images.empty() && prepared.runtime_table_images.empty() &&
+	                                     !program.bindings.UsesRuntimeTables();
 	const auto stale = [&](const TextureBinding& binding) {
 		return TableTextureStale(binding, binding.TableImage().Get(texture_cache.m_slot_images));
 	};
@@ -5224,7 +5283,49 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			}
 			binding.image_view = binding.mip_views.front();
 		} else if (!binding.reused) {
-			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+			bool discard_contents = false;
+			if (allow_overwrite_discard && binding.desc.type == TextureCache::BindingType::Storage &&
+			    resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage && resource.written &&
+			    !resource.read && !resource.atomic &&
+			    (resource.indirect_root == ShaderRecompiler::IR::ImageResource::NoIndirectImage ||
+			     resource.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank)) {
+				const uint32_t root =
+				    resource.indirect_root == ShaderRecompiler::IR::ImageResource::NoIndirectImage
+				        ? i
+				        : resource.indirect_root;
+				const ShaderRecompiler::IR::ProvenImageOverwrite* matched = nullptr;
+				for (const auto& ow: snapshot.image_overwrites) {
+					if (ow.resource == root) {
+						matched = &ow;
+						break;
+					}
+				}
+				if (matched != nullptr) {
+					bool        aliased = false;
+					const auto& dst_rng = binding.desc.info.data;
+					for (uint32_t j = 0; j < program.info.images.size(); ++j) {
+						if (j == i || !images[j].image_id) {
+							continue;
+						}
+						const auto& other_rng = images[j].desc.info.data;
+						const bool  overlaps  = dst_rng.size != 0u && other_rng.size != 0u &&
+						                       (dst_rng.address < other_rng.address
+						                            ? other_rng.address - dst_rng.address < dst_rng.size
+						                            : dst_rng.address - other_rng.address < other_rng.size);
+						if (images[j].image_id == binding.image_id || overlaps) {
+							aliased = true;
+							break;
+						}
+					}
+					if (!aliased) {
+						const auto* img = texture_cache.m_slot_images.try_get(binding.image_id);
+						if (img != nullptr && CanDiscardStorageImage(*img, binding.desc, *matched, *overwrite_dispatch)) {
+							discard_contents = true;
+						}
+					}
+				}
+			}
+			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc, discard_contents);
 		}
 		auto&      image   = texture_cache.GetImage(binding.image_id);
 		if (binding.lookup != nullptr && !binding.reused) {

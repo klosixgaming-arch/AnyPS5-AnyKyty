@@ -155,6 +155,9 @@ public:
 	[[nodiscard]] vk::ImageView FindTexture(
 	    ImageId id, const ImageDesc& desc,
 	    std::source_location caller = std::source_location::current());
+	[[nodiscard]] vk::ImageView FindTexture(
+	    ImageId id, const ImageDesc& desc, bool discard_contents,
+	    std::source_location caller = std::source_location::current());
 	[[nodiscard]] ImageId CopyDepthForFeedback(ImageId depth_id, const ImageSubresourceRange& range,
 	                                           vk::ImageAspectFlags aspects);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
@@ -697,7 +700,7 @@ private:
 	                                                ImageId cached) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source, ImageAllocation allocation)
 	    KYTY_REQUIRES(m_lock);
-	void                        RefreshImage(ImageId id);
+	void                        RefreshImage(ImageId id, bool discard_contents = false);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
