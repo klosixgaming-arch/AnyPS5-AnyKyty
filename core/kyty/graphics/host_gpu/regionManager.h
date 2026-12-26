@@ -67,6 +67,14 @@ public:
 		        .ns    = counters.ns.exchange(0, std::memory_order_relaxed)};
 	}
 
+	static void RecordContention(SpinLockClass kind, uint64_t waited_ns) noexcept {
+		auto& counters = s_contention[static_cast<size_t>(kind)];
+		counters.waits.fetch_add(1, std::memory_order_relaxed);
+		counters.ns.fetch_add(waited_ns, std::memory_order_relaxed);
+	}
+
+	[[nodiscard]] static uint32_t CurrentThreadId() noexcept { return CurrentThread(); }
+
 	void lock() noexcept KYTY_ACQUIRE() KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const auto thread = CurrentThread();
 		if (m_state.exchange(1, std::memory_order_acquire) != 0) [[unlikely]] {

@@ -17,6 +17,7 @@
 #include <atomic>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cinttypes>
@@ -102,18 +103,22 @@ constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
 #if defined(__linux__)
 class KYTY_CAPABILITY("protect lock") ProtectLock final {
 public:
-	ProtectLock() noexcept = default;
+	explicit ProtectLock(SpinLockClass kind = SpinLockClass::Pages) noexcept : m_class(kind) {}
 	ProtectLock(const ProtectLock&)            = delete;
 	ProtectLock& operator=(const ProtectLock&) = delete;
 
 	void lock() noexcept KYTY_ACQUIRE() KYTY_NO_THREAD_SAFETY_ANALYSIS {
-		uint32_t expected = 0;
+		const auto thread   = TrackingSpinLock::CurrentThreadId();
+		uint32_t   expected = 0;
 		if (!m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) [[unlikely]] {
-			LockSlow();
+			LockSlow(thread);
 		}
+		m_owner.store(thread, std::memory_order_relaxed);
 	}
 
 	void unlock() noexcept KYTY_RELEASE() KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != TrackingSpinLock::CurrentThreadId());
+		m_owner.store(0, std::memory_order_relaxed);
 		if (m_state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
 			const int saved_errno = errno;
 			::syscall(SYS_futex, &m_state, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
@@ -122,8 +127,10 @@ public:
 	}
 
 private:
-	[[gnu::noinline]] void LockSlow() noexcept {
+	[[gnu::noinline]] void LockSlow(uint32_t thread) noexcept {
+		const auto started = std::chrono::steady_clock::now();
 		for (uint32_t round = 0; round < 64u; ++round) {
+			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
 #if defined(__x86_64__) || defined(_M_X64)
 			_mm_pause();
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -132,20 +139,29 @@ private:
 			uint32_t expected = 0;
 			if (m_state.load(std::memory_order_relaxed) == 0 &&
 			    m_state.compare_exchange_weak(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+				const auto waited = std::chrono::steady_clock::now() - started;
+				TrackingSpinLock::RecordContention(
+				    m_class, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count()));
 				return;
 			}
 		}
 		const int saved_errno = errno;
 		for (;;) {
+			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
 			if (m_state.exchange(2, std::memory_order_acquire) == 0) {
 				break;
 			}
 			::syscall(SYS_futex, &m_state, FUTEX_WAIT_PRIVATE, 2, nullptr, nullptr, 0);
 		}
 		errno = saved_errno;
+		const auto waited = std::chrono::steady_clock::now() - started;
+		TrackingSpinLock::RecordContention(
+		    m_class, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count()));
 	}
 
 	std::atomic_uint32_t m_state {0};
+	std::atomic_uint32_t m_owner {0};
+	SpinLockClass        m_class = SpinLockClass::Pages;
 };
 static_assert(sizeof(std::atomic_uint32_t) == sizeof(uint32_t));
 #else
@@ -233,11 +249,7 @@ struct PageManager::Impl {
 	};
 
 	struct alignas(64) AlignedProtectLock {
-#if defined(__linux__)
-		ProtectLock lock {};
-#else
 		ProtectLock lock {SpinLockClass::Pages};
-#endif
 	};
 
 	struct PendingProtect {

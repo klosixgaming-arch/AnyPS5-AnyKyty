@@ -218,6 +218,51 @@ void HostWriteHoldKeepsKernelWritesLanding() {
 	Check(Memory::ProtectGuestHostMemory(address, 2 * Page, Mode::ReadWrite), "hold", "ReadWrite restore failed");
 	Check(Memory::FreeGuestMemory(address, 2 * Page), "hold", "could not free the test range");
 }
+
+void HostWriteHoldMultiStripeOverrideSurvivesOverlap() {
+	namespace Memory = Libs::LibKernel::Memory;
+	using Mode = Common::VirtualMemory::Mode;
+	constexpr uint64_t Page      = 0x4000;
+	constexpr uint64_t LargeSpan = 4 * 1024 * 1024;
+	constexpr uint64_t TotalSize = LargeSpan + 2 * Block;
+	constexpr uint64_t Value     = 0xfedcba9876543210ull;
+	const auto address = Memory::AllocateRuntimeMemory(0, TotalSize, Mode::ReadWrite, "host-write-hold-overlap");
+	if (address == 0) {
+		Check(false, "hold-overlap", "could not allocate the multi-stripe test range");
+		return;
+	}
+	const uint64_t boundary = (address + Block) & ~(Block - 1u);
+	const uint64_t span_start = boundary - Page;
+	const uint64_t span_size  = 2 * Page;
+	Memory::Shim::HoldHostWrite(static_cast<std::uintptr_t>(span_start), static_cast<std::size_t>(span_size));
+	Check(Memory::ProtectGuestHostMemory(span_start, Page, Mode::Read), "hold-overlap",
+	      "partial-stripe Read protect failed");
+	Memory::Shim::HoldHostWrite(static_cast<std::uintptr_t>(span_start), static_cast<std::size_t>(span_size));
+	Check(Memory::Shim::ReleaseHostWrite(static_cast<std::uintptr_t>(span_start), static_cast<std::size_t>(span_size)),
+	      "hold-overlap", "first release lost overridden status when an identical later hold existed");
+	Check(!Memory::Shim::ReleaseHostWrite(static_cast<std::uintptr_t>(span_start), static_cast<std::size_t>(span_size)),
+	      "hold-overlap", "second release unexpectedly reported overridden");
+	Check(Memory::ProtectGuestHostMemory(address, TotalSize, Mode::ReadWrite), "hold-overlap",
+	      "ReadWrite restore after overlap failed");
+
+	auto* bytes = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(address));
+	Memory::Shim::HoldHostWrite(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(LargeSpan));
+	Check(Memory::ProtectGuestHostMemory(address, LargeSpan + Page, Mode::Read), "hold-overlap",
+	      "Read protect over 4 MiB hold failed");
+	Check(ReadThroughPipe(bytes + 8, Value) == ERROR_SUCCESS, "hold-overlap",
+	      "kernel write failed at start of 4 MiB hold");
+	Check(ReadThroughPipe(bytes + LargeSpan / 2 + 8, Value) == ERROR_SUCCESS, "hold-overlap",
+	      "kernel write failed in middle of 4 MiB hold");
+	Check(ReadThroughPipe(bytes + LargeSpan - 16, Value) == ERROR_SUCCESS, "hold-overlap",
+	      "kernel write failed at end of 4 MiB hold");
+	Check(ReadThroughPipe(bytes + LargeSpan + 8, Value) != ERROR_SUCCESS, "hold-overlap",
+	      "protection skipped page immediately after 4 MiB hold");
+	Check(Memory::Shim::ReleaseHostWrite(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(LargeSpan)),
+	      "hold-overlap", "4 MiB hold did not report overridden on release");
+	Check(Memory::ProtectGuestHostMemory(address, TotalSize, Mode::ReadWrite), "hold-overlap",
+	      "ReadWrite restore after 4 MiB hold failed");
+	Check(Memory::FreeGuestMemory(address, TotalSize), "hold-overlap", "could not free the multi-stripe test range");
+}
 #endif
 
 void UncontendedLockCountsNothing() {
@@ -636,6 +681,7 @@ extern "C" int RunKytyWriteFaultTrackingTest() {
 	ClampReadsCurrentHostProtection();
 	CoalescedHostProtectionSpansMultiplePages();
 	HostWriteHoldKeepsKernelWritesLanding();
+	HostWriteHoldMultiStripeOverrideSurvivesOverlap();
 #endif
 	UncontendedLockCountsNothing();
 	ContentionIsCountedPerFamily();

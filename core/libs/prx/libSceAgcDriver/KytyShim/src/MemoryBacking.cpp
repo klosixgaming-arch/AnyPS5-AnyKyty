@@ -1310,13 +1310,22 @@ bool ReleaseHostWrite(std::uintptr_t address, std::size_t bytes) {
 	bool overridden = false;
 	for (uint64_t rem = mask; rem != 0; rem &= rem - 1u) {
 		auto& holds = g_host_write_hold_shards[static_cast<std::size_t>(std::countr_zero(rem))].holds;
-		for (std::size_t i = holds.size(); i-- > 0;) {
+		std::size_t match = holds.size();
+		for (std::size_t i = 0; i < holds.size(); ++i) {
 			if (holds[i].pages.first == pages.first && holds[i].pages.end == pages.end) {
-				overridden |= holds[i].overridden.load(std::memory_order_relaxed);
-				holds[i] = holds.back();
-				holds.pop_back();
-				break;
+				if (holds[i].overridden.load(std::memory_order_relaxed)) {
+					match = i;
+					break;
+				}
+				if (match == holds.size()) {
+					match = i;
+				}
 			}
+		}
+		if (match != holds.size()) {
+			overridden |= holds[match].overridden.load(std::memory_order_relaxed);
+			holds[match] = holds.back();
+			holds.pop_back();
 		}
 	}
 	return overridden;
@@ -2121,11 +2130,14 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 		if (hold_mask != 0) {
 			holds.emplace(hold_mask);
 			for (uint64_t rem = hold_mask; rem != 0; rem &= rem - 1u) {
-				auto& shard_holds = g_host_write_hold_shards[static_cast<std::size_t>(std::countr_zero(rem))].holds;
+				const auto shard_idx = static_cast<std::size_t>(std::countr_zero(rem));
+				auto& shard_holds = g_host_write_hold_shards[shard_idx].holds;
 				if (shard_holds.empty()) continue;
 				for (auto& hold : shard_holds) {
 					if (hold.pages.first >= host_end || hold.pages.end <= host_first) continue;
 					hold.overridden.store(true, std::memory_order_relaxed);
+					const uint64_t overlap_mask = hold_mask & HostWriteHoldMask(hold.pages.first, hold.pages.end);
+					if (shard_idx != static_cast<std::size_t>(std::countr_zero(overlap_mask))) continue;
 					if (!held_overflow.empty()) {
 						held_overflow.push_back(hold.pages);
 					} else if (held_count < held_inline.size()) {
@@ -2203,11 +2215,14 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 		if (hold_mask != 0) {
 			holds.emplace(hold_mask);
 			for (uint64_t rem = hold_mask; rem != 0; rem &= rem - 1u) {
-				auto& shard_holds = g_host_write_hold_shards[static_cast<std::size_t>(std::countr_zero(rem))].holds;
+				const auto shard_idx = static_cast<std::size_t>(std::countr_zero(rem));
+				auto& shard_holds = g_host_write_hold_shards[shard_idx].holds;
 				if (shard_holds.empty()) continue;
 				for (auto& hold : shard_holds) {
 					if (hold.pages.first >= end || hold.pages.end <= first) continue;
 					hold.overridden.store(true, std::memory_order_relaxed);
+					const uint64_t overlap_mask = hold_mask & HostWriteHoldMask(hold.pages.first, hold.pages.end);
+					if (shard_idx != static_cast<std::size_t>(std::countr_zero(overlap_mask))) continue;
 					kept.push_back({hold.pages, PageKeep::Writable});
 				}
 			}
