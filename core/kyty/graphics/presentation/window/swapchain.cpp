@@ -524,7 +524,11 @@ private:
 	std::optional<uint32_t>        m_first_present;
 	uint64_t                       m_retire_tick = 0;
 	std::vector<vk::Fence>         m_present_fences;
+	std::vector<uint8_t>           m_present_fence_pending;
 	bool                           m_suboptimal = false;
+	[[nodiscard]] uint32_t RenderCompleteIndex() const noexcept {
+		return m_present_fences.empty() ? m_image_index : m_frame_index;
+	}
 	std::unique_ptr<SystemOverlay> m_system_overlay;
 	struct UpscaleSlot {
 		VulkanImage   image {};
@@ -789,6 +793,7 @@ void Swapchain::Create() {
 	m_upscale_slots.resize(m_images.size());
 	if (graphics.present_fences_enabled) {
 		m_present_fences.resize(m_images.size());
+		m_present_fence_pending.assign(m_images.size(), 0);
 		const vk::FenceCreateInfo info {.flags = vk::FenceCreateFlagBits::eSignaled};
 		for (auto& fence: m_present_fences) {
 			RequireVulkanSuccess(graphics.device.createFence(&info, nullptr, &fence), "create presentation fence");
@@ -834,11 +839,15 @@ void Swapchain::Destroy(bool wait_queue) {
 		Common::LockGuard queue_lock(graphics.queue_mutex);
 		RequireVulkanSuccess(graphics.queue.waitIdle(), "wait for swapchain queue");
 	}
-	for (auto fence: m_present_fences) {
-		if (wait_queue) RequireVulkanSuccess(graphics.device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX), "wait for presentation");
-		graphics.device.destroyFence(fence, nullptr);
+	for (size_t i = 0; i < m_present_fences.size(); i++) {
+		if (wait_queue && i < m_present_fence_pending.size() && m_present_fence_pending[i] != 0) {
+			RequireVulkanSuccess(graphics.device.waitForFences(1, &m_present_fences[i], VK_TRUE, UINT64_MAX),
+			                     "wait for presentation");
+		}
+		graphics.device.destroyFence(m_present_fences[i], nullptr);
 	}
 	m_present_fences.clear();
+	m_present_fence_pending.clear();
 	if (m_system_overlay != nullptr) {
 		m_system_overlay->ReleaseVulkan();
 	}
@@ -918,11 +927,15 @@ bool Swapchain::Recreate(CommandScheduler& scheduler, bool surface_lost, bool re
 		scheduler.Wait(last);
 	}
 	auto device = m_window.graphic_ctx.device;
-	for (auto fence: m_present_fences) {
-		const auto result = device.waitForFences(1, &fence, VK_TRUE, repeat ? 0 : UINT64_MAX);
+	for (size_t i = 0; i < m_present_fences.size(); i++) {
+		if (i >= m_present_fence_pending.size() || m_present_fence_pending[i] == 0) {
+			continue;
+		}
+		const auto result = device.waitForFences(1, &m_present_fences[i], VK_TRUE, repeat ? 0 : UINT64_MAX);
 		if (result == vk::Result::eTimeout) return false;
 		if (result == vk::Result::eErrorDeviceLost) GpuBreadcrumbs::ReportDeviceLost(m_window.graphic_ctx, result, "vkWaitForFences", "presentation", scheduler.CurrentTick());
 		RequireVulkanSuccess(result, "wait for retired presentation");
+		m_present_fence_pending[i] = 0;
 	}
 	if (m_handle && m_present_fences.empty()) {
 		m_old_handle = m_handle;
@@ -964,12 +977,14 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler, bool 
 	const auto tick = m_image_acquired_ticks[m_frame_index];
 	if (repeat && !scheduler.IsFree(tick)) return Status::Busy;
 	scheduler.Wait(tick);
-	if (!m_present_fences.empty()) {
+	if (!m_present_fences.empty() && m_frame_index < m_present_fence_pending.size() &&
+	    m_present_fence_pending[m_frame_index] != 0) {
 		const auto fence = m_present_fences[m_frame_index];
 		const auto result = m_window.graphic_ctx.device.waitForFences(1, &fence, VK_TRUE, repeat ? 0 : UINT64_MAX);
 		if (result == vk::Result::eTimeout) return Status::Busy;
 		if (result == vk::Result::eErrorDeviceLost) GpuBreadcrumbs::ReportDeviceLost(m_window.graphic_ctx, result, "vkWaitForFences", "presentation", tick);
 		RequireVulkanSuccess(result, "wait for presentation slot");
+		m_present_fence_pending[m_frame_index] = 0;
 	}
 	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
 	    m_handle, repeat ? 0 : UINT64_MAX, m_image_acquired[m_frame_index], nullptr,
@@ -1810,7 +1825,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	SubmitInfo submit;
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
-	submit.AddSignal(m_render_complete[m_image_index]);
+	submit.AddSignal(m_render_complete[RenderCompleteIndex()]);
 	const auto tick                       = scheduler.Submit(submit);
 	m_image_acquired_ticks[m_frame_index] = tick;
 	if (m_first_present == m_image_index && m_retire_tick == 0) m_retire_tick = tick;
@@ -1855,7 +1870,7 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 }
 
 Swapchain::Status Swapchain::Present(bool repeat) {
-	const auto         ready = m_render_complete[m_image_index];
+	const auto         ready = m_render_complete[RenderCompleteIndex()];
 	vk::PresentInfoKHR present {};
 	present.sType              = vk::StructureType::ePresentInfoKHR;
 	present.swapchainCount     = 1;
@@ -1896,6 +1911,9 @@ Swapchain::Status Swapchain::Present(bool repeat) {
 		NotePresentGap();
 	}
 	if (!m_retired.empty() && !m_first_present) m_first_present = m_image_index;
+	if (!m_present_fences.empty()) {
+		m_present_fence_pending[m_frame_index] = 1;
+	}
 	m_frame_index = (m_frame_index + 1u) % static_cast<uint32_t>(m_images.size());
 	return Status::Success;
 }
