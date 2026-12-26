@@ -972,7 +972,12 @@ uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto target   = EmitDppTargetLane(state, flags);
 	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
 	if (flags.fetch_inactive) {
-		return shuffled;
+		const bool row_shift = !flags.dpp8 && flags.control > 0x100u && flags.control < 0x120u &&
+		                       flags.control != 0x110u;
+		return row_shift
+		           ? EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, target.valid, shuffled,
+		                                                      ConstantU32(state, 0))
+		           : shuffled;
 	}
 	const auto ballot        = ctx.Ballot(inst.Arg(1));
 	const auto source_active = EmitBallotLaneActiveBool(state, ballot, target.lane);
