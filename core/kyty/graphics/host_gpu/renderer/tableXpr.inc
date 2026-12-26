@@ -215,6 +215,7 @@ struct RenderExecutor::TableFlatStage {
 	std::vector<Operand>  image_words;
 	std::vector<uint32_t> image_counts;
 	std::vector<Operand>  buffer_words;
+	std::vector<Operand>  heap_words;
 	std::vector<uint32_t> constants;
 	uint32_t              user_words = 0;
 };
@@ -252,7 +253,7 @@ struct RenderExecutor::TablePair {
 	struct PackedStage {
 		std::span<const PackedRun>    runs;
 		std::span<const PackedEvalOp> eval_ops;
-		std::span<const uint16_t>     level_ends, image_words, buffer_words;
+		std::span<const uint16_t>     level_ends, image_words, buffer_words, heap_words;
 		std::span<const uint8_t>      image_counts;
 		std::span<const uint32_t>     constants;
 		uint32_t                      user_words = 0;
@@ -460,6 +461,7 @@ struct RenderExecutor::TableXpr {
 	}
 	std::array<std::vector<uint32_t>, 2> blocks;
 	std::array<std::vector<uint32_t>, 2> evals;
+	std::array<std::vector<uint32_t>, 2> heap_words;
 	std::array<ShaderRecompiler::IR::ResourceSnapshot, 2> snapshots;
 	std::array<ShaderStageRuntime, 2>                     runtimes;
 	std::array<PreparedBindings, 2>                       prepared;
@@ -1681,6 +1683,39 @@ void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<con
 			__builtin_prefetch(entry);
 		}
 		if (memo_hits != 0) LiveCounters::Add(LiveCounters::TableGatherMemoHits, memo_hits);
+		auto& heap_words = table.heap_words[st];
+		if (!plan.heap_images.empty()) {
+			if (flat && !form.heap_words.empty()) {
+				heap_words.resize(form.heap_words.size());
+				for (size_t i = 0; i < form.heap_words.size(); ++i) {
+					const auto operand = form.heap_words[i];
+					heap_words[i]      = bases[operand >> 14u][operand & 0x3fffu];
+				}
+			} else {
+				heap_words.clear();
+				for (size_t h = 0; h < plan.heap_images.size(); ++h) {
+					const auto& heap = plan.heap_images[h];
+					const auto  eval_one = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> uint32_t {
+						return operand.kind == Kind::Immediate ? operand.value
+						       : operand.kind == Kind::Slot    ? block[operand.value]
+						       : operand.kind == Kind::Eval    ? table.evals[st][operand.value]
+						       : TableCodeOperand(operand)     ? TableCodeWord(operand, st == 0 ? pair.vs : pair.ps)
+						       : operand.value - program.user_data_base < user_data[st].size()
+						           ? user_data[st][operand.value - program.user_data_base]
+						           : 0u;
+					};
+					for (uint32_t w = 0; w < heap.table_word_count; ++w)
+						heap_words.push_back(eval_one(heap.table_words[w]));
+					const auto& root = program.info.images[heap.image_index];
+					if (root.paired_view == ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
+						for (const uint32_t sampler_index: pair.heap_samplers[st][h])
+							heap_words.push_back(eval_one(plan.samplers[sampler_index].words[0]));
+					}
+				}
+			}
+		} else {
+			heap_words.clear();
+		}
 	}
 	table.gathered = &pair;
 }
@@ -2140,27 +2175,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[plan.BufferDword(i) + 3] = word;
 			block[plan.BufferDword(i) + 4] = stride;
 		}
+		size_t heap_word_at = 0;
 		for (size_t h = 0; h < plan.heap_images.size(); ++h) {
 			const auto& heap = plan.heap_images[h];
-			const auto  eval_word = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> uint32_t {
-				if (operand.kind == Kind::Immediate) return operand.value;
-				if (operand.kind == Kind::Slot) return block[operand.value];
-				if (operand.kind == Kind::Eval) return table.evals[st][operand.value];
-				if (TableCodeOperand(operand)) return TableCodeWord(operand, st == 0 ? pair.vs : pair.ps);
-				const auto index = operand.value - program.user_data_base;
-				return index < user_data[st].size() ? user_data[st][index] : 0u;
-			};
 			std::array<uint32_t, 4> tw {};
-			for (uint32_t w = 0; w < heap.table_word_count; ++w) tw[w] = eval_word(heap.table_words[w]);
+			for (uint32_t w = 0; w < heap.table_word_count; ++w) tw[w] = table.heap_words[st][heap_word_at++];
 			const auto& root = program.info.images[heap.image_index];
 			bool skip_degamma = root.skip_degamma;
 			if (root.paired_view == ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
 				skip_degamma = false;
-				for (const uint32_t sampler_index: pair.heap_samplers[st][h]) {
-					if ((eval_word(plan.samplers[sampler_index].words[0]) >> 31u) != 0u) {
-						skip_degamma = true;
-						break;
-					}
+				for (size_t s = 0; s < pair.heap_samplers[st][h].size(); ++s) {
+					if ((table.heap_words[st][heap_word_at++] >> 31u) != 0u) skip_degamma = true;
 				}
 			}
 			ShaderRecompiler::IR::ImageResource        local_profile;
@@ -2360,7 +2385,7 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_b
 
 template <typename Pair>
 static void TableScoutPublish(Pair& pair) {
-	if (!Scout::Running() || pair.programs[0] == nullptr || pair.uses_image_heap) return;
+	if (!Scout::Running() || pair.programs[0] == nullptr) return;
 	auto view    = std::make_unique<Scout::View>();
 	view->key    = {pair.vs, pair.ps, static_cast<uint32_t>(pair.start_instance)};
 	view->stages = pair.programs[1] != nullptr ? 2u : 1u;
@@ -2368,8 +2393,16 @@ static void TableScoutPublish(Pair& pair) {
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
 		const auto& form    = pair.packed[st];
+		size_t expected_heap_words = 0;
+		for (size_t h = 0; h < plan.heap_images.size(); ++h) {
+			expected_heap_words += plan.heap_images[h].table_word_count;
+			const auto& root = program.info.images[plan.heap_images[h].image_index];
+			if (root.paired_view == ShaderRecompiler::IR::ImageResource::NoIndirectImage)
+				expected_heap_words += pair.heap_samplers[st][h].size();
+		}
 		if (!form.valid || form.runs.size() != pair.runs[st].size() || form.user_words > 32 ||
-		    form.buffer_words.size() != 4 * plan.buffers.size())
+		    form.buffer_words.size() != 4 * plan.buffers.size() ||
+		    form.heap_words.size() != expected_heap_words)
 			return;
 		auto& stage = view->stage[st];
 		for (const auto& run: form.runs) {
@@ -2396,6 +2429,7 @@ static void TableScoutPublish(Pair& pair) {
 		stage.level_ends.assign(form.level_ends.begin(), form.level_ends.end());
 		stage.image_words.assign(form.image_words.begin(), form.image_words.end());
 		stage.buffer_words.assign(form.buffer_words.begin(), form.buffer_words.end());
+		stage.heap_words.assign(form.heap_words.begin(), form.heap_words.end());
 		stage.image_counts.assign(form.image_counts.begin(), form.image_counts.end());
 		stage.constants.assign(form.constants.begin(), form.constants.end());
 		stage.user_words      = form.user_words;
@@ -2506,6 +2540,14 @@ static void TableScoutApply(Table& table, const Pair& pair, const Scout::Ticket&
 			entry = &table.resolved[in[4]];
 			__builtin_prefetch(entry);
 			in += 5;
+		}
+	}
+	for (uint32_t st = 0; st < stages; ++st) {
+		if (ticket.heap_words[st] != 0) {
+			table.heap_words[st].assign(in, in + ticket.heap_words[st]);
+			in += ticket.heap_words[st];
+		} else {
+			table.heap_words[st].clear();
 		}
 	}
 	table.gathered = &pair;
@@ -3143,6 +3185,16 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 			for (uint32_t w = 0; w < descriptor.count; ++w) flat.image_words.push_back(flat_of(descriptor.words[w]));
 		for (const auto& words: plan.buffers)
 			for (const auto& word: words) flat.buffer_words.push_back(flat_of(word));
+		for (size_t h = 0; h < plan.heap_images.size(); ++h) {
+			const auto& heap = plan.heap_images[h];
+			for (uint32_t w = 0; w < heap.table_word_count; ++w)
+				flat.heap_words.push_back(flat_of(heap.table_words[w]));
+			const auto& root = program.info.images[heap.image_index];
+			if (root.paired_view == ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
+				for (const uint32_t sampler_index: pair.heap_samplers[st][h])
+					flat.heap_words.push_back(flat_of(plan.samplers[sampler_index].words[0]));
+			}
+		}
 	}
 	TablePack(pair, flat_forms);
 }
@@ -3158,13 +3210,14 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		return static_cast<uint16_t>(from.base << 14u | (from.index & 0x3fffu));
 	};
 	const auto align = [](size_t at, size_t to) { return (at + to - 1) / to * to; };
-	std::array<std::array<size_t, 7>, 2> offsets {};
+	std::array<std::array<size_t, 8>, 2> offsets {};
 	size_t                               bytes = 0;
 	std::array<bool, 2>                  fits {};
 	for (uint32_t st = 0; st < 2; ++st) {
 		if (pair.programs[st] == nullptr) continue;
 		const auto& flat = flat_forms[st];
-		fits[st] = flat.runs.size() < 0x10000 && flat.image_words.size() < 0x10000 && flat.eval_ops.size() < 0x4000;
+		fits[st] = flat.runs.size() < 0x10000 && flat.image_words.size() < 0x10000 && flat.eval_ops.size() < 0x4000 &&
+		           flat.heap_words.size() < 0x10000;
 		for (const auto end: flat.level_ends) fits[st] = fits[st] && end < 0x10000;
 		for (const auto count: flat.image_counts) fits[st] = fits[st] && count < 0x100;
 		for (const auto& run: flat.runs) fits[st] = fits[st] && run.first < 0x10000 && run.count < 0x10000;
@@ -3182,6 +3235,8 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		bytes += flat.image_words.size() * sizeof(uint16_t);
 		offsets[st][4] = bytes;
 		bytes += flat.buffer_words.size() * sizeof(uint16_t);
+		offsets[st][7] = bytes;
+		bytes += flat.heap_words.size() * sizeof(uint16_t);
 		offsets[st][5] = bytes;
 		bytes += flat.image_counts.size();
 	}
@@ -3223,6 +3278,8 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		for (size_t i = 0; i < flat.image_words.size(); ++i) image_words[i] = operand(flat.image_words[i], operand_fits);
 		auto* buffer_words = reinterpret_cast<uint16_t*>(base + offsets[st][4]);
 		for (size_t i = 0; i < flat.buffer_words.size(); ++i) buffer_words[i] = operand(flat.buffer_words[i], operand_fits);
+		auto* heap_words = reinterpret_cast<uint16_t*>(base + offsets[st][7]);
+		for (size_t i = 0; i < flat.heap_words.size(); ++i) heap_words[i] = operand(flat.heap_words[i], operand_fits);
 		auto* image_counts = reinterpret_cast<uint8_t*>(base + offsets[st][5]);
 		for (size_t i = 0; i < flat.image_counts.size(); ++i) image_counts[i] = static_cast<uint8_t>(flat.image_counts[i]);
 		packed = {.runs         = {runs, flat.runs.size()},
@@ -3230,6 +3287,7 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		          .level_ends   = {level_ends, flat.level_ends.size()},
 		          .image_words  = {image_words, flat.image_words.size()},
 		          .buffer_words = {buffer_words, flat.buffer_words.size()},
+		          .heap_words   = {heap_words, flat.heap_words.size()},
 		          .image_counts = {image_counts, flat.image_counts.size()},
 		          .constants    = {constants, flat.constants.size()},
 		          .user_words   = flat.user_words,

@@ -62,7 +62,7 @@ struct View {
 		std::vector<Run>      runs;
 		std::vector<EvalOp>   eval_ops;
 		std::vector<Segment>  segments;
-		std::vector<uint16_t> level_ends, image_words, buffer_words;
+		std::vector<uint16_t> level_ends, image_words, buffer_words, heap_words;
 		std::vector<uint8_t>  image_counts;
 		std::vector<uint32_t> constants;
 		uint32_t              user_words = 0, block_dwords = 0, lod_stats_count = 0, buffers = 0, slot_words = 0;
@@ -89,6 +89,7 @@ struct alignas(64) Ticket {
 	uint16_t                                image_words = 0, lod_stats = 0, pages = 0, stages = 0;
 	uint16_t                                backing = 0;
 	std::array<uint16_t, 2>                 segments {};
+	std::array<uint16_t, 2>                 heap_words {};
 	static constexpr uint32_t Capacity = 928;
 	static constexpr uint32_t PageBacking = 0x80000000u;
 	uint32_t                  data[Capacity];
@@ -96,7 +97,8 @@ struct alignas(64) Ticket {
 static_assert(sizeof(Ticket) <= 4096);
 [[nodiscard]] inline const uint32_t* Pages(const Ticket& ticket) {
 	return ticket.data + ticket.slot_words[0] + ticket.slot_words[1] + ticket.segments[0] + ticket.segments[1] +
-	       ticket.image_words + ticket.lod_stats + 5u * (ticket.buffers[0] + ticket.buffers[1]);
+	       ticket.image_words + ticket.lod_stats + 5u * (ticket.buffers[0] + ticket.buffers[1]) +
+	       ticket.heap_words[0] + ticket.heap_words[1];
 }
 [[nodiscard]] inline uint64_t PageAt(const uint32_t* pages, uint32_t i) {
 	return pages[2 * i] | uint64_t {pages[2 * i + 1] & ~Ticket::PageBacking} << 32u;
