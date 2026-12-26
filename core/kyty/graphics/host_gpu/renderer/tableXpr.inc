@@ -369,9 +369,23 @@ struct RenderExecutor::TableXpr {
 		}
 	};
 	static_assert(sizeof(ResolvedBuffer) == 64);
-	static constexpr uint64_t RingCopyMark = uint64_t {1} << 63u;
-	static constexpr size_t           ResolvedEntries = 65536;
-	std::unique_ptr<ResolvedBuffer[]> resolved = std::make_unique<ResolvedBuffer[]>(ResolvedEntries);
+	static constexpr uint64_t RingCopyMark    = uint64_t {1} << 63u;
+	static constexpr size_t   ResolvedEntries = 65536;
+	static constexpr size_t   ResolvedWays    = 2;
+	static constexpr size_t   ResolvedSets    = ResolvedEntries;
+	struct ResolvedSet {
+		std::array<ResolvedBuffer, ResolvedWays> ways {};
+	};
+	std::unique_ptr<ResolvedSet[]> resolved = std::make_unique<ResolvedSet[]>(ResolvedSets);
+	static ResolvedBuffer* StoreMirror(ResolvedSet& set, const ResolvedBuffer& fresh) noexcept {
+		if ((set.ways[0].registration & RingCopyMark) == 0 && set.ways[0].size != 0) set.ways[1] = set.ways[0];
+		set.ways[0] = fresh;
+		return &set.ways[0];
+	}
+	static ResolvedBuffer* StoreRing(ResolvedSet& set, const ResolvedBuffer& fresh) noexcept {
+		set.ways[1] = fresh;
+		return &set.ways[1];
+	}
 	struct RingCopy {
 		uint64_t          address = 0, size = 0, observation = 0, tick = 0, lap = 0, cpu_epoch = 0;
 		vk::DeviceAddress device = 0;
@@ -382,7 +396,7 @@ struct RenderExecutor::TableXpr {
 	static constexpr size_t                           NoImageStartEntries = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, NoImageStartEntries> no_image_start {};
 	uint64_t                          resolved_start = UINT64_MAX, resolved_mapping = UINT64_MAX;
-	std::array<std::vector<std::pair<std::array<uint32_t, 4>, ResolvedBuffer*>>, 2> entries;
+	std::array<std::vector<std::pair<std::array<uint32_t, 4>, ResolvedSet*>>, 2> entries;
 	const TablePair*                                                                gathered = nullptr;
 	struct WrittenRange {
 		std::array<uint32_t, 4> words {};
@@ -393,13 +407,8 @@ struct RenderExecutor::TableXpr {
 	static constexpr size_t                WrittenEntries = 1024;
 	std::array<WrittenRange, WrittenEntries> written;
 	struct PassSyncedRange {
-		uint64_t begin         = 0;
-		uint64_t end           = 0;
-		uint64_t pass_epoch    = 0;
-		uint64_t registration  = 0;
-		uint64_t gpu_gen       = 0;
-		uint64_t mapping_epoch = 0;
-		Buffer*  owner         = nullptr;
+		uint64_t begin = 0;
+		uint64_t end   = 0;
 	};
 	static constexpr size_t                        PassSyncedEntries = 32;
 	std::array<PassSyncedRange, PassSyncedEntries> pass_synced {};
@@ -408,6 +417,9 @@ struct RenderExecutor::TableXpr {
 	uint64_t                                       pass_synced_registration = UINT64_MAX;
 	uint64_t                                       pass_synced_gpu_gen      = UINT64_MAX;
 	uint64_t                                       pass_synced_mapping      = UINT64_MAX;
+	uint64_t                                       pass_synced_min          = UINT64_MAX;
+	uint64_t                                       pass_synced_max          = 0;
+	Buffer*                                        pass_synced_owner        = nullptr;
 	size_t                                         pass_synced_count        = 0;
 	struct PendingPassRange {
 		uint64_t begin = 0;
@@ -418,16 +430,17 @@ struct RenderExecutor::TableXpr {
 	[[nodiscard]] Buffer* FindPassSynced(uint64_t address, uint64_t size, uint64_t pass_epoch, uint64_t registration,
 	                                     uint64_t gpu_gen, uint64_t mapping_epoch,
 	                                     const Buffer* cur_mirror) const noexcept {
-		if (pass_synced_count == 0 || cur_mirror == nullptr || pass_synced_epoch != pass_epoch ||
-		    pass_synced_registration != registration || pass_synced_gpu_gen != gpu_gen ||
-		    pass_synced_mapping != mapping_epoch) {
+		if (pass_synced_count == 0 || cur_mirror == nullptr || pass_synced_owner != cur_mirror ||
+		    pass_synced_epoch != pass_epoch || pass_synced_registration != registration ||
+		    pass_synced_gpu_gen != gpu_gen || pass_synced_mapping != mapping_epoch ||
+		    address < pass_synced_min || address + size > pass_synced_max) {
 			return nullptr;
 		}
 		const uint64_t end = address + size;
 		for (size_t i = 0; i < pass_synced_count; ++i) {
 			const auto& entry = pass_synced[i];
-			if (entry.owner == cur_mirror && address >= entry.begin && end <= entry.end) {
-				return entry.owner;
+			if (address >= entry.begin && end <= entry.end) {
+				return pass_synced_owner;
 			}
 		}
 		return nullptr;
@@ -435,29 +448,88 @@ struct RenderExecutor::TableXpr {
 	void RecordPassSynced(uint64_t begin, uint64_t end, uint64_t pass_epoch, uint64_t registration, uint64_t gpu_gen,
 	                      uint64_t mapping_epoch, Buffer* owner) noexcept {
 		if (owner == nullptr || end <= begin) return;
-		if (pass_synced_epoch != pass_epoch || pass_synced_registration != registration ||
-		    pass_synced_gpu_gen != gpu_gen || pass_synced_mapping != mapping_epoch) {
+		if (pass_synced_owner != owner || pass_synced_epoch != pass_epoch ||
+		    pass_synced_registration != registration || pass_synced_gpu_gen != gpu_gen ||
+		    pass_synced_mapping != mapping_epoch) {
+			pass_synced_owner        = owner;
 			pass_synced_epoch        = pass_epoch;
 			pass_synced_registration = registration;
 			pass_synced_gpu_gen      = gpu_gen;
 			pass_synced_mapping      = mapping_epoch;
 			pass_synced_count        = 0;
 			pass_synced_next         = 0;
+			pass_synced_min          = UINT64_MAX;
+			pass_synced_max          = 0;
 		}
 		for (size_t i = 0; i < pass_synced_count; ++i) {
 			auto& entry = pass_synced[i];
-			if (entry.owner == owner) {
-				if (begin >= entry.begin && end <= entry.end) return;
-				if (begin <= entry.begin && end >= entry.end) {
-					entry.begin = begin;
-					entry.end   = end;
-					return;
-				}
+			if (begin >= entry.begin && end <= entry.end) return;
+			if (begin <= entry.end && end >= entry.begin) {
+				entry.begin     = std::min(entry.begin, begin);
+				entry.end       = std::max(entry.end, end);
+				pass_synced_min = std::min(pass_synced_min, entry.begin);
+				pass_synced_max = std::max(pass_synced_max, entry.end);
+				return;
 			}
 		}
-		pass_synced[pass_synced_next] = {begin, end, pass_epoch, registration, gpu_gen, mapping_epoch, owner};
+		pass_synced[pass_synced_next] = {begin, end};
 		pass_synced_next              = (pass_synced_next + 1u) % PassSyncedEntries;
 		if (pass_synced_count < PassSyncedEntries) ++pass_synced_count;
+		pass_synced_min = std::min(pass_synced_min, begin);
+		pass_synced_max = std::max(pass_synced_max, end);
+	}
+	struct CleanSpanBounds {
+		uint64_t begin = 0;
+		uint64_t end   = 0;
+	};
+	struct CleanSpanMeta {
+		uint64_t cpu_epoch        = 0;
+		uint64_t global_cpu_epoch = 0;
+	};
+	static constexpr size_t                         CleanSpanEntries = 16;
+	std::array<CleanSpanBounds, CleanSpanEntries>   clean_span_bounds {};
+	std::array<CleanSpanMeta, CleanSpanEntries>     clean_span_meta {};
+	size_t                                          clean_span_count        = 0;
+	size_t                                          clean_span_next         = 0;
+	uint64_t                                        clean_span_registration = UINT64_MAX;
+	uint64_t                                        clean_span_mapping      = UINT64_MAX;
+	uint64_t                                        clean_span_min          = UINT64_MAX;
+	uint64_t                                        clean_span_max          = 0;
+	Buffer*                                         clean_span_owner        = nullptr;
+	void RecordCleanSpan(uint64_t begin, uint64_t end, uint64_t cpu_epoch, uint64_t global_cpu_epoch,
+	                     uint64_t registration, uint64_t mapping_epoch, Buffer* owner) noexcept {
+		if (owner == nullptr || end <= begin || end - begin < uint64_t {64} * 1024u || cpu_epoch == 0u) return;
+		if (clean_span_owner != owner || clean_span_registration != registration ||
+		    clean_span_mapping != mapping_epoch) {
+			clean_span_owner        = owner;
+			clean_span_registration = registration;
+			clean_span_mapping      = mapping_epoch;
+			clean_span_count        = 0;
+			clean_span_next         = 0;
+			clean_span_min          = UINT64_MAX;
+			clean_span_max          = 0;
+		}
+		for (size_t i = 0; i < clean_span_count; ++i) {
+			auto& b = clean_span_bounds[i];
+			if (begin == b.begin && end == b.end) {
+				clean_span_meta[i] = {cpu_epoch, global_cpu_epoch};
+				return;
+			}
+			if (begin >= b.begin && end <= b.end) return;
+			if (begin <= b.begin && end >= b.end) {
+				b                  = {begin, end};
+				clean_span_meta[i] = {cpu_epoch, global_cpu_epoch};
+				clean_span_min     = std::min(clean_span_min, begin);
+				clean_span_max     = std::max(clean_span_max, end);
+				return;
+			}
+		}
+		clean_span_bounds[clean_span_next] = {begin, end};
+		clean_span_meta[clean_span_next]   = {cpu_epoch, global_cpu_epoch};
+		clean_span_next                    = (clean_span_next + 1u) % CleanSpanEntries;
+		if (clean_span_count < CleanSpanEntries) ++clean_span_count;
+		clean_span_min = std::min(clean_span_min, begin);
+		clean_span_max = std::max(clean_span_max, end);
 	}
 	std::array<std::vector<uint32_t>, 2> blocks;
 	std::array<std::vector<uint32_t>, 2> evals;
@@ -1680,7 +1752,7 @@ void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<con
 				++memo_hits;
 			} else {
 				words4 = fresh;
-				entry  = &table.resolved[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::ResolvedEntries - 1)];
+				entry  = &table.resolved[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::ResolvedSets - 1)];
 			}
 			__builtin_prefetch(entry);
 		}
@@ -1989,77 +2061,172 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				block[plan.BufferDword(i) + 4] = stride;
 				continue;
 			}
-			auto& held = *entries[i].second;
-			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
+			auto& set = *entries[i].second;
+			TableXpr::ResolvedBuffer* matched = nullptr;
+			if (set.ways[0].words == words4 &&
+			    (set.ways[0].special == 0 || set.ways[0].special == table.special_generation)) {
+				matched = &set.ways[0];
+			} else if (set.ways[1].words == words4 &&
+			           (set.ways[1].special == 0 || set.ways[1].special == table.special_generation)) {
+				if ((set.ways[1].registration & TableXpr::RingCopyMark) == 0) {
+					std::swap(set.ways[0], set.ways[1]);
+					matched = &set.ways[0];
+				} else {
+					matched = &set.ways[1];
+				}
+			}
+			bool           current      = matched != nullptr;
 			const bool     same_words   = current;
-			const uint64_t prev_address = held.Address();
-			const uint64_t prev_size    = held.size;
-			const uint32_t prev_special = held.special;
-			if (current && (held.registration & TableXpr::RingCopyMark) != 0) {
+			const uint64_t prev_address = matched != nullptr ? matched->Address() : 0u;
+			const uint64_t prev_size    = matched != nullptr ? matched->size : 0u;
+			const uint32_t prev_special = matched != nullptr ? matched->special : 0u;
+			if (current && (matched->registration & TableXpr::RingCopyMark) != 0) {
 				if (Role() == 0 && spec == nullptr &&
-				    held.registration == (TableXpr::RingCopyMark | table.ring_epoch) &&
-				    ((held.cpu_epoch != 0 &&
-				      (held.global_cpu_epoch == cur_global_cpu ||
-				       region_still_clean(held.Address(), held.size, held.global_cpu_epoch))) ||
-				     mirror_cpu_epoch(held.Address(), held.size) == held.cpu_epoch)) {
-					if (held.cpu_epoch != 0) held.global_cpu_epoch = cur_global_cpu;
+				    matched->registration == (TableXpr::RingCopyMark | table.ring_epoch) &&
+				    ((matched->cpu_epoch != 0 &&
+				      (matched->global_cpu_epoch == cur_global_cpu ||
+				       region_still_clean(matched->Address(), matched->size, matched->global_cpu_epoch))) ||
+				     mirror_cpu_epoch(matched->Address(), matched->size) == matched->cpu_epoch)) {
+					if (matched->cpu_epoch != 0) matched->global_cpu_epoch = cur_global_cpu;
 					LiveCounters::Add(LiveCounters::TableRingShared);
-					LiveCounters::Add(LiveCounters::TableRingSharedBytes, held.size);
+					LiveCounters::Add(LiveCounters::TableRingSharedBytes, matched->size);
 					const auto [word, stride]      = word_of(words4);
-					block[plan.BufferDword(i)]     = static_cast<uint32_t>(held.device);
-					block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(held.device >> 32u);
-					block[plan.BufferDword(i) + 2] = held.dwords;
+					block[plan.BufferDword(i)]     = static_cast<uint32_t>(matched->device);
+					block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(matched->device >> 32u);
+					block[plan.BufferDword(i) + 2] = matched->dwords;
 					block[plan.BufferDword(i) + 3] = word;
 					block[plan.BufferDword(i) + 4] = stride;
 					continue;
 				}
 				current = false;
 			}
-			if (current && held.size != 0 && spec != nullptr && spec->JournalIntersects(held.Address(), held.size))
+			if (current && matched->size != 0 && spec != nullptr &&
+			    spec->JournalIntersects(matched->Address(), matched->size))
 				current = false;
-			if (current && held.size != 0 && held.registration != registration) {
-				for (auto region = held.Address() / TRACKER_REGION_SIZE, last = (held.Address() + held.size - 1) / TRACKER_REGION_SIZE;
+			if (current && matched->size != 0 && matched->registration != registration) {
+				for (auto region = matched->Address() / TRACKER_REGION_SIZE,
+				          last   = (matched->Address() + matched->size - 1) / TRACKER_REGION_SIZE;
 				     current && region <= last; ++region)
-					current = buffer_cache.RegionRegistrationEpoch(region * TRACKER_REGION_SIZE) <= held.registration;
-				if (current) held.registration = registration;
+					current = buffer_cache.RegionRegistrationEpoch(region * TRACKER_REGION_SIZE) <= matched->registration;
+				if (current) matched->registration = registration;
 			}
 			bool bypassed_pass_sync = false;
-			if (current && held.size != 0) {
-				if (spec != nullptr || held.cpu_epoch == 0 || held.global_cpu_epoch != cur_global_cpu) {
-					if (spec == nullptr && held.cpu_epoch != 0 &&
-					    region_still_clean(held.Address(), held.size, held.global_cpu_epoch)) {
-						held.global_cpu_epoch = cur_global_cpu;
+			if (current && matched->size != 0) {
+				if (spec != nullptr || matched->cpu_epoch == 0 || matched->global_cpu_epoch != cur_global_cpu) {
+					if (spec == nullptr && matched->cpu_epoch != 0 &&
+					    region_still_clean(matched->Address(), matched->size, matched->global_cpu_epoch)) {
+						matched->global_cpu_epoch = cur_global_cpu;
 					} else {
-						const auto epoch =
-						    spec == nullptr ? mirror_cpu_epoch(held.Address(), held.size) : cpu_epoch(held.Address(), held.size);
-						if (epoch == 0 || epoch != held.cpu_epoch) {
+						const auto epoch = spec == nullptr ? mirror_cpu_epoch(matched->Address(), matched->size)
+						                                   : cpu_epoch(matched->Address(), matched->size);
+						if (epoch == 0 || epoch != matched->cpu_epoch) {
 							if (pass_sync_read &&
-							    table.FindPassSynced(held.Address(), held.size, pass_epoch, registration,
-							                         cur_gpu_gen, mapping_epoch,
-							                         cur_mirror) != nullptr) {
+							    table.FindPassSynced(matched->Address(), matched->size, pass_epoch, registration,
+							                         cur_gpu_gen, mapping_epoch, cur_mirror) != nullptr) {
 								bypassed_pass_sync = true;
 							} else {
 								LiveCensus::Scope reprove(LiveCensus::DrawPhase, 0x7ab1e, 6);
-								current = range_clean(held.Address(), held.size, spec != nullptr);
-								if (current) held.cpu_epoch = epoch;
+								current = range_clean(matched->Address(), matched->size, spec != nullptr);
+								if (current) matched->cpu_epoch = epoch;
 							}
 						}
-						if (current && !bypassed_pass_sync && spec == nullptr && held.cpu_epoch != 0)
-							held.global_cpu_epoch = cur_global_cpu;
+						if (current && !bypassed_pass_sync && spec == nullptr && matched->cpu_epoch != 0)
+							matched->global_cpu_epoch = cur_global_cpu;
 					}
 				}
-				if (current && !bypassed_pass_sync && pass_sync_track && held.size > uint64_t {64} * 1024u) {
+				if (current && !bypassed_pass_sync && pass_sync_track && matched->size > uint64_t {64} * 1024u) {
 					if (cur_mirror != nullptr &&
-					    table.FindPassSynced(held.Address(), held.size, pass_epoch, registration,
-					                         cur_gpu_gen, mapping_epoch,
-					                         cur_mirror) == nullptr) {
-						table.pending_pass_synced.push_back({held.Address(), held.Address() + held.size, cur_mirror});
+					    table.FindPassSynced(matched->Address(), matched->size, pass_epoch, registration,
+					                         cur_gpu_gen, mapping_epoch, cur_mirror) == nullptr) {
+						table.pending_pass_synced.push_back(
+						    {matched->Address(), matched->Address() + matched->size, cur_mirror});
 					}
 				}
 			}
 			if (!current) {
 				LiveCensus::Scope resolve(LiveCensus::DrawPhase, 0x7ab1e, 5);
-				held = {};
+				if (matched != nullptr) *matched = {};
+				if (!same_words && spec == nullptr && Role() == 0 && cur_mirror != nullptr &&
+				    table.clean_span_count != 0 && table.clean_span_owner == cur_mirror &&
+				    table.clean_span_registration == registration &&
+				    table.clean_span_mapping == table.mapping_epoch) {
+					ShaderBufferResource descriptor;
+					std::copy_n(words4.begin(), 4, descriptor.fields);
+					const uint64_t requested = descriptor.Stride() != 0
+					                               ? uint64_t {descriptor.Stride()} * descriptor.NumRecords()
+					                               : uint64_t {descriptor.NumRecords()};
+					const uint64_t addr      = descriptor.Base48();
+					if (descriptor.Type() == 0 && requested != 0 && (addr & 3u) == 0 && GuestRange {addr, 1}.Valid()) {
+						const uint64_t aperture_end = addr < GuestLowerEnd ? GuestLowerEnd : GuestExtendedEnd;
+						if (requested <= aperture_end - addr) {
+							const uint64_t end = addr + requested;
+							if (addr >= table.clean_span_min && end <= table.clean_span_max) {
+								bool span_resolved = false;
+								for (size_t idx = 0; idx < table.clean_span_count;) {
+									const auto& b = table.clean_span_bounds[idx];
+									if (addr < b.begin || end > b.end) {
+										++idx;
+										continue;
+									}
+									const uint64_t span_begin  = b.begin;
+									const uint64_t span_end    = b.end;
+									auto&          meta        = table.clean_span_meta[idx];
+									const uint64_t span_epoch  = meta.cpu_epoch;
+									const uint64_t span_global = meta.global_cpu_epoch;
+									const bool span_valid =
+									    span_epoch != 0u &&
+									    (span_global == cur_global_cpu ||
+									     region_still_clean(span_begin, span_end - span_begin, span_global) ||
+									     mirror_cpu_epoch(span_begin, span_end - span_begin) == span_epoch);
+									if (!span_valid) {
+										const size_t last             = --table.clean_span_count;
+										table.clean_span_bounds[idx]  = table.clean_span_bounds[last];
+										table.clean_span_meta[idx]    = table.clean_span_meta[last];
+										if (table.clean_span_next > table.clean_span_count) table.clean_span_next = 0;
+										continue;
+									}
+									meta.global_cpu_epoch = cur_global_cpu;
+									if (formatted && image_starts(addr))
+										return Spec::Refuse("blocks: read image start"), false;
+									const uint64_t sub_cpu_epoch =
+									    (span_begin == addr && span_end == end) ? span_epoch
+									                                            : mirror_cpu_epoch(addr, requested);
+									if (sub_cpu_epoch != 0u) {
+										if (idx > 0) {
+											std::swap(table.clean_span_bounds[idx], table.clean_span_bounds[idx >> 1u]);
+											std::swap(table.clean_span_meta[idx], table.clean_span_meta[idx >> 1u]);
+										}
+										TableXpr::ResolvedBuffer fresh {
+										    .words            = words4,
+										    .dwords           = static_cast<uint32_t>(
+										        std::min<uint64_t>(requested / 4, UINT32_MAX)),
+										    .special          = formatted ? table.special_generation : 0u,
+										    .device           = cur_mirror->BufferDeviceAddress() + cur_mirror->Offset(addr),
+										    .global_cpu_epoch = cur_global_cpu,
+										    .size             = requested,
+										    .cpu_epoch        = sub_cpu_epoch,
+										    .registration     = registration};
+										(void)TableXpr::StoreMirror(set, fresh);
+										if (pass_sync_track && requested > uint64_t {64} * 1024u &&
+										    table.FindPassSynced(addr, requested, pass_epoch, registration,
+										                         cur_gpu_gen, mapping_epoch, cur_mirror) == nullptr) {
+											table.pending_pass_synced.push_back({addr, end, cur_mirror});
+										}
+										const auto [word, stride]      = word_of(words4);
+										block[plan.BufferDword(i)]     = static_cast<uint32_t>(fresh.device);
+										block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(fresh.device >> 32u);
+										block[plan.BufferDword(i) + 2] = fresh.dwords;
+										block[plan.BufferDword(i) + 3] = word;
+										block[plan.BufferDword(i) + 4] = stride;
+										span_resolved                  = true;
+									}
+									break;
+								}
+								if (span_resolved) continue;
+							}
+						}
+					}
+				}
 				TableXpr::ResolvedBuffer fresh {.words = words4, .device = null_device};
 				const auto [address, size] = same_words ? std::pair<uint64_t, uint64_t> {prev_address, prev_size} : range_of(words4);
 				if (same_words) {
@@ -2129,15 +2296,22 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 										           .device      = device};
 								}
 							}
-							if (device != 0 && shared != nullptr && cpu != 0)
-								held = {.words            = words4,
-								        .dwords           = static_cast<uint32_t>(size / 4),
-								        .special          = fresh.special,
-								        .device           = device,
-								        .global_cpu_epoch = cur_global_cpu,
-								        .size             = size,
-								        .cpu_epoch        = cpu,
-								        .registration     = TableXpr::RingCopyMark | table.ring_epoch};
+							if (device != 0 && shared != nullptr && cpu != 0) {
+								const TableXpr::ResolvedBuffer ring_entry {
+								    .words            = words4,
+								    .dwords           = static_cast<uint32_t>(size / 4),
+								    .special          = fresh.special,
+								    .device           = device,
+								    .global_cpu_epoch = cur_global_cpu,
+								    .size             = size,
+								    .cpu_epoch        = cpu,
+								    .registration     = TableXpr::RingCopyMark | table.ring_epoch};
+								if (matched != nullptr) {
+									*matched = ring_entry;
+								} else {
+									(void)TableXpr::StoreRing(set, ring_entry);
+								}
+							}
 							if (device != 0) {
 								const auto [word, stride]      = word_of(words4);
 								block[plan.BufferDword(i)]     = static_cast<uint32_t>(device);
@@ -2172,18 +2346,27 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						fresh.global_cpu_epoch = (spec == nullptr && fresh.cpu_epoch != 0u) ? cur_global_cpu : 0u;
 						fresh.size             = size;
 						fresh.registration     = spec != nullptr ? registration_before : registration;
+						if (spec == nullptr && Role() == 0 && !still_cpu_modified && fresh.cpu_epoch != 0u &&
+						    size >= uint64_t {64} * 1024u) {
+							table.RecordCleanSpan(address, address + size, fresh.cpu_epoch, cur_global_cpu,
+							                      registration, table.mapping_epoch, owner);
+						}
 						if (pass_sync_track) {
 							table.pending_pass_synced.push_back({address, address + size, owner});
 						}
 					}
 				}
-				held = fresh;
+				if (matched != nullptr) {
+					*matched = fresh;
+				} else {
+					matched = TableXpr::StoreMirror(set, fresh);
+				}
 			}
-			if (spec != nullptr && held.size != 0) spec->NoteBufferRange(held.Address(), held.size);
+			if (spec != nullptr && matched->size != 0) spec->NoteBufferRange(matched->Address(), matched->size);
 			const auto [word, stride]      = word_of(words4);
-			block[plan.BufferDword(i)]     = static_cast<uint32_t>(held.device);
-			block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(held.device >> 32u);
-			block[plan.BufferDword(i) + 2] = held.dwords;
+			block[plan.BufferDword(i)]     = static_cast<uint32_t>(matched->device);
+			block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(matched->device >> 32u);
+			block[plan.BufferDword(i) + 2] = matched->dwords;
 			block[plan.BufferDword(i) + 3] = word;
 			block[plan.BufferDword(i) + 4] = stride;
 		}
