@@ -372,7 +372,7 @@ struct RenderExecutor::TableXpr {
 	static constexpr size_t           ResolvedEntries = 65536;
 	std::unique_ptr<ResolvedBuffer[]> resolved = std::make_unique<ResolvedBuffer[]>(ResolvedEntries);
 	struct RingCopy {
-		uint64_t          address = 0, size = 0, observation = 0, tick = 0, cpu_epoch = 0;
+		uint64_t          address = 0, size = 0, observation = 0, tick = 0, lap = 0, cpu_epoch = 0;
 		vk::DeviceAddress device = 0;
 	};
 	static constexpr size_t           RingCopies = 4096;
@@ -480,6 +480,8 @@ struct RenderExecutor::TableXpr {
 	uint64_t                     ring_epoch = 1;
 	uint64_t                     ring_window = UINT64_MAX;
 	uint64_t                     ring_gpu_gen = UINT64_MAX;
+	uint64_t                     ring_tick = UINT64_MAX;
+	uint64_t                     ring_lap = UINT64_MAX;
 };
 void RenderExecutor::TableMemoRetired() {
 	if (m_table_xpr) ++m_table_xpr->memo_epoch;
@@ -1781,11 +1783,16 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	if (pass_sync_track) table.pending_pass_synced.clear();
 	++table.region_clean_seq;
 	const auto sync_ring_epoch = [&]() {
-		const auto cur_window = DrawWindow();
+		const auto cur_window  = DrawWindow();
 		const auto cur_gpu_gen = buffer_cache.GpuWriteGeneration();
-		if (table.ring_window != cur_window || table.ring_gpu_gen != cur_gpu_gen) {
-			table.ring_window = cur_window;
+		const auto cur_tick    = m_context.GetCommandScheduler().CurrentTick();
+		const auto cur_lap     = upload.Lap();
+		if (table.ring_window != cur_window || table.ring_gpu_gen != cur_gpu_gen ||
+		    table.ring_tick != cur_tick || table.ring_lap != cur_lap) {
+			table.ring_window  = cur_window;
 			table.ring_gpu_gen = cur_gpu_gen;
+			table.ring_tick    = cur_tick;
+			table.ring_lap     = cur_lap;
 			++table.ring_epoch;
 		}
 	};
@@ -1840,6 +1847,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			                         : upload.TryCopy(stage_block.data(), bytes, 16);
 		}
 		if (!copied) return false;
+		sync_ring_epoch();
 		blocks[s] = upload.BufferDeviceAddress() + *copied;
 		if (dedup) {
 			cached.tick   = m_context.GetCommandScheduler().CurrentTick();
@@ -2049,11 +2057,13 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							                         : nullptr;
 							const auto observation = DrawWindow();
 							const auto tick        = m_context.GetCommandScheduler().CurrentTick();
+							const auto lap         = upload.Lap();
 							const auto cpu         = spec == nullptr ? mirror_cpu_epoch(address, size)
 							                                         : buffer_cache.CpuModificationEpoch(address, size);
 							vk::DeviceAddress device = 0;
 							if (shared != nullptr && cpu != 0 && shared->address == address && shared->size == size &&
-							    shared->observation == observation && shared->tick == tick && shared->cpu_epoch == cpu) {
+							    shared->observation == observation && shared->tick == tick && shared->lap == lap &&
+							    shared->cpu_epoch == cpu) {
 								device = shared->device;
 								LiveCounters::Add(LiveCounters::TableRingShared);
 								LiveCounters::Add(LiveCounters::TableRingSharedBytes, size);
@@ -2069,6 +2079,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								if (!copied) copied = Libs::LibKernel::Memory::TryReadBacking(address, mapped, size);
 								if (copied) {
 									upload.Commit();
+									sync_ring_epoch();
 									if (spec != nullptr) spec->NoteCleanRead(address, size);
 									device = upload.BufferDeviceAddress() + offset;
 									LiveCounters::Add(LiveCounters::TableRingCopies);
@@ -2078,6 +2089,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 										           .size        = size,
 										           .observation = observation,
 										           .tick        = tick,
+										           .lap         = upload.Lap(),
 										           .cpu_epoch   = cpu,
 										           .device      = device};
 								}
@@ -2715,6 +2727,13 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		upload_batch.emplace(buffer_cache);
 	}
 	TablePrepareBda(active, user_data);
+	auto&          scheduler       = m_context.GetCommandScheduler();
+	auto&          dynamic         = scheduler.GetDynamicState();
+	const uint64_t start_tick      = scheduler.CurrentTick();
+	const uint64_t start_gen       = dynamic.Generation();
+	const auto     command_changed = [&]() noexcept {
+		return scheduler.CurrentTick() != start_tick || dynamic.Generation() != start_gen;
+	};
 	const auto registration = buffer_cache.RegistrationEpoch();
 	if (!TableBlocks(active, user_data, blocks, &write_stages))
 		return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: blocks"), TableResult::Native;
@@ -2737,7 +2756,6 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		first += count;
 	}
 	auto&      emit       = cache.emit;
-	auto&      dynamic    = m_context.GetCommandScheduler().GetDynamicState();
 	const bool indexed    = direct == nullptr || direct->indexed;
 	const bool same_index = !indexed || (emit.generation == dynamic.Generation() &&
 	                                     emit.index_base == index_base && emit.index_bytes == index_bytes &&
@@ -2756,14 +2774,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		if (indices.first == nullptr) return Spec::Refuse("table: index buffer"), TableResult::Native;
 	}
 	upload_batch.reset();
+	if (command_changed())
+		return LiveCounters::Add(LiveCounters::TableDrawNative),
+		       Spec::Refuse(scheduler.CurrentTick() != start_tick ? "table: tick flushed"
+		                                                          : "table: command state invalidated"),
+		       TableResult::Native;
 	if (buffer_cache.RegistrationEpoch() != registration)
 		return LiveCounters::Add(LiveCounters::TableRegistered), Spec::Refuse("table: buffers registered"), TableResult::Native;
 	if (spec_state != nullptr && spec_state->refused != nullptr) return TableResult::Native;
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 4);
 	if (buffer.IsInvalid()) return Spec::Refuse("table: buffer"), TableResult::Native;
-	auto       vk_buffer    = buffer.Handle();
-	const bool same_command = emit.generation == dynamic.Generation();
 	auto&      texture_cache = m_context.GetTextureCache();
 	struct TableTargetGuard {
 		TextureCache&           cache;
@@ -2787,7 +2808,13 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			}
 		}
 		m_context.GetImageHeap().Rebind(*this);
+		if (command_changed())
+			return LiveCounters::Add(LiveCounters::TableDrawNative),
+			       Spec::Refuse(scheduler.CurrentTick() != start_tick ? "table: tick flushed (rebind)"
+			                                                          : "table: command state invalidated (rebind)"),
+			       TableResult::Native;
 	}
+	const bool same_command  = emit.generation == dynamic.Generation();
 	const auto images_epoch  = texture_cache.ImagesEpoch();
 	const bool own           = spec_state == nullptr;
 	const bool read_after_write = set->read_after_write;
@@ -2801,10 +2828,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			    texture_cache.ColorClearEpoch() == settled_epoch_early) {
 				for (const auto& target: draw_state.targets) {
 					auto& image = texture_cache.GetImage(target.id);
-					image.Transit(target.layout, target.access, target.range, vk_buffer);
+					image.Transit(target.layout, target.access, target.range, buffer.Handle());
 				}
 			} else if (!own) {
-				if (!NativeXprEmitTargets(draw_state, vk_buffer))
+				if (!NativeXprEmitTargets(draw_state, buffer.Handle()))
 					return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
 					       TableResult::Native;
 			} else {
@@ -2868,9 +2895,14 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 						}
 					}
 				}
+				if (command_changed())
+					return LiveCounters::Add(LiveCounters::TableDrawNative),
+					       Spec::Refuse(scheduler.CurrentTick() != start_tick ? "table: tick flushed (targets)"
+					                                                          : "table: command state invalidated (targets)"),
+					       TableResult::Native;
 				for (const auto& target: draw_state.targets) {
 					auto& image = texture_cache.GetImage(target.id);
-					image.Transit(target.layout, target.access, target.range, vk_buffer);
+					image.Transit(target.layout, target.access, target.range, buffer.Handle());
 				}
 			}
 		}
@@ -2878,7 +2910,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		const bool due_transit = !own || set->transit_epoch != post_images_epoch || set->transit_state != &draw_state ||
 		                         read_after_write;
 		if (due_transit) {
-			if (!TableTransit(*set, vk_buffer, &draw_state))
+			if (!TableTransit(*set, buffer.Handle(), &draw_state))
 				return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
 		}
 		if (own) {
@@ -2899,11 +2931,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	if (write_stages && !buffer.HasPendingShaderWrites()) {
 		buffer.EndRendering();
-		ShaderWriteHazardBarrier(vk_buffer, write_stages);
+		ShaderWriteHazardBarrier(buffer.Handle(), write_stages);
 	}
 	if (variant.pipeline->uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, variant.pipeline->pipeline_layout);
 	}
+	if (command_changed())
+		return LiveCounters::Add(LiveCounters::TableDrawNative),
+		       Spec::Refuse(scheduler.CurrentTick() != start_tick ? "table: tick flushed (commit)"
+		                                                          : "table: command state invalidated (commit)"),
+		       TableResult::Native;
+	const auto vk_buffer = buffer.Handle();
 	if (htile_clear_target != nullptr) {
 		auto clear_view        = htile_clear_target->view;
 		clear_view.layer_count = std::min(clear_view.layer_count, draw_state.rendering.num_layers);

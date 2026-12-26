@@ -3152,6 +3152,7 @@ std::pair<Buffer*, uint64_t> BufferCache::StreamReadRange(uint64_t vaddr, uint64
 	auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
 	if (stream.vaddr == vaddr && stream.size == size && stream.window == window &&
 	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration()) {
+		m_stream_buffer.ExtendWatch(stream.lap, stream.offset, size, m_scheduler.CurrentTick());
 		return {&m_stream_buffer, stream.offset};
 	}
 	const auto alignment =
@@ -3180,6 +3181,7 @@ std::optional<uint64_t> BufferCache::FindStreamCopy(uint64_t vaddr, uint64_t siz
 	if (stream.vaddr == vaddr && stream.size == size &&
 	    stream.window == m_scheduler.Context().GetRenderExecutor().DrawWindow() &&
 	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration()) {
+		m_stream_buffer.ExtendWatch(stream.lap, stream.offset, size, m_scheduler.CurrentTick());
 		return stream.offset;
 	}
 	return std::nullopt;
@@ -3262,6 +3264,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
 		if (stream.vaddr == vaddr && stream.size == size && stream.window == window && stream.lap == m_stream_buffer.Lap() &&
 		    stream.write_generation == GpuWriteGeneration()) {
+			m_stream_buffer.ExtendWatch(stream.lap, stream.offset, size, m_scheduler.CurrentTick());
 			return {&m_stream_buffer, stream.offset};
 		}
 		if (m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
