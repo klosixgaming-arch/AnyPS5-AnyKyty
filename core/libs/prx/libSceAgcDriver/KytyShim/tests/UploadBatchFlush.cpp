@@ -21,8 +21,26 @@
 
 namespace Libs::Graphics {
 
+struct StreamBufferTestAccess {
+	static uint64_t WatchTickFor(const StreamBuffer& sb, uint64_t offset) {
+		uint64_t previous = 0;
+		for (size_t i = 0; i < sb.m_current_watch_cursor; ++i) {
+			const auto& watch = sb.m_current_watches[i];
+			if (offset >= previous && offset < watch.upper_bound) {
+				return watch.tick;
+			}
+			previous = watch.upper_bound;
+		}
+		return UINT64_MAX;
+	}
+};
+
 struct UploadBatchFlushTestAccess {
 	static Buffer& Storage(BufferCache& cache) { return *cache.m_storage; }
+	static StreamBuffer& StreamBuf(BufferCache& cache) { return cache.m_stream_buffer; }
+	static std::pair<Buffer*, uint64_t> ObtainSync(BufferCache& cache, uint64_t addr, uint64_t size) {
+		return cache.ObtainSynchronizedRange(addr, size, false, false);
+	}
 	static uint64_t StagingSize(const BufferCache& cache) { return cache.m_staging_buffer.Size(); }
 
 	static uint64_t StagingLap(const BufferCache& cache) { return cache.m_staging_buffer.Lap(); }
@@ -433,6 +451,57 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		Access::UnmarkGpuModified(buffers, mid_addr, MidDrawBytes);
 		if (gpu_mod_stream.first != nullptr) {
 			return "StreamReadRange streamed a GPU-modified range";
+		}
+
+		constexpr uint64_t WatchBytes = BufferCache::CACHING_PAGESIZE;
+		std::vector<uint32_t> watch_data(WatchBytes / sizeof(uint32_t), 0x55aa1234u);
+		const uint64_t watch_addr = base + 2 * Region;
+		Libs::LibKernel::Memory::WriteBacking(watch_addr, watch_data.data(), WatchBytes);
+		buffers.InvalidateMemory(watch_addr, WatchBytes);
+		renderer.GetRenderExecutor().AdvanceDrawWindow();
+		const uint64_t tick0 = scheduler.CurrentTick();
+		const auto     w0    = buffers.StreamReadRange(watch_addr, WatchBytes);
+		if (w0.first == nullptr || buffers.InMirror(w0.first)) {
+			return "StreamReadRange failed for watch-extension test";
+		}
+		scheduler.Flush();
+		scheduler.Wait(tick0);
+		const uint64_t tick1 = scheduler.CurrentTick();
+		if (tick1 <= tick0) {
+			return "scheduler tick did not advance after Flush/Wait (1)";
+		}
+		const auto w1 = buffers.StreamReadRange(watch_addr, WatchBytes);
+		if (w1 != w0) {
+			return "StreamReadRange did not hit memo after Flush/Wait";
+		}
+		if (StreamBufferTestAccess::WatchTickFor(Access::StreamBuf(buffers), w0.second) < tick1) {
+			return "StreamReadRange memo hit did not extend stream watch tick";
+		}
+		scheduler.Flush();
+		scheduler.Wait(tick1);
+		const uint64_t tick2 = scheduler.CurrentTick();
+		if (tick2 <= tick1) {
+			return "scheduler tick did not advance after Flush/Wait (2)";
+		}
+		const auto found = buffers.FindStreamCopy(watch_addr, WatchBytes);
+		if (!found || *found != w0.second) {
+			return "FindStreamCopy did not hit memo after Flush/Wait";
+		}
+		if (StreamBufferTestAccess::WatchTickFor(Access::StreamBuf(buffers), w0.second) < tick2) {
+			return "FindStreamCopy memo hit did not extend stream watch tick";
+		}
+		scheduler.Flush();
+		scheduler.Wait(tick2);
+		const uint64_t tick3 = scheduler.CurrentTick();
+		if (tick3 <= tick2) {
+			return "scheduler tick did not advance after Flush/Wait (3)";
+		}
+		const auto w3 = Access::ObtainSync(buffers, watch_addr, WatchBytes);
+		if (w3 != w0) {
+			return "ObtainSynchronizedRange did not hit stream memo after Flush/Wait";
+		}
+		if (StreamBufferTestAccess::WatchTickFor(Access::StreamBuf(buffers), w0.second) < tick3) {
+			return "ObtainSynchronizedRange memo hit did not extend stream watch tick";
 		}
 	}
 
