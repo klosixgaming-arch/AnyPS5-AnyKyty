@@ -6143,8 +6143,7 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 		    id != source_id && !image.depth_id && !image.binding.is_target && !image.binding.is_bound &&
 		    !image.binding.shader_write && image.table_pins == 0 && !image.usage.video_out &&
 		    !image.HasPendingHtileClear() && image.stencil_ids.empty() &&
-		    (fully_covered || (!image.IsGpuModified() && !has_pending_meta && image.readback_begin == 0 &&
-		                       !m_download_images.contains(id)));
+		    (fully_covered || (!image.IsGpuModified() && !has_pending_meta && image.readback_begin == 0));
 		if (!evictable) {
 			partial_overlap = true;
 			return true;
@@ -6154,6 +6153,14 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 	});
 	if (partial_overlap || targets.size() == 0) {
 		return false;
+	}
+	for (const auto alias_id: evict_aliases) {
+		const auto& alias = m_slot_images[alias_id];
+		const bool  fully_covered =
+		    alias.info.data.address >= destination && alias.info.data.End() <= destination + size;
+		if (!fully_covered && m_download_images.contains(alias_id)) {
+			return false;
+		}
 	}
 	for (const auto alias_id: evict_aliases) {
 		auto& alias = m_slot_images[alias_id];
