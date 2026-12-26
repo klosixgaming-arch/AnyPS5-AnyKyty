@@ -38,8 +38,8 @@ struct Bvh8Emitter {
 	uint32_t Raw(uint32_t x) { return Unary(s, spv::OpBitcast, u, x); }
 	uint32_t Fop(spv::Op op, uint32_t x, uint32_t y) { return Binary(s, op, f, x, y); }
 	uint32_t Fcmp(spv::Op op, uint32_t x, uint32_t y) { return Binary(s, op, b, x, y); }
-	uint32_t Min(uint32_t x, uint32_t y) { return EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s, x, y); }
-	uint32_t Max(uint32_t x, uint32_t y) { return EmitGlsl<GLSLstd450FMax, IR::Type::F32>(s, x, y); }
+	uint32_t Min(uint32_t x, uint32_t y) { return EmitGlsl<GLSLstd450NMin, IR::Type::F32>(s, x, y); }
+	uint32_t Max(uint32_t x, uint32_t y) { return EmitGlsl<GLSLstd450NMax, IR::Type::F32>(s, x, y); }
 	uint32_t Extract(uint32_t type, uint32_t value, uint32_t index) {
 		const auto id = s.builder.AllocateId();
 		s.builder.AddFunction(spv::OpCompositeExtract, type, id, value, index);
