@@ -3010,14 +3010,22 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 			for (const auto term: conjuncts) {
 				if (IsFullDispatchPredicate(term)) continue;
 				const auto* cmp = term.TryInstruction();
-				if (cmp == nullptr ||
-				    (cmp->GetOpcode() != ValueOpcode::ULessThan32 &&
-				     cmp->GetOpcode() != ValueOpcode::UGreaterThan32)) {
+				if (cmp == nullptr) {
 					return {};
 				}
-				const auto coord_val = cmp->GetOpcode() == ValueOpcode::ULessThan32 ? cmp->Arg(0) : cmp->Arg(1);
+				const auto op = cmp->GetOpcode();
+				const bool strict =
+				    op == ValueOpcode::ULessThan32 || op == ValueOpcode::UGreaterThan32;
+				const bool inclusive =
+				    op == ValueOpcode::ULessThanEqual32 || op == ValueOpcode::UGreaterThanEqual32;
+				if (!strict && !inclusive) {
+					return {};
+				}
+				const bool coord_first =
+				    op == ValueOpcode::ULessThan32 || op == ValueOpcode::ULessThanEqual32;
+				const auto coord_val = coord_first ? cmp->Arg(0) : cmp->Arg(1);
 				const auto bound_val =
-				    ResolveGuardedU32(cmp->GetOpcode() == ValueOpcode::ULessThan32 ? cmp->Arg(1) : cmp->Arg(0), guard);
+				    ResolveGuardedU32(coord_first ? cmp->Arg(1) : cmp->Arg(0), guard);
 				if (bound_val.GetType() != Type::U32 ||
 				    !ValidateRuntimeValue(program, bound_val, RuntimeValueType::Integer)) {
 					return {};
@@ -3028,10 +3036,13 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 					if (!idx || (*idx)[0] != 0 || (*idx)[1] != 1 ||
 					    static_cast<uint32_t>((*idx)[2]) != result.fill.group_stride[axis])
 						continue;
+					const uint32_t inclusive_bit = 1u << axis;
 					if (!result.image_extents[axis].IsEmpty() &&
-					    result.image_extents[axis] != bound_val)
+					    (result.image_extents[axis] != bound_val ||
+					     ((result.fill.value & inclusive_bit) != 0u) != inclusive))
 						return {};
 					result.image_extents[axis] = bound_val;
+					if (inclusive) result.fill.value |= inclusive_bit;
 					matched = true;
 					break;
 				}
@@ -4756,10 +4767,22 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 		if (!fill.image_offsets[0].IsEmpty()) ok = ok && WalkedValue(program, fill.image_offsets[0], off_x);
 		if (!fill.image_offsets[1].IsEmpty()) ok = ok && WalkedValue(program, fill.image_offsets[1], off_y);
 		if (!fill.image_extents[0].IsEmpty()) {
-			ok = ok && WalkedValue(program, fill.image_extents[0], width) && width != 0;
+			ok = ok && WalkedValue(program, fill.image_extents[0], width);
+			if (ok && (fill.fill.value & 1u) != 0u) {
+				ok = width != UINT32_MAX;
+				if (ok) ++width;
+			} else {
+				ok = ok && width != 0u;
+			}
 		}
 		if (!fill.image_extents[1].IsEmpty()) {
-			ok = ok && WalkedValue(program, fill.image_extents[1], height) && height != 0;
+			ok = ok && WalkedValue(program, fill.image_extents[1], height);
+			if (ok && (fill.fill.value & 2u) != 0u) {
+				ok = height != UINT32_MAX;
+				if (ok) ++height;
+			} else {
+				ok = ok && height != 0u;
+			}
 		}
 		for (uint32_t i = 0; i < 4 && ok; ++i) ok = WalkedValue(program, fill.values[i], color[i]);
 		if (ok) {

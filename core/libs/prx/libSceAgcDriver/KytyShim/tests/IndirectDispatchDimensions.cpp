@@ -689,6 +689,27 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 		            IR::LoadResourcePlan(serialized, roundtrip) &&
 		            roundtrip.uniform_fill.fill == fill,
 		        "UniformFillKind::ColorImage2D did not survive ResourcePlan serialization");
+
+		auto inclusive_code = std::vector<uint32_t>(ColorImage2DClearShader.begin(),
+		                                            ColorImage2DClearShader.end());
+		inclusive_code[6] = 0x7d8c0212u;
+		options.shader_hash = 0x24602ull;
+		const auto inc_source     = Recompiler::PrepareShaderSource(inclusive_code, options);
+		auto       inc_translated = Recompiler::TranslateProgram(inc_source.decoded, options);
+		const auto inc_plan       = IR::ExtractResourcePlan(inc_translated.program);
+		const auto& inc_fill      = inc_plan.uniform_fill.fill;
+		Require(inc_fill.kind == IR::UniformFillKind::ColorImage2D && inc_fill.words == 4u &&
+		            inc_fill.value == 2u && inc_fill.group_stride[0] == 8u &&
+		            inc_fill.group_stride[1] == 8u &&
+		            !inc_plan.uniform_fill.image_extents[0].IsEmpty() &&
+		            !inc_plan.uniform_fill.image_extents[1].IsEmpty(),
+		        "inclusive-bound 2D color clear shader was not recognized");
+		std::vector<uint8_t> inc_serialized;
+		IR::ResourcePlan     inc_roundtrip;
+		Require(IR::SaveResourcePlan(inc_plan, inc_serialized, failure) &&
+		            IR::LoadResourcePlan(inc_serialized, inc_roundtrip) &&
+		            inc_roundtrip.uniform_fill.fill == inc_fill,
+		        "inclusive-bound ColorImage2D did not survive ResourcePlan serialization");
 	}
 
 	constexpr uint32_t Width  = 64u;
@@ -696,16 +717,25 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 	void* guest = nullptr;
 	Require(sceKernelMapFlexibleMemory(&guest, 4 * Page, 0x03, 0) == 0 && guest != nullptr,
 	        "could not map synthetic 2D-color-clear guest memory");
-	const auto base      = reinterpret_cast<uint64_t>(guest);
-	const auto code_addr = base;
-	const auto img_unorm = base + Page;
-	const auto img_uint  = base + 2 * Page;
+	const auto base          = reinterpret_cast<uint64_t>(guest);
+	const auto code_addr     = base;
+	const auto inc_code_addr = base + 256u;
+	const auto img_unorm     = base + Page;
+	const auto img_uint      = base + 2 * Page;
 	std::memcpy(reinterpret_cast<void*>(code_addr), ColorImage2DClearShader.data(),
 	            ColorImage2DClearShader.size() * sizeof(uint32_t));
+	auto inclusive_clear_shader = ColorImage2DClearShader;
+	inclusive_clear_shader[6]   = 0x7d8c0212u;
+	std::memcpy(reinterpret_cast<void*>(inc_code_addr), inclusive_clear_shader.data(),
+	            inclusive_clear_shader.size() * sizeof(uint32_t));
 	ShaderMapUserData(code_addr,
 	                  {.type = Prospero::ShaderBinaryType::kCs,
 	                   .code_size_bytes =
 	                       static_cast<uint32_t>(ColorImage2DClearShader.size() * sizeof(uint32_t))});
+	ShaderMapUserData(inc_code_addr,
+	                  {.type = Prospero::ShaderBinaryType::kCs,
+	                   .code_size_bytes =
+	                       static_cast<uint32_t>(inclusive_clear_shader.size() * sizeof(uint32_t))});
 
 	const auto make_img = [](uint64_t addr, Prospero::BufferFormat fmt, uint32_t swizzle) {
 		const uint32_t w = Width - 1u;
@@ -722,10 +752,12 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 	};
 	const auto dispatch_clear = [&](CommandProcessor& processor, const std::array<uint32_t, 8>& img_desc,
 	                                const std::array<uint32_t, 4>& rgba, uint32_t ox, uint32_t oy,
-	                                uint32_t w, uint32_t h, uint32_t gx, uint32_t gy, uint32_t mode) {
+	                                uint32_t w, uint32_t h, uint32_t gx, uint32_t gy, uint32_t mode,
+	                                uint64_t shader_addr = 0) {
+		const uint64_t pc = shader_addr != 0 ? shader_addr : code_addr;
 		std::vector<uint32_t> commands {
-		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(code_addr >> 8u),
-		    static_cast<uint32_t>(code_addr >> 40u),
+		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(pc >> 8u),
+		    static_cast<uint32_t>(pc >> 40u),
 		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, (1u << 7u) | (1u << 8u),
 		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213, (16u << 1u) | (1u << 7u) | (1u << 8u) | (1u << 11u),
 		    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 8u, 8u, 1u,
@@ -833,6 +865,32 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 					Require((p & 0xffu) == 0xffu && (g == 0x7fu || g == 0x80u) &&
 					            ((p >> 16u) & 0xffu) == 0u && ((p >> 24u) & 0xffu) == 0xffu,
 					        "unaligned sub-rect clear modified exterior texel");
+				}
+			}
+		}
+
+		const std::array<uint32_t, 4> inc_color {0x3f800000u, 0x00000000u, 0x3f800000u, 0x3f800000u};
+		const auto work_before_inc = CommandRecorder::RecordedWorkOps();
+		dispatch_clear(processor, unorm_desc, inc_color, 0u, 0u, Width, 6u, Width / 8u, 1u,
+		               DispatchMode, inc_code_addr);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_inc,
+		        "inclusive-bound 2D color clear fell back to compute dispatch");
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_unorm, unorm_obs.data(), sizeof(unorm_obs)),
+		        "could not read back inclusive-bound 2D clear image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const uint32_t p = unorm_obs[y * Width + x];
+				if (y <= 6u) {
+					Require(p == 0xffff00ffu, "inclusive-bound clear produced wrong interior texel");
+				} else if (x < 26u) {
+					Require(p == 0xff00ff00u, "inclusive-bound clear modified exterior left texel");
+				} else {
+					const uint32_t g = (p >> 8u) & 0xffu;
+					Require((p & 0xffu) == 0xffu && (g == 0x7fu || g == 0x80u) &&
+					            ((p >> 16u) & 0xffu) == 0u && ((p >> 24u) & 0xffu) == 0xffu,
+					        "inclusive-bound clear modified exterior right texel");
 				}
 			}
 		}
