@@ -213,6 +213,12 @@ public:
 		return result;
 	}
 
+	[[nodiscard]] static uint64_t GlobalCpuModificationEpoch() noexcept {
+		return s_cpu_dirty_epoch.load(std::memory_order_acquire) +
+		       s_gpu_clean_epoch.load(std::memory_order_acquire) +
+		       s_host_write_epoch.load(std::memory_order_acquire);
+	}
+
 	[[nodiscard]] uint64_t CpuAddress() const noexcept { return m_cpu_addr; }
 
 	[[nodiscard]] uint64_t RegionCpuDirtyEpoch() const {
@@ -281,7 +287,10 @@ public:
 		}
 		return sum;
 	}
-	void BeginDeferredProtection() noexcept { m_deferred_protects.fetch_add(1, std::memory_order_acq_rel); }
+	void BeginDeferredProtection() noexcept {
+		s_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
+		m_deferred_protects.fetch_add(1, std::memory_order_acq_rel);
+	}
 	[[nodiscard]] bool DeferredProtectionPending() const noexcept {
 		return m_deferred_protects.load(std::memory_order_acquire) != 0;
 	}
@@ -325,11 +334,18 @@ public:
 	void ApplyDeferredProtection(uint64_t vaddr, uint64_t size) {
 		TrackerTrace::Call trace(TrackerTrace::Op::ApplyDeferredProtection, m_cpu_addr / TRACKER_REGION_SIZE, vaddr, size);
 		m_page_manager.ReapplyProtection(vaddr, size);
+		s_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
 	}
-	void CancelDeferredProtection() noexcept { m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel); }
-	void NoteHostWrite() noexcept { m_host_write_epoch.fetch_add(1, std::memory_order_release); }
+	void CancelDeferredProtection() noexcept {
+		s_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
+		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
+	}
+	void NoteHostWrite() noexcept {
+		s_host_write_epoch.fetch_add(1, std::memory_order_release);
+		m_host_write_epoch.fetch_add(1, std::memory_order_release);
+	}
 
 	[[nodiscard]] static uint64_t GpuCleanEpoch() {
 		TrackerTrace::Call trace(TrackerTrace::Op::GpuCleanEpoch);
@@ -996,6 +1012,7 @@ private:
 
 	alignas(64) inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};
 	alignas(64) inline static std::atomic<uint64_t> s_gpu_clean_epoch {0};
+	alignas(64) inline static std::atomic<uint64_t> s_host_write_epoch {0};
 	alignas(64) inline static std::atomic<uint64_t> s_opened_upload_bytes {0};
 };
 

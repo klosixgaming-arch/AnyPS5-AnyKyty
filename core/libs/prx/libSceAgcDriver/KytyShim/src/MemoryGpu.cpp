@@ -480,7 +480,8 @@ bool WalkerGuestReadLineNonBlocking(uint64_t address, uint32_t& value, const uin
 	auto&          buffers   = GetGpuResources().GetBufferCache();
 	const uint64_t line_base = address & ~uint64_t {63u};
 	if (!Graphics::PipelineCache::HasExecuteGuestWrite(line_base, 64u) &&
-	    !buffers.HasGpuDirtyBytes(line_base, 64u)) {
+	    !buffers.HasGpuDirtyBytes(line_base, 64u) &&
+	    !GetGpuResources().GetTextureCache().IsRegionGpuModified(line_base, 64u)) {
 		line_clean = true;
 		std::memcpy(&value, backing + (address & 0xfffu), sizeof(value));
 		return true;
