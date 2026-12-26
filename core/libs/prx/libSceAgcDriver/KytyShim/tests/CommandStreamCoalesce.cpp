@@ -287,6 +287,90 @@ void DeduplicatesImageHeapBinds() {
 	Require(stream.CommandCount() == before_reset + 1u, "Reset clears cached set-1 bindings");
 }
 
+void CoalescesDisjointBufferedCopies() {
+	const vk::Buffer              buf_a {reinterpret_cast<VkBuffer>(uintptr_t {0x5001})};
+	const vk::Buffer              buf_b {reinterpret_cast<VkBuffer>(uintptr_t {0x5002})};
+	const vk::PipelineStageFlags2 stages =
+	    vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eCopy;
+	const vk::AccessFlags2 write_access =
+	    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite;
+	const vk::AccessFlags2 rw_access = vk::AccessFlagBits2::eShaderRead |
+	                                   vk::AccessFlagBits2::eShaderWrite |
+	                                   vk::AccessFlagBits2::eTransferRead |
+	                                   vk::AccessFlagBits2::eTransferWrite;
+
+	{
+		CommandStream   stream;
+		CommandRecorder recorder(&stream);
+		const vk::BufferCopy c0 {0, 1024, 256};
+		const vk::BufferCopy c1 {256, 2048, 256};
+		const vk::BufferCopy c2 {0, 3072, 256};
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &c0, stages, write_access, rw_access, true, true);
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &c1, stages, write_access, rw_access, true, true);
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &c2, stages, write_access, rw_access, true, true);
+		Require(stream.HasPendingCopies(), "disjoint and RAR copies stay queued");
+		Require(stream.PendingCopyCount() == 3u, "three disjoint/RAR copies coalesce");
+		recorder.dispatch(1, 1, 1);
+		Require(!stream.HasPendingCopies(), "dispatch flushes pending copies");
+		Require(!stream.HasPendingBarrier(), "dispatch flushes copy after-barrier");
+		Require(stream.CommandCount() == 4u,
+		        "three coalesced same-pair copies emit 1 before-barrier + 1 copyBuffer + 1 after-barrier + 1 dispatch");
+	}
+
+	{
+		CommandStream   stream;
+		CommandRecorder recorder(&stream);
+		const vk::BufferCopy c0 {0, 1024, 256};
+		const vk::BufferCopy raw {1024, 2048, 256};
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &c0, stages, write_access, rw_access, true, true);
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &raw, stages, write_access, rw_access, true, true);
+		Require(stream.PendingCopyCount() == 1u, "RAW hazard flushes prior copy before queueing next");
+		recorder.dispatch(1, 1, 1);
+		Require(stream.CommandCount() == 6u,
+		        "RAW pair emits before + copy1 + merged-middle-barrier + copy2 + after + dispatch");
+	}
+
+	{
+		CommandStream   stream;
+		CommandRecorder recorder(&stream);
+		const vk::BufferCopy c0 {0, 1024, 256};
+		const vk::BufferCopy war {2048, 0, 256};
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &c0, stages, write_access, rw_access, true, true);
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &war, stages, write_access, rw_access, true, true);
+		Require(stream.PendingCopyCount() == 1u, "WAR hazard flushes prior copy before queueing next");
+		recorder.dispatch(1, 1, 1);
+		Require(stream.CommandCount() == 6u, "WAR pair keeps strict ordering across two copy batches");
+	}
+
+	{
+		CommandStream   stream;
+		CommandRecorder recorder(&stream);
+		const vk::BufferCopy c0 {0, 1024, 256};
+		const vk::BufferCopy waw {512, 1152, 256};
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &c0, stages, write_access, rw_access, true, true);
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &waw, stages, write_access, rw_access, true, true);
+		Require(stream.PendingCopyCount() == 1u, "WAW hazard flushes prior copy before queueing next");
+		recorder.dispatch(1, 1, 1);
+		Require(stream.CommandCount() == 6u, "WAW pair preserves last-writer-wins order");
+	}
+
+	{
+		CommandStream   stream;
+		CommandRecorder recorder(&stream);
+		const vk::BufferCopy upload {0, 4096, 256};
+		const vk::BufferCopy mirror_copy {0, 1024, 256};
+		recorder.copyBufferWithBarriers(buf_a, buf_a, 1u, &mirror_copy, stages, write_access, rw_access,
+		                                true, true);
+		recorder.copyBufferWithBarriers(buf_b, buf_a, 1u, &upload, stages, write_access, rw_access, false,
+		                                true);
+		Require(stream.PendingCopyCount() == 2u, "disjoint staging upload coalesces with mirror copy");
+		(void)stream.TakeChunks();
+		Require(!stream.HasPendingCopies(), "TakeChunks flushes pending copies");
+		Require(stream.CommandCount() == 4u,
+		        "two distinct buffer pairs emit 1 before + 2 copyBuffers + 1 after");
+	}
+}
+
 }
 
 int main() {
@@ -295,6 +379,7 @@ int main() {
 	ChunkBoundaryPreservesPendingBarrier();
 	CoalescesImageAndBufferBarriers();
 	DeduplicatesImageHeapBinds();
+	CoalescesDisjointBufferedCopies();
 	std::printf("kyty_shim_command_stream_coalesce: ok\n");
 	return 0;
 }

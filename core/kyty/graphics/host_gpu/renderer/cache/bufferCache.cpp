@@ -286,6 +286,21 @@ void RecordMirrorDownload(const GraphicContext& graphics, const GuestMirror& mir
 void RecordMirrorUpload(const GraphicContext& graphics, const GuestMirror& mirror,
                         const CommandRecorder& native, vk::Buffer source,
                         std::span<const vk::BufferCopy> copies, const vk::MemoryBarrier2* source_barrier = nullptr) {
+	const auto stages       = Buffer::AccessStages(graphics);
+	const auto write_access = Buffer::WriteAccess(graphics);
+	const auto rw_access    = Buffer::ReadWriteAccess(graphics);
+	if (source_barrier == nullptr) {
+		mirror.ForEachStorageCopy(copies, MirrorCopy::Upload,
+		                          [&](vk::Buffer backing, std::span<const vk::BufferCopy> batch) {
+			                          if (!batch.empty()) {
+				                          native.copyBufferWithBarriers(
+				                              source, backing, static_cast<uint32_t>(batch.size()),
+				                              batch.data(), stages, write_access, rw_access, false,
+				                              false);
+			                          }
+		                          });
+		return;
+	}
 	struct Batch {
 		vk::Buffer backing;
 		size_t     first = 0;
@@ -295,9 +310,6 @@ void RecordMirrorUpload(const GraphicContext& graphics, const GuestMirror& mirro
 	std::vector<vk::BufferCopy>           flat_copies;
 	std::vector<vk::BufferMemoryBarrier2> barriers;
 	flat_copies.reserve(copies.size());
-	const auto stages       = Buffer::AccessStages(graphics);
-	const auto write_access = Buffer::WriteAccess(graphics);
-	const auto rw_access    = Buffer::ReadWriteAccess(graphics);
 	mirror.ForEachStorageCopy(copies, MirrorCopy::Upload, [&](vk::Buffer backing, std::span<const vk::BufferCopy> batch) {
 		const vk::BufferMemoryBarrier2 before {
 		    .srcStageMask        = stages,
