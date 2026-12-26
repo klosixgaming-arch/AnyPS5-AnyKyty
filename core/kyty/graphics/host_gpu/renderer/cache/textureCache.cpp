@@ -6122,12 +6122,15 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 	if (partial_overlap || targets.size() == 0) {
 		return false;
 	}
-	TouchImage(m_slot_images[source_id]);
+	auto& source_image = m_slot_images[source_id];
+	TouchImage(source_image);
 	for (const auto target_id: targets) {
-		CopyImage(target_id, source_id);
 		auto& target = m_slot_images[target_id];
+		TrackImage(target_id);
+		target.CopyImage(source_image);
 		target.applied_clears.clear();
 		CommitGpuWrite(target);
+		TrackImageDownload(target_id, target);
 		TouchImage(target);
 	}
 	return true;

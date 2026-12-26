@@ -1,4 +1,5 @@
 #include "TestVulkanDevice.h"
+#include "common/debugCounters.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
@@ -635,12 +636,20 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
 		        "CopyImageFromBuffer accepted destination with pending metadata clear");
 		textures.DropPendingMetaClears(dst_meta_addr, 256u);
+		const bool prev_counters = Common::DebugCounters::Enabled();
+		Common::DebugCounters::SetEnabled(true);
+		const auto downloads_before_meta_copy =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureDownloadBytes);
 		const auto work_before_meta_copy = CommandRecorder::RecordedWorkOps();
 		dispatch_copy(processor, fmtx4_code, make_desc(img_src, 4u, ImgW * ImgH, Format32UInt, 0x204u),
 		              make_desc(img_dst, 4u, ImgW * ImgH, Format32UInt, 0x204u),
 		              (ImgW * ImgH) / 64u, DispatchMode);
 		Require(CommandRecorder::RecordedWorkOps() == work_before_meta_copy,
 		        "uncompressed metadata image-to-image compute copy fell back to compute dispatch");
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureDownloadBytes) ==
+		            downloads_before_meta_copy,
+		        "CopyImageFromBuffer triggered unnecessary source image download");
+		Common::DebugCounters::SetEnabled(prev_counters);
 		textures.ProcessDownloadImages();
 		Complete(scheduler);
 		Require(Libs::LibKernel::Memory::TryReadBacking(img_dst, img_obs.data(), sizeof(img_obs)),
