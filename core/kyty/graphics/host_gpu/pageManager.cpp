@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cinttypes>
@@ -25,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -37,6 +39,10 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #endif
 
 #if defined(ANYPS5_KYTY_TRACKER_REPLAY)
@@ -93,7 +99,61 @@ constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
 	Common::TerminateWithoutTeardown(322);
 }
 
-using SpinGuard = Common::ScopedLock<TrackingSpinLock>;
+#if defined(__linux__)
+class KYTY_CAPABILITY("protect lock") ProtectLock final {
+public:
+	ProtectLock() noexcept = default;
+	ProtectLock(const ProtectLock&)            = delete;
+	ProtectLock& operator=(const ProtectLock&) = delete;
+
+	void lock() noexcept KYTY_ACQUIRE() KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		uint32_t expected = 0;
+		if (!m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) [[unlikely]] {
+			LockSlow();
+		}
+	}
+
+	void unlock() noexcept KYTY_RELEASE() KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		if (m_state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
+			const int saved_errno = errno;
+			::syscall(SYS_futex, &m_state, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+			errno = saved_errno;
+		}
+	}
+
+private:
+	[[gnu::noinline]] void LockSlow() noexcept {
+		for (uint32_t round = 0; round < 64u; ++round) {
+#if defined(__x86_64__) || defined(_M_X64)
+			_mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+			asm volatile("yield");
+#endif
+			uint32_t expected = 0;
+			if (m_state.load(std::memory_order_relaxed) == 0 &&
+			    m_state.compare_exchange_weak(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+				return;
+			}
+		}
+		const int saved_errno = errno;
+		for (;;) {
+			if (m_state.exchange(2, std::memory_order_acquire) == 0) {
+				break;
+			}
+			::syscall(SYS_futex, &m_state, FUTEX_WAIT_PRIVATE, 2, nullptr, nullptr, 0);
+		}
+		errno = saved_errno;
+	}
+
+	std::atomic_uint32_t m_state {0};
+};
+static_assert(sizeof(std::atomic_uint32_t) == sizeof(uint32_t));
+#else
+using ProtectLock = TrackingSpinLock;
+#endif
+
+using SpinGuard    = Common::ScopedLock<TrackingSpinLock>;
+using ProtectGuard = Common::ScopedLock<ProtectLock>;
 
 uint64_t TracedNow() noexcept {
 #if defined(ANYPS5_KYTY_TRACKER_REPLAY)
@@ -172,6 +232,14 @@ struct PageManager::Impl {
 		TrackingSpinLock lock {SpinLockClass::Pages};
 	};
 
+	struct alignas(64) AlignedProtectLock {
+#if defined(__linux__)
+		ProtectLock lock {};
+#else
+		ProtectLock lock {SpinLockClass::Pages};
+#endif
+	};
+
 	struct PendingProtect {
 		uint16_t                    begin = 0;
 		uint16_t                    count = 0;
@@ -180,7 +248,7 @@ struct PageManager::Impl {
 
 	struct Region {
 		std::array<AlignedLock, LOCK_BANDS>            state_locks;
-		std::array<AlignedLock, LOCK_BANDS>            protect_locks;
+		std::array<AlignedProtectLock, LOCK_BANDS>     protect_locks;
 		std::array<PageState, REGION_PAGES>            pages;
 		std::array<std::atomic<uint8_t>, REGION_PAGES> read_hint {};
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
@@ -190,7 +258,7 @@ struct PageManager::Impl {
 		TrackingSpinLock& StateLockForPage(size_t page_index) noexcept {
 			return state_locks[page_index / BAND_PAGES].lock;
 		}
-		TrackingSpinLock& ProtectLockForPage(size_t page_index) noexcept {
+		ProtectLock& ProtectLockForPage(size_t page_index) noexcept {
 			return protect_locks[page_index / BAND_PAGES].lock;
 		}
 	};
@@ -217,7 +285,7 @@ struct PageManager::Impl {
 		BandRangeGuard& operator=(const BandRangeGuard&) = delete;
 
 	private:
-		static TrackingSpinLock& Lock(Region& region, size_t band) noexcept {
+		static std::conditional_t<is_protect, ProtectLock, TrackingSpinLock>& Lock(Region& region, size_t band) noexcept {
 			if constexpr (is_protect) {
 				return region.protect_locks[band].lock;
 			} else {
@@ -813,7 +881,7 @@ struct PageManager::Impl {
 		auto*   state  = FindPage(page, &region);
 		if (state == nullptr) return false;
 		const auto page_idx = static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE);
-		SpinGuard  protect_lock(region->ProtectLockForPage(page_idx));
+		ProtectGuard  protect_lock(region->ProtectLockForPage(page_idx));
 		bool       need_protect = false;
 		{
 			SpinGuard state_lock(region->StateLockForPage(page_idx));
@@ -1008,7 +1076,7 @@ bool PageManager::AllowExecute(uint64_t vaddr) {
 		return false;
 	}
 	const auto page = static_cast<size_t>((vaddr % REGION_SIZE) / PAGE_SIZE);
-	SpinGuard  protect_lock(region->ProtectLockForPage(page));
+	ProtectGuard  protect_lock(region->ProtectLockForPage(page));
 	Mode       perms;
 	{
 		SpinGuard state_lock(region->StateLockForPage(page));
@@ -1200,7 +1268,7 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 	}
 	bool cancelled = false;
 	{
-		SpinGuard protect_lock(region->ProtectLockForPage(page_idx));
+		ProtectGuard protect_lock(region->ProtectLockForPage(page_idx));
 		bool      need_protect = false;
 		{
 			SpinGuard state_lock(region->StateLockForPage(page_idx));
