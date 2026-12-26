@@ -493,30 +493,12 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 		EXIT("Buffer: overlapping self-copy\n");
 	}
 	command.EndRendering();
-	const auto stages       = AccessStages(Graphics());
-	const auto write_access = WriteAccess(Graphics());
-	const auto rw_access    = ReadWriteAccess(Graphics());
-	const std::array<vk::BufferMemoryBarrier2, 2> before {
-	    source.Barrier2(source_offset, size, stages, write_access,
-	                    vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead),
-	    Barrier2(destination_offset, size, stages, write_access,
-	             vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite),
-	};
-	const auto         native = command.Handle();
-	vk::DependencyInfo before_dependency {};
-	before_dependency.setBufferMemoryBarriers(before);
-	native.pipelineBarrier2(before_dependency);
+	const auto           stages       = AccessStages(Graphics());
+	const auto           write_access = WriteAccess(Graphics());
+	const auto           rw_access    = ReadWriteAccess(Graphics());
 	const vk::BufferCopy copy {source_offset, destination_offset, size};
-	native.copyBuffer(source.Handle(), Handle(), 1, &copy);
-	const std::array<vk::BufferMemoryBarrier2, 2> after {
-	    source.Barrier2(source_offset, size, vk::PipelineStageFlagBits2::eCopy,
-	                    vk::AccessFlagBits2::eNone, stages, vk::AccessFlagBits2::eNone),
-	    Barrier2(destination_offset, size, vk::PipelineStageFlagBits2::eCopy,
-	             vk::AccessFlagBits2::eTransferWrite, stages, rw_access),
-	};
-	vk::DependencyInfo after_dependency {};
-	after_dependency.setBufferMemoryBarriers(after);
-	native.pipelineBarrier2(after_dependency);
+	command.Handle().copyBufferWithBarriers(source.Handle(), Handle(), 1u, &copy, stages,
+	                                        write_access, rw_access, true, true);
 }
 
 void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {

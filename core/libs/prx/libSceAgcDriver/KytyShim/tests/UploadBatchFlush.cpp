@@ -254,6 +254,51 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		}
 	}
 
+	{
+		constexpr uint64_t SlotBytes = 256;
+		Buffer             gpu_buf(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
+		                           vk::BufferUsageFlagBits::eTransferSrc |
+		                               vk::BufferUsageFlagBits::eTransferDst,
+		                           SlotBytes * 8);
+		Buffer             upload_buf(graphics, scheduler, MemoryUsage::Upload, 0,
+		                              vk::BufferUsageFlagBits::eTransferSrc, SlotBytes * 4);
+		std::array<uint32_t, 4 * (SlotBytes / sizeof(uint32_t))> init {};
+		for (size_t s = 0; s < 4; ++s) {
+			for (size_t w = 0; w < SlotBytes / sizeof(uint32_t); ++w) {
+				init[s * (SlotBytes / sizeof(uint32_t)) + w] =
+				    0xA0000000u | (static_cast<uint32_t>(s + 1) << 16u) | static_cast<uint32_t>(w);
+			}
+		}
+		std::memcpy(upload_buf.Mapped().data(), init.data(), sizeof(init));
+		upload_buf.Flush(0, sizeof(init));
+
+		auto& cmd = scheduler.Current();
+		gpu_buf.CopyFrom(cmd, upload_buf, 0, 0, SlotBytes);
+		gpu_buf.CopyFrom(cmd, upload_buf, SlotBytes, SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, upload_buf, 2 * SlotBytes, 2 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, upload_buf, 3 * SlotBytes, 3 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, 0, 4 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, 0, 5 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, 4 * SlotBytes, 6 * SlotBytes, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, SlotBytes, 0, SlotBytes);
+		gpu_buf.CopyFrom(cmd, gpu_buf, 2 * SlotBytes, 5 * SlotBytes, SlotBytes);
+		download.CopyFrom(cmd, gpu_buf, 0, 0, SlotBytes * 7);
+		scheduler.Finish();
+		download.Invalidate(0, SlotBytes * 7);
+
+		const auto* got = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+		const std::array<uint32_t, 7> expect_slot {2u, 2u, 3u, 4u, 1u, 3u, 1u};
+		for (size_t s = 0; s < expect_slot.size(); ++s) {
+			for (size_t w = 0; w < SlotBytes / sizeof(uint32_t); ++w) {
+				const uint32_t expected =
+				    0xA0000000u | (expect_slot[s] << 16u) | static_cast<uint32_t>(w);
+				if (got[s * (SlotBytes / sizeof(uint32_t)) + w] != expected) {
+					return "coalesced GPU buffer copies violated RAW/WAR/WAW/RAR ordering";
+				}
+			}
+		}
+	}
+
 	return nullptr;
 }
 

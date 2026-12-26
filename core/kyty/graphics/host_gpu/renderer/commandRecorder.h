@@ -129,6 +129,7 @@ public:
 	template <typename F>
 	void RecordUnchecked(F&& function) {
 		EXIT_IF(m_has_pending_barrier);
+		EXIT_IF(!m_flushing_copies && !m_pending_copies.empty());
 		RecordStateUnchecked(std::forward<F>(function));
 	}
 
@@ -136,10 +137,17 @@ public:
 		return m_has_pending_barrier && m_pending_has_memory ? &m_pending_memory : nullptr;
 	}
 	[[nodiscard]] bool HasPendingBarrier() const noexcept { return m_has_pending_barrier; }
+	[[nodiscard]] bool HasPendingCopies() const noexcept { return !m_pending_copies.empty(); }
+	[[nodiscard]] size_t PendingCopyCount() const noexcept { return m_pending_copies.size(); }
 	[[nodiscard]] bool InRenderPass() const noexcept { return m_in_render_pass; }
 	void               SetInRenderPass(bool active) noexcept { m_in_render_pass = active; }
 
 	void FlushPendingBarrier();
+	void FlushPendingCopies();
+	void QueueBufferCopies(vk::Buffer source, vk::Buffer destination, uint32_t count,
+	                       const vk::BufferCopy* regions, vk::PipelineStageFlags2 stages,
+	                       vk::AccessFlags2 write_access, vk::AccessFlags2 rw_access,
+	                       bool barrier_source, bool regions_disjoint = false);
 	void AddBarrier2(vk::DependencyFlags dependency_flags, uint32_t memory_count,
 	                 const vk::MemoryBarrier2* memory, uint32_t buffer_count,
 	                 const vk::BufferMemoryBarrier2* buffers, uint32_t image_count,
@@ -165,7 +173,7 @@ public:
 	void Recycle(std::unique_ptr<Chunk> chunk);
 
 	[[nodiscard]] uint64_t CommandCount() const noexcept {
-		return m_commands + (m_has_pending_barrier ? 1u : 0u);
+		return m_commands + (m_has_pending_barrier ? 1u : 0u) + (m_pending_copies.empty() ? 0u : 1u);
 	}
 
 	template <typename Acquire, typename Special>
@@ -207,16 +215,41 @@ private:
 	}
 	void NextChunk(size_t bytes);
 
+	struct PendingBufferCopy {
+		vk::Buffer              source;
+		vk::Buffer              destination;
+		vk::BufferCopy          region;
+		vk::PipelineStageFlags2 stages;
+		vk::AccessFlags2        write_access;
+		vk::AccessFlags2        rw_access;
+		bool                    barrier_source = true;
+	};
+	struct CopyBarrierSpan {
+		vk::Buffer       buffer;
+		uint64_t         start      = 0;
+		uint64_t         end        = 0;
+		vk::AccessFlags2 dst_access = {};
+		bool             written    = false;
+	};
+	static constexpr size_t MaxPendingCopies = 1024u;
+
 	CommandChunkQueue*                    m_output = nullptr;
 	std::vector<std::unique_ptr<Chunk>>   m_chunks;
 	Chunk*                                m_current             = nullptr;
 	bool                                  m_has_pending_barrier = false;
 	bool                                  m_pending_has_memory  = false;
 	bool                                  m_in_render_pass      = false;
+	bool                                  m_flushing_copies     = false;
 	vk::DependencyFlags                   m_pending_dependency_flags {};
 	vk::MemoryBarrier2                    m_pending_memory {};
 	std::vector<vk::BufferMemoryBarrier2> m_pending_buffers;
 	std::vector<vk::ImageMemoryBarrier2>  m_pending_images;
+	std::vector<PendingBufferCopy>        m_pending_copies;
+	std::vector<PendingBufferCopy>        m_flush_copies;
+	std::vector<CopyBarrierSpan>          m_flush_spans;
+	std::vector<vk::BufferMemoryBarrier2> m_flush_barriers;
+	std::vector<vk::BufferCopy>           m_flush_regions;
+	std::vector<uint8_t>                  m_flush_done;
 	std::vector<std::unique_ptr<Chunk>>   m_free;
 	uint64_t                              m_commands = 0;
 };
@@ -554,6 +587,10 @@ public:
 
 	void copyBuffer(vk::Buffer source, vk::Buffer destination, uint32_t count,
 	                const vk::BufferCopy* regions) const;
+	void copyBufferWithBarriers(vk::Buffer source, vk::Buffer destination, uint32_t count,
+	                            const vk::BufferCopy* regions, vk::PipelineStageFlags2 stages,
+	                            vk::AccessFlags2 write_access, vk::AccessFlags2 rw_access,
+	                            bool barrier_source, bool regions_disjoint = false) const;
 	void copyImage(vk::Image source, vk::ImageLayout source_layout, vk::Image destination,
 	               vk::ImageLayout destination_layout, uint32_t count,
 	               const vk::ImageCopy* regions) const;
