@@ -346,10 +346,12 @@ uint32_t ExportRawComponent(ValueEmitContext& ctx, uint32_t vector, uint32_t com
 uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo& exp,
                       uint32_t vector_type) {
 	auto&      state          = ctx.state;
-	const bool integer_output = vector_type != TypeF32Vector(state, 4);
+	const bool     integer_output = vector_type != TypeF32Vector(state, 4);
+	const uint32_t output_mode    = MrtOutputMode(state, exp);
+	const bool     export_32_ar   = !exp.compr && output_mode == 3u;
 	if (exp.compr && !integer_output) {
 		auto unpack = GLSLstd450UnpackHalf2x16;
-		switch (MrtOutputMode(state, exp)) {
+		switch (output_mode) {
 			case 5: unpack = GLSLstd450UnpackUnorm2x16; break;
 			case 6: unpack = GLSLstd450UnpackSnorm2x16; break;
 			default: break;
@@ -379,7 +381,7 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 		                          f32[0], f32[1], f32[2], f32[3]);
 		return vector;
 	}
-	if (exp.compr || exp.en != 0xfu) {
+	if (exp.compr || exp.en != 0xfu || export_32_ar) {
 		uint32_t raw[4] = {
 		    ConstantU32(state, 0),
 		    ConstantU32(state, 0),
@@ -404,6 +406,15 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 					                          ConstantU32(state, lane * 16u),
 					                          ConstantU32(state, 16));
 				}
+			}
+		} else if (export_32_ar) {
+			if ((exp.en & 1u) != 0u) {
+				raw[0] = ExportRawComponent(ctx, data, 0u);
+			}
+			if ((exp.en & 2u) != 0u) {
+				raw[3] = ExportRawComponent(ctx, data, 1u);
+			} else if ((exp.en & 8u) != 0u) {
+				raw[3] = ExportRawComponent(ctx, data, 3u);
 			}
 		} else {
 			for (uint32_t component = 0; component < 4u; component++) {
