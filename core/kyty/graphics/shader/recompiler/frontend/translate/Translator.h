@@ -86,7 +86,8 @@ private:
 	IR::U1  ReadMaskValid(const Decoder::Operand& operand);
 	void    WriteMask(const Decoder::Operand& operand, IR::U1 value,
 	                  const std::array<IR::U32, 2>& mask, bool write_64 = false);
-	void    WriteVectorMask(const Decoder::Operand& operand, IR::U1 value);
+	void    WriteVectorMask(const Decoder::Instruction& inst, const Decoder::Operand& operand,
+	                        IR::U1 value);
 
 	IR::MemoryFlags AddMemoryInfo(const IR::MemoryInfo& memory, uint32_t pc);
 	IR::ExportFlags AddExportInfo(const Decoder::Instruction& inst);

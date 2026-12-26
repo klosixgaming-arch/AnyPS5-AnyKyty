@@ -272,7 +272,7 @@ void Translator::V_MAD_U64_U32(const Decoder::Instruction& inst) {
 	if (inst.dst2.kind != Decoder::OperandKind::Null &&
 	    inst.dst2.kind != Decoder::OperandKind::Unknown) {
 		const auto carry = IR::U1(ir.Emit(IR::ValueOpcode::ULessThan64, {result, product}));
-		WriteVectorMask(inst.dst2, carry);
+		WriteVectorMask(inst, inst.dst2, carry);
 	}
 }
 

@@ -10,7 +10,7 @@ void Translator::EmitCompareResult(const Decoder::Instruction& inst, IR::U1 valu
 		ir.SetScc(value);
 		return;
 	}
-	WriteVectorMask(inst.dst, value);
+	WriteVectorMask(inst, inst.dst, value);
 }
 
 void Translator::EmitCompareConstant(const Decoder::Instruction& inst, bool value, bool scalar) {

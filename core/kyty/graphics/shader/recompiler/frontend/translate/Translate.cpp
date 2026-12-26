@@ -20,6 +20,17 @@ static IR::DppMoveFlags DppFlags(const Decoder::Operand& operand) {
 	};
 }
 
+static const Decoder::Operand* DppGatingSource(const Decoder::Instruction& inst) {
+	for (uint32_t index = 0; index < std::min(inst.src_count, 3u); index++) {
+		const auto& source = SourceAt(inst, index);
+		if (source.dpp && (source.dpp_row_mask != 0xfu || source.dpp_bank_mask != 0xfu ||
+		                   (!source.dpp_bound_ctrl && !source.dpp8))) {
+			return &source;
+		}
+	}
+	return nullptr;
+}
+
 Decoder::Operand Translator::DestinationOperand(const Decoder::Instruction& inst) {
 	auto destination = inst.dst;
 	if (destination.kind != Decoder::OperandKind::Vgpr) {
@@ -741,8 +752,18 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 	}
 }
 
-void Translator::WriteVectorMask(const Decoder::Operand& operand, IR::U1 value) {
-	const auto active = ir.LogicalAnd(ir.GetExec(), value);
+void Translator::WriteVectorMask(const Decoder::Instruction& inst, const Decoder::Operand& operand,
+                                 IR::U1 value) {
+	IR::U1 active;
+	if (const auto* dpp = DppGatingSource(inst); dpp != nullptr) {
+		const auto bit   = ir.Select(value, IR::U32(IR::Value(1u)), IR::U32(IR::Value(0u)));
+		const auto gated = IR::U32(
+		    ir.Emit(IR::ValueOpcode::DppUpdateU32, {bit, IR::U32(IR::Value(0u)), ir.GetExec()},
+		            DppFlags(*dpp)));
+		active = ir.INotEqual(gated, IR::U32(IR::Value(0u)));
+	} else {
+		active = ir.LogicalAnd(ir.GetExec(), value);
+	}
 	WriteMask(operand, active, VectorMask(active));
 }
 
