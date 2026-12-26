@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
+#include "graphics/shader/recompiler/ir/passes/RelativeVgprLowering.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -2519,6 +2520,7 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	                              bool& commutative, uint64_t& h) -> bool {
 		const auto op = inst.GetOpcode();
 		if (!inst.HasUses() || !IsLocalCseEligible(op)) return false;
+		if (op == ValueOpcode::SelectU32 && (inst.Flags<uint64_t>() & RelativeVgprMark) != 0u) return false;
 		arity = inst.NumArgs();
 		if (arity > 4u) return false;
 		for (size_t i = 0; i < arity; ++i) args[i] = Arg(inst, i);
