@@ -369,7 +369,9 @@ struct RenderExecutor::TableXpr {
 		}
 	};
 	static_assert(sizeof(ResolvedBuffer) == 64);
-	static constexpr uint64_t RingCopyMark = uint64_t {1} << 63u;
+	static constexpr uint64_t RingCopyMark     = uint64_t {1} << 63u;
+	static constexpr uint64_t ClampedMark      = uint64_t {1} << 62u;
+	static constexpr uint64_t RegistrationMask = ~(RingCopyMark | ClampedMark);
 	static constexpr size_t           ResolvedEntries = 65536;
 	std::unique_ptr<ResolvedBuffer[]> resolved = std::make_unique<ResolvedBuffer[]>(ResolvedEntries);
 	struct RingCopy {
@@ -379,7 +381,10 @@ struct RenderExecutor::TableXpr {
 	static constexpr size_t           RingCopies = 4096;
 	std::unique_ptr<RingCopy[]>       ring_copies = std::make_unique<RingCopy[]>(RingCopies);
 	uint32_t                          special_generation = 1;
-	static constexpr size_t                           NoImageStartEntries = 1024;
+	uint32_t                          start_generation   = 1;
+	uint64_t                          resolved_mapping_epoch = UINT64_MAX;
+	bool                              any_clamped            = false;
+	static constexpr size_t                           NoImageStartEntries = 4096;
 	std::array<std::pair<uint64_t, uint64_t>, NoImageStartEntries> no_image_start {};
 	uint64_t                          resolved_start = UINT64_MAX, resolved_mapping = UINT64_MAX;
 	std::array<std::vector<std::pair<std::array<uint32_t, 4>, ResolvedBuffer*>>, 2> entries;
@@ -1731,16 +1736,23 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	const auto stages       = pair.programs[1] != nullptr ? 2u : 1u;
 	const auto start_epoch  = textures.StartEpoch();
 	const auto image_starts = [&](uint64_t address) {
-		auto& known = table.no_image_start[(address * 0x9e3779b97f4a7c15ull) >> 54u];
+		auto& known = table.no_image_start[(address * 0x9e3779b97f4a7c15ull) >> 52u];
 		if (known.first == address && known.second == start_epoch) return false;
 		if (textures.HasImageStartingAt(address)) return true;
 		known = {address, start_epoch};
 		return false;
 	};
-	if (table.resolved_start != start_epoch || table.resolved_mapping != table.mapping_epoch) {
+	const bool start_changed = table.resolved_start != start_epoch;
+	if (start_changed || table.resolved_mapping != table.mapping_epoch) {
 		table.resolved_start   = start_epoch;
 		table.resolved_mapping = table.mapping_epoch;
 		++table.special_generation;
+		if (start_changed && ++table.start_generation == 0u) {
+			table.start_generation = 1u;
+			for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
+				if (table.resolved[s].special != 0u) table.resolved[s].device = 0u;
+			}
+		}
 	}
 	std::array<std::pair<uint64_t, uint64_t>, 4> region_epochs;
 	region_epochs.fill({UINT64_MAX, 0});
@@ -1815,6 +1827,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	const bool     pass_sync_read  = pass_sync_track && m_context.GetCommandScheduler().Current().IsRendering();
 	const uint64_t pass_epoch      = m_context.PassSyncEpoch();
 	const uint64_t mapping_epoch   = m_context.MappingEpoch();
+	if (table.resolved_mapping_epoch != mapping_epoch) {
+		table.resolved_mapping_epoch = mapping_epoch;
+		if (table.any_clamped) {
+			for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
+				if ((table.resolved[s].registration & TableXpr::ClampedMark) != 0u) {
+					table.resolved[s].device = 0u;
+				}
+			}
+			table.any_clamped = false;
+		}
+	}
 	if (pass_sync_track) table.pending_pass_synced.clear();
 	++table.region_clean_seq;
 	const auto sync_ring_epoch = [&]() {
@@ -1989,15 +2012,23 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				block[plan.BufferDword(i) + 4] = stride;
 				continue;
 			}
-			auto& held = *entries[i].second;
-			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
-			const bool     same_words   = current;
+			auto&          held         = *entries[i].second;
+			const bool     same_words   = held.device != 0u && held.words == words4;
 			const uint64_t prev_address = held.Address();
 			const uint64_t prev_size    = held.size;
 			const uint32_t prev_special = held.special;
-			if (current && (held.registration & TableXpr::RingCopyMark) != 0) {
+			const bool     prev_clamped = (held.registration & TableXpr::ClampedMark) != 0u;
+			bool           current      = same_words;
+			if (current && formatted && held.special != table.start_generation) {
+				if (held.size == 0u || buffer_cache.NoImageStartsAt(held.Address())) {
+					held.special = table.start_generation;
+				} else {
+					current = false;
+				}
+			}
+			if (current && (held.registration & TableXpr::RingCopyMark) != 0u) {
 				if (Role() == 0 && spec == nullptr &&
-				    held.registration == (TableXpr::RingCopyMark | table.ring_epoch) &&
+				    (held.registration & ~TableXpr::ClampedMark) == (TableXpr::RingCopyMark | table.ring_epoch) &&
 				    ((held.cpu_epoch != 0 &&
 				      (held.global_cpu_epoch == cur_global_cpu ||
 				       region_still_clean(held.Address(), held.size, held.global_cpu_epoch))) ||
@@ -2017,11 +2048,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			}
 			if (current && held.size != 0 && spec != nullptr && spec->JournalIntersects(held.Address(), held.size))
 				current = false;
-			if (current && held.size != 0 && held.registration != registration) {
+			const uint64_t held_reg = held.registration & TableXpr::RegistrationMask;
+			if (current && held.size != 0 && held_reg != registration) {
 				for (auto region = held.Address() / TRACKER_REGION_SIZE, last = (held.Address() + held.size - 1) / TRACKER_REGION_SIZE;
 				     current && region <= last; ++region)
-					current = buffer_cache.RegionRegistrationEpoch(region * TRACKER_REGION_SIZE) <= held.registration;
-				if (current) held.registration = registration;
+					current = buffer_cache.RegionRegistrationEpoch(region * TRACKER_REGION_SIZE) <= held_reg;
+				if (current) held.registration = (held.registration & TableXpr::ClampedMark) | registration;
 			}
 			bool bypassed_pass_sync = false;
 			if (current && held.size != 0) {
@@ -2062,13 +2094,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				held = {};
 				TableXpr::ResolvedBuffer fresh {.words = words4, .device = null_device};
 				const auto [address, size] = same_words ? std::pair<uint64_t, uint64_t> {prev_address, prev_size} : range_of(words4);
-				if (same_words) {
-					if (prev_special == table.special_generation || formatted) fresh.special = table.special_generation;
-				} else if (formatted || size < requested_of(words4)) {
-					fresh.special = table.special_generation;
-				}
+				const bool clamped = same_words ? prev_clamped : (size < requested_of(words4));
+				if (formatted) fresh.special = table.start_generation;
+				if (clamped) table.any_clamped = true;
+				fresh.registration = clamped ? TableXpr::ClampedMark : 0u;
 				if (size != 0) {
-					if (address % 4 != 0 || (formatted && !(same_words && prev_special == table.special_generation) && image_starts(address)))
+					if (address % 4 != 0 || (formatted && !(same_words && prev_special == table.start_generation) && image_starts(address)))
 						return Spec::Refuse(address % 4 != 0 ? "blocks: read unaligned" : "blocks: read image start"), false;
 					if (auto* const pass_synced_owner =
 					        pass_sync_read
@@ -2081,7 +2112,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						fresh.dwords           = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
 						fresh.global_cpu_epoch = 0u;
 						fresh.size             = size;
-						fresh.registration     = registration;
+						fresh.registration     = registration | (clamped ? TableXpr::ClampedMark : 0u);
 					} else {
 						const bool cpu_written = buffer_cache.IsRegionCpuDirty(address, size) &&
 						                         !buffer_cache.IsRegionGpuModified(address, size);
@@ -2137,7 +2168,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								        .global_cpu_epoch = cur_global_cpu,
 								        .size             = size,
 								        .cpu_epoch        = cpu,
-								        .registration     = TableXpr::RingCopyMark | table.ring_epoch};
+								        .registration     = TableXpr::RingCopyMark | table.ring_epoch |
+								                            (clamped ? TableXpr::ClampedMark : 0u)};
 							if (device != 0) {
 								const auto [word, stride]      = word_of(words4);
 								block[plan.BufferDword(i)]     = static_cast<uint32_t>(device);
@@ -2171,7 +2203,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						fresh.dwords           = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
 						fresh.global_cpu_epoch = (spec == nullptr && fresh.cpu_epoch != 0u) ? cur_global_cpu : 0u;
 						fresh.size             = size;
-						fresh.registration     = spec != nullptr ? registration_before : registration;
+						fresh.registration     = (spec != nullptr ? registration_before : registration) |
+						                         (clamped ? TableXpr::ClampedMark : 0u);
 						if (pass_sync_track) {
 							table.pending_pass_synced.push_back({address, address + size, owner});
 						}
