@@ -632,6 +632,9 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 		        "CopyImageFromBuffer accepted compressed destination metadata");
 		textures.GetImage(dst_id).info.metadata.compression = VideoOutCompression::Uncompressed;
 		textures.NoteMetaFill(dst_meta_addr, 256u, 0u, false);
+		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
+		        "CopyImageFromBuffer accepted destination with pending metadata clear");
+		textures.DropPendingMetaClears(dst_meta_addr, 256u);
 		const auto work_before_meta_copy = CommandRecorder::RecordedWorkOps();
 		dispatch_copy(processor, fmtx4_code, make_desc(img_src, 4u, ImgW * ImgH, Format32UInt, 0x204u),
 		              make_desc(img_dst, 4u, ImgW * ImgH, Format32UInt, 0x204u),

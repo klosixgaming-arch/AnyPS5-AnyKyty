@@ -255,6 +255,7 @@ bool RenderExecutor::ConsumeReplicate(const ShaderBufferResource& destination, c
 	    m_context.GetTextureCache().IsRegionRegistered(destination.Base48(), count * 4u))
 		return false;
 	auto& buffers = m_context.GetBufferCache();
+	FlushDeferredDispatchBarrier();
 	if (buffers.ReplicateBuffer(destination.Base48(), count, source.Base48(), pattern)) {
 		m_replicated = {destination.Base48(), source.Base48(), count, pattern};
 		return true;
@@ -411,6 +412,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			return false;
 		}
 		m_context.GetOcclusionQueries().WaitForCounters(source.Base48(), bytes);
+		FlushDeferredDispatchBarrier();
 		if (cache.IsRegionRegistered(destination.Base48(), bytes)) {
 			return cache.CopyImageFromBuffer(destination.Base48(), source.Base48(), bytes);
 		}
@@ -554,10 +556,12 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		if (full_mip) {
 			if (!(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) return false;
+			FlushDeferredDispatchBarrier();
 			const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
 			                                       view.base_layer, 1};
 			cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
 		} else {
+			FlushDeferredDispatchBarrier();
 			const vk::Rect2D rect {{static_cast<int32_t>(off_x), static_cast<int32_t>(off_y)},
 			                       {clear_w, clear_h}};
 			if (!cache.ClearImageRect(command, binding.image_id, image.backing.format,
@@ -603,6 +607,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		    view.layer_count > image.backing.layers - view.base_layer ||
 		    std::max(1u, image.info.extent.width >> view.base_level) != extents[0] ||
 		    std::max(1u, image.info.extent.height >> view.base_level) != extents[1]) return false;
+		FlushDeferredDispatchBarrier();
 		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eStencil, view.base_level,
 		                                       1, view.base_layer, view.layer_count};
 		vk::ClearValue clear {};
@@ -617,6 +622,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	                              size)) {
 		return false;
 	}
+	FlushDeferredDispatchBarrier();
 	const bool image_clear =
 	    cache.ClearImageFromBuffer(command, descriptor.Base48(), size, packed_clear);
 	if (!image_clear) {
