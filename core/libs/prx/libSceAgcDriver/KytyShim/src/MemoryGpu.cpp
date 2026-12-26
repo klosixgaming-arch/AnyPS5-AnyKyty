@@ -472,6 +472,24 @@ bool WalkerGuestReadLine(uint64_t address, uint32_t& value, bool ahead, const ui
 	return TryReadAroundGpuWrites(address, &value, sizeof(value));
 }
 
+bool WalkerGuestReadLineNonBlocking(uint64_t address, uint32_t& value, const uint8_t* backing, bool& line_clean) {
+	line_clean = false;
+	if (Graphics::PipelineCache::ReadExecuteGuestWord(address, value)) return true;
+	if (backing == nullptr || g_gpu_resources == nullptr) return false;
+	if (GetGpuResources().GetTextureCache().IsRegionGpuModified(address, sizeof(value))) return false;
+	auto&          buffers   = GetGpuResources().GetBufferCache();
+	const uint64_t line_base = address & ~uint64_t {63u};
+	if (!Graphics::PipelineCache::HasExecuteGuestWrite(line_base, 64u) &&
+	    !buffers.HasGpuDirtyBytes(line_base, 64u)) {
+		line_clean = true;
+		std::memcpy(&value, backing + (address & 0xfffu), sizeof(value));
+		return true;
+	}
+	if (buffers.HasGpuDirtyBytes(address, sizeof(value))) return false;
+	std::memcpy(&value, backing + (address & 0xfffu), sizeof(value));
+	return true;
+}
+
 }
 #endif
 
@@ -485,7 +503,8 @@ void InstallGpuResources(Graphics::RenderContext* resources) {
 	}
 #if defined(ANYPS5_KYTY)
 	if (resources != nullptr) {
-		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory({&WalkerGuestPage, &WalkerGuestRead, &WalkerGuestReadLine});
+		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory(
+		    {&WalkerGuestPage, &WalkerGuestRead, &WalkerGuestReadLine, &WalkerGuestReadLineNonBlocking});
 	}
 #endif
 }
