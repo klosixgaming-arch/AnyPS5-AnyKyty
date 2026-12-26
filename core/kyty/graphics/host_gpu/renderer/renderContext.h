@@ -130,6 +130,7 @@ public:
 		if (submit_id != m_pass_sync_submit || after_cpu_wait) {
 			m_pass_sync_submit = submit_id;
 			m_pass_sync_epoch.fetch_add(1, std::memory_order_release);
+			m_render_executor.AdvanceDrawWindow();
 		}
 	}
 	[[nodiscard]] uint64_t PassSyncEpoch() const noexcept { return m_pass_sync_epoch.load(std::memory_order_acquire); }

@@ -3109,8 +3109,14 @@ void BufferCache::StreamGuestData(uint8_t* destination, uint64_t vaddr, uint64_t
 }
 
 std::optional<uint64_t> BufferCache::StreamGuestRange(uint64_t vaddr, uint64_t size) {
+	if (size == 0 || !GuestRange {vaddr, size}.Valid()) {
+		return std::nullopt;
+	}
 	MaterializeWaitLabels(vaddr, size);
-	if (size == 0 || m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+	if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(vaddr, size);
+	}
+	if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		return std::nullopt;
 	}
 	const uint64_t base   = vaddr & ~uint64_t {255};
@@ -3148,15 +3154,17 @@ std::pair<Buffer*, uint64_t> BufferCache::StreamReadRange(uint64_t vaddr, uint64
 	if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		return {nullptr, 0};
 	}
+	const auto alignment = std::max<uint64_t>(
+	    m_graphics.StorageMinAlignment(),
+	    std::max<uint64_t>(m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 16));
 	const auto window = m_scheduler.Context().GetRenderExecutor().DrawWindow();
 	auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
 	if (stream.vaddr == vaddr && stream.size == size && stream.window == window &&
-	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration()) {
+	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration() &&
+	    (stream.offset & (alignment - 1)) == 0) {
 		m_stream_buffer.ExtendWatch(stream.lap, stream.offset, size, m_scheduler.CurrentTick());
 		return {&m_stream_buffer, stream.offset};
 	}
-	const auto alignment =
-	    std::max<uint64_t>(m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 16);
 	auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
 	if (mapped == nullptr) {
 		return {nullptr, 0};
@@ -3173,7 +3181,13 @@ std::pair<Buffer*, uint64_t> BufferCache::StreamReadRange(uint64_t vaddr, uint64
 }
 
 std::optional<uint64_t> BufferCache::FindStreamCopy(uint64_t vaddr, uint64_t size) {
+	if (size == 0 || !GuestRange {vaddr, size}.Valid()) {
+		return std::nullopt;
+	}
 	MaterializeWaitLabels(vaddr, size);
+	if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(vaddr, size);
+	}
 	if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		return std::nullopt;
 	}
