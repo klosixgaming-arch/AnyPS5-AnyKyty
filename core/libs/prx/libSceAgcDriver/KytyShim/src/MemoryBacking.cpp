@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdarg>
@@ -601,8 +602,73 @@ struct HostWriteHold {
 	}
 };
 
-std::shared_mutex g_host_write_holds_mutex;
-std::vector<HostWriteHold> g_host_write_holds;
+constexpr unsigned HostWriteHoldStripeBits = 16;
+constexpr std::size_t HostWriteHoldShards = 64;
+
+struct alignas(64) HostWriteHoldShard {
+	std::shared_mutex mutex;
+	std::vector<HostWriteHold> holds;
+};
+
+std::array<HostWriteHoldShard, HostWriteHoldShards> g_host_write_hold_shards;
+
+uint64_t HostWriteHoldMask(uint64_t first, uint64_t end) noexcept {
+	if (end <= first) return 0;
+	const uint64_t first_stripe = first >> HostWriteHoldStripeBits;
+	const uint64_t last_stripe = (end - 1u) >> HostWriteHoldStripeBits;
+	const uint64_t span = last_stripe - first_stripe;
+	if (span == 0) return uint64_t {1} << (first_stripe & (HostWriteHoldShards - 1u));
+	if (span >= HostWriteHoldShards - 1u) return ~uint64_t {0};
+	uint64_t mask = 0;
+	for (uint64_t stripe = first_stripe; stripe <= last_stripe; ++stripe) {
+		mask |= uint64_t {1} << (stripe & (HostWriteHoldShards - 1u));
+	}
+	return mask;
+}
+
+template <bool Shared>
+class HostWriteHoldGuard {
+public:
+	explicit HostWriteHoldGuard(uint64_t mask) noexcept : m_mask(mask) {
+		for (uint64_t rem = m_mask; rem != 0; rem &= rem - 1u) {
+			auto& shard = g_host_write_hold_shards[static_cast<std::size_t>(std::countr_zero(rem))];
+			if constexpr (Shared) {
+				shard.mutex.lock_shared();
+			} else {
+				shard.mutex.lock();
+			}
+		}
+	}
+	~HostWriteHoldGuard() noexcept {
+		for (uint64_t rem = m_mask; rem != 0; rem &= rem - 1u) {
+			auto& shard = g_host_write_hold_shards[static_cast<std::size_t>(std::countr_zero(rem))];
+			if constexpr (Shared) {
+				shard.mutex.unlock_shared();
+			} else {
+				shard.mutex.unlock();
+			}
+		}
+	}
+	HostWriteHoldGuard(const HostWriteHoldGuard&) = delete;
+	HostWriteHoldGuard& operator=(const HostWriteHoldGuard&) = delete;
+	HostWriteHoldGuard(HostWriteHoldGuard&&) = delete;
+	HostWriteHoldGuard& operator=(HostWriteHoldGuard&&) = delete;
+
+private:
+#if defined(__linux__)
+	struct Hold {
+		Hold() { GuestDeliveryHold_nid_no_patch(); }
+		~Hold() { GuestDeliveryRelease_nid_no_patch(); }
+		Hold(const Hold&) = delete;
+		Hold& operator=(const Hold&) = delete;
+	};
+	Hold m_hold;
+#endif
+	uint64_t m_mask = 0;
+};
+
+using HostWriteHoldExclusiveGuard = HostWriteHoldGuard<false>;
+using HostWriteHoldSharedGuard = HostWriteHoldGuard<true>;
 
 #ifndef _WIN32
 enum class PageKeep : uint8_t { Writable, Untouched };
@@ -1227,18 +1293,32 @@ bool ViewEnabled() {
 }
 
 void HoldHostWrite(std::uintptr_t address, std::size_t bytes) {
-	GuestDeliveryLock lock(g_host_write_holds_mutex);
-	g_host_write_holds.emplace_back(HostPages(address, bytes));
+	const auto pages = HostPages(address, bytes);
+	const uint64_t mask = HostWriteHoldMask(pages.first, pages.end);
+	if (mask == 0) return;
+	HostWriteHoldExclusiveGuard lock(mask);
+	for (uint64_t rem = mask; rem != 0; rem &= rem - 1u) {
+		g_host_write_hold_shards[static_cast<std::size_t>(std::countr_zero(rem))].holds.emplace_back(pages);
+	}
 }
 
 bool ReleaseHostWrite(std::uintptr_t address, std::size_t bytes) {
 	const auto pages = HostPages(address, bytes);
-	GuestDeliveryLock lock(g_host_write_holds_mutex);
-	const auto hold = std::find_if(g_host_write_holds.begin(), g_host_write_holds.end(), [&pages](const auto& held) { return held.pages.first == pages.first && held.pages.end == pages.end; });
-	if (hold == g_host_write_holds.end()) return false;
-	const bool overridden = hold->overridden.load(std::memory_order_relaxed);
-	*hold = g_host_write_holds.back();
-	g_host_write_holds.pop_back();
+	const uint64_t mask = HostWriteHoldMask(pages.first, pages.end);
+	if (mask == 0) return false;
+	HostWriteHoldExclusiveGuard lock(mask);
+	bool overridden = false;
+	for (uint64_t rem = mask; rem != 0; rem &= rem - 1u) {
+		auto& holds = g_host_write_hold_shards[static_cast<std::size_t>(std::countr_zero(rem))].holds;
+		for (std::size_t i = holds.size(); i-- > 0;) {
+			if (holds[i].pages.first == pages.first && holds[i].pages.end == pages.end) {
+				overridden |= holds[i].overridden.load(std::memory_order_relaxed);
+				holds[i] = holds.back();
+				holds.pop_back();
+				break;
+			}
+		}
+	}
 	return overridden;
 }
 
@@ -2035,20 +2115,25 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 	std::array<HostRange, 8> held_inline {};
 	size_t held_count = 0;
 	std::vector<HostRange> held_overflow;
-	std::optional<GuestDeliverySharedLock<std::shared_mutex>> holds;
+	std::optional<HostWriteHoldSharedGuard> holds;
 	if (!writable) {
-		holds.emplace(g_host_write_holds_mutex);
-		if (!g_host_write_holds.empty()) {
-			for (auto& hold : g_host_write_holds) {
-				if (hold.pages.first >= host_end || hold.pages.end <= host_first) continue;
-				hold.overridden.store(true, std::memory_order_relaxed);
-				if (!held_overflow.empty()) {
-					held_overflow.push_back(hold.pages);
-				} else if (held_count < held_inline.size()) {
-					held_inline[held_count++] = hold.pages;
-				} else {
-					held_overflow.assign(held_inline.begin(), held_inline.end());
-					held_overflow.push_back(hold.pages);
+		const uint64_t hold_mask = HostWriteHoldMask(host_first, host_end);
+		if (hold_mask != 0) {
+			holds.emplace(hold_mask);
+			for (uint64_t rem = hold_mask; rem != 0; rem &= rem - 1u) {
+				auto& shard_holds = g_host_write_hold_shards[static_cast<std::size_t>(std::countr_zero(rem))].holds;
+				if (shard_holds.empty()) continue;
+				for (auto& hold : shard_holds) {
+					if (hold.pages.first >= host_end || hold.pages.end <= host_first) continue;
+					hold.overridden.store(true, std::memory_order_relaxed);
+					if (!held_overflow.empty()) {
+						held_overflow.push_back(hold.pages);
+					} else if (held_count < held_inline.size()) {
+						held_inline[held_count++] = hold.pages;
+					} else {
+						held_overflow.assign(held_inline.begin(), held_inline.end());
+						held_overflow.push_back(hold.pages);
+					}
 				}
 			}
 			if (!held_overflow.empty()) {
@@ -2112,14 +2197,19 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 #if defined(__linux__)
 	GuestThreadStackMappings_nid_no_patch(first, end, &KeepThreadStack, &kept);
 #endif
-	std::optional<GuestDeliverySharedLock<std::shared_mutex>> holds;
+	std::optional<HostWriteHoldSharedGuard> holds;
 	if (!writable) {
-		holds.emplace(g_host_write_holds_mutex);
-		if (!g_host_write_holds.empty()) {
-			for (auto& hold : g_host_write_holds) {
-				if (hold.pages.first >= end || hold.pages.end <= first) continue;
-				hold.overridden.store(true, std::memory_order_relaxed);
-				kept.push_back({hold.pages, PageKeep::Writable});
+		const uint64_t hold_mask = HostWriteHoldMask(first, end);
+		if (hold_mask != 0) {
+			holds.emplace(hold_mask);
+			for (uint64_t rem = hold_mask; rem != 0; rem &= rem - 1u) {
+				auto& shard_holds = g_host_write_hold_shards[static_cast<std::size_t>(std::countr_zero(rem))].holds;
+				if (shard_holds.empty()) continue;
+				for (auto& hold : shard_holds) {
+					if (hold.pages.first >= end || hold.pages.end <= first) continue;
+					hold.overridden.store(true, std::memory_order_relaxed);
+					kept.push_back({hold.pages, PageKeep::Writable});
+				}
 			}
 		}
 	}
