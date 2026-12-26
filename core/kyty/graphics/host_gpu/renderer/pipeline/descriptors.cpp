@@ -4950,8 +4950,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 	const auto  cur_backing      = LibKernel::Memory::BackingEpoch();
 	const auto  cur_registration = cache.RegistrationEpoch();
 	const auto  stream_handle    = cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
-	if (cur_frame != m_compute_buffer_view_frame || cur_mapping != m_compute_buffer_view_mapping ||
-	    cur_backing != m_compute_buffer_view_backing ||
+	auto* const mirror           = cache.GetGuestMirror();
+	if (m_compute_buffer_view_gen == 0u || cur_frame != m_compute_buffer_view_frame ||
+	    cur_mapping != m_compute_buffer_view_mapping || cur_backing != m_compute_buffer_view_backing ||
 	    cur_registration != m_compute_buffer_view_registration) {
 		if (++m_compute_buffer_view_gen == 0u) {
 			std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
@@ -5029,20 +5030,24 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
 					    entry.flags == flags) {
 						cache.MaterializeWaitLabels(lookup_addr, lookup_size);
-						auto& mirror = *cache.GetGuestMirror();
-						if (!mirror.HasSpoiled() && mirror.Starved() == 0) {
-							const uint64_t cur_global_cpu = RegionManager::CpuDirtyEpoch();
+						if (m_context.HasReplayedWrites()) {
+							m_context.ApplyReplayedWrites(lookup_addr, lookup_size);
+						}
+						if (mirror != nullptr && !mirror->HasSpoiled() && mirror->Starved() == 0) {
+							const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 							bool           cpu_clean      = entry.global_cpu_epoch == cur_global_cpu;
-							if (!cpu_clean && !cache.IsRegionCpuDirty(lookup_addr, lookup_size) &&
-							    entry.cpu_epoch == cache.CpuDirtyEpoch(lookup_addr, lookup_size)) {
-								entry.global_cpu_epoch = cur_global_cpu;
-								cpu_clean              = true;
+							if (!cpu_clean && !cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
+								const uint64_t mod_epoch = cache.CpuModificationEpoch(lookup_addr, lookup_size);
+								if (mod_epoch != 0u && entry.cpu_epoch == mod_epoch) {
+									entry.global_cpu_epoch = cur_global_cpu;
+									cpu_clean              = true;
+								}
 							}
 							if (cpu_clean) {
 								const uint64_t gpu_epoch = cache.GpuWriteGeneration();
 								if (entry.gpu_epoch == gpu_epoch ||
 								    cache.GpuUnwrittenSince(entry.gpu_epoch, lookup_addr, lookup_size)) {
-									mirror.Use(lookup_addr, lookup_size);
+									mirror->Use(lookup_addr, lookup_size);
 									entry.gpu_epoch = gpu_epoch;
 									compute_hit     = &entry;
 								}
@@ -5070,9 +5075,21 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				}
 				prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
 				                                             use_proven_writes, reach);
-				const uint64_t insert_global_cpu = use_ro_cache ? RegionManager::CpuDirtyEpoch() : 0u;
-				if (use_ro_cache && prepared.buffers[index].buffer != nullptr &&
-				    prepared.buffers[index].buffer != stream_handle &&
+				if (cache.RegistrationEpoch() != m_compute_buffer_view_registration) {
+					if (++m_compute_buffer_view_gen == 0u) {
+						std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
+						          std::array<ComputeBufferView, 2> {});
+						m_compute_buffer_view_way = {};
+						m_compute_buffer_view_gen = 1u;
+					}
+					m_compute_buffer_view_registration = cache.RegistrationEpoch();
+				}
+				auto* const    current_mirror_buf = cache.MirrorBuffer();
+				const uint64_t insert_global_cpu  = use_ro_cache ? RegionManager::GlobalCpuModificationEpoch() : 0u;
+				const uint64_t insert_cpu_epoch   = use_ro_cache ? cache.CpuModificationEpoch(lookup_addr, lookup_size) : 0u;
+				if (use_ro_cache && mirror != nullptr && current_mirror_buf != nullptr &&
+				    prepared.buffers[index].buffer == current_mirror_buf->Handle() &&
+				    prepared.buffers[index].buffer != stream_handle && insert_cpu_epoch != 0u &&
 				    !cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
 					auto&   set = m_compute_buffer_views[compute_set];
 					uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
@@ -5095,7 +5112,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 					    .reach_address    = reach_addr,
 					    .reach_size       = reach_size,
 					    .gpu_epoch        = cache.GpuWriteGeneration(),
-					    .cpu_epoch        = cache.CpuDirtyEpoch(lookup_addr, lookup_size),
+					    .cpu_epoch        = insert_cpu_epoch,
 					    .global_cpu_epoch = insert_global_cpu,
 					    .generation       = m_compute_buffer_view_gen,
 					    .flags            = flags,

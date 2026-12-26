@@ -842,6 +842,9 @@ bool RenderExecutor::PrepareThinStageResources(
 					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
 					    entry.flags == flags) {
 						buffer_cache.MaterializeWaitLabels(lookup_addr, lookup_size);
+						if (m_context.HasReplayedWrites()) {
+							m_context.ApplyReplayedWrites(lookup_addr, lookup_size);
+						}
 						if (mirror != nullptr && !mirror->HasSpoiled() && mirror->Starved() == 0) {
 							const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 							bool           cpu_clean      = entry.global_cpu_epoch == cur_global_cpu;
@@ -884,9 +887,20 @@ bool RenderExecutor::PrepareThinStageResources(
 				const auto available = std::min<vk::DeviceSize>(max_range, obtained->Size() - aligned_offset);
 				const auto range     = std::min(Common::AlignUp(size + adjustment, vk::DeviceSize {4}), available);
 				view                 = vk::DescriptorBufferInfo {obtained->Handle(), aligned_offset, range};
-				const uint64_t insert_global_cpu = use_ro_cache ? RegionManager::GlobalCpuModificationEpoch() : 0u;
-				const uint64_t insert_cpu_epoch  = use_ro_cache ? buffer_cache.CpuModificationEpoch(lookup_addr, lookup_size) : 0u;
-				if (use_ro_cache && view.buffer != nullptr && view.buffer != stream_handle &&
+				if (buffer_cache.RegistrationEpoch() != m_compute_buffer_view_registration) {
+					if (++m_compute_buffer_view_gen == 0u) {
+						std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
+						          std::array<ComputeBufferView, 2> {});
+						m_compute_buffer_view_way = {};
+						m_compute_buffer_view_gen = 1u;
+					}
+					m_compute_buffer_view_registration = buffer_cache.RegistrationEpoch();
+				}
+				auto* const    current_mirror_buf = buffer_cache.MirrorBuffer();
+				const uint64_t insert_global_cpu  = use_ro_cache ? RegionManager::GlobalCpuModificationEpoch() : 0u;
+				const uint64_t insert_cpu_epoch   = use_ro_cache ? buffer_cache.CpuModificationEpoch(lookup_addr, lookup_size) : 0u;
+				if (use_ro_cache && mirror != nullptr && current_mirror_buf != nullptr &&
+				    view.buffer == current_mirror_buf->Handle() && view.buffer != stream_handle &&
 				    insert_cpu_epoch != 0u && !buffer_cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
 					auto&   set = m_compute_buffer_views[compute_set];
 					uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
@@ -1564,6 +1578,9 @@ bool RenderExecutor::ValidateBoundStageResources(
 				                         (!buf.formatted || buffer_cache.NoImageStartsAt(buf.address));
 				if (ro_eligible && buf.cache_gen != 0u && buf.cache_gen == m_compute_buffer_view_gen) {
 					buffer_cache.MaterializeWaitLabels(buf.address, buf.size);
+					if (m_context.HasReplayedWrites()) {
+						m_context.ApplyReplayedWrites(buf.address, buf.size);
+					}
 					if (!mirror->HasSpoiled() && mirror->Starved() == 0) {
 						const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 						bool           cpu_clean      = buf.global_cpu_epoch == cur_global_cpu;
