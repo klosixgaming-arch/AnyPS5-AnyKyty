@@ -377,12 +377,12 @@ private:
 	void EvictSlot(uint32_t index);
 	void Defragment(std::vector<uint32_t>& moved);
 	[[nodiscard]] static uint32_t VerifyEpoch(bool psr, bool gathered, uint64_t frame, uint32_t prepare_id) noexcept;
-	bool RecordBuilds(const CommandRecorder& command);
+	bool RecordBuilds(CommandRecorder& command);
 	bool EnsurePhaseQueries();
 	bool EnsureCompactQueries();
 	void StampPhase(const CommandRecorder& command, uint32_t phase) const;
 	void ReadPhases(const Readback& readback);
-	bool RecordBuildBatch(const CommandRecorder& command, bool urgent_only, bool& gathered);
+	bool RecordBuildBatch(CommandRecorder& command, bool urgent_only, bool& gathered);
 	void ProcessReadback(Readback& readback);
 
 	bool              m_enabled           = false;
