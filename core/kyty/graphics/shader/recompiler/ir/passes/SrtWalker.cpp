@@ -141,7 +141,10 @@ bool IsRuntimeUniformOp(ValueOpcode op) {
 		case ValueOpcode::FPOrdLessThanEqual32:
 		case ValueOpcode::FPOrdGreaterThanEqual32:
 		case ValueOpcode::FPIsNan32:
+		case ValueOpcode::FPAdd32:
+		case ValueOpcode::FPSub32:
 		case ValueOpcode::FPMul32:
+		case ValueOpcode::FPMad32:
 		case ValueOpcode::FPRecipIFlag32:
 		case ValueOpcode::FPTrunc32: return true;
 		default: return false;
@@ -1849,10 +1852,30 @@ void WalkerCompiler::EmitStrict(const Node& node) {
 			c.L(done);
 			break;
 		}
+		case ValueOpcode::FPAdd32:
+			c.movd(c.xmm0, c.eax);
+			c.movd(c.xmm1, c.ecx);
+			c.addss(c.xmm0, c.xmm1);
+			c.movd(c.eax, c.xmm0);
+			break;
+		case ValueOpcode::FPSub32:
+			c.movd(c.xmm0, c.eax);
+			c.movd(c.xmm1, c.ecx);
+			c.subss(c.xmm0, c.xmm1);
+			c.movd(c.eax, c.xmm0);
+			break;
 		case ValueOpcode::FPMul32:
 			c.movd(c.xmm0, c.eax);
 			c.movd(c.xmm1, c.ecx);
 			c.mulss(c.xmm0, c.xmm1);
+			c.movd(c.eax, c.xmm0);
+			break;
+		case ValueOpcode::FPMad32:
+			c.movd(c.xmm0, c.eax);
+			c.movd(c.xmm1, c.ecx);
+			c.mulss(c.xmm0, c.xmm1);
+			c.movd(c.xmm1, c.r9d);
+			c.addss(c.xmm0, c.xmm1);
 			c.movd(c.eax, c.xmm0);
 			break;
 		case ValueOpcode::FPTrunc32:

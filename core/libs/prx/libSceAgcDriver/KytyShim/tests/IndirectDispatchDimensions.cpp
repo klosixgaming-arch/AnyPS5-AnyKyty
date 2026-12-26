@@ -1323,7 +1323,384 @@ void ProbeComputeProvenImageOverwrite(GraphicContext& graphics) {
 		}
 	}
 	Common::DebugCounters::SetEnabled(prev_counters);
-	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap proven-overwrite memory");
+
+	{
+		const auto make_base_program = [](uint32_t user_data_count) {
+			IR::Program program;
+			program.stage                    = ShaderType::Compute;
+			program.wave_size                = 64u;
+			program.user_data_count          = user_data_count;
+			program.srt_plan_complete        = true;
+			program.resource_tracking_complete = true;
+			IR::DescriptorSource ds {};
+			ds.dword_count = 8u;
+			program.descriptor_sources.push_back(ds);
+			IR::ImageResource img {};
+			img.resource_class = IR::ImageResourceClass::Storage;
+			img.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+			img.written        = true;
+			img.source         = 0u;
+			program.info.images.push_back(img);
+			return program;
+		};
+		const auto make_img_handle = [](IR::Block& b, IR::Program& program) {
+			std::array<IR::Value, 8> regs {};
+			for (uint32_t i = 0; i < 8u; ++i) {
+				regs[i] = IR::Value(&b.AppendNewInst(IR::ValueOpcode::GetUserData,
+				                                     {IR::Value(static_cast<IR::ScalarReg>(i))}));
+				program.descriptor_sources[0].dwords[i] = regs[i];
+			}
+			return IR::Value(&b.AppendNewInst(IR::ValueOpcode::GetImageResource,
+			                                  {regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7]}));
+		};
+		const auto add_full_dispatch = [](IR::Block& b) {
+			IR::Value acc;
+			for (uint32_t axis = 0; axis < 3u; ++axis) {
+				auto& ext = b.AppendNewInst(IR::ValueOpcode::GetDispatchThreadExtent, {IR::Value(axis)});
+				auto& gid = b.AppendNewInst(IR::ValueOpcode::GetBuiltin,
+				                            {IR::Value(static_cast<uint32_t>(IR::StageInputKind::GlobalInvocationId)),
+				                             IR::Value(axis)});
+				auto& lt = b.AppendNewInst(IR::ValueOpcode::ULessThan32, {IR::Value(&gid), IR::Value(&ext)});
+				acc      = axis == 0u ? IR::Value(&lt)
+				                      : IR::Value(&b.AppendNewInst(IR::ValueOpcode::LogicalAnd, {acc, IR::Value(&lt)}));
+			}
+			return acc;
+		};
+		const auto append_image_write = [](IR::Program& program, IR::Block& b, IR::Value handle, IR::Value a0,
+		                                   IR::Value a1, IR::Value guard, uint32_t sample_flags) {
+			IR::MemoryInfo mem {};
+			mem.kind                     = IR::ResourceKind::Image;
+			mem.resource                 = 0u;
+			mem.dmask                    = 0xfu;
+			mem.image_dimension          = Recompiler::Decoder::ImageDimension::Dim2D;
+			mem.image_sample_flags       = sample_flags;
+			mem.image_address_components = sample_flags == Recompiler::Decoder::ImageSampleFlagA16 ? 1u : 2u;
+			const uint32_t mem_idx       = static_cast<uint32_t>(program.memory_info.size());
+			program.memory_info.push_back(mem);
+			auto& addr = b.AppendNewInst(
+			    IR::ValueOpcode::MakeImageAddress,
+			    {a0, a1, IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u),
+			     IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u)});
+			auto& val = b.AppendNewInst(IR::ValueOpcode::CompositeConstructU32x4,
+			                            {IR::Value(1u), IR::Value(2u), IR::Value(3u), IR::Value(4u)});
+			b.AppendNewInst(IR::ValueOpcode::ImageWrite, {handle, IR::Value(&addr), IR::Value(&val), guard},
+			                std::bit_cast<uint64_t>(IR::MemoryFlags {.index = mem_idx}));
+		};
+
+		const auto build_a16_swizzle = [&](bool bijective) {
+			auto program = make_base_program(8u);
+			program.block_storage.push_back(std::make_unique<IR::Block>());
+			auto* b            = program.block_storage.back().get();
+			b->terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+			program.blocks.push_back(b);
+			const auto handle = make_img_handle(*b, program);
+			const auto full   = add_full_dispatch(*b);
+			auto&      lid_x  = b->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                     {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                      IR::Value(0u)});
+			auto&      wg_x   = b->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                     {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                      IR::Value(0u)});
+			auto&      wg_y   = b->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                     {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                      IR::Value(1u)});
+			auto&      lx     = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract,
+			                                     {IR::Value(&lid_x), IR::Value(1u), IR::Value(3u)});
+			IR::Value  ly_val;
+			if (bijective) {
+				auto& y_lo  = b->AppendNewInst(IR::ValueOpcode::BitwiseAnd32, {IR::Value(1u), IR::Value(&lid_x)});
+				auto& shr   = b->AppendNewInst(IR::ValueOpcode::ShiftRightLogical32, {IR::Value(&lid_x), IR::Value(3u)});
+				auto& y_hi  = b->AppendNewInst(IR::ValueOpcode::BitwiseAnd32, {IR::Value(6u), IR::Value(&shr)});
+				auto& ly_or = b->AppendNewInst(IR::ValueOpcode::BitwiseOr32, {IR::Value(&y_lo), IR::Value(&y_hi)});
+				ly_val      = IR::Value(&ly_or);
+			} else {
+				ly_val = IR::Value(&lx);
+			}
+			auto& bx_sh = b->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_x), IR::Value(4u)});
+			auto& bx0   = b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&bx_sh), IR::Value(&lx)});
+			auto& bx8   = b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(8u), IR::Value(&bx0)});
+			auto& by_sh = b->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_y), IR::Value(4u)});
+			auto& by0   = b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&by_sh), ly_val});
+			auto& by8   = b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(8u), IR::Value(&by0)});
+			auto& y0_16 = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract, {IR::Value(&by0), IR::Value(0u), IR::Value(16u)});
+			auto& x8_16 = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract, {IR::Value(&bx8), IR::Value(0u), IR::Value(16u)});
+			auto& p00   = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(&bx0), IR::Value(&y0_16), IR::Value(16u), IR::Value(16u)});
+			auto& p10_l = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(0u), IR::Value(&x8_16), IR::Value(0u), IR::Value(16u)});
+			auto& p10   = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(&p10_l), IR::Value(&y0_16), IR::Value(16u), IR::Value(16u)});
+			auto& y8_hi = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(0u), IR::Value(&by8), IR::Value(16u), IR::Value(16u)});
+			auto& f16_0 = b->AppendNewInst(IR::ValueOpcode::InsertF16Lane,
+			                               {IR::Value(&y8_hi), IR::Value::F16(0u), IR::Value(0u)});
+			auto& p11   = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(&f16_0), IR::Value(&x8_16), IR::Value(0u), IR::Value(16u)});
+			auto& y8_ex = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract,
+			                               {IR::Value(&f16_0), IR::Value(16u), IR::Value(16u)});
+			auto& p01_l = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(0u), IR::Value(&bx0), IR::Value(0u), IR::Value(16u)});
+			auto& p01   = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(&p01_l), IR::Value(&y8_ex), IR::Value(16u), IR::Value(16u)});
+			for (const auto packed: {IR::Value(&p00), IR::Value(&p10), IR::Value(&p01), IR::Value(&p11)}) {
+				append_image_write(program, *b, handle, packed, IR::Value(0u), full,
+				                   Recompiler::Decoder::ImageSampleFlagA16);
+			}
+			return IR::ExtractResourcePlan(program);
+		};
+		const auto a16_plan = build_a16_swizzle(true);
+		Require(a16_plan.image_overwrites.size() == 1u &&
+		            a16_plan.image_overwrites[0].tile_size[0] == 16u &&
+		            a16_plan.image_overwrites[0].tile_size[1] == 16u &&
+		            (a16_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::SwizzledLocal1DFlag) != 0u &&
+		            (((a16_plan.image_overwrites[0].bound_flags >> IR::ProvenImageOverwrite::SubTilesXShift) &
+		              IR::ProvenImageOverwrite::SubTilesMask) +
+		             1u) == 2u &&
+		            (((a16_plan.image_overwrites[0].bound_flags >> IR::ProvenImageOverwrite::SubTilesYShift) &
+		              IR::ProvenImageOverwrite::SubTilesMask) +
+		             1u) == 2u,
+		        "A16 1D-swizzled 2x2 sub-tile storage overwrite was not recognized");
+		std::vector<uint8_t> a16_bytes;
+		IR::EncodeFailure    a16_fail;
+		IR::ResourcePlan     a16_rt;
+		Require(IR::SaveResourcePlan(a16_plan, a16_bytes, a16_fail) && IR::LoadResourcePlan(a16_bytes, a16_rt) &&
+		            a16_rt.image_overwrites.size() == 1u &&
+		            a16_rt.image_overwrites[0].bound_flags == a16_plan.image_overwrites[0].bound_flags,
+		        "A16 1D-swizzled ImageOverwritePlan did not survive serialization");
+		const auto bad_swizzle = build_a16_swizzle(false);
+		Require(bad_swizzle.image_overwrites.empty(),
+		        "non-bijective 1D swizzle was wrongly accepted as a full storage overwrite");
+
+		{
+			ImageInfo sw_info {};
+			sw_info.data.address    = img1_addr;
+			sw_info.pixel_format    = vk::Format::eR32G32B32A32Uint;
+			sw_info.guest_format    = Prospero::BufferFormat::k32_32_32_32UInt;
+			sw_info.extent          = vk::Extent3D {Width, Height, 1u};
+			sw_info.pitch           = Width;
+			sw_info.bytes_per_block = 16u;
+			sw_info.tile_mode       = Prospero::TileMode::kLinear;
+			sw_info.UpdateSize();
+			ImageViewInfo sw_view {};
+			sw_view.format = vk::Format::eR32G32B32A32Uint;
+			sw_view.type   = vk::ImageViewType::e2D;
+			sw_view.usage  = vk::ImageUsageFlagBits::eStorage;
+			TextureCache::ImageDesc sw_desc {sw_info, sw_view, TextureCache::BindingType::Storage};
+			RenderContext sw_renderer(graphics);
+			sw_renderer.InitializeGpu(nullptr);
+			Require(sw_renderer.MapMemory(base, 4 * Page), "could not register swizzled-overwrite test memory");
+			const auto sw_id = sw_renderer.GetTextureCache().FindImage(sw_desc, true);
+			Require(static_cast<bool>(sw_id), "could not create swizzled-overwrite test image");
+			const auto& sw_img = sw_renderer.GetTextureCache().GetImage(sw_id);
+			IR::ProvenImageOverwrite sw_ow {};
+			sw_ow.resource    = 0u;
+			sw_ow.tile_size   = {16u, 16u};
+			sw_ow.dmask       = 0xfu;
+			sw_ow.bound_flags = a16_plan.image_overwrites[0].bound_flags;
+			IR::ComputeOverwriteDispatch sw_ok {.groups = {2u, 1u, 1u}, .threads = {64u, 1u, 1u}};
+			IR::ComputeOverwriteDispatch sw_short {.groups = {2u, 1u, 1u}, .threads = {32u, 1u, 1u}};
+			IR::ComputeOverwriteDispatch sw_2d {.groups = {2u, 1u, 1u}, .threads = {8u, 8u, 1u}};
+			IR::ComputeOverwriteDispatch sw_tdims {
+			    .groups = {2u, 1u, 1u}, .threads = {64u, 1u, 1u}, .dispatch_threads = {32u, 16u, 1u},
+			    .use_thread_dimensions = true};
+			Require(RenderExecutor::CanDiscardStorageImage(sw_img, sw_desc, sw_ow, sw_ok),
+			        "CanDiscardStorageImage rejected valid 64x1x1 swizzled 16x16 overwrite");
+			Require(!RenderExecutor::CanDiscardStorageImage(sw_img, sw_desc, sw_ow, sw_short),
+			        "CanDiscardStorageImage accepted under-sized 32x1x1 swizzled thread group");
+			Require(!RenderExecutor::CanDiscardStorageImage(sw_img, sw_desc, sw_ow, sw_2d),
+			        "CanDiscardStorageImage accepted 2D thread group for 1D-swizzled overwrite");
+			Require(!RenderExecutor::CanDiscardStorageImage(sw_img, sw_desc, sw_ow, sw_tdims),
+			        "CanDiscardStorageImage accepted dispatch_thread_dimensions for 1D-swizzled overwrite");
+		}
+		Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap proven-overwrite memory");
+
+		const auto build_complementary_branch = [&](bool complementary) {
+			auto program = make_base_program(12u);
+			for (uint32_t i = 0; i < 6u; ++i) {
+				program.block_storage.push_back(std::make_unique<IR::Block>());
+				program.blocks.push_back(program.block_storage.back().get());
+			}
+			auto* b0 = program.blocks[0];
+			auto* b1 = program.blocks[1];
+			auto* b2 = program.blocks[2];
+			auto* b3 = program.blocks[3];
+			auto* b4 = program.blocks[4];
+			auto* b5 = program.blocks[5];
+			const auto handle = make_img_handle(*b0, program);
+			const auto full   = add_full_dispatch(*b0);
+			auto&      s8     = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(8u))});
+			auto&      s9     = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(9u))});
+			auto&      s10    = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(10u))});
+			auto&      s11    = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(11u))});
+			auto&      lid_x  = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                       IR::Value(0u)});
+			auto&      lid_y  = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                       IR::Value(1u)});
+			auto&      wg_x   = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                       IR::Value(0u)});
+			auto&      wg_y   = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                       IR::Value(1u)});
+			auto&      x      = b0->AppendNewInst(
+			    IR::ValueOpcode::IAdd32,
+			    {IR::Value(&b0->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_x), IR::Value(4u)})),
+			     IR::Value(&lid_x)});
+			auto&      y      = b0->AppendNewInst(
+			    IR::ValueOpcode::IAdd32,
+			    {IR::Value(&b0->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_y), IR::Value(4u)})),
+			     IR::Value(&lid_y)});
+			auto&      fx0    = b0->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&s8)});
+			auto&      fx1    = b0->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&s9)});
+			auto&      mad_x  = b0->AppendNewInst(IR::ValueOpcode::FPMad32, {IR::Value(&fx0), IR::Value(&fx1), IR::Value::F32(1.0f)});
+			auto&      ux     = b0->AppendNewInst(IR::ValueOpcode::ConvertU32F32, {IR::Value(&mad_x)});
+			auto&      max_x  = b0->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(0xffffffffu), IR::Value(&ux)});
+			auto&      fy0    = b0->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&s10)});
+			auto&      fy1    = b0->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&s11)});
+			auto&      mad_y  = b0->AppendNewInst(IR::ValueOpcode::FPMad32, {IR::Value(&fy0), IR::Value(&fy1), IR::Value::F32(1.0f)});
+			auto&      uy     = b0->AppendNewInst(IR::ValueOpcode::ConvertU32F32, {IR::Value(&mad_y)});
+			auto&      max_y  = b0->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(0xffffffffu), IR::Value(&uy)});
+			auto&      gt_x   = b0->AppendNewInst(IR::ValueOpcode::UGreaterThan32, {IR::Value(&x), IR::Value(&max_x)});
+			auto&      gt_y   = b0->AppendNewInst(IR::ValueOpcode::UGreaterThan32, {IR::Value(&y), IR::Value(&max_y)});
+			auto&      oob    = b0->AppendNewInst(IR::ValueOpcode::LogicalOr, {IR::Value(&gt_x), IR::Value(&gt_y)});
+			auto&      act_o  = b0->AppendNewInst(IR::ValueOpcode::LogicalAnd, {full, IR::Value(&oob)});
+			auto&      base_g = b0->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&act_o)});
+			auto&      c_base = b0->AppendNewInst(IR::ValueOpcode::ConditionRef, {IR::Value(&base_g)},
+			                                      static_cast<uint64_t>(Recompiler::CFG::BranchCondition::ExecNonZero));
+			b0->condition              = IR::Value(&c_base);
+			b0->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+			b0->terminator.true_block  = b1;
+			b0->terminator.false_block = b5;
+			auto&      p_cond = b1->AppendNewInst(IR::ValueOpcode::IEqual32, {IR::Value(&lid_x), IR::Value(0u)});
+			auto&      g1     = b1->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&base_g), IR::Value(&p_cond)});
+			auto&      c_g1   = b1->AppendNewInst(IR::ValueOpcode::ConditionRef, {IR::Value(&g1)},
+			                                      static_cast<uint64_t>(Recompiler::CFG::BranchCondition::ExecNonZero));
+			b1->condition              = IR::Value(&c_g1);
+			b1->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+			b1->terminator.true_block  = b2;
+			b1->terminator.false_block = b3;
+			append_image_write(program, *b2, handle, IR::Value(&x), IR::Value(&y), IR::Value(&g1), 0u);
+			b2->terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+			b2->terminator.true_block = b3;
+			auto&      other  = b3->AppendNewInst(IR::ValueOpcode::IEqual32, {IR::Value(&lid_y), IR::Value(1u)});
+			auto&      not_g1 = b3->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&g1)});
+			auto&      g2     = b3->AppendNewInst(IR::ValueOpcode::LogicalAnd,
+			                                      {IR::Value(&base_g), IR::Value(complementary ? &not_g1 : &other)});
+			auto&      c_g2   = b3->AppendNewInst(IR::ValueOpcode::ConditionRef, {IR::Value(&g2)},
+			                                      static_cast<uint64_t>(Recompiler::CFG::BranchCondition::ExecNonZero));
+			b3->condition              = IR::Value(&c_g2);
+			b3->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+			b3->terminator.true_block  = b4;
+			b3->terminator.false_block = b5;
+			append_image_write(program, *b4, handle, IR::Value(&x), IR::Value(&y), IR::Value(&g2), 0u);
+			b4->terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+			b4->terminator.true_block = b5;
+			b5->terminator.kind       = Recompiler::CFG::TerminatorKind::Return;
+			return IR::ExtractResourcePlan(program);
+		};
+		const auto br_plan = build_complementary_branch(true);
+		Require(br_plan.image_overwrites.size() == 1u &&
+		            br_plan.image_overwrites[0].tile_size[0] == 16u &&
+		            br_plan.image_overwrites[0].tile_size[1] == 16u &&
+		            (br_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::BoundedXFlag) != 0u &&
+		            (br_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::InclusiveXFlag) != 0u &&
+		            (br_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::BoundedYFlag) != 0u &&
+		            (br_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::InclusiveYFlag) != 0u,
+		        "complementary if/else storage overwrite with De Morgan FPMad32 bounds was not recognized");
+		std::vector<uint8_t> br_bytes;
+		IR::EncodeFailure    br_fail;
+		IR::ResourcePlan     br_rt;
+		Require(IR::SaveResourcePlan(br_plan, br_bytes, br_fail) && IR::LoadResourcePlan(br_bytes, br_rt),
+		        "complementary branch ImageOverwritePlan did not survive serialization");
+		std::array<uint32_t, 12> br_ud {};
+		br_ud[8]  = std::bit_cast<uint32_t>(159.5f);
+		br_ud[9]  = std::bit_cast<uint32_t>(2.0f);
+		br_ud[10] = std::bit_cast<uint32_t>(89.5f);
+		br_ud[11] = std::bit_cast<uint32_t>(2.0f);
+		IR::SrtRuntime            br_runtime {.user_data = br_ud};
+		IR::ResourceSnapshot      br_snap;
+		IR::ResourceSpecialization br_spec;
+		Require(IR::MaterializeResources(br_rt, br_runtime, br_snap, br_spec) &&
+		            br_snap.image_overwrites.size() == 1u &&
+		            br_snap.image_overwrites[0].image_extent[0] == 320u &&
+		            br_snap.image_overwrites[0].image_extent[1] == 180u,
+		        "FPMad32 SrtWalker evaluation produced wrong inclusive image extents");
+		const auto bad_br = build_complementary_branch(false);
+		Require(bad_br.image_overwrites.empty(),
+		        "non-complementary if/else storage writes were wrongly merged into a full overwrite");
+
+		{
+			auto program = make_base_program(10u);
+			for (uint32_t i = 0; i < 3u; ++i) {
+				program.block_storage.push_back(std::make_unique<IR::Block>());
+				program.blocks.push_back(program.block_storage.back().get());
+			}
+			auto* b0 = program.blocks[0];
+			auto* b1 = program.blocks[1];
+			auto* b2 = program.blocks[2];
+			const auto handle = make_img_handle(*b0, program);
+			auto&      s8     = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(8u))});
+			auto&      s9     = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(9u))});
+			auto&      lid_x  = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                       IR::Value(0u)});
+			auto&      lid_y  = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                       IR::Value(1u)});
+			auto&      wg_x   = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                       IR::Value(0u)});
+			auto&      wg_y   = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                       IR::Value(1u)});
+			auto&      x      = b0->AppendNewInst(
+			    IR::ValueOpcode::IAdd32,
+			    {IR::Value(&b0->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_x), IR::Value(3u)})),
+			     IR::Value(&lid_x)});
+			auto&      y      = b0->AppendNewInst(
+			    IR::ValueOpcode::IAdd32,
+			    {IR::Value(&b0->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_y), IR::Value(3u)})),
+			     IR::Value(&lid_y)});
+			auto&      sg_x   = b0->AppendNewInst(IR::ValueOpcode::SGreaterThan32, {IR::Value(&s8), IR::Value(&x)});
+			auto&      sg_y   = b0->AppendNewInst(IR::ValueOpcode::SGreaterThan32, {IR::Value(&s9), IR::Value(&y)});
+			auto&      sg     = b0->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&sg_x), IR::Value(&sg_y)});
+			auto&      c_sg   = b0->AppendNewInst(IR::ValueOpcode::ConditionRef, {IR::Value(&sg)},
+			                                      static_cast<uint64_t>(Recompiler::CFG::BranchCondition::ExecNonZero));
+			b0->condition              = IR::Value(&c_sg);
+			b0->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+			b0->terminator.true_block  = b1;
+			b0->terminator.false_block = b2;
+			append_image_write(program, *b1, handle, IR::Value(&x), IR::Value(&y), IR::Value(&sg), 0u);
+			b1->terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+			b1->terminator.true_block = b2;
+			b2->terminator.kind       = Recompiler::CFG::TerminatorKind::Return;
+			const auto sg_plan = IR::ExtractResourcePlan(program);
+			Require(sg_plan.image_overwrites.size() == 1u &&
+			            (sg_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::SignedXFlag) != 0u &&
+			            (sg_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::SignedYFlag) != 0u,
+			        "signed SGreaterThan32 tail-guarded storage overwrite was not recognized");
+			const auto eval_signed = [&](uint32_t w, uint32_t h) {
+				std::array<uint32_t, 10> ud {};
+				ud[8] = w;
+				ud[9] = h;
+				IR::SrtRuntime             rt {.user_data = ud};
+				IR::ResourceSnapshot       snap;
+				IR::ResourceSpecialization spec;
+				Require(IR::MaterializeResources(sg_plan, rt, snap, spec),
+				        "signed storage overwrite MaterializeResources failed");
+				return snap.image_overwrites;
+			};
+			const auto pos = eval_signed(32u, 16u);
+			Require(pos.size() == 1u && pos[0].image_extent[0] == 32u && pos[0].image_extent[1] == 16u,
+			        "positive signed storage overwrite extents did not materialize");
+			Require(eval_signed(0u, 16u).empty(),
+			        "zero signed strict storage overwrite bound was not rejected");
+			Require(eval_signed(0xffffffffu, 16u).empty(),
+			        "negative signed storage overwrite bound was not rejected");
+		}
+	}
 }
 
 }
