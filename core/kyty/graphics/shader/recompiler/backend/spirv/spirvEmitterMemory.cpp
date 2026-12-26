@@ -1058,7 +1058,8 @@ uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 		                        [&]() { return LoadWordInBounds(ctx, resource, safe); });
 	}
 	if (!ctx.state.profile.select_guarded_loads && ctx.state.profile.robust_buffer_access &&
-	    mem.kind == IR::ResourceKind::Buffer && !resource.physical && !resource.non_uniform && !mem.coherent) {
+	    resource.speculative_read && mem.kind == IR::ResourceKind::Buffer && !resource.physical &&
+	    !resource.non_uniform && !mem.coherent) {
 		return Select(ctx.state, TypeU32(ctx.state), in_bounds, LoadWordInBounds(ctx, resource, index),
 		              ConstantU32(ctx.state, 0));
 	}
