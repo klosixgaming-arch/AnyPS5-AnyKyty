@@ -1112,7 +1112,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 	                             (own && set.validated_images_epoch == textures.ImagesEpoch() &&
 	                              set.validated_gpu_gen == buffers.GpuWriteGeneration() &&
 	                              set.validated_clear_epoch == textures.ColorClearEpoch() &&
-	                              set.validated_cpu_epoch == RegionManager::CpuDirtyEpoch() &&
+	                              set.validated_cpu_epoch == RegionManager::GlobalCpuModificationEpoch() &&
 	                              set.validated_backing_epoch == Libs::LibKernel::Memory::BackingEpoch());
 	if (set.ValidatedFrame(Role()) == frame && set.ResolutionEpoch(Role()) == resolution && unsettled_fresh) return true;
 	LiveCensus::Scope census(LiveCensus::DrawPhase, 0x7ab1e, 7);
@@ -1292,7 +1292,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 			set.validated_images_epoch  = textures.ImagesEpoch();
 			set.validated_gpu_gen       = buffers.GpuWriteGeneration();
 			set.validated_clear_epoch   = textures.ColorClearEpoch();
-			set.validated_cpu_epoch     = RegionManager::CpuDirtyEpoch();
+			set.validated_cpu_epoch     = RegionManager::GlobalCpuModificationEpoch();
 			set.validated_backing_epoch = Libs::LibKernel::Memory::BackingEpoch();
 		}
 		if (full) {
@@ -1703,7 +1703,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	}
 	using Kind = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto        registration = buffer_cache.RegistrationEpoch();
-	const auto  cur_global_cpu = RegionManager::CpuDirtyEpoch();
+	const auto  cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 	const bool     pass_sync_track = spec == nullptr && Role() == 0;
 	const bool     pass_sync_read  = pass_sync_track && m_context.GetCommandScheduler().Current().IsRendering();
 	const uint64_t pass_epoch      = m_context.PassSyncEpoch();
@@ -2040,6 +2040,24 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			};
 			std::array<uint32_t, 4> tw {};
 			for (uint32_t w = 0; w < heap.table_word_count; ++w) tw[w] = eval_word(heap.table_words[w]);
+			const auto& root = program.info.images[heap.image_index];
+			const bool  skip_degamma =
+			    root.paired_view != ShaderRecompiler::IR::ImageResource::NoIndirectImage
+			        ? root.skip_degamma
+			        : std::ranges::any_of(program.info.sampled_pairs, [&](const auto& sp) {
+				          return sp.image == heap.image_index && sp.sampler < plan.samplers.size() &&
+				                 plan.samplers[sp.sampler].count != 0u &&
+				                 (eval_word(plan.samplers[sp.sampler].words[0]) >> 31u) != 0u;
+			          });
+			ShaderRecompiler::IR::ImageResource        local_profile;
+			const ShaderRecompiler::IR::ImageResource* profile = &pair.heap_profiles[st][h];
+			if (skip_degamma != profile->skip_degamma) {
+				local_profile              = heap.table_array
+				                                 ? ShaderRecompiler::IR::ImageTableHeapProfile(root, skip_degamma)
+				                                 : root;
+				local_profile.skip_degamma = skip_degamma;
+				profile                    = &local_profile;
+			}
 			auto& image_heap = m_context.GetImageHeap();
 			ShaderRecompiler::IR::ImageHeapView view {};
 			bool ok = false;
@@ -2062,9 +2080,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					                         .step  = 32u,
 					                         .first = heap.table_offset,
 					                         .count = entries,
-					                         .root  = &pair.heap_profiles[st][h],
+					                         .root  = profile,
 					                         .table = true},
-					                        view);
+					                        view) &&
+					     (view.kinds.empty() ||
+					      (view.kinds.size() == 1u &&
+					       ShaderRecompiler::IR::ImageTableHeapExemplar(*profile, view.kinds[0])));
 				}
 			} else {
 				uint64_t table_base = 0;
@@ -2116,7 +2137,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						ok = image_heap.NullSlots(view);
 					} else {
 						ok = image_heap.Acquire({table_base, table_size, step, first, count,
-						                         &pair.heap_profiles[st][h], false, pair.heap_fixed_kinds[st][h],
+						                         profile, false, pair.heap_fixed_kinds[st][h],
 						                         heap.byte_keys},
 						                        view);
 					}
@@ -2209,7 +2230,7 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_b
 				      set.validated_images_epoch == textures.ImagesEpoch() &&
 				      set.validated_gpu_gen == m_context.GetBufferCache().GpuWriteGeneration() &&
 				      set.validated_clear_epoch == textures.ColorClearEpoch() &&
-				      set.validated_cpu_epoch == RegionManager::CpuDirtyEpoch() &&
+				      set.validated_cpu_epoch == RegionManager::GlobalCpuModificationEpoch() &&
 				      set.validated_backing_epoch == Libs::LibKernel::Memory::BackingEpoch()));
 				if (!just_materialized) return false;
 			}
@@ -2487,7 +2508,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		}
 		return cpu_epoch(address, size);
 	};
-	const uint64_t cur_global_cpu = RegionManager::CpuDirtyEpoch();
+	const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 	++table.region_clean_seq;
 	const auto region_still_clean = [&](uint64_t address, uint64_t size, uint64_t held_global) -> bool {
 		if (held_global == 0u) return false;

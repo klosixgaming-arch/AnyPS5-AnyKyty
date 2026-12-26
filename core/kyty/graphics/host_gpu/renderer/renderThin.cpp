@@ -819,12 +819,14 @@ bool RenderExecutor::PrepareThinStageResources(
 						buffer_cache.MaterializeWaitLabels(lookup_addr, lookup_size);
 						auto* mirror = buffer_cache.GetGuestMirror();
 						if (mirror != nullptr && !mirror->HasSpoiled() && mirror->Starved() == 0) {
-							const uint64_t cur_global_cpu = RegionManager::CpuDirtyEpoch();
+							const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 							bool           cpu_clean      = entry.global_cpu_epoch == cur_global_cpu;
-							if (!cpu_clean && !buffer_cache.IsRegionCpuDirty(lookup_addr, lookup_size) &&
-							    entry.cpu_epoch == buffer_cache.CpuDirtyEpoch(lookup_addr, lookup_size)) {
-								entry.global_cpu_epoch = cur_global_cpu;
-								cpu_clean              = true;
+							if (!cpu_clean && !buffer_cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
+								const uint64_t mod_epoch = buffer_cache.CpuModificationEpoch(lookup_addr, lookup_size);
+								if (mod_epoch != 0u && entry.cpu_epoch == mod_epoch) {
+									entry.global_cpu_epoch = cur_global_cpu;
+									cpu_clean              = true;
+								}
 							}
 							if (cpu_clean) {
 								const uint64_t gpu_epoch = buffer_cache.GpuWriteGeneration();
@@ -858,9 +860,10 @@ bool RenderExecutor::PrepareThinStageResources(
 				const auto available = std::min<vk::DeviceSize>(max_range, obtained->Size() - aligned_offset);
 				const auto range     = std::min(Common::AlignUp(size + adjustment, vk::DeviceSize {4}), available);
 				view                 = vk::DescriptorBufferInfo {obtained->Handle(), aligned_offset, range};
-				const uint64_t insert_global_cpu = use_ro_cache ? RegionManager::CpuDirtyEpoch() : 0u;
+				const uint64_t insert_global_cpu = use_ro_cache ? RegionManager::GlobalCpuModificationEpoch() : 0u;
+				const uint64_t insert_cpu_epoch  = use_ro_cache ? buffer_cache.CpuModificationEpoch(lookup_addr, lookup_size) : 0u;
 				if (use_ro_cache && view.buffer != nullptr && view.buffer != stream_handle &&
-				    !buffer_cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
+				    insert_cpu_epoch != 0u && !buffer_cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
 					auto&   set = m_compute_buffer_views[compute_set];
 					uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
 					if (set[0].generation == m_compute_buffer_view_gen &&
@@ -882,7 +885,7 @@ bool RenderExecutor::PrepareThinStageResources(
 					    .reach_address    = reach_addr,
 					    .reach_size       = reach_size,
 					    .gpu_epoch        = buffer_cache.GpuWriteGeneration(),
-					    .cpu_epoch        = buffer_cache.CpuDirtyEpoch(lookup_addr, lookup_size),
+					    .cpu_epoch        = insert_cpu_epoch,
 					    .global_cpu_epoch = insert_global_cpu,
 					    .generation       = m_compute_buffer_view_gen,
 					    .flags            = flags,
@@ -1153,6 +1156,12 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 		return false;
 	}
 	auto& texture_cache = m_context.GetTextureCache();
+	for (const auto& [addr, sz]: written_ranges) {
+		if (texture_cache.CoversMeta(addr, sz)) {
+			op->m_learning_resolved_dispatch = true;
+			return false;
+		}
+	}
 	if (bound.uses_image_heap) {
 		for (const auto& img: bound.images) {
 			if (img.image_id) {
