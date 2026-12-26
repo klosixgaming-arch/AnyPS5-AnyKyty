@@ -1828,14 +1828,46 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	const uint64_t pass_epoch      = m_context.PassSyncEpoch();
 	const uint64_t mapping_epoch   = m_context.MappingEpoch();
 	if (table.resolved_mapping_epoch != mapping_epoch) {
-		table.resolved_mapping_epoch = mapping_epoch;
-		if (table.any_clamped) {
-			for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
-				if ((table.resolved[s].registration & TableXpr::ClampedMark) != 0u) {
+		const uint64_t prev_mapping_epoch = table.resolved_mapping_epoch;
+		table.resolved_mapping_epoch      = mapping_epoch;
+		if (prev_mapping_epoch != UINT64_MAX) {
+			std::vector<std::pair<uint64_t, uint64_t>> unmaps;
+			const bool exact = m_context.ForEachUnmapSince(prev_mapping_epoch, [&](uint64_t vaddr, uint64_t size) {
+				unmaps.emplace_back(vaddr, vaddr + size);
+			});
+			if (!exact) {
+				for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
 					table.resolved[s].device = 0u;
 				}
+				table.any_clamped = false;
+			} else if (!unmaps.empty()) {
+				for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
+					auto& entry = table.resolved[s];
+					if (entry.device == 0u) continue;
+					if ((entry.registration & TableXpr::ClampedMark) != 0u) {
+						entry.device = 0u;
+						continue;
+					}
+					if (entry.size != 0u) {
+						const uint64_t begin = entry.Address();
+						const uint64_t end   = begin + entry.size;
+						for (const auto& [u_begin, u_end]: unmaps) {
+							if (begin < u_end && u_begin < end) {
+								entry.device = 0u;
+								break;
+							}
+						}
+					}
+				}
+				table.any_clamped = false;
+			} else if (table.any_clamped) {
+				for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
+					if ((table.resolved[s].registration & TableXpr::ClampedMark) != 0u) {
+						table.resolved[s].device = 0u;
+					}
+				}
+				table.any_clamped = false;
 			}
-			table.any_clamped = false;
 		}
 	}
 	if (pass_sync_track) table.pending_pass_synced.clear();
