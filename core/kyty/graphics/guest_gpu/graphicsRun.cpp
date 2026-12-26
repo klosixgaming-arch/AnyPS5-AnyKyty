@@ -1258,8 +1258,9 @@ GpuOperation CommandProcessor::MakeOperation(GpuOperationKind kind) {
 	operation.processor     = this;
 	operation.submit_id     = m_submit_id;
 	operation.num_instances = m_num_instances;
-	operation.after_wait    = std::exchange(m_wait_since_operation, false);
-	operation.guest_sync    = std::exchange(m_acquire_since_operation, false) || operation.after_wait;
+	operation.after_wait     = std::exchange(m_wait_since_operation, false);
+	operation.after_cpu_wait = std::exchange(m_cpu_wait_since_operation, false);
+	operation.guest_sync     = std::exchange(m_acquire_since_operation, false) || operation.after_wait;
 	operation.clean         = m_draw_observer != nullptr &&
 	                          (kind == GpuOperationKind::DrawIndex || kind == GpuOperationKind::DrawAuto ||
 	                           kind == GpuOperationKind::DrawIndirect) &&
@@ -1481,8 +1482,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
 		if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 		if (GetScheduler().NeedsBegin()) BindState(operation.state);
-		m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.guest_sync);
-		m_renderer.AdvancePassSyncEpoch();
+		m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.after_cpu_wait);
 		auto& executor = m_renderer.GetRenderExecutor();
 		if (operation.after_wait || operation.guest_sync) {
 			executor.InvalidateRenderTargetMemo();
@@ -1509,7 +1509,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 	BindState(operation.state);
 	m_renderer.GetRenderExecutor().SetTableTicket(operation.table_ticket);
-	m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.guest_sync);
+	m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.after_cpu_wait);
 	auto& executor = m_renderer.GetRenderExecutor();
 	executor.UseContextId(operation.state.context_id, operation.state.user_config_id);
 	executor.BeginGuestOperation(static_cast<uint32_t>(m_interrupt_event_id),
@@ -1980,7 +1980,8 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 }
 
 std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t bytes, uint64_t reference,
-                                                    uint64_t mask, uint32_t function, bool wait) {
+                                                    uint64_t mask, uint32_t function, bool wait,
+                                                    bool* same_queue_gpu_wait) {
 	using Result = Pm4Execution::WaitResult;
 	const Pm4Execution::WaitCondition condition {address, reference, mask, bytes, function, wait};
 	auto& probe = g_current_execution->m_wait_probe;
@@ -2036,6 +2037,8 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		if ((passed || !wait) && writer->publication && valid_wait && untracked_clean) {
 			if (writer->queue != m_pipeline->m_current_queue) {
 				m_pipeline->NoteQueueSynchronization(writer->queue);
+			} else if (passed && same_queue_gpu_wait != nullptr) {
+				*same_queue_gpu_wait = true;
 			}
 			const auto sequence = m_pipeline->NextSequence();
 			m_label_write_sequence = sequence;
@@ -2237,8 +2240,14 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	EXIT_NOT_IMPLEMENTED(func > 6);
-	if (CompareMemory(reinterpret_cast<uint64_t>(addr), sizeof(T), ref, mask, func, true).value_or(false)) {
+	bool same_queue_gpu_wait = false;
+	if (CompareMemory(reinterpret_cast<uint64_t>(addr), sizeof(T), ref, mask, func, true,
+	                  &same_queue_gpu_wait)
+	        .value_or(false)) {
 		m_wait_since_operation = true;
+		if (!same_queue_gpu_wait) {
+			m_cpu_wait_since_operation = true;
+		}
 		m_renderer.CollectHotPageWrites();
 	} else {
 		if (g_gpu_state != nullptr) {
@@ -2281,6 +2290,7 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	} else {
 		(*counter)--;
 		m_wait_since_operation = true;
+		m_cpu_wait_since_operation = true;
 		m_renderer.CollectHotPageWrites();
 	}
 }

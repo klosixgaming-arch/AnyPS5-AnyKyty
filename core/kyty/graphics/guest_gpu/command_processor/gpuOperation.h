@@ -108,6 +108,7 @@ struct GpuOperation {
 	RenderExecutor::ResolvedDraw* resolved = nullptr;
 	RenderExecutor::AheadNote     ahead_note = RenderExecutor::AheadNote::NotAttempted;
 	bool after_wait = false;
+	bool after_cpu_wait = false;
 	bool guest_sync = true;
 	bool clean = false;
 	bool stream_in_place = false;

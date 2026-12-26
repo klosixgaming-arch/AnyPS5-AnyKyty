@@ -122,12 +122,13 @@ public:
 	[[nodiscard]] bool PublishDeferredBufferReadback(uint64_t address, const void* data, uint64_t size) noexcept;
 	void WriteQwordsFromCompletion(void* destination, const uint64_t* values, uint32_t count,
 	                               uint64_t stride) noexcept;
-	void NoteOperation(uint64_t submit_id, bool after_wait, bool guest_sync = false) noexcept {
+	void NoteOperation(uint64_t submit_id, bool after_wait, bool after_cpu_wait = false) noexcept {
 		if (submit_id != m_bda_submit || after_wait) {
 			m_bda_submit = submit_id;
 			m_bda_generation.fetch_add(1, std::memory_order_release);
-			++m_pass_sync_epoch;
-		} else if (guest_sync) {
+		}
+		if (submit_id != m_pass_sync_submit || after_cpu_wait) {
+			m_pass_sync_submit = submit_id;
 			++m_pass_sync_epoch;
 		}
 	}
@@ -322,6 +323,7 @@ private:
 	};
 	std::map<uint64_t, TracedProgram> m_traced_programs;
 	uint64_t m_bda_submit            = UINT64_MAX;
+	uint64_t m_pass_sync_submit      = UINT64_MAX;
 	uint64_t m_pass_sync_epoch       = 1;
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
