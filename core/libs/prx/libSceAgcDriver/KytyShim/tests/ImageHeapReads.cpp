@@ -38,6 +38,7 @@ struct ImageHeapReadsTestAccess {
 	static vk::DescriptorSet Set(const ImageHeap& heap) { return heap.m_set; }
 	static const Buffer& Reads(const ImageHeap& heap) { return *heap.m_reads; }
 	static size_t Parking(const ImageHeap& heap) { return heap.m_parking.size(); }
+	static size_t ListCount(const ImageHeap& heap) { return heap.m_lists.size(); }
 
 	static uint32_t Slot(const ImageHeap& heap, const ShaderRecompiler::IR::DescriptorValue& value) {
 		for (const auto& [key, slot]: heap.m_index) {
@@ -1029,6 +1030,99 @@ void CheckReads(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 		}
 	}
 	Access::Relax(graphics);
+	{
+		auto* target_img = Access::Find(textures, images[Target]);
+		Check(target_img != nullptr, "target image exists before unread BufferModified test");
+		if (target_img != nullptr) {
+			const auto updates_before = Access::Updates(heap);
+			target_img->MarkBufferModified();
+			heap.BeginDraw();
+			Check(heap.Acquire(request, view), "table remains live across unread BufferModified rebind");
+			heap.Rebind(executor);
+			Check(Access::Updates(heap) == updates_before,
+			      "unread BufferModified target parks without re-uploading");
+			const auto parked_target = Access::Slot(heap, values[Target]);
+			Check(parked_target != 0u && parked_target != slots[Target] &&
+			          Access::Parked(heap, parked_target) && !Access::ImageOf(heap, parked_target),
+			      "unread BufferModified target moves to a parked slot");
+			Run(heap, scheduler, kernel, kernel.marked, parked_target, parked_target, 1, 1);
+			Wait(scheduler);
+			Access::Collect(heap, t0 + std::chrono::seconds(70));
+			Wait(scheduler);
+			Access::Collect(heap, t0 + std::chrono::seconds(71));
+			heap.BeginDraw();
+			Check(heap.Acquire(request, view), "table stays live after reading parked BufferModified target");
+			heap.Rebind(executor);
+			const auto unparked_target = Access::Slot(heap, values[Target]);
+			Check(unparked_target != 0u && unparked_target != parked_target &&
+			          !Access::Parked(heap, unparked_target) &&
+			          static_cast<bool>(Access::ImageOf(heap, unparked_target)),
+			      "parked BufferModified target unparks cleanly when sampled");
+		}
+	}
+	{
+		const uint64_t alias_addr = address + 0x40000u;
+		ImageInfo      alias_a {};
+		alias_a.data.address    = alias_addr;
+		alias_a.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+		alias_a.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+		alias_a.extent          = vk::Extent3D {64, 16, 1};
+		alias_a.pitch           = 64;
+		alias_a.bytes_per_block = 4;
+		alias_a.UpdateSize();
+		ImageInfo alias_b {};
+		alias_b.data.address    = alias_addr;
+		alias_b.pixel_format    = vk::Format::eR32Uint;
+		alias_b.guest_format    = Prospero::BufferFormat::k32UInt;
+		alias_b.extent          = vk::Extent3D {64, 16, 1};
+		alias_b.pitch           = 64;
+		alias_b.bytes_per_block = 4;
+		alias_b.UpdateSize();
+		Check(alias_a.data.size == alias_b.data.size, "multi-alias clear images match byte size");
+		ImageViewInfo view_a {};
+		view_a.format = alias_a.pixel_format;
+		view_a.type   = vk::ImageViewType::e2D;
+		view_a.usage  = vk::ImageUsageFlagBits::eColorAttachment;
+		ImageViewInfo view_b {};
+		view_b.format = alias_b.pixel_format;
+		view_b.type   = vk::ImageViewType::e2D;
+		view_b.usage  = vk::ImageUsageFlagBits::eColorAttachment;
+		TextureCache::ImageDesc desc_a {alias_a, view_a, TextureCache::BindingType::RenderTarget};
+		TextureCache::ImageDesc desc_b {alias_b, view_b, TextureCache::BindingType::RenderTarget};
+		const auto              id_a = textures.FindImage(desc_a, true);
+		const auto              id_b = textures.FindImage(desc_b, true);
+		Check(static_cast<bool>(id_a) && static_cast<bool>(id_b) && id_a != id_b,
+		      "multi-alias clear test registered two distinct images at the same address and size");
+		const bool cleared = textures.ClearImageFromBuffer(scheduler.Current(), alias_addr, alias_a.data.size, 0u);
+		Check(cleared, "ClearImageFromBuffer succeeds with multiple matching-size aliases");
+		if (cleared) {
+			const auto* img_a = Access::Find(textures, id_a);
+			const auto* img_b = Access::Find(textures, id_b);
+			Check(img_a != nullptr && img_a->IsGpuModified() && img_b != nullptr && img_b->IsGpuModified(),
+			      "ClearImageFromBuffer clears and marks all matching-size aliases");
+		}
+	}
+	{
+		int                                 idle_owner = 0;
+		std::array<IR::DescriptorValue, 1>  list_vals {values[Written]};
+		IR::ImageHeapList                   idle_list {.owner  = &idle_owner,
+		                                               .resource = 0u,
+		                                               .root   = &root,
+		                                               .values = list_vals};
+		IR::ImageHeapView                   idle_view {};
+		heap.BeginDraw();
+		Check(heap.AcquireList(idle_list, idle_view), "idle list acquires successfully");
+		heap.Rebind(executor);
+		Check(Access::ListCount(heap) == 1u, "idle list is tracked after acquisition");
+		heap.BeginDraw();
+		for (int frame = 0; frame < 66; ++frame) {
+			Access::Collect(heap, t0 + std::chrono::seconds(72 + frame));
+		}
+		Wait(scheduler);
+		Access::Collect(heap, t0 + std::chrono::seconds(140));
+		Check(Access::ListCount(heap) == 0u,
+		      "idle list is reclaimed after IdleListFrames without acquisition");
+	}
 	scheduler.Finish();
 	renderer.UnmapMemory(address, bytes);
 	std::printf("%s: parked=%llu read_again=%llu readbacks=%llu\n", g_name,
