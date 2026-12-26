@@ -49,11 +49,19 @@ public:
 			uint32_t gen  = 0;
 			Inst*    inst = nullptr;
 		};
+		struct GvnEntry {
+			uint64_t hash   = 0;
+			Inst*    inst   = nullptr;
+			uint32_t prev   = UINT32_MAX;
+			uint32_t bucket = 0;
+		};
 		std::vector<Location>                    locations;
 		std::vector<uint32_t>                    pending;
 		std::vector<Inst*>                       phis;
 		std::vector<Inst*>                       affected;
 		std::vector<CseSlot>                     cse_slots;
+		std::vector<uint32_t>                    gvn_buckets;
+		std::vector<GvnEntry>                    gvn_entries;
 		std::vector<const Inst*>                 mask_visited;
 		std::array<std::vector<std::pair<const Inst*, Value>>, 2> mask_values;
 		std::vector<std::pair<const Block*, const Block*>> reachable_slots;
@@ -951,6 +959,30 @@ uint32_t KnownZeroU32(Value value, uint32_t depth, uint32_t& budget) {
 			return amount ? (operand(0) >> *amount) | ~(UINT32_MAX >> *amount) : 0u;
 		}
 		case ValueOpcode::ReadFirstLane: return operand(0);
+		case ValueOpcode::ConvertU32U8: return ~0xffu;
+		case ValueOpcode::ConvertU32U16: return ~0xffffu;
+		case ValueOpcode::BitFieldUExtract: {
+			const auto count = Arg(*inst, 2);
+			if (!IsImmediate(count, Type::U32) || count.U32() > 32u) {
+				return 0u;
+			}
+			if (count.U32() == 0u) return UINT32_MAX;
+			if (count.U32() == 32u) {
+				const auto offset = Arg(*inst, 1);
+				return IsImmediate(offset, Type::U32) && offset.U32() == 0u ? operand(0) : 0u;
+			}
+			const uint32_t high_zero = ~((uint32_t {1} << count.U32()) - 1u);
+			const auto     offset    = Arg(*inst, 1);
+			if (IsImmediate(offset, Type::U32) && offset.U32() == 0u) {
+				return high_zero | operand(0);
+			}
+			return high_zero;
+		}
+		case ValueOpcode::UMin32: {
+			const uint32_t lz = std::max(static_cast<uint32_t>(std::countl_one(operand(0))),
+			                             static_cast<uint32_t>(std::countl_one(operand(1))));
+			return lz == 0u ? 0u : (lz >= 32u ? UINT32_MAX : ~((uint32_t {1} << (32u - lz)) - 1u));
+		}
 		case ValueOpcode::SelectU32: return operand(1) & operand(2);
 		case ValueOpcode::Phi: {
 			if (inst->GetType() != Type::U32 || inst->NumArgs() == 0u) {
@@ -1088,8 +1120,31 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 					Replace(inst, value);
 					return;
 				}
+				if (inst.GetOpcode() == ValueOpcode::BitFieldUExtract && offset.U32() == 0u &&
+				    count.U32() > 0u && count.U32() < 32u) {
+					uint32_t       budget = 32u;
+					const uint32_t mask   = (uint32_t {1} << count.U32()) - 1u;
+					if (((~mask) & ~KnownZeroU32(value, 6u, budget)) == 0u) {
+						Replace(inst, value);
+						return;
+					}
+				}
 			}
 			auto* source = value.TryInstruction();
+			if (inst.GetOpcode() == ValueOpcode::BitFieldUExtract && source != nullptr &&
+			    source->GetOpcode() == ValueOpcode::ShiftRightLogical32 &&
+			    IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32)) {
+				const auto shift = Arg(*source, 1);
+				if (IsImmediate(shift, Type::U32)) {
+					const uint32_t s = shift.U32() & 31u;
+					if (offset.U32() <= 32u && count.U32() <= 32u - offset.U32() &&
+					    s <= 32u - offset.U32() - count.U32()) {
+						set_arg(0, Arg(*source, 0));
+						set_arg(1, Value(offset.U32() + s));
+						return;
+					}
+				}
+			}
 			if (source != nullptr && source->GetOpcode() == ValueOpcode::BitFieldInsert &&
 			    IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32) &&
 			    offset.U32() <= 32u && count.U32() <= 32u - offset.U32()) {
@@ -1424,9 +1479,15 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			}
 			return;
 		case ValueOpcode::ShiftRightArithmetic32:
-			FoldBinary(inst, [](uint32_t a, uint32_t b) {
-				return static_cast<uint32_t>(std::bit_cast<int32_t>(a) >> (b & 31u));
-			});
+			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) {
+				    return static_cast<uint32_t>(std::bit_cast<int32_t>(a) >> (b & 31u));
+			    })) {
+				if ((IsImmediate(Arg(inst, 1), Type::U32) && (Arg(inst, 1).U32() & 31u) == 0u) ||
+				    (IsImmediate(Arg(inst, 0), Type::U32) &&
+				     (Arg(inst, 0).U32() == 0u || Arg(inst, 0).U32() == UINT32_MAX))) {
+					Replace(inst, Arg(inst, 0));
+				}
+			}
 			return;
 		case ValueOpcode::ShiftLeftLogical64:
 			if (!FoldBinary(inst, [](uint64_t a, uint32_t b) { return a << (b & 63u); })) {
@@ -1445,9 +1506,34 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			}
 			return;
 		case ValueOpcode::ShiftRightArithmetic64:
-			FoldBinary(inst, [](uint64_t a, uint32_t b) {
-				return static_cast<uint64_t>(std::bit_cast<int64_t>(a) >> (b & 63u));
-			});
+			if (!FoldBinary(inst, [](uint64_t a, uint32_t b) {
+				    return static_cast<uint64_t>(std::bit_cast<int64_t>(a) >> (b & 63u));
+			    })) {
+				if ((IsImmediate(Arg(inst, 1), Type::U32) && (Arg(inst, 1).U32() & 63u) == 0u) ||
+				    (IsImmediate(Arg(inst, 0), Type::U64) &&
+				     (Arg(inst, 0).U64() == 0ull || Arg(inst, 0).U64() == UINT64_MAX))) {
+					Replace(inst, Arg(inst, 0));
+				}
+			}
+			return;
+		case ValueOpcode::ConvertF32U32:
+			if (IsImmediate(Arg(inst, 0), Type::U32)) {
+				Replace(inst, Value::F32(static_cast<float>(Arg(inst, 0).U32())));
+			}
+			return;
+		case ValueOpcode::ConvertF32S32:
+			if (IsImmediate(Arg(inst, 0), Type::U32)) {
+				Replace(inst, Value::F32(static_cast<float>(std::bit_cast<int32_t>(Arg(inst, 0).U32()))));
+			}
+			return;
+		case ValueOpcode::FPFloor32:
+		case ValueOpcode::FPCeil32:
+		case ValueOpcode::FPTrunc32:
+		case ValueOpcode::FPRoundEven32:
+			if (const auto* src = Arg(inst, 0).TryInstruction();
+			    src != nullptr && src->GetOpcode() == inst.GetOpcode()) {
+				Replace(inst, Arg(inst, 0));
+			}
 			return;
 		case ValueOpcode::BitwiseAnd32:
 			if (FoldBinary(inst, [](uint32_t a, uint32_t b) { return a & b; }) ||
@@ -1470,6 +1556,13 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				if (mask.U32() == 0u) {
 					Replace(inst, Value(0u));
 					return;
+				}
+				{
+					uint32_t budget = 32u;
+					if (((~mask.U32()) & ~KnownZeroU32(Arg(inst, arm ^ 1u), 6u, budget)) == 0u) {
+						Replace(inst, Arg(inst, arm ^ 1u));
+						return;
+					}
 				}
 				const auto* shifted = Arg(inst, arm ^ 1u).TryInstruction();
 				if (shifted == nullptr || shifted->GetOpcode() != ValueOpcode::ShiftLeftLogical32) continue;
@@ -1566,14 +1659,35 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			return;
 		}
 		case ValueOpcode::SMin32:
+			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) {
+				    return std::bit_cast<int32_t>(a) < std::bit_cast<int32_t>(b) ? a : b;
+			    })) {
+				if (Arg(inst, 0) == Arg(inst, 1)) {
+					Replace(inst, Arg(inst, 0));
+				} else {
+					ReassociateBitwiseConst<uint32_t, ValueOpcode::SMin32>(
+					    inst,
+					    [](uint32_t a, uint32_t b) {
+						    return std::bit_cast<int32_t>(a) < std::bit_cast<int32_t>(b) ? a : b;
+					    },
+					    set_arg);
+				}
+			}
+			return;
 		case ValueOpcode::SMax32:
-			if (!FoldBinary(inst, [opcode = inst.GetOpcode()](uint32_t a, uint32_t b) {
-				    const auto lhs = std::bit_cast<int32_t>(a);
-				    const auto rhs = std::bit_cast<int32_t>(b);
-				    const bool take_a = opcode == ValueOpcode::SMin32 ? lhs < rhs : lhs > rhs;
-				    return take_a ? a : b;
-			    }) && Arg(inst, 0) == Arg(inst, 1)) {
-				Replace(inst, Arg(inst, 0));
+			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) {
+				    return std::bit_cast<int32_t>(a) > std::bit_cast<int32_t>(b) ? a : b;
+			    })) {
+				if (Arg(inst, 0) == Arg(inst, 1)) {
+					Replace(inst, Arg(inst, 0));
+				} else {
+					ReassociateBitwiseConst<uint32_t, ValueOpcode::SMax32>(
+					    inst,
+					    [](uint32_t a, uint32_t b) {
+						    return std::bit_cast<int32_t>(a) > std::bit_cast<int32_t>(b) ? a : b;
+					    },
+					    set_arg);
+				}
 			}
 			return;
 		case ValueOpcode::UMin32:
@@ -1584,6 +1698,9 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				} else if ((IsImmediate(Arg(inst, 0), Type::U32) && Arg(inst, 0).U32() == 0u) ||
 				           (IsImmediate(Arg(inst, 1), Type::U32) && Arg(inst, 1).U32() == 0u)) {
 					Replace(inst, Value(0u));
+				} else {
+					ReassociateBitwiseConst<uint32_t, ValueOpcode::UMin32>(
+					    inst, [](uint32_t a, uint32_t b) { return std::min(a, b); }, set_arg);
 				}
 			}
 			return;
@@ -1595,6 +1712,9 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				} else if ((IsImmediate(Arg(inst, 0), Type::U32) && Arg(inst, 0).U32() == ~0u) ||
 				           (IsImmediate(Arg(inst, 1), Type::U32) && Arg(inst, 1).U32() == ~0u)) {
 					Replace(inst, Value(~0u));
+				} else {
+					ReassociateBitwiseConst<uint32_t, ValueOpcode::UMax32>(
+					    inst, [](uint32_t a, uint32_t b) { return std::max(a, b); }, set_arg);
 				}
 			}
 			return;
@@ -1623,27 +1743,55 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			}
 			return;
 		case ValueOpcode::ULessThan32:
-			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a < b; }) &&
-			    Arg(inst, 0) == Arg(inst, 1)) {
-				Replace(inst, Value(false));
+			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a < b; })) {
+				const auto lhs = Arg(inst, 0);
+				const auto rhs = Arg(inst, 1);
+				if (lhs == rhs || (IsImmediate(rhs, Type::U32) && rhs.U32() == 0u) ||
+				    (IsImmediate(lhs, Type::U32) && lhs.U32() == UINT32_MAX)) {
+					Replace(inst, Value(false));
+				} else if (IsImmediate(lhs, Type::U32) && lhs.U32() == 0u) {
+					Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::INotEqual32,
+					                                       {rhs, Value(0u)})));
+				}
 			}
 			return;
 		case ValueOpcode::ULessThanEqual32:
-			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a <= b; }) &&
-			    Arg(inst, 0) == Arg(inst, 1)) {
-				Replace(inst, Value(true));
+			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a <= b; })) {
+				const auto lhs = Arg(inst, 0);
+				const auto rhs = Arg(inst, 1);
+				if (lhs == rhs || (IsImmediate(rhs, Type::U32) && rhs.U32() == UINT32_MAX) ||
+				    (IsImmediate(lhs, Type::U32) && lhs.U32() == 0u)) {
+					Replace(inst, Value(true));
+				} else if (IsImmediate(rhs, Type::U32) && rhs.U32() == 0u) {
+					Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::IEqual32,
+					                                       {lhs, Value(0u)})));
+				}
 			}
 			return;
 		case ValueOpcode::UGreaterThan32:
-			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a > b; }) &&
-			    Arg(inst, 0) == Arg(inst, 1)) {
-				Replace(inst, Value(false));
+			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a > b; })) {
+				const auto lhs = Arg(inst, 0);
+				const auto rhs = Arg(inst, 1);
+				if (lhs == rhs || (IsImmediate(rhs, Type::U32) && rhs.U32() == UINT32_MAX) ||
+				    (IsImmediate(lhs, Type::U32) && lhs.U32() == 0u)) {
+					Replace(inst, Value(false));
+				} else if (IsImmediate(rhs, Type::U32) && rhs.U32() == 0u) {
+					Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::INotEqual32,
+					                                       {lhs, Value(0u)})));
+				}
 			}
 			return;
 		case ValueOpcode::UGreaterThanEqual32:
-			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a >= b; }) &&
-			    Arg(inst, 0) == Arg(inst, 1)) {
-				Replace(inst, Value(true));
+			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a >= b; })) {
+				const auto lhs = Arg(inst, 0);
+				const auto rhs = Arg(inst, 1);
+				if (lhs == rhs || (IsImmediate(rhs, Type::U32) && rhs.U32() == 0u) ||
+				    (IsImmediate(lhs, Type::U32) && lhs.U32() == UINT32_MAX)) {
+					Replace(inst, Value(true));
+				} else if (IsImmediate(lhs, Type::U32) && lhs.U32() == 0u) {
+					Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::IEqual32,
+					                                       {rhs, Value(0u)})));
+				}
 			}
 			return;
 		case ValueOpcode::SLessThan32:
@@ -1924,12 +2072,26 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 							inverted = ValueOpcode::SLessThan64;
 							swap     = true;
 							break;
+						case ValueOpcode::FPOrdEqual32: inverted = ValueOpcode::FPUnordNotEqual32; break;
+						case ValueOpcode::FPUnordNotEqual32: inverted = ValueOpcode::FPOrdEqual32; break;
+						case ValueOpcode::FPOrdNotEqual32: inverted = ValueOpcode::FPUnordEqual32; break;
+						case ValueOpcode::FPUnordEqual32: inverted = ValueOpcode::FPOrdNotEqual32; break;
+						case ValueOpcode::FPOrdLessThan32: inverted = ValueOpcode::FPUnordGreaterThanEqual32; break;
+						case ValueOpcode::FPUnordGreaterThanEqual32: inverted = ValueOpcode::FPOrdLessThan32; break;
+						case ValueOpcode::FPOrdLessThanEqual32: inverted = ValueOpcode::FPUnordGreaterThan32; break;
+						case ValueOpcode::FPUnordGreaterThan32: inverted = ValueOpcode::FPOrdLessThanEqual32; break;
+						case ValueOpcode::FPOrdGreaterThan32: inverted = ValueOpcode::FPUnordLessThanEqual32; break;
+						case ValueOpcode::FPUnordLessThanEqual32: inverted = ValueOpcode::FPOrdGreaterThan32; break;
+						case ValueOpcode::FPOrdGreaterThanEqual32: inverted = ValueOpcode::FPUnordLessThan32; break;
+						case ValueOpcode::FPUnordLessThan32: inverted = ValueOpcode::FPOrdGreaterThanEqual32; break;
 						default: break;
 					}
 					if (inverted != ValueOpcode::Void) {
 						const auto a = Arg(*producer, swap ? 1u : 0u);
 						const auto b = Arg(*producer, swap ? 0u : 1u);
-						Replace(inst, Value(&*worklist.Prepend(block, instruction, inverted, {a, b})));
+						const auto replacement = worklist.Prepend(block, instruction, inverted, {a, b});
+						replacement->SetFlags(producer->Flags<uint64_t>());
+						Replace(inst, Value(&*replacement));
 					}
 				}
 			}
@@ -2107,7 +2269,11 @@ bool IsCommutativeCse(ValueOpcode op) {
 		case ValueOpcode::IEqual32:
 		case ValueOpcode::IEqual64:
 		case ValueOpcode::INotEqual32:
-		case ValueOpcode::INotEqual64: return true;
+		case ValueOpcode::INotEqual64:
+		case ValueOpcode::FPOrdEqual32:
+		case ValueOpcode::FPOrdNotEqual32:
+		case ValueOpcode::FPUnordEqual32:
+		case ValueOpcode::FPUnordNotEqual32: return true;
 		default: return false;
 	}
 }
@@ -2115,6 +2281,12 @@ bool IsCommutativeCse(ValueOpcode op) {
 bool IsLocalCseEligible(ValueOpcode op) {
 	if (IsCommutativeCse(op)) return true;
 	switch (op) {
+		case ValueOpcode::GetUserData:
+		case ValueOpcode::GetBuiltin:
+		case ValueOpcode::GetDrawWord:
+		case ValueOpcode::GetDispatchThreadExtent:
+		case ValueOpcode::GetShaderBase:
+		case ValueOpcode::LaneId:
 		case ValueOpcode::BitCastF32U32:
 		case ValueOpcode::BitCastU32F32:
 		case ValueOpcode::BitCastU16F16:
@@ -2125,6 +2297,23 @@ bool IsLocalCseEligible(ValueOpcode op) {
 		case ValueOpcode::ConvertU32U16:
 		case ValueOpcode::ConvertU8U32:
 		case ValueOpcode::ConvertU32U8:
+		case ValueOpcode::ConvertF32S32:
+		case ValueOpcode::ConvertF32U32:
+		case ValueOpcode::ConvertS32F32:
+		case ValueOpcode::ConvertU32F32:
+		case ValueOpcode::ConvertF16F32:
+		case ValueOpcode::ConvertF32F16:
+		case ValueOpcode::ConvertF32F16Lane:
+		case ValueOpcode::ConvertF32F64:
+		case ValueOpcode::ConvertF64F32:
+		case ValueOpcode::ConvertF64S32:
+		case ValueOpcode::ConvertF64U32:
+		case ValueOpcode::PackHalf2x16:
+		case ValueOpcode::PackSnorm2x16:
+		case ValueOpcode::PackUnorm2x16:
+		case ValueOpcode::PackFloat2x16Rtz:
+		case ValueOpcode::ExtractF16Lane:
+		case ValueOpcode::InsertF16Lane:
 		case ValueOpcode::LogicalNot:
 		case ValueOpcode::BitwiseNot32:
 		case ValueOpcode::IAbs32:
@@ -2132,6 +2321,12 @@ bool IsLocalCseEligible(ValueOpcode op) {
 		case ValueOpcode::BitCount32:
 		case ValueOpcode::FindUMsb32:
 		case ValueOpcode::FindILsb32:
+		case ValueOpcode::SMinTri32:
+		case ValueOpcode::SMaxTri32:
+		case ValueOpcode::UMinTri32:
+		case ValueOpcode::UMaxTri32:
+		case ValueOpcode::SMedTri32:
+		case ValueOpcode::UMedTri32:
 		case ValueOpcode::ISub32:
 		case ValueOpcode::ISub64:
 		case ValueOpcode::ShiftLeftLogical32:
@@ -2175,6 +2370,17 @@ bool IsLocalCseEligible(ValueOpcode op) {
 		case ValueOpcode::FPSaturate32:
 		case ValueOpcode::FPAbs16:
 		case ValueOpcode::FPNeg16:
+		case ValueOpcode::FPAdd16:
+		case ValueOpcode::FPSub16:
+		case ValueOpcode::FPMul16:
+		case ValueOpcode::FPFma16:
+		case ValueOpcode::FPMin16:
+		case ValueOpcode::FPMax16:
+		case ValueOpcode::PackedFPAdd16x2:
+		case ValueOpcode::PackedFPMul16x2:
+		case ValueOpcode::PackedFPFma16x2:
+		case ValueOpcode::PackedFPMin16x2:
+		case ValueOpcode::PackedFPMax16x2:
 		case ValueOpcode::FPAdd32:
 		case ValueOpcode::FPSub32:
 		case ValueOpcode::FPMul32:
@@ -2185,6 +2391,24 @@ bool IsLocalCseEligible(ValueOpcode op) {
 		case ValueOpcode::FPMinTri32:
 		case ValueOpcode::FPMaxTri32:
 		case ValueOpcode::FPMedTri32:
+		case ValueOpcode::FPRecip32:
+		case ValueOpcode::FPRecipIFlag32:
+		case ValueOpcode::FPRecipSqrt32:
+		case ValueOpcode::FPSqrt:
+		case ValueOpcode::FPExp2:
+		case ValueOpcode::FPLog2:
+		case ValueOpcode::FPFloor32:
+		case ValueOpcode::FPCeil32:
+		case ValueOpcode::FPTrunc32:
+		case ValueOpcode::FPRoundEven32:
+		case ValueOpcode::FPFract32:
+		case ValueOpcode::FPSin:
+		case ValueOpcode::FPCos:
+		case ValueOpcode::FPLdexp:
+		case ValueOpcode::FPIsNan32:
+		case ValueOpcode::FPIsNan64:
+		case ValueOpcode::FPCmpClass32:
+		case ValueOpcode::FPCmpClass16:
 		case ValueOpcode::FPOrdEqual32:
 		case ValueOpcode::FPOrdNotEqual32:
 		case ValueOpcode::FPOrdLessThan32:
@@ -2290,47 +2514,51 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 		normalized = FoldReachablePhis(blocks, worklist);
 		drain();
 	} while (normalized);
-	size_t max_block_insts = 0;
-	for (auto* block: blocks) {
-		max_block_insts = std::max(max_block_insts, block->Instructions().size());
-	}
-	auto&  cse_slots = scratch.ptr->cse_slots;
-	size_t table_cap = 64u;
-	while (table_cap < max_block_insts * 2u + 16u) table_cap <<= 1u;
-	if (cse_slots.size() < table_cap) {
-		cse_slots.assign(table_cap, {});
-		scratch.ptr->cse_generation = 0u;
-	}
-	const size_t mask           = cse_slots.size() - 1u;
-	uint32_t&    cse_generation = scratch.ptr->cse_generation;
-	if (cse_generation > UINT32_MAX - static_cast<uint32_t>(blocks.size()) - 1u) {
-		std::fill(cse_slots.begin(), cse_slots.end(), FoldWorklist::Scratch::CseSlot {});
-		cse_generation = 0u;
-	}
 	bool cse_replaced = false;
-	for (auto* block: blocks) {
-		++cse_generation;
-		for (auto& inst: *block) {
-			const auto op = inst.GetOpcode();
-			if (!inst.HasUses() || !IsLocalCseEligible(op)) continue;
-			const size_t arity = inst.NumArgs();
-			if (arity == 0u || arity > 4u) continue;
-			std::array<Value, 4> args {};
-			for (size_t i = 0; i < arity; ++i) args[i] = Arg(inst, i);
-			const bool commutative = IsCommutativeCse(op) && arity == 2u;
-			uint64_t   h = (static_cast<uint64_t>(op) * 0x9e3779b97f4a7c15ull) ^
-			               (inst.Flags<uint64_t>() * 0xbf58476d1ce4e5b9ull);
-			if (commutative) {
-				uint64_t h0 = HashCseValue(args[0]);
-				uint64_t h1 = HashCseValue(args[1]);
-				if (h1 < h0) std::swap(h0, h1);
-				h ^= h0 + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
-				h ^= h1 + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
-			} else {
-				for (size_t i = 0; i < arity; ++i) {
-					h ^= HashCseValue(args[i]) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
-				}
+	const auto compute_cse_key = [](Inst& inst, std::array<Value, 4>& args, size_t& arity,
+	                              bool& commutative, uint64_t& h) -> bool {
+		const auto op = inst.GetOpcode();
+		if (!inst.HasUses() || !IsLocalCseEligible(op)) return false;
+		arity = inst.NumArgs();
+		if (arity > 4u) return false;
+		for (size_t i = 0; i < arity; ++i) args[i] = Arg(inst, i);
+		commutative = IsCommutativeCse(op) && arity == 2u;
+		h = (static_cast<uint64_t>(op) * 0x9e3779b97f4a7c15ull) ^
+		    (inst.Flags<uint64_t>() * 0xbf58476d1ce4e5b9ull);
+		if (commutative) {
+			uint64_t h0 = HashCseValue(args[0]);
+			uint64_t h1 = HashCseValue(args[1]);
+			if (h1 < h0) std::swap(h0, h1);
+			h ^= h0 + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+			h ^= h1 + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+		} else {
+			for (size_t i = 0; i < arity; ++i) {
+				h ^= HashCseValue(args[i]) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
 			}
+		}
+		return true;
+	};
+	if (blocks.size() == 1u) {
+		auto&  cse_slots = scratch.ptr->cse_slots;
+		size_t table_cap = 64u;
+		while (table_cap < blocks[0]->Instructions().size() * 2u + 16u) table_cap <<= 1u;
+		if (cse_slots.size() < table_cap) {
+			cse_slots.assign(table_cap, {});
+			scratch.ptr->cse_generation = 0u;
+		}
+		const size_t mask           = cse_slots.size() - 1u;
+		uint32_t&    cse_generation = scratch.ptr->cse_generation;
+		if (cse_generation == UINT32_MAX) {
+			std::fill(cse_slots.begin(), cse_slots.end(), FoldWorklist::Scratch::CseSlot {});
+			cse_generation = 0u;
+		}
+		++cse_generation;
+		for (auto& inst: *blocks[0]) {
+			std::array<Value, 4> args {};
+			size_t               arity       = 0;
+			bool                 commutative = false;
+			uint64_t             h           = 0;
+			if (!compute_cse_key(inst, args, arity, commutative, h)) continue;
 			size_t pos   = static_cast<size_t>(h ^ (h >> 32u)) & mask;
 			Inst*  found = nullptr;
 			while (cse_slots[pos].gen == cse_generation) {
@@ -2346,6 +2574,146 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 				cse_replaced = true;
 			} else {
 				cse_slots[pos] = {h, cse_generation, &inst};
+			}
+		}
+	} else if (blocks.size() > 1u) {
+		const uint32_t n = static_cast<uint32_t>(blocks.size());
+		size_t map_cap = 16u;
+		while (map_cap < static_cast<size_t>(n) * 2u) map_cap <<= 1u;
+		const size_t map_mask = map_cap - 1u;
+		std::vector<std::pair<const Block*, uint32_t>> block_map(map_cap, {nullptr, UINT32_MAX});
+		const auto hash_block = [](const Block* ptr) {
+			const uintptr_t x = reinterpret_cast<uintptr_t>(ptr);
+			return static_cast<size_t>((x >> 4u) ^ (x >> 17u));
+		};
+		for (uint32_t i = 0; i < n; ++i) {
+			size_t pos = hash_block(blocks[i]) & map_mask;
+			while (block_map[pos].first != nullptr) pos = (pos + 1u) & map_mask;
+			block_map[pos] = {blocks[i], i};
+		}
+		const auto find_block = [&](const Block* ptr) -> uint32_t {
+			if (ptr == nullptr) return UINT32_MAX;
+			size_t pos = hash_block(ptr) & map_mask;
+			while (block_map[pos].first != nullptr) {
+				if (block_map[pos].first == ptr) return block_map[pos].second;
+				pos = (pos + 1u) & map_mask;
+			}
+			return UINT32_MAX;
+		};
+		std::vector<std::vector<uint32_t>> succ(n);
+		std::vector<std::vector<uint32_t>> pred(n);
+		for (uint32_t i = 0; i < n; ++i) {
+			for (const auto* target_ptr: blocks[i]->ImmSuccessors()) {
+				const uint32_t target = find_block(target_ptr);
+				if (target == UINT32_MAX) continue;
+				succ[i].push_back(target);
+				pred[target].push_back(i);
+			}
+		}
+		std::vector<uint32_t>                    post;
+		post.reserve(n);
+		std::vector<uint8_t>                     seen(n, 0u);
+		std::vector<std::pair<uint32_t, size_t>> dfs;
+		dfs.reserve(n);
+		dfs.emplace_back(0u, 0u);
+		seen[0] = 1u;
+		while (!dfs.empty()) {
+			auto& [node, next] = dfs.back();
+			if (next < succ[node].size()) {
+				const uint32_t child = succ[node][next++];
+				if (seen[child] == 0u) {
+					seen[child] = 1u;
+					dfs.emplace_back(child, 0u);
+				}
+			} else {
+				post.push_back(node);
+				dfs.pop_back();
+			}
+		}
+		std::vector<uint32_t> rpo(post.rbegin(), post.rend());
+		std::vector<uint32_t> number(n, UINT32_MAX);
+		std::vector<uint32_t> idom(n, UINT32_MAX);
+		for (uint32_t i = 0; i < rpo.size(); ++i) number[rpo[i]] = i;
+		idom[0] = 0u;
+		const auto intersect = [&](uint32_t a, uint32_t b) {
+			while (a != b) {
+				while (number[a] > number[b]) a = idom[a];
+				while (number[b] > number[a]) b = idom[b];
+			}
+			return a;
+		};
+		for (bool changed = true; changed;) {
+			changed = false;
+			for (size_t i = 1; i < rpo.size(); ++i) {
+				const uint32_t b    = rpo[i];
+				uint32_t       best = UINT32_MAX;
+				for (const uint32_t p: pred[b]) {
+					if (idom[p] == UINT32_MAX) continue;
+					best = best == UINT32_MAX ? p : intersect(p, best);
+				}
+				if (best != UINT32_MAX && idom[b] != best) {
+					idom[b] = best;
+					changed = true;
+				}
+			}
+		}
+		std::vector<std::vector<uint32_t>> children(n);
+		for (size_t i = 1; i < rpo.size(); ++i) {
+			const uint32_t b = rpo[i];
+			if (idom[b] != UINT32_MAX) children[idom[b]].push_back(b);
+		}
+		auto&  buckets = scratch.ptr->gvn_buckets;
+		auto&  entries = scratch.ptr->gvn_entries;
+		size_t cap     = 64u;
+		while (cap < inst_count * 2u + 16u) cap <<= 1u;
+		buckets.assign(cap, UINT32_MAX);
+		entries.clear();
+		entries.reserve(std::max(entries.capacity(), inst_count));
+		const uint32_t bmask = static_cast<uint32_t>(cap - 1u);
+		std::vector<uint32_t>                  marks(n, 0u);
+		std::vector<std::pair<uint32_t, bool>> work;
+		work.reserve(static_cast<size_t>(n) * 2u);
+		work.emplace_back(0u, true);
+		while (!work.empty()) {
+			const auto [b, enter] = work.back();
+			work.pop_back();
+			if (!enter) {
+				const uint32_t target_size = marks[b];
+				while (entries.size() > target_size) {
+					const auto& e      = entries.back();
+					buckets[e.bucket]  = e.prev;
+					entries.pop_back();
+				}
+				continue;
+			}
+			marks[b] = static_cast<uint32_t>(entries.size());
+			for (auto& inst: *blocks[b]) {
+				std::array<Value, 4> args {};
+				size_t               arity       = 0;
+				bool                 commutative = false;
+				uint64_t             h           = 0;
+				if (!compute_cse_key(inst, args, arity, commutative, h)) continue;
+				const uint32_t bkt   = static_cast<uint32_t>(h ^ (h >> 32u)) & bmask;
+				Inst*          found = nullptr;
+				for (uint32_t e = buckets[bkt]; e != UINT32_MAX; e = entries[e].prev) {
+					if (entries[e].hash == h &&
+					    SameCseInstruction(*entries[e].inst, inst, {args.data(), arity}, commutative)) {
+						found = entries[e].inst;
+						break;
+					}
+				}
+				if (found != nullptr) {
+					Replace(inst, Value(found));
+					cse_replaced = true;
+				} else {
+					const uint32_t idx = static_cast<uint32_t>(entries.size());
+					entries.push_back({h, &inst, buckets[bkt], bkt});
+					buckets[bkt] = idx;
+				}
+			}
+			work.emplace_back(b, false);
+			for (auto c = children[b].rbegin(); c != children[b].rend(); ++c) {
+				work.emplace_back(*c, true);
 			}
 		}
 	}

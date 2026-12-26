@@ -498,6 +498,153 @@ void TestBitfieldMulDivAndFpFolds() {
 	      "FPAbs32(-3.25f) did not fold to 3.25f");
 }
 
+void TestDomGvnAndExtendedFolds() {
+	IR::Program gvn;
+	gvn.stage     = ShaderType::Compute;
+	gvn.wave_size = 64u;
+	for (uint32_t i = 0; i < 4u; ++i) {
+		gvn.block_storage.push_back(std::make_unique<IR::Block>());
+		gvn.block_storage.back()->id = i;
+		gvn.blocks.push_back(gvn.block_storage.back().get());
+	}
+	auto* entry  = gvn.blocks[0];
+	auto* then_b = gvn.blocks[1];
+	auto* else_b = gvn.blocks[2];
+	auto* merge  = gvn.blocks[3];
+	entry->AddBranch(then_b);
+	entry->AddBranch(else_b);
+	then_b->AddBranch(merge);
+	else_b->AddBranch(merge);
+	entry->terminator.kind        = CFG::TerminatorKind::ConditionalBranch;
+	entry->terminator.true_block  = then_b;
+	entry->terminator.false_block = else_b;
+	entry->terminator.merge_block = merge;
+	then_b->terminator.kind       = CFG::TerminatorKind::Branch;
+	then_b->terminator.true_block = merge;
+	else_b->terminator.kind       = CFG::TerminatorKind::Branch;
+	else_b->terminator.true_block = merge;
+	merge->terminator.kind        = CFG::TerminatorKind::Return;
+
+	auto& u0     = entry->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(IR::ScalarReg {0})});
+	auto& cond   = entry->AppendNewInst(IR::ValueOpcode::INotEqual32, {IR::Value(&u0), IR::Value(0u)});
+	entry->condition = IR::Value(&cond);
+	auto& a      = entry->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&u0), IR::Value(7u)});
+	entry->AppendNewInst(IR::ValueOpcode::ReferenceU32, {IR::Value(&a)});
+	auto& f0     = entry->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&u0)});
+	auto& r      = entry->AppendNewInst(IR::ValueOpcode::FPRecip32, {IR::Value(&f0)});
+	auto& r_bits = entry->AppendNewInst(IR::ValueOpcode::BitCastU32F32, {IR::Value(&r)});
+	auto& a_then = then_b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&u0), IR::Value(7u)});
+	auto& f_then = then_b->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&u0)});
+	auto& r_then = then_b->AppendNewInst(IR::ValueOpcode::FPRecip32, {IR::Value(&f_then)});
+	auto& only_then = then_b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&u0), IR::Value(99u)});
+	auto& a_else = else_b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&u0), IR::Value(7u)});
+	auto& only_else = else_b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&u0), IR::Value(99u)});
+	auto& phi_sib = merge->AppendNewInst(IR::ValueOpcode::Phi, {}, static_cast<uint64_t>(IR::Type::U32));
+	phi_sib.AddPhiOperand(then_b, IR::Value(&only_then));
+	phi_sib.AddPhiOperand(else_b, IR::Value(&only_else));
+	auto& phi_a = merge->AppendNewInst(IR::ValueOpcode::Phi, {}, static_cast<uint64_t>(IR::Type::U32));
+	phi_a.AddPhiOperand(then_b, IR::Value(&a_then));
+	phi_a.AddPhiOperand(else_b, IR::Value(&a_else));
+	auto& a_merge = merge->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&u0), IR::Value(7u)});
+	auto& rt_bits = then_b->AppendNewInst(IR::ValueOpcode::BitCastU32F32, {IR::Value(&r_then)});
+	auto& phi_r   = merge->AppendNewInst(IR::ValueOpcode::Phi, {}, static_cast<uint64_t>(IR::Type::U32));
+	phi_r.AddPhiOperand(then_b, IR::Value(&rt_bits));
+	phi_r.AddPhiOperand(else_b, IR::Value(&r_bits));
+	auto& g_out = merge->AppendNewInst(
+	    IR::ValueOpcode::CompositeConstructU32x4,
+	    {IR::Value(&phi_a), IR::Value(&a_merge), IR::Value(&phi_sib), IR::Value(&phi_r)});
+	merge->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&g_out), IR::Value(true)});
+
+	IR::ConstantPropagationPass(gvn.blocks, 64u);
+	Check(g_out.Arg(0).Resolve() == IR::Value(&a), "Dom-GVN did not fold diamond a_then/a_else to entry a");
+	Check(g_out.Arg(1).Resolve() == IR::Value(&a), "Dom-GVN did not fold merge a_merge to entry a");
+	Check(g_out.Arg(3).Resolve() == IR::Value(&r_bits), "Dom-GVN did not fold then FPRecip32 to entry r");
+	Check(phi_sib.Arg(0).Resolve() == IR::Value(&only_then) &&
+	          phi_sib.Arg(1).Resolve() == IR::Value(&only_else),
+	      "Dom-GVN wrongly merged sibling non-dominating instructions");
+
+	IR::Program fp;
+	fp.stage     = ShaderType::Compute;
+	fp.wave_size = 64u;
+	fp.block_storage.push_back(std::make_unique<IR::Block>());
+	auto* b            = fp.block_storage.back().get();
+	b->id              = 0u;
+	b->terminator.kind = CFG::TerminatorKind::Return;
+	fp.blocks.push_back(b);
+
+	auto& x = b->AppendNewInst(IR::ValueOpcode::LaneId);
+	auto& y = b->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(IR::ScalarReg {0})});
+	auto& f = b->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&y)});
+
+	IR::FPCompareFlags flush_flags {};
+	flush_flags.flush_input_denorms = true;
+	auto& fcmp = b->AppendNewInst(IR::ValueOpcode::FPOrdLessThan32, {IR::Value(&f), IR::Value::F32(1.0f)});
+	fcmp.SetFlags(flush_flags);
+	auto& fnot = b->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&fcmp)});
+	auto& fsel = b->AppendNewInst(IR::ValueOpcode::SelectU32,
+	                              {IR::Value(&fnot), IR::Value(11u), IR::Value(22u)});
+
+	auto& bfe8    = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract,
+	                                 {IR::Value(&x), IR::Value(4u), IR::Value(8u)});
+	auto& and_red = b->AppendNewInst(IR::ValueOpcode::BitwiseAnd32,
+	                                 {IR::Value(&bfe8), IR::Value(0xffu)});
+	auto& shr4    = b->AppendNewInst(IR::ValueOpcode::ShiftRightLogical32,
+	                                 {IR::Value(&y), IR::Value(4u)});
+	auto& bfe_shr = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract,
+	                                 {IR::Value(&shr4), IR::Value(2u), IR::Value(6u)});
+	auto& sra0    = b->AppendNewInst(IR::ValueOpcode::ShiftRightArithmetic32,
+	                                 {IR::Value(&x), IR::Value(0u)});
+	auto& sra_neg = b->AppendNewInst(IR::ValueOpcode::ShiftRightArithmetic32,
+	                                 {IR::Value(UINT32_MAX), IR::Value(&x)});
+	auto& ult0    = b->AppendNewInst(IR::ValueOpcode::ULessThan32, {IR::Value(&x), IR::Value(0u)});
+	auto& uge0    = b->AppendNewInst(IR::ValueOpcode::UGreaterThanEqual32, {IR::Value(&x), IR::Value(0u)});
+	auto& ugt0    = b->AppendNewInst(IR::ValueOpcode::UGreaterThan32, {IR::Value(&x), IR::Value(0u)});
+	auto& sel_ult = b->AppendNewInst(IR::ValueOpcode::SelectU32, {IR::Value(&ult0), IR::Value(1u), IR::Value(2u)});
+	auto& sel_uge = b->AppendNewInst(IR::ValueOpcode::SelectU32, {IR::Value(&uge0), IR::Value(3u), IR::Value(4u)});
+	auto& sel_ugt = b->AppendNewInst(IR::ValueOpcode::SelectU32, {IR::Value(&ugt0), IR::Value(5u), IR::Value(6u)});
+	auto& umin1   = b->AppendNewInst(IR::ValueOpcode::UMin32, {IR::Value(&x), IR::Value(100u)});
+	auto& umin2   = b->AppendNewInst(IR::ValueOpcode::UMin32, {IR::Value(&umin1), IR::Value(50u)});
+	auto& flr1    = b->AppendNewInst(IR::ValueOpcode::FPFloor32, {IR::Value(&f)});
+	auto& flr2    = b->AppendNewInst(IR::ValueOpcode::FPFloor32, {IR::Value(&flr1)});
+	auto& u_flr2  = b->AppendNewInst(IR::ValueOpcode::BitCastU32F32, {IR::Value(&flr2)});
+	auto& cvt42   = b->AppendNewInst(IR::ValueOpcode::ConvertF32U32, {IR::Value(42u)});
+	auto& u_cvt42 = b->AppendNewInst(IR::ValueOpcode::BitCastU32F32, {IR::Value(&cvt42)});
+
+	auto& out0 = b->AppendNewInst(IR::ValueOpcode::CompositeConstructU32x4,
+	                              {IR::Value(&fsel), IR::Value(&and_red), IR::Value(&bfe_shr), IR::Value(&sra0)});
+	auto& out1 = b->AppendNewInst(IR::ValueOpcode::CompositeConstructU32x4,
+	                              {IR::Value(&sra_neg), IR::Value(&sel_ult), IR::Value(&sel_uge), IR::Value(&sel_ugt)});
+	auto& out2 = b->AppendNewInst(IR::ValueOpcode::CompositeConstructU32x4,
+	                              {IR::Value(&umin2), IR::Value(&u_flr2), IR::Value(&u_cvt42), IR::Value(0u)});
+	b->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out0), IR::Value(true)});
+	b->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out1), IR::Value(true)});
+	b->AppendNewInst(IR::ValueOpcode::SetAttribute, {IR::Value(&out2), IR::Value(true)});
+
+	IR::ConstantPropagationPass(fp.blocks, 64u);
+
+	const auto* inv_fp = fsel.Arg(0).Resolve().TryInstruction();
+	Check(inv_fp != nullptr && inv_fp->GetOpcode() == IR::ValueOpcode::FPUnordGreaterThanEqual32 &&
+	          inv_fp->Flags<IR::FPCompareFlags>().flush_input_denorms,
+	      "LogicalNot of FPOrdLessThan32 did not invert or lost flush_input_denorms");
+	Check(out0.Arg(1).Resolve() == IR::Value(&bfe8), "redundant BitwiseAnd32 mask after BitFieldUExtract not removed");
+	Check(bfe_shr.Arg(0).Resolve() == IR::Value(&y) && bfe_shr.Arg(1).Resolve() == IR::Value(6u),
+	      "BitFieldUExtract(ShiftRightLogical32(y, 4), 2, 6) did not fold to offset 6");
+	Check(out0.Arg(3).Resolve() == IR::Value(&x), "ShiftRightArithmetic32(x, 0) did not fold to x");
+	Check(out1.Arg(0).Resolve() == IR::Value(UINT32_MAX),
+	      "ShiftRightArithmetic32(UINT32_MAX, x) did not fold to UINT32_MAX");
+	Check(out1.Arg(1).Resolve() == IR::Value(2u), "ULessThan32(x, 0) did not fold to false");
+	Check(out1.Arg(2).Resolve() == IR::Value(3u), "UGreaterThanEqual32(x, 0) did not fold to true");
+	const auto* neq_res = sel_ugt.Arg(0).Resolve().TryInstruction();
+	Check(neq_res != nullptr && neq_res->GetOpcode() == IR::ValueOpcode::INotEqual32 &&
+	          neq_res->Arg(0).Resolve() == IR::Value(&x) && neq_res->Arg(1).Resolve() == IR::Value(0u),
+	      "UGreaterThan32(x, 0) did not fold to INotEqual32(x, 0)");
+	Check(umin2.Arg(0).Resolve() == IR::Value(&x) && umin2.Arg(1).Resolve() == IR::Value(50u),
+	      "UMin32(UMin32(x, 100), 50) did not reassociate to UMin32(x, 50)");
+	Check(u_flr2.Arg(0).Resolve() == IR::Value(&flr1), "FPFloor32(FPFloor32(f)) did not collapse");
+	Check(out2.Arg(2).Resolve() == IR::Value(std::bit_cast<uint32_t>(42.0f)),
+	      "ConvertF32U32(42) did not fold to 42.0f");
+}
+
 }
 
 int main() {
@@ -506,6 +653,7 @@ int main() {
 	TestUnreachableEqualityFold();
 	TestSelectBoolReassocAndLocalCse();
 	TestBitfieldMulDivAndFpFolds();
+	TestDomGvnAndExtendedFolds();
 	if (g_failures != 0u) {
 		std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
 		return 1;
