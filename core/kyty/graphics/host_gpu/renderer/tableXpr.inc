@@ -1197,7 +1197,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 				all_held = false;
 				break;
 			}
-			if (image->lru_tick < gc_tick) {
+			if (image->lru_tick.load(std::memory_order_acquire) < gc_tick) {
 				needs_touch = true;
 			}
 		}
@@ -1245,7 +1245,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		if (held) {
 			if (!image->registered) return false;
 			dep.materialized_draw = 0;
-			if (image->lru_tick < gc_tick) {
+			if (image->lru_tick.load(std::memory_order_acquire) < gc_tick) {
 				Common::ScopedLock lock {textures.m_lock};
 				auto* live = textures.m_slot_images.try_get(dep.id);
 				if (live == nullptr || live->serial != dep.serial || !live->registered) return false;

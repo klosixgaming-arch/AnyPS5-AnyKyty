@@ -1377,7 +1377,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	}
 	image.StateChanged();
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
-	image.lru_tick   = m_gc_tick;
+	image.lru_tick.store(m_gc_tick, std::memory_order_release);
 	const auto epoch = ++m_image_set_epoch;
 	m_image_set_changes[epoch % ImageSetChangeHistory] = {image.info.data.address,
 	                                                      image.info.data.size};
@@ -1604,9 +1604,9 @@ void TextureCache::UnpinImage(TableImageRef ref) {
 }
 
 void TextureCache::TouchImage(Image& image) {
-	if (image.registered && image.lru_tick < m_gc_tick) {
-		image.lru_tick = m_gc_tick;
+	if (image.registered && image.lru_tick.load(std::memory_order_relaxed) < m_gc_tick) {
 		m_lru_cache.Touch(image.lru_id, m_gc_tick);
+		image.lru_tick.store(m_gc_tick, std::memory_order_release);
 	}
 }
 
@@ -7213,8 +7213,10 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 				continue;
 			}
 			if (owner->IsGpuModified() &&
-			    (!owner->SafeToDownload() || (!pressured && !m_gc_history.OldEnough<GcDownloadAge>(tick, owner->lru_tick)) || owner->info.HasStencil() ||
-			     !DownloadImageMemory(id))) {
+			    (!owner->SafeToDownload() ||
+			     (!pressured &&
+			      !m_gc_history.OldEnough<GcDownloadAge>(tick, owner->lru_tick.load(std::memory_order_relaxed))) ||
+			     owner->info.HasStencil() || !DownloadImageMemory(id))) {
 				continue;
 			}
 			--deletions;

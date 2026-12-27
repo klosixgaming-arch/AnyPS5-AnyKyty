@@ -453,8 +453,8 @@ public:
 	}
 	std::atomic<bool>     pending_htile_clear {false};
 	std::atomic<uint32_t> heap_refs {0};
-	uint64_t         lru_tick           = 0;
-	uint32_t         table_pins         = 0;
+	std::atomic<uint64_t> lru_tick {0};
+	uint32_t              table_pins         = 0;
 	uint64_t         readback_begin     = 0;
 	uint64_t         readback_end       = 0;
 #if defined(ANYPS5_KYTY)
