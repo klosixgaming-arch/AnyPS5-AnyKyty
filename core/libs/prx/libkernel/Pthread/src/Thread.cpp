@@ -611,6 +611,7 @@ std::vector<std::pair<std::uintptr_t, std::uintptr_t>> GuestThreadStackHostRange
     if (it != guestStackMappings.begin()) --it;
     for (; it != guestStackMappings.end() && it->first < end; ++it) {
         const auto& stack = it->second;
+        if (!stack.live) continue;
         for (const auto& [low, high] : {std::pair{it->first, stack.stackStart}, std::pair{stack.stackEnd, stack.mappingEnd}})
             if (start < high && end > low) ranges.emplace_back(std::max(start, low), std::min(end, high));
     }
