@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <pthread.h>
@@ -207,7 +208,7 @@ struct PthreadPrivate {
     std::atomic<bool> cancelPending{false};
     std::mutex cancelLock;
     TimedWait::Condition* cancelWait = nullptr;
-    bool cancelWaitExiting = false;
+    bool cancelWaitInactive = false;
     std::uint32_t hostMxcsr = 0x1f80;
 #ifndef _WIN32
     std::atomic<std::uint32_t> raisesSent{0};
@@ -223,6 +224,7 @@ struct PthreadPrivate {
 };
 
 bool GuestThreadStack(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end);
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> GuestThreadStackHostRanges(std::uintptr_t start, std::uintptr_t end);
 bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end);
 #if defined(ANYPS5_KYTY) && defined(__linux__)
 using GuestStackVisitor = void (*)(void* context, std::uintptr_t first, std::uintptr_t end);

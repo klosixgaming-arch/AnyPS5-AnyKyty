@@ -1,12 +1,14 @@
 #include <elfpatcher/windows/WindowsTrampolineBuilder.hpp>
 #include <elfpatcher/windows/WindowsStubEmitter.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
+#include <codegen/x86/SharedStubData.hpp>
 #include <codegen/x86/StubBodyBuilder.hpp>
 #include <cstdio>
 #include <cstdlib>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <map>
 #include <span>
 
@@ -52,6 +54,12 @@ void WindowsTrampolineBuilder::Build(const std::vector<Codegen::TrampolineSite>&
     std::vector<SitePatch> patches;
     patches.reserve(sites.size());
     std::vector<std::uint32_t> stubRvas(sites.size(), 0);
+    std::optional<std::uint64_t> sharedDataRva;
+    if (Codegen::UsesSharedStubData(sites)) {
+        sharedDataRva = sectionRva;
+        const auto shared = Codegen::SharedStubData();
+        bytes.insert(bytes.end(), shared.begin(), shared.end());
+    }
     for (std::size_t index = 0; index < sites.size(); ++index) {
         const auto& site = sites[index];
         const auto siteRva = image.GetRva(site.Address, site.Length);
@@ -82,7 +90,7 @@ void WindowsTrampolineBuilder::Build(const std::vector<Codegen::TrampolineSite>&
         stubRvas[index] = stubRva;
         const auto bodyOffset = bytes.size();
         bytes.insert(bytes.end(), site.Body.begin(), site.Body.end());
-        Codegen::ApplyStubRelocations(std::span<std::uint8_t>(bytes.data() + bodyOffset, site.ReturnBranchOffset), site.Relocations, siteRva, stubRva, site.Offset);
+        Codegen::ApplyStubRelocations(std::span<std::uint8_t>(bytes.data() + bodyOffset, site.ReturnBranchOffset), site.Relocations, siteRva, stubRva, site.Offset, sharedDataRva);
         static const bool stubMap = std::getenv("APS5_RELINK_STUB_MAP") != nullptr;
         if (stubMap) std::fprintf(stderr, "stub rva 0x%x-0x%llx for site rva 0x%x+0x%zx (%zu relocations, return branch at +0x%zx)\n", stubRva, static_cast<unsigned long long>(stubRva + site.Body.size()), siteRva, site.Length, site.Relocations.size(), site.ReturnBranchOffset);
         const auto returnRva = CheckedRva(siteEndRva);

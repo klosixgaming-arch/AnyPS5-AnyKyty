@@ -17,6 +17,8 @@ add_library(libSceVideoOut SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/src/InputMapping.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/KeyboardMouse.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostHdrProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/HostPauseSettings.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/HostPause.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../libkernel/Time/TimedWait.cpp
 )
 
@@ -34,7 +36,7 @@ else()
     set(videoOutSdl SDL2-static)
     set(videoOutSdlInclude)
 endif()
-target_link_libraries(libSceVideoOut PRIVATE libSceAgcDriver libScePad libSceUserService libSceMouse libSceKeyboard libSceIme libc libkernel libkernel_sys decoder_png ${videoOutSdl})
+target_link_libraries(libSceVideoOut PRIVATE libSceAgcDriver libScePad libSceUserService libSceMouse libSceKeyboard libSceIme libc libkernel libkernel_sys decoder_png ${videoOutSdl} libSceAudioOut)
 if(WIN32)
     target_link_libraries(libSceVideoOut PRIVATE comctl32 dxgi)
 endif()
@@ -119,7 +121,7 @@ if(BUILD_TESTING)
     set_tests_properties(video_out_buffer_and_flip_wakeup PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "video_out_buffer_and_flip_wakeup: ok")
     add_test_executable(video_out_window_title_update_tests tests/WindowTitleUpdate.cpp)
     target_include_directories(video_out_window_title_update_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    configure_windows_unwind(video_out_window_title_update_tests)
+    configure_host_test_executable(video_out_window_title_update_tests)
     add_test(NAME video_out_window_title_update COMMAND video_out_window_title_update_tests)
     set_tests_properties(video_out_window_title_update PROPERTIES TIMEOUT 20)
     if(WIN32)
@@ -353,6 +355,16 @@ if(BUILD_TESTING)
         target_link_options(pad_host_volume_tests PRIVATE -static -static-libgcc -static-libstdc++)
     endif()
     add_test(NAME pad_host_volume COMMAND pad_host_volume_tests)
+
+    add_test_executable(video_out_host_pause_tests tests/HostPause.cpp src/HostPauseSettings.cpp src/HostPause.cpp)
+    target_include_directories(video_out_host_pause_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/SDL2/include)
+    target_link_libraries(video_out_host_pause_tests PRIVATE SDL2-static)
+    if(MINGW)
+        target_compile_options(video_out_host_pause_tests PRIVATE -fasynchronous-unwind-tables)
+        target_link_options(video_out_host_pause_tests PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+    add_test(NAME video_out_host_pause COMMAND video_out_host_pause_tests)
+    set_tests_properties(video_out_host_pause PROPERTIES TIMEOUT 10)
 endif()
 
 if(BUILD_TESTING)

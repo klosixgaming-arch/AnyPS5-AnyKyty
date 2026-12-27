@@ -137,6 +137,24 @@ int TestExitAfterReport(const wchar_t* childMode, const DWORD expectedCode) {
     return code == expectedCode ? 0 : 1;
 }
 
+[[gnu::noinline]] void FaultUnderMappingLock(const char* mode) {
+    AddVectoredExceptionHandler(0, EndAfterReport);
+    if (std::strcmp(mode, "mappings-read") == 0) {
+        const auto address = reinterpret_cast<std::uintptr_t>(GuardedSource());
+        GuestArena::GuestArenaCollectWrites_nid_postfix(address, GuardedBytes, nullptr, nullptr, false);
+    }
+    if (std::strcmp(mode, "mappings-write") == 0) {
+        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, GuardedBytes, nullptr);
+        auto* base = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(GuardedBytes, GuardedBytes));
+        if (section == nullptr || base == nullptr) std::exit(1);
+        GuestArena::GuestArenaMapDirect_nid_postfix(base, GuardedBytes, section, 0, PAGE_READWRITE);
+        base[0] = std::byte{1};
+        std::size_t count = 1;
+        GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(base), GuardedBytes, nullptr, &count, false);
+    }
+    std::exit(1);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -152,6 +170,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "fault-then-wait") == 0) FaultThenWait();
     if (argc == 2 && std::strcmp(argv[1], "fault") == 0) FaultHoldingObject();
     if (argc == 2 && std::strncmp(argv[1], "guarded-", 8) == 0) GuardedWildFault(argv[1]);
+    if (argc == 2 && std::strncmp(argv[1], "mappings-", 9) == 0) FaultUnderMappingLock(argv[1]);
     if (argc == 2 && std::strcmp(argv[1], "report") == 0) {
         LibcRegisterFailureReport_nid_no_patch(DroppedReport);
         LibcRegisterFailureReport_nid_no_patch(KeptReport);

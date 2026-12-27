@@ -858,6 +858,51 @@ void testFlip() {
     check(sceAgcSuspendPoint() == 0, "empty suspend failed");
 }
 
+void testUnregisteredFlipHandle() {
+    struct Arguments { std::uint32_t handle; std::int32_t index; std::uint32_t mode; std::int64_t argument; };
+    const std::array<Arguments, 3> cases{{{0x11111111u, 0x22222222, 0x33333333u, 0x44444444}, {1, 2, 3, 4}, {0x22222222u, 0x44444444, 0, 0}}};
+    for (const auto& arguments : cases) {
+        const auto refused = [&](auto write) {
+            Storage storage;
+            storage.words.fill(0xdeadbeefu);
+            const bool isNull = write(storage.buffer) == nullptr;
+            const bool untouched = std::all_of(storage.words.begin(), storage.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; });
+            return isNull && untouched && storage.buffer.cursor_up == storage.words.data();
+        };
+        check(refused([&](CommandBuffer& buffer) { return sceAgcDcbSetFlip(&buffer, arguments.handle, arguments.index, arguments.mode, arguments.argument); }), "graphics flip accepted an unregistered video output");
+        check(refused([&](CommandBuffer& buffer) { return sceAgcAcbSetFlip(&buffer, arguments.handle, arguments.index, arguments.mode, arguments.argument); }), "compute flip accepted an unregistered video output");
+        check(refused([&](CommandBuffer& buffer) { return sceAgcDcbWaitUntilSafeForRendering(&buffer, arguments.handle, static_cast<std::uint32_t>(arguments.index)); }), "graphics rendering wait accepted an unregistered video output");
+        check(refused([&](CommandBuffer& buffer) { return sceAgcAcbWaitUntilSafeForRendering(&buffer, arguments.handle, static_cast<std::uint32_t>(arguments.index)); }), "compute rendering wait accepted an unregistered video output");
+    }
+}
+
+void testDisplayBufferIndexRange(bool registered) {
+    const auto writes = [](const auto& builder, std::int32_t index, const std::vector<std::uint32_t>& expected) {
+        Storage storage;
+        storage.words.fill(0xdeadbeefu);
+        const auto* packet = builder(&storage.buffer, index);
+        const bool untouched = std::all_of(storage.words.begin() + expected.size(), storage.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; });
+        return packet == (expected.empty() ? nullptr : storage.words.data()) && std::equal(expected.begin(), expected.end(), storage.words.begin()) && untouched && storage.buffer.cursor_up == storage.words.data() + expected.size();
+    };
+    const auto checkBuilders = [&](const auto& flip, const auto& wait) {
+        for (const std::int32_t index : {-3, 16, 17, 0x22222222}) {
+            check(writes(flip, index, {}), "a flip to a display buffer index outside -2 to 15 was written");
+            check(writes(wait, index, {}), "a rendering wait for a display buffer index outside -2 to 15 was written");
+        }
+        for (const std::int32_t index : {-2, -1, 0, 15}) check(writes(flip, index, registered ? std::vector<std::uint32_t>{0xc004105cu, 1, static_cast<std::uint32_t>(index), 1, 0, 0} : std::vector<std::uint32_t>{}), "flip packet mismatch for a valid display buffer index");
+        for (const std::int32_t index : {0, 15}) check(writes(wait, index, registered ? std::vector<std::uint32_t>{0xc0021018u, 1, static_cast<std::uint32_t>(index), 0} : std::vector<std::uint32_t>{}), "rendering wait packet mismatch for a valid display buffer index");
+        for (const std::int32_t index : {-2, -1}) check(writes(wait, index, {0xc0021000u, 0, 0, 0}), "a rendering wait for a blank or black buffer is not empty");
+    };
+    checkBuilders([](CommandBuffer* buffer, std::int32_t index) { return sceAgcDcbSetFlip(buffer, 1, index, 1, 0); }, [](CommandBuffer* buffer, std::int32_t index) { return sceAgcDcbWaitUntilSafeForRendering(buffer, 1, static_cast<std::uint32_t>(index)); });
+    checkBuilders([](CommandBuffer* buffer, std::int32_t index) { return sceAgcAcbSetFlip(buffer, 1, index, 1, 0); }, [](CommandBuffer* buffer, std::int32_t index) { return sceAgcAcbWaitUntilSafeForRendering(buffer, 1, static_cast<std::uint32_t>(index)); });
+    for (const std::int32_t index : {-3, -1, 0, 16}) {
+        expectFailure([&] { sceAgcDcbSetFlip(nullptr, 1, index, 1, 0); });
+        expectFailure([&] { sceAgcAcbSetFlip(nullptr, 1, index, 1, 0); });
+        expectFailure([&] { sceAgcDcbWaitUntilSafeForRendering(nullptr, 1, static_cast<std::uint32_t>(index)); });
+        expectFailure([&] { sceAgcAcbWaitUntilSafeForRendering(nullptr, 1, static_cast<std::uint32_t>(index)); });
+    }
+}
+
 void testRegisters() {
     Storage storage;
     const std::array<ShaderRegister, 3> registers{{{0x10, 7}, {0x11, 8}, {0x20, 9}}};
@@ -1654,6 +1699,10 @@ int main(int argc, char** argv) {
         testFlowPackets();
         testCondExecConsoleArguments();
         testFlip();
+        testDisplayBufferIndexRange(true);
+        unregisterOutputs(output);
+        testUnregisteredFlipHandle();
+        testDisplayBufferIndexRange(false);
         testRegisters();
         testIndirectRegisterPatches();
         testRegisterRange();

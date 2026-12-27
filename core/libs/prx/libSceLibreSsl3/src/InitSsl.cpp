@@ -86,7 +86,7 @@ int APS5_VABI PrintError(const char* text, std::size_t length, void* bio) {
 void LoadConfiguration() {
     OPENSSL_load_builtin_modules_nid_postfix();
     ERR_clear_error_nid_postfix();
-    if (CONF_modules_load_file_nid_postfix(nullptr, nullptr, DefaultSection | IgnoreMissingFile) > 0) return;
+    if (CONF_modules_load_file_nid_disambig1_nid_postfix(nullptr, nullptr, DefaultSection | IgnoreMissingFile) > 0) return;
     ERR_load_crypto_strings_nid_postfix();
     if (auto* bio = BIO_new_fp_nid_postfix(&_Stderr_nid_postfix, NoClose)) {
         BIO_printf_nid_postfix(bio, "Auto configuration failed\n");
@@ -98,13 +98,19 @@ void LoadConfiguration() {
 
 }
 
+extern "C" int APS5_VABI CONF_modules_load_file_nid_disambig1_nid_postfix(
+    const char* filename, const char* appname, std::uint64_t flags) {
+    return LibreSslConfModulesLoadFile_nid_no_patch(
+        filename, appname, flags, OBJ_create_nid_disambig1_nid_postfix, OBJ_cleanup_nid_disambig1_nid_postfix);
+}
+
 extern "C" int APS5_VABI OPENSSL_init_ssl_nid_postfix(std::uint64_t options, const void*) {
     if (options & (NoLoadConfig | LoadConfig)) {
-        std::lock_guard<std::mutex> lock(configureMutex);
+        std::lock_guard lock(configureMutex);
         if (!configured) {
             if (options & NoLoadConfig) {
                 configured = true;
-            } else if (options & LoadConfig) {
+            } else {
                 LoadConfiguration();
                 configured = true;
             }

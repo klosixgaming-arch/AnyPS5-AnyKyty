@@ -163,6 +163,9 @@ void DisplayWindow::Destroy() noexcept {
     removeSubclass();
     SDL_DestroyWindow(window);
     window = nullptr;
+    shownTitle = {};
+    shaderStatus = nullptr;
+    compilingShaders = false;
     borderless = false;
 }
 
@@ -332,31 +335,36 @@ void Beat() noexcept {
 
 }
 
-void DisplayWindow::UpdateTitle() {
+void DisplayWindow::UpdateTitle(WindowTitleUpdate::Clock::time_point now) {
     require(window != nullptr, "window must exist before updating title");
-    static const AppTitle title = GetAppTitle_nid_postfix();
-    static auto fpsStart = std::chrono::steady_clock::now();
-    static std::uint64_t fpsFrames = 0;
-    static double currentFps = 0.0;
-    const auto now = std::chrono::steady_clock::now();
     frame_watchdog::Beat();
     frameNum++;
-    fpsFrames++;
-    const double elapsed = std::chrono::duration<double>(now - fpsStart).count();
-    bool fpsWindowClosed = false;
-    if (elapsed >= 2.0) {
-        currentFps = static_cast<double>(fpsFrames) / elapsed;
-        fpsStart = now;
-        fpsFrames = 0;
-        fpsWindowClosed = true;
-    }
-    if (WindowTitleUpdate::ShouldPush(frameNum, fpsWindowClosed)) {
-        char text[160];
-        std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)", title.value, currentFps, static_cast<unsigned long long>(frameNum));
-        SDL_SetWindowTitle(window, text);
-    }
+    if (titleUpdate.Flip(frameNum, now)) pushTitle();
     if (fullscreen) fullscreen->Refresh(titleReadsHostMouse());
-    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, currentFps);
+    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, titleUpdate.Fps());
+}
+
+void DisplayWindow::RefreshTitle(WindowTitleUpdate::Clock::time_point now) {
+    if (window != nullptr && titleUpdate.Refresh(now)) pushTitle();
+}
+
+void DisplayWindow::pushTitle() {
+    static const AppTitle title = GetAppTitle_nid_postfix();
+    if (shaderStatus != nullptr && titleUpdate.FpsUpdated()) {
+        bool pending;
+        if (shaderStatus(pending)) compilingShaders = pending;
+    }
+    WindowTitleUpdate::Pipelines pipelines;
+#if !defined(ANYPS5_KYTY)
+    AgcDriverPipelineBuildProgress_nid_no_patch(&pipelines.building, &pipelines.built, &pipelines.replayDone, &pipelines.replayTotal);
+#endif
+    char suffix[96];
+    WindowTitleUpdate::FormatPipelineSuffix(pipelines, suffix, sizeof(suffix));
+    std::array<char, 256> text{};
+    std::snprintf(text.data(), text.size(), "%s | FPS: %.2f (%llu)%s%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), suffix, compilingShaders ? " | Compiling shaders" : "");
+    if (text == shownTitle) return;
+    shownTitle = text;
+    SDL_SetWindowTitle(window, text.data());
 }
 
 void DisplayWindow::installSubclass() {

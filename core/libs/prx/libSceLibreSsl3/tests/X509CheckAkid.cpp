@@ -82,6 +82,10 @@ struct Fixture {
         std::memcpy(certificate.bytes + 88, &value, sizeof(value));
     }
 
+    void SetAkid(AuthorityKeyId* value) {
+        std::memcpy(certificate.bytes + 96, &value, sizeof(value));
+    }
+
     int Check(AuthorityKeyId* id) {
         return X509_check_akid_nid_postfix(certificate.bytes, id);
     }
@@ -130,6 +134,9 @@ void TestKeyId() {
     Require(fixture.Check(&id) == 30);
 
     fixture.SetSkid(nullptr);
+    Require(fixture.Check(&id) == 0);
+    AuthorityKeyId issuerAkid{&keyId, nullptr, nullptr};
+    fixture.SetAkid(&issuerAkid);
     Require(fixture.Check(&id) == 0);
 
     Asn1String emptyKey{0, OctetString, nullptr, 0};

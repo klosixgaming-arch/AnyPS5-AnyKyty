@@ -9,7 +9,9 @@ extern "C" {
 int LibreSslCipherCount_nid_no_patch();
 const void* LibreSslCipherAt_nid_no_patch(unsigned int index);
 const void* LibreSslCipherById_nid_no_patch(std::uint64_t id);
-LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList, LibreSslStack** cipherListById, const char* rules);
+LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList, LibreSslStack** cipherListById, const char* rules,
+    bool libreSsl4);
+int LibreSslSetCipherList_nid_no_patch(LibreSslCtx* ctx, const char* rules, bool libreSsl4, const char* function);
 
 }
 

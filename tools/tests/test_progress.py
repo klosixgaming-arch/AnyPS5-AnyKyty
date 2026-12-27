@@ -273,6 +273,28 @@ class ProgressTests(unittest.TestCase):
                     "shaders": {"groups": [], "percent": 0}}
         self.assertEqual(progress.report(snapshot, snapshot), "")
 
+    def test_report_maps_both_snapshots_to_the_candidate_terminal_shared_owner(self):
+        baseline = self.report_snapshot(self.report_library("A", ["Fn"]))
+        candidate = self.report_snapshot(
+            self.report_library("A", shared_sources="B"),
+            self.report_library("B", shared_sources="C"),
+            self.report_library("C", ["Fn"]))
+
+        report = progress.report(baseline, candidate)
+        self.assertIn("now sharing sources", report)
+        self.assertIn("| A | `B` |", report)
+        self.assertIn("| B | `C` |", report)
+        self.assertNotIn("✅", report)
+        self.assertNotIn("🗑️", report)
+
+    def test_report_rejects_shared_source_cycles(self):
+        baseline = self.report_snapshot()
+        candidate = self.report_snapshot(
+            self.report_library("A", shared_sources="B"),
+            self.report_library("B", shared_sources="A"))
+        with self.assertRaisesRegex(ValueError, "shared-source cycle"):
+            progress.report(baseline, candidate)
+
     def test_report_labels_shared_sources_without_duplicate_counts(self):
         owner = self.report_library("libScePad", ["Ready"], ["Pending"])
         alias = self.report_library("libScePad.native", ["Ready"], ["Pending"])
@@ -423,6 +445,41 @@ class ProgressTests(unittest.TestCase):
         table = report.split("#### Changed libraries (implemented exports)")[1]
         self.assertEqual(sum(line.startswith("| libSce") for line in table.splitlines()), progress.REPORT_ROWS)
         self.assertIn("3 more libraries", table)
+
+    def test_legacy_opcode_enumerators_ignore_comments_and_source_layout(self):
+        isa_text = "\n".join(("BUFFER_ATOMIC_ADD VOP3", "BUFFER_ATOMIC_AND VOP3",
+                                "BUFFER_ATOMIC_OR VOP3", "BUFFER_ATOMIC_XOR VOP3", ""))
+        fixtures = (
+            """const char* note = \"enum class RdnaOpcode { BufferAtomicAdd, }\";
+            enum class RdnaOpcode : int {
+                /* BufferAtomicAdd, */
+                BufferAtomicAnd = makeCode(1, 2), BufferAtomicOr = 3, BufferAtomicXor
+            };
+            """,
+            """enum class RdnaOpcode : int {
+                BufferAtomicAnd = makeCode(1, 2),
+                BufferAtomicOr = 3,
+                BufferAtomicXor,
+            };
+            """,
+        )
+        results = []
+        with tempfile.TemporaryDirectory() as directory:
+            opcodes = Path(directory) / "RdnaOpcode.hpp"
+            isa = Path(directory) / "rdna_isa.txt"
+            isa.write_text(isa_text, encoding="utf-8")
+            for source in fixtures:
+                opcodes.write_text(source, encoding="utf-8")
+                with patch.multiple(progress, OPCODES=opcodes, ISA=isa):
+                    results.append(progress.collect_shaders())
+        for result in results:
+            self.assertEqual(result["done"], 3)
+            self.assertEqual(result["total"], 4)
+            self.assertEqual(result["extra"], [])
+            self.assertEqual(result["groups"][0]["done_names"], [
+                "BUFFER_ATOMIC_AND", "BUFFER_ATOMIC_OR", "BUFFER_ATOMIC_XOR"])
+            self.assertEqual(result["groups"][0]["todo_names"], ["BUFFER_ATOMIC_ADD"])
+        self.assertEqual(results[0], results[1])
 
     def test_opcodes_counted_through_variants_are_not_listed_as_uncounted(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1440,6 +1497,36 @@ class ProgressOverloadTests(unittest.TestCase):
         self.assertEqual(group["done_names"], ["One"])
         self.assertEqual(group["todo_names"], ["Four", "Two"])
 
+    def test_inert_helper_overloads_are_classified_independently_of_order(self):
+        definitions = [
+            "static int Pick(Number& value) { return value; }\n",
+            "static int Pick() { return 1; }\n",
+            "static int Pick(Value& value) { return 1; }\n",
+        ]
+        source_tail = (
+            "int APS5_VABI Live(Number& value) { return Pick(value); }\n"
+            "int APS5_VABI Empty() { return Pick(); }\n"
+            "int APS5_VABI EmptyByType(Value& value) { return Pick(value); }\n"
+        )
+        for ordered in (definitions, list(reversed(definitions))):
+            with self.subTest(order=[line.split("(")[0] for line in ordered]):
+                group = self.scan({"Export.cpp": "struct Number {};\nstruct Value {};\n" +
+                                   "".join(ordered) + source_tail})
+                self.assertEqual(group["done_names"], ["Empty", "EmptyByType", "Live"])
+                self.assertEqual(group["todo_names"], [])
+                self.assertEqual(group["inert_names"], ["Empty", "EmptyByType"])
+
+    def test_ambiguous_and_recursive_helper_overloads_stay_live(self):
+        group = self.scan({"Export.cpp":
+            "static int Pick(Number& value) { return value; }\n"
+            "static int Pick(Value& value) { return 1; }\n"
+            "static int First() { return Second(); }\n"
+            "static int Second() { return First(); }\n"
+            "struct Number {};\nstruct Value {};\n"
+            "int APS5_VABI Ambiguous(Unknown& value) { return Pick(value); }\n"
+            "int APS5_VABI Recursive() { return First(); }\n"})
+        self.assertEqual(group["inert_names"], [])
+
     def test_templates_packs_and_bases_stay_conservative(self):
         group = self.scan({"Export.cpp": self.TYPES +
             "struct Derived : Value {};\n"
@@ -1660,6 +1747,99 @@ class SourceBranchTests(unittest.TestCase):
         self.assertIn("after relevant pushes to <code>AnyKyty</code>", html_out)
         with patch.dict(os.environ, {"PROGRESS_BRANCH": "refs/heads/custom"}, clear=False):
             self.assertEqual(progress.source_branch(), "custom")
+
+
+class FunctionTryBlockTests(unittest.TestCase):
+    def test_handler_stubs_reach_forwarders_without_consuming_the_next_function(self):
+        source = """int APS5_VABI Target() try {
+    return 1;
+} catch (const std::exception&) {
+    return 2;
+} catch (...) {
+    NotImplemented_nid_no_patch(__func__);
+}
+int APS5_VABI Following() {
+    NotImplemented_nid_no_patch(__func__);
+}
+int APS5_VABI Alias() {
+    return Target();
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            source_path = library / "Export.cpp"
+            source_path.write_text(source, encoding="utf-8")
+            pending = progress.scan_library(library)
+            self.assertTrue({"Target", "Alias", "Following"} <= set(pending["todo_names"]))
+
+            source_path.write_text(source.replace(
+                "    NotImplemented_nid_no_patch(__func__);\n}\nint APS5_VABI Following",
+                "    return 3;\n}\nint APS5_VABI Following"), encoding="utf-8")
+            resolved = progress.scan_library(library)
+        self.assertTrue({"Target", "Alias"} <= set(resolved["done_names"]))
+        self.assertIn("Following", resolved["todo_names"])
+
+
+class ParallelLibraryScanTests(unittest.TestCase):
+    def test_parallel_scan_matches_serial_scan_and_follows_deleted_and_older_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "core" / "libs" / "prx"
+            for name in ("libSceA", "libSceB", "libSceC", "libSceD"):
+                (root / name / "src").mkdir(parents=True)
+                (root / name / "src" / "Export.cpp").write_text(f"int APS5_VABI {name}Ready() {{ return 0; }}\n")
+            source = root / "libSceA" / "src"
+            newest = source / "Newest.cpp"
+            older = source / "Older.cpp"
+            newest.write_text("int APS5_VABI NewestReady() { return 0; }\n")
+            older.write_text("int APS5_VABI OlderReady() { return 0; }\n")
+            os.utime(older, ns=(1_000_000_000, 1_000_000_000))
+            with patch.object(progress, "ROOT", Path(directory)), patch.object(progress, "PRX", root), \
+                    patch.object(progress.os, "cpu_count", return_value=4), \
+                    patch.object(progress, "ProcessPoolExecutor", wraps=progress.ProcessPoolExecutor) as pool:
+                first = progress.collect_libraries()
+                self.assertEqual(pool.call_args.kwargs["max_workers"], 4)
+                serial = progress.summarize([progress.scan_library(path) for path in sorted(root.iterdir())])
+                self.assertEqual(first, serial)
+                self.assertIn("OlderReady", first["groups"][0]["done_names"])
+                older.unlink()
+                deleted = progress.collect_libraries()
+                self.assertNotIn("OlderReady", deleted["groups"][0]["done_names"])
+                self.assertEqual(deleted["done"], first["done"] - 1)
+                added = source / "Added.cpp"
+                added.write_text("int APS5_VABI AddedReady() { return 0; }\n")
+                os.utime(added, ns=(1_000_000_000, 1_000_000_000))
+                grown = progress.collect_libraries()
+                self.assertIn("AddedReady", grown["groups"][0]["done_names"])
+                self.assertEqual(grown["done"], first["done"])
+            self.assertFalse((Path(directory) / ".cache").exists())
+
+
+class RegenerateFormsTests(unittest.TestCase):
+    def test_undecodable_isa_xml_names_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            xml = Path(directory) / "isa.xml"
+            xml.write_bytes(b"\xff\xfe<Spec/>")
+            with self.assertRaises(ValueError) as raised:
+                progress.regenerate_isa_forms(xml)
+            self.assertIn(str(xml), str(raised.exception))
+            self.assertIn("can't decode", str(raised.exception))
+
+    def test_undecodable_gfx1013_xml_names_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            bad = folder / "rdna1.xml"
+            bad.write_bytes(b"\xff\xfe<Spec/>")
+            good = folder / "rdna2.xml"
+            good.write_text("<Spec/>", encoding="utf-8")
+            target = folder / "forms.txt"
+            stderr = io.StringIO()
+            with patch.object(progress, "ISA_GFX1013", target), patch("sys.stderr", stderr), \
+                    self.assertRaises(SystemExit) as raised:
+                progress.main(["--regenerate-gfx1013-forms", str(bad), str(good)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(bad), stderr.getvalue())
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":
