@@ -2048,7 +2048,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							held.global_cpu_epoch = cur_global_cpu;
 					}
 				}
-				if (current && !bypassed_pass_sync && pass_sync_track && held.size > uint64_t {64} * 1024u) {
+				if (current && !bypassed_pass_sync && pass_sync_track && held.size > BufferCache::CACHING_PAGESIZE) {
 					if (cur_mirror != nullptr &&
 					    table.FindPassSynced(held.Address(), held.size, pass_epoch, registration,
 					                         cur_gpu_gen, mapping_epoch,
@@ -2085,7 +2085,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					} else {
 						const bool cpu_written = buffer_cache.IsRegionCpuDirty(address, size) &&
 						                         !buffer_cache.IsRegionGpuModified(address, size);
-						if (cpu_written && size <= uint64_t {64} * 1024u &&
+						if (cpu_written && size <= BufferCache::CACHING_PAGESIZE &&
 						    (spec == nullptr || !spec->JournalIntersects(address, size))) {
 							auto* const shared = spec == nullptr && Role() == 0
 							                         ? &table.ring_copies[((address ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> 52u]
