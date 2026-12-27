@@ -23,12 +23,12 @@ mkdir -p "$out"
 stage=$(mktemp -d "$out/.build.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 defs=(-DANYPS5_KYTY=1 -DAPS5_ENABLE_TIMING_LOG=0 -DTRACY_DELAYED_INIT -DTRACY_ENABLE -DTRACY_MANUAL_LIFETIME -DTRACY_NO_CRASH_HANDLER -DTRACY_ON_DEMAND -DXBYAK_NO_EXCEPTION)
-inc=("-I$root/core/libs" "-I$root/3rdparty/zstd/lib" "-I$build/core/libs/prx/libSceAgcDriver/generated" "-I$root/core/kyty" "-I$shim/include" "-I$build/core/kyty/generated")
+inc=("-I$root/core/libs" "-I$root/3rdparty/zstd/lib" "-I$build/core/libs/prx/libSceAgcDriver/generated" "-I$root/core/kyty" "-I$shim/include" "-I$build/core/kyty/generated" "-I$tool")
 for dir in SPIRV-Tools/include Vulkan-Headers/include VulkanMemoryAllocator/include SPIRV-Headers/include fmt/include xxHash xbyak magic_enum/include/magic_enum tracy/public; do
     inc+=(-isystem "$root/3rdparty/$dir")
 done
 objects=()
-for source in "$tool/Precache.cpp" "$tool/ComputeRecipe.cpp" "$tool/ComputePrepare.cpp" "$shim/src/Config.cpp" "$shim/src/NativeRt.cpp" "$shim/src/Log.cpp"; do
+for source in "$tool/Precache.cpp" "$tool/ComputeRecipe.cpp" "$shim/src/Config.cpp" "$shim/src/NativeRt.cpp" "$shim/src/Log.cpp"; do
     object="$stage/$(basename "$source" .cpp).o"
     "${CXX:-g++}" "${defs[@]}" "${inc[@]}" -O2 -DNDEBUG -std=c++20 -fPIE -c "$source" -o "$object"
     objects+=("$object")

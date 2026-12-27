@@ -2165,10 +2165,83 @@ static void NormalizeManifestRecipe(const ManifestModule& record, const ShaderRe
 	ShaderRecompiler::IR::PadComputeSelections(plan, specialization);
 }
 
+static bool AdaptComputeSpecialization(const ShaderRecompiler::IR::Program& program,
+                                       const ShaderRecompiler::IR::ResourcePlan& plan,
+                                       ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	if (plan.stage != ShaderType::Compute) {
+		return false;
+	}
+	const auto roots_valid = [](const auto& elements, size_t max_root_count, uint32_t none) {
+		for (size_t index = 0; index < elements.size(); ++index) {
+			const auto root = elements[index].indirect_root;
+			if (root == none) continue;
+			if (index >= max_root_count ? root >= max_root_count || root >= elements.size() : root >= elements.size()) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const auto buf_none = ShaderRecompiler::IR::BufferResource::NoIndirectBuffer;
+	const auto img_none = ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	const auto smp_none = ShaderRecompiler::IR::SamplerResource::NoIndirectSampler;
+	if (!roots_valid(specialization.buffers, specialization.buffers.size(), buf_none) ||
+	    !roots_valid(specialization.images, specialization.images.size(), img_none) ||
+	    !roots_valid(specialization.samplers, specialization.samplers.size(), smp_none)) {
+		return false;
+	}
+	const bool images_fit = specialization.images.size() >= plan.info.images.size();
+	const bool samplers_fit = specialization.samplers.size() >= plan.info.samplers.size();
+	const bool buffers_grew_only =
+	    images_fit && samplers_fit && specialization.buffers.size() < plan.info.buffers.size() &&
+	    std::ranges::all_of(specialization.buffers, [&](const auto& b) { return b.indirect_root == buf_none; });
+	if (buffers_grew_only) {
+		auto candidate = specialization;
+		const size_t old_size = candidate.buffers.size();
+		candidate.buffers.resize(plan.info.buffers.size());
+		for (size_t i = old_size; i < candidate.buffers.size(); ++i) {
+			if (plan.info.buffers[i].formatted) {
+				candidate.buffers[i].descriptor_format = Prospero::BufferFormat::k32Float;
+			}
+		}
+		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, candidate);
+		ShaderRecompiler::IR::PadComputeSelections(plan, candidate);
+		if (ShaderRecompiler::IR::ResourceSpecializationFits(program, candidate)) {
+			specialization = std::move(candidate);
+			return true;
+		}
+	}
+	using Numeric   = Prospero::TextureNumericClass;
+	using Dimension = ShaderRecompiler::Decoder::ImageDimension;
+	ShaderRecompiler::IR::ResourceSpecialization fallback;
+	fallback.buffers.resize(plan.info.buffers.size());
+	for (size_t i = 0; i < fallback.buffers.size(); ++i) {
+		if (plan.info.buffers[i].formatted) {
+			fallback.buffers[i].descriptor_format = Prospero::BufferFormat::k32Float;
+		}
+	}
+	fallback.samplers.resize(plan.info.samplers.size());
+	fallback.images.resize(plan.info.images.size());
+	for (size_t i = 0; i < fallback.images.size(); ++i) {
+		const auto& resource = plan.info.images[i];
+		auto&       view     = fallback.images[i];
+		view.dimension       = resource.dimension == Dimension::Unknown ? Dimension::Dim2D : resource.dimension;
+		view.numeric_class   = resource.atomic ? Numeric::Uint : Numeric::Float;
+		view.cube            = resource.cube;
+	}
+	ShaderRecompiler::IR::NormalizeComputeRecipe(plan, fallback);
+	ShaderRecompiler::IR::PadComputeSelections(plan, fallback);
+	if (!ShaderRecompiler::IR::ResourceSpecializationFits(program, fallback)) {
+		return false;
+	}
+	specialization = std::move(fallback);
+	return true;
+}
+
 bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
                                    const ShaderRecompiler::IR::ResourcePlan& plan,
                                    ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                   std::string& refusal) {
+                                   std::string& refusal, bool* adapted) {
+	if (adapted != nullptr) *adapted = false;
 	if (record.generic_graphics) {
 		const char* shape_refusal = "shape";
 		if (ShaderRecompiler::IR::GenericGraphicsShape(plan, specialization, &shape_refusal)) return true;
@@ -2178,9 +2251,22 @@ bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRec
 			NormalizeManifestRecipe(record, plan, specialization);
 			return true;
 		}
+		if (record.stage == ShaderType::Compute && AdaptComputeSpecialization(program, plan, specialization)) {
+			if (adapted != nullptr) *adapted = true;
+			return true;
+		}
 		refusal = "specialization_does_not_fit";
 	}
 	return false;
+}
+
+bool ManifestGuestTraversalWorthRetrying(std::string_view refusal) {
+	if (refusal == "specialization_does_not_fit" || refusal == "function_code_does_not_fit" ||
+	    refusal == "function_code_without_calls" || refusal.starts_with("unsupported_call_pc_") ||
+	    refusal.starts_with("calls_")) {
+		return false;
+	}
+	return true;
 }
 
 void FinishManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,

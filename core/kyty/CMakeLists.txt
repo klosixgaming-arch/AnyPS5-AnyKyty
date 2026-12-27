@@ -276,6 +276,8 @@ set(KYTY_SHIM_MEMORY_SOURCES "${KYTY_SHIM_SOURCE_DIR}/MemoryBacking.cpp" "${KYTY
 set_source_files_properties(${KYTY_SHIM_MEMORY_SOURCES} PROPERTIES INCLUDE_DIRECTORIES "${ANYPS5_SOURCE_DIR}/core/libs")
 set_source_files_properties("${KYTY_SHIM_SOURCE_DIR}/MemoryBacking.cpp" PROPERTIES COMPILE_OPTIONS -fexceptions)
 list(APPEND KYTY_GPU_SOURCES ${KYTY_SHIM_MEMORY_SOURCES})
+set(KYTY_PRECACHE_SOURCE_DIR "${ANYPS5_SOURCE_DIR}/tools/precache")
+list(APPEND KYTY_GPU_SOURCES "${KYTY_PRECACHE_SOURCE_DIR}/ComputePrepare.cpp")
 
 add_library(kyty_gpu STATIC ${KYTY_GPU_SOURCES})
 add_dependencies(kyty_gpu kyty_gpu_shaders kyty_shader_store_stamp kyty_host_gpu_stamp)
@@ -292,6 +294,7 @@ target_include_directories(kyty_gpu SYSTEM
         "${KYTY_THIRD_PARTY_DIR}/VulkanMemoryAllocator/include"
         "${KYTY_THIRD_PARTY_DIR}/SPIRV-Headers/include"
     PRIVATE
+        "${KYTY_PRECACHE_SOURCE_DIR}"
         "${KYTY_THIRD_PARTY_DIR}/stb"
         "${KYTY_THIRD_PARTY_DIR}/zstd/lib"
         "${KYTY_THIRD_PARTY_DIR}/ffx-api"

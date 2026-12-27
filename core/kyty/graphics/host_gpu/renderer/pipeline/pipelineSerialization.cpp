@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -112,16 +113,62 @@ std::filesystem::path SelectShaderStorePath(const std::filesystem::path& path, s
 	head.resize(read);
 	if (head.size() == header.size() && std::ranges::equal(head, header)) return path;
 	if (head.size() < sizeof(uint64_t)) return path;
-	uint64_t existing_stamp = 0;
-	std::memcpy(&existing_stamp, head.data(), sizeof(existing_stamp));
-	if (existing_stamp != current_stamp &&
-	    existing_stamp != (current_stamp ^ StructuredJumpTablesStampMask)) {
-		return path;
-	}
 	const auto profile_hash = XXH3_64bits(header.data(), header.size());
 	return path.parent_path() /
 	       Common::PathFromUtf8(fmt::format("{}.{:016x}{}", Common::PathToString(path.stem()), profile_hash,
 	                                        Common::PathToString(path.extension())));
+}
+
+size_t PruneOldShaderStores(const std::filesystem::path& base_path, const std::filesystem::path& active_path,
+                            size_t max_keep) {
+	if (base_path.empty() || max_keep == 0) return 0;
+	const auto dir    = base_path.parent_path().empty() ? std::filesystem::path(".") : base_path.parent_path();
+	const auto prefix = Common::PathToString(base_path.stem()) + ".";
+	const auto ext    = Common::PathToString(base_path.extension());
+	if (ext.empty()) return 0;
+
+	const auto is_hex16 = [](std::string_view text) {
+		return text.size() == 16 &&
+		       std::ranges::all_of(text, [](unsigned char c) { return std::isxdigit(c) != 0; });
+	};
+	struct StoreEntry {
+		std::filesystem::path           path;
+		std::filesystem::file_time_type mtime;
+	};
+	std::error_code          error;
+	std::vector<StoreEntry>  siblings;
+	size_t                   kept_pinned = 0;
+	if (std::filesystem::is_regular_file(base_path, error) && !error) ++kept_pinned;
+	error.clear();
+	if (active_path != base_path && std::filesystem::is_regular_file(active_path, error) && !error) ++kept_pinned;
+	error.clear();
+
+	for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
+		std::error_code entry_ec;
+		if (!it->is_regular_file(entry_ec) || entry_ec) continue;
+		const auto name = Common::PathToString(it->path().filename());
+		if (!name.starts_with(prefix) || !name.ends_with(ext)) continue;
+		if (name.size() != prefix.size() + 16 + ext.size()) continue;
+		const std::string_view hash_part(name.data() + prefix.size(), 16);
+		if (!is_hex16(hash_part)) continue;
+		const auto path = it->path();
+		if (path == base_path || path == active_path) continue;
+		const auto mtime = it->last_write_time(entry_ec);
+		if (entry_ec) continue;
+		siblings.push_back({path, mtime});
+	}
+	std::ranges::sort(siblings, [](const StoreEntry& a, const StoreEntry& b) { return a.mtime > b.mtime; });
+	const size_t keep_siblings = max_keep > kept_pinned ? max_keep - kept_pinned : 0;
+	size_t       removed       = 0;
+	for (size_t i = keep_siblings; i < siblings.size(); ++i) {
+		std::error_code rm_ec;
+		if (std::filesystem::remove(siblings[i].path, rm_ec) && !rm_ec) ++removed;
+		rm_ec.clear();
+		auto idx_path = siblings[i].path;
+		idx_path += ".idx";
+		std::filesystem::remove(idx_path, rm_ec);
+	}
+	return removed;
 }
 
 struct PipelineCache::StoreRecord {
@@ -462,11 +509,63 @@ struct ShaderStoreWriter::IndexState {
 	uint64_t                          base_kept     = 0;
 	uint64_t                          written_bytes = 0;
 	bool                              write_failed  = false;
+	bool                              base_loaded   = false;
+	std::vector<StoreIndexChunkDesc>  base_descs;
+	std::vector<std::vector<uint8_t>> base_chunks;
 	SeenProgramSet                    seen_programs;
 	std::vector<StoreIndexEntry>      pending_entries;
 	std::vector<StoreIndexChunkDesc>  new_descs;
 	std::vector<std::vector<uint8_t>> new_chunks;
 };
+
+void ShaderStoreWriter::WriteCombinedIndex(ShaderStoreWriter::IndexState& index) {
+	if (index.write_failed || (index.pending_entries.empty() && index.new_chunks.empty())) {
+		return;
+	}
+	const auto store_file = StoreFile::Open(index.path);
+	if (store_file == nullptr) {
+		return;
+	}
+	if (!index.base_loaded && index.base_kept > index.header.size()) {
+		ParsedIndexFile existing;
+		if (!OpenStoreIndexFile(index.path, *store_file, index.written_bytes, index.header, existing) ||
+		    existing.kept_bytes != index.base_kept) {
+			return;
+		}
+		index.base_descs = std::move(existing.descs);
+		index.base_chunks.reserve(index.base_descs.size());
+		for (size_t c = 0; c < index.base_descs.size(); ++c) {
+			const auto span = std::span<const uint8_t>(existing.bytes)
+			                      .subspan(existing.chunk_offsets[c], index.base_descs[c].compressed_size);
+			index.base_chunks.emplace_back(span.begin(), span.end());
+		}
+		index.base_loaded = true;
+	}
+	StoreIndexChunkDesc  tail_desc;
+	std::vector<uint8_t> tail_chunk;
+	const bool           has_tail = !index.pending_entries.empty();
+	if (has_tail && !CompressIndexChunk(index.pending_entries, tail_desc, tail_chunk)) {
+		return;
+	}
+	std::vector<StoreIndexChunkDesc>      all_descs;
+	std::vector<std::span<const uint8_t>> all_chunks;
+	const size_t total_chunks = index.base_descs.size() + index.new_descs.size() + (has_tail ? 1u : 0u);
+	all_descs.reserve(total_chunks);
+	all_chunks.reserve(total_chunks);
+	for (size_t i = 0; i < index.base_descs.size(); ++i) {
+		all_descs.push_back(index.base_descs[i]);
+		all_chunks.emplace_back(index.base_chunks[i]);
+	}
+	for (size_t i = 0; i < index.new_descs.size(); ++i) {
+		all_descs.push_back(index.new_descs[i]);
+		all_chunks.emplace_back(index.new_chunks[i]);
+	}
+	if (has_tail) {
+		all_descs.push_back(tail_desc);
+		all_chunks.emplace_back(tail_chunk);
+	}
+	WriteStoreIndexChunks(index.path, *store_file, index.written_bytes, index.header, all_descs, all_chunks);
+}
 
 ShaderStoreWriter::ShaderStoreWriter() {
 	m_thread = std::jthread([this](std::stop_token stop) {
@@ -575,7 +674,24 @@ void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
 			m_index->new_descs.push_back(desc);
 			m_index->new_chunks.push_back(std::move(chunk));
 			m_index->pending_entries.clear();
+			m_file.Flush();
+		} else {
+			bool queue_empty = false;
+			{
+				std::scoped_lock lock(m_mutex);
+				queue_empty = m_jobs.empty();
+			}
+			if (queue_empty) m_file.Flush();
 		}
+	});
+}
+
+void ShaderStoreWriter::CheckpointIndex() {
+	Post([this] {
+		if (!m_index || m_index->write_failed || m_file.IsInvalid()) return;
+		if (m_index->pending_entries.empty() && m_index->new_chunks.empty()) return;
+		if (!m_file.Flush()) return;
+		WriteCombinedIndex(*m_index);
 	});
 }
 
@@ -594,56 +710,18 @@ void ShaderStoreWriter::Finish() {
 	if (m_file.IsInvalid()) {
 		return;
 	}
-	if (index->write_failed || (index->pending_entries.empty() && index->new_chunks.empty())) {
-		m_file.Flush();
-		m_file.Close();
-		return;
-	}
-	if (!index->pending_entries.empty()) {
+	if (!index->write_failed && !index->pending_entries.empty()) {
 		StoreIndexChunkDesc  desc;
 		std::vector<uint8_t> chunk;
-		if (!CompressIndexChunk(index->pending_entries, desc, chunk)) {
-			m_file.Flush();
-			m_file.Close();
-			return;
+		if (CompressIndexChunk(index->pending_entries, desc, chunk)) {
+			index->new_descs.push_back(desc);
+			index->new_chunks.push_back(std::move(chunk));
+			index->pending_entries.clear();
 		}
-		index->new_descs.push_back(desc);
-		index->new_chunks.push_back(std::move(chunk));
-		index->pending_entries.clear();
 	}
 	m_file.Flush();
 	m_file.Close();
-	const auto store_file = StoreFile::Open(index->path);
-	if (store_file == nullptr) {
-		return;
-	}
-	std::vector<StoreIndexChunkDesc>      all_descs;
-	std::vector<std::span<const uint8_t>> all_chunks;
-	ParsedIndexFile                       existing;
-	if (index->base_kept == index->header.size()) {
-		all_descs = index->new_descs;
-		all_chunks.reserve(index->new_chunks.size());
-		for (const auto& chunk: index->new_chunks) {
-			all_chunks.emplace_back(chunk);
-		}
-	} else {
-		if (!OpenStoreIndexFile(index->path, *store_file, index->written_bytes, index->header, existing) ||
-		    existing.kept_bytes != index->base_kept) {
-			return;
-		}
-		all_descs.reserve(existing.descs.size() + index->new_descs.size());
-		all_descs.insert(all_descs.end(), existing.descs.begin(), existing.descs.end());
-		all_descs.insert(all_descs.end(), index->new_descs.begin(), index->new_descs.end());
-		all_chunks.reserve(existing.descs.size() + index->new_chunks.size());
-		for (size_t c = 0; c < existing.descs.size(); ++c) {
-			all_chunks.push_back(
-			    std::span<const uint8_t>(existing.bytes).subspan(existing.chunk_offsets[c], existing.descs[c].compressed_size));
-		}
-		for (const auto& chunk: index->new_chunks) {
-			all_chunks.emplace_back(chunk);
-		}
-	}
-	WriteStoreIndexChunks(index->path, *store_file, index->written_bytes, index->header, all_descs, all_chunks);
+	WriteCombinedIndex(*index);
 }
 
 size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header) {

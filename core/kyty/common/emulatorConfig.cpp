@@ -93,6 +93,10 @@ bool ShaderCacheEnabled() {
 	return g_config->shader_cache_enabled;
 }
 
+bool AutoPrecookEnabled() {
+	return g_config->auto_precook_enabled;
+}
+
 bool PipelineManifestEnabled() {
 	return g_config->pipeline_manifest_enabled;
 }

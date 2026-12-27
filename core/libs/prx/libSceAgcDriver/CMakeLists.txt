@@ -109,7 +109,7 @@ if(BUILD_TESTING)
     set_tests_properties(kyty_shim_system_content PROPERTIES TIMEOUT 20)
     endif()
     add_test_executable(kyty_variant_bench KytyShim/tools/VariantBench.cpp KytyShim/tools/ShaderDryRun.cpp
-            KytyShim/tools/PrepareCoverage.cpp KytyShim/tools/KeyCensus.cpp ${CMAKE_SOURCE_DIR}/tools/precache/ComputePrepare.cpp
+            KytyShim/tools/PrepareCoverage.cpp KytyShim/tools/KeyCensus.cpp
             KytyShim/src/Log.cpp)
     target_include_directories(kyty_variant_bench PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
             ${CMAKE_SOURCE_DIR}/tools/precache)
@@ -218,10 +218,10 @@ if(NOT ANYPS5_KYTY_DLL)
         set_target_properties(kyty_precache_xxhash PROPERTIES PREFIX "" OUTPUT_NAME "xxhash"
                 RUNTIME_OUTPUT_DIRECTORY "${precacheToolsDir}")
         add_executable(kyty_precache EXCLUDE_FROM_ALL
-                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp ${precacheSources}/ComputePrepare.cpp
+                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp
                 KytyShim/src/Config.cpp KytyShim/src/NativeRt.cpp KytyShim/src/Log.cpp KytyShim/src/EmuTls.cpp)
         add_dependencies(kyty_precache agc_trace_revision libSceAgcDriver kyty_precache_xxhash)
-        target_include_directories(kyty_precache PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated)
+        target_include_directories(kyty_precache PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated ${precacheSources})
         target_include_directories(kyty_precache SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
                 ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
         target_link_libraries(kyty_precache PRIVATE Kyty::gpu libkernel libc)

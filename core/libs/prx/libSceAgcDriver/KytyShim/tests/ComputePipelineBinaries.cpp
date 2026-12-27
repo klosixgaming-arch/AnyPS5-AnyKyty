@@ -9,6 +9,7 @@
 #include "graphics/presentation/window.h"
 
 #include <spirv-tools/libspirv.hpp>
+#include <xxhash.h>
 #include <zstd.h>
 
 #include <array>
@@ -399,6 +400,65 @@ void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderM
 	Destroy(graphics, pipeline);
 	Check(Restore(graphics, pipeline, module), "the file written again after a " + what + " file is not restored");
 	Destroy(graphics, pipeline);
+}
+
+void CheckSiblingDeviceUuidReuse(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module,
+                                 const fs::path& parent_directory) {
+	if (graphics.driver_id != vk::DriverId::eNvidiaProprietary) return;
+	const auto saved_dir = graphics.compute_pipeline_binary_directory;
+	const auto sibling_dir = parent_directory / "sibling-uuid";
+	std::error_code ec;
+	fs::remove_all(sibling_dir, ec);
+	fs::create_directories(sibling_dir, ec);
+	graphics.compute_pipeline_binary_directory = sibling_dir;
+
+	PipelineCache::Pipeline pipeline;
+	Require(Create(graphics, pipeline, module, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+	        "sibling UUID test could not create initial compute pipeline");
+	Destroy(graphics, pipeline);
+
+	fs::path active_bin;
+	for (const auto& entry: fs::directory_iterator(sibling_dir)) {
+		if (entry.path().extension() == ".bin") active_bin = entry.path();
+	}
+	Require(!active_bin.empty(), "sibling UUID test did not find saved .bin file");
+	const auto active_name   = active_bin.filename().string();
+	const auto pipeline_part = active_name.substr(17);
+	const auto orig_records  = RecordPaths(active_bin);
+	auto       bytes         = ReadFile(active_bin);
+	Require(bytes.size() >= HeaderSize, "sibling UUID test binary header truncated");
+	bytes[28] = static_cast<char>(static_cast<uint8_t>(bytes[28]) ^ 0xffu);
+	uint32_t dev_size = 0;
+	std::memcpy(&dev_size, bytes.data() + 8, sizeof(dev_size));
+	Require(dev_size == 32u, "sibling UUID test unexpected device key size");
+	const uint64_t sibling_hash = XXH3_64bits(bytes.data() + 12, dev_size);
+	char           sibling_prefix[20];
+	std::snprintf(sibling_prefix, sizeof(sibling_prefix), "%016llx", static_cast<unsigned long long>(sibling_hash));
+	const auto sibling_bin = sibling_dir / (std::string(sibling_prefix) + "-" + pipeline_part);
+	for (const auto& rec: orig_records) {
+		const auto rec_name = rec.filename().string();
+		const auto dst_rec  = sibling_dir / (std::string(sibling_prefix) + rec_name.substr(16));
+		fs::rename(rec, dst_rec);
+	}
+	WriteFile(sibling_bin, bytes);
+	fs::remove(active_bin);
+	Require(!fs::exists(active_bin), "sibling UUID test could not remove active .bin");
+
+	const uint64_t before_compiles = DriverPipelineCompileCount();
+	const auto     status          = Create(graphics, pipeline, module, ComputePipelineCacheMode::Full);
+	Check(status == vk::Result::eSuccess && pipeline.pipeline != nullptr,
+	      "NVIDIA sibling pipelineCacheUUID binary was not reused");
+	Check(DriverPipelineCompileCount() == before_compiles,
+	      "NVIDIA sibling pipelineCacheUUID reuse triggered a driver compile");
+	if (status == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
+		Check(dispatcher.Run(pipeline, 71u) == Expected(71u, BigSteps),
+		      "NVIDIA sibling-reused pipeline computes a wrong value");
+	}
+	Destroy(graphics, pipeline);
+	Check(fs::exists(active_bin), "NVIDIA sibling-reused binary was not promoted to the active device key");
+
+	graphics.compute_pipeline_binary_directory = saved_dir;
+	fs::remove_all(sibling_dir, ec);
 }
 
 void RefusedRecord(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module, const fs::path& path,
@@ -1228,6 +1288,7 @@ int Run(GraphicContext& graphics) {
 			Destroy(graphics, pipeline);
 #endif
 
+			CheckSiblingDeviceUuidReuse(graphics, dispatcher, big, directory);
 			CheckSharedRecords(directory);
 			if (g_failures == 0) {
 				std::printf("%s: ok (%s, %u words, index %ju bytes, records %ju bytes, compile %.1f ms, restore %.1f ms)\n",

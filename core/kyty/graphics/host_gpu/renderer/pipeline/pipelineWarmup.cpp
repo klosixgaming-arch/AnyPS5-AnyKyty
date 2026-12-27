@@ -111,8 +111,11 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	const auto store_path = SelectShaderStorePath(path, header, stamp);
 	if (store_path != path) {
 		Log::WriteToConsoleAndLog(fmt::format(
-		    "Shader cache: preserving {} (different profile); using {}\n", Common::PathToString(path),
+		    "Shader cache: preserving {} (different build or profile); using {}\n", Common::PathToString(path),
 		    Common::PathToString(store_path)));
+	}
+	if (const auto pruned = PruneOldShaderStores(path, store_path); pruned != 0) {
+		Log::WriteToConsoleAndLog(fmt::format("Shader cache: removed {} older shader store(s)\n", pruned));
 	}
 	const bool existed = Common::File::IsFileExisting(store_path);
 	uint64_t   store_bytes = 0;

@@ -88,7 +88,8 @@ bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std
 [[nodiscard]] bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
                                                  const ShaderRecompiler::IR::ResourcePlan& plan,
                                                  ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                                 std::string& refusal);
+                                                 std::string& refusal, bool* adapted = nullptr);
+[[nodiscard]] bool ManifestGuestTraversalWorthRetrying(std::string_view refusal);
 void FinishManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
                                   bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
                                   ShaderRecompiler::IR::ResourceSpecialization* addressed = nullptr);

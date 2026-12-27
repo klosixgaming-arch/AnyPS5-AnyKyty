@@ -573,12 +573,14 @@ public:
 	explicit operator bool() const { return m_open.load(std::memory_order_acquire); }
 	void SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys);
 	void Append(std::vector<uint8_t>&& record);
+	void CheckpointIndex();
 	void Post(Common::UniqueFunction<void>&& job);
 	void Finish();
 
 private:
 	friend struct PipelineCacheTestAccess;
 	struct IndexState;
+	static void WriteCombinedIndex(IndexState& index);
 
 	std::atomic<bool>                        m_open {false};
 	bool                                     m_finished = false;
@@ -1599,6 +1601,8 @@ private:
 	bool ProvideCode(uint64_t hash, std::span<const uint32_t> code, bool from_guest);
 	void PrepareSamplerCandidatePlan(uint32_t index, std::span<const uint32_t> code, const std::stop_token& stop);
 	void CodeStoreThread(const std::stop_token& stop);
+	bool RunAutoPrecook(const std::stop_token&                                          stop,
+	                    const std::function<void(uint64_t, std::span<const uint32_t>)>& append);
 	bool ScanGameFiles(const std::stop_token&                                          stop,
 	                   const std::function<void(uint64_t, std::span<const uint32_t>)>& append);
 	void ManifestWorker(const std::stop_token& stop, bool allow_large, bool prefer_translation);
@@ -1630,6 +1634,7 @@ private:
 	    uint32_t push_data_cursor, bool generic_graphics = false,
 	    std::span<const uint32_t> function_code = {}) const KYTY_REQUIRES(m_program_lock);
 	void ManifestProgress(bool force);
+	void RequestManifestSave(bool urgent);
 	void SaveManifestRecording();
 	void RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module);
 	struct ManifestBacklog {
@@ -1684,6 +1689,8 @@ std::string PipelineCacheTitleStem(const std::string& title);
 uint64_t ShaderStoreBuildStamp();
 std::filesystem::path SelectShaderStorePath(const std::filesystem::path& path, std::span<const uint8_t> header,
                                             uint64_t current_stamp);
+size_t PruneOldShaderStores(const std::filesystem::path& base_path, const std::filesystem::path& active_path,
+                            size_t max_keep = 3);
 std::string StoreMismatch(std::span<const uint8_t> bytes, std::span<const uint8_t> header, uint64_t current_stamp);
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp);
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);

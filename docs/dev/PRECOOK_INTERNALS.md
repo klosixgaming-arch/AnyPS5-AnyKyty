@@ -4,6 +4,21 @@ How the precook pipeline works, for someone who changes it or has to explain a m
 
 The goal is that a title started for the first time compiles nothing while it runs: no shader translation, no driver pipeline compilation, no wait on either. What a precook cannot cover is a gap to fix in the translator or in the keys, never a reason to record more play sessions.
 
+## Automatic first-run precook and cook-once durability
+
+When `KYTY_AUTO_PRECOOK=1` (default), `PipelineCache::HasStartupPipelineData()` and `OpenManifest()` check `IsAutoPrecookNeeded()` for the active cache directory, title stem, and `/app0` path. If neither `<STEM>.compute.kpm` nor `<STEM>.shared.kpm` exists and no matching `<STEM>.autoprecook` receipt is present, `CodeStoreThread` runs `RunAutoPrecook()` before guest entry:
+
+- Scans `/app0` exhaustively with `ScanShaderFiles`, streaming discovered shader programs to `<STEM>.code` and collecting compute creation headers with `ExtractComputeRecipesFromBytes()` (matching `tools/compute_recipes.py`).
+- Prepares compute manifest modules in parallel via the shared `PrepareComputeModules()` in `tools/precache/ComputePrepare.cpp`, writes `<STEM>.compute.kpm` atomically, merges any packaged `.kpm` manifests, and feeds the resulting jobs to the startup `ManifestWorker` pool.
+- Records `<STEM>.autoprecook` atomically after completion so subsequent launches skip the scan.
+
+Additional cook-once durability safeguards:
+
+- **Compute specialization adaptation and pruning**: `ResolveManifestSpecialization()` adapts non-generic compute recipes whose root counts drifted across recompiler changes (while still rejecting corrupt out-of-bounds `indirect_root` indices). `BuildManifestModule()` skips wasted guest-traversal retries on permanent non-RT refusals (`ManifestGuestTraversalWorthRetrying()`), records adapted specializations, and marks unreferenced stale compute entries for removal when saving `.kpm`.
+- **Non-destructive shader store selection**: `SelectShaderStorePath()` preserves existing `.shaders` stores across build stamp and profile changes by opening `<TITLE>.<profile_hash>.shaders` instead of overwriting the base store. `PruneOldShaderStores()` keeps the base store, active store, and up to 3 total stores per title.
+- **NVIDIA sibling binary reuse**: When a primary `<device_hash>-<pipeline_hash>.bin` lookup misses on NVIDIA, `CreatePipelineWithBinary()` checks sibling `.bin` files in the same directory whose `(vendorID, deviceID, driverVersion, driver_id)` match (differing only in `pipelineCacheUUID`, e.g. `DISPLAY` set vs unset). Valid hits are promoted to the active device key.
+- **Crash-resilient incremental flushing**: `ShaderStoreWriter` flushes `.shaders` on every index chunk and queue drain, and `CheckpointIndex()` writes `.shaders.idx` atomically at startup completion without closing the writer. `CodeStoreThread` flushes `.code` on append, and the manifest saver wakes on a 2-second debounce or immediately after startup completion and slow (>= 250 ms) runtime module builds.
+
 ## Contents
 
 - [The pipeline](#the-pipeline)

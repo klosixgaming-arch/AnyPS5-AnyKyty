@@ -2,6 +2,10 @@
 
 A PS5 title ships its shaders as GPU machine code. AnyKyty translates each one to SPIR-V, builds the Vulkan pipelines that use them, and the GPU driver compiles those pipelines. Done while you play, this freezes the game for seconds to minutes. **Precooking** moves that work ahead of play, before you start the title.
 
+**Automatic first-run precook is on by default (`KYTY_AUTO_PRECOOK=1`).** On a title's first launch with no existing compute or shared manifest and no matching `.autoprecook` receipt, AnyKyty automatically scans `/app0`, extracts compute shader creation headers, writes `<STEM>.code`, `<STEM>.compute.kpm`, and `<STEM>.autoprecook`, and cooks those shaders on the startup loading screen before guest entry. Subsequent launches skip the scan, restore from the indexed `.shaders` store and `.compute-v1/` binaries, and reuse cached shaders without recompiling. Set `KYTY_AUTO_PRECOOK=0` to disable automatic scanning.
+
+For offline/CI precooking, full graphics effect bundle preparation, or crash-isolated recovery on large titles, use the manual tools below.
+
 A clean precook from the title's files alone prepares the compute pipelines and, when the title ships a readable effect bundle, the graphics stage libraries (step 3c). Because step 3c prepares stage libraries rather than full linked graphics pipelines, a first launch without a play manifest may still compile full graphics pipelines, auxiliary pipelines, and any shader that cannot be translated off line. Merging the session back into the store after you quit (step 8) records that play manifest (step 3d), and the next precook picks up those pipelines so later launches compile nothing.
 
 This guide takes you through building, storing, running, and auditing a precook. [PRECOOK_INTERNALS.md](../dev/PRECOOK_INTERNALS.md) explains how the pieces fit, for contributors.
