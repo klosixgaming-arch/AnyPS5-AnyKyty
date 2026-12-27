@@ -163,7 +163,7 @@ public:
 
 	[[nodiscard]] bool AllBacked(uint64_t first, uint64_t end) const {
 		if (end > BucketCount * BucketPages) return false;
-		if (first + 1u == end) [[likely]] {
+		if (first < end && first + 1u == end) [[likely]] {
 			const auto* bucket = m_buckets[first / BucketPages].load(std::memory_order_acquire);
 			if (bucket == nullptr) return false;
 			const auto idx = first % BucketPages;
