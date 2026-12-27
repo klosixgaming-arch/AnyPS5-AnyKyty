@@ -2553,6 +2553,14 @@ void endReadTrapPublication() noexcept {
 }
 
 const bool g_trapsOpened = (ReadTraps::Get(), true);
+#else
+void noteReadTrapProtectionChange(std::uintptr_t, std::uintptr_t) noexcept {}
+
+bool beginReadTrapPublication(std::uintptr_t, std::uintptr_t) noexcept {
+    return true;
+}
+
+void endReadTrapPublication() noexcept {}
 #endif
 #elif defined(__APPLE__)
 class Watch {
