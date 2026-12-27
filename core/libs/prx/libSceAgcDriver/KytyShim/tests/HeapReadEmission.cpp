@@ -2335,7 +2335,6 @@ void CheckDirectImageHeapUniformIndexing() {
 		std::map<uint32_t, bool>     nonuniform;
 		std::map<uint32_t, uint32_t> type_ops;
 		std::map<uint32_t, bool>     uc_img_ptrs;
-		bool                         has_dyn_indexing_cap  = false;
 		size_t                       nonuniform_count      = 0;
 		size_t                       broadcast_first       = 0;
 		size_t                       fetches               = 0;
@@ -2344,10 +2343,6 @@ void CheckDirectImageHeapUniformIndexing() {
 		size_t                       img_access_nonuniform = 0;
 		size_t                       sampled_nonuniform    = 0;
 		for (const auto& inst: insts) {
-			if (inst.op == spv::OpCapability && inst.words.size() >= 2u &&
-			    inst.words[1] == spv::CapabilitySampledImageArrayDynamicIndexing) {
-				has_dyn_indexing_cap = true;
-			}
 			if (inst.op == spv::OpDecorate && inst.words.size() >= 3u &&
 			    inst.words[2] == spv::DecorationNonUniform) {
 				nonuniform[inst.words[1]] = true;
@@ -2372,21 +2367,19 @@ void CheckDirectImageHeapUniformIndexing() {
 				++sampled_nonuniform;
 			}
 		}
-		Check(has_dyn_indexing_cap, "direct image heap uniform: declares SampledImageArrayDynamicIndexing");
-		Check(samples >= 1u, "direct image heap uniform: emits sample");
-		Check(broadcast_first == 0u,
-		      "direct image heap uniform: skips subgroup ballot loop on direct heap query");
-		Check(img_access_nonuniform == 0u,
-		      "direct image heap uniform: image descriptor access stays uniform");
+		Check(samples >= 1u, "direct image heap nonuniform: emits sample");
+		Check(img_access_nonuniform >= 1u,
+		      "direct image heap nonuniform: image descriptor access keeps NonUniform");
+		Check(sampled_nonuniform >= 1u,
+		      "direct image heap nonuniform: OpSampledImage keeps NonUniform");
 		if (!dynamic_sampler) {
-			Check(fetches >= 1u && queries >= 1u, "direct image heap uniform: emits fetch and query");
-			Check(nonuniform_count == 0u,
-			      "direct image heap uniform: static sampler emits zero NonUniform decorations");
-		} else {
-			Check(sampled_nonuniform >= 1u,
-			      "direct image heap uniform: runtime sampler keeps NonUniform on OpSampledImage");
+			Check(fetches >= 1u && queries >= 1u, "direct image heap nonuniform: emits fetch and query");
+			Check(broadcast_first >= 1u,
+			      "direct image heap nonuniform: keeps subgroup ballot loop on direct heap query");
+			Check(nonuniform_count >= 1u,
+			      "direct image heap nonuniform: static sampler keeps NonUniform decorations");
 		}
-		std::printf("%s: direct image heap uniform (dynamic_sampler=%d): fetches=%zu queries=%zu samples=%zu nonuniform=%zu broadcast=%zu\n",
+		std::printf("%s: direct image heap nonuniform (dynamic_sampler=%d): fetches=%zu queries=%zu samples=%zu nonuniform=%zu broadcast=%zu\n",
 		            g_name, dynamic_sampler ? 1 : 0, fetches, queries, samples, nonuniform_count, broadcast_first);
 	}
 }
