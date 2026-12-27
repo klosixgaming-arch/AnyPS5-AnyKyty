@@ -9,9 +9,16 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
+
+enum class AutoPrecookFileTier : uint8_t {
+	SkipMedia,
+	Exhaustive,
+	StridedProbe,
+};
 
 struct ExtractedComputeRecipe {
 	uint64_t      code_hash = 0;
@@ -34,8 +41,17 @@ struct AutoPrecookReceipt {
 bool WriteAutoPrecookReceipt(const std::filesystem::path& path, const AutoPrecookReceipt& receipt);
 [[nodiscard]] bool AutoPrecookReceiptMatches(const AutoPrecookReceipt& receipt, const std::string& canonical_root);
 
-[[nodiscard]] bool IsAutoPrecookNeeded(const std::filesystem::path& cache_dir, const std::string& stem,
-                                       const std::filesystem::path& app_root);
+[[nodiscard]] bool IsAutoPrecookNeeded(const std::filesystem::path&           cache_dir, const std::string& stem,
+                                       const std::filesystem::path&           app_root,
+                                       std::span<const std::filesystem::path> manifest_dirs = {});
+
+[[nodiscard]] AutoPrecookFileTier ClassifyAutoPrecookRawFile(const std::filesystem::path& path, uint64_t file_size);
+
+[[nodiscard]] std::filesystem::path StaleComputePath(const std::filesystem::path& cache_dir, const std::string& stem);
+[[nodiscard]] std::unordered_set<uint64_t> ReadStaleComputeIdentities(const std::filesystem::path& path,
+                                                                      uint64_t                     build_stamp);
+bool WriteStaleComputeIdentities(const std::filesystem::path& path, uint64_t build_stamp,
+                                 const std::unordered_set<uint64_t>& identities);
 
 void ExtractComputeRecipesFromBytes(std::span<const uint8_t> data, std::vector<ExtractedComputeRecipe>& out);
 

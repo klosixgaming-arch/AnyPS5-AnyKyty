@@ -1553,10 +1553,15 @@ private:
 	bool CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                            const ModuleMap& modules);
 
-	std::unordered_set<uint64_t> m_baked_stride_programs;
+	mutable Common::AnnotatedMutex m_baked_stride_mutex;
+	std::unordered_set<uint64_t>   m_baked_stride_programs KYTY_GUARDED_BY(m_baked_stride_mutex);
+	[[nodiscard]] bool HasBakedStrideProgram(uint64_t program_hash) const {
+		const Common::ScopedLock lock(m_baked_stride_mutex);
+		return m_baked_stride_programs.contains(program_hash);
+	}
 	[[nodiscard]] bool RuntimeStride(ShaderType stage, uint64_t program_hash) const {
 		return stage == ShaderType::Vertex || stage == ShaderType::Mesh || stage == ShaderType::Pixel ||
-		       (stage == ShaderType::Compute && !m_baked_stride_programs.contains(program_hash));
+		       (stage == ShaderType::Compute && !HasBakedStrideProgram(program_hash));
 	}
 	void DecideRuntimeStrides(std::span<PipelineManifest*> manifests);
 
@@ -1614,7 +1619,8 @@ private:
 	[[nodiscard]] bool ManifestStartupLoading() const;
 	bool LoadStartupComputeNow(const ShaderModule& module);
 	void NoteStartupFirstUseLoad();
-	std::pair<uint32_t, uint32_t> AddManifestRecords(PipelineManifest& loaded);
+	std::pair<uint32_t, uint32_t> AddManifestRecords(PipelineManifest& loaded,
+	                                                 std::string_view  source_label = {});
 	void ReloadSharedManifest();
 	void BuildManifestModule(uint32_t index, std::span<const uint32_t> code,
 	                         std::span<const uint32_t> back_code, const std::stop_token& stop, bool guest_traversal = false);

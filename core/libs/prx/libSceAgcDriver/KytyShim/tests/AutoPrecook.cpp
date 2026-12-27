@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/pipeline/autoPrecook.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <algorithm>
@@ -111,6 +112,16 @@ void TestExtractComputeRecipes() {
 	auto too_big = MakeSyntheticCreationRecord(0, 64, 64, 1, 0, 0, 0, 0, 0);
 	ExtractComputeRecipesFromBytes(too_big, out);
 	Check(out.empty(), "compute creation header exceeding 1024 threads ignored");
+
+	auto overflow_off = MakeSyntheticCreationRecord(0, 64, 1, 1, 0x00010000u, 0x0000008eu, 0u, 0u, 0u);
+	WriteI64(overflow_off, 32, INT64_MAX);
+	ExtractComputeRecipesFromBytes(overflow_off, out);
+	Check(out.empty(), "compute creation header with overflowing reg offset ignored");
+
+	auto neg_off = MakeSyntheticCreationRecord(0, 64, 1, 1, 0x00010000u, 0x0000008eu, 0u, 0u, 0u);
+	WriteI64(neg_off, 40, INT64_MIN);
+	ExtractComputeRecipesFromBytes(neg_off, out);
+	Check(out.empty(), "compute creation header with negative special offset ignored");
 }
 
 void TestLeafFunctions() {
@@ -164,6 +175,77 @@ void TestReceiptAndNeeded(const fs::path& dir) {
 		out << "# kyty pipeline manifest v1\n";
 	}
 	Check(!IsAutoPrecookNeeded(cache_dir, stem, app_dir), "existing compute.kpm skips auto precook");
+	fs::remove(cache_dir / (stem + ".compute.kpm"));
+
+	const fs::path asset_dir = dir / "assets";
+	fs::create_directories(asset_dir);
+	{
+		std::ofstream out(asset_dir / (stem + ".shared.kpm"));
+		out << "# kyty pipeline manifest v1\n";
+	}
+	const std::array<fs::path, 2> manifest_dirs {asset_dir, cache_dir};
+	Check(!IsAutoPrecookNeeded(cache_dir, stem, app_dir, manifest_dirs),
+	      "shipped shared.kpm in asset folder skips auto precook");
+
+	Check(ClassifyAutoPrecookRawFile("eboot.bin", 200ull << 20u) == AutoPrecookFileTier::Exhaustive,
+	      "eboot.bin classified as exhaustive");
+	Check(ClassifyAutoPrecookRawFile("shaders.rpf", 250ull << 20u) == AutoPrecookFileTier::Exhaustive,
+	      "shaders.rpf classified as exhaustive");
+	Check(ClassifyAutoPrecookRawFile("shaderps5_final.cache", 200ull << 20u) == AutoPrecookFileTier::Exhaustive,
+	      "shader cache classified as exhaustive");
+	Check(ClassifyAutoPrecookRawFile("small_data.bin", 32ull << 20u) == AutoPrecookFileTier::Exhaustive,
+	      "small raw file classified as exhaustive");
+	Check(ClassifyAutoPrecookRawFile("levels_concat.rpf", 190ull << 30u) == AutoPrecookFileTier::StridedProbe,
+	      "huge non-shader archive classified as strided probe");
+	Check(ClassifyAutoPrecookRawFile("resources.assets.resS", 2ull << 30u) == AutoPrecookFileTier::SkipMedia,
+	      "Unity .resS classified as media skip");
+	Check(ClassifyAutoPrecookRawFile("intro.bk2", 2ull << 30u) == AutoPrecookFileTier::SkipMedia,
+	      "Bink video classified as media skip");
+
+	const fs::path stale_path = StaleComputePath(cache_dir, stem);
+	const std::unordered_set<uint64_t> stale_ids {0x1111111111111111ull, 0xabcdef0123456789ull};
+	Check(WriteStaleComputeIdentities(stale_path, 0x4242424242424242ull, stale_ids),
+	      "stale compute sidecar written atomically");
+	const auto loaded_stale = ReadStaleComputeIdentities(stale_path, 0x4242424242424242ull);
+	Check(loaded_stale == stale_ids, "stale compute sidecar round-trips on matching stamp");
+	Check(ReadStaleComputeIdentities(stale_path, 0x9999999999999999ull).empty(),
+	      "stale compute sidecar expires on different build stamp");
+
+	PipelineManifest prune_manifest;
+	ManifestModule   stale_cs;
+	stale_cs.stage     = ShaderType::Compute;
+	stale_cs.code_hash = 0x1111ull;
+	stale_cs.input     = ShaderComputeInputInfo {};
+	stale_cs.specialization.buffers.resize(1);
+	ManifestModule keep_vs;
+	keep_vs.stage     = ShaderType::Vertex;
+	keep_vs.code_hash = 0x2222ull;
+	keep_vs.input     = ShaderVertexInputInfo {};
+	keep_vs.specialization.buffers.resize(2);
+	keep_vs.function_code = {0xbf810000u};
+	prune_manifest.modules.push_back(stale_cs);
+	prune_manifest.modules.push_back(keep_vs);
+	ManifestPipeline pipe;
+	pipe.stages[0] = 1u;
+	prune_manifest.pipelines.push_back(pipe);
+
+	const std::unordered_set<uint64_t> non_matching_stale {0xdeadbeefcafebabeull};
+	Check(PruneStaleComputeModules(prune_manifest, non_matching_stale) == 0u,
+	      "non-matching stale set prunes zero modules");
+	Check(prune_manifest.modules.size() == 2u && prune_manifest.modules[1].specialization.buffers.size() == 2u &&
+	          prune_manifest.modules[1].function_code.size() == 1u,
+	      "pruning zero modules leaves specializations and function code intact");
+
+	std::vector<uint32_t> cs_static;
+	BuildStageStaticKey(std::get<ShaderComputeInputInfo>(prune_manifest.modules[0].input), cs_static);
+	const uint64_t stale_id = ManifestModuleIdentity(prune_manifest.modules[0], cs_static);
+	const std::unordered_set<uint64_t> matching_stale {stale_id};
+	Check(PruneStaleComputeModules(prune_manifest, matching_stale) == 1u, "matching stale compute module pruned");
+	Check(prune_manifest.modules.size() == 1u && prune_manifest.modules[0].code_hash == 0x2222ull &&
+	          prune_manifest.pipelines[0].stages[0] == 0u &&
+	          prune_manifest.modules[0].specialization.buffers.size() == 2u &&
+	          prune_manifest.modules[0].function_code.size() == 1u,
+	      "pruning remaps pipeline stage indices and preserves kept module fields");
 }
 
 void TestSpecializationAdaptation() {
@@ -251,6 +333,13 @@ void TestStoreSelectionAndPruning(const fs::path& dir) {
 	Check(fs::exists(store_dir / names[3]), "newest sibling store preserved");
 	Check(!fs::exists(store_dir / names[1]), "oldest unpinned sibling removed");
 	Check(!fs::exists(fs::path((store_dir / names[1]).string() + ".idx")), "stale index removed with sibling");
+
+	const fs::path uncreated_active = store_dir / "PPSA99999.0000000000000099.shaders";
+	const size_t   removed_pre      = PruneOldShaderStores(base, uncreated_active, 3);
+	Check(removed_pre == 1, "uncreated active store reserves its slot during pre-open pruning");
+	Check(fs::exists(base), "base store still preserved");
+	Check(fs::exists(store_dir / names[3]), "newest remaining sibling preserved");
+	Check(!fs::exists(store_dir / names[0]), "older sibling evicted to reserve slot for uncreated active store");
 }
 
 void TestStoreWriterCheckpoint(const fs::path& dir) {
@@ -292,7 +381,7 @@ void TestStoreWriterCheckpoint(const fs::path& dir) {
 
 }
 
-int main() {
+extern "C" int RunKytyAutoPrecookTest() {
 	Config::Initialize();
 	const fs::path temp = fs::temp_directory_path() / "kyty_shim_auto_precook_test";
 	std::error_code ec;

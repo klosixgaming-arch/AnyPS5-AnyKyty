@@ -595,19 +595,39 @@ def cmd_refuse(args):
     merge_into_shared(store, [], [])
 
 
+def find_matching_shader_store(cache, title, stamp):
+    if not os.path.isdir(cache):
+        return None
+    expected = struct.pack("<Q", int(stamp, 16))
+    pattern = re.compile(re.escape(title) + r"(?:\.[0-9a-f]{16})?\.shaders$")
+    candidates = []
+    for name in os.listdir(cache):
+        if not pattern.fullmatch(name):
+            continue
+        candidate = os.path.join(cache, name)
+        if not os.path.isfile(candidate) or os.path.getsize(candidate) <= 8:
+            continue
+        with open(candidate, "rb") as handle:
+            if handle.read(8) == expected:
+                candidates.append(candidate)
+    if not candidates:
+        return None
+    base = os.path.join(cache, title + ".shaders")
+    if base in candidates:
+        return base
+    return max(candidates, key=lambda p: (os.path.getmtime(p), os.path.getsize(p)))
+
+
 def checkpoint(store, cache, stamp, recovering):
     profile = session_profile(cache)
     target = store.binary_dir(stamp, profile)
-    native = os.path.join(cache, store.title + ".shaders")
-    if not os.path.isfile(native) or os.path.getsize(native) <= 8:
+    native = find_matching_shader_store(cache, store.title, stamp)
+    if native is None:
         return
-    with open(native, "rb") as handle:
-        if handle.read(8) != struct.pack("<Q", int(stamp, 16)):
-            return
     saved = []
     with store.locked():
         os.makedirs(target, exist_ok=True)
-        previous = os.path.join(target, os.path.basename(native))
+        previous = os.path.join(target, store.title + ".shaders")
         if os.path.isfile(previous):
             size = os.path.getsize(previous)
             save_store = os.path.getsize(native) > size and follows_native_store(native, previous)
@@ -617,7 +637,7 @@ def checkpoint(store, cache, stamp, recovering):
             save_store = complete_shader_store(native) if profile == "emulated" else not recovering
         if save_store:
             copy_file(native, previous)
-            saved.append(os.path.basename(native))
+            saved.append(os.path.basename(previous))
         for name in os.listdir(cache):
             if not re.fullmatch(re.escape(store.title) + r"(?:\.[0-9a-f]{16})?\.bin", name):
                 continue
@@ -879,7 +899,12 @@ def cmd_drop(args):
         for profile in ("default", "emulated"):
             stores.append(os.path.join(store.binary_dir(args.stamp, profile), store.title + ".shaders"))
     for cache in args.cache:
-        stores.append(os.path.join(cache, store.title + ".shaders"))
+        pattern = re.compile(re.escape(store.title) + r"(?:\.[0-9a-f]{16})?\.shaders$")
+        matched = [os.path.join(cache, name) for name in os.listdir(cache) if pattern.fullmatch(name)] if os.path.isdir(cache) else []
+        if matched:
+            stores.extend(sorted(matched))
+        else:
+            stores.append(os.path.join(cache, store.title + ".shaders"))
     with store.locked():
         for path in dict.fromkeys(os.path.abspath(p) for p in manifests):
             result = drop_from_manifest(path, hashes)

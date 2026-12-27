@@ -58,7 +58,14 @@ def cache_identity(cache):
 
 
 def store_stamp(cache, title):
-    with open(Path(cache) / f"{title}.shaders", "rb") as store:
+    root = Path(cache)
+    pattern = re.compile(rf"^{re.escape(title)}(?:\.[0-9a-f]{{16}})?\.shaders$")
+    candidates = [p for p in root.iterdir() if p.is_file() and pattern.match(p.name) and p.stat().st_size >= 8]
+    if not candidates:
+        target = root / f"{title}.shaders"
+    else:
+        target = max(candidates, key=lambda p: (p.stat().st_mtime_ns, p.name != f"{title}.shaders"))
+    with open(target, "rb") as store:
         return f"0x{struct.unpack('<Q', store.read(8))[0]:016x}"
 
 

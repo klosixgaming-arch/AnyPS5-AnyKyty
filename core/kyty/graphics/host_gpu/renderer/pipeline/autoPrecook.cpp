@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstring>
 #include <fmt/format.h>
 #include <fstream>
+#include <iterator>
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
@@ -18,13 +20,15 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr std::string_view ReceiptHeader = "# kyty auto precook v1";
+constexpr std::string_view ReceiptHeader      = "# kyty auto precook v1";
+constexpr std::string_view StaleComputeHeader = "# kyty stale compute v1";
 constexpr std::string_view CreationMagic("1234\x18\0\0\0", 8);
 constexpr std::string_view FooterMagic("barefoot", 8);
 constexpr size_t           MinHeaderSize = 96;
 constexpr size_t           FooterSize    = 48;
 constexpr size_t           MaxLeafWords  = 4096;
 constexpr uint32_t         EndProgram    = 0xbf810000u;
+constexpr uint64_t         MaxExhaustiveRawBytes = 64ull << 20u;
 
 uint16_t ReadU16(const uint8_t* ptr) {
 	uint16_t value = 0;
@@ -45,19 +49,22 @@ int64_t ReadI64(const uint8_t* ptr) {
 }
 
 bool ParseRecipeHeader(std::span<const uint8_t> data, size_t header_at, size_t header_size, ComputeHeader& out) {
-	const size_t end = header_at + header_size;
-	if (header_size < MinHeaderSize || end > data.size()) {
+	if (header_size < MinHeaderSize || header_size > data.size() - header_at) {
 		return false;
 	}
-	const int64_t reg_field = static_cast<int64_t>(header_at + 32) + ReadI64(data.data() + header_at + 32);
-	const int64_t sp_field  = static_cast<int64_t>(header_at + 40) + ReadI64(data.data() + header_at + 40);
-	const size_t  count     = data[header_at + 92];
-	const size_t  min_off   = header_at + MinHeaderSize;
-	if (reg_field < static_cast<int64_t>(min_off) || sp_field < static_cast<int64_t>(min_off)) {
+	const size_t  end       = header_at + header_size;
+	const int64_t reg_delta = ReadI64(data.data() + header_at + 32);
+	const int64_t sp_delta  = ReadI64(data.data() + header_at + 40);
+	if (reg_delta < static_cast<int64_t>(MinHeaderSize - 32u) ||
+	    reg_delta > static_cast<int64_t>(header_size - 32u) ||
+	    sp_delta < static_cast<int64_t>(MinHeaderSize - 40u) ||
+	    sp_delta > static_cast<int64_t>(header_size - 40u)) {
 		return false;
 	}
-	const auto registers = static_cast<size_t>(reg_field);
-	const auto specials  = static_cast<size_t>(sp_field);
+	const size_t count     = data[header_at + 92];
+	const size_t min_off   = header_at + MinHeaderSize;
+	const size_t registers = header_at + 32u + static_cast<size_t>(reg_delta);
+	const size_t specials  = header_at + 40u + static_cast<size_t>(sp_delta);
 	if (count > (end - min_off) / 8u || registers > end - 8u * count || end - specials < 20u) {
 		return false;
 	}
@@ -190,8 +197,9 @@ bool AutoPrecookReceiptMatches(const AutoPrecookReceipt& receipt, const std::str
 	       receipt.root == canonical_root;
 }
 
-bool IsAutoPrecookNeeded(const std::filesystem::path& cache_dir, const std::string& stem,
-                         const std::filesystem::path& app_root) {
+bool IsAutoPrecookNeeded(const std::filesystem::path&           cache_dir, const std::string& stem,
+                         const std::filesystem::path&           app_root,
+                         std::span<const std::filesystem::path> manifest_dirs) {
 	if (!Config::AutoPrecookEnabled() || !Config::PipelineManifestEnabled() || !Config::ShaderCacheEnabled() ||
 	    Config::PipelineManifestRecord() || stem.empty() || app_root.empty()) {
 		return false;
@@ -201,15 +209,130 @@ bool IsAutoPrecookNeeded(const std::filesystem::path& cache_dir, const std::stri
 	if (error || !std::filesystem::is_directory(canonical_root, error)) {
 		return false;
 	}
-	if (std::filesystem::is_regular_file(cache_dir / (stem + ".compute.kpm"), error) && !error) {
+	const auto has_manifest_in = [&](const std::filesystem::path& folder) {
+		if (folder.empty()) return false;
+		std::error_code ec;
+		if (std::filesystem::is_regular_file(folder / (stem + ".compute.kpm"), ec) && !ec) return true;
+		ec.clear();
+		return std::filesystem::is_regular_file(folder / (stem + ".shared.kpm"), ec) && !ec;
+	};
+	if (has_manifest_in(cache_dir)) {
 		return false;
 	}
-	error.clear();
-	if (std::filesystem::is_regular_file(cache_dir / (stem + ".shared.kpm"), error) && !error) {
-		return false;
+	for (const auto& folder: manifest_dirs) {
+		if (has_manifest_in(folder)) {
+			return false;
+		}
 	}
 	const auto receipt = ReadAutoPrecookReceipt(AutoPrecookReceiptPath(cache_dir, stem));
 	if (receipt && AutoPrecookReceiptMatches(*receipt, Common::PathToString(canonical_root))) {
+		return false;
+	}
+	return true;
+}
+
+AutoPrecookFileTier ClassifyAutoPrecookRawFile(const std::filesystem::path& path, uint64_t file_size) {
+	auto lower = [](std::string text) {
+		std::ranges::transform(text, text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return text;
+	};
+	const std::string name = lower(Common::PathToString(path.filename()));
+	const std::string ext  = lower(Common::PathToString(path.extension()));
+
+	constexpr std::array<std::string_view, 30> MediaExtensions {
+	    ".bk2", ".bik", ".mp4",  ".m4v",  ".mov",  ".webm", ".mkv", ".avi",  ".pam",  ".usm",
+	    ".wem", ".bnk", ".bank", ".awb",  ".acb",  ".ogg",  ".wav", ".mp3",  ".flac", ".at9",
+	    ".opus", ".ttf", ".otf", ".png",  ".jpg",  ".jpeg", ".webp", ".bmp", ".tga",  ".dds",
+	};
+	if (ext == ".ress" || ext == ".resource" || std::ranges::find(MediaExtensions, ext) != MediaExtensions.end()) {
+		return AutoPrecookFileTier::SkipMedia;
+	}
+	constexpr std::array<std::string_view, 9> ShaderExtensions {
+	    ".prx", ".sprx", ".elf", ".cache", ".fxc", ".pso", ".cso", ".shb", ".sb",
+	};
+	if (name == "eboot.bin" || name.find("shader") != std::string::npos ||
+	    std::ranges::find(ShaderExtensions, ext) != ShaderExtensions.end() ||
+	    file_size <= MaxExhaustiveRawBytes) {
+		return AutoPrecookFileTier::Exhaustive;
+	}
+	return AutoPrecookFileTier::StridedProbe;
+}
+
+std::filesystem::path StaleComputePath(const std::filesystem::path& cache_dir, const std::string& stem) {
+	return cache_dir / (stem + ".stale");
+}
+
+std::unordered_set<uint64_t> ReadStaleComputeIdentities(const std::filesystem::path& path, uint64_t build_stamp) {
+	std::unordered_set<uint64_t> identities;
+	std::ifstream                file(path);
+	if (!file) {
+		return identities;
+	}
+	std::string line;
+	if (!std::getline(file, line)) {
+		return identities;
+	}
+	if (!line.empty() && line.back() == '\r') line.pop_back();
+	if (line != StaleComputeHeader) {
+		return identities;
+	}
+	if (!std::getline(file, line)) {
+		return identities;
+	}
+	if (!line.empty() && line.back() == '\r') line.pop_back();
+	const std::string_view stamp_prefix = "stamp=";
+	if (!std::string_view(line).starts_with(stamp_prefix)) {
+		return identities;
+	}
+	uint64_t file_stamp = 0;
+	if (!ManifestText::ParseNumber(std::string_view(line).substr(stamp_prefix.size()), file_stamp, 16) ||
+	    file_stamp != build_stamp) {
+		return identities;
+	}
+	while (std::getline(file, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (line.empty()) continue;
+		uint64_t id = 0;
+		if (ManifestText::ParseNumber(line, id, 16)) {
+			identities.insert(id);
+		}
+	}
+	return identities;
+}
+
+bool WriteStaleComputeIdentities(const std::filesystem::path& path, uint64_t build_stamp,
+                                 const std::unordered_set<uint64_t>& identities) {
+	if (!Common::File::CreateDirectories(path.parent_path())) {
+		return false;
+	}
+	std::vector<uint64_t> sorted(identities.begin(), identities.end());
+	std::ranges::sort(sorted);
+	std::string text = fmt::format("{}\nstamp={:016x}\n", StaleComputeHeader, build_stamp);
+	text.reserve(text.size() + sorted.size() * 17u);
+	for (const auto id: sorted) {
+		fmt::format_to(std::back_inserter(text), "{:016x}\n", id);
+	}
+	auto temporary = path;
+	temporary += ".tmp";
+	{
+		Common::File file;
+		if (!file.Create(temporary)) {
+			return false;
+		}
+		uint32_t written = 0;
+		file.Write(text.data(), static_cast<uint32_t>(text.size()), &written);
+		const bool ok = written == text.size() && file.Flush();
+		file.Close();
+		if (!ok) {
+			std::error_code ec;
+			std::filesystem::remove(temporary, ec);
+			return false;
+		}
+	}
+	std::error_code error;
+	std::filesystem::rename(temporary, path, error);
+	if (error) {
+		std::filesystem::remove(temporary, error);
 		return false;
 	}
 	return true;

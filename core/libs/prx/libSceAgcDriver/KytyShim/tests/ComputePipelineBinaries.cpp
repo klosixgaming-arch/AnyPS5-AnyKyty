@@ -444,6 +444,8 @@ void CheckSiblingDeviceUuidReuse(GraphicContext& graphics, Dispatcher& dispatche
 	fs::remove(active_bin);
 	Require(!fs::exists(active_bin), "sibling UUID test could not remove active .bin");
 
+	Check(ComputePipelineOnDisk(graphics, module),
+	      "NVIDIA sibling pipelineCacheUUID binary was not detected by Probe");
 	const uint64_t before_compiles = DriverPipelineCompileCount();
 	const auto     status          = Create(graphics, pipeline, module, ComputePipelineCacheMode::Full);
 	Check(status == vk::Result::eSuccess && pipeline.pipeline != nullptr,

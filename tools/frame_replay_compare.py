@@ -457,7 +457,8 @@ def _run_one(recipe, report, output, arm_name, phase, iteration, runtime, captur
 def _advance_shader_store(warmed, seed, title_id):
     manifest = evidence.replay_tree_manifest(warmed)
     if title_id is not None:
-        manifest = [entry for entry in manifest if entry["path"] == f"{title_id}.shaders" and entry["bytes"]]
+        store_re = re.compile(rf"^{re.escape(title_id)}(?:\.[0-9a-f]{{16}})?\.shaders$")
+        manifest = [entry for entry in manifest if store_re.match(entry["path"]) and entry["bytes"]]
         if not manifest:
             raise ValueError("Kyty warmup produced no shader store")
     evidence.replay_tree_manifest(seed)

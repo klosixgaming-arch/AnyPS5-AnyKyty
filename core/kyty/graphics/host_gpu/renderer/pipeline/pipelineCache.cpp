@@ -7997,7 +7997,7 @@ bool PipelineCache::GetGenericCheckStage(const ShaderStageRuntime& exact, Shader
 #if defined(ANYPS5_KYTY)
 	const auto& module = *exact.module;
 	const ProgramLockGuard lock(m_program_lock);
-	if (module.plan == nullptr || !m_baked_stride_programs.contains(module.info.shader_hash) ||
+	if (module.plan == nullptr || !HasBakedStrideProgram(module.info.shader_hash) ||
 	    !ComputePipelineReady(module)) return false;
 	for (auto& [key, program]: m_program_cache) {
 		if (program.resource_plan.get() != module.plan || program.call_source || program.served_module >= program.modules.size()) continue;

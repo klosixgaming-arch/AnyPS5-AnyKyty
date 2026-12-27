@@ -2171,11 +2171,9 @@ static bool AdaptComputeSpecialization(const ShaderRecompiler::IR::Program& prog
 	if (plan.stage != ShaderType::Compute) {
 		return false;
 	}
-	const auto roots_valid = [](const auto& elements, size_t max_root_count, uint32_t none) {
-		for (size_t index = 0; index < elements.size(); ++index) {
-			const auto root = elements[index].indirect_root;
-			if (root == none) continue;
-			if (index >= max_root_count ? root >= max_root_count || root >= elements.size() : root >= elements.size()) {
+	const auto roots_valid = [](const auto& elements, uint32_t none) {
+		for (const auto& element: elements) {
+			if (element.indirect_root != none && element.indirect_root >= elements.size()) {
 				return false;
 			}
 		}
@@ -2184,9 +2182,9 @@ static bool AdaptComputeSpecialization(const ShaderRecompiler::IR::Program& prog
 	const auto buf_none = ShaderRecompiler::IR::BufferResource::NoIndirectBuffer;
 	const auto img_none = ShaderRecompiler::IR::ImageResource::NoIndirectImage;
 	const auto smp_none = ShaderRecompiler::IR::SamplerResource::NoIndirectSampler;
-	if (!roots_valid(specialization.buffers, specialization.buffers.size(), buf_none) ||
-	    !roots_valid(specialization.images, specialization.images.size(), img_none) ||
-	    !roots_valid(specialization.samplers, specialization.samplers.size(), smp_none)) {
+	if (!roots_valid(specialization.buffers, buf_none) ||
+	    !roots_valid(specialization.images, img_none) ||
+	    !roots_valid(specialization.samplers, smp_none)) {
 		return false;
 	}
 	const bool images_fit = specialization.images.size() >= plan.info.images.size();
@@ -2267,6 +2265,58 @@ bool ManifestGuestTraversalWorthRetrying(std::string_view refusal) {
 		return false;
 	}
 	return true;
+}
+
+size_t PruneStaleComputeModules(PipelineManifest& manifest, const std::unordered_set<uint64_t>& stale_identities,
+                                const std::function<void(ManifestModule&)>& set_host_input) {
+	if (stale_identities.empty() || manifest.modules.empty()) {
+		return 0;
+	}
+	std::vector<uint8_t> referenced(manifest.modules.size(), 0);
+	for (const auto& pipeline: manifest.pipelines) {
+		for (const auto stage: pipeline.stages) {
+			if (stage != ManifestPipeline::NoStage && stage < referenced.size()) {
+				referenced[stage] = 1;
+			}
+		}
+	}
+	std::vector<uint8_t>  drop(manifest.modules.size(), 0);
+	std::vector<uint32_t> key_buf;
+	size_t                pruned = 0;
+	for (size_t i = 0; i < manifest.modules.size(); ++i) {
+		const auto& mod = manifest.modules[i];
+		if (referenced[i] != 0 || mod.stage != ShaderType::Compute || mod.generic_graphics) {
+			continue;
+		}
+		auto host = mod;
+		if (set_host_input) set_host_input(host);
+		key_buf.clear();
+		std::visit([&](const auto& input) { BuildStageStaticKey(input, key_buf); }, host.input);
+		if (stale_identities.contains(ManifestModuleIdentity(mod, key_buf))) {
+			drop[i] = 1;
+			++pruned;
+		}
+	}
+	if (pruned == 0) {
+		return 0;
+	}
+	std::vector<uint32_t>       remap(manifest.modules.size(), ManifestPipeline::NoStage);
+	std::vector<ManifestModule> kept;
+	kept.reserve(manifest.modules.size() - pruned);
+	for (size_t i = 0; i < manifest.modules.size(); ++i) {
+		if (drop[i] != 0) continue;
+		remap[i] = static_cast<uint32_t>(kept.size());
+		kept.push_back(std::move(manifest.modules[i]));
+	}
+	for (auto& pipeline: manifest.pipelines) {
+		for (auto& stage: pipeline.stages) {
+			if (stage != ManifestPipeline::NoStage && stage < remap.size()) {
+				stage = remap[stage];
+			}
+		}
+	}
+	manifest.modules = std::move(kept);
+	return pruned;
 }
 
 void FinishManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,

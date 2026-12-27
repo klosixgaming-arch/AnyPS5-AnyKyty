@@ -102,6 +102,7 @@ std::string StoreMismatch(std::span<const uint8_t> bytes, std::span<const uint8_
 
 std::filesystem::path SelectShaderStorePath(const std::filesystem::path& path, std::span<const uint8_t> header,
                                             uint64_t current_stamp) {
+	static_cast<void>(current_stamp);
 	if (path.empty() || header.size() < sizeof(uint64_t)) return path;
 	if (!Common::File::IsFileExisting(path)) return path;
 	Common::File file;
@@ -140,8 +141,7 @@ size_t PruneOldShaderStores(const std::filesystem::path& base_path, const std::f
 	size_t                   kept_pinned = 0;
 	if (std::filesystem::is_regular_file(base_path, error) && !error) ++kept_pinned;
 	error.clear();
-	if (active_path != base_path && std::filesystem::is_regular_file(active_path, error) && !error) ++kept_pinned;
-	error.clear();
+	if (!active_path.empty() && active_path != base_path) ++kept_pinned;
 
 	for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
 		std::error_code entry_ec;
@@ -514,8 +514,9 @@ struct ShaderStoreWriter::IndexState {
 	std::vector<std::vector<uint8_t>> base_chunks;
 	SeenProgramSet                    seen_programs;
 	std::vector<StoreIndexEntry>      pending_entries;
-	std::vector<StoreIndexChunkDesc>  new_descs;
-	std::vector<std::vector<uint8_t>> new_chunks;
+	std::vector<StoreIndexChunkDesc>      new_descs;
+	std::vector<std::vector<uint8_t>>     new_chunks;
+	std::chrono::steady_clock::time_point last_flush = std::chrono::steady_clock::now();
 };
 
 void ShaderStoreWriter::WriteCombinedIndex(ShaderStoreWriter::IndexState& index) {
@@ -675,13 +676,20 @@ void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
 			m_index->new_chunks.push_back(std::move(chunk));
 			m_index->pending_entries.clear();
 			m_file.Flush();
+			m_index->last_flush = std::chrono::steady_clock::now();
 		} else {
-			bool queue_empty = false;
-			{
-				std::scoped_lock lock(m_mutex);
-				queue_empty = m_jobs.empty();
+			const auto now = std::chrono::steady_clock::now();
+			if (now - m_index->last_flush >= std::chrono::seconds(5)) {
+				bool queue_empty = false;
+				{
+					std::scoped_lock lock(m_mutex);
+					queue_empty = m_jobs.empty();
+				}
+				if (queue_empty) {
+					m_file.Flush();
+					m_index->last_flush = now;
+				}
 			}
-			if (queue_empty) m_file.Flush();
 		}
 	});
 }
@@ -691,6 +699,7 @@ void ShaderStoreWriter::CheckpointIndex() {
 		if (!m_index || m_index->write_failed || m_file.IsInvalid()) return;
 		if (m_index->pending_entries.empty() && m_index->new_chunks.empty()) return;
 		if (!m_file.Flush()) return;
+		m_index->last_flush = std::chrono::steady_clock::now();
 		WriteCombinedIndex(*m_index);
 	});
 }

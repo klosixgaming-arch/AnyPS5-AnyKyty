@@ -290,11 +290,11 @@ target_include_directories(kyty_gpu
 )
 target_include_directories(kyty_gpu SYSTEM
     PUBLIC
+        "${KYTY_PRECACHE_SOURCE_DIR}"
         "${KYTY_THIRD_PARTY_DIR}/Vulkan-Headers/include"
         "${KYTY_THIRD_PARTY_DIR}/VulkanMemoryAllocator/include"
         "${KYTY_THIRD_PARTY_DIR}/SPIRV-Headers/include"
     PRIVATE
-        "${KYTY_PRECACHE_SOURCE_DIR}"
         "${KYTY_THIRD_PARTY_DIR}/stb"
         "${KYTY_THIRD_PARTY_DIR}/zstd/lib"
         "${KYTY_THIRD_PARTY_DIR}/ffx-api"
