@@ -1172,11 +1172,13 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 	bool has_unsettled_dcc = false;
 	if (!full)
 		for (const auto& dep: set.images) textures.m_slot_images.prefetch(dep.id);
+	const uint64_t gc_tick = textures.GcTick();
 	if (!full && !set.images.empty()) {
-		bool all_held = true;
+		bool all_held    = true;
+		bool needs_touch = false;
 		for (const auto& dep: set.images) {
 			auto* image = textures.m_slot_images.try_get(dep.id);
-			if (image == nullptr || image->serial != dep.serial) return false;
+			if (image == nullptr || image->serial != dep.serial || !image->registered) return false;
 			const bool is_depth = dep.desc.info.IsDepth() || image->info.IsDepth();
 			const bool meta_ok  = dep.target ||
 			                     (is_depth
@@ -1195,15 +1197,22 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 				all_held = false;
 				break;
 			}
+			if (image->lru_tick < gc_tick) {
+				needs_touch = true;
+			}
 		}
 		if (all_held) {
-			{
+			if (needs_touch) {
 				Common::ScopedLock lock {textures.m_lock};
 				for (auto& dep: set.images) {
 					auto* live = textures.m_slot_images.try_get(dep.id);
 					if (live == nullptr || live->serial != dep.serial || !live->registered) return false;
 					dep.materialized_draw = 0;
 					textures.TouchImage(*live);
+				}
+			} else {
+				for (auto& dep: set.images) {
+					dep.materialized_draw = 0;
 				}
 			}
 			set.ValidatedFrame(Role()) = frame;
@@ -1234,11 +1243,14 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		                  (!moved || !textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
 		                                                          set.resolution_epoch));
 		if (held) {
-			Common::ScopedLock lock {textures.m_lock};
-			auto* live = textures.m_slot_images.try_get(dep.id);
-			if (live == nullptr || live->serial != dep.serial || !live->registered) return false;
+			if (!image->registered) return false;
 			dep.materialized_draw = 0;
-			textures.TouchImage(*live);
+			if (image->lru_tick < gc_tick) {
+				Common::ScopedLock lock {textures.m_lock};
+				auto* live = textures.m_slot_images.try_get(dep.id);
+				if (live == nullptr || live->serial != dep.serial || !live->registered) return false;
+				textures.TouchImage(*live);
+			}
 			continue;
 		}
 		if (TableRefreshPending(*image, dep.desc)) {
