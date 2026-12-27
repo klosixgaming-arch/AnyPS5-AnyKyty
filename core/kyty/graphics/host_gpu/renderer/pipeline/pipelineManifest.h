@@ -113,6 +113,8 @@ void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uin
                          std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
                          PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
                          std::vector<uint32_t>* exact_map = nullptr, std::vector<uint32_t>* generic_map = nullptr);
+size_t PruneStaleComputeModules(PipelineManifest& manifest, const std::unordered_set<uint64_t>& stale_identities,
+                                const std::function<void(ManifestModule&)>& set_host_input = {});
 [[nodiscard]] ManifestFloatModes ReadManifestFloatModes(const HW::Shader&             shaders,
                                                         const std::array<uint64_t, 4>& stage_ids);
 
