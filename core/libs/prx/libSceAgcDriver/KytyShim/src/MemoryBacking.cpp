@@ -163,6 +163,12 @@ public:
 
 	[[nodiscard]] bool AllBacked(uint64_t first, uint64_t end) const {
 		if (end > BucketCount * BucketPages) return false;
+		if (first + 1u == end) [[likely]] {
+			const auto* bucket = m_buckets[first / BucketPages].load(std::memory_order_acquire);
+			if (bucket == nullptr) return false;
+			const auto idx = first % BucketPages;
+			return ((bucket->backed[idx / 64].load(std::memory_order_acquire) >> (idx & 63u)) & 1u) != 0u;
+		}
 		for (auto page = first; page < end;) {
 			const auto* bucket = m_buckets[page / BucketPages].load(std::memory_order_acquire);
 			if (bucket == nullptr) return false;
@@ -2031,6 +2037,7 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {
 
 uint64_t ClampRangeSizeOrZero(uint64_t vaddr, uint64_t size) {
 	if (!ValidRange(vaddr, size)) return 0;
+	if (Shim::IsBacked(vaddr, size)) return size;
 #ifndef _WIN32
 	thread_local std::unique_ptr<std::array<RememberedPrefix, 256>> remembered;
 	const auto probe_epoch = g_probe_epoch.load(std::memory_order_seq_cst);
@@ -2041,7 +2048,6 @@ uint64_t ClampRangeSizeOrZero(uint64_t vaddr, uint64_t size) {
 	if (stable && slot.vaddr == vaddr && slot.size == size && slot.probe_epoch == probe_epoch &&
 	    slot.backing_epoch == backing_epoch) return slot.prefix;
 #endif
-	if (Shim::IsBacked(vaddr, size)) return size;
 	const auto clamped = MappedPrefix(vaddr, size);
 #ifndef _WIN32
 	if (stable && clamped != 0 && g_probe_epoch.load(std::memory_order_seq_cst) == probe_epoch &&
