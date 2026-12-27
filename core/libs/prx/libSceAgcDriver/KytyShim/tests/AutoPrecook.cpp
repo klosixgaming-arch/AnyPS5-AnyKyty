@@ -187,6 +187,27 @@ void TestReceiptAndNeeded(const fs::path& dir) {
 	Check(!IsAutoPrecookNeeded(cache_dir, stem, app_dir, manifest_dirs),
 	      "shipped shared.kpm in asset folder skips auto precook");
 
+	fs::remove(asset_dir / (stem + ".shared.kpm"));
+	{
+		std::ofstream out(cache_dir / (stem + ".code"), std::ios::binary);
+		out << "partial";
+	}
+	Check(IsAutoPrecookNeeded(cache_dir, stem, app_dir, manifest_dirs),
+	      "partial .code without .kpm still needs auto precook");
+	{
+		std::ofstream out(cache_dir / (stem + ".kpm"), std::ios::binary);
+	}
+	Check(IsAutoPrecookNeeded(cache_dir, stem, app_dir, manifest_dirs),
+	      "empty .kpm does not suppress auto precook");
+	{
+		std::ofstream out(cache_dir / (stem + ".kpm"), std::ios::binary);
+		out << "# kyty pipeline manifest v1\n";
+	}
+	Check(!IsAutoPrecookNeeded(cache_dir, stem, app_dir, manifest_dirs),
+	      "existing warm non-empty .kpm and .code skip auto precook on upgrade");
+	fs::remove(cache_dir / (stem + ".kpm"));
+	fs::remove(cache_dir / (stem + ".code"));
+
 	Check(ClassifyAutoPrecookRawFile("eboot.bin", 200ull << 20u) == AutoPrecookFileTier::Exhaustive,
 	      "eboot.bin classified as exhaustive");
 	Check(ClassifyAutoPrecookRawFile("shaders.rpf", 250ull << 20u) == AutoPrecookFileTier::Exhaustive,

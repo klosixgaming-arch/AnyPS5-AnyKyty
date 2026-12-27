@@ -240,6 +240,13 @@ bool IsAutoPrecookNeeded(const std::filesystem::path&           cache_dir, const
 			return false;
 		}
 	}
+	const auto is_nonempty_file = [](const std::filesystem::path& p) {
+		std::error_code ec;
+		return std::filesystem::is_regular_file(p, ec) && !ec && std::filesystem::file_size(p, ec) > 0 && !ec;
+	};
+	if (is_nonempty_file(cache_dir / (stem + ".kpm")) && is_nonempty_file(cache_dir / (stem + ".code"))) {
+		return false;
+	}
 	const auto receipt = ReadAutoPrecookReceipt(AutoPrecookReceiptPath(cache_dir, stem));
 	if (receipt && AutoPrecookReceiptMatches(*receipt, Common::PathToString(canonical_root))) {
 		return false;

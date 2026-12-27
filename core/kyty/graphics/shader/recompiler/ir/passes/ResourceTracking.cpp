@@ -316,9 +316,10 @@ public:
 		for (uint32_t incoming = 0; incoming < m_induction.NumArgs(); ++incoming) {
 			m_incoming = m_induction.PhiBlock(incoming);
 			m_current  = 1u + incoming;
-			if (Evaluate(condition, true) != (positive ? 0u : 1u)) return false;
+			const auto evaluated = Evaluate(condition, true);
+			if (m_overflow || evaluated != (positive ? 0u : 1u)) return false;
 		}
-		return true;
+		return !m_overflow;
 	}
 
 	bool SelectsRange(const Inst& selected, Value active, const Inst& candidate,
@@ -332,6 +333,7 @@ public:
 			return value;
 		};
 		const auto contains = [&](const auto& self, uint32_t node) -> uint32_t {
+			if (m_overflow) return 0u;
 			if (std::ranges::find(range_values, node) != range_values.end()) return 1u;
 			const auto entry = m_nodes[node];
 			if (entry.variable == UINT32_MAX) return 0u;
@@ -357,18 +359,19 @@ public:
 			if (initial.IsImmediate() && initial.GetType() == Type::U1 && initial.U1()) continue;
 			state(true);
 			const auto retained = contains(contains, Evaluate(carried.Arg(arm), true));
-			if (Select(Evaluate(mask.Arg(arm), true), 1u, retained) != 1u) return false;
+			if (m_overflow || Select(Evaluate(mask.Arg(arm), true), 1u, retained) != 1u || m_overflow) return false;
 		}
 		for (uint32_t arm = 0; arm < selected.NumArgs(); ++arm) {
 			state(false);
 			const auto value = Evaluate(selected.Arg(arm), true);
+			if (m_overflow) return false;
 			m_values[1][&selected] = value;
 			auto allowed = Evaluate(exit_conditions[arm].first, true);
 			if (!exit_conditions[arm].second) allowed = Select(allowed, 0u, 1u);
 			allowed = Select(allowed, Evaluate(active, true), 0u);
-			if (Select(allowed, contains(contains, value), 1u) != 1u) return false;
+			if (m_overflow || Select(allowed, contains(contains, value), 1u) != 1u || m_overflow) return false;
 		}
-		return true;
+		return !m_overflow;
 	}
 
 private:
@@ -390,7 +393,12 @@ private:
 	};
 
 	uint32_t NodeFor(uint32_t variable, uint32_t low, uint32_t high) {
+		if (m_overflow) return 0u;
 		if (low == high) return low;
+		if (m_nodes.size() >= MaxNodes) {
+			m_overflow = true;
+			return 0u;
+		}
 		const auto [it, inserted] = m_nodes_by_key.try_emplace(
 		    std::array {variable, low, high}, static_cast<uint32_t>(m_nodes.size()));
 		if (inserted) m_nodes.push_back({variable, low, high});
@@ -398,17 +406,27 @@ private:
 	}
 
 	uint32_t Unknown(Type type) {
+		if (m_overflow) return 0u;
 		if (type == Type::U1) return NodeFor(m_variables++, 0u, 1u);
+		if (m_nodes.size() >= MaxNodes) {
+			m_overflow = true;
+			return 0u;
+		}
 		m_nodes.emplace_back();
 		return static_cast<uint32_t>(m_nodes.size() - 1u);
 	}
 
 	uint32_t Select(uint32_t condition, uint32_t yes, uint32_t no) {
+		if (m_overflow) return 0u;
 		if (condition == 0u) return no;
 		if (condition == 1u || yes == no) return yes;
 		if (yes == 1u && no == 0u) return condition;
 		const std::array key {condition, yes, no};
 		if (const auto found = m_choices.find(key); found != m_choices.end()) return found->second;
+		if (m_choices.size() >= MaxChoices) {
+			m_overflow = true;
+			return 0u;
+		}
 		const auto variable = std::min({m_nodes[condition].variable, m_nodes[yes].variable,
 		                                m_nodes[no].variable});
 		const auto arm = [&](uint32_t value, bool high) {
@@ -417,18 +435,24 @@ private:
 		};
 		const auto low = Select(arm(condition, false), arm(yes, false), arm(no, false));
 		const auto high = Select(arm(condition, true), arm(yes, true), arm(no, true));
+		if (m_overflow) return 0u;
 		const auto result = NodeFor(variable, low, high);
 		m_choices.emplace(key, result);
 		return result;
 	}
 
 	uint32_t Compare(const Inst& inst, uint32_t left, uint32_t right) {
+		if (m_overflow) return 0u;
 		if (left == right) {
 			if (inst.GetOpcode() == ValueOpcode::IEqual32) return 1u;
 			if (inst.GetOpcode() == ValueOpcode::INotEqual32) return 0u;
 		}
 		const auto key = std::tuple {inst.GetOpcode(), inst.Flags<uint64_t>(), left, right};
 		if (const auto found = m_predicates.find(key); found != m_predicates.end()) return found->second;
+		if (m_predicates.size() >= MaxChoices) {
+			m_overflow = true;
+			return 0u;
+		}
 		const auto variable = std::min(m_nodes[left].variable, m_nodes[right].variable);
 		uint32_t result;
 		if (variable == UINT32_MAX) {
@@ -440,13 +464,16 @@ private:
 			                         rhs.variable == variable ? rhs.low : right);
 			const auto high = Compare(inst, lhs.variable == variable ? lhs.high : left,
 			                          rhs.variable == variable ? rhs.high : right);
+			if (m_overflow) return 0u;
 			result = Select(NodeFor(variable, 0u, 1u), high, low);
 		}
+		if (m_overflow) return 0u;
 		m_predicates.emplace(key, result);
 		return result;
 	}
 
 	uint32_t Evaluate(Value value, bool current) {
+		if (m_overflow) return 0u;
 		value = value.Resolve();
 		if (value.IsImmediate()) {
 			if (value.GetType() == Type::U1) return value.U1() ? 1u : 0u;
@@ -510,6 +537,7 @@ private:
 					result = Compare(*inst, arg(0), arg(1));
 				break;
 		}
+		if (m_overflow) return 0u;
 		if (result == UINT32_MAX) {
 			if (cached == UINT32_MAX) cached = Unknown(value.GetType());
 			return cached;
@@ -518,13 +546,16 @@ private:
 		return result;
 	}
 
-	const Program& m_program;
-	const Inst& m_induction;
-	const Inst& m_bound;
-	const Block* m_incoming = nullptr;
-	uint32_t m_current = 1;
-	uint32_t m_variables = 0;
-	bool m_exclude_bound = true;
+	static constexpr size_t MaxNodes   = 65536u;
+	static constexpr size_t MaxChoices = 131072u;
+	const Program&          m_program;
+	const Inst&             m_induction;
+	const Inst&             m_bound;
+	const Block*            m_incoming      = nullptr;
+	uint32_t                m_current       = 1;
+	uint32_t                m_variables     = 0;
+	bool                    m_exclude_bound = true;
+	bool                    m_overflow      = false;
 	std::vector<Node> m_nodes {{}, {}};
 	std::vector<std::pair<Value, uint32_t>> m_literals;
 	std::array<std::unordered_map<const Inst*, uint32_t>, 3>          m_values;
