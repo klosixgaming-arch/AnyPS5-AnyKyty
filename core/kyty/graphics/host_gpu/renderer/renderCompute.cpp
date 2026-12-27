@@ -642,13 +642,15 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	                              size)) {
 		return false;
 	}
+	if ((descriptor.Base48() & 3u) != 0 || !m_context.IsMapped(descriptor.Base48(), size)) {
+		return false;
+	}
 	FlushDeferredDispatchBarrier();
 	const bool image_clear =
 	    cache.ClearImageFromBuffer(command, descriptor.Base48(), size, packed_clear);
-	if (!image_clear) {
-		if ((descriptor.Base48() & 3u) != 0 || !m_context.IsMapped(descriptor.Base48(), size)) {
-			return false;
-		}
+	if (image_clear) {
+		m_context.GetBufferCache().FillClearedImage(descriptor.Base48(), size, packed_clear);
+	} else {
 		if (cache.IsRegionRegistered(descriptor.Base48(), size)) {
 			m_refused_fill = {descriptor.Base48(), size, packed_clear};
 			return false;

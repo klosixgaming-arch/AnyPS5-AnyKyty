@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/cacheGcHistory.h"
+#include "graphics/host_gpu/renderer/cache/gpuBufferInvalidation.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/settledMetadata.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
@@ -178,7 +179,9 @@ public:
 	bool               InvalidateMemory(uint64_t address, uint64_t size);
 	void               NoteCompletionWrite(uint64_t address, uint64_t size);
 	void               FlushLazyReadback(uint64_t address, uint64_t size, bool mark_consumer = true);
-	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
+	using BufferWrite = GpuBufferWrite;
+	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
+	                                           BufferWrite write = BufferWrite::Binding);
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool CopyImageFromBuffer(uint64_t destination, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);

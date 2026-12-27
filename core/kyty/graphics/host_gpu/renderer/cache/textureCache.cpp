@@ -6091,16 +6091,36 @@ void TextureCache::NoteCompletionWrite(uint64_t address, uint64_t size) {
 	m_completion_writes.push_back({address, end, sequence});
 }
 
-void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, BufferWrite write) {
 	DropPendingMetaClears(address, size);
-	if (size == 0 || !GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, 1)) {
+	if (size == 0 || !GuestRange {address, size}.Valid() ||
+	    !MayHoldRegisteredPages(address, write == BufferWrite::Binding ? 1 : size)) {
 		return;
 	}
 	Common::ScopedLock lock {m_lock};
-	ForEachImageWithAddress(address, [&](ImageId, Image& image) {
+	if (write == BufferWrite::Binding) {
+		ForEachImageWithAddress(address, [&](ImageId, Image& image) {
+			image.ClearGpuModified();
+			SyncGpuModifiedPages(image);
+			DisarmLazyReadback(image);
+			image.MarkBufferModified();
+		});
+		return;
+	}
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		const auto& data = image.info.data;
+		const auto  action = ClassifyGpuBufferImageInvalidation(
+		    write, data.address, data.size, address, size, static_cast<bool>(image.depth_id),
+		    CanDownload(image), image.info.HasStencil(), image.IsGpuModified());
+		if (action == GpuBufferImageAction::Keep) {
+			return;
+		}
 		image.ClearGpuModified();
 		SyncGpuModifiedPages(image);
-		image.MarkBufferModified();
+		DisarmLazyReadback(image);
+		if (action == GpuBufferImageAction::Invalidate) {
+			image.MarkBufferModified();
+		}
 	});
 }
 

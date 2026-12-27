@@ -3523,12 +3523,69 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		return;
 	}
 
-	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size, TextureCache::BufferWrite::Exact);
 	auto [dst, dst_offset] = ObtainRange(vaddr, size, true, true);
 	m_texture_cache.ProtectPendingImageWriteBacks(vaddr, size);
 	dst->Fill(dst_offset, size, value);
 	m_texture_cache.ApplyPartialBufferCopy(vaddr, size, *dst, dst_offset);
 	m_texture_cache.NoteMetaFill(vaddr, size, value, false);
+}
+
+void BufferCache::FillClearedImage(uint64_t vaddr, uint64_t size, uint32_t value) {
+	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr ||
+	    vaddr == 0) {
+		EXIT("BufferCache: fill range must be dword aligned\n");
+	}
+	if (m_upload_batching && !m_upload_batch_counts.empty()) {
+		RecordUploadBatch();
+	}
+	m_gpu_write_epochs.NoteWrite(vaddr, size);
+	if ((value & 0xfu) == 0) {
+		(void)m_texture_cache.ClearMeta({vaddr, size});
+	}
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size, TextureCache::BufferWrite::ClearedImage);
+	const auto fill_gpu = [&] {
+		auto [dst, dst_offset] = ObtainRange(vaddr, size, true, true);
+		m_texture_cache.ProtectPendingImageWriteBacks(vaddr, size);
+		dst->Fill(dst_offset, size, value);
+		m_texture_cache.NoteMetaFill(vaddr, size, value, false);
+	};
+	if (IsRegionGpuModified(vaddr, size)) {
+		fill_gpu();
+		return;
+	}
+	if (const auto tick = m_texture_cache.WriteBackTick(vaddr, size); tick != 0) {
+		m_scheduler.Wait(tick);
+		m_scheduler.WaitPriorityOperations(tick);
+	}
+	m_texture_cache.ProtectPendingImageWriteBacks(vaddr, size);
+	InvalidateMemory(vaddr, size);
+	ForgetColorMetadataChecks(vaddr, size);
+	DrainHostCopies();
+	if (const void* backing = Libs::LibKernel::Memory::FindBackingPointer(vaddr, size);
+	    backing != nullptr) {
+		auto*         target = const_cast<uint8_t*>(static_cast<const uint8_t*>(backing));
+		const uint8_t byte   = static_cast<uint8_t>(value);
+		if (value == static_cast<uint32_t>(byte) * 0x01010101u) {
+			std::memset(target, byte, size);
+		} else {
+			std::fill_n(reinterpret_cast<uint32_t*>(target), size / sizeof(uint32_t), value);
+		}
+		LibKernel::Memory::NoteEmulatorWrite(vaddr, size);
+		m_texture_cache.NoteMetaFill(vaddr, size, value, true);
+		return;
+	}
+	constexpr uint64_t                                ChunkBytes = 16u * 1024u;
+	std::array<uint32_t, ChunkBytes / sizeof(uint32_t)> block;
+	block.fill(value);
+	for (uint64_t offset = 0; offset < size; offset += sizeof(block)) {
+		if (!LibKernel::Memory::TryWriteBacking(vaddr + offset, block.data(),
+		                                        std::min<uint64_t>(sizeof(block), size - offset))) {
+			fill_gpu();
+			return;
+		}
+	}
+	m_texture_cache.NoteMetaFill(vaddr, size, value, true);
 }
 
 bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t source,
@@ -3593,7 +3650,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	}
 
 	if (dst_memory) {
-		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
+		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size, TextureCache::BufferWrite::Exact);
 	}
 	bool can_stream_src = false;
 	if (src_memory) {
