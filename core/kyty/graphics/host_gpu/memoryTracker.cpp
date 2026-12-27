@@ -162,6 +162,13 @@ bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 MemoryTracker::ReadRangeState MemoryTracker::InspectReadRange(uint64_t vaddr, uint64_t size, bool want_epoch) {
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+	if (TrackerTrace::Enabled()) [[unlikely]] {
+		const bool cpu = IsRegionCpuModified(vaddr, size);
+		const bool gpu = cpu ? IsRegionGpuModified(vaddr, size) : false;
+		return {.cpu_dirty = cpu, .gpu_modified = gpu, .has_epoch = false, .written_mod_epoch = 0};
+	}
+#endif
 	ValidateRange(vaddr, size);
 	const auto first = vaddr / TRACKER_REGION_SIZE;
 	const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
