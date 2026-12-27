@@ -1518,7 +1518,17 @@ void PipelineCache::OpenManifest() {
 		std::chrono::steady_clock::duration   time {};
 	};
 	state.stale_path = StaleComputePath(folders.back(), stem);
-	state.stale_module_identities = ReadStaleComputeIdentities(state.stale_path, ShaderStoreBuildStamp());
+	{
+		std::error_code kpm_ec;
+		const bool      has_local_kpm = std::filesystem::is_regular_file(folders.back() / name, kpm_ec) && !kpm_ec;
+		if (has_local_kpm) {
+			state.stale_module_identities = ReadStaleComputeIdentities(state.stale_path, ShaderStoreBuildStamp());
+		} else {
+			std::error_code rm_ec;
+			std::filesystem::remove(state.stale_path, rm_ec);
+			state.stale_module_identities.clear();
+		}
+	}
 	state.persisted_stale_count   = state.stale_module_identities.size();
 	size_t suppressed_stale       = 0;
 	std::vector<ReadManifest> read_files(files.size());
@@ -4443,7 +4453,8 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		stats.read_failures += raw_failures.load(std::memory_order_relaxed);
 	}
 	if (stop.stop_requested()) return false;
-	if (stats.files == 0 && skipped_media == 0) {
+	if ((stats.files == 0 && skipped_media == 0) ||
+	    (stats.read_failures != 0 && stats.bytes == 0 && seen_programs.empty())) {
 		ManifestLog("[kyty-autoprecook] skipped receipt: 0 readable files found under /app0");
 		return false;
 	}
@@ -4559,7 +4570,7 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		MergeLoadedManifest(combined, merged_module_index, merged_pipeline_index, mixed_float_modes, compute_manifest,
 		                    true, [&](ManifestModule& module) { SetHostInput(module); });
 		const Common::ScopedLock lock(m_baked_stride_mutex);
-		for (const auto& module: compute_manifest.modules) {
+		for (const auto& module: compute_modules) {
 			if (module.stage == ShaderType::Compute) m_baked_stride_programs.insert(module.ProgramHash());
 		}
 	}
@@ -6262,10 +6273,6 @@ void PipelineCache::SaveManifestRecording() {
 	}
 	const size_t pruned =
 	    PruneStaleComputeModules(manifest, stale_identities, [&](ManifestModule& m) { SetHostInput(m); });
-	if (write_stale && WriteStaleComputeIdentities(stale_path, ShaderStoreBuildStamp(), stale_identities)) {
-		std::scoped_lock lock(state.mutex);
-		state.persisted_stale_count = std::max(state.persisted_stale_count, stale_identities.size());
-	}
 	const auto with_modes =
 	    std::ranges::count_if(manifest.pipelines, [](const ManifestPipeline& pipeline) {
 		    return pipeline.float_modes[0].recorded;
@@ -6284,6 +6291,15 @@ void PipelineCache::SaveManifestRecording() {
 	}
 	std::error_code error;
 	std::filesystem::rename(temporary, state.record_path, error);
+	if (error) {
+		std::error_code rm_ec;
+		std::filesystem::remove(temporary, rm_ec);
+		return;
+	}
+	if (write_stale && WriteStaleComputeIdentities(stale_path, ShaderStoreBuildStamp(), stale_identities)) {
+		std::scoped_lock lock(state.mutex);
+		state.persisted_stale_count = std::max(state.persisted_stale_count, stale_identities.size());
+	}
 	ManifestLog(
 	    "Pipeline manifest: wrote {} ({} modules, {} pipelines, {:.1f} KB; {} modules and {} "
 	    "pipelines new in this session{}; float modes of {} pipelines, {} of them drawn with more "

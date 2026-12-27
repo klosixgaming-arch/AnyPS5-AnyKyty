@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <fmt/format.h>
 #include <fstream>
@@ -103,6 +105,46 @@ bool ParseRecipeHeader(std::span<const uint8_t> data, size_t header_at, size_t h
 	return true;
 }
 
+bool WriteAtomicBytes(const std::filesystem::path& path, std::span<const uint8_t> bytes) {
+	if (path.empty()) {
+		return false;
+	}
+	const auto parent = path.parent_path();
+	if (!parent.empty() && !Common::File::CreateDirectories(parent)) {
+		return false;
+	}
+	static std::atomic<uint64_t> temp_counter {0};
+	const uint64_t               seq   = temp_counter.fetch_add(1, std::memory_order_relaxed);
+	const auto                   ticks = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+	auto temporary = path;
+	temporary += fmt::format(".tmp.{:x}.{:x}", seq, ticks);
+	{
+		Common::File file;
+		if (!file.Create(temporary)) {
+			return false;
+		}
+		uint32_t written = 0;
+		if (!bytes.empty()) {
+			file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()), &written);
+		}
+		const bool ok = written == bytes.size() && file.Flush();
+		file.Close();
+		if (!ok) {
+			std::error_code ec;
+			std::filesystem::remove(temporary, ec);
+			return false;
+		}
+	}
+	std::error_code error;
+	std::filesystem::rename(temporary, path, error);
+	if (error) {
+		std::filesystem::remove(temporary, error);
+		return false;
+	}
+	return true;
+}
+
 }
 
 std::filesystem::path AutoPrecookReceiptPath(const std::filesystem::path& cache_dir, const std::string& stem) {
@@ -160,36 +202,10 @@ std::optional<AutoPrecookReceipt> ReadAutoPrecookReceipt(const std::filesystem::
 }
 
 bool WriteAutoPrecookReceipt(const std::filesystem::path& path, const AutoPrecookReceipt& receipt) {
-	if (!Common::File::CreateDirectories(path.parent_path())) {
-		return false;
-	}
 	const std::string text = fmt::format("{}\nversion={}\nroot={}\nprograms={}\ncompute_modules={}\n",
 	                                     ReceiptHeader, receipt.version, receipt.root, receipt.programs,
 	                                     receipt.compute_modules);
-	auto temporary = path;
-	temporary += ".tmp";
-	{
-		Common::File file;
-		if (!file.Create(temporary)) {
-			return false;
-		}
-		uint32_t written = 0;
-		file.Write(text.data(), static_cast<uint32_t>(text.size()), &written);
-		const bool ok = written == text.size() && file.Flush();
-		file.Close();
-		if (!ok) {
-			std::error_code ec;
-			std::filesystem::remove(temporary, ec);
-			return false;
-		}
-	}
-	std::error_code error;
-	std::filesystem::rename(temporary, path, error);
-	if (error) {
-		std::filesystem::remove(temporary, error);
-		return false;
-	}
-	return true;
+	return WriteAtomicBytes(path, {reinterpret_cast<const uint8_t*>(text.data()), text.size()});
 }
 
 bool AutoPrecookReceiptMatches(const AutoPrecookReceipt& receipt, const std::string& canonical_root) {
@@ -302,9 +318,6 @@ std::unordered_set<uint64_t> ReadStaleComputeIdentities(const std::filesystem::p
 
 bool WriteStaleComputeIdentities(const std::filesystem::path& path, uint64_t build_stamp,
                                  const std::unordered_set<uint64_t>& identities) {
-	if (!Common::File::CreateDirectories(path.parent_path())) {
-		return false;
-	}
 	std::vector<uint64_t> sorted(identities.begin(), identities.end());
 	std::ranges::sort(sorted);
 	std::string text = fmt::format("{}\nstamp={:016x}\n", StaleComputeHeader, build_stamp);
@@ -312,30 +325,7 @@ bool WriteStaleComputeIdentities(const std::filesystem::path& path, uint64_t bui
 	for (const auto id: sorted) {
 		fmt::format_to(std::back_inserter(text), "{:016x}\n", id);
 	}
-	auto temporary = path;
-	temporary += ".tmp";
-	{
-		Common::File file;
-		if (!file.Create(temporary)) {
-			return false;
-		}
-		uint32_t written = 0;
-		file.Write(text.data(), static_cast<uint32_t>(text.size()), &written);
-		const bool ok = written == text.size() && file.Flush();
-		file.Close();
-		if (!ok) {
-			std::error_code ec;
-			std::filesystem::remove(temporary, ec);
-			return false;
-		}
-	}
-	std::error_code error;
-	std::filesystem::rename(temporary, path, error);
-	if (error) {
-		std::filesystem::remove(temporary, error);
-		return false;
-	}
-	return true;
+	return WriteAtomicBytes(path, {reinterpret_cast<const uint8_t*>(text.data()), text.size()});
 }
 
 void ExtractComputeRecipesFromBytes(std::span<const uint8_t> data, std::vector<ExtractedComputeRecipe>& out) {
@@ -391,33 +381,7 @@ bool WriteComputeManifestAtomic(const std::filesystem::path& path, const std::ve
 	PipelineManifest manifest;
 	manifest.modules = modules;
 	const auto bytes = SaveManifest(manifest);
-	if (!Common::File::CreateDirectories(path.parent_path())) {
-		return false;
-	}
-	auto temporary = path;
-	temporary += ".tmp";
-	{
-		Common::File file;
-		if (!file.Create(temporary)) {
-			return false;
-		}
-		uint32_t written = 0;
-		file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()), &written);
-		const bool ok = written == bytes.size() && file.Flush();
-		file.Close();
-		if (!ok) {
-			std::error_code ec;
-			std::filesystem::remove(temporary, ec);
-			return false;
-		}
-	}
-	std::error_code error;
-	std::filesystem::rename(temporary, path, error);
-	if (error) {
-		std::filesystem::remove(temporary, error);
-		return false;
-	}
-	return true;
+	return WriteAtomicBytes(path, bytes);
 }
 
 }

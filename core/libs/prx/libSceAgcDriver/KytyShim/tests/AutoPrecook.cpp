@@ -340,6 +340,31 @@ void TestStoreSelectionAndPruning(const fs::path& dir) {
 	Check(fs::exists(base), "base store still preserved");
 	Check(fs::exists(store_dir / names[3]), "newest remaining sibling preserved");
 	Check(!fs::exists(store_dir / names[0]), "older sibling evicted to reserve slot for uncreated active store");
+
+	const fs::path prev_cwd = fs::current_path();
+	const fs::path rel_dir  = dir / "rel_prune";
+	fs::create_directories(rel_dir);
+	fs::current_path(rel_dir);
+	{
+		const fs::path rel_base   = "PPSA88888.shaders";
+		const fs::path rel_active = "PPSA88888.000000000000000a.shaders";
+		const fs::path rel_old    = "PPSA88888.000000000000000b.shaders";
+		{ std::ofstream out(rel_base, std::ios::binary); out << "b"; }
+		{ std::ofstream out(rel_active, std::ios::binary); out << "a"; }
+		{ std::ofstream out(rel_old, std::ios::binary); out << "o"; }
+		fs::last_write_time(rel_active, base_time);
+		fs::last_write_time(rel_old, base_time + std::chrono::minutes(10));
+		const size_t rel_removed = PruneOldShaderStores(rel_base, rel_active, 2);
+		Check(rel_removed == 1, "relative bare-filename prune removes older sibling");
+		Check(fs::exists(rel_base), "relative base store preserved");
+		Check(fs::exists(rel_active), "relative active store preserved even when older than sibling");
+		Check(!fs::exists(rel_old), "relative unpinned sibling removed");
+		Check(WriteStaleComputeIdentities("rel_test.stale", 0x1234ull, {0x99ull}),
+		      "WriteStaleComputeIdentities succeeds with bare relative filename");
+		Check(ReadStaleComputeIdentities("rel_test.stale", 0x1234ull).contains(0x99ull),
+		      "ReadStaleComputeIdentities round-trips bare relative filename");
+	}
+	fs::current_path(prev_cwd);
 }
 
 void TestStoreWriterCheckpoint(const fs::path& dir) {

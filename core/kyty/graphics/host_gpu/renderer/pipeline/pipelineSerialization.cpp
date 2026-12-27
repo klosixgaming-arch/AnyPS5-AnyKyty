@@ -136,12 +136,16 @@ size_t PruneOldShaderStores(const std::filesystem::path& base_path, const std::f
 		std::filesystem::path           path;
 		std::filesystem::file_time_type mtime;
 	};
+	const auto base_name   = Common::PathToString(base_path.filename());
+	const auto active_name = active_path.empty() ? std::string {} : Common::PathToString(active_path.filename());
+	const auto active_dir  = active_path.parent_path().empty() ? std::filesystem::path(".") : active_path.parent_path();
+	const bool active_in_dir = !active_name.empty() && active_dir == dir;
 	std::error_code          error;
 	std::vector<StoreEntry>  siblings;
 	size_t                   kept_pinned = 0;
 	if (std::filesystem::is_regular_file(base_path, error) && !error) ++kept_pinned;
 	error.clear();
-	if (!active_path.empty() && active_path != base_path) ++kept_pinned;
+	if (active_in_dir && active_name != base_name) ++kept_pinned;
 
 	for (std::filesystem::directory_iterator it(dir, error), end; !error && it != end; it.increment(error)) {
 		std::error_code entry_ec;
@@ -151,8 +155,8 @@ size_t PruneOldShaderStores(const std::filesystem::path& base_path, const std::f
 		if (name.size() != prefix.size() + 16 + ext.size()) continue;
 		const std::string_view hash_part(name.data() + prefix.size(), 16);
 		if (!is_hex16(hash_part)) continue;
-		const auto path = it->path();
-		if (path == base_path || path == active_path) continue;
+		if (name == base_name || (active_in_dir && name == active_name)) continue;
+		const auto path  = it->path();
 		const auto mtime = it->last_write_time(entry_ec);
 		if (entry_ec) continue;
 		siblings.push_back({path, mtime});

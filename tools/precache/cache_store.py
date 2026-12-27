@@ -613,9 +613,7 @@ def find_matching_shader_store(cache, title, stamp):
     if not candidates:
         return None
     base = os.path.join(cache, title + ".shaders")
-    if base in candidates:
-        return base
-    return max(candidates, key=lambda p: (os.path.getmtime(p), os.path.getsize(p)))
+    return max(candidates, key=lambda p: (os.path.getmtime(p), p == base, os.path.getsize(p)))
 
 
 def checkpoint(store, cache, stamp, recovering):
