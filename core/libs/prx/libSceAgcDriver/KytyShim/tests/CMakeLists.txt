@@ -69,6 +69,17 @@ add_test(NAME kyty_shim_command_stream_coalesce COMMAND kyty_shim_command_stream
 set_tests_properties(kyty_shim_command_stream_coalesce PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "kyty_shim_command_stream_coalesce: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_host_copy_queue_tests ${CMAKE_CURRENT_SOURCE_DIR}/HostCopyQueue.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_host_copy_queue_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_host_copy_queue_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_host_copy_queue_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_host_copy_queue_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_host_copy_queue COMMAND kyty_shim_host_copy_queue_tests)
+set_tests_properties(kyty_shim_host_copy_queue PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_host_copy_queue: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_dynamic_state_tests ${CMAKE_CURRENT_SOURCE_DIR}/DynamicState.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_dynamic_state_tests PRIVATE ${LIBS_INCLUDE_DIR})
 configure_host_test_executable(kyty_shim_dynamic_state_tests)

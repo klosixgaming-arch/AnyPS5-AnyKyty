@@ -132,7 +132,6 @@ private:
 		for (;;) {
 			auto batch = m_batches.TryPop();
 			if (!batch) {
-				m_completed.Notify();
 				batch = m_batches.Pop();
 				if (!batch) {
 					break;
@@ -148,7 +147,7 @@ private:
 			}
 			done += batch->count;
 			_mm_sfence();
-			m_completed.Publish(done);
+			m_completed.Advance(done);
 		}
 		m_completed.Notify();
 	}
