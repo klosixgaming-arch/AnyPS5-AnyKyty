@@ -161,6 +161,34 @@ bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 	return false;
 }
 
+MemoryTracker::ReadRangeState MemoryTracker::InspectReadRange(uint64_t vaddr, uint64_t size, bool want_epoch) {
+	ValidateRange(vaddr, size);
+	const auto first = vaddr / TRACKER_REGION_SIZE;
+	const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+	if (first == last) [[likely]] {
+		const auto* manager = m_regions[first].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			return {.cpu_dirty = true, .gpu_modified = false, .has_epoch = true, .written_mod_epoch = 0};
+		}
+		const auto offset = vaddr % TRACKER_REGION_SIZE;
+		const bool cpu    = manager->IsModifiedUnlocked<DirtySource::Cpu>(offset, size);
+		if (!cpu) {
+			return {.cpu_dirty = false, .gpu_modified = false, .has_epoch = false, .written_mod_epoch = 0};
+		}
+		const bool gpu = manager->IsModifiedUnlocked<DirtySource::Gpu>(offset, size);
+		if (gpu || !want_epoch) {
+			return {.cpu_dirty = true, .gpu_modified = gpu, .has_epoch = false, .written_mod_epoch = 0};
+		}
+		return {.cpu_dirty         = true,
+		        .gpu_modified      = false,
+		        .has_epoch         = true,
+		        .written_mod_epoch = manager->RangeWrittenModificationEpoch(offset, size)};
+	}
+	const bool cpu = IsRegionCpuModified(vaddr, size);
+	const bool gpu = cpu ? IsRegionGpuModified(vaddr, size) : false;
+	return {.cpu_dirty = cpu, .gpu_modified = gpu, .has_epoch = false, .written_mod_epoch = 0};
+}
+
 void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 	TrackerTrace::Call trace(TrackerTrace::Op::MarkRegionAsCpuModified, vaddr, size);
 	auto unprotect = std::exchange(ScratchRanges(), {});

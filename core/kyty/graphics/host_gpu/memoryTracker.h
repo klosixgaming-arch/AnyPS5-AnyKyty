@@ -29,8 +29,15 @@ public:
 
 	KYTY_CLASS_NO_COPY(MemoryTracker);
 
-	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	struct ReadRangeState {
+		bool     cpu_dirty         = false;
+		bool     gpu_modified      = false;
+		bool     has_epoch         = false;
+		uint64_t written_mod_epoch = 0;
+	};
+	[[nodiscard]] bool           IsRegionCpuModified(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool           IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] ReadRangeState InspectReadRange(uint64_t vaddr, uint64_t size, bool want_epoch);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		TrackerTrace::Call trace(TrackerTrace::Op::MayBeGpuModified, vaddr, size);
 		const bool result = [&] {

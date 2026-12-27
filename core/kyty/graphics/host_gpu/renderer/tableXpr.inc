@@ -2146,8 +2146,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						fresh.size             = size;
 						fresh.registration     = registration | (clamped ? TableXpr::ClampedMark : 0u);
 					} else {
-						const bool cpu_written = buffer_cache.IsRegionCpuDirty(address, size) &&
-						                         !buffer_cache.IsRegionGpuModified(address, size);
+						const auto read_state  = buffer_cache.InspectTableReadRange(address, size, spec == nullptr && size <= BufferCache::CACHING_PAGESIZE);
+						const bool cpu_written = read_state.cpu_dirty && !read_state.gpu_modified;
 						if (cpu_written && size <= BufferCache::CACHING_PAGESIZE &&
 						    (spec == nullptr || !spec->JournalIntersects(address, size))) {
 							auto* const shared = spec == nullptr && Role() == 0
@@ -2156,8 +2156,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							const auto observation = DrawWindow();
 							const auto tick        = m_context.GetCommandScheduler().CurrentTick();
 							const auto lap         = upload.Lap();
-							const auto cpu         = spec == nullptr ? mirror_cpu_epoch(address, size)
-							                                         : buffer_cache.CpuModificationEpoch(address, size);
+							const auto cpu         = spec == nullptr
+							                             ? (read_state.has_epoch ? read_state.written_mod_epoch
+							                                                     : mirror_cpu_epoch(address, size))
+							                             : buffer_cache.CpuModificationEpoch(address, size);
 							vk::DeviceAddress device = 0;
 							if (shared != nullptr && cpu != 0 && shared->address == address && shared->size == size &&
 							    shared->observation == observation && shared->tick == tick && shared->lap == lap &&

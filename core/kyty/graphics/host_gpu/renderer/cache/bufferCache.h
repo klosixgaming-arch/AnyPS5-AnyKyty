@@ -417,6 +417,9 @@ public:
 	}
 	void NoteHostWrite(uint64_t vaddr, uint64_t size) { m_memory_tracker.NoteHostWrite(vaddr, size); }
 	[[nodiscard]] bool IsRegionCpuDirty(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsRegionCpuModified(vaddr, size); }
+	[[nodiscard]] MemoryTracker::ReadRangeState InspectTableReadRange(uint64_t vaddr, uint64_t size, bool want_epoch) {
+		return m_memory_tracker.InspectReadRange(vaddr, size, want_epoch);
+	}
 	void               RunGarbageCollector();
 	void               PaceGuestMirror();
 	void CommitWriteTicks();
