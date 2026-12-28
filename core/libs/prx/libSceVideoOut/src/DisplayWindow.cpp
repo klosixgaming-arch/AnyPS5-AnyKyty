@@ -391,18 +391,18 @@ void DisplayWindow::removeSubclass() noexcept {
 
 void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect) const {
 #ifdef _WIN32
-    require(aspectWidth != 0 && aspectHeight != 0, "source extent must be non-zero during resize");
+    if (aspectWidth == 0 || aspectHeight == 0 || rect == nullptr) return;
     RECT windowBounds{};
     RECT clientBounds{};
-    require(GetWindowRect(static_cast<HWND>(hwnd), &windowBounds) != FALSE, "GetWindowRect failed");
-    require(GetClientRect(static_cast<HWND>(hwnd), &clientBounds) != FALSE, "GetClientRect failed");
+    if (GetWindowRect(static_cast<HWND>(hwnd), &windowBounds) == FALSE) return;
+    if (GetClientRect(static_cast<HWND>(hwnd), &clientBounds) == FALSE) return;
     const auto frameWidth = (windowBounds.right - windowBounds.left) - (clientBounds.right - clientBounds.left);
     const auto frameHeight = (windowBounds.bottom - windowBounds.top) - (clientBounds.bottom - clientBounds.top);
-    require(frameWidth >= 0 && frameHeight >= 0, "invalid window frame extent");
+    if (frameWidth < 0 || frameHeight < 0) return;
     auto* bounds = static_cast<RECT*>(rect);
     const auto clientWidth = bounds->right - bounds->left - frameWidth;
     const auto clientHeight = bounds->bottom - bounds->top - frameHeight;
-    require(clientWidth > 0 && clientHeight > 0, "resized client extent must be positive");
+    if (clientWidth <= 0 || clientHeight <= 0) return;
     if (edge == WMSZ_TOP || edge == WMSZ_BOTTOM) {
         const auto width = AgcDriver::ComputeWidthForHeight_nid_postfix(aspectWidth, aspectHeight, static_cast<std::uint32_t>(clientHeight));
         bounds->right = bounds->left + static_cast<LONG>(width) + frameWidth;
@@ -422,7 +422,10 @@ std::intptr_t DisplayWindow::windowProc(void* hwnd, unsigned int message, std::u
 #ifdef _WIN32
     static_cast<void>(subclassId);
     if (message == WM_SIZING) {
-        reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+        try {
+            reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+        } catch (...) {
+        }
         return TRUE;
     }
     return DefSubclassProc(static_cast<HWND>(hwnd), message, static_cast<WPARAM>(wParam), static_cast<LPARAM>(lParam));
