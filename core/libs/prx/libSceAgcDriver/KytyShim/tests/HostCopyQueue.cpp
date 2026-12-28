@@ -9,6 +9,7 @@
 #include <cstring>
 #include <semaphore>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -170,12 +171,59 @@ void MultipleWaitersWakeWhileTrailingJobBlocks() {
 	Require(std::memcmp(dst2.data(), src2.data(), src2.size()) == 0, "multi copy 2 mismatch");
 }
 
+void CopyInlineDirectAndQueuedBoundaries() {
+	HostCopyQueue queue;
+	Gate          gate;
+	queue.Call(&WaitGate, &gate, 0, 0);
+	const uint64_t gate_job = queue.Flush();
+	Require(gate_job == 1u, "inline gate job count");
+	Require(gate.entered.try_acquire_for(std::chrono::seconds(2)), "inline gate entered");
+
+	std::array<uint8_t, 256> small_src {};
+	std::array<uint8_t, 256> small_dst {};
+	for (size_t i = 0; i < small_src.size(); ++i) {
+		small_src[i] = static_cast<uint8_t>(i ^ 0xa5u);
+	}
+	queue.CopyInline(small_dst.data(), nullptr, 0);
+	queue.CopyInline(small_dst.data(), small_src.data(), 64);
+	Require(std::memcmp(small_dst.data(), small_src.data(), 64) == 0, "64-byte CopyInline must complete directly");
+	queue.CopyInline(small_dst.data(), small_src.data(), 256);
+	Require(std::memcmp(small_dst.data(), small_src.data(), 256) == 0, "256-byte CopyInline must complete directly");
+	Require(queue.Flush() == gate_job, "direct CopyInline must not enqueue a worker batch");
+
+	std::array<uint8_t, 257> queued_src {};
+	std::array<uint8_t, 257> queued_expected {};
+	std::array<uint8_t, 257> queued_dst {};
+	for (size_t i = 0; i < queued_src.size(); ++i) {
+		queued_src[i]      = static_cast<uint8_t>((i * 7u + 3u) & 0xffu);
+		queued_expected[i] = queued_src[i];
+	}
+	queue.CopyInline(queued_dst.data(), queued_src.data(), queued_src.size());
+	queued_src.fill(0x00u);
+	const uint64_t queued_job = queue.Flush();
+	Require(queued_job == gate_job + 1u, "257-byte CopyInline must enqueue a worker batch");
+
+	constexpr size_t     large_size = (size_t {128} << 10u) + 64u;
+	std::vector<uint8_t> large_src(large_size, 0x3cu);
+	std::vector<uint8_t> large_dst(large_size, 0x00u);
+	large_src.front() = 0x12u;
+	large_src.back()  = 0x34u;
+	queue.CopyInline(large_dst.data(), large_src.data(), large_size);
+	Require(large_dst == large_src, "oversize CopyInline must complete directly");
+
+	gate.Unlock();
+	queue.WaitFor(queued_job);
+	Require(std::memcmp(queued_dst.data(), queued_expected.data(), queued_expected.size()) == 0,
+	        "257-byte CopyInline must preserve source snapshot across queued flush");
+}
+
 }
 
 int main() {
 	WaitForWakesWhileTrailingJobBlocks();
 	DrainWakesBeforeTrailingCallFinishes();
 	MultipleWaitersWakeWhileTrailingJobBlocks();
+	CopyInlineDirectAndQueuedBoundaries();
 	std::printf("kyty_shim_host_copy_queue: ok\n");
 	return 0;
 }

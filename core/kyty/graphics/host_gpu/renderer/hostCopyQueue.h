@@ -46,7 +46,8 @@ public:
 		if (m_pending.count != 0) m_has_external = true;
 	}
 	void CopyInline(void* destination, const void* source, size_t size) {
-		if (size > RingChunkSize) {
+		if (size == 0) return;
+		if (size <= DirectCopyThreshold || size > RingChunkSize) {
 			std::memcpy(destination, source, size);
 			return;
 		}
@@ -96,6 +97,7 @@ public:
 	}
 
 private:
+	static constexpr size_t DirectCopyThreshold = 256;
 	static constexpr size_t RingChunkSize = size_t {128} << 10u;
 	static constexpr size_t RingChunks    = 64;
 
