@@ -1643,6 +1643,30 @@ void Http1FoldedFields(int ssl) {
     server.Join();
 }
 
+void AsyncUpload(int ssl) {
+    const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
+    std::string upload(32769, '\0');
+    for (std::size_t index = 0; index < upload.size(); ++index) upload[index] = static_cast<char>(index % 127);
+    for (const auto& [mode, version] : cases) {
+        for (const std::size_t chunk : {upload.size(), std::size_t{16385}}) {
+            Server server(mode);
+            Client client(ssl, 1, 0, version);
+            client.Create(server.Url(), "POST", upload.size());
+            for (std::size_t offset = 0; offset < upload.size(); offset += chunk) {
+                auto piece = upload.substr(offset, chunk);
+                Require(sceHttp2SendRequestAsync(client.request, piece.data(), piece.size(), nullptr, nullptr) == 0, "async upload submission");
+                std::fill(piece.begin(), piece.end(), '?');
+                Http2AsyncResult result{};
+                Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "async upload completion");
+                Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "async upload result");
+            }
+            Response(client, 200);
+            server.Join();
+            Require(server.Upload() == upload, "async upload preserves submitted bytes");
+        }
+    }
+}
+
 void StreamedUpload(int ssl) {
     const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
     std::string upload(8192 + 8192 + 412, 'u');
@@ -3200,11 +3224,63 @@ void ResolveTimeouts(int ssl) {
     Http2SetLookupHook_nid_no_patch(nullptr);
 }
 
+std::atomic<int> heldLookups{0};
+std::atomic<bool> releaseLookups{false};
+
+int HeldLookup(const char*) {
+    ++heldLookups;
+    while (!releaseLookups) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return EAI_AGAIN;
+}
+
+void PendingLookups(int ssl) {
+    std::fprintf(stderr, "HTTP2 pending lookup scenarios\n");
+    constexpr int Count = 12;
+    Http2SetLookupHook_nid_no_patch(HeldLookup);
+    Client client(ssl, Count);
+    Require(sceHttp2SetResolveRetry(client.tmpl, 0) == 0, "no resolve retry");
+    for (int sent = 0; sent < Count; ++sent) {
+        client.Create("https://127.0.0.1:1/");
+        Require(sceHttp2SetTimeOut(client.request, 20000) == 0, "20 ms overall timeout");
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x817b1068), "a send behind abandoned lookups reaches its deadline");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete the timed out request");
+    }
+    std::array<int, Count> requests;
+    for (int& request : requests) {
+        client.Create("https://127.0.0.1:1/");
+        request = client.request;
+        Require(sceHttp2SendRequestAsync(request, nullptr, 0, nullptr, nullptr) == 0, "async send with a held lookup");
+    }
+    for (int waited = 0; heldLookups < 2 * Count && waited < 5000; ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(heldLookups == 2 * Count, "no lookup waits for another one");
+    releaseLookups = true;
+    for (const int request : requests) {
+        Http2AsyncResult result{};
+        Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == 0, "held lookup completion");
+        Require(result.result == static_cast<int>(0x804101E2), "every held lookup returns the resolver timeout");
+    }
+    Http2SetLookupHook_nid_no_patch(nullptr);
+}
+
 void Capacity(int ssl) {
     Server server(Mode::StallBody);
     Client client(ssl, 1);
     client.Create(server.Url());
     Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "first capacity slot");
+    for (const bool async : {false, true}) {
+        const int aborted = sceHttp2CreateRequestWithURL(client.tmpl, "GET", server.Url().c_str(), 0);
+        Require(sceHttp2AbortRequest(aborted) == 0, "abort before send while the slot is occupied");
+        if (async) {
+            Require(sceHttp2SendRequestAsync(aborted, nullptr, 0, nullptr, nullptr) == 0, "submit aborted send");
+            Http2AsyncResult result{};
+            std::uint32_t timeout = 3000000;
+            Require(sceHttp2WaitAsync(aborted, &result, &timeout, nullptr) == 0, "wait for aborted send");
+            Require(result.req_id == aborted && result.event_type == 0 && result.result == static_cast<int>(0x817b1080), "aborted send completion");
+        } else {
+            Require(sceHttp2SendRequest(aborted, nullptr, 0) == static_cast<int>(0x817b1080), "aborted send needs no slot");
+        }
+        Require(sceHttp2DeleteRequest(aborted) == 0, "delete aborted request");
+    }
     const int second = sceHttp2CreateRequestWithURL(client.tmpl, "GET", server.Url().c_str(), 0);
     Require(Throws([&] { sceHttp2SendRequest(second, nullptr, 0); }), "capacity wait throws before another connection");
     Require(sceHttp2DeleteRequest(client.request) == 0, "release capacity slot");
@@ -3870,6 +3946,8 @@ int main(int argc, char** argv) {
 #endif
     } else if (argc == 2 && std::string_view(argv[1]) == "--dns-override") {
         OverriddenHost(ssl);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--pending-lookups") {
+        PendingLookups(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--http1-gzip") {
         Http1Gzip(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--strip-gzip-headers") {
@@ -3936,6 +4014,7 @@ int main(int argc, char** argv) {
     } else if (argc == 2 && std::string_view(argv[1]) == "--async") {
         Async(ssl);
         AsyncWithoutQueue(ssl);
+        AsyncUpload(ssl);
         AsyncOptionalArguments(ssl);
         AsyncUnregisteredEvent(ssl);
         AsyncBlockingWait(ssl);

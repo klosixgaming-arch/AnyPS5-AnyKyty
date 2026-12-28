@@ -8,6 +8,7 @@
 
 #ifdef _WIN32
 struct _EXCEPTION_POINTERS;
+struct _MEMORY_BASIC_INFORMATION;
 #endif
 
 // Guest virtual memory is placed inside one reserved arena below the PS5 application map limit
@@ -102,6 +103,8 @@ void GuestArenaSetReadTrapResolver_nid_no_patch(bool (*resolve)(std::uintptr_t b
 bool GuestArenaTrapReads_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaReleaseReads_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaReadsTrapped_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+bool GuestArenaQuerySettled_nid_no_patch(std::uintptr_t address, _MEMORY_BASIC_INFORMATION* memory);
+bool GuestArenaReadSettled_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal);

@@ -61,6 +61,20 @@ These numbers were taken before the 2 Dec line. New ones will be taken on it, wi
 
 </details>
 
+## Running tests
+
+The [relinker tests](docs/dev/BUILD.md#relinker-only) do not require submodules or a GPU.
+From the repository root, run:
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+For the full test suite, see [Build and test](CONTRIBUTING.md#build-and-test).
+
+
 ## Status
 
 As of 2 Dec 2026 (`AnyKyty` at `ea9a09129b2d`). **PS5 titles only**: the Kyty driver, now the only one, does not run PS4 titles (GNM).

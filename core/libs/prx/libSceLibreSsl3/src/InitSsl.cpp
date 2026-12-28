@@ -80,7 +80,7 @@ std::mutex configureMutex;
 bool configured = false;
 
 int APS5_VABI PrintError(const char* text, std::size_t length, void* bio) {
-    return BIO_write_nid_postfix(static_cast<LibreSsl::Bio*>(bio), text, static_cast<int>(length));
+    return LibreSslBioWrite_nid_no_patch(static_cast<LibreSsl::Bio*>(bio), text, static_cast<int>(length));
 }
 
 void LoadConfiguration() {

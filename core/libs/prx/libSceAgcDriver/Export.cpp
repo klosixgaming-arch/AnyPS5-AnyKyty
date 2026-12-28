@@ -270,4 +270,12 @@ int APS5_VABI sceAgcDriverUnknown_yuO_plus_lNrj_plus_Do(std::int32_t kind, std::
 }
 APS5_EXPORT("yuO+lNrj+Do", sceAgcDriverUnknown_yuO_plus_lNrj_plus_Do);
 
+bool AgcDriverOpenXrSessionActive_nid_no_patch() {
+    return false;
+}
+
+bool AgcDriverOpenXrHeadsetAvailable_nid_no_patch() {
+    return false;
+}
+
 }
