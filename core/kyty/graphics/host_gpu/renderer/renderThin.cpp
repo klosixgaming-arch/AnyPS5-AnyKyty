@@ -1122,9 +1122,16 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	if (args_addr != 0 && occlusion.MayPrepareRead(args_addr, sizeof(vk::DispatchIndirectCommand))) {
 		return false;
 	}
-	if (!ValidateBoundImages(bound.images, bound.image_set_epoch, false)) {
-		op->m_learning_resolved_dispatch = true;
-		return false;
+	auto&    texture_cache    = m_context.GetTextureCache();
+	uint64_t images_epoch_pre = 0;
+	uint64_t clear_epoch_pre  = 0;
+	if (!bound.images.empty()) {
+		images_epoch_pre = texture_cache.ImagesEpoch();
+		clear_epoch_pre  = texture_cache.ColorClearEpoch();
+		if (!ValidateBoundImages(bound.images, bound.image_set_epoch, false)) {
+			op->m_learning_resolved_dispatch = true;
+			return false;
+		}
 	}
 	const auto& program  = input_info.stage.module->info;
 	const auto& snapshot = *input_info.stage.resources;
@@ -1196,7 +1203,6 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	    stage_uniforms.size() != bound.set.stage_uniforms_count[0]) {
 		return false;
 	}
-	auto& texture_cache = m_context.GetTextureCache();
 	for (const auto& [addr, sz]: written_ranges) {
 		if (texture_cache.CoversMeta(addr, sz)) {
 			op->m_learning_resolved_dispatch = true;
@@ -1211,25 +1217,31 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 		}
 		m_context.GetImageHeap().Rebind(*this);
 	}
-	const auto& limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount;
-	const bool  can_overwrite_dispatch =
-	    args_addr == 0 ||
-	    (cpu_args && indirect_args.x <= std::max(limits[0], 1u) && indirect_args.y <= std::max(limits[1], 1u) &&
-	     indirect_args.z <= std::max(limits[2], 1u));
-	const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
-	    .groups                = args_addr == 0 ? std::array<uint32_t, 3> {groups[0], groups[1], groups[2]}
-	                                            : std::array<uint32_t, 3> {indirect_args.x, indirect_args.y, indirect_args.z},
-	    .threads               = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]},
-	    .dispatch_threads      = {input_info.dispatch_threads_num[0], input_info.dispatch_threads_num[1],
-	                              input_info.dispatch_threads_num[2]},
-	    .use_thread_dimensions = args_addr == 0 && input_info.dispatch_thread_dimensions};
-	if (!ValidateBoundImages(bound.images, bound.image_set_epoch, true,
-	                         can_overwrite_dispatch ? &overwrite_dispatch : nullptr, &snapshot.image_overwrites)) {
-		if (!m_bound_images.empty()) {
-			UnbindThinImages();
+	if (!bound.images.empty()) {
+		const auto& limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount;
+		const bool  can_overwrite_dispatch =
+		    args_addr == 0 ||
+		    (cpu_args && indirect_args.x <= std::max(limits[0], 1u) && indirect_args.y <= std::max(limits[1], 1u) &&
+		     indirect_args.z <= std::max(limits[2], 1u));
+		const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
+		    .groups                = args_addr == 0 ? std::array<uint32_t, 3> {groups[0], groups[1], groups[2]}
+		                                            : std::array<uint32_t, 3> {indirect_args.x, indirect_args.y, indirect_args.z},
+		    .threads               = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]},
+		    .dispatch_threads      = {input_info.dispatch_threads_num[0], input_info.dispatch_threads_num[1],
+		                              input_info.dispatch_threads_num[2]},
+		    .use_thread_dimensions = args_addr == 0 && input_info.dispatch_thread_dimensions};
+		const bool recheck_metadata = bound.uses_image_heap ||
+		                              texture_cache.ImagesEpoch() != images_epoch_pre ||
+		                              texture_cache.ColorClearEpoch() != clear_epoch_pre;
+		if (!ValidateBoundImages(bound.images, bound.image_set_epoch, true,
+		                         can_overwrite_dispatch ? &overwrite_dispatch : nullptr, &snapshot.image_overwrites,
+		                         recheck_metadata)) {
+			if (!m_bound_images.empty()) {
+				UnbindThinImages();
+			}
+			op->m_learning_resolved_dispatch = true;
+			return false;
 		}
-		op->m_learning_resolved_dispatch = true;
-		return false;
 	}
 	for (const auto& [addr, sz]: written_ranges) {
 		texture_cache.InvalidateMemoryFromGPU(addr, sz);
@@ -1413,7 +1425,12 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 bool RenderExecutor::ValidateBoundImages(
     std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch, bool check_view,
     const ShaderRecompiler::IR::ComputeOverwriteDispatch*           overwrite_dispatch,
-    const std::vector<ShaderRecompiler::IR::ProvenImageOverwrite>* live_overwrites) {
+    const std::vector<ShaderRecompiler::IR::ProvenImageOverwrite>* live_overwrites,
+    bool                                                            recheck_metadata) {
+	if (images.empty()) {
+		image_set_epoch = m_context.GetTextureCache().ImageSetEpoch();
+		return true;
+	}
 	auto&      texture_cache = m_context.GetTextureCache();
 	const auto set_epoch     = texture_cache.ImageSetEpoch();
 	const bool set_moved     = image_set_epoch != set_epoch;
@@ -1453,23 +1470,25 @@ bool RenderExecutor::ValidateBoundImages(
 		}
 		return true;
 	}
-	for (auto& img: images) {
-		if (!img.image_id) {
-			continue;
-		}
-		const auto* image = texture_cache.m_slot_images.try_get(img.image_id);
-		if (image == nullptr || !image->registered || image->serial != img.image_serial ||
-		    image->binding.needs_rebind || image->binding.is_target || image->binding.force_general ||
-		    image->is_depth_copy || image->is_stencil_copy || image->depth_id) {
-			return false;
-		}
-		if (img.has_color_meta &&
-		    (!image->CoversColorMetadata(img.desc.info) ||
-		     !texture_cache.ColorClearSettled(img.desc, img.clear_memo))) {
-			return false;
-		}
-		if (img.is_depth && texture_cache.HasPendingHtileClear(img.image_id, *image)) {
-			return false;
+	if (recheck_metadata) {
+		for (auto& img: images) {
+			if (!img.image_id) {
+				continue;
+			}
+			const auto* image = texture_cache.m_slot_images.try_get(img.image_id);
+			if (image == nullptr || !image->registered || image->serial != img.image_serial ||
+			    image->binding.needs_rebind || image->binding.is_target || image->binding.force_general ||
+			    image->is_depth_copy || image->is_stencil_copy || image->depth_id) {
+				return false;
+			}
+			if (img.has_color_meta &&
+			    (!image->CoversColorMetadata(img.desc.info) ||
+			     !texture_cache.ColorClearSettled(img.desc, img.clear_memo))) {
+				return false;
+			}
+			if (img.is_depth && texture_cache.HasPendingHtileClear(img.image_id, *image)) {
+				return false;
+			}
 		}
 	}
 	for (size_t i = 0; i < images.size(); ++i) {

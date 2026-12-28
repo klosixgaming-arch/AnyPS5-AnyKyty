@@ -1353,7 +1353,8 @@ private:
 	[[nodiscard]] bool ValidateBoundImages(
 	    std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch, bool check_view,
 	    const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch = nullptr,
-	    const std::vector<ShaderRecompiler::IR::ProvenImageOverwrite>* live_overwrites = nullptr);
+	    const std::vector<ShaderRecompiler::IR::ProvenImageOverwrite>* live_overwrites = nullptr,
+	    bool recheck_metadata = true);
 	[[nodiscard]] bool ValidateBoundStageResources(
 	    GuestReadLog& reads, const std::vector<BoundBufferSpec>& buffers, std::vector<BoundImageSpec>& images,
 	    uint64_t& image_set_epoch,
