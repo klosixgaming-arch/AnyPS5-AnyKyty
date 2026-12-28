@@ -208,7 +208,9 @@ uint32_t CommandStream::CoalesceContiguousBufferCopies(std::span<vk::BufferCopy>
 	for (size_t i = 1u; i < n; ++i) {
 		auto&       prev = regions[out - 1u];
 		const auto& cur  = regions[i];
-		if (prev.size <= UINT64_MAX - cur.size &&
+		if (prev.dstOffset <= UINT64_MAX - prev.size &&
+		    prev.srcOffset <= UINT64_MAX - prev.size &&
+		    prev.size <= UINT64_MAX - cur.size &&
 		    prev.dstOffset + prev.size == cur.dstOffset &&
 		    prev.srcOffset + prev.size == cur.srcOffset) {
 			prev.size += cur.size;
@@ -1017,9 +1019,13 @@ void CommandRecorder::copyBufferWithBarriers(vk::Buffer source, vk::Buffer desti
 	if (regions_disjoint && count > 1u) {
 		bool may_merge = false;
 		for (uint32_t i = 1u; i < count; ++i) {
-			if (regions[i].dstOffset < regions[i - 1u].dstOffset ||
-			    (regions[i - 1u].dstOffset + regions[i - 1u].size == regions[i].dstOffset &&
-			     regions[i - 1u].srcOffset + regions[i - 1u].size == regions[i].srcOffset)) {
+			const auto& prev = regions[i - 1u];
+			const auto& cur  = regions[i];
+			if (cur.dstOffset < prev.dstOffset ||
+			    (prev.dstOffset <= UINT64_MAX - prev.size &&
+			     prev.srcOffset <= UINT64_MAX - prev.size &&
+			     prev.dstOffset + prev.size == cur.dstOffset &&
+			     prev.srcOffset + prev.size == cur.srcOffset)) {
 				may_merge = true;
 				break;
 			}
