@@ -284,9 +284,9 @@ GuestHostView::HoleChecks GuestHostView::TakeHoleChecks() {
 }
 
 GuestHostView::Stats GuestHostView::Totals() const {
-	auto stats    = m_stats;
-	stats.imports = m_imports.size();
 	std::lock_guard lock(m_mutex);
+	auto stats     = m_stats;
+	stats.imports  = m_imports.size();
 	stats.refused  = m_refused.load(std::memory_order_acquire);
 	stats.retiring = m_retired.size();
 	stats.holes    = m_holes.size();
@@ -2774,11 +2774,8 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	{
 		std::lock_guard lock(m_mutex);
 		DropHolesLocked(begin, end);
-	}
-	{
 		auto at = m_imports.upper_bound(begin);
 		if (at != m_imports.begin() && std::prev(at)->second.guest + std::prev(at)->second.bytes > begin) --at;
-		std::lock_guard lock(m_mutex);
 		while (at != m_imports.end() && at->first < end) {
 			doomed.push_back(at->second);
 			m_covered.Subtract(at->second.guest, at->second.bytes);
