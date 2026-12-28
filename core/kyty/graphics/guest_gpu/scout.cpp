@@ -131,7 +131,6 @@ struct State {
 	std::array<std::vector<uint32_t>, 2>           evals;
 	std::vector<uint32_t>                          words, lod_stats;
 	std::vector<std::array<uint64_t, 3>>           ranges;
-	std::vector<std::pair<uint64_t, uint64_t>>     eval_ranges;
 	std::vector<uint64_t>                          pages;
 	struct Entry {
 		std::array<uint32_t, 4> words {};
@@ -175,17 +174,7 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 				bp.page = page;
 			}
 			if (bp.ptr != nullptr) {
-				if (Libs::LibKernel::Memory::BackingEpoch() != cur_backing) {
-					state.backing_pages.fill({});
-					state.backing_epoch = UINT64_MAX;
-					return false;
-				}
 				std::memcpy(dst, bp.ptr + (address & 0x3fffu), bytes);
-				if (Libs::LibKernel::Memory::BackingEpoch() != cur_backing) {
-					state.backing_pages.fill({});
-					state.backing_epoch = UINT64_MAX;
-					return false;
-				}
 				return true;
 			}
 		}
@@ -212,7 +201,11 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 	state.words.clear();
 	state.lod_stats.clear();
 	state.ranges.clear();
-	state.eval_ranges.clear();
+	state.pages.clear();
+	uint64_t last_eval_page_entry = UINT64_MAX;
+	uint64_t last_mapped_14       = UINT64_MAX;
+	uint64_t last_clear_page_12   = UINT64_MAX;
+	uint64_t last_clear_granule   = UINT64_MAX;
 	const auto* granules = resources.ReadGranules();
 	uint32_t    backed   = 0;
 	const auto  locate   = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
@@ -228,26 +221,63 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
                              static_cast<uint64_t>(int64_t {immediate});
         const auto end = address + count * 4ull;
         if (count == 0 || end <= address) return Loss::Refused;
+        if (((address ^ (end - 1u)) >> 12u) == 0u) [[likely]] {
+            const auto page14 = address >> 14u;
+            if (page14 != last_mapped_14) {
+                auto& seen = state.mapped[page14 & 2047u];
+                if (seen != page14) {
+                    if (!Libs::LibKernel::Memory::IsFullyMapped(page14 << 14u, 16384)) return Loss::Refused;
+                    seen = page14;
+                }
+                last_mapped_14 = page14;
+            }
+            watched           = false;
+            const auto page12 = address >> 12u;
+            if (page12 != last_clear_page_12) {
+                const auto granule = page12 >> (PageManager::READ_GRANULE_BITS - 12u);
+                if (granule == last_clear_granule) {
+                    last_clear_page_12 = page12;
+                } else if ((page12 << 12u) < TRACKER_ADDRESS_SIZE &&
+                           ((granules[granule / 64u].load(std::memory_order_acquire) >> (granule % 64u)) & 1u) == 0) {
+                    last_clear_granule = granule;
+                    last_clear_page_12 = page12;
+                } else if (resources.HasReadWatchers(page12 << 12u, 4096)) {
+                    watched = true;
+                } else {
+                    last_clear_page_12 = page12;
+                }
+            }
+            out = address;
+            return Loss::None;
+        }
         for (auto page = address >> 14u; page <= (end - 1) >> 14u; ++page) {
+            if (page == last_mapped_14) continue;
             auto& seen = state.mapped[page & 2047u];
-            if (seen == page) continue;
-            if (!Libs::LibKernel::Memory::IsFullyMapped(page << 14u, 16384)) return Loss::Refused;
-            seen = page;
+            if (seen != page) {
+                if (!Libs::LibKernel::Memory::IsFullyMapped(page << 14u, 16384)) return Loss::Refused;
+                seen = page;
+            }
+            last_mapped_14 = page;
         }
         watched = false;
-        uint64_t clear_granule = UINT64_MAX;
         for (auto page = address >> 12u; page <= (end - 1) >> 12u; ++page) {
+            if (page == last_clear_page_12) continue;
             const auto granule = page >> (PageManager::READ_GRANULE_BITS - 12u);
-            if (granule == clear_granule) continue;
+            if (granule == last_clear_granule) {
+                last_clear_page_12 = page;
+                continue;
+            }
             if ((page << 12u) < TRACKER_ADDRESS_SIZE &&
                 ((granules[granule / 64u].load(std::memory_order_acquire) >> (granule % 64u)) & 1u) == 0) {
-                clear_granule = granule;
+                last_clear_granule = granule;
+                last_clear_page_12 = page;
                 continue;
             }
             if (resources.HasReadWatchers(page << 12u, 4096)) {
                 watched = true;
                 break;
             }
+            last_clear_page_12 = page;
         }
         out = address;
         return Loss::None;
@@ -284,26 +314,113 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 			}
 			begin = end;
 		}
-		for (size_t i = 0; i < stage.eval_ops.size(); ++i) {
+		const auto eval_count = stage.eval_ops.size();
+		for (size_t i = 0; i < eval_count; ++i) {
 			using EvalOp = ShaderRecompiler::IR::TablePlan::EvalOp;
 			const auto& op     = stage.eval_ops[i];
 			const auto  opcode = static_cast<EvalOp::Opcode>(op.opcode);
-			if (opcode == EvalOp::Opcode::LoadAddressU32 || opcode == EvalOp::Opcode::ReadConstBuffer) {
-				const bool bounded = op.bounded != 0;
-				uint64_t   address = 0;
-				bool       watched = false;
-				if (const auto loss = locate(get(op.args[0]), get(op.args[1]),
-				                             bounded ? get(op.args[3]) : get(op.args[2]), op.immediate, 1u, address,
-				                             bounded, bounded ? get(op.args[2]) : 0u, watched);
-				    loss != Loss::None)
-					return loss;
-				if (watched) return Loss::Refused;
-				state.eval_ranges.emplace_back(address, 4ull);
-				if (!read_backing(address, &evals[i], 4ull, false))
-					return Loss::Short;
-			} else {
-				evals[i] = ShaderRecompiler::IR::TablePlan::EvalAlu(opcode, get(op.args[0]), get(op.args[1]),
-				                                                    get(op.args[2]), get(op.args[3]));
+			switch (opcode) {
+				case EvalOp::Opcode::LoadAddressU32:
+				case EvalOp::Opcode::ReadConstBuffer: {
+					const bool bounded = op.bounded != 0;
+					uint64_t   address = 0;
+					bool       watched = false;
+					if (const auto loss = locate(get(op.args[0]), get(op.args[1]),
+					                             bounded ? get(op.args[3]) : get(op.args[2]), op.immediate, 1u, address,
+					                             bounded, bounded ? get(op.args[2]) : 0u, watched);
+					    loss != Loss::None)
+						return loss;
+					if (watched) return Loss::Refused;
+					const uint64_t p0    = address >> 12u;
+					const uint64_t entry = (p0 << 1u) | 1u;
+					if (entry != last_eval_page_entry) {
+						state.pages.push_back(entry);
+						last_eval_page_entry = entry;
+					}
+					const uint64_t p1 = (address + 3u) >> 12u;
+					if (p1 != p0) [[unlikely]] {
+						const uint64_t next_entry = (p1 << 1u) | 1u;
+						if (next_entry != last_eval_page_entry) {
+							state.pages.push_back(next_entry);
+							last_eval_page_entry = next_entry;
+						}
+					}
+					if (!read_backing(address, &evals[i], 4ull, false)) return Loss::Short;
+					break;
+				}
+				case EvalOp::Opcode::IAdd32: evals[i] = get(op.args[0]) + get(op.args[1]); break;
+				case EvalOp::Opcode::ISub32: evals[i] = get(op.args[0]) - get(op.args[1]); break;
+				case EvalOp::Opcode::BitwiseAnd32: evals[i] = get(op.args[0]) & get(op.args[1]); break;
+				case EvalOp::Opcode::BitwiseOr32: evals[i] = get(op.args[0]) | get(op.args[1]); break;
+				case EvalOp::Opcode::BitwiseXor32: evals[i] = get(op.args[0]) ^ get(op.args[1]); break;
+				case EvalOp::Opcode::BitwiseNot32: evals[i] = ~get(op.args[0]); break;
+				case EvalOp::Opcode::ShiftLeftLogical32: evals[i] = get(op.args[0]) << (get(op.args[1]) & 31u); break;
+				case EvalOp::Opcode::ShiftRightLogical32: evals[i] = get(op.args[0]) >> (get(op.args[1]) & 31u); break;
+				case EvalOp::Opcode::ShiftRightArithmetic32:
+					evals[i] = static_cast<uint32_t>(static_cast<int32_t>(get(op.args[0])) >> (get(op.args[1]) & 31u));
+					break;
+				case EvalOp::Opcode::BitFieldUExtract: {
+					const uint32_t a = get(op.args[0]);
+					const uint32_t b = get(op.args[1]);
+					const uint32_t c = get(op.args[2]);
+					if (c == 0u || b >= 32u) {
+						evals[i] = 0u;
+					} else {
+						const uint32_t width = c >= 32u - b ? 32u - b : c;
+						const uint32_t mask  = width == 32u ? 0xffffffffu : ((1u << width) - 1u);
+						evals[i]             = (a >> b) & mask;
+					}
+					break;
+				}
+				case EvalOp::Opcode::BitFieldInsert: {
+					const uint32_t a = get(op.args[0]);
+					const uint32_t b = get(op.args[1]);
+					const uint32_t c = get(op.args[2]);
+					const uint32_t d = get(op.args[3]);
+					if (d == 0u || c >= 32u) {
+						evals[i] = a;
+					} else {
+						const uint32_t width = d >= 32u - c ? 32u - c : d;
+						const uint32_t mask  = (width == 32u ? 0xffffffffu : ((1u << width) - 1u)) << c;
+						evals[i]             = (a & ~mask) | ((b << c) & mask);
+					}
+					break;
+				}
+				case EvalOp::Opcode::UMin32: {
+					const uint32_t a = get(op.args[0]);
+					const uint32_t b = get(op.args[1]);
+					evals[i]         = a < b ? a : b;
+					break;
+				}
+				case EvalOp::Opcode::UMax32: {
+					const uint32_t a = get(op.args[0]);
+					const uint32_t b = get(op.args[1]);
+					evals[i]         = a > b ? a : b;
+					break;
+				}
+				case EvalOp::Opcode::IEqual32: evals[i] = get(op.args[0]) == get(op.args[1]) ? 1u : 0u; break;
+				case EvalOp::Opcode::INotEqual32: evals[i] = get(op.args[0]) != get(op.args[1]) ? 1u : 0u; break;
+				case EvalOp::Opcode::ULessThan32: evals[i] = get(op.args[0]) < get(op.args[1]) ? 1u : 0u; break;
+				case EvalOp::Opcode::SLessThan32:
+					evals[i] = static_cast<int32_t>(get(op.args[0])) < static_cast<int32_t>(get(op.args[1])) ? 1u : 0u;
+					break;
+				case EvalOp::Opcode::SelectU32:
+					evals[i] = get(op.args[0]) != 0u ? get(op.args[1]) : get(op.args[2]);
+					break;
+				case EvalOp::Opcode::ShiftRightLogical64Lo: {
+					const uint32_t a     = get(op.args[0]);
+					const uint32_t b     = get(op.args[1]);
+					const uint32_t shift = get(op.args[2]) & 63u;
+					evals[i] = shift == 0u ? a : (shift < 32u ? ((a >> shift) | (b << (32u - shift))) : (b >> (shift - 32u)));
+					break;
+				}
+				case EvalOp::Opcode::ShiftRightLogical64Hi: {
+					const uint32_t a     = get(op.args[0]);
+					const uint32_t shift = get(op.args[1]) & 63u;
+					evals[i]             = shift < 32u ? (a >> shift) : 0u;
+					break;
+				}
+				default: evals[i] = 0u; break;
 			}
 		}
 		const auto first = state.words.size();
@@ -338,16 +455,14 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 		heap_words.resize(stage.heap_words.size());
 		for (size_t i = 0; i < stage.heap_words.size(); ++i) heap_words[i] = get(stage.heap_words[i]);
 	}
-	state.pages.clear();
+	uint64_t last_range_page_entry = last_eval_page_entry;
 	for (const auto& [address, bytes, watched]: state.ranges)
 		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page) {
 			const uint64_t entry = page << 1u | (watched != 0 ? 0u : 1u);
-			if (state.pages.empty() || state.pages.back() != entry) state.pages.push_back(entry);
-		}
-	for (const auto& [address, bytes]: state.eval_ranges)
-		for (auto page = address >> 12u; page <= (address + bytes - 1) >> 12u; ++page) {
-			const uint64_t entry = page << 1u | 1u;
-			if (state.pages.empty() || state.pages.back() != entry) state.pages.push_back(entry);
+			if (entry != last_range_page_entry) {
+				state.pages.push_back(entry);
+				last_range_page_entry = entry;
+			}
 		}
 	if (state.pages.size() <= 16) {
 		for (size_t i = 1; i < state.pages.size(); ++i) {
