@@ -113,7 +113,7 @@ void trapInstruction(std::vector<PeSection>& sections, const std::uint32_t rva, 
 
 }
 
-PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, const std::vector<Domain::ProgramHeader>& headers, const WindowsLoadImage& image, std::vector<PeSection>& sections, std::vector<std::uint32_t>& relocations, std::uint32_t& nextRva, WindowsTlsLayout* tlsLayout, const std::function<void(std::uint64_t, std::uint64_t)>& progress, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots) const {
+PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, const std::vector<Domain::ProgramHeader>& headers, const WindowsLoadImage& image, std::vector<PeSection>& sections, std::vector<std::uint32_t>& relocations, std::uint32_t& nextRva, WindowsTlsLayout* tlsLayout, const std::function<void(std::uint64_t, std::uint64_t)>& progress, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries) const {
     const auto report = [&](std::uint64_t completed) { if (progress) progress(completed, 10000); };
     const Domain::ProgramHeader* tls = nullptr;
     const Codegen::X64InstructionDecoder decoder;
@@ -317,7 +317,7 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
             }
         },
         [&](auto completed, auto total) { report(7000 * completed / std::max<std::uint64_t>(total, 1)); },
-        &entryRoots, message, functionSymbolRoots);
+        &entryRoots, message, functionSymbolRoots, tailEntries);
     for (const auto& header : headers) {
         if (header.Type == 7) {
             if (tls != nullptr)

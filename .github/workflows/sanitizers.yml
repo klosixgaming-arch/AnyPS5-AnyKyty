@@ -149,7 +149,7 @@ jobs:
         run: >-
           python3 tools/sanitizer_report.py build/ctest.xml --title "Kyty CPU tests under ${{ matrix.name }}"
           --known .github/sanitizer-known-failures.txt --sanitizer "$SANITIZER"
-          --summary "$GITHUB_STEP_SUMMARY"
+          --summary "$GITHUB_STEP_SUMMARY" --json > build/sanitizer-report.json
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -157,6 +157,7 @@ jobs:
           path: |
             build/ctest.log
             build/ctest.xml
+            build/sanitizer-report.json
           if-no-files-found: ignore
       - name: Show the ccache statistics
         if: ${{ !cancelled() && steps.ccache.outcome == 'success' }}

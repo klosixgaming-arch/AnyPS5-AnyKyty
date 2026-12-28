@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -24,6 +25,18 @@ void expectFailure(TAction action) {
         return;
     }
     throw std::runtime_error("expected an exception");
+}
+
+template <typename TAction>
+void expectFault(TAction action) {
+    constexpr const char* expected = "sceAgcGetDataPacketPayloadRange called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        check(std::strncmp(error.what(), expected, std::strlen(expected)) == 0, "exception was not a console fault");
+        return;
+    }
+    throw std::runtime_error("expected a console-fault exception");
 }
 
 void testPacketSize() {

@@ -12,6 +12,7 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +52,10 @@ public:
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static std::uint64_t MemoryQueries() {
         return queries.load(std::memory_order_relaxed);
+    }
+
+    static std::uint64_t KnownZeroLocks() {
+        return knownZeroLocks.load(std::memory_order_relaxed);
     }
 
     bool ResidentRunHasNoAccess(std::uintptr_t address) {
@@ -1094,6 +1099,9 @@ public:
             const auto chunk = cursor & ~(chunkBytes - 1);
             const auto chunkEnd = std::min(end, chunk + chunkBytes);
             std::unique_lock lock(mutex);
+#ifdef APS5_COUNT_MAPPING_QUERIES
+            knownZeroLocks.fetch_add(1, std::memory_order_relaxed);
+#endif
             if (zeroPages.empty()) break;
             if (zeroPages.find(chunk) == zeroPages.end()) {
                 cursor = chunkEnd;
@@ -3641,6 +3649,7 @@ private:
     bool watchResident = false;
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};
+    static inline std::atomic<std::uint64_t> knownZeroLocks{0};
 #endif
     class SiteMutex {
     public:

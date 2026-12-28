@@ -42,6 +42,13 @@ AgcDriver::DisplayBuffer DescribeVideoOutBuffer(const VideoOutBuffer& buffer, co
     return result;
 }
 
+int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum) {
+    for (int i = 0; i < bufferNum; ++i) {
+        if (cfg.buffers[bufferIndexStart + i].Occupied()) return VIDEO_OUT_ERROR_SLOT_OCCUPIED;
+    }
+    return cfg.groups[setIndex].occupied ? VIDEO_OUT_ERROR_INVALID_VALUE : 0;
+}
+
 namespace {
 
 AgcDriver::DisplayBuffer DescribeBufferMemory(const VideoOutBuffer& buffer, const BufferAttributeGroup& group) {
@@ -55,9 +62,8 @@ int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setI
         throw std::runtime_error(function + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
     if (!group.ps4) {
-        for (int i = 0; i < bufferNum; i++) {
-            if (cfg.buffers[bufferIndexStart + i].Occupied()) return VIDEO_OUT_ERROR_SLOT_OCCUPIED;
-        }
+        const int refused = CheckBufferSlots_nid_no_patch(cfg, setIndex, bufferIndexStart, bufferNum);
+        if (refused != 0) return refused;
     }
     if (setIndex < 0) {
         for (int index = 0; index < VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX && setIndex < 0; ++index)
@@ -65,8 +71,7 @@ int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setI
         if (setIndex < 0) {
             throw std::runtime_error(function + ": VIDEO_OUT_ERROR_NO_EMPTY_SLOT");
         }
-    } else if (cfg.groups[setIndex].occupied) {
-        if (!group.ps4) return VIDEO_OUT_ERROR_INVALID_VALUE;
+    } else if (group.ps4 && cfg.groups[setIndex].occupied) {
         throw std::runtime_error(function + ": VIDEO_OUT_ERROR_INVALID_INDEX");
     }
     for (int i = 0; i < bufferNum; i++) {

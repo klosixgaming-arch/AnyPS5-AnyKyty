@@ -873,6 +873,10 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             SwitchToThread();
             continue;
         }
+        if (thread->_finished.load(std::memory_order_acquire)) {
+            ResumeThread(native);
+            return Attempt::Host;
+        }
         if (thread->waitCount.load(std::memory_order_seq_cst) > 0) {
             if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
             const bool accepted = QueueWaitingDelivery(native, queued);
