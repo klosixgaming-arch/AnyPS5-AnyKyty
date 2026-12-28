@@ -517,9 +517,11 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 	if (!MayHaveReplayedWrites(vaddr, size)) {
 		return;
 	}
-	const auto end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	const auto end            = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	const bool can_invalidate = !m_texture_cache.LockOwnedByCurrentThread();
 	std::vector<std::pair<uint64_t, uint64_t>> writes;
 	std::vector<std::pair<uint64_t, uint64_t>> completions;
+	std::vector<std::pair<uint64_t, uint64_t>> invalidations;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
 		const auto taken = std::ranges::partition(m_replayed_writes, [&](const std::pair<uint64_t, uint64_t>& write) {
@@ -532,6 +534,14 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 		});
 		completions.assign(taken_comp.begin(), taken_comp.end());
 		m_completion_replays.erase(taken_comp.begin(), taken_comp.end());
+		if (can_invalidate) {
+			const auto taken_inv = std::ranges::partition(
+			    m_replayed_invalidations, [&](const std::pair<uint64_t, uint64_t>& range) {
+				    return range.first >= end || vaddr >= range.second;
+			    });
+			invalidations.assign(taken_inv.begin(), taken_inv.end());
+			m_replayed_invalidations.erase(taken_inv.begin(), taken_inv.end());
+		}
 		const size_t total =
 		    m_replayed_writes.size() + m_completion_replays.size() + m_replayed_invalidations.size();
 		m_replayed_writes_queued.store(total, std::memory_order_release);
@@ -553,7 +563,15 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 	}
 	if (!writes.empty()) {
 		BufferCache::NoteReplayedEarly(writes.size());
-		ApplyTakenReplayedWrites(writes, true);
+		ApplyTakenReplayedWrites(writes, !can_invalidate);
+	}
+	if (!invalidations.empty()) {
+		bool rt_invalidated = false;
+		for (const auto& [begin, range_end]: invalidations) {
+			if (m_texture_cache.InvalidateMemory(begin, range_end - begin)) rt_invalidated = true;
+			m_strict_watch.InvalidateMemory(begin, range_end - begin);
+		}
+		if (rt_invalidated) m_render_executor.InvalidateRenderTargetMemo();
 	}
 }
 

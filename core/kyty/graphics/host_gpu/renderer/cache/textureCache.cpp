@@ -60,6 +60,27 @@ struct TextureCache::WriteBack {
 
 namespace {
 
+struct ScopedSpinUnlock {
+	TrackingSpinLock& lock;
+	bool              locked = false;
+
+	explicit ScopedSpinUnlock(TrackingSpinLock& target) KYTY_NO_THREAD_SAFETY_ANALYSIS : lock(target) {
+		locked = lock.OwnedByCurrentThread();
+		if (locked) {
+			lock.unlock();
+		}
+	}
+
+	~ScopedSpinUnlock() KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		if (locked) {
+			lock.lock();
+		}
+	}
+
+	ScopedSpinUnlock(const ScopedSpinUnlock&)            = delete;
+	ScopedSpinUnlock& operator=(const ScopedSpinUnlock&) = delete;
+};
+
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 constexpr size_t   MaxParkedImages  = 256;
 constexpr uint64_t MaxParkedBytes   = uint64_t {128} << 20;
@@ -2011,10 +2032,14 @@ void TextureCache::ValidateImageViewDesc(const ImageDesc& desc) const {
 }
 
 void TextureCache::RefreshCopySource(ImageId id) {
-	auto& image = m_slot_images[id];
+	auto&          image      = m_slot_images[id];
+	const uint64_t serial     = image.serial;
+	const uint64_t inv_before = image.cpu_invalidations;
 	RefreshImage(id);
 	MaterializeHtileClear(id);
-	if (image.IsDefinitelyCpuDirty()) {
+	auto* current = m_slot_images.try_get(id);
+	if (current != nullptr && current->serial == serial && current->cpu_invalidations == inv_before &&
+	    current->IsDefinitelyCpuDirty()) {
 		EXIT("TextureCache: image copy source remained CPU-dirty after refresh\n");
 	}
 }
@@ -2466,36 +2491,88 @@ static bool NeedsResolve(const ImageInfo& requested, TextureCache::BindingType b
 	       Matches(requested, cached.info);
 }
 
-bool Publish(TextureCache& cache, Image& image) {
-	if (!cache.CanDownload(image)) {
+bool Publish(TextureCache& cache, ImageId id) KYTY_REQUIRES(cache.m_lock) {
+	auto* initial = cache.m_slot_images.try_get(id);
+	if (initial == nullptr || !initial->registered || !cache.CanDownload(*initial)) {
 		return false;
 	}
-	auto [buffer, offset] =
-	    cache.m_buffer_cache.ObtainRange(image.info.data.address, image.info.data.size, true);
-	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
-	image.ClearGpuModified();
-	cache.SyncGpuModifiedPages(image);
-	image.MarkBufferModified();
+	const uint64_t   serial               = initial->serial;
+	const GuestRange data                 = initial->info.data;
+	const uint64_t   invalidations_before = initial->cpu_invalidations;
+	{
+		ScopedSpinUnlock unlock(cache.m_lock);
+		cache.m_scheduler.Context().CollectHotPageWrites(data.address, data.size);
+		cache.m_scheduler.Context().ApplyReplayedWrites(data.address, data.size);
+	}
+	auto* current = cache.m_slot_images.try_get(id);
+	if (current == nullptr || current->serial != serial || !current->registered ||
+	    current->cpu_invalidations != invalidations_before || !current->SafeToDownload() ||
+	    !cache.CanDownload(*current)) {
+		return false;
+	}
+	auto [buffer, offset] = [&] {
+		ScopedSpinUnlock unlock(cache.m_lock);
+		return cache.m_buffer_cache.ObtainRange(data.address, data.size, true);
+	}();
+	current = cache.m_slot_images.try_get(id);
+	if (current == nullptr || current->serial != serial || !current->registered ||
+	    current->cpu_invalidations != invalidations_before || !current->SafeToDownload() ||
+	    !cache.CanDownload(*current)) {
+		return false;
+	}
+	cache.DownloadImage(*current, *buffer, offset, current->info.data.size, current->info.resources.levels);
+	current->ClearGpuModified();
+	cache.SyncGpuModifiedPages(*current);
+	current->MarkBufferModified();
 	return true;
 }
 
-void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) KYTY_REQUIRES(cache.m_lock) {
-	auto& cached = cache.m_slot_images[cached_id];
-	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
-	if (cached.SafeToDownload()) {
-		if (merged && merged->SafeToDownload() && !Publish(cache, *merged)) {
-			return;
+bool Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) KYTY_REQUIRES(cache.m_lock) {
+	auto* cached = cache.m_slot_images.try_get(cached_id);
+	if (cached == nullptr || !cached->registered) {
+		return true;
+	}
+	const uint64_t cached_serial = cached->serial;
+	auto*          merged        = merged_id ? cache.m_slot_images.try_get(merged_id) : nullptr;
+	const uint64_t merged_serial = merged != nullptr ? merged->serial : 0u;
+	if (cached->IsMaybeCpuDirty()) {
+		cached->ResolveMaybeCpuHash(cached->HashGuestEdges());
+		cache.SyncGpuModifiedPages(*cached);
+	}
+	if (cached->SafeToDownload()) {
+		if (merged != nullptr && merged->registered) {
+			if (merged->IsMaybeCpuDirty()) {
+				merged->ResolveMaybeCpuHash(merged->HashGuestEdges());
+				cache.SyncGpuModifiedPages(*merged);
+			}
+			if (merged->SafeToDownload() && !Publish(cache, merged_id)) {
+				return false;
+			}
 		}
-		if (!Publish(cache, cached)) {
-			return;
+		cached = cache.m_slot_images.try_get(cached_id);
+		if (cached == nullptr || cached->serial != cached_serial || !cached->registered) {
+			return true;
 		}
-		if (merged) {
+		if (cached->IsMaybeCpuDirty()) {
+			cached->ResolveMaybeCpuHash(cached->HashGuestEdges());
+			cache.SyncGpuModifiedPages(*cached);
+		}
+		if (cached->SafeToDownload() && !Publish(cache, cached_id)) {
+			return false;
+		}
+		merged = merged_id ? cache.m_slot_images.try_get(merged_id) : nullptr;
+		if (merged != nullptr && merged->serial == merged_serial && merged->registered) {
 			merged->MarkBufferModified();
 		}
 	}
-	cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
-	cached.StateChanged();
+	cached = cache.m_slot_images.try_get(cached_id);
+	if (cached == nullptr || cached->serial != cached_serial || !cached->registered) {
+		return true;
+	}
+	cached->binding.needs_rebind |= cached->binding.is_bound || cached->binding.is_target;
+	cached->StateChanged();
 	cache.FreeImage(cached_id);
+	return true;
 }
 
 }
@@ -2537,7 +2614,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			}
 			return {.rejected = true, .incompatible = true};
 		}
-		BcAlias::Resolve(*this, cached_id, merged_id);
+		if (!BcAlias::Resolve(*this, cached_id, merged_id)) {
+			return {.rejected = true, .incompatible = true};
+		}
 		return {merged_id};
 	}
 	const bool raw_view = binding == BindingType::Texture && !requested.IsBlock() &&
@@ -2547,7 +2626,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	                      requested.resources.levels == cached.info.resources.levels &&
 	                      requested.resources.layers < cached.info.resources.layers;
 	if (!raw_view && !cached.IsMaybeCpuDirty() && BcAlias::NeedsResolve(requested, binding, cached)) {
-		BcAlias::Resolve(*this, cached_id, merged_id);
+		(void)BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
 	const bool keep_bound     = KeepsBoundDepth(binding, cached);
@@ -2882,60 +2961,137 @@ bool TextureCache::SettlePendingGuestWrites(uint64_t address, uint64_t size)
 	return true;
 }
 
+static bool FullyWatched(const Image& image);
+
 void TextureCache::InitializeImage(ImageId id) {
-	auto& image = m_slot_images[id];
-	if ((image.IsBufferModified() || image.IsCpuDirty()) &&
-	    image.info.metadata.compression == VideoOutCompression::Uncompressed &&
-	    image.info.samples == 1) {
-		(void)SettlePendingGuestWrites(image.info.data.address, image.info.data.size);
+	auto* initial = m_slot_images.try_get(id);
+	if (initial == nullptr) {
+		return;
+	}
+	const uint64_t serial         = initial->serial;
+	const bool     was_registered = initial->registered;
+	const auto     live           = [&]() -> Image* {
+		auto* current = m_slot_images.try_get(id);
+		if (current == nullptr || current->serial != serial || (was_registered && !current->registered)) {
+			return nullptr;
+		}
+		return current;
+	};
+	if ((initial->IsBufferModified() || initial->IsCpuDirty()) &&
+	    initial->info.metadata.compression == VideoOutCompression::Uncompressed &&
+	    initial->info.samples == 1) {
+		const GuestRange data = initial->info.data;
+		(void)SettlePendingGuestWrites(data.address, data.size);
+	}
+	auto* current = live();
+	if (current == nullptr) {
+		return;
 	}
 	TrackImage(id);
-	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
-		image.RefreshComplete();
-		SyncGpuModifiedPages(image);
+	if (current->info.metadata.compression != VideoOutCompression::Uncompressed) {
+		current->RefreshComplete();
+		SyncGpuModifiedPages(*current);
 		return;
 	}
-	if (image.info.samples > 1) {
+	if (current->info.samples > 1) {
 		return;
 	}
-	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
-	if (upload && !image.IsBufferModified() && image.write_count == 0 && !image.depth_id &&
-	    IsTargetImage(image) && WasDiscardedTarget(image)) {
-		image.RefreshComplete();
-		SyncGpuModifiedPages(image);
+	const bool upload = current->IsBufferModified() || current->IsCpuDirty();
+	if (upload && !current->IsBufferModified() && current->write_count == 0 && !current->depth_id &&
+	    IsTargetImage(*current) && WasDiscardedTarget(*current)) {
+		current->RefreshComplete();
+		SyncGpuModifiedPages(*current);
 		return;
 	}
-	if (upload && image.IsPartiallyCpuDirty() && UploadImageLayers(image)) {
-		image.RefreshComplete();
-		SyncGpuModifiedPages(image);
-		return;
+	if (upload && current->IsPartiallyCpuDirty()) {
+		const uint64_t invalidations_before = current->cpu_invalidations;
+		const bool     layers_uploaded =
+		    UploadImageLayers(id, serial, was_registered, invalidations_before);
+		current = live();
+		if (current == nullptr) {
+			return;
+		}
+		if (layers_uploaded && current->cpu_invalidations == invalidations_before) {
+			current->RefreshComplete();
+			if (current->registered && !FullyWatched(*current)) {
+				TrackImage(id);
+			}
+			SyncGpuModifiedPages(*current);
+			return;
+		}
 	}
+	bool refreshed = true;
 	if (upload) {
-		if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
-			TrackImage(id);
-		}
-		const auto [source, source_offset] =
-		    m_buffer_cache.ObtainRangeForImage(image.info.data.address, image.info.data.size);
-		if (source == nullptr) {
-			EXIT("TextureCache: failed to obtain image upload source\n");
-		}
-		const uint32_t dirty_mips = (!image.IsDefinitelyCpuDirty() && image.IsPartialBufferModified())
-		                                ? image.BufferModifiedMips()
-		                                : UINT32_MAX;
-		UploadImage(image, *source, source_offset, dirty_mips);
-		image.ClearBufferModified();
-		if (image.ConsumeGpuOverwrittenByCpu()) {
-			image.ClearGpuModified();
+		refreshed = false;
+		for (uint32_t attempt = 0; attempt < 8u; ++attempt) {
+			current = live();
+			if (current == nullptr) {
+				return;
+			}
+			const GuestRange data = current->info.data;
+			const bool       settled = SettlePendingGuestWrites(data.address, data.size);
+			current                  = live();
+			if (current == nullptr) {
+				return;
+			}
+			if (settled || !FullyWatched(*current)) {
+				if (current->registered) {
+					TrackImage(id);
+				}
+			}
+			const uint64_t invalidations_before = current->cpu_invalidations;
+			const auto [source, source_offset] = [&] {
+				ScopedSpinUnlock unlock(m_lock);
+				return m_buffer_cache.ObtainRangeForImage(data.address, data.size);
+			}();
+			current = live();
+			if (current == nullptr) {
+				return;
+			}
+			if (source == nullptr) {
+				EXIT("TextureCache: failed to obtain image upload source\n");
+			}
+			if (current->cpu_invalidations != invalidations_before && attempt + 1u < 8u) {
+				continue;
+			}
+			const uint32_t dirty_mips =
+			    (attempt == 0u && !current->IsCpuDirty() && current->cpu_invalidations == invalidations_before &&
+			     current->IsPartialBufferModified())
+			        ? current->BufferModifiedMips()
+			        : UINT32_MAX;
+			UploadImage(*current, *source, source_offset, dirty_mips);
+			if (current->cpu_invalidations == invalidations_before) {
+				current->ClearBufferModified();
+				if (current->ConsumeGpuOverwrittenByCpu()) {
+					current->ClearGpuModified();
+				}
+				refreshed = true;
+				break;
+			}
 		}
 	}
-	image.RefreshComplete();
-	SyncGpuModifiedPages(image);
+	current = live();
+	if (current == nullptr) {
+		return;
+	}
+	if (refreshed) {
+		current->RefreshComplete();
+	}
+	if (current->registered && !FullyWatched(*current)) {
+		TrackImage(id);
+	}
+	SyncGpuModifiedPages(*current);
 }
 
-bool TextureCache::UploadImageLayers(Image& image) {
-	const auto& info = image.info;
-	if (!image.IsPartiallyCpuDirty() || image.IsMaybeCpuDirty() || image.IsBufferModified() ||
-	    image.depth_id || !PartialDirtyCandidate(image)) {
+bool TextureCache::UploadImageLayers(ImageId id, uint64_t serial, bool was_registered,
+                                     uint64_t invalidations_before) {
+	auto* initial = m_slot_images.try_get(id);
+	if (initial == nullptr || initial->serial != serial || (was_registered && !initial->registered)) {
+		return false;
+	}
+	const auto info = initial->info;
+	if (!initial->IsPartiallyCpuDirty() || initial->IsMaybeCpuDirty() || initial->IsBufferModified() ||
+	    initial->depth_id || !PartialDirtyCandidate(*initial)) {
 		return false;
 	}
 	const uint32_t       layers = info.resources.layers;
@@ -2943,7 +3099,7 @@ bool TextureCache::UploadImageLayers(Image& image) {
 	const uint64_t       base   = info.data.address;
 	std::vector<uint8_t> dirty(layers, 0);
 	uint32_t             dirty_layers = 0;
-	for (const auto& [begin, end]: image.CpuDirtyRanges()) {
+	for (const auto& [begin, end]: initial->CpuDirtyRanges()) {
 		if (begin >= end || begin < base || end > info.data.End()) {
 			return false;
 		}
@@ -2968,8 +3124,15 @@ bool TextureCache::UploadImageLayers(Image& image) {
 		while (layer + count < layers && dirty[layer + count] != 0 && count < chunk_layers) {
 			count++;
 		}
-		const auto [source, source_offset] =
-		    m_buffer_cache.ObtainRangeForImage(base + slice * layer, slice * count);
+		const auto [source, source_offset] = [&] {
+			ScopedSpinUnlock unlock(m_lock);
+			return m_buffer_cache.ObtainRangeForImage(base + slice * layer, slice * count);
+		}();
+		auto* current = m_slot_images.try_get(id);
+		if (current == nullptr || current->serial != serial || (was_registered && !current->registered) ||
+		    current->cpu_invalidations != invalidations_before) {
+			return false;
+		}
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
@@ -2982,10 +3145,10 @@ bool TextureCache::UploadImageLayers(Image& image) {
 			    R8HostBytes(info.LayerRunLinearLayout(count).size), linear.buffer);
 			ConvertR8Copies(m_tiler, linear, promoted, copies, TileManager::R8Direction::Promote);
 			const auto host_copies = R8HostCopies(copies);
-			image.Upload(host_copies, promoted.buffer, promoted.offset, promoted.size);
+			current->Upload(host_copies, promoted.buffer, promoted.offset, promoted.size);
 		} else {
 			const auto copies = info.BufferCopiesLayers(layer, count, linear.offset);
-			image.Upload(copies, linear.buffer, linear.offset, linear.size);
+			current->Upload(copies, linear.buffer, linear.offset, linear.size);
 		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 		layer += count;
@@ -3280,16 +3443,49 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			    (desc.info.metadata.compression == VideoOutCompression::Uncompressed ||
 			     native_current)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
-				InitializeImage(id);
-				const auto [buffer, offset] =
-				    m_buffer_cache.ObtainRange(viewed.address, viewed.size, expand);
-				const auto predicates = m_tiler.CheckColorClear(
+				const uint64_t img_serial     = image.serial;
+				const bool     was_registered = image.registered;
+				const auto     live_image     = [&]() -> Image* {
+					auto* current = m_slot_images.try_get(id);
+					if (current == nullptr || current->serial != img_serial ||
+					    (was_registered && !current->registered)) {
+						return nullptr;
+					}
+					return current;
+				};
+				Buffer*  buffer  = nullptr;
+				uint64_t offset  = 0;
+				Image*   current = nullptr;
+				for (uint32_t attempt = 0; attempt < 4u; ++attempt) {
+					InitializeImage(id);
+					current = live_image();
+					if (current == nullptr) {
+						return;
+					}
+					const uint64_t invalidations_before = current->cpu_invalidations;
+					const auto [obtained_buffer, obtained_offset] = [&] {
+						ScopedSpinUnlock unlock(m_lock);
+						return m_buffer_cache.ObtainRange(viewed.address, viewed.size, expand);
+					}();
+					current = live_image();
+					if (current == nullptr) {
+						return;
+					}
+					buffer = obtained_buffer;
+					offset = obtained_offset;
+					if (current->cpu_invalidations == invalidations_before && !current->IsCpuDirty() &&
+					    !current->IsBufferModified()) {
+						break;
+					}
+				}
+				const bool invalidated = current->IsCpuDirty() || current->IsBufferModified();
+				const auto predicates  = m_tiler.CheckColorClear(
 				    {buffer->Handle(), offset, viewed.size}, slice_size, count, keys, expand);
 				for (uint32_t slice = 0; slice < count && expand; slice++) {
 					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip_size, keys);
 				}
 				const auto command = m_scheduler.Current().Handle();
-				const auto area    = BeginColorRendering(image, clear_format, view.base_level,
+				const auto area    = BeginColorRendering(*current, clear_format, view.base_level,
 				                                         image_first, count, nullptr, command);
 				vk::ClearRect rect {.rect = area, .layerCount = 1};
 				for (uint32_t slice = 0; slice < count; slice++) {
@@ -3305,11 +3501,21 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 						}
 					}
 				}
-				const auto had_gpu_content = image.HasGpuContent();
+				const auto had_gpu_content = current->HasGpuContent();
 				command.endRendering();
-				CommitGpuWrite(image);
-				if (desc.candidate && desc.type == BindingType::Texture && !had_gpu_content) {
-					image.MarkDccClearOnly();
+				if (current->registered && !FullyWatched(*current)) {
+					TrackImage(id);
+				}
+				if (!invalidated) {
+					CommitGpuWrite(*current);
+					if (desc.candidate && desc.type == BindingType::Texture && !had_gpu_content) {
+						current->MarkDccClearOnly();
+					}
+				} else {
+					SyncGpuModifiedPages(*current);
+					current->gpu_write_sequence =
+					    Image::gpu_write_sequences.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+					DropPendingMetaClears(current->info.data.address, current->info.data.size);
 				}
 				return;
 			}
@@ -4221,13 +4427,38 @@ ImageId TextureCache::FindLiveStencilStorageCopy(ImageId association, const Imag
 	return FindStencilCopy(association, desc.info, true);
 }
 
-void TextureCache::RetileStencilCopy(Image& copy, const Image& association, Image& depth,
-                                    bool write_back) {
-	const auto& plane = association.info;
-	auto        view  = copy.info;
-	view.data         = plane.data;
-	const auto [backing, backing_offset] =
-	    m_buffer_cache.ObtainSynchronizedRange(plane.data.address, plane.data.size, true, false);
+bool TextureCache::RetileStencilCopy(ImageId copy_id, ImageId association_id, ImageId depth_id,
+                                     bool write_back) {
+	auto* copy_in  = m_slot_images.try_get(copy_id);
+	auto* assoc_in = m_slot_images.try_get(association_id);
+	auto* depth_in = m_slot_images.try_get(depth_id);
+	if (copy_in == nullptr || assoc_in == nullptr || depth_in == nullptr ||
+	    copy_in->depth_copy_source != association_id || !assoc_in->registered || !depth_in->registered ||
+	    assoc_in->depth_id != depth_id || depth_in->info.stencil != assoc_in->info.data) {
+		return false;
+	}
+	const uint64_t  copy_serial  = copy_in->serial;
+	const uint64_t  assoc_serial = assoc_in->serial;
+	const uint64_t  depth_serial = depth_in->serial;
+	const uint64_t  assoc_inv    = assoc_in->cpu_invalidations;
+	const uint64_t  depth_inv    = depth_in->cpu_invalidations;
+	const ImageInfo plane        = assoc_in->info;
+	ImageInfo       view         = copy_in->info;
+	view.data                    = plane.data;
+	const auto [backing, backing_offset] = [&] {
+		ScopedSpinUnlock unlock(m_lock);
+		return m_buffer_cache.ObtainSynchronizedRange(plane.data.address, plane.data.size, true, false);
+	}();
+	auto* copy        = m_slot_images.try_get(copy_id);
+	auto* association = m_slot_images.try_get(association_id);
+	auto* depth       = m_slot_images.try_get(depth_id);
+	if (copy == nullptr || copy->serial != copy_serial || copy->depth_copy_source != association_id ||
+	    association == nullptr || association->serial != assoc_serial || !association->registered ||
+	    association->depth_id != depth_id || depth == nullptr || depth->serial != depth_serial ||
+	    !depth->registered || depth->info.stencil != association->info.data ||
+	    association->cpu_invalidations != assoc_inv || depth->cpu_invalidations != depth_inv) {
+		return false;
+	}
 
 	const auto tile_image = [&](Image& image, const ImageInfo& layout, uint32_t base_layer) {
 		auto regions = layout.BufferCopies();
@@ -4243,52 +4474,79 @@ void TextureCache::RetileStencilCopy(Image& copy, const Image& association, Imag
 #endif
 	};
 
-	const auto layer = association.stencil_subresources.base_layer;
-	tile_image(depth, plane, layer);
+	const auto layer = association->stencil_subresources.base_layer;
+	tile_image(*depth, plane, layer);
 	if (write_back) {
-		tile_image(copy, view, 0);
+		tile_image(*copy, view, 0);
 	}
-	const auto& layout = write_back ? plane : view;
-	const auto  texels = m_tiler.Detile(backing->Handle(), backing_offset, layout);
+	const auto& layout  = write_back ? plane : view;
+	const auto  texels  = m_tiler.Detile(backing->Handle(), backing_offset, layout);
 	auto        regions = layout.BufferCopies(texels.offset);
 	regions.front().imageSubresource.baseArrayLayer = write_back ? layer : 0;
-	auto& destination = write_back ? depth : copy;
+	auto& destination = write_back ? *depth : *copy;
 	destination.Upload(regions, texels.buffer, texels.offset, texels.size);
+	return true;
 }
 
 void TextureCache::RefreshStencilCopy(ImageId copy_id) {
-	const auto  association_id = m_slot_images[copy_id].depth_copy_source;
-	const auto* association = association_id ? m_slot_images.try_get(association_id) : nullptr;
-	if (association == nullptr || !association->depth_id) {
+	auto* copy_in = m_slot_images.try_get(copy_id);
+	if (copy_in == nullptr) {
 		return;
 	}
+	const uint64_t copy_serial    = copy_in->serial;
+	const auto     association_id = copy_in->depth_copy_source;
+	const auto*    assoc_in       = association_id ? m_slot_images.try_get(association_id) : nullptr;
+	if (assoc_in == nullptr || !assoc_in->registered || !assoc_in->depth_id) {
+		return;
+	}
+	const uint64_t assoc_serial = assoc_in->serial;
+	const ImageId  depth_id     = assoc_in->depth_id;
+	const auto*    depth_in     = m_slot_images.try_get(depth_id);
+	if (depth_in == nullptr || !depth_in->registered) {
+		return;
+	}
+	const uint64_t depth_serial = depth_in->serial;
 	RefreshImage(association_id);
-	MaterializeHtileClear(association->depth_id);
+	MaterializeHtileClear(depth_id);
+	auto*       copy        = m_slot_images.try_get(copy_id);
+	const auto* association = m_slot_images.try_get(association_id);
+	auto*       depth       = m_slot_images.try_get(depth_id);
+	if (copy == nullptr || copy->serial != copy_serial || copy->depth_copy_source != association_id ||
+	    association == nullptr || association->serial != assoc_serial || !association->registered ||
+	    association->depth_id != depth_id || depth == nullptr || depth->serial != depth_serial ||
+	    !depth->registered || depth->info.stencil != association->info.data) {
+		return;
+	}
 	const auto range = association->stencil_subresources;
-	auto&      depth = m_slot_images[association->depth_id];
-	auto&      copy  = m_slot_images[copy_id];
-	if (depth.write_count == copy.depth_copy_writes ||
-	    copy.write_count != copy.stencil_copy_writes) {
+	if (depth->write_count == copy->depth_copy_writes ||
+	    copy->write_count != copy->stencil_copy_writes) {
 		return;
 	}
-	if (copy.retile_stencil_copy) {
-		RetileStencilCopy(copy, *association, depth, false);
-		copy.depth_copy_writes   = depth.write_count;
-		copy.stencil_copy_writes = copy.write_count;
+	if (copy->retile_stencil_copy) {
+		if (!RetileStencilCopy(copy_id, association_id, depth_id, false)) {
+			return;
+		}
+		copy  = m_slot_images.try_get(copy_id);
+		depth = m_slot_images.try_get(depth_id);
+		if (copy != nullptr && copy->serial == copy_serial && depth != nullptr &&
+		    depth->serial == depth_serial) {
+			copy->depth_copy_writes   = depth->write_count;
+			copy->stencil_copy_writes = copy->write_count;
+		}
 		return;
 	}
-	const auto levels = std::min(copy.backing.mip_levels, range.level_count);
-	const auto layers = std::min(copy.backing.layers, range.layer_count);
-	EXIT_IF(levels == 0 || layers == 0 || depth.backing.samples != 1 || copy.backing.samples != 1);
+	const auto levels = std::min(copy->backing.mip_levels, range.level_count);
+	const auto layers = std::min(copy->backing.layers, range.layer_count);
+	EXIT_IF(levels == 0 || layers == 0 || depth->backing.samples != 1 || copy->backing.samples != 1);
 	std::vector<vk::BufferImageCopy> stencil_copies;
 	std::vector<vk::BufferImageCopy> color_copies;
 	uint64_t                         size = 0;
 	for (uint32_t level = 0; level < levels; level++) {
 		const vk::Extent3D extent {
-		    std::min(std::max(depth.backing.extent.width >> level, 1u),
-		             std::max(copy.backing.extent.width >> level, 1u)),
-		    std::min(std::max(depth.backing.extent.height >> level, 1u),
-		             std::max(copy.backing.extent.height >> level, 1u)),
+		    std::min(std::max(depth->backing.extent.width >> level, 1u),
+		             std::max(copy->backing.extent.width >> level, 1u)),
+		    std::min(std::max(depth->backing.extent.height >> level, 1u),
+		             std::max(copy->backing.extent.height >> level, 1u)),
 		    1u};
 		vk::BufferImageCopy region {};
 		region.bufferOffset     = size;
@@ -4307,41 +4565,71 @@ void TextureCache::RefreshStencilCopy(ImageId copy_id) {
 	for (auto& region: color_copies) {
 		region.bufferOffset += scratch.offset;
 	}
-	depth.Download(stencil_copies, scratch.buffer, scratch.offset, size);
-	copy.Upload(color_copies, scratch.buffer, scratch.offset, size);
-	copy.depth_copy_writes   = depth.write_count;
-	copy.stencil_copy_writes = copy.write_count;
+	depth->Download(stencil_copies, scratch.buffer, scratch.offset, size);
+	copy->Upload(color_copies, scratch.buffer, scratch.offset, size);
+	copy->depth_copy_writes   = depth->write_count;
+	copy->stencil_copy_writes = copy->write_count;
 }
 
 void TextureCache::WriteBackStencilCopies(ImageId depth_id) {
-	for (const auto association_id: m_slot_images[depth_id].stencil_ids) {
+	const auto* depth = m_slot_images.try_get(depth_id);
+	if (depth == nullptr) {
+		return;
+	}
+	Common::SmallVector<ImageId, 4> stencil_ids;
+	for (const auto association_id: depth->stencil_ids) {
+		stencil_ids.push_back(association_id);
+	}
+	for (const auto association_id: stencil_ids) {
 		const auto found = m_stencil_copies.find(association_id);
 		if (found == m_stencil_copies.end()) {
 			continue;
 		}
+		Common::SmallVector<ImageId, 4> copy_ids;
 		for (const auto copy_id: found->second) {
+			copy_ids.push_back(copy_id);
+		}
+		for (const auto copy_id: copy_ids) {
 			(void)WriteBackStencilCopy(copy_id);
 		}
 	}
 }
 
 bool TextureCache::WriteBackStencilCopy(ImageId copy_id) {
-	auto& copy = m_slot_images[copy_id];
-	if (copy.write_count == copy.stencil_copy_writes) {
+	auto* copy = m_slot_images.try_get(copy_id);
+	if (copy == nullptr || copy->write_count == copy->stencil_copy_writes) {
 		return false;
 	}
-	const auto& association = m_slot_images[copy.depth_copy_source];
-	const auto  range       = association.stencil_subresources;
-	auto&       depth       = m_slot_images[association.depth_id];
-	if (copy.retile_stencil_copy) {
-		RetileStencilCopy(copy, association, depth, true);
-		copy.stencil_copy_writes = copy.write_count;
-		copy.depth_copy_writes   = depth.write_count;
+	const uint64_t copy_serial    = copy->serial;
+	const ImageId  association_id = copy->depth_copy_source;
+	const auto*    association    = association_id ? m_slot_images.try_get(association_id) : nullptr;
+	if (association == nullptr || !association->registered || !association->depth_id) {
+		return false;
+	}
+	const auto    range    = association->stencil_subresources;
+	const ImageId depth_id = association->depth_id;
+	auto*         depth    = m_slot_images.try_get(depth_id);
+	if (depth == nullptr || !depth->registered) {
+		return false;
+	}
+	const uint64_t depth_serial = depth->serial;
+	if (copy->retile_stencil_copy) {
+		if (!RetileStencilCopy(copy_id, association_id, depth_id, true)) {
+			return false;
+		}
+		copy  = m_slot_images.try_get(copy_id);
+		depth = m_slot_images.try_get(depth_id);
+		if (copy == nullptr || copy->serial != copy_serial || depth == nullptr ||
+		    depth->serial != depth_serial) {
+			return false;
+		}
+		copy->stencil_copy_writes = copy->write_count;
+		copy->depth_copy_writes   = depth->write_count;
 		return true;
 	}
-	CopyColorToStencil(copy, depth, range);
-	copy.stencil_copy_writes = copy.write_count;
-	copy.depth_copy_writes   = depth.write_count;
+	CopyColorToStencil(*copy, *depth, range);
+	copy->stencil_copy_writes = copy->write_count;
+	copy->depth_copy_writes   = depth->write_count;
 	return true;
 }
 
@@ -4390,10 +4678,28 @@ void TextureCache::FinishStencilStorageWrite(ImageId copy_id) {
 	if (!association_id) {
 		return;
 	}
-	auto&       plane = m_slot_images[association_id];
-	const auto& depth = m_slot_images[plane.depth_id];
-	if (depth.registered && depth.info.stencil == plane.info.data && WriteBackStencilCopy(copy_id)) {
-		CommitGpuWrite(plane);
+	auto* plane_in = m_slot_images.try_get(association_id);
+	if (plane_in == nullptr || !plane_in->registered || !plane_in->depth_id) {
+		return;
+	}
+	const uint64_t plane_serial = plane_in->serial;
+	const ImageId  depth_id     = plane_in->depth_id;
+	const auto*    depth_in     = m_slot_images.try_get(depth_id);
+	if (depth_in == nullptr || !depth_in->registered || depth_in->info.stencil != plane_in->info.data) {
+		return;
+	}
+	const uint64_t depth_serial = depth_in->serial;
+	if (WriteBackStencilCopy(copy_id)) {
+		auto*       plane = m_slot_images.try_get(association_id);
+		const auto* depth = m_slot_images.try_get(depth_id);
+		if (plane != nullptr && plane->serial == plane_serial && plane->registered &&
+		    plane->depth_id == depth_id && depth != nullptr && depth->serial == depth_serial &&
+		    depth->registered && depth->info.stencil == plane->info.data) {
+			if (!FullyWatched(*plane)) {
+				TrackImage(association_id);
+			}
+			CommitGpuWrite(*plane);
+		}
 	}
 }
 
@@ -4725,14 +5031,25 @@ void TextureCache::RefreshImages(std::span<const ImageId> ids) {
 }
 
 bool TextureCache::QueueRefresh(ImageId id) {
-	auto& image = m_slot_images[id];
-	if (image.depth_id) {
+	auto* initial = m_slot_images.try_get(id);
+	if (initial == nullptr) {
+		return false;
+	}
+	if (initial->depth_id) {
 		RefreshImage(id);
 		return false;
 	}
-	if (image.IsBufferModified() || image.IsCpuDirty()) {
-		(void)SettlePendingGuestWrites(image.info.data.address, image.info.data.size);
+	const uint64_t serial         = initial->serial;
+	const bool     was_registered = initial->registered;
+	if (initial->IsBufferModified() || initial->IsCpuDirty()) {
+		const GuestRange data = initial->info.data;
+		(void)SettlePendingGuestWrites(data.address, data.size);
 	}
+	auto* current = m_slot_images.try_get(id);
+	if (current == nullptr || current->serial != serial || (was_registered && !current->registered)) {
+		return false;
+	}
+	auto& image = *current;
 	TrackImage(id);
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
@@ -4767,57 +5084,110 @@ bool TextureCache::QueueRefresh(ImageId id) {
 void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 	constexpr uint64_t RoundBytes   = 64ull * 1024 * 1024;
 	constexpr uint64_t ScratchBytes = 256ull * 1024 * 1024;
+	struct Pending {
+		ImageId  id;
+		uint64_t serial         = 0;
+		bool     was_registered = false;
+	};
 	struct Item {
-		ImageId    id;
+		Pending    entry;
 		vk::Buffer source;
-		uint64_t   offset = 0;
-		uint64_t   linear = 0;
-		bool       tiled  = false;
+		uint64_t   offset               = 0;
+		uint64_t   linear               = 0;
+		uint64_t   invalidations_before = 0;
+		bool       tiled                = false;
+	};
+	std::vector<Pending> pending;
+	pending.reserve(ids.size());
+	for (const auto id: ids) {
+		if (const auto* image = m_slot_images.try_get(id); image != nullptr) {
+			pending.push_back({id, image->serial, image->registered});
+		}
+	}
+	ids.clear();
+	const auto live = [&](const Pending& entry) -> Image* {
+		auto* current = m_slot_images.try_get(entry.id);
+		if (current == nullptr || current->serial != entry.serial ||
+		    (entry.was_registered && !current->registered)) {
+			return nullptr;
+		}
+		return current;
+	};
+	const auto fallback_initialize = [&] {
+		for (const auto& entry: pending) {
+			if (live(entry) != nullptr) {
+				InitializeImage(entry.id);
+			}
+		}
 	};
 	const auto                           alignment = m_tiler.DetileAlignment();
 	std::vector<Item>                    items;
-	std::vector<ImageId>                 rest;
+	std::vector<Pending>                 rest;
+	std::vector<Pending>                 retry;
 	std::vector<vk::ImageMemoryBarrier2> barriers;
 	uint32_t                             restarts = 0;
-	while (!ids.empty()) {
+	while (!pending.empty()) {
 		items.clear();
-		auto     tick    = m_scheduler.CurrentTick();
-		uint64_t bytes   = 0;
-		uint64_t scratch = 0;
-		for (size_t next = 0; next < ids.size(); ++next) {
-			const auto& image  = m_slot_images[ids[next]];
-			const bool  tiled  = image.info.IsTiled();
-			const auto  linear = tiled ? Common::AlignUp(image.info.LinearSize(), alignment) : 0u;
-			if (!items.empty() && (bytes + image.info.data.size > RoundBytes || scratch + linear > ScratchBytes)) break;
-			if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
-				TrackImage(ids[next]);
+		auto     tick     = m_scheduler.CurrentTick();
+		uint64_t bytes    = 0;
+		uint64_t scratch  = 0;
+		size_t   consumed = 0;
+		for (size_t next = 0; next < pending.size(); ++next) {
+			const auto entry = pending[next];
+			auto*      image = live(entry);
+			if (image == nullptr) {
+				consumed = next + 1;
+				continue;
 			}
-			const auto [source, offset] = m_buffer_cache.ObtainRangeForImage(image.info.data.address, image.info.data.size);
+			const bool       tiled  = image->info.IsTiled();
+			const auto       linear = tiled ? Common::AlignUp(image->info.LinearSize(), alignment) : 0u;
+			const GuestRange data   = image->info.data;
+			if (!items.empty() && (bytes + data.size > RoundBytes || scratch + linear > ScratchBytes)) break;
+			consumed = next + 1;
+			const bool settled = SettlePendingGuestWrites(data.address, data.size);
+			image              = live(entry);
+			if (image == nullptr) {
+				continue;
+			}
+			if ((settled || !FullyWatched(*image)) && image->registered) {
+				TrackImage(entry.id);
+			}
+			const uint64_t invalidations_before = image->cpu_invalidations;
+			const auto [source, offset] = [&] {
+				ScopedSpinUnlock unlock(m_lock);
+				return m_buffer_cache.ObtainRangeForImage(data.address, data.size);
+			}();
+			image = live(entry);
+			if (image == nullptr) {
+				continue;
+			}
 			if (source == nullptr) {
 				EXIT("TextureCache: failed to obtain image upload source\n");
 			}
 			if (m_scheduler.CurrentTick() != tick) {
 				if (++restarts > 2) {
-					for (const auto id: ids) InitializeImage(id);
+					fallback_initialize();
 					return;
 				}
-				tick = m_scheduler.CurrentTick();
+				tick     = m_scheduler.CurrentTick();
 				items.clear();
-				bytes   = 0;
-				scratch = 0;
-				next    = static_cast<size_t>(-1);
+				bytes    = 0;
+				scratch  = 0;
+				consumed = 0;
+				next     = static_cast<size_t>(-1);
 				continue;
 			}
-			items.push_back({ids[next], source->Handle(), offset, scratch, tiled});
-			bytes += image.info.data.size;
+			items.push_back({entry, source->Handle(), offset, scratch, invalidations_before, tiled});
+			bytes += data.size;
 			scratch += linear;
 		}
+		std::erase_if(items, [&](const Item& item) { return live(item.entry) == nullptr; });
 		size_t                    done   = items.size();
 		const TileManager::Result target = scratch != 0 ? m_tiler.GetScratchBuffer(scratch) : TileManager::Result {};
 		m_scheduler.EndRendering();
 		const auto buf_stages       = Buffer::AccessStages(m_graphics);
 		const auto buf_write_access = Buffer::WriteAccess(m_graphics);
-		if (scratch != 0) {
+		if (scratch != 0 && !items.empty()) {
 			vk::MemoryBarrier2 before {};
 			before.srcStageMask  = buf_stages | vk::PipelineStageFlagBits2::eHost;
 			before.srcAccessMask = buf_write_access | vk::AccessFlagBits2::eHostWrite;
@@ -4829,35 +5199,36 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 			m_scheduler.Current().Handle().pipelineBarrier2(dependency);
 			for (size_t i = 0; i < items.size(); ++i) {
 				if (!items[i].tiled) continue;
-				m_tiler.DetileInto(items[i].source, items[i].offset, m_slot_images[items[i].id].info, target.buffer,
-				                   target.offset + items[i].linear);
+				m_tiler.DetileInto(items[i].source, items[i].offset, m_slot_images[items[i].entry.id].info,
+				                   target.buffer, target.offset + items[i].linear);
 				if (m_scheduler.CurrentTick() != tick) {
 					done = i;
 					break;
 				}
 			}
 		}
-		const size_t round = items.size();
+		const size_t round = consumed;
 		rest.clear();
 		if (done != items.size() || m_scheduler.CurrentTick() != tick) {
 			if (++restarts > 2) {
-				for (const auto id: ids) InitializeImage(id);
+				fallback_initialize();
 				return;
 			}
 			for (size_t i = 0; i < items.size(); ++i) {
-				if (i >= done || !items[i].tiled) rest.push_back(items[i].id);
+				if (i >= done || !items[i].tiled) rest.push_back(items[i].entry);
 			}
 			std::erase_if(items, [&](const Item& item) {
-				return std::ranges::find(rest, item.id) != rest.end();
+				return std::ranges::any_of(rest, [&](const Pending& entry) { return entry.id == item.entry.id; });
 			});
 		}
 		barriers.clear();
 		for (const auto& item: items) {
-			auto& image = m_slot_images[item.id];
+			auto& image = m_slot_images[item.entry.id];
 			const auto image_barriers = image.GetBarriers(image.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
 			                                              vk::PipelineStageFlagBits2::eCopy, {});
 			barriers.insert(barriers.end(), image_barriers.begin(), image_barriers.end());
 		}
+		retry.clear();
 		if (!items.empty()) {
 			m_scheduler.EndRendering();
 			auto               command = m_scheduler.Current().Handle();
@@ -4872,7 +5243,7 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 			dependency.setImageMemoryBarriers(barriers);
 			command.pipelineBarrier2(dependency);
 			for (const auto& item: items) {
-				auto&      image  = m_slot_images[item.id];
+				auto&      image  = m_slot_images[item.entry.id];
 				const auto buffer = item.tiled ? target.buffer : item.source;
 				const auto offset = item.tiled ? target.offset + item.linear : item.offset;
 				const auto copies = image.info.BufferCopies(offset);
@@ -4888,20 +5259,35 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 			release.setMemoryBarriers(after);
 			command.pipelineBarrier2(release);
 			for (const auto& item: items) {
-				auto& image = m_slot_images[item.id];
-				++image.uploads;
-				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
-				                           item.tiled ? image.info.LinearSize() : image.info.data.size);
-				image.ClearBufferModified();
-				if (image.ConsumeGpuOverwrittenByCpu()) {
-					image.ClearGpuModified();
+				auto* image = live(item.entry);
+				if (image == nullptr) {
+					continue;
 				}
-				image.RefreshComplete();
-				SyncGpuModifiedPages(image);
+				++image->uploads;
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
+				                           item.tiled ? image->info.LinearSize() : image->info.data.size);
+				if (image->cpu_invalidations == item.invalidations_before) {
+					image->ClearBufferModified();
+					if (image->ConsumeGpuOverwrittenByCpu()) {
+						image->ClearGpuModified();
+					}
+					image->RefreshComplete();
+					if (image->registered && !FullyWatched(*image)) {
+						TrackImage(item.entry.id);
+					}
+					SyncGpuModifiedPages(*image);
+				} else {
+					retry.push_back(item.entry);
+				}
+			}
+			for (const auto& entry: retry) {
+				if (live(entry) != nullptr) {
+					InitializeImage(entry.id);
+				}
 			}
 		}
-		rest.insert(rest.end(), ids.begin() + static_cast<std::ptrdiff_t>(round), ids.end());
-		ids.swap(rest);
+		rest.insert(rest.end(), pending.begin() + static_cast<std::ptrdiff_t>(round), pending.end());
+		pending.swap(rest);
 	}
 }
 
@@ -5424,8 +5810,10 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	}
 	TrackImage(id);
 	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
+		const uint64_t inv_before = image.cpu_invalidations;
 		InitializeImage(id);
-		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
+		if (image.info.samples == 1 && image.cpu_invalidations == inv_before &&
+		    (image.IsBufferModified() || image.IsCpuDirty())) {
 			EXIT("TextureCache: image clear retained guest ownership\n");
 		}
 	}
@@ -5551,8 +5939,10 @@ bool TextureCache::ClearImageRect(CommandBuffer& command, ImageId id, vk::Format
 				TrackImage(id);
 			}
 		} else {
+			const uint64_t inv_before = image.cpu_invalidations;
 			InitializeImage(id);
-			if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
+			if (image.info.samples == 1 && image.cpu_invalidations == inv_before &&
+			    (image.IsBufferModified() || image.IsCpuDirty())) {
 				EXIT("TextureCache: image rect clear retained guest ownership\n");
 			}
 		}
@@ -6125,6 +6515,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
 	Common::ScopedLock lock {m_lock};
 	if (write == BufferWrite::Binding) {
 		ForEachImageWithAddress(address, [&](ImageId, Image& image) {
+			++image.cpu_invalidations;
 			image.ClearGpuModified();
 			SyncGpuModifiedPages(image);
 			DisarmLazyReadback(image);
@@ -6140,6 +6531,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
 		if (action == GpuBufferImageAction::Keep) {
 			return;
 		}
+		++image.cpu_invalidations;
 		image.ClearGpuModified();
 		SyncGpuModifiedPages(image);
 		DisarmLazyReadback(image);
@@ -6364,13 +6756,26 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 		mip.linear_offset = Common::AlignUp<uint64_t>(linear, std::max(info.bytes_per_block, 4u));
 		linear            = mip.linear_offset + mip.linear_size;
 	}
-	const auto mapping = LibKernel::Memory::BackingEpoch();
-	const bool registered = m_buffer_cache.IsRegionRegistered(source, size);
-	const auto cpu_epoch = registered ? TrackedCpuEpoch(m_buffer_cache, m_page_manager, {source, size}) : 0;
-	auto& memo = (*m_detile_copies)[targets.front().index % m_detile_copies->size()];
-	DetileCopy copy_state {image.serial, address, source, size, cpu_epoch, mapping, m_image_set_epoch,
-	                       m_buffer_cache.RegistrationEpoch(), image.write_count, ImageVersion(targets.front())};
-	const auto [buffer, source_offset] = m_buffer_cache.ObtainRange(source, size, false);
+	const ImageId  target_id            = targets.front();
+	const uint64_t target_serial        = image.serial;
+	const uint64_t image_set_before     = m_image_set_epoch;
+	const auto     mapping              = LibKernel::Memory::BackingEpoch();
+	const bool     registered           = m_buffer_cache.IsRegionRegistered(source, size);
+	const auto     cpu_epoch            = registered ? TrackedCpuEpoch(m_buffer_cache, m_page_manager, {source, size}) : 0;
+	const uint64_t invalidations_before = image.cpu_invalidations;
+	const auto [buffer, source_offset] = [&] {
+		ScopedSpinUnlock unlock(m_lock);
+		return m_buffer_cache.ObtainRange(source, size, false);
+	}();
+	auto* current = m_slot_images.try_get(target_id);
+	if (current == nullptr || current->serial != target_serial || !current->registered ||
+	    m_image_set_epoch != image_set_before || current->cpu_invalidations != invalidations_before ||
+	    !current->SafeToDownload() || !CanDownload(*current)) {
+		return false;
+	}
+	auto&      memo = (*m_detile_copies)[target_id.index % m_detile_copies->size()];
+	DetileCopy copy_state {current->serial, address, source, size, cpu_epoch, mapping, image_set_before,
+	                       m_buffer_cache.RegistrationEpoch(), current->write_count, ImageVersion(target_id)};
 	const bool reusable = cpu_epoch != 0 && FullyWatched(image);
 	const bool clean_copy = reusable && memo == copy_state &&
 	                        m_buffer_cache.NeverGpuWritten(source, size) && m_buffer_cache.NeverGpuWritten(address, size) &&
@@ -6504,6 +6909,7 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
+			++owner.cpu_invalidations;
 			if (TryInvalidatePartial(owner, address, size, PartialDirtyGranule)) {
 				continue;
 			}
@@ -6514,6 +6920,7 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
 		}
 		const auto image_begin = owner.info.data.address;
 		const auto image_end   = owner.info.data.End();
+		++owner.cpu_invalidations;
 		if (page_end < image_end) {
 			UntrackImageHead(id);
 		} else if (image_begin < page_begin) {
@@ -7126,6 +7533,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		if (owner->Overlaps(address, size) &&
 		    (address > owner->info.data.address || address + size < owner->info.data.End()) &&
 		    TryInvalidatePartial(*owner, address, size, TRACKER_PAGE_SIZE)) {
+			++owner->cpu_invalidations;
 			continue;
 		}
 		FreeImage(id);
@@ -7142,6 +7550,7 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 	});
 	for (const auto id: mapped_images) {
 		auto& owner = m_slot_images[id];
+		++owner.cpu_invalidations;
 		if (TryInvalidatePartial(owner, address, size, TRACKER_PAGE_SIZE)) {
 			continue;
 		}

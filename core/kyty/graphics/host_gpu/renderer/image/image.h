@@ -446,6 +446,7 @@ public:
 	std::vector<ImageId> stencil_ids;
 	ImageSubresourceRange stencil_subresources;
 	uint32_t         registrations      = 0;
+	uint64_t         cpu_invalidations  = 0;
 	uint64_t         tick_accessed_last = 0;
 	size_t           lru_id             = 0;
 	[[nodiscard]] bool HasPendingHtileClear() const noexcept {

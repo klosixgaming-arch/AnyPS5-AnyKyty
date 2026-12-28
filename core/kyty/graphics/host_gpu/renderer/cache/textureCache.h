@@ -47,8 +47,8 @@ struct TextureCacheTestAccess;
 
 namespace BcAlias {
 [[nodiscard]] bool Matches(const ImageInfo& requested, const ImageInfo& cached);
-[[nodiscard]] bool Publish(TextureCache& cache, Image& image);
-void Resolve(TextureCache& cache, ImageId cached, ImageId merged);
+[[nodiscard]] bool Publish(TextureCache& cache, ImageId id);
+bool Resolve(TextureCache& cache, ImageId cached, ImageId merged);
 }
 
 class GuestPageFilter final {
@@ -188,6 +188,9 @@ public:
 	[[nodiscard]] bool HasGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases = false);
+	[[nodiscard]] bool LockOwnedByCurrentThread() const noexcept {
+		return m_lock.OwnedByCurrentThread();
+	}
 	[[nodiscard]] bool IsRegionGpuModifiedAllowLocked(uint64_t address, uint64_t size,
 	                                                  bool include_depth_aliases = false);
 	[[nodiscard]] std::optional<bool> TryIsRegionGpuModified(uint64_t address, uint64_t size,
@@ -683,7 +686,8 @@ private:
 	                                                uint64_t granule);
 	void                      UntrackImagePages(Image& image, uint64_t begin, uint64_t end);
 	void                      RetrackHoles(Image& image);
-	[[nodiscard]] bool        UploadImageLayers(Image& image);
+	[[nodiscard]] bool        UploadImageLayers(ImageId id, uint64_t serial, bool was_registered,
+	                                            uint64_t invalidations_before);
 	void                      MarkAsMaybeDirty(ImageId id, Image& image);
 	void                      TrackImageDownload(ImageId id, Image& image) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,
@@ -748,7 +752,7 @@ private:
 	void                  DiscardParkedImages(uint64_t address, uint64_t size) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId FindStencilCopy(ImageId association, const ImageInfo& requested,
 	                                      bool retile = false);
-	void                  RetileStencilCopy(Image& copy, const Image& association, Image& depth,
+	[[nodiscard]] bool    RetileStencilCopy(ImageId copy_id, ImageId association_id, ImageId depth_id,
 	                                        bool write_back);
 	[[nodiscard]] ImageId FindLiveStencilStorageCopy(ImageId association, const ImageDesc& desc);
 	void                  RefreshStencilCopy(ImageId copy_id) KYTY_REQUIRES(m_lock);
@@ -925,8 +929,8 @@ private:
 	friend class ImageHeap;
 	friend struct ImageHeapReadsTestAccess;
 	friend bool BcAlias::Matches(const ImageInfo&, const ImageInfo&);
-	friend bool BcAlias::Publish(TextureCache&, Image&);
-	friend void BcAlias::Resolve(TextureCache&, ImageId, ImageId);
+	friend bool BcAlias::Publish(TextureCache&, ImageId);
+	friend bool BcAlias::Resolve(TextureCache&, ImageId, ImageId);
 };
 
 }
