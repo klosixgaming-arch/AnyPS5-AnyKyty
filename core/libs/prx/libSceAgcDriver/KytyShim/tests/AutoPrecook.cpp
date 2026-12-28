@@ -231,8 +231,11 @@ void TestReceiptAndNeeded(const fs::path& dir) {
 		Check(WriteManifestAtomic(packaged_path, packaged), "packaged-only manifest persisted atomically");
 		Check(HasValidManifestHeader(packaged_path), "persisted packaged-only manifest has valid header");
 		Check(!IsAutoPrecookNeeded(cache_dir, stem, app_dir), "persisted packaged-only manifest skips Run 2 rescan");
-		std::ifstream in(packaged_path, std::ios::binary);
-		std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		std::vector<uint8_t> raw;
+		{
+			std::ifstream in(packaged_path, std::ios::binary);
+			raw.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		}
 		PipelineManifest reloaded;
 		uint32_t         skipped = 0;
 		Check(LoadManifest(raw, reloaded, &skipped) && skipped == 0 && reloaded.modules.size() == 1 &&
