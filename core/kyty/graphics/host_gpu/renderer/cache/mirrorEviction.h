@@ -63,19 +63,34 @@ struct MirrorEviction {
 		return target == 0 || usage >= target - target / 4u;
 	}
 
-	template <typename Bound, typename Device, typename Host>
+	enum class CollectFilter : uint8_t { All, HostOnly, IdleLocalOnly };
+
+	template <CollectFilter Filter = CollectFilter::All, typename Bound, typename Device, typename Host>
 	static void Collect(uint64_t words, Bound&& bound, Device&& device, Host&& host, const UsageBitmap& used, uint32_t older_than,
 	                    std::vector<Candidate>& out) {
 		out.clear();
 		if (older_than == 0) return;
 		for (uint64_t word = 0; word < words; word++) {
+			const uint64_t bound_bits = bound(word);
+			if (bound_bits == 0) continue;
+			uint64_t bits = bound_bits & ~used.PendingWord(word);
+			if (bits == 0) continue;
+			const uint64_t hosts = host(word);
+			if constexpr (Filter == CollectFilter::HostOnly) {
+				bits &= hosts;
+				if (bits == 0) continue;
+			}
 			const uint64_t devices = device(word);
-			const uint64_t hosts   = host(word);
-			for (uint64_t bits = bound(word) & ~used.PendingWord(word); bits != 0; bits &= bits - 1) {
-				const auto block = word * 64 + static_cast<uint64_t>(std::countr_zero(bits));
+			if constexpr (Filter == CollectFilter::IdleLocalOnly) {
+				bits &= ~(hosts | devices);
+				if (bits == 0) continue;
+			}
+			for (; bits != 0; bits &= bits - 1) {
+				const auto bit   = static_cast<uint64_t>(std::countr_zero(bits));
+				const auto block = word * 64 + bit;
 				const auto age   = used.Stamp(block);
 				if (age >= older_than) continue;
-				out.push_back({block, NoChunk, age, (devices >> (block % 64) & 1u) != 0, (hosts >> (block % 64) & 1u) != 0});
+				out.push_back({block, NoChunk, age, ((devices >> bit) & 1u) != 0, ((hosts >> bit) & 1u) != 0});
 			}
 		}
 	}
@@ -238,8 +253,11 @@ struct MirrorEviction {
 		                                  uint32_t older_than, uint64_t over, uint32_t slots, uint64_t block_bytes, Settle&& settle,
 		                                  ChunkOf&& chunk_of, Chunks&& chunks, Trace&& trace = {}) {
 			m_chosen.clear();
-			Collect(words, bound, device, host, used, older_than, m_candidates);
-			if (over == 0) std::erase_if(m_candidates, [](const Candidate& candidate) { return !candidate.host; });
+			if (over == 0) {
+				Collect<CollectFilter::HostOnly>(words, bound, device, host, used, older_than, m_candidates);
+			} else {
+				Collect<CollectFilter::All>(words, bound, device, host, used, older_than, m_candidates);
+			}
 			if (m_candidates.empty()) {
 				trace({}, {});
 				return m_chosen;
@@ -269,8 +287,7 @@ struct MirrorEviction {
 		                                           const UsageBitmap& used, uint32_t older_than, uint64_t block_bytes,
 		                                           uint64_t max_bytes, Settle&& settle, ChunkOf&& chunk_of, Chunks&& chunks) {
 			m_chosen.clear();
-			Collect(words, bound, device, host, used, older_than, m_candidates);
-			std::erase_if(m_candidates, [](const Candidate& candidate) { return candidate.host || candidate.device; });
+			Collect<CollectFilter::IdleLocalOnly>(words, bound, device, host, used, older_than, m_candidates);
 			if (m_candidates.empty()) return m_chosen;
 			Locate(m_candidates, settle, chunk_of);
 			m_chunks.clear();

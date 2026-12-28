@@ -582,6 +582,27 @@ int main() {
 		Check(MirrorEviction::ShouldEvictIdleLocal(31'000 * MiB, 30'000 * MiB),
 		      "idle local runs above target");
 	}
+	{
+		UsageBitmap used(256);
+		used.Fold(10);
+		used.Mark(65);
+		used.Fold(200);
+		std::array<uint64_t, 4> bound {0u, uint64_t {1} << 1u | uint64_t {1} << 2u, 0u, 0u};
+		std::array<uint64_t, 4> dev {0u, uint64_t {1} << 2u, 0u, 0u};
+		std::array<uint64_t, 4> hst {0u, 0u, 0u, 0u};
+		uint64_t                device_calls = 0;
+		uint64_t                host_calls   = 0;
+		std::vector<MirrorEviction::Candidate> out;
+		MirrorEviction::Collect<MirrorEviction::CollectFilter::HostOnly>(
+		    bound.size(),
+		    [&](uint64_t w) { return bound[w]; },
+		    [&](uint64_t w) { ++device_calls; return dev[w]; },
+		    [&](uint64_t w) { ++host_calls; return hst[w]; },
+		    used, 100u, out);
+		Check(out.empty(), "HostOnly collect yields no candidates when host bitmap is zero");
+		Check(host_calls == 1u, "Collect skips host loads on empty bound words");
+		Check(device_calls == 0u, "HostOnly collect skips device loads when no host bits match");
+	}
 	std::printf("kyty_shim_mirror_eviction: ok (%u checks)\n", checks);
 	return 0;
 }
