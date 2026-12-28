@@ -441,22 +441,8 @@ def collect_docs(source, output, revision=None):
     documents = sorted(document for document in source.rglob("*.md") if document.is_file())
     if not documents:
         raise RuntimeError(f"No Markdown documents found in {source}")
-    archives = {}
-    if source == ROOT / "docs/user":
-        documents.append(ROOT / "README.md")
-        translations = ROOT / "docs/translations"
-        members = set()
-        for document in sorted(translations.glob("*/*.md"), key=Path.as_posix):
-            member = document.relative_to(translations).as_posix()
-            if member.casefold() in members:
-                raise RuntimeError(f"Duplicate translation: {member}")
-            members.add(member.casefold())
-            guide = "USAGE" if document.name == "run-report.md" else document.stem
-            archives.setdefault(f"{guide}.translations.zip", []).append((member, document))
     if revision is not None:
-        release_documents = set(documents)
-        release_documents.update(document for entries in archives.values() for _, document in entries)
-        for document in sorted(release_documents):
+        for document in sorted(set(documents)):
             relative = document.relative_to(ROOT).as_posix()
             try:
                 subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{revision}:{relative}"],
@@ -469,7 +455,6 @@ def collect_docs(source, output, revision=None):
                 raise ValueError(f"Documentation input differs from requested revision: {relative}")
             if result.returncode != 0:
                 raise ValueError(f"Cannot compare documentation input with requested revision: {relative}")
-    assets = [document.name for document in documents] + list(archives)
     names = {file.name.casefold() for file in output.iterdir()} if output.exists() else set()
     for document in documents:
         if document.name.casefold() in names:

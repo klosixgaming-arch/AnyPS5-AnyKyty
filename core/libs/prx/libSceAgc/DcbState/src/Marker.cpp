@@ -18,12 +18,11 @@ constexpr std::uint32_t CustomPushMarker = 0x0b;
 constexpr std::uint32_t CustomPopMarker = 0x0c;
 constexpr std::uint32_t MarkerTagRegister = 0x342;
 constexpr std::uint32_t PopMarkerTag = 0xc2000000;
+constexpr std::size_t MaxTextBytes = 0x10000;
+constexpr int TextUnterminated = 63;
 
-std::uint32_t* emitMarkerSpan(CommandBuffer* buf, const char* str, std::uint32_t length, bool appendPop, const char* function) {
-    Agc::Command::Require(buf != nullptr, function, "null command buffer");
-    Agc::Command::Require(str != nullptr || length == 0, function, "null marker text");
-    Agc::Command::Require(length < 0x10000u, function, "marker text too long");
-    const std::size_t bytes = std::size_t{length} + 1;
+std::uint32_t* emitMarkerText(CommandBuffer* buf, const std::string& text, bool appendPop, const char* function) {
+    const std::size_t bytes = text.size() + 1;
     const auto payload = static_cast<std::uint32_t>((bytes + 3) / 4);
     Agc::Command::Require(payload <= 0x4000u, function, "marker text too long");
     const std::uint32_t pushWords = payload + 1u;
@@ -31,7 +30,7 @@ std::uint32_t* emitMarkerSpan(CommandBuffer* buf, const char* str, std::uint32_t
     auto* packet = Agc::Command::Allocate(buf, totalWords, function);
     packet[0] = Agc::Command::Header(OpcodeNop, pushWords, CustomPushMarker << 2);
     std::memset(packet + 1, 0, payload * sizeof(std::uint32_t));
-    if (length != 0) std::memcpy(packet + 1, str, length);
+    if (!text.empty()) std::memcpy(packet + 1, text.data(), text.size());
     if (appendPop) {
         packet[pushWords] = Agc::Command::Header(OpcodeNop, 2, CustomPopMarker << 2);
         packet[pushWords + 1] = 0;
@@ -39,12 +38,31 @@ std::uint32_t* emitMarkerSpan(CommandBuffer* buf, const char* str, std::uint32_t
     return packet;
 }
 
+std::string ReadText(const char* str, const char* function) {
+    std::string text;
+    if (str == nullptr) return text;
+    const int error = CopyGuestString_nid_no_patch(str, MaxTextBytes, text);
+    Agc::Command::Require(error != TextUnterminated, function, "marker text too long");
+    Agc::Command::Require(error == 0, function, "marker text is not readable");
+    return text;
+}
+
+std::string ReadSpan(const char* str, std::uint32_t length, const char* function) {
+    Agc::Command::Require(str != nullptr || length == 0, function, "null marker text");
+    Agc::Command::Require(length < MaxTextBytes, function, "marker text too long");
+    std::string text(length, '\0');
+    Agc::Command::Require(length == 0 || GuestCopyIn_nid_no_patch(text.data(), str, length), function, "marker text is not readable");
+    return text;
+}
+
+std::uint32_t* emitMarkerSpan(CommandBuffer* buf, const char* str, std::uint32_t length, bool appendPop, const char* function) {
+    Agc::Command::Require(buf != nullptr, function, "null command buffer");
+    return emitMarkerText(buf, ReadSpan(str, length, function), appendPop, function);
+}
+
 std::uint32_t* emitMarker(CommandBuffer* buf, const char* str, bool appendPop, const char* function) {
     Agc::Command::Require(buf != nullptr, function, "null command buffer");
-    const char* text = str ? str : "";
-    const std::size_t length = std::strlen(text);
-    Agc::Command::Require(length < 0x10000u, function, "marker text too long");
-    return emitMarkerSpan(buf, text, static_cast<std::uint32_t>(length), appendPop, function);
+    return emitMarkerText(buf, ReadText(str, function), appendPop, function);
 }
 
 }

@@ -20,7 +20,6 @@
 #include "prx/libc/include/GuestStacks.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
-#include "prx/libc/include/GuestStacks.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>

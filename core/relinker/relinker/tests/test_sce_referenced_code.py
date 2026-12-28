@@ -117,7 +117,9 @@ def convert(relinker, work, name, image, system, error=None, module=False, flags
         source.write_bytes(importing_executable([]))
     else:
         source.write_bytes(image)
-    command = [str(relinker), *([] if module else ["--skip-sce-module"]), *([] if system == "linux" else ["--" + system]), *flags, str(source), str(output)]
+    windows_flags = ["--windows"] + ([] if "--frame-red-zone" in flags or "--no-frame-red-zone" in flags else ["--no-frame-red-zone"])
+    target_flags = [] if system == "linux" else (windows_flags if system == "windows" else ["--" + system])
+    command = [str(relinker), *([] if module else ["--skip-sce-module"]), *target_flags, *flags, str(source), str(output)]
     result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     if error:
         assert result.returncode == 2 and error in result.stderr and not output.exists(), (name, result.returncode, result.stdout, result.stderr)

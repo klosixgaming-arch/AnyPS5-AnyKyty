@@ -42,6 +42,7 @@
 #include "prx/libSceAgc/DcbFlow/include/Memory.hpp"
 #include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -74,6 +75,20 @@ void expectFailure(TAction action) {
         return;
     }
     throw std::runtime_error("expected an exception");
+}
+
+class StubOutput final : public AgcDriver::IVideoOutput {
+public:
+    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return nullptr; }
+    void Fail(std::exception_ptr) noexcept override {}
+};
+
+void registerOutputs(const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
+    for (const std::uint32_t handle : {1u, 7u, 0xfedcba98u}) AgcDriverRegisterVideoOutput_nid_postfix(handle, output);
+}
+
+void unregisterOutputs(const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
+    for (const std::uint32_t handle : {1u, 7u, 0xfedcba98u}) AgcDriverUnregisterVideoOutput_nid_postfix(handle, output);
 }
 
 struct Storage {
@@ -476,8 +491,8 @@ void testMarkerSpans() {
     expectFailure([&] { sceAgcAcbSetMarker(&acb.buffer, unreadable, 0); });
     expectFailure([&] { sceAgcAcbPushMarkerSpan(&acb.buffer, unreadable, 4, 0); });
     expectFailure([&] { sceAgcAcbSetMarkerSpan(&acb.buffer, unreadable, 4, 0); });
-    check(dcb.words == dcbBefore && dcb.buffer.cursor_up == dcb.words.data() + 12, "an unreadable DCB marker text changed the command buffer");
-    check(acb.words == acbBefore && acb.buffer.cursor_up == acb.words.data() + 12, "an unreadable ACB marker text changed the command buffer");
+    check(dcb.words == dcbBefore && dcb.buffer.cursor_up == dcb.words.data() + 7, "an unreadable DCB marker text changed the command buffer");
+    check(acb.words == acbBefore && acb.buffer.cursor_up == acb.words.data() + 7, "an unreadable ACB marker text changed the command buffer");
 }
 
 void testEndOfPipeAddressPatch() {
@@ -1714,6 +1729,8 @@ int main(int argc, char** argv) {
             std::puts("AGC initialization tests passed");
             return 0;
         }
+        const auto output = std::make_shared<StubOutput>();
+        registerOutputs(output);
         testPackets();
         testReserveGrowthLock();
         testResetGrowthLock();

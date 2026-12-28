@@ -12,7 +12,6 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
-#include <deque>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -1073,6 +1072,7 @@ public:
     void KnownZero(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return;
         const auto end = address + bytes;
+        if (zeroFilterAnswers() && !mayHoldZero(address, end)) return;
         std::uintptr_t reportStart = 0;
         std::uintptr_t reportEnd = 0;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found;

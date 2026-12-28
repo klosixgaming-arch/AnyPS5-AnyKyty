@@ -244,6 +244,10 @@ int ResampleCore(void* handle, std::int32_t inputSamples, const void* inputBuffe
     if (channels == 0 || channels > SRC_UTILITY_MAX_CHANNELS) return SRC_UTILITY_ERROR_INVALID_HANDLE;
 
     const std::size_t frameBytes = static_cast<std::size_t>(channels) * sizeof(float);
+    if (static_cast<std::size_t>(inputSamples) > std::numeric_limits<std::size_t>::max() / frameBytes ||
+        static_cast<std::size_t>(maxOutputSamples) > std::numeric_limits<std::size_t>::max() / frameBytes) {
+        return SRC_UTILITY_ERROR_INVALID_POINTER;
+    }
     const std::size_t inBytes = static_cast<std::size_t>(inputSamples) * frameBytes;
     const std::size_t outBytes = static_cast<std::size_t>(maxOutputSamples) * frameBytes;
     if (guestBuffers && outBytes > 0 && !ProbeGuestWritable(outputBuffer, outBytes)) return SRC_UTILITY_ERROR_INVALID_POINTER;

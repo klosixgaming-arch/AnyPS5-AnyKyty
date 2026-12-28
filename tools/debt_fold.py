@@ -280,6 +280,8 @@ def _fold_operations(operations, read):
                 continue
             found, lines = spans(text)
             states[operation.library] = [lines, found]
+        if states[operation.library] is None:
+            continue
         if operation.kind != "add":
             try:
                 key = (operation.library, find(states[operation.library][1], operation))
@@ -349,7 +351,13 @@ def main(argv=None):
         if not path.is_file():
             print(f"no debt file for {args.show}", file=sys.stderr)
             return 1
-        text = texts.get(args.show, path.read_text(encoding="utf-8"))
+        text = texts.get(args.show)
+        if text is None:
+            try:
+                text = read_debt(path, target)
+            except FoldError as error:
+                print(error, file=sys.stderr)
+                return 1
         try:
             sys.stdout.write(text)
             sys.stdout.flush()
