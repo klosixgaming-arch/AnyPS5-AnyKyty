@@ -159,6 +159,7 @@ public:
                 cursor += size;
             } else {
                 if (memory.State != MEM_COMMIT) throw std::runtime_error("guest memory is not committed");
+                reopenArmed(cursor, stop);
                 forgetArmed(cursor, stop);
                 for (auto mapped = views.lower_bound(cursor & ~(pageBytes - 1)); mapped != views.end() && mapped->first < stop; ++mapped) {
                     mapped->second.protection = protection;
@@ -183,6 +184,7 @@ public:
         const SiteLock lock(mutex, MappingLockCaller::SetProtection);
         const auto end = address + bytes;
         releaseTraps(address, end);
+        reopenArmed(address, end);
         forgetArmed(address, end);
         if (protection != PAGE_READWRITE) track.Bar(address, end, PageTrackOrigin::Protect);
         else track.Open(address, end);
@@ -431,6 +433,7 @@ public:
         settleTraps(address, bytes);
         const SiteLock lock(mutex, MappingLockCaller::SetProtection);
         releaseTraps(address, address + bytes);
+        reopenArmed(address, address + bytes);
         forgetArmed(address, address + bytes);
         disown(address, address + bytes);
         if (protection != PAGE_READWRITE) track.Bar(address, address + bytes, PageTrackOrigin::SetProtection);
@@ -1401,6 +1404,14 @@ private:
                 if (page < end && page + 4096 > first) ownedPending[block] |= static_cast<std::uint16_t>(std::uint16_t{1} << bit);
             }
             openArmedBlock(block, found->second);
+        }
+    }
+
+    void reopenArmed(std::uintptr_t first, std::uintptr_t end) {
+        if (armedPrivate.empty() || end <= first) return;
+        for (auto block = first & ~(ownedBlockBytes - 1); block < end; block += ownedBlockBytes) {
+            const auto found = armedPrivate.find(block);
+            if (found != armedPrivate.end() && found->second.armed != 0) openArmedBlock(block, found->second);
         }
     }
 
@@ -2487,6 +2498,12 @@ private:
             expected = it->first + pageBytes;
         }
         if (expected < stop) return false;
+        if (writersIn(from, stop)) return false;
+        for (auto it = first; it != views.end() && it->first < stop; ++it) fenceView(it->first);
+        if (writersIn(from, stop)) {
+            for (auto it = first; it != views.end() && it->first < stop; ++it) publishView(it->first, it->second);
+            return false;
+        }
         DWORD previous;
         const auto readOnly = protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
         if (!VirtualProtect(reinterpret_cast<void*>(from), stop - from, readOnly, &previous)) fail("arm resident memory write tracking");
@@ -2508,6 +2525,7 @@ private:
             if (!VirtualProtect(reinterpret_cast<void*>(spanBegin), spanEnd - spanBegin, spanProtection, &previous)) fail("resume resident guest writes");
             for (auto clear = spanFirst; clear != views.end() && clear->first < spanEnd; ++clear) {
                 clear->second.armed &= static_cast<std::uint8_t>(~subpagesOf(clear->first, spanBegin, spanEnd));
+                if (clear->second.armed == 0) publishView(clear->first, clear->second);
             }
             spanFirst = views.end();
             spanBegin = spanEnd = 0;
@@ -3013,6 +3031,7 @@ private:
         const auto start = run->first;
         const auto stop = run->second.end;
         for (auto page = start; page < stop; page += pageBytes) fenceView(page);
+        resumeResidentWrites(start, false);
         while (writersIn(start, stop)) SwitchToThread();
         disown(start, stop);
         track.Forget(start, stop);
@@ -3264,6 +3283,7 @@ private:
     }
 
     void releasePrivateTraps(std::uintptr_t address, std::uintptr_t end) {
+        if (end <= address) return;
         auto trap = privateTraps.upper_bound(address);
         if (trap != privateTraps.begin() && std::prev(trap)->second > address) --trap;
         while (trap != privateTraps.end() && trap->first < end) {
@@ -3279,7 +3299,6 @@ private:
                 trap = std::next(privateTraps.emplace(stop, to).first);
                 trappedViews.fetch_add(1, std::memory_order_acq_rel);
             }
-            trappedViews.fetch_sub(1, std::memory_order_release);
             for (auto cursor = opened; cursor < stop;) {
                 MEMORY_BASIC_INFORMATION memory{};
                 if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) fail("query trapped private guest memory");
@@ -3288,6 +3307,7 @@ private:
                 if (memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS && !VirtualProtect(reinterpret_cast<void*>(cursor), regionEnd - cursor, PAGE_READWRITE, &previous)) fail("release a read trap on private guest memory");
                 cursor = regionEnd;
             }
+            trappedViews.fetch_sub(1, std::memory_order_release);
         }
     }
 
