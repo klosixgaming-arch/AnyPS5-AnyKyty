@@ -251,10 +251,8 @@ private:
 		PageManager      page_manager;
 		BufferCache      buffer_cache;
 		TextureCache     texture_cache;
-		ImageHeap        image_heap;
-		PipelineCache    pipeline_cache;
 
-		OwnedSubsystems(RenderContext& owner, GraphicContext& graphics, const std::filesystem::path& shader_store);
+		OwnedSubsystems(RenderContext& owner, GraphicContext& graphics);
 	};
 
 	GraphicContext&                  m_graphics;
@@ -267,7 +265,9 @@ private:
 	PageManager&                     m_page_manager;
 	BufferCache&                     m_buffer_cache;
 	TextureCache&                    m_texture_cache;
+	std::unique_ptr<ImageHeap>       m_image_heap_storage;
 	ImageHeap&                       m_image_heap;
+	std::unique_ptr<PipelineCache>   m_pipeline_cache_storage;
 	PipelineCache&                   m_pipeline_cache;
 	std::atomic<uint8_t>      m_first_guest_commands {0};
 	StrictWatch               m_strict_watch {m_page_manager};

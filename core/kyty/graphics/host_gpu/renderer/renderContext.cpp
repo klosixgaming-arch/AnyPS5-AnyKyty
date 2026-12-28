@@ -67,21 +67,18 @@ std::pair<const char*, const char*> DescribeBdaFullSync(BdaFullSyncReason reason
 
 }
 
-RenderContext::OwnedSubsystems::OwnedSubsystems(RenderContext& owner, GraphicContext& graphics,
-                                                const std::filesystem::path& shader_store)
+RenderContext::OwnedSubsystems::OwnedSubsystems(RenderContext& owner, GraphicContext& graphics)
     : render_executor(owner),
       command_scheduler(owner, graphics,
                         (Config::GpuPipelineStages() & Config::GPU_PIPELINE_RECORDING) != 0),
       descriptor_heap(graphics, command_scheduler.GetMasterSemaphore()),
       sampler_cache(graphics),
       buffer_cache(graphics, command_scheduler, page_manager, texture_cache, &owner),
-      texture_cache(graphics, command_scheduler, page_manager, buffer_cache),
-      image_heap(owner),
-      pipeline_cache(graphics, &image_heap, shader_store) {}
+      texture_cache(graphics, command_scheduler, page_manager, buffer_cache) {}
 
 RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::path& shader_store)
     : m_graphics(graphics),
-      m_subsystems(std::make_unique<OwnedSubsystems>(*this, graphics, shader_store)),
+      m_subsystems(std::make_unique<OwnedSubsystems>(*this, graphics)),
       m_render_executor(m_subsystems->render_executor),
       m_command_scheduler(m_subsystems->command_scheduler),
       m_descriptor_heap(m_subsystems->descriptor_heap),
@@ -89,8 +86,10 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
       m_page_manager(m_subsystems->page_manager),
       m_buffer_cache(m_subsystems->buffer_cache),
       m_texture_cache(m_subsystems->texture_cache),
-      m_image_heap(m_subsystems->image_heap),
-      m_pipeline_cache(m_subsystems->pipeline_cache) {
+      m_image_heap_storage(std::make_unique<ImageHeap>(*this)),
+      m_image_heap(*m_image_heap_storage),
+      m_pipeline_cache_storage(std::make_unique<PipelineCache>(graphics, &m_image_heap, shader_store)),
+      m_pipeline_cache(*m_pipeline_cache_storage) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
 	TrackerTrace::SetRoleQuery([]() -> uint32_t {
