@@ -2065,54 +2065,47 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	auto* const host_copies    = spec == nullptr && upload.IsCoherent() && GuestGpu::IsGpuThread()
 	                                 ? m_context.GetCommandScheduler().HostCopies()
 	                                 : nullptr;
-	const auto upload_stage_block = [&](uint32_t s, bool allow_dedup) -> bool {
-		const auto& stage_block = table.blocks[s];
-		const auto  bytes       = stage_block.size() * sizeof(uint32_t);
-		const bool  dedup       = spec == nullptr && Role() == 0;
-		const auto  cur_tick    = dedup ? m_context.GetCommandScheduler().CurrentTick() : 0u;
-		const auto  cur_lap     = dedup ? upload.Lap() : 0u;
-		const auto  blk_hash    = dedup ? XXH3_64bits(stage_block.data(), bytes) : 0u;
-		auto&       cached      = table.block_upload[s][blk_hash & (TableXpr::BlockUploadEntries - 1u)];
-		if (dedup && allow_dedup && cached.lap == cur_lap && cached.hash == blk_hash &&
-		    cached.words.size() == stage_block.size() &&
-		    (bytes == 0u ||
-		     (cached.words[0] == stage_block[0] && cached.words.back() == stage_block.back() &&
-		      std::memcmp(cached.words.data(), stage_block.data(), bytes) == 0))) {
-			if (cached.tick != cur_tick) {
-				upload.ExtendWatch(cur_lap, cached.device - null_device, bytes, cur_tick);
-				cached.tick = cur_tick;
-			}
-			blocks[s] = cached.device;
-			return true;
-		}
-		std::optional<uint64_t> copied;
-		if (host_copies != nullptr) {
-			if (auto [mapped, offset] = upload.Map(bytes, 16); mapped != nullptr) {
-				host_copies->CopyInline(mapped, stage_block.data(), bytes);
-				upload.Commit();
-				copied = offset;
-			}
-		} else {
-			copied = spec == nullptr ? std::optional<uint64_t> {upload.Copy(stage_block.data(), bytes, 16)}
-			                         : upload.TryCopy(stage_block.data(), bytes, 16);
-		}
-		if (!copied) return false;
-		sync_ring_epoch();
-		cur_gpu_gen = table.ring_gpu_gen;
-		blocks[s] = upload.BufferDeviceAddress() + *copied;
-		if (dedup) {
-			cached.tick   = m_context.GetCommandScheduler().CurrentTick();
-			cached.lap    = upload.Lap();
-			cached.hash   = blk_hash;
-			cached.device = blocks[s];
-			cached.words.resize(stage_block.size());
-			if (bytes != 0u) std::memcpy(cached.words.data(), stage_block.data(), bytes);
-		}
-		return true;
+	const uint64_t atom = m_context.GetGraphics().physical_device_properties.limits.nonCoherentAtomSize;
+	const uint64_t upload_align =
+	    upload.IsCoherent() || atom == 0u ? uint64_t {16} : std::lcm(uint64_t {16}, atom);
+	const auto align_upload_bytes = [&](uint64_t bytes) -> uint64_t {
+		return Common::AlignUp(bytes, upload_align);
 	};
-	bool     st0_has_block = false;
-	uint64_t st0_tick      = 0u;
-	uint64_t st0_lap       = 0u;
+	uint64_t stage_block_reserve = 0u;
+	for (uint32_t s = 0u; s < stages; ++s) {
+		const auto dwords = pair.programs[s]->table_plan.BlockDwords();
+		if (dwords != 0u) {
+			stage_block_reserve += align_upload_bytes(uint64_t {dwords} * sizeof(uint32_t));
+		}
+	}
+	struct ActiveRingRef {
+		uint64_t lap    = 0;
+		uint64_t offset = 0;
+		uint64_t size   = 0;
+		uint64_t tick   = 0;
+	};
+	Common::SmallVector<ActiveRingRef, 16> ring_refs;
+	const auto ring_ref_intact = [](const ActiveRingRef& ref, uint64_t cur_lap, uint64_t cur_offset) noexcept {
+		return ref.lap == cur_lap || (ref.lap + 1u == cur_lap && ref.offset >= cur_offset);
+	};
+	const auto would_clobber_ring_refs = [&](uint64_t alloc_bytes) noexcept {
+		if (ring_refs.size() == 0 || alloc_bytes == 0u) return false;
+		const uint64_t cur_lap  = upload.Lap();
+		const bool     wraps    = upload.WouldWrap(alloc_bytes, 16);
+		const uint64_t next_lap = wraps ? cur_lap + 1u : cur_lap;
+		const uint64_t next_end =
+		    wraps ? align_upload_bytes(alloc_bytes)
+		          : Common::AlignUp(upload.Offset(), upload_align) + align_upload_bytes(alloc_bytes);
+		for (const auto& ref: ring_refs) {
+			if (!ring_ref_intact(ref, next_lap, next_end)) return true;
+		}
+		return false;
+	};
+	const auto ring_reuse_safe = [&](uint64_t offset) noexcept {
+		return stage_block_reserve == 0u || !upload.WouldWrap(stage_block_reserve, 16) || offset >= stage_block_reserve;
+	};
+	std::array<bool, 2> stage_has_block {false, false};
+	std::array<bool, 2> stage_unique_ring {false, false};
 	for (uint32_t st = 0; st < stages; ++st) {
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
@@ -2224,6 +2217,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				const uint64_t cur_tick_delta = table.ring_tick - table.ring_tick_base;
 				if (Role() == 0 && spec == nullptr &&
 				    entry_epoch == (table.ring_epoch & TableXpr::RingEpochMask) &&
+				    ring_reuse_safe(held.device - null_device) &&
 				    (entry_gpu_gen == cur_gpu_gen ||
 				     buffer_cache.GpuUnwrittenSince(entry_gpu_gen, held.Address(), held.size)) &&
 				    ((held.cpu_epoch != 0 &&
@@ -2233,6 +2227,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					if (entry_tick_delta != cur_tick_delta) {
 						upload.ExtendWatch(upload.Lap(), held.device - null_device, held.size, table.ring_tick);
 					}
+					ring_refs.push_back({upload.Lap(), held.device - null_device, held.size, table.ring_tick});
 					held.registration = TableXpr::PackRingRegistration(
 					    table.ring_epoch, cur_gpu_gen - table.ring_gpu_gen_base, cur_tick_delta,
 					    (held.registration & TableXpr::ClampedMark) != 0u);
@@ -2295,8 +2290,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			if (!current) {
 				LiveCensus::Scope resolve(LiveCensus::DrawPhase, 0x7ab1e, 5);
 				const size_t held_slot = static_cast<size_t>(&held - table.resolved.get());
-				held = {};
-				table.ClearResolvedSlot(held_slot);
+				if (same_words) {
+					held = {};
+					table.ClearResolvedSlot(held_slot);
+				}
 				TableXpr::ResolvedBuffer fresh {.words = words4, .device = null_device};
 				const auto [address, size] = same_words ? std::pair<uint64_t, uint64_t> {prev_address, prev_size} : range_of(words4);
 				const bool clamped = same_words ? prev_clamped : (size < requested_of(words4));
@@ -2337,6 +2334,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							if (shared != nullptr && cpu != 0 && shared->address == address && shared->size == size &&
 							    shared->observation == observation && shared->lap == lap &&
 							    shared->cpu_epoch == cpu &&
+							    ring_reuse_safe(shared->device - null_device) &&
 							    (shared->gpu_gen == cur_gpu_gen ||
 							     buffer_cache.GpuUnwrittenSince(shared->gpu_gen, address, size))) {
 								if (shared->tick != tick) {
@@ -2345,38 +2343,48 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								}
 								shared->gpu_gen = cur_gpu_gen;
 								device = shared->device;
+								ring_refs.push_back({lap, shared->device - null_device, size, tick});
 								LiveCounters::Add(LiveCounters::TableRingShared);
 								LiveCounters::Add(LiveCounters::TableRingSharedBytes, size);
-							} else if (auto [mapped, offset] = upload.Map(size, 16, false); mapped != nullptr) {
-								bool copied = false;
-								if (host_copies != nullptr) {
-									if (const auto* src = Libs::LibKernel::Memory::FindBackingPointer(address, size);
-									    src != nullptr) {
-										host_copies->CopyInline(mapped, src, size);
-										copied = true;
+							} else if (!would_clobber_ring_refs(size)) {
+								const auto* const backing_src = Libs::LibKernel::Memory::FindBackingPointer(address, size);
+								std::array<uint8_t, BufferCache::CACHING_PAGESIZE> fallback_bytes;
+								const bool have_src =
+								    backing_src != nullptr ||
+								    Libs::LibKernel::Memory::TryReadBacking(address, fallback_bytes.data(), size);
+								if (have_src) {
+									if (auto [mapped, offset] = upload.Map(size, 16, false); mapped != nullptr) {
+										const void* const src_ptr =
+										    backing_src != nullptr ? static_cast<const void*>(backing_src)
+										                           : static_cast<const void*>(fallback_bytes.data());
+										if (host_copies != nullptr) {
+											host_copies->CopyInline(mapped, src_ptr, size);
+										} else {
+											std::memcpy(mapped, src_ptr, size);
+										}
+										upload.Commit();
+										sync_ring_epoch();
+										cur_gpu_gen = table.ring_gpu_gen;
+										if (spec != nullptr) spec->NoteCleanRead(address, size);
+										device = upload.BufferDeviceAddress() + offset;
+										stage_unique_ring[st] = true;
+										ring_refs.push_back({table.ring_lap, offset, size, table.ring_tick});
+										LiveCounters::Add(LiveCounters::TableRingCopies);
+										LiveCounters::Add(LiveCounters::TableRingBytes, size);
+										if (shared != nullptr && cpu != 0)
+											*shared = {.address     = address,
+											           .size        = size,
+											           .observation = observation,
+											           .tick        = table.ring_tick,
+											           .lap         = table.ring_lap,
+											           .cpu_epoch   = cpu,
+											           .gpu_gen     = table.ring_gpu_gen,
+											           .device      = device};
 									}
 								}
-								if (!copied) copied = Libs::LibKernel::Memory::TryReadBacking(address, mapped, size);
-								if (copied) {
-									upload.Commit();
-									sync_ring_epoch();
-									cur_gpu_gen = table.ring_gpu_gen;
-									if (spec != nullptr) spec->NoteCleanRead(address, size);
-									device = upload.BufferDeviceAddress() + offset;
-									LiveCounters::Add(LiveCounters::TableRingCopies);
-									LiveCounters::Add(LiveCounters::TableRingBytes, size);
-									if (shared != nullptr && cpu != 0)
-										*shared = {.address     = address,
-										           .size        = size,
-										           .observation = observation,
-										           .tick        = table.ring_tick,
-										           .lap         = table.ring_lap,
-										           .cpu_epoch   = cpu,
-										           .gpu_gen     = table.ring_gpu_gen,
-										           .device      = device};
-								}
 							}
-							if (device != 0 && shared != nullptr && cpu != 0) {
+							if (device != 0 && shared != nullptr && cpu != 0 &&
+							    (held.device == 0u || (held.registration & TableXpr::RingCopyMark) != 0u)) {
 								held = {.words            = words4,
 								        .dwords           = static_cast<uint32_t>(size / 4),
 								        .special          = fresh.special,
@@ -2576,23 +2584,109 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			cur_gpu_gen = table.ring_gpu_gen;
 			cur_mirror  = buffer_cache.MirrorBuffer();
 		}
-		if (plan.BlockDwords() != 0) {
-			if (!upload_stage_block(st, true)) return Spec::Refuse("table: upload ring busy"), false;
-			if (st == 0u) {
-				st0_has_block = true;
-				st0_tick      = m_context.GetCommandScheduler().CurrentTick();
-				st0_lap       = upload.Lap();
+		stage_has_block[st] = plan.BlockDwords() != 0;
+	}
+	const bool dedup    = spec == nullptr && Role() == 0;
+	const auto cur_tick = dedup ? m_context.GetCommandScheduler().CurrentTick() : 0u;
+	const auto cur_lap  = dedup ? upload.Lap() : 0u;
+	std::array<bool, 2>     need_upload {false, false};
+	std::array<uint64_t, 2> blk_hashes {0u, 0u};
+	for (uint32_t s = 0; s < stages; ++s) {
+		if (!stage_has_block[s]) continue;
+		const auto& stage_block = table.blocks[s];
+		const auto  bytes       = stage_block.size() * sizeof(uint32_t);
+		if (dedup && !stage_unique_ring[s]) {
+			const auto blk_hash = XXH3_64bits(stage_block.data(), bytes);
+			blk_hashes[s]       = blk_hash;
+			auto& cached        = table.block_upload[s][blk_hash & (TableXpr::BlockUploadEntries - 1u)];
+			if (cached.lap == cur_lap && cached.hash == blk_hash && cached.words.size() == stage_block.size() &&
+			    ring_reuse_safe(cached.device - null_device) &&
+			    (bytes == 0u ||
+			     (cached.words[0] == stage_block[0] && cached.words.back() == stage_block.back() &&
+			      std::memcmp(cached.words.data(), stage_block.data(), bytes) == 0))) {
+				if (cached.tick != cur_tick) {
+					upload.ExtendWatch(cur_lap, cached.device - null_device, bytes, cur_tick);
+					cached.tick = cur_tick;
+				}
+				blocks[s] = cached.device;
+				ring_refs.push_back({cur_lap, cached.device - null_device, bytes, cur_tick});
+				continue;
 			}
 		}
+		need_upload[s] = true;
 	}
-	if (stages > 1u && st0_has_block) {
-		const auto end_lap  = upload.Lap();
-		const auto end_tick = m_context.GetCommandScheduler().CurrentTick();
-		if (end_lap != st0_lap) {
-			if (!upload_stage_block(0u, false)) return Spec::Refuse("table: upload ring busy"), false;
-		} else if (end_tick != st0_tick) {
-			const auto bytes = table.blocks[0].size() * sizeof(uint32_t);
-			upload.ExtendWatch(st0_lap, blocks[0] - null_device, bytes, end_tick);
+	const auto store_cached = [&](uint32_t s, uint64_t tick, uint64_t lap) {
+		if (!dedup || stage_unique_ring[s]) return;
+		const auto& stage_block = table.blocks[s];
+		const auto  bytes       = stage_block.size() * sizeof(uint32_t);
+		auto&       cached      = table.block_upload[s][blk_hashes[s] & (TableXpr::BlockUploadEntries - 1u)];
+		cached.tick             = tick;
+		cached.lap              = lap;
+		cached.hash             = blk_hashes[s];
+		cached.device           = blocks[s];
+		cached.words.resize(stage_block.size());
+		if (bytes != 0u) std::memcpy(cached.words.data(), stage_block.data(), bytes);
+	};
+	if (need_upload[0] && need_upload[1] && host_copies != nullptr) {
+		const auto& blk0   = table.blocks[0];
+		const auto& blk1   = table.blocks[1];
+		const auto  bytes0 = blk0.size() * sizeof(uint32_t);
+		const auto  bytes1 = blk1.size() * sizeof(uint32_t);
+		const auto  off1   = Common::AlignUp(bytes0, size_t {16});
+		const auto  total  = off1 + bytes1;
+		if (would_clobber_ring_refs(total)) return Spec::Refuse("table: upload ring busy"), false;
+		auto [mapped, offset] = upload.Map(total, 16);
+		if (mapped == nullptr) return Spec::Refuse("table: upload ring busy"), false;
+		host_copies->CopyInline(mapped, blk0.data(), bytes0);
+		host_copies->CopyInline(mapped + off1, blk1.data(), bytes1);
+		upload.Commit();
+		sync_ring_epoch();
+		const auto post_tick = m_context.GetCommandScheduler().CurrentTick();
+		const auto post_lap  = upload.Lap();
+		blocks[0]            = upload.BufferDeviceAddress() + offset;
+		blocks[1]            = upload.BufferDeviceAddress() + offset + off1;
+		ring_refs.push_back({post_lap, offset, total, post_tick});
+		if (dedup && (!stage_unique_ring[0] || !stage_unique_ring[1])) {
+			store_cached(0u, post_tick, post_lap);
+			store_cached(1u, post_tick, post_lap);
+		}
+	} else {
+		for (uint32_t s = 0; s < stages; ++s) {
+			if (!need_upload[s]) continue;
+			const auto& stage_block = table.blocks[s];
+			const auto  bytes       = stage_block.size() * sizeof(uint32_t);
+			if (would_clobber_ring_refs(bytes)) return Spec::Refuse("table: upload ring busy"), false;
+			std::optional<uint64_t> copied;
+			if (host_copies != nullptr) {
+				if (auto [mapped, offset] = upload.Map(bytes, 16); mapped != nullptr) {
+					host_copies->CopyInline(mapped, stage_block.data(), bytes);
+					upload.Commit();
+					copied = offset;
+				}
+			} else {
+				copied = spec == nullptr ? std::optional<uint64_t> {upload.Copy(stage_block.data(), bytes, 16)}
+				                         : upload.TryCopy(stage_block.data(), bytes, 16);
+			}
+			if (!copied) return Spec::Refuse("table: upload ring busy"), false;
+			sync_ring_epoch();
+			const auto post_tick = m_context.GetCommandScheduler().CurrentTick();
+			const auto post_lap  = upload.Lap();
+			blocks[s]            = upload.BufferDeviceAddress() + *copied;
+			ring_refs.push_back({post_lap, *copied, bytes, post_tick});
+			store_cached(s, post_tick, post_lap);
+		}
+	}
+	if (ring_refs.size() != 0) {
+		const auto final_lap    = upload.Lap();
+		const auto final_offset = upload.Offset();
+		const auto final_tick   = m_context.GetCommandScheduler().CurrentTick();
+		for (const auto& ref: ring_refs) {
+			if (!ring_ref_intact(ref, final_lap, final_offset)) {
+				return Spec::Refuse("table: ring copy overwritten"), false;
+			}
+			if (ref.tick != final_tick) {
+				upload.ExtendWatch(ref.lap, ref.offset, ref.size, final_tick);
+			}
 		}
 	}
 	return true;

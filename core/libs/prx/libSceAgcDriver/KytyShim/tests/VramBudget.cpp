@@ -77,6 +77,32 @@ struct StreamBufferTestAccess {
 		ring.Commit();
 		return ring.m_wait_cursor == 3u && ring.m_wait_bound == 3u * chunk;
 	}
+
+	static bool CheckOffsetAndTailExtendWatch(GraphicContext& graphics, CommandScheduler& scheduler) {
+		const uint64_t chunk = std::max<uint64_t>(256, graphics.physical_device_properties.limits.nonCoherentAtomSize);
+		const uint64_t size  = 4 * chunk;
+		StreamBuffer ring(graphics, scheduler, MemoryUsage::Upload, size);
+		if (ring.Offset() != 0u) return false;
+		const uint64_t lap0 = ring.Lap();
+		std::vector<uint8_t> fill(chunk, 0x55);
+		for (uint64_t i = 0; i < 4; ++i) {
+			if (ring.Copy(fill.data(), chunk, chunk) != i * chunk) return false;
+			if (ring.Offset() != (i + 1u) * chunk) return false;
+			scheduler.Flush();
+		}
+		scheduler.Wait(scheduler.CurrentTick());
+		const auto [wrap_ptr, wrap_off] = ring.Map(chunk, chunk, false);
+		if (wrap_ptr == nullptr || wrap_off != 0u) return false;
+		ring.Commit();
+		if (ring.Lap() != lap0 + 1u || ring.Offset() != chunk) return false;
+		const uint64_t tail_offset = 2u * chunk;
+		const uint64_t future_tick = scheduler.CurrentTick() + 1000u;
+		ring.ExtendWatch(lap0, tail_offset, chunk, future_tick);
+		const uint64_t overwrite_size = tail_offset + chunk - ring.Offset();
+		const auto [blocked_ptr, blocked_off] = ring.Map(overwrite_size, 16, false);
+		if (blocked_ptr != nullptr || blocked_off != 0u) return false;
+		return ring.Offset() == chunk;
+	}
 };
 
 struct VramBudgetTestAccess {
@@ -1333,6 +1359,7 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 		if (!VramBudgetTestAccess::CheckCommandPool(graphics, scheduler)) return "command pool retirement lost a recording";
 		if (!StreamBufferTestAccess::CheckWatchRetention(graphics, scheduler)) return "stream ring did not release idle timeline watches";
 		if (!StreamBufferTestAccess::CheckExtendWatchRewind(graphics, scheduler)) return "stream ring ExtendWatch did not rewind wait cursor and bound";
+		if (!StreamBufferTestAccess::CheckOffsetAndTailExtendWatch(graphics, scheduler)) return "stream ring Offset or tail ExtendWatch did not protect intact tail slice";
 		if (!VramBudgetTestAccess::CheckReadbackReserve(graphics, scheduler)) return "readback retained an oversized buffer";
 		if (!VramBudgetTestAccess::CheckScratch(textures)) return "scratch did not shrink and regrow after a burst";
 		if (renderer.GetBufferCache().GetUtilityBuffer(MemoryUsage::Upload).Size() != (64ull << 20)) return "upload ring capacity";

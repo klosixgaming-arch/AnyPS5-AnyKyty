@@ -148,6 +148,7 @@ public:
 		return Copy(source, size, alignment);
 	}
 	[[nodiscard]] uint64_t Lap() const noexcept { return m_lap; }
+	[[nodiscard]] uint64_t Offset() const noexcept { return m_offset; }
 
 private:
 	friend struct StreamBufferTestAccess;

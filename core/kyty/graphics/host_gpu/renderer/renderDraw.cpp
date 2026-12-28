@@ -15,6 +15,7 @@
 #include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/smallVector.h"
 #include "common/spscQueue.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -47,6 +48,8 @@
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
+
+#include <numeric>
 
 #include <algorithm>
 #include <chrono>
