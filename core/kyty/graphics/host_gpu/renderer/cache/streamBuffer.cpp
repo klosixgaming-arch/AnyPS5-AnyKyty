@@ -659,8 +659,9 @@ void StreamBuffer::ExtendWatch(uint64_t lap, uint64_t offset, uint64_t size, uin
 		return;
 	}
 	const uint64_t end    = offset > UINT64_MAX - size ? UINT64_MAX : offset + size;
-	const auto     extend = [&](std::vector<Watch>& watches, size_t count) {
+	const auto     extend = [&](std::vector<Watch>& watches, size_t count) -> size_t {
 		size_t   i        = 0;
+		size_t   earliest = count;
 		uint64_t previous = 0;
 		if (count > 16u) {
 			const auto it = std::upper_bound(
@@ -676,14 +677,22 @@ void StreamBuffer::ExtendWatch(uint64_t lap, uint64_t offset, uint64_t size, uin
 			const uint64_t upper = watches[i].upper_bound;
 			if (upper > offset && watches[i].tick < tick) {
 				watches[i].tick = tick;
+				if (earliest == count) {
+					earliest = i;
+				}
 			}
 			previous = upper;
 		}
+		return earliest;
 	};
 	if (lap == m_lap) {
 		extend(m_current_watches, m_current_watch_cursor);
 	} else if (lap + 1u == m_lap && m_invalidation_mark.has_value()) {
-		extend(m_previous_watches, *m_invalidation_mark);
+		const size_t earliest = extend(m_previous_watches, *m_invalidation_mark);
+		if (earliest < m_wait_cursor) {
+			m_wait_cursor = earliest;
+			m_wait_bound  = earliest > 0u ? m_previous_watches[earliest - 1u].upper_bound : 0u;
+		}
 	}
 }
 

@@ -619,7 +619,10 @@ GuestMirror::StorageSpan GuestMirror::ContiguousStorage(uint64_t address, uint64
 }
 
 void GuestMirror::FreeWindow(uint64_t address) {
-	if (m_windows && address >= m_base) m_windows->Free(address - m_base);
+	if (!m_windows || address < m_base) return;
+	Flush();
+	WaitIdle();
+	m_windows->Free(address - m_base);
 }
 
 bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
@@ -927,8 +930,11 @@ void GuestMirror::Release(const Runs& runs) {
 			const uint64_t mask    = hi_mask & ~((uint64_t {1} << lo) - 1);
 			const uint64_t active  = m_bound[word].load(std::memory_order_relaxed) & mask;
 			if (active == 0) continue;
-			m_ready[word].fetch_and(~active, std::memory_order_acq_rel);
-			m_bound[word].fetch_and(~active, std::memory_order_relaxed);
+			{
+				Common::ScopedLock lock(m_mutex);
+				m_bound[word].fetch_and(~active, std::memory_order_acq_rel);
+				m_ready[word].fetch_and(~active, std::memory_order_acq_rel);
+			}
 			m_device[word] &= ~active;
 			uint64_t remaining = active;
 			while (remaining != 0) {
@@ -1517,6 +1523,14 @@ void GuestMirror::Bind(const Command& command) {
 				fresh++;
 			}
 			const auto offset = Offset(m_base + (block << m_block_bits));
+			if (offset == UINT64_MAX) {
+				const uint64_t next_window_block =
+				    (((block << m_block_bits) & ~(WindowSize - 1)) + WindowSize) >> m_block_bits;
+				const uint64_t skip = std::min(fresh, next_window_block - block);
+				block += skip;
+				left -= skip;
+				continue;
+			}
 			const auto window_blocks = (WindowSize - (offset & (WindowSize - 1))) >> m_block_bits;
 			auto grant = spoiling ? Grant {} : Allocate(std::min(fresh, window_blocks));
 			if (grant.count == 0 && !spoiling) grant = Recover(std::min(fresh, window_blocks), command);
@@ -1549,11 +1563,14 @@ void GuestMirror::Bind(const Command& command) {
 	}
 	Execute(m_binds, "bind", command.value);
 	Enter(Stage::Bookkeeping);
-	for (const auto& run: command.runs) {
-		for (auto block = run.first; block < run.first + run.count; block++) {
-			if ((m_bound[block / 64].load(std::memory_order_relaxed) & (uint64_t {1} << (block % 64))) != 0 &&
-			    m_block_slots.contains(block)) {
-				m_ready[block / 64].fetch_or(uint64_t {1} << (block % 64), std::memory_order_acq_rel);
+	{
+		Common::ScopedLock lock(m_mutex);
+		for (const auto& run: command.runs) {
+			for (auto block = run.first; block < run.first + run.count; block++) {
+				if ((m_bound[block / 64].load(std::memory_order_acquire) & (uint64_t {1} << (block % 64))) != 0 &&
+				    m_block_slots.contains(block)) {
+					m_ready[block / 64].fetch_or(uint64_t {1} << (block % 64), std::memory_order_acq_rel);
+				}
 			}
 		}
 	}
@@ -1582,6 +1599,14 @@ void GuestMirror::Unbind(const Command& command) {
 	for (const auto& run: command.runs) {
 		for (uint64_t done = 0; done < run.count;) {
 			const auto offset = Offset(m_base + ((run.first + done) << m_block_bits));
+			if (offset == UINT64_MAX) {
+				const uint64_t cur_bytes = (run.first + done) << m_block_bits;
+				const uint64_t next_window_block =
+				    ((cur_bytes & ~(WindowSize - 1)) + WindowSize) >> m_block_bits;
+				const uint64_t skip = std::min(run.count - done, next_window_block - (run.first + done));
+				done += skip;
+				continue;
+			}
 			const auto count = std::min(run.count - done, (WindowSize - (offset & (WindowSize - 1))) >> m_block_bits);
 			m_binds.push_back({.resourceOffset = offset, .size = count << m_block_bits});
 			done += count;
@@ -1602,6 +1627,7 @@ void GuestMirror::Unbind(const Command& command) {
 	std::vector<uint32_t> empty_chunks;
 	for (const auto& run: command.runs) {
 		for (auto block = run.first; block < run.first + run.count; block++) {
+			m_ready[block / 64].fetch_and(~(uint64_t {1} << (block % 64)), std::memory_order_acq_rel);
 			const auto found = m_block_slots.find(block);
 			if (found == m_block_slots.end()) continue;
 			m_host[block / 64].fetch_and(~(uint64_t {1} << (block % 64)), std::memory_order_release);
