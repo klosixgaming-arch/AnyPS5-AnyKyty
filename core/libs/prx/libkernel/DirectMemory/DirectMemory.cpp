@@ -2156,21 +2156,6 @@ bool InMapperWindow(const void* addr, size_t len) {
     return base != 0 && start >= base && len <= bytes && start - base <= bytes - len;
 }
 
-#if defined(__linux__)
-bool HasContiguousNativeProtection(std::uintptr_t start, std::uintptr_t end, int nativeProtection) {
-    auto it = g_protections.upper_bound(start);
-    if (it == g_protections.begin()) return false;
-    --it;
-    std::uintptr_t cursor = start;
-    while (cursor < end && it != g_protections.end() && it->first <= cursor) {
-        if (it->second.end <= cursor || LinuxProtFromSce(it->second.prot) != nativeProtection) return false;
-        cursor = std::min(end, it->second.end);
-        ++it;
-    }
-    return cursor == end;
-}
-#endif
-
 void ForgetMap(const void* addr, size_t len);
 
 struct ForgetMapAtEnd {
@@ -3757,6 +3742,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool*
         }
         if (mutation.Covers(*addr, len)) {
             if ((flags & GuestMapNoOverwrite) == 0 && RemapFixedIntoRegistered(mutation, *addr, len, 0, GuestMapFixedFlag)) {
+                SetSharedMapping(*addr, len, false);
                 RecordReservation(*addr, len, ReservationMappingSerial(mutation, *addr, len));
                 return 0;
             }

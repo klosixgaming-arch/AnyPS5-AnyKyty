@@ -229,6 +229,13 @@ void checkInterpolants(decltype(&sceAgcCreateInterpolantMapping_0100) create, co
     check(regs[2].value == 0x20u, "an interpolant without a GS output does not take its default value");
     for (std::uint32_t i = 3; i < 32; ++i) check(regs[i].offset == ShaderRegs::SPI_PS_INPUT_CNTL_0 + i && regs[i].value == i, "the unused interpolants are not the identity mapping");
     check(create(regs.data(), &gs, nullptr) == 0 && regs[0].value == 0u && regs[31].value == 31u, "a missing pixel shader does not give the identity mapping");
+    check(fails([&] { create(nullptr, &gs, &ps); }), "a null output pointer did not fault");
+    check(fails([&] { create(reinterpret_cast<ShaderRegister*>(0x10), &gs, &ps); }), "an invalid output pointer did not fault");
+    check(fails([&] { create(regs.data(), &gs, reinterpret_cast<const Shader*>(0x10)); }), "an invalid pixel shader pointer did not fault");
+    const ShaderRegister sentinel{0xdeadbeefu, 0x12345678u};
+    regs.fill(sentinel);
+    check(fails([&] { create(regs.data(), reinterpret_cast<const Shader*>(0x10), &ps); }), "an invalid geometry shader pointer did not fault");
+    for (const auto& reg : regs) check(reg.offset == sentinel.offset && reg.value == sentinel.value, "a faulting interpolant mapping partially modified regs");
 }
 
 void testInterpolantMapping() {

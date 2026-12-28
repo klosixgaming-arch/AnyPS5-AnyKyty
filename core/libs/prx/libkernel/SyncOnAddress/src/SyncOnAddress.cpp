@@ -300,14 +300,16 @@ void DeferringDelivery(TFunction function) {
 }
 
 template <class TReady>
-std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, bool& woken) {
+std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, bool& woken, bool& didWait) {
     auto& bucket = BucketOf(key);
     std::unique_lock<std::mutex> lock(bucket.mutex);
     if (ready()) {
         woken = true;
+        didWait = false;
         return std::nullopt;
     }
 
+    didWait = true;
     AddressWaiter waiter;
     auto& queue = bucket.waiters[key];
     queue.push_back(&waiter);
@@ -341,10 +343,11 @@ template <class TReady, class TOnWake = void (*)()>
 bool WaitOnKeyUntil(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, const void* caller,
     TOnWake onWake = [] {}) {
     bool woken = false;
+    bool didWait = false;
     std::optional<std::chrono::nanoseconds> waited;
     DeferringDelivery([&] {
-        waited = WaitOnKeyLocked(key, ready, deadlineNanos, woken);
-        if (waited && woken) onWake();
+        waited = WaitOnKeyLocked(key, ready, deadlineNanos, woken, didWait);
+        if (didWait && woken) onWake();
     });
     if (waited) {
         KernelTraceWait_nid_postfix("addr", caller, static_cast<std::uint64_t>(waited->count()), !woken);

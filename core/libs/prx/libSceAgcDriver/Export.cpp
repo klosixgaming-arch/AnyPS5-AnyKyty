@@ -1,4 +1,5 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <cstdint>

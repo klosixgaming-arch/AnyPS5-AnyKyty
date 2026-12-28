@@ -2879,6 +2879,35 @@ void refusesRipRelativeIndirectJumpWidening() {
                 "a guard widened across a RIP-relative indirect jump");
 }
 
+void refusesGuardingSixteenBitBranchTargets() {
+    for (const std::vector<std::uint8_t>& code : {
+             std::vector<std::uint8_t>{
+                 0x48, 0x89, 0x74, 0x24, 0xe0,
+                 0x66, 0xe9, 0x05, 0x00,
+                 0x89, 0x37,
+                 0x89, 0x77, 0x04,
+                 0x48, 0x8b, 0x44, 0x24, 0xe0,
+                 0xc3,
+             },
+             std::vector<std::uint8_t>{
+                 0x48, 0x89, 0x74, 0x24, 0xe0,
+                 0x66, 0x0f, 0x84, 0x05, 0x00,
+                 0x48, 0x8b, 0x44, 0x24, 0xe0,
+                 0xc3,
+             },
+         }) {
+        auto input = image({code});
+        const auto begin = input.functions.front().Begin;
+        input.functions = {{begin, begin + code.size()}};
+        const Codegen::RedZoneStoreGuards guards{input.segments};
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+        require(report.Framed == 0 && report.Guarded == 0 && sites.empty() && report.Skipped.size() == 1 && report.Skipped["16-bit branch target"] == 1,
+                "a guard accepted a leaf with a 16-bit branch target");
+    }
+}
+
 int main() {
     try {
         framesRedZoneLeaf();
@@ -3020,6 +3049,7 @@ int main() {
         keepsIslandsOffOutOfFunctionJumpTargets();
         refusesHighByteImmediateWriteToIndex();
         refusesRipRelativeIndirectJumpWidening();
+        refusesGuardingSixteenBitBranchTargets();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

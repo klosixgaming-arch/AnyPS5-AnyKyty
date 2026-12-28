@@ -370,7 +370,9 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
     m_pollers.push_back(waker->weak_from_this());
     if (!wait.queues.empty()) {
         PollEvents();
-        if (std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; })) {
+        if (std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) {
+            return (event.enabled && event.triggered) || (event.queued && event.enabled && (event.event.flags & EV_ONESHOT) != 0);
+        })) {
             RemovePoller(m_pollers, waker);
             ReleaseWatched(wait, waker);
             return;
@@ -400,7 +402,7 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
         TriggerExpiredTimers(MonotonicNs());
         PollEvents();
         const bool ready = std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) {
-            return event.enabled && event.triggered;
+            return (event.enabled && event.triggered) || (event.queued && event.enabled && (event.event.flags & EV_ONESHOT) != 0);
         });
         if (!ready && !m_closed && hostDeadline != 0 && !(TimedWait::FollowsGuestClock() && TimedWait::GuestClockPaused())) {
             TimedWait::HostClockScope hostClock;

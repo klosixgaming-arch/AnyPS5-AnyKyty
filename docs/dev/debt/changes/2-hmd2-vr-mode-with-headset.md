@@ -10,7 +10,7 @@
 
 ## change [libSceHmd2](../../../core/libs/prx/libSceHmd2/Export.cpp) has no PS VR2 runtime
 
-- [libSceHmd2](../../../core/libs/prx/libSceHmd2/Export.cpp) has no PS VR2 runtime: without an OpenXR headset Initialize returns unsupported-feature, so normal calls never reach initialized device behavior. The reprojection session exports below answer the measured no-session behaviour; the remaining reprojection and gaze operations retain their throwing bodies. All five size/alignment queries answer measured constants. Device setup and headset tracking are not implemented.
+- [libSceHmd2](../../../core/libs/prx/libSceHmd2/Export.cpp) has no PS VR2 runtime: without an OpenXR headset Initialize returns unsupported-feature, so normal calls never reach initialized device behavior (on the Kyty backend, both OpenXR session queries return false and `APS5_OPENXR` is not supported). The reprojection session exports below answer the measured no-session behaviour; the remaining reprojection and gaze operations retain their throwing bodies. All five size/alignment queries answer measured constants. Device setup and headset tracking are not implemented.
 
 # libSceVideoOut
 

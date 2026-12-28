@@ -99,7 +99,7 @@ int APS5_VABI sceKernelNormalizePath(const char* path, std::size_t pathSize, cha
 
     PathNormalizer input;
     const ReadStatus readStatus = ReadGuestPath(path, pathSize, input);
-    if (readStatus == ReadStatus::Fault) return SCE_KERNEL_ERROR_EFAULT;
+    if (readStatus == ReadStatus::Fault) GuestFault_nid_no_patch(__func__);
     if (readStatus == ReadStatus::Unterminated) return SCE_KERNEL_ERROR_EINVAL;
 
     if (normalizedSize < 2 || normalizedPath == nullptr) return SCE_KERNEL_ERROR_EINVAL;
@@ -121,7 +121,7 @@ int APS5_VABI sceKernelNormalizePath(const char* path, std::size_t pathSize, cha
     if (normalized.empty()) normalized = "/";
     if (normalized.size() + 1 > normalizedSize) return SCE_KERNEL_ERROR_EINVAL;
     if (!GuestCopyOut_nid_no_patch(normalizedPath, normalized.c_str(), normalized.size() + 1)) {
-        return SCE_KERNEL_ERROR_EFAULT;
+        GuestFault_nid_no_patch(__func__);
     }
     return 0;
 }

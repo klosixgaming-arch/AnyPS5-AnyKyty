@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN

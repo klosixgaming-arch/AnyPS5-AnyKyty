@@ -1922,6 +1922,10 @@ void frameSegment(
         };
         const auto guard = [&](const char*& reasonOut) -> bool {
             if (limit != fdeEnd) { reasonOut = "data inside the function"; return false; }
+            if (std::any_of(body.begin(), body.end(), [](const Insn& insn) { return insn.Info.TruncatesBranchTarget; })) {
+                reasonOut = "16-bit branch target";
+                return false;
+            }
             std::set<std::size_t> cases;
             std::size_t resolved = 0;
             bool tables = false;

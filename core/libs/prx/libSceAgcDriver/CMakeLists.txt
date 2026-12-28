@@ -49,6 +49,17 @@ else()
     set_source_files_properties(${kytyShimSources} PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3;-fno-strict-aliasing;-ffp-contract=off")
 endif()
 set_target_properties(libSceAgcDriver PROPERTIES CXX_EXTENSIONS OFF)
+if(ANYPS5_KYTY_DLL AND WIN32)
+    add_custom_command(TARGET libSceAgcDriver POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_BINARY_DIR}/core/kyty/kyty_gpu.prx" "$<TARGET_FILE_DIR:libSceAgcDriver>/kyty_gpu.prx"
+            VERBATIM)
+    if(BUILD_TESTING AND ANYPS5_TEST_OUTPUT_DIRECTORY)
+        add_custom_command(TARGET libSceAgcDriver POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${ANYPS5_TEST_OUTPUT_DIRECTORY}"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_BINARY_DIR}/core/kyty/kyty_gpu.prx" "${ANYPS5_TEST_OUTPUT_DIRECTORY}/kyty_gpu.prx"
+                VERBATIM)
+    endif()
+endif()
 if(NOT ANYPS5_KYTY_DLL)
     target_sources(libSceAgcDriver PRIVATE Execution/src/FrameCapture.cpp Execution/src/FrameRecorder.cpp)
     target_include_directories(libSceAgcDriver SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib")

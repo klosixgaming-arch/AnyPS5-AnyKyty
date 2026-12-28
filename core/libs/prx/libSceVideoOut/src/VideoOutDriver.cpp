@@ -465,6 +465,7 @@ VideoOutDriver::VideoOutDriver() {
 
 VideoOutDriver::~VideoOutDriver() {
     if (!stopped) Shutdown();
+    RunningDriver.store(nullptr, std::memory_order_release);
 }
 
 void VideoOutDriver::Shutdown() {
@@ -487,6 +488,7 @@ void VideoOutDriver::Shutdown() {
             if (outputs[handle]) close(handle);
         }
     }
+    RunningDriver.store(nullptr, std::memory_order_release);
     OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO); });
     stopped = true;
     std::lock_guard lock(flipQueue->mutex);

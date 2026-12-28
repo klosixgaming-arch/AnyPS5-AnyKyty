@@ -1,4 +1,8 @@
+#include <array>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
 #include "SceTypes.hpp"
 #include "SceShaders.hpp"
 #include "prx/libc/include/General.hpp"
@@ -104,107 +108,123 @@ std::uint32_t apply_interpolant_final_mask(std::uint32_t flags, std::uint32_t so
     return flags;
 }
 
+Shader read_shader(const Shader* shader, const char* fn) {
+    Shader copy{};
+    if (!GuestCopyIn_nid_no_patch(&copy, shader, sizeof(copy))) GuestFault_nid_no_patch(fn);
+    return copy;
+}
+
+std::vector<ShaderSemantic> read_semantics(const ShaderSemantic* semantics, std::uint32_t count, const char* fn) {
+    std::vector<ShaderSemantic> copy(count);
+    if (count != 0 && !GuestCopyIn_nid_no_patch(copy.data(), semantics, copy.size() * sizeof(ShaderSemantic))) GuestFault_nid_no_patch(fn);
+    return copy;
+}
+
 }
 
 extern "C" {
 
 int APS5_VABI sceAgcCreateInterpolantMapping_0100(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
     constexpr auto fn = "sceAgcCreateInterpolantMapping_0100";
-    NotImplemented(regs == nullptr, fn, "regs == nullptr");
-    NotImplemented(ps != nullptr && ps->num_input_semantics > 32u, fn, "ps->num_input_semantics > 32");
-    NotImplemented(ps != nullptr && ps->num_input_semantics != 0 && ps->input_semantics == nullptr, fn, "ps->input_semantics == nullptr");
-
-    if (ps == nullptr || ps->num_input_semantics == 0) {
-        set_identity_interpolant_registers(regs, 0);
-        return OK;
+    const Shader pixel = ps != nullptr ? read_shader(ps, fn) : Shader{};
+    const std::uint32_t input_count = pixel.num_input_semantics;
+    if (input_count > 32u) {
+        throw std::runtime_error(std::string(fn) + ": input semantic count exceeds 32");
     }
 
-    NotImplemented(gs == nullptr, fn, "gs == nullptr");
-    NotImplemented(gs->num_output_semantics != 0 && gs->output_semantics == nullptr, fn, "gs->output_semantics == nullptr");
+    std::array<ShaderRegister, 32> values{};
+    if (input_count != 0) {
+        Shader geometry = read_shader(gs, fn);
+        const auto inputs = read_semantics(pixel.input_semantics, input_count, fn);
+        const auto outputs = read_semantics(geometry.output_semantics, geometry.num_output_semantics, fn);
+        geometry.output_semantics = const_cast<ShaderSemantic*>(outputs.data());
 
-    for (std::uint32_t ps_index = 0; ps_index < ps->num_input_semantics; ps_index++) {
-        const auto& ps_semantic = ps->input_semantics[ps_index];
-        const auto* gs_semantic = find_interpolant_output_semantic(gs, ps_semantic.semantic);
-        const auto ps_word = shader_semantic_word(ps_semantic);
+        for (std::uint32_t ps_index = 0; ps_index < input_count; ps_index++) {
+            const auto& ps_semantic = inputs[ps_index];
+            const auto* gs_semantic = find_interpolant_output_semantic(&geometry, ps_semantic.semantic);
+            const auto ps_word = shader_semantic_word(ps_semantic);
 
-        auto value = ((ps_word & 0x00300000u) != 0 ? create_interpolant_f16_value(ps_word, gs_semantic)
-                                                   : create_interpolant_non_f16_value(ps_word, gs_semantic));
-        value = (gs_semantic == nullptr ? create_interpolant_default_value(value, ps_word)
-                                        : create_interpolant_mapping_value(value, ps_word, shader_semantic_word(*gs_semantic)));
+            auto value = ((ps_word & 0x00300000u) != 0 ? create_interpolant_f16_value(ps_word, gs_semantic)
+                                                       : create_interpolant_non_f16_value(ps_word, gs_semantic));
+            value = (gs_semantic == nullptr ? create_interpolant_default_value(value, ps_word)
+                                            : create_interpolant_mapping_value(value, ps_word, shader_semantic_word(*gs_semantic)));
 
-        set_interpolant_register(regs, ps_index, value);
+            set_interpolant_register(values.data(), ps_index, value);
+        }
     }
 
-    if (ps->num_input_semantics < 32u) {
-        set_identity_interpolant_registers(regs, ps->num_input_semantics);
+    if (input_count < 32u) {
+        set_identity_interpolant_registers(values.data(), input_count);
     }
+    if (!GuestCopyOut_nid_no_patch(regs, values.data(), values.size() * sizeof(ShaderRegister))) GuestFault_nid_no_patch(fn);
     return OK;
 }
 
 int APS5_VABI sceAgcCreateInterpolantMapping_10000(ShaderRegister* regs, const Shader* gs, const Shader* ps) {
     constexpr auto fn = "sceAgcCreateInterpolantMapping_10000";
-    NotImplemented(regs == nullptr, fn, "regs == nullptr");
-    NotImplemented(ps != nullptr && ps->num_input_semantics > 32u, fn, "ps->num_input_semantics > 32");
-    NotImplemented(ps != nullptr && ps->num_input_semantics != 0 && ps->input_semantics == nullptr, fn, "ps->input_semantics == nullptr");
-
-    if (ps == nullptr || ps->num_input_semantics == 0) {
-        set_identity_interpolant_registers(regs, 0);
-        return OK;
+    const Shader pixel = ps != nullptr ? read_shader(ps, fn) : Shader{};
+    const std::uint32_t input_count = pixel.num_input_semantics;
+    if (input_count > 32u) {
+        throw std::runtime_error(std::string(fn) + ": input semantic count exceeds 32");
     }
 
-    NotImplemented(gs == nullptr, fn, "gs == nullptr");
-    NotImplemented(gs->num_output_semantics != 0 && gs->output_semantics == nullptr, fn, "gs->output_semantics == nullptr");
+    std::array<ShaderRegister, 32> values{};
+    if (input_count != 0) {
+        const Shader geometry = read_shader(gs, fn);
+        const auto inputs = read_semantics(pixel.input_semantics, input_count, fn);
+        const auto outputs = read_semantics(geometry.output_semantics, geometry.num_output_semantics, fn);
 
-    for (std::uint32_t i = 0; i < ps->num_input_semantics; i++) {
-        const auto source = shader_semantic_word(ps->input_semantics[i]);
-        auto mask_index = static_cast<std::uint32_t>(gs->num_output_semantics);
+        for (std::uint32_t i = 0; i < input_count; i++) {
+            const auto source = shader_semantic_word(inputs[i]);
+            auto mask_index = static_cast<std::uint32_t>(outputs.size());
 
-        for (std::uint32_t j = 0; j < gs->num_output_semantics; j++) {
-            if (gs->output_semantics[j].semantic == static_cast<std::uint8_t>(source)) {
-                mask_index = j;
-                break;
-            }
-        }
-
-        const bool has_mask = mask_index < gs->num_output_semantics;
-        const auto mask = has_mask ? shader_semantic_word(gs->output_semantics[mask_index]) : 0u;
-        const auto mode = (source >> 20u) & 0x3u;
-        auto flags = 0u;
-
-        if (mode == 0) {
-            flags = (((source >> 24u) & 0x1u) | (has_mask ? 0u : 1u)) << 5u;
-            flags = apply_interpolant_two_bit_field(flags, source >> 28u, 8u);
-        } else {
-            flags = ((source << 4u) & 0x03000000u) + 0x80000u;
-
-            if (mode == 2) {
-                flags &= 0xffefffdfu;
-                flags |= has_mask ? ((~(mask & source) >> 16u) & 0x20u) : 0x20u;
-                flags = apply_interpolant_two_bit_field(flags, source >> 30u, 8u);
-                flags = apply_interpolant_two_bit_field(flags, source >> 30u, 21u);
-            } else {
-                if (has_mask) {
-                    const auto masked = mask & source;
-                    flags = (flags & 0xffffffdfu) | ((masked >> 15u) & 0x20u);
-                    flags ^= 0x20u;
-                    flags = (flags & 0xffefffffu) | ((~masked >> 1u) & 0x100000u);
-                    flags = apply_interpolant_two_bit_field(flags, source >> 28u, 8u);
-                } else {
-                    flags |= 0x100020u;
-                    flags = apply_interpolant_two_bit_field(flags, source >> 28u, 8u);
+            for (std::uint32_t j = 0; j < outputs.size(); j++) {
+                if (outputs[j].semantic == static_cast<std::uint8_t>(source)) {
+                    mask_index = j;
+                    break;
                 }
-                flags = apply_interpolant_two_bit_field(flags, source >> 30u, 21u);
             }
+
+            const bool has_mask = mask_index < outputs.size();
+            const auto mask = has_mask ? shader_semantic_word(outputs[mask_index]) : 0u;
+            const auto mode = (source >> 20u) & 0x3u;
+            auto flags = 0u;
+
+            if (mode == 0) {
+                flags = (((source >> 24u) & 0x1u) | (has_mask ? 0u : 1u)) << 5u;
+                flags = apply_interpolant_two_bit_field(flags, source >> 28u, 8u);
+            } else {
+                flags = ((source << 4u) & 0x03000000u) + 0x80000u;
+
+                if (mode == 2) {
+                    flags &= 0xffefffdfu;
+                    flags |= has_mask ? ((~(mask & source) >> 16u) & 0x20u) : 0x20u;
+                    flags = apply_interpolant_two_bit_field(flags, source >> 30u, 8u);
+                    flags = apply_interpolant_two_bit_field(flags, source >> 30u, 21u);
+                } else {
+                    if (has_mask) {
+                        const auto masked = mask & source;
+                        flags = (flags & 0xffffffdfu) | ((masked >> 15u) & 0x20u);
+                        flags ^= 0x20u;
+                        flags = (flags & 0xffefffffu) | ((~masked >> 1u) & 0x100000u);
+                        flags = apply_interpolant_two_bit_field(flags, source >> 28u, 8u);
+                    } else {
+                        flags |= 0x100020u;
+                        flags = apply_interpolant_two_bit_field(flags, source >> 28u, 8u);
+                    }
+                    flags = apply_interpolant_two_bit_field(flags, source >> 30u, 21u);
+                }
+            }
+
+            flags = has_mask ? apply_interpolant_final_mask(flags, source, mask) : (flags & 0xfffffbe0u);
+            set_interpolant_register(values.data(), i, flags);
         }
-
-        flags = has_mask ? apply_interpolant_final_mask(flags, source, mask) : (flags & 0xfffffbe0u);
-        set_interpolant_register(regs, i, flags);
     }
 
-    if (ps->num_input_semantics < 32u) {
-        set_identity_interpolant_registers(regs, ps->num_input_semantics);
+    if (input_count < 32u) {
+        set_identity_interpolant_registers(values.data(), input_count);
     }
-
+    if (!GuestCopyOut_nid_no_patch(regs, values.data(), values.size() * sizeof(ShaderRegister))) GuestFault_nid_no_patch(fn);
     return OK;
 }
 

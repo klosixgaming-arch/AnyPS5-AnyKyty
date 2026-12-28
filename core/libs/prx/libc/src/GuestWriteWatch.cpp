@@ -2105,7 +2105,7 @@ public:
         restore(released);
     }
 
-    bool HandleFault(std::uintptr_t address, const ucontext_t* interrupted = nullptr) {
+    bool HandleFault(std::uintptr_t address, const ucontext_t* interrupted = nullptr, int signal = 0, const siginfo_t* info = nullptr) {
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const KeepErrno keep;
         const auto page = pageStart(address);
@@ -2123,15 +2123,17 @@ public:
                 return ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0;
             }
         }
-        if (interrupted == nullptr) return awaitResolver(requestResolver(page), page);
+        if (interrupted == nullptr) return awaitResolver(requestResolver(page));
         const auto stack = static_cast<std::uintptr_t>(interrupted->uc_mcontext.gregs[REG_RSP]);
         stack_t alternate{};
         ::sigaltstack(nullptr, &alternate);
         const auto alternateBegin = reinterpret_cast<std::uintptr_t>(alternate.ss_sp);
-        if ((alternate.ss_flags & SS_ONSTACK) != 0 && (stack <= alternateBegin || stack > alternateBegin + alternate.ss_size)) awaitOnStack(stack - RedZoneBytes, page, *interrupted, keep.saved);
+        if ((alternate.ss_flags & SS_ONSTACK) != 0 && (stack <= alternateBegin || stack > alternateBegin + alternate.ss_size)) {
+            awaitOnStack(stack - RedZoneBytes, page, *interrupted, keep.saved, signal, info);
+        }
         sigset_t handling;
         ::pthread_sigmask(SIG_SETMASK, &interrupted->uc_sigmask, &handling);
-        const bool resolved = awaitResolver(requestResolver(page), page);
+        const bool resolved = awaitResolver(requestResolver(page));
         ::pthread_sigmask(SIG_SETMASK, &handling, nullptr);
         return resolved;
     }
@@ -2249,7 +2251,7 @@ private:
         return {nullptr, 0};
     }
 
-    bool awaitResolver(const Request& request, std::uintptr_t page) {
+    static bool awaitResolver(const Request& request) {
         auto& resolutions = request.slot->resolutions;
         std::uint32_t observed = resolutions.load(std::memory_order_acquire);
         while (observed == request.resolutions) {
@@ -2257,8 +2259,7 @@ private:
             observed = resolutions.load(std::memory_order_acquire);
         }
         if ((observed & ~1u) == ((request.resolutions & ~1u) + 2u)) return (observed & 1u) != 0;
-        const std::lock_guard lock(_lock);
-        return !closed(page) && protectionIs(page, page + PageBytes, PROT_READ | PROT_WRITE);
+        return true;
     }
 
     static void finishRequest(Slot& slot, bool ok) {
@@ -2271,8 +2272,10 @@ private:
 
     struct alignas(16) MovedFrame {
         ucontext_t context;
+        siginfo_t info;
         std::uintptr_t page;
         int savedErrno;
+        int signal;
     };
 
     static std::size_t floatStateBytes(const _libc_fpstate* state) {
@@ -2281,23 +2284,30 @@ private:
         return extension.magic1 == FP_XSTATE_MAGIC1 ? extension.extended_size : sizeof(*state);
     }
 
-    [[noreturn]] static void awaitOnStack(std::uintptr_t stack, std::uintptr_t page, const ucontext_t& interrupted, int savedErrno) {
+    [[noreturn]] static void awaitOnStack(std::uintptr_t stack, std::uintptr_t page, const ucontext_t& interrupted, int savedErrno, int signal, const siginfo_t* info) {
         const auto floatBytes = floatStateBytes(interrupted.uc_mcontext.fpregs);
         auto* floats = reinterpret_cast<_libc_fpstate*>((stack - floatBytes) & ~(FloatStateAlignment - 1));
         std::memcpy(floats, interrupted.uc_mcontext.fpregs, floatBytes);
         auto* frame = reinterpret_cast<MovedFrame*>(floats) - 1;
         std::memcpy(&frame->context, &interrupted, KernelContextBytes);
+        std::memset(reinterpret_cast<std::uint8_t*>(&frame->context) + KernelContextBytes, 0, sizeof(frame->context) - KernelContextBytes);
         frame->context.uc_mcontext.fpregs = floats;
+        if (info != nullptr) frame->info = *info;
+        else frame->info = {};
         frame->page = page;
         frame->savedErrno = savedErrno;
+        frame->signal = signal;
         __asm__ __volatile__("movq %[frame], %%rsp\n\tcallq *%[run]" : : [frame] "D"(frame), [run] "r"(&ReadTraps::awaitInFrame) : "memory");
         __builtin_unreachable();
     }
 
     [[noreturn]] static void awaitInFrame(MovedFrame* frame) {
         ::pthread_sigmask(SIG_SETMASK, &frame->context.uc_sigmask, nullptr);
-        static_cast<void>(Get().awaitResolver(Get().requestResolver(frame->page), frame->page));
+        const bool resolved = awaitResolver(Get().requestResolver(frame->page));
         errno = frame->savedErrno;
+        if (!resolved && frame->signal != 0) {
+            chainPrevious(frame->signal, &frame->info, &frame->context);
+        }
         __asm__ __volatile__("movq %[context], %%rsp\n\tsyscall" : : [context] "r"(&frame->context), "a"(SYS_rt_sigreturn) : "memory");
         __builtin_unreachable();
     }
@@ -2444,10 +2454,9 @@ private:
         }
     }
 
-    static void fault(int signal, siginfo_t* info, void* context) {
+    static void chainPrevious(int signal, siginfo_t* info, void* context) {
         auto& traps = Get();
         const auto& interrupted = *static_cast<const ucontext_t*>(context);
-        if (info->si_code > 0 && traps.HandleFault(reinterpret_cast<std::uintptr_t>(info->si_addr), &interrupted)) return;
         const auto& previous = signal == SIGBUS ? traps._previousBus : traps._previousSegv;
         sigset_t mask;
         sigemptyset(&mask);
@@ -2465,6 +2474,13 @@ private:
         }
         ::signal(signal, SIG_DFL);
         if (info->si_code <= 0) ::raise(signal);
+    }
+
+    static void fault(int signal, siginfo_t* info, void* context) {
+        auto& traps = Get();
+        const auto& interrupted = *static_cast<const ucontext_t*>(context);
+        if (info->si_code > 0 && traps.HandleFault(reinterpret_cast<std::uintptr_t>(info->si_addr), &interrupted, signal, info)) return;
+        chainPrevious(signal, info, context);
     }
 
     void resolveLoop() {
