@@ -243,17 +243,32 @@ private:
 	bool CloseGuestMemory(std::chrono::steady_clock::time_point deadline);
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
 
-	GraphicContext&           m_graphics;
-	Common::Mutex             m_mutex;
-	RenderExecutor            m_render_executor;
-	CommandScheduler          m_command_scheduler;
-	DescriptorHeap            m_descriptor_heap;
-	SamplerCache              m_sampler_cache;
-	PageManager               m_page_manager;
-	BufferCache               m_buffer_cache;
-	TextureCache              m_texture_cache;
-	ImageHeap                 m_image_heap;
-	PipelineCache             m_pipeline_cache;
+	struct OwnedSubsystems {
+		RenderExecutor   render_executor;
+		CommandScheduler command_scheduler;
+		DescriptorHeap   descriptor_heap;
+		SamplerCache     sampler_cache;
+		PageManager      page_manager;
+		BufferCache      buffer_cache;
+		TextureCache     texture_cache;
+		ImageHeap        image_heap;
+		PipelineCache    pipeline_cache;
+
+		OwnedSubsystems(RenderContext& owner, GraphicContext& graphics, const std::filesystem::path& shader_store);
+	};
+
+	GraphicContext&                  m_graphics;
+	Common::Mutex                    m_mutex;
+	std::unique_ptr<OwnedSubsystems> m_subsystems;
+	RenderExecutor&                  m_render_executor;
+	CommandScheduler&                m_command_scheduler;
+	DescriptorHeap&                  m_descriptor_heap;
+	SamplerCache&                    m_sampler_cache;
+	PageManager&                     m_page_manager;
+	BufferCache&                     m_buffer_cache;
+	TextureCache&                    m_texture_cache;
+	ImageHeap&                       m_image_heap;
+	PipelineCache&                   m_pipeline_cache;
 	std::atomic<uint8_t>      m_first_guest_commands {0};
 	StrictWatch               m_strict_watch {m_page_manager};
 	IndirectWriteTables       m_indirect_write_tables {*this};
