@@ -170,6 +170,14 @@ struct BufferCacheTestAccess {
 	                                     bool allow_wait) {
 		return cache.TryGuestReadFromFeedback(vaddr, size, is_write, allow_wait);
 	}
+
+	static void NoteEverGpuLines(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		cache.NoteEverGpuLines(vaddr, size);
+	}
+
+	static void NoteGpuWriteEpoch(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		cache.m_gpu_write_epochs.NoteWrite(vaddr, size);
+	}
 };
 
 }
@@ -2512,6 +2520,43 @@ extern "C" int RunKytyBufferCachePagesTest() {
 							buffers.InvalidateMemory(page_a, Page, false);
 							if (buffers.TryFastMirrorRead(page_a, 256, false, false) != nullptr) {
 								err = "TryFastMirrorRead accepted CPU-modified range";
+							}
+						}
+						if (err == nullptr) {
+							const uint64_t ever_small_addr = page_a + 512u;
+							const uint64_t ever_gen        = buffers.GpuWriteGeneration();
+							if (!buffers.NeverGpuWritten(ever_small_addr, 256u) ||
+							    !buffers.NoGpuBytesNow(ever_small_addr, 256u)) {
+								err = "clean small range was not initially clean before NoteEverGpuLines";
+							} else {
+								BufferCacheTestAccess::NoteEverGpuLines(buffers, ever_small_addr, 256u);
+								BufferCacheTestAccess::NoteGpuWriteEpoch(buffers, ever_small_addr, 256u);
+								if (buffers.NeverGpuWritten(ever_small_addr, 256u)) {
+									err = "NoteEverGpuLines failed to mark small range as ever GPU-written";
+								} else if (buffers.GpuUnwrittenSince(ever_gen, ever_small_addr, 256u)) {
+									err = "GpuUnwrittenSince failed to detect ever-written small range";
+								} else if (!buffers.NoGpuBytesNow(ever_small_addr, 256u)) {
+									err = "NoteEverGpuLines populated current GPU dirty lines for small range";
+								}
+							}
+						}
+						if (err == nullptr) {
+							const uint64_t ever_large_addr = page + (uint64_t {64} << 20u);
+							const uint64_t ever_large_size = uint64_t {1025} << 12u;
+							const uint64_t ever_large_gen  = buffers.GpuWriteGeneration();
+							if (!buffers.NeverGpuWritten(ever_large_addr, ever_large_size) ||
+							    !buffers.NoGpuBytesNow(ever_large_addr, ever_large_size)) {
+								err = "clean large range was not initially clean before NoteEverGpuLines";
+							} else {
+								BufferCacheTestAccess::NoteEverGpuLines(buffers, ever_large_addr, ever_large_size);
+								BufferCacheTestAccess::NoteGpuWriteEpoch(buffers, ever_large_addr, ever_large_size);
+								if (buffers.NeverGpuWritten(ever_large_addr, ever_large_size)) {
+									err = "NoteEverGpuLines failed to mark large range as ever GPU-written";
+								} else if (buffers.GpuUnwrittenSince(ever_large_gen, ever_large_addr, ever_large_size)) {
+									err = "GpuUnwrittenSince failed to detect ever-written large range";
+								} else if (!buffers.NoGpuBytesNow(ever_large_addr, ever_large_size)) {
+									err = "NoteEverGpuLines populated current GPU dirty lines for large range";
+								}
 							}
 						}
 						BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page_b, Page, page_b, page_b + Page);

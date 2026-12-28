@@ -770,6 +770,7 @@ private:
 	                                                                   uint64_t kept_lines, uint64_t kept_full) noexcept;
 	void                                          RefreshGpuLineSlot(GpuLineSlot& slot, uint64_t page) noexcept;
 	void NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept;
+	void NoteEverGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void ApplyPendingReplayedWrites();
 	void ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void UnmarkGpuModified(uint64_t vaddr, uint64_t size);
