@@ -114,6 +114,7 @@ struct PipelineLibraries::Library {
 	std::chrono::steady_clock::time_point built {};
 	std::chrono::steady_clock::time_point last_used {};
 	BuiltGraphicsPipelineLibrary          result;
+	uint64_t                              binary_hash = 0;
 };
 
 PipelineLibraries::PipelineLibraries(PipelineCache& cache): m_cache(cache), m_graphics(cache.m_graphics) {
@@ -386,11 +387,12 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 	}
 	{
 		std::lock_guard lock(m_mutex);
-		library->result    = built;
-		library->built     = std::chrono::steady_clock::now();
-		library->last_used = library->built;
-		library->state     = built.pipeline ? Library::State::Ready : Library::State::Failed;
-		library->restoring = false;
+		library->result      = built;
+		if (built.binary_hash != 0) library->binary_hash = built.binary_hash;
+		library->built       = std::chrono::steady_clock::now();
+		library->last_used   = library->built;
+		library->state       = built.pipeline ? Library::State::Ready : Library::State::Failed;
+		library->restoring   = false;
 	}
 	settle.settled = true;
 	m_done.notify_all();
@@ -682,17 +684,48 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 	return done;
 }
 
-bool PipelineLibraries::LibrariesOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
+bool PipelineLibraries::LibrariesOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native,
+                                        uint64_t* pre_hash, uint64_t* frag_hash) {
+	if (pre_hash != nullptr) *pre_hash = 0;
+	if (frag_hash != nullptr) *frag_hash = 0;
 	if (!PipelineBinariesUsable(m_graphics) || !Eligible(stages)) return false;
 	const auto layouts = Layouts(stages, native, false);
 	if (!layouts.Valid()) return false;
-	const auto on_disk = [&](PipelineLibraryPart part) {
-		return GraphicsPipelineLibraryOnDisk(m_graphics, layouts.Of(part), key, stages, part);
+	const auto on_disk = [&](PipelineLibraryPart part, uint64_t* out_hash) {
+		ClearLastPipelineBinaryHash();
+		const bool ok = GraphicsPipelineLibraryOnDisk(m_graphics, layouts.Of(part), key, stages, part);
+		if (ok && out_hash != nullptr) *out_hash = LastPipelineBinaryHash();
+		return ok;
 	};
-	return on_disk(PipelineLibraryPart::PreRasterization) && on_disk(PipelineLibraryPart::FragmentShader);
+	return on_disk(PipelineLibraryPart::PreRasterization, pre_hash) &&
+	       on_disk(PipelineLibraryPart::FragmentShader, frag_hash);
 }
 
-bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile) {
+bool PipelineLibraries::ReadyBinaryHashes(const GraphicsPipelineKey& key, const Stages& stages, bool native,
+                                          uint64_t& pre_hash, uint64_t& frag_hash) {
+	pre_hash  = 0;
+	frag_hash = 0;
+	if (!PipelineBinariesUsable(m_graphics) || !Eligible(stages)) return false;
+	const auto layouts = Layouts(stages, native, true);
+	if (!layouts.Valid()) return false;
+	const auto pre_key  = LibraryPartKey(PipelineLibraryPart::PreRasterization, key, stages,
+	                                     layouts.Of(PipelineLibraryPart::PreRasterization));
+	const auto frag_key = LibraryPartKey(PipelineLibraryPart::FragmentShader, key, stages,
+	                                     layouts.Of(PipelineLibraryPart::FragmentShader));
+	std::lock_guard lock(m_mutex);
+	const auto&     pre_map  = m_parts[static_cast<uint32_t>(PipelineLibraryPart::PreRasterization)];
+	const auto&     frag_map = m_parts[static_cast<uint32_t>(PipelineLibraryPart::FragmentShader)];
+	const auto      pre_it   = pre_map.find(pre_key);
+	const auto      frag_it  = frag_map.find(frag_key);
+	if (pre_it == pre_map.end() || frag_it == frag_map.end()) return false;
+	pre_hash  = pre_it->second->binary_hash;
+	frag_hash = frag_it->second->binary_hash;
+	return pre_hash != 0 && frag_hash != 0;
+}
+
+bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile,
+                                     uint64_t* binary_hash) {
+	if (binary_hash != nullptr) *binary_hash = 0;
 	if (!StagePart(key, stages)) {
 		return true;
 	}
@@ -707,20 +740,34 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 	}
 	auto       part_key = LibraryPartKey(part, key, stages, layout);
 	const auto library  = Request(part, std::string(part_key), key, stages, native, layout, false, Origin::Recorded);
-	return BuildRecorded(library, part_key, compile);
+	const bool ok       = BuildRecorded(library, part_key, compile);
+	if (ok && binary_hash != nullptr) {
+		std::lock_guard lock(m_mutex);
+		*binary_hash = library->binary_hash;
+	}
+	return ok;
 }
 
-bool PipelineLibraries::StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
+bool PipelineLibraries::StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native,
+                                    uint64_t* binary_hash) {
+	if (binary_hash != nullptr) *binary_hash = 0;
 	if (!StagePart(key, stages) || !PipelineBinariesUsable(m_graphics)) {
 		return false;
 	}
 	const bool fragment = stages[0] == nullptr;
 	const auto part   = fragment ? PipelineLibraryPart::FragmentShader : PipelineLibraryPart::PreRasterization;
 	const auto layout = LibraryLayout(part, stages, native);
+	ClearLastPipelineBinaryHash();
 	if (layout == nullptr || !GraphicsPipelineLibraryOnDisk(m_graphics, layout, key, stages, part)) return false;
+	if (binary_hash != nullptr) *binary_hash = LastPipelineBinaryHash();
 	m_stage_requested[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
 	m_stage_on_disk[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
 	return true;
+}
+
+void PipelineLibraries::NoteStageOnDiskSkip(bool fragment) {
+	m_stage_requested[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+	m_stage_on_disk[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
 }
 
 size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unused, bool include_linked) {

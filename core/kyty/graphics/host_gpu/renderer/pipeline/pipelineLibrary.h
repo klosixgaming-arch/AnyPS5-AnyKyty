@@ -50,7 +50,8 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
 struct BuiltGraphicsPipelineLibrary {
 	vk::Pipeline                    pipeline = nullptr;
 	std::array<vk::ShaderModule, 3> owned_modules {};
-	bool                            restored = false;
+	bool                            restored    = false;
+	uint64_t                        binary_hash = 0;
 };
 
 BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
@@ -147,12 +148,18 @@ public:
 	bool Link(PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key, const Stages& stages,
 	          LinkMode mode = LinkMode::Build);
 	[[nodiscard]] bool Linkable(const GraphicsPipelineKey& key, const Stages& stages);
-	[[nodiscard]] bool LibrariesOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native);
+	[[nodiscard]] bool LibrariesOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native,
+	                                   uint64_t* pre_hash = nullptr, uint64_t* frag_hash = nullptr);
+	[[nodiscard]] bool ReadyBinaryHashes(const GraphicsPipelineKey& key, const Stages& stages, bool native,
+	                                     uint64_t& pre_hash, uint64_t& frag_hash);
 	void Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
-	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile);
-	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native);
+	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile,
+	                                uint64_t* binary_hash = nullptr);
+	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native,
+	                               uint64_t* binary_hash = nullptr);
+	void NoteStageOnDiskSkip(bool fragment);
 	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused, bool include_linked = false);
 	[[nodiscard]] bool HasPendingOptimized(const GraphicsPipelineKey& key);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,

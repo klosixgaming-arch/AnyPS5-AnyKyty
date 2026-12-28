@@ -477,13 +477,22 @@ void VideoOutDriver::WarmStartupPipelines() {
     std::uint32_t done = 0;
     std::uint32_t total = 0;
     bool memoryPaused = false;
+    std::string lastStatus;
     while (!AgcDriverWaitForStartupManifest_nid_postfix(&done, &total, &memoryPaused)) {
         char status[112];
-        std::snprintf(status, sizeof(status), "Preparing pipelines %u / %u%s", done, total,
-                      memoryPaused ? " (waiting for memory)" : "");
-        std::lock_guard lock(mutex);
-        startupTitle = status;
-        startupTitleChanged.store(true, std::memory_order_release);
+        if (done == 0 && total <= 1) {
+            std::snprintf(status, sizeof(status), "Preparing pipelines (scanning shaders...)%s",
+                          memoryPaused ? " (waiting for memory)" : "");
+        } else {
+            std::snprintf(status, sizeof(status), "Preparing pipelines %u / %u%s", done, total,
+                          memoryPaused ? " (waiting for memory)" : "");
+        }
+        if (lastStatus != status) {
+            lastStatus = status;
+            std::lock_guard lock(mutex);
+            startupTitle = status;
+            startupTitleChanged.store(true, std::memory_order_release);
+        }
     }
     std::lock_guard lock(mutex);
     if (!startupTitle.empty()) {

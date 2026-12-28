@@ -1726,6 +1726,8 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 [[nodiscard]] bool ComputePipelineOnDisk(GraphicContext& graphics, const ShaderModule& module);
 [[nodiscard]] bool PipelineBinariesUsable(const GraphicContext& graphics);
 [[nodiscard]] uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics);
+void                   ClearLastPipelineBinaryHash() noexcept;
+[[nodiscard]] uint64_t LastPipelineBinaryHash() noexcept;
 [[nodiscard]] std::optional<std::vector<std::string>> ComputeBinaryRecordNames(const std::filesystem::path& index);
 #endif
 bool ConsumeDriverCacheWritten() noexcept;

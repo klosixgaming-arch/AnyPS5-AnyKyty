@@ -2165,9 +2165,8 @@ static void NormalizeManifestRecipe(const ManifestModule& record, const ShaderRe
 	ShaderRecompiler::IR::PadComputeSelections(plan, specialization);
 }
 
-static bool AdaptComputeSpecialization(const ShaderRecompiler::IR::Program& program,
-                                       const ShaderRecompiler::IR::ResourcePlan& plan,
-                                       ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+bool AdaptComputeSpecialization(const ShaderRecompiler::IR::ResourcePlan& plan,
+                                ShaderRecompiler::IR::ResourceSpecialization& specialization) {
 	if (plan.stage != ShaderType::Compute) {
 		return false;
 	}
@@ -2277,7 +2276,7 @@ static bool AdaptComputeSpecialization(const ShaderRecompiler::IR::Program& prog
 		if (specialization_types_sound(candidate)) {
 			ShaderRecompiler::IR::NormalizeComputeRecipe(plan, candidate);
 			ShaderRecompiler::IR::PadComputeSelections(plan, candidate);
-			if (ShaderRecompiler::IR::ResourceSpecializationFits(program, candidate)) {
+			if (ShaderRecompiler::IR::ResourceSpecializationFits(plan.info, candidate)) {
 				specialization = std::move(candidate);
 				return true;
 			}
@@ -2325,7 +2324,7 @@ static bool AdaptComputeSpecialization(const ShaderRecompiler::IR::Program& prog
 	}
 	ShaderRecompiler::IR::NormalizeComputeRecipe(plan, candidate);
 	ShaderRecompiler::IR::PadComputeSelections(plan, candidate);
-	if (!ShaderRecompiler::IR::ResourceSpecializationFits(program, candidate)) {
+	if (!ShaderRecompiler::IR::ResourceSpecializationFits(plan.info, candidate)) {
 		return false;
 	}
 	specialization = std::move(candidate);
@@ -2346,7 +2345,7 @@ bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRec
 			NormalizeManifestRecipe(record, plan, specialization);
 			return true;
 		}
-		if (record.stage == ShaderType::Compute && AdaptComputeSpecialization(program, plan, specialization)) {
+		if (record.stage == ShaderType::Compute && AdaptComputeSpecialization(plan, specialization)) {
 			if (adapted != nullptr) *adapted = true;
 			return true;
 		}

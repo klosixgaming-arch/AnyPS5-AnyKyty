@@ -27,6 +27,8 @@ foreach(relative IN ITEMS
         graphics/host_gpu/renderer/pipeline/pipelineCache.h
         graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
         graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
+        graphics/host_gpu/renderer/pipeline/warmManifest.cpp
+        graphics/host_gpu/renderer/pipeline/warmManifest.h
         graphics/shader/recompiler/ir/passes/SrtWalker.cpp)
     if("${actual_root}/${relative}" IN_LIST selected)
         message(FATAL_ERROR "Operational or separately hashed source entered the production stamp: ${relative}")
@@ -82,8 +84,20 @@ function(guard expected)
     endif()
 endfunction()
 
+file(WRITE "${shader}" "translation=1\n")
 stamp(initial)
 guard(pass)
+file(WRITE "${shader}" "// comment only\n// second comment\n   \n  translation=1   \n\n// trailing comment\n")
+stamp(comment_ws_edit)
+if(NOT comment_ws_edit STREQUAL initial)
+    message(FATAL_ERROR "A comment-only or whitespace-only edit changed the shader store stamp")
+endif()
+file(WRITE "${shader}" "// comment \\\ntranslation=1\n")
+stamp(comment_cont_edit)
+if(comment_cont_edit STREQUAL initial)
+    message(FATAL_ERROR "A line-continued // comment collapsed into uncommented code in the shader store stamp")
+endif()
+file(WRITE "${shader}" "translation=1\n")
 file(WRITE "${operational}" "void queue_only_again() {}\n")
 stamp(operational_edit)
 if(NOT operational_edit STREQUAL initial)

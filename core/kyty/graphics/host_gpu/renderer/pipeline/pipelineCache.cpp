@@ -7805,6 +7805,7 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 	}
 	const auto link_mode = link_cached ? PipelineLibraries::LinkMode::CacheOnly : PipelineLibraries::LinkMode::Ready;
 	if (linked && m_libraries->Link(pipeline, key, stages, link_mode)) {
+		ClearLastPipelineBinaryHash();
 		if (link_cached) {
 			pipeline.cache_restorable = true;
 		} else {

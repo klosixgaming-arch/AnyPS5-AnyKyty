@@ -104,6 +104,7 @@ struct ShaderThreadState {
 	bool           pipeline_binary_saved = false;
 #if defined(ANYPS5_KYTY)
 	LastBinaryLookup                     last_binary_lookup;
+	uint64_t                             last_pipeline_binary_hash = 0;
 	std::optional<DriverClock::duration> driver_call_duration;
 #endif
 };
@@ -1373,6 +1374,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
                                                   const char*& mode, const char* kind, bool allow_empty = false,
                                                   uint64_t shader_hash = 0) {
 	const auto device = graphics.device;
+	ShaderTls().last_pipeline_binary_hash = 0;
 	info.flags &= ~vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 	vk::PipelineBinaryKeyKHR  exact {};
 	vk::PipelineCreateInfoKHR keyed {.pNext = &info};
@@ -1388,6 +1390,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	if (cache_mode == ComputePipelineCacheMode::Probe) {
 		mode = "probe";
 		if (PipelineBinaryOnDisk(path, header, allow_empty)) {
+			ShaderTls().last_pipeline_binary_hash = header.pipeline.Hash();
 			return std::optional(vk::Result::eSuccess);
 		}
 		if (graphics.driver_id == vk::DriverId::eNvidiaProprietary) {
@@ -1441,6 +1444,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 			last.pending_known_miss = false;
 			mode                    = "binary";
 			ShaderTls().pipeline_binary_saved = *restored == vk::Result::eSuccess;
+			if (*restored == vk::Result::eSuccess) ShaderTls().last_pipeline_binary_hash = header.pipeline.Hash();
 			return restored;
 		}
 		if (std::string_view(lookup.reason) == "absent" &&
@@ -1511,6 +1515,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty);
 	if (capture_lease) capture_lease->Finish(saved);
 	ShaderTls().pipeline_binary_saved = saved;
+	if (saved) ShaderTls().last_pipeline_binary_hash = header.pipeline.Hash();
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
 	static_cast<void>(device.releaseCapturedPipelineDataKHR(&release, nullptr));
@@ -1575,6 +1580,14 @@ bool PipelineBinariesUsable(const GraphicContext& graphics) {
 uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics) {
 	if (!graphics.compute_pipeline_binaries || VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineKeyKHR == nullptr) return 0;
 	return ComputeBinaryDeviceKey(graphics).Hash();
+}
+
+void ClearLastPipelineBinaryHash() noexcept {
+	ShaderTls().last_pipeline_binary_hash = 0;
+}
+
+uint64_t LastPipelineBinaryHash() noexcept {
+	return ShaderTls().last_pipeline_binary_hash;
 }
 
 std::optional<std::vector<std::string>> ComputeBinaryRecordNames(const std::filesystem::path& index) {
@@ -2501,12 +2514,16 @@ BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
 	const uint32_t acquired = part == PipelineLibraryPart::PreRasterization ? 0x7u
 	                          : part == PipelineLibraryPart::FragmentShader ? 0x8u
 	                                                                        : 0u;
+	ClearLastPipelineBinaryHash();
 	GraphicsPipelineState state(graphics, key, stages, part == PipelineLibraryPart::PreRasterization, acquired);
 	const auto pipeline = state.CreateLibrary(layout, part, cache, flags);
 	if (!pipeline) {
 		return {};
 	}
-	return {.pipeline = pipeline, .owned_modules = state.ReleaseGeneratedModules(), .restored = state.Restored()};
+	return {.pipeline      = pipeline,
+	        .owned_modules = state.ReleaseGeneratedModules(),
+	        .restored      = state.Restored(),
+	        .binary_hash   = LastPipelineBinaryHash()};
 }
 
 bool GraphicsPipelineLibraryOnDisk(GraphicContext& graphics, vk::PipelineLayout layout, const GraphicsPipelineKey& key,

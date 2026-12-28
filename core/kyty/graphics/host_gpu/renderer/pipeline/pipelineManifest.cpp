@@ -24,6 +24,11 @@
 #include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
+#if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/pipeline/warmManifest.h"
+#include "graphics/host_gpu/renderer/renderDraw.h"
+#endif
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -334,6 +339,9 @@ struct PipelineCache::ManifestState {
 	std::condition_variable_any                             save_available;
 	bool                                                    save_urgent   = false;
 	bool                                                    save_deferred = false;
+#if defined(ANYPS5_KYTY)
+	WarmManifest                                            warm_manifest;
+#endif
 
 	struct Code {
 		std::shared_ptr<const std::vector<uint32_t>> words;
@@ -498,6 +506,8 @@ struct PipelineCache::ManifestState {
 	std::unordered_set<ProgramKey, ProgramKeyHash> translating_programs;
 	std::unordered_map<ProgramKey, std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan>, ProgramKeyHash>
 	                              translated_plans;
+	std::unordered_map<ProgramKey, std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan>, ProgramKeyHash>
+	                              failed_plans;
 	std::vector<TranslatingShape> translating_shapes;
 
 	void Defer(DeferredCompile job) {
@@ -1760,6 +1770,46 @@ void PipelineCache::OpenManifest() {
 	m_manifest_warm = true;
 	state.start     = std::chrono::steady_clock::now();
 	state.last_log  = state.start;
+#if defined(ANYPS5_KYTY)
+	if (PipelineBinariesUsable(m_graphics)) {
+		const auto warm_mode = ConfiguredWarmManifestMode();
+		if (warm_mode != WarmManifestMode::Off) {
+			const auto warm_start  = std::chrono::steady_clock::now();
+			const auto store_hdr = StoreHeader(m_graphics, ShaderStoreBuildStamp());
+			if (!store_hdr.empty()) {
+				const auto dev_key = ComputeBinaryDeviceKeyHash(m_graphics);
+				const auto vk_layers = std::getenv("VK_INSTANCE_LAYERS");
+				const bool validation_active =
+				    Config::VulkanValidationEnabled() || Config::GpuAssistedValidationEnabled() ||
+				    (vk_layers != nullptr && std::string_view(vk_layers).find("VK_LAYER_KHRONOS_validation") != std::string_view::npos);
+				const WarmManifestIdentityInputs id_inputs {
+				    .store_header          = store_hdr,
+				    .device_key_hash       = dev_key,
+				    .split_descriptor_sets = SplitDescriptorSets(m_graphics),
+				    .gpl_enabled           = m_libraries != nullptr,
+				    .mesh_shader_enabled   = m_graphics.mesh_shader_enabled,
+				    .native_ray_tracing    = RayTracing::NativeTraversals(),
+				    .rt_emulation          = Config::RayTracingEmulation(),
+				    .breadcrumbs_per_op    = GpuBreadcrumbs::PerOperation(),
+				    .vulkan_validation     = validation_active,
+				    .rt_oracle             = Config::RayTracingOracle(),
+				    .table_xpr             = TableXprMode(),
+				};
+				const uint64_t identity = ComputeWarmManifestIdentity(id_inputs);
+				const bool     loaded   = state.warm_manifest.Open(folders.back(), stem, identity, dev_key,
+				                                                   m_graphics.compute_pipeline_binary_directory, warm_mode);
+				const auto     ws       = state.warm_manifest.Stats();
+				if (loaded) {
+					ManifestLog("Pipeline warm manifest: loaded {} entries ({} binaries on disk, {} trial checks, "
+					            "mode={}) in {:.1f} ms",
+					            ws.loaded_entries, ws.present_bins, ws.trial_selected,
+					            warm_mode == WarmManifestMode::Verify ? "verify" : "on",
+					            Seconds(std::chrono::steady_clock::now() - warm_start) * 1000.0);
+				}
+			}
+		}
+	}
+#endif
 	if (record) {
 		auto listed = all;
 		AddManifestRecords(listed);
@@ -2217,7 +2267,11 @@ void PipelineCache::CloseManifest() {
 		ManifestProgress(true);
 	}
 	state.saver = {};
+	state.failed_plans.clear();
 	SaveManifestRecording();
+#if defined(ANYPS5_KYTY)
+	static_cast<void>(state.warm_manifest.Save());
+#endif
 }
 
 size_t PipelineCache::ManifestWorkerCount() const {
@@ -2243,6 +2297,9 @@ void PipelineCache::FlushManifestRecording() {
 	state.watcher = {};
 	state.saver   = {};
 	SaveManifestRecording();
+#if defined(ANYPS5_KYTY)
+	static_cast<void>(state.warm_manifest.Save());
+#endif
 }
 
 void PipelineCache::OnShaderMapped(void* userdata, uint64_t hash, std::span<const uint32_t> code) {
@@ -5411,6 +5468,22 @@ void PipelineCache::FinishStartupIfIdle() {
 	m_store.CheckpointIndex();
 	state.save_urgent = true;
 	state.save_available.notify_all();
+#if defined(ANYPS5_KYTY)
+	if (state.warm_manifest.Active()) {
+		const bool saved = state.warm_manifest.Save();
+		const auto ws    = state.warm_manifest.Stats();
+		if (state.warm_manifest.Mode() == WarmManifestMode::Verify) {
+			ManifestLog("Pipeline warm manifest: verified {} entries (mode=verify, {} failed, {} recorded{})",
+			            ws.trial_passed, ws.trial_failed, ws.recorded, saved ? ", saved" : "");
+		} else {
+			ManifestLog(
+			    "Pipeline warm manifest: skipped {} on-disk jobs (trial verified {}/{}, {} failed, {} recorded{})",
+			    ws.skipped, ws.trial_passed, ws.trial_selected, ws.trial_failed, ws.recorded,
+			    saved ? ", saved" : "");
+		}
+	}
+#endif
+	state.failed_plans.clear();
 }
 
 bool PipelineCache::WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done,
@@ -5819,23 +5892,55 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	} claim_guard {release_claims};
 	while (shareable) {
 		std::optional<ShaderRecompiler::IR::ResourceSpecialization> shape;
+		bool                                                        mismatched = false;
 		LockPrograms();
 		if (const auto entry = m_program_cache.find(key);
-		    entry != m_program_cache.end() &&
-		    ShaderRecompiler::IR::ResourceSpecializationFits(entry->second.resource_plan->info, specialization)) {
-			ShaderRecompiler::IR::ResourceSpecialization addressed;
-			shape = specialization;
-			normalize(*entry->second.resource_plan, *shape, addressed);
-			compiled = FindCompiledModule(key, addressed, record.push_data_cursor, false, record.function_code);
-			if (compiled == nullptr)
-				compiled = FindCompiledModule(key, *shape, record.push_data_cursor, false, record.function_code);
+		    entry != m_program_cache.end() && entry->second.resource_plan != nullptr) {
+			if (ShaderRecompiler::IR::ResourceSpecializationFits(entry->second.resource_plan->info, specialization)) {
+				ShaderRecompiler::IR::ResourceSpecialization addressed;
+				shape = specialization;
+				normalize(*entry->second.resource_plan, *shape, addressed);
+				compiled = FindCompiledModule(key, addressed, record.push_data_cursor, false, record.function_code);
+				if (compiled == nullptr)
+					compiled = FindCompiledModule(key, *shape, record.push_data_cursor, false, record.function_code);
+			} else if (record.function_code.empty() && entry->second.call_source == nullptr) {
+				auto adapted = specialization;
+				if (AdaptComputeSpecialization(*entry->second.resource_plan, adapted)) {
+					ShaderRecompiler::IR::ResourceSpecialization addressed;
+					shape = std::move(adapted);
+					normalize(*entry->second.resource_plan, *shape, addressed);
+					compiled = FindCompiledModule(key, addressed, record.push_data_cursor, false, record.function_code);
+					if (compiled == nullptr)
+						compiled = FindCompiledModule(key, *shape, record.push_data_cursor, false, record.function_code);
+				} else {
+					mismatched = true;
+				}
+			}
 		}
 		UnlockPrograms();
+		if (mismatched) {
+			refusal = "specialization_does_not_fit";
+			finish(nullptr, false);
+			return;
+		}
 		if (compiled != nullptr) {
 			finish(compiled, false);
 			return;
 		}
 		std::unique_lock lock(state.mutex);
+		if (!shape && record.function_code.empty()) {
+			if (const auto failed_it = state.failed_plans.find(key);
+			    failed_it != state.failed_plans.end() &&
+			    !ShaderRecompiler::IR::ResourceSpecializationFits(failed_it->second->info, specialization)) {
+				auto probe = specialization;
+				if (!AdaptComputeSpecialization(*failed_it->second, probe)) {
+					lock.unlock();
+					refusal = "specialization_does_not_fit";
+					finish(nullptr, false);
+					return;
+				}
+			}
+		}
 		if (!shape) {
 			if (const auto found = state.translated_plans.find(key);
 			    found != state.translated_plans.end() &&
@@ -5887,6 +5992,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		if (!ResolveManifestSpecialization(record, translated.program, *plan, specialization, refusal,
 		                                   &adapted_recipe)) {
 			generic_refusal = record.generic_graphics;
+			if (shareable && !source->linked && record.function_code.empty() &&
+			    refusal == "specialization_does_not_fit") {
+				std::scoped_lock lock(state.mutex);
+				state.failed_plans.try_emplace(key, plan);
+			}
 			return;
 		}
 		if (adapted_recipe) {
@@ -6119,21 +6229,44 @@ void PipelineCache::QueueStoredStageLibraries() {
 }
 
 void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed) {
-	auto&       state    = *m_manifest;
-	const auto* stage    = job.stages[0] != nullptr ? job.stages[0] : job.stages[3];
-	const auto  hash     = stage != nullptr ? stage->info.shader_hash : 0u;
-	bool        deferred = false;
+	auto&          state     = *m_manifest;
+	const auto*    stage     = job.stages[0] != nullptr ? job.stages[0] : job.stages[3];
+	const auto     hash      = stage != nullptr ? stage->info.shader_hash : 0u;
+	const uint64_t stage_key = StageLibraryWarmKey(static_cast<uint64_t>(GraphicsPipelineKeyHash {}(job.key)), job.native);
+	bool           deferred  = false;
 	(void)RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
 		const std::array<const ShaderModule*, 1> used {stage};
 		const bool startup = stage != nullptr ? StartupStages(used) : m_use_order == nullptr;
-		if (!resumed && !m_graphics.precache_rebuild_vulkan && !startup &&
-		    m_libraries->StageOnDisk(job.key, job.stages, job.native)) return;
+		if (!resumed && !m_graphics.precache_rebuild_vulkan && !startup) {
+			const auto warm = state.warm_manifest.Check(WarmEntryKind::StageLibrary, stage_key);
+			if (warm.decision == WarmDecision::Skip) {
+				m_libraries->NoteStageOnDiskSkip(job.stages[0] == nullptr);
+				return;
+			}
+			uint64_t   bin_hash = 0;
+			const bool on_disk  = m_libraries->StageOnDisk(job.key, job.stages, job.native, &bin_hash);
+			if (warm.decision == WarmDecision::Verify &&
+			    !state.warm_manifest.RecordVerification(WarmEntryKind::StageLibrary, stage_key, bin_hash, 0, on_disk)) {
+				ManifestLog("Pipeline warm manifest: trial mismatch for stage library {:016x}; disabling warm skip",
+				            stage_key);
+			}
+			if (on_disk) {
+				if (bin_hash != 0) state.warm_manifest.Note(WarmEntryKind::StageLibrary, stage_key, bin_hash);
+				return;
+			}
+		}
+		uint64_t bin_hash = 0;
 		if (!resumed && !m_graphics.precache_rebuild_vulkan &&
-		    m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
+		    m_libraries->PrepareStage(job.key, job.stages, job.native, false, &bin_hash)) {
+			if (bin_hash != 0) state.warm_manifest.Note(WarmEntryKind::StageLibrary, stage_key, bin_hash);
+			return;
+		}
 		if (const auto ticket = state.Admit(stop, stage != nullptr ? stage->spirv_words : 0u, true,
 		                                    ManifestState::Source::Manifest, {},
 		                                    Deferrable(&deferred))) {
-			(void)m_libraries->PrepareStage(job.key, job.stages, job.native, true);
+			if (m_libraries->PrepareStage(job.key, job.stages, job.native, true, &bin_hash) && bin_hash != 0) {
+				state.warm_manifest.Note(WarmEntryKind::StageLibrary, stage_key, bin_hash);
+			}
 		}
 	});
 	if (deferred) {
@@ -6216,17 +6349,77 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	                              key_hash, what, [&] {
 #if defined(ANYPS5_KYTY)
 		if (!resumed) {
-			if (m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages)) {
+			if (!m_graphics.precache_rebuild_vulkan &&
+			    (m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages))) {
+				const auto warm = state.warm_manifest.CheckGraphics(key_hash);
+				if (warm.decision == WarmDecision::Skip) {
+					on_disk = true;
+					return;
+				}
 				Pipeline probe;
 				CreateGraphicsPipelineLayout(m_graphics, probe, key, stages);
-				on_disk = GraphicsPipelineWholeOnDisk(m_graphics, probe.pipeline_layout, key, stages) ||
-				          (m_libraries != nullptr &&
-				           m_libraries->LibrariesOnDisk(key, stages, probe.native_bindings));
+				uint64_t whole_hash    = 0;
+				uint64_t pre_hash      = 0;
+				uint64_t frag_hash     = 0;
+				bool     whole_on_disk = false;
+				bool     libs_on_disk  = false;
+				if (warm.decision == WarmDecision::Verify && warm.kind == WarmEntryKind::GraphicsLibPair) {
+					libs_on_disk =
+					    m_libraries != nullptr &&
+					    m_libraries->LibrariesOnDisk(key, stages, probe.native_bindings, &pre_hash, &frag_hash);
+					if (!state.warm_manifest.RecordVerification(WarmEntryKind::GraphicsLibPair, key_hash, pre_hash,
+					                                            frag_hash, libs_on_disk)) {
+						ManifestLog("Pipeline warm manifest: trial mismatch for graphics lib pair {:016x}; "
+						            "disabling warm skip",
+						            key_hash);
+					}
+					if (!libs_on_disk) {
+						ClearLastPipelineBinaryHash();
+						whole_on_disk = GraphicsPipelineWholeOnDisk(m_graphics, probe.pipeline_layout, key, stages);
+						if (whole_on_disk) whole_hash = LastPipelineBinaryHash();
+					}
+				} else {
+					ClearLastPipelineBinaryHash();
+					whole_on_disk = GraphicsPipelineWholeOnDisk(m_graphics, probe.pipeline_layout, key, stages);
+					if (whole_on_disk) whole_hash = LastPipelineBinaryHash();
+					if (warm.decision == WarmDecision::Verify &&
+					    !state.warm_manifest.RecordVerification(WarmEntryKind::GraphicsWhole, key_hash, whole_hash, 0,
+					                                            whole_on_disk)) {
+						ManifestLog("Pipeline warm manifest: trial mismatch for graphics whole {:016x}; "
+						            "disabling warm skip",
+						            key_hash);
+					}
+					if (!whole_on_disk && m_libraries != nullptr) {
+						libs_on_disk =
+						    m_libraries->LibrariesOnDisk(key, stages, probe.native_bindings, &pre_hash, &frag_hash);
+					}
+				}
 				DestroyPreparedPipeline(probe);
+				on_disk = whole_on_disk || libs_on_disk;
+				if (whole_on_disk && whole_hash != 0) {
+					state.warm_manifest.Note(WarmEntryKind::GraphicsWhole, key_hash, whole_hash);
+				} else if (libs_on_disk && pre_hash != 0 && frag_hash != 0) {
+					state.warm_manifest.Note(WarmEntryKind::GraphicsLibPair, key_hash, pre_hash, frag_hash);
+				}
 				if (on_disk) return;
 			}
+			ClearLastPipelineBinaryHash();
 			cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, GraphicsProbe::CachedLibraries);
-			if (cache_hit) return;
+			if (cache_hit) {
+				if (state.warm_manifest.Active()) {
+					if (const uint64_t whole_hash = LastPipelineBinaryHash(); whole_hash != 0) {
+						state.warm_manifest.Note(WarmEntryKind::GraphicsWhole, key_hash, whole_hash);
+					} else if (m_libraries != nullptr) {
+						uint64_t pre_hash  = 0;
+						uint64_t frag_hash = 0;
+						if (m_libraries->ReadyBinaryHashes(key, stages, pipeline.native_bindings, pre_hash,
+						                                   frag_hash)) {
+							state.warm_manifest.Note(WarmEntryKind::GraphicsLibPair, key_hash, pre_hash, frag_hash);
+						}
+					}
+				}
+				return;
+			}
 		}
 #endif
 		{
@@ -6237,7 +6430,17 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		                                [&] { return state.graphics_promotion.Wanted(key); },
 		                                Deferrable(&deferred));
 		admitted          = static_cast<bool>(ticket);
-		if (admitted) CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		if (admitted) {
+#if defined(ANYPS5_KYTY)
+			ClearLastPipelineBinaryHash();
+#endif
+			CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+#if defined(ANYPS5_KYTY)
+			if (const uint64_t whole_hash = LastPipelineBinaryHash(); whole_hash != 0) {
+				state.warm_manifest.Note(WarmEntryKind::GraphicsWhole, key_hash, whole_hash);
+			}
+#endif
+		}
 	}) && admitted;
 	if (deferred) {
 		state.Defer({.run    = [this, key, stages, from_assets, stored, manifest_index](const std::stop_token& token) {
@@ -6374,19 +6577,43 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
 		if (!resumed && !m_graphics.precache_rebuild_vulkan) {
 #if defined(ANYPS5_KYTY)
-			if ((m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages)) &&
-			    ComputePipelineOnDisk(m_graphics, module)) {
-				on_disk = true;
-				return;
+			if (m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages)) {
+				const auto warm = state.warm_manifest.Check(WarmEntryKind::Compute, module.id);
+				if (warm.decision == WarmDecision::Skip) {
+					on_disk = true;
+					return;
+				}
+				ClearLastPipelineBinaryHash();
+				on_disk                 = ComputePipelineOnDisk(m_graphics, module);
+				const uint64_t bin_hash = on_disk ? LastPipelineBinaryHash() : 0u;
+				if (warm.decision == WarmDecision::Verify &&
+				    !state.warm_manifest.RecordVerification(WarmEntryKind::Compute, module.id, bin_hash, 0, on_disk)) {
+					ManifestLog("Pipeline warm manifest: trial mismatch for compute {:016x}; disabling warm skip",
+					            module.id);
+				}
+				if (on_disk) {
+					if (bin_hash != 0) state.warm_manifest.Note(WarmEntryKind::Compute, module.id, bin_hash);
+					return;
+				}
 			}
 #endif
 			vk::Result lookup_result = vk::Result::eSuccess;
 			{
 				const ManifestState::ScopedLookup inner_lookup(state);
+#if defined(ANYPS5_KYTY)
+				ClearLastPipelineBinaryHash();
+#endif
 				cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
 				                                checkpoint_prediction ? &lookup_result : nullptr);
 			}
-			if (cache_hit) return;
+			if (cache_hit) {
+#if defined(ANYPS5_KYTY)
+				if (const uint64_t bin_hash = LastPipelineBinaryHash(); bin_hash != 0) {
+					state.warm_manifest.Note(WarmEntryKind::Compute, module.id, bin_hash);
+				}
+#endif
+				return;
+			}
 			if (checkpoint_prediction && lookup_result == vk::Result::ePipelineCompileRequired) {
 				std::scoped_lock lock(state.mutex);
 				if (state.startup && !state.guest_released && !state.admission.Playing()) {
@@ -6406,7 +6633,15 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		if (admitted) {
 			const auto mode = m_graphics.precache_rebuild_vulkan || resumed ? ComputePipelineCacheMode::Full
 			                                                               : ComputePipelineCacheMode::KnownMiss;
+#if defined(ANYPS5_KYTY)
+			ClearLastPipelineBinaryHash();
+#endif
 			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, mode);
+#if defined(ANYPS5_KYTY)
+			if (const uint64_t bin_hash = LastPipelineBinaryHash(); bin_hash != 0) {
+				state.warm_manifest.Note(WarmEntryKind::Compute, module.id, bin_hash);
+			}
+#endif
 		}
 	}) && admitted;
 	if (deferred) {
