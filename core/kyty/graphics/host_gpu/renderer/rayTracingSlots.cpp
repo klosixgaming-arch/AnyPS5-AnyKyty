@@ -1915,10 +1915,11 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
                                const TlasSource& source, const vk::DescriptorBufferInfo& flattened_srt,
                                uint64_t frame, uint64_t shader_hash, bool count_rays, bool per_lane,
                                uint32_t context) {
-	CommandRecorder cmd = command;
+	(void)command;
 	if (!m_enabled || context >= MaxContexts) {
 		return;
 	}
+	CommandRecorder cmd = m_scheduler.Current().Handle();
 	if (!source.program.empty() && user_pointer == 0) {
 		InvalidateContext(cmd, context);
 		return;

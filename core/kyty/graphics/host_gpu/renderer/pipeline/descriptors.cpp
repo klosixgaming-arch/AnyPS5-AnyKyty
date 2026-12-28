@@ -4743,10 +4743,10 @@ bool RenderExecutor::StageTemplateCommit(const PipelineCache::Pipeline& pipeline
 void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
                                             std::span<PreparedBindings* const> stages, const DrawTemplate& found) {
 	KYTY_FRAME_STAGE(Commit);
-	auto                           vk_buffer = buffer.Handle();
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, pipeline.pipeline_layout);
 	}
+	auto                           vk_buffer = buffer.Handle();
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
 	for (const auto* prepared: stages) {
@@ -5841,7 +5841,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	KYTY_PROFILER_FUNCTION();
 	KYTY_FRAME_STAGE(Commit);
-	auto                           vk_buffer              = buffer.Handle();
 	size_t                         image_descriptor_count = 0;
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
@@ -5903,8 +5902,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 	}
 	if (has_push_data) {
-		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
-		                        sizeof(push_data), push_data.dwords.data());
+		buffer.Handle().pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+		                              sizeof(push_data), push_data.dwords.data());
 	}
 }
 
