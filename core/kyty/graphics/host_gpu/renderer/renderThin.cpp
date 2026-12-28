@@ -1020,16 +1020,15 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 		                                         bound.module->info.shader_hash, dispatch_buffer, dispatch_offset,
 		                                         bound.writes && !will_chain, will_chain);
 	}
-	if (bound.uses_image_heap) {
-		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eCompute, bound.layout);
-	}
-
 	const std::array<std::span<const uint32_t>, 2>                 shader_data_spans {shader_data, {}};
 	const std::array<std::span<const uint32_t>, 2>                 srt_overrides {srt_override, {}};
 	const std::array<std::span<const vk::DescriptorBufferInfo>, 2> buffer_overrides {buffer_override, {}};
 	const std::array<std::span<const vk::DescriptorBufferInfo>, 2> uniform_overrides {uniform_override, {}};
 	CommitBoundSet(buffer, vk::PipelineBindPoint::eCompute, bound.layout, bound.set, shader_data_spans, srt_overrides,
 	               buffer_overrides, uniform_overrides);
+	if (bound.uses_image_heap) {
+		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eCompute, bound.layout);
+	}
 
 	const auto vk_buffer = buffer.Handle();
 	if (!bound.stage_push.uses_shader_data_buffer &&
@@ -2344,9 +2343,6 @@ void RenderExecutor::CommitThinDraw(
 		                  std::span {bound.target_access.data(), bound.target_count});
 	}
 	EmitBoundImagesAndBarriers(buffer, bound.images, bound.touched_tick);
-	if (bound.uses_image_heap) {
-		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, bound.layout);
-	}
 
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
@@ -2359,14 +2355,17 @@ void RenderExecutor::CommitThinDraw(
 	}
 
 	m_context.GetOcclusionQueries().WriteForReaders();
+	for (uint32_t i = 0; i < bound.set_count; ++i) {
+		CommitBoundSet(buffer, vk::PipelineBindPoint::eGraphics, bound.layout, bound.sets[i], stage_data_spans,
+		               stage_srt_overrides, stage_buffer_overrides, stage_uniform_overrides);
+	}
+	if (bound.uses_image_heap) {
+		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, bound.layout);
+	}
 	const auto vk_buffer = buffer.Handle();
 	if (vertex_bindings.count != 0) {
 		vk_buffer.bindVertexBuffers2(0, vertex_bindings.count, vertex_bindings.buffers.data(),
 		                             vertex_bindings.offsets.data(), vertex_bindings.sizes.data(), nullptr);
-	}
-	for (uint32_t i = 0; i < bound.set_count; ++i) {
-		CommitBoundSet(buffer, vk::PipelineBindPoint::eGraphics, bound.layout, bound.sets[i], stage_data_spans,
-		               stage_srt_overrides, stage_buffer_overrides, stage_uniform_overrides);
 	}
 	if (index_vk_buffer != nullptr) {
 		vk_buffer.bindIndexBuffer(index_vk_buffer, index_offset, index_type);

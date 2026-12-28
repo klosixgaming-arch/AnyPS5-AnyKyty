@@ -594,7 +594,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	}
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Image) {
 		if (mode != 0x41u || input.dispatch_thread_dimensions || fill.value > 255 ||
-		    input.threads_num[2] != 1)
+		    input.threads_num[2] != 1 || resources.images.empty() || program.info.images.empty())
 			return false;
 		const auto  descriptor = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[0]);
 		const auto& resource   = program.info.images[0];
@@ -616,6 +616,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			    groups[axis] * threads > UINT32_MAX) return false;
 		}
 		const auto  binding     = ResolveTexture(resource, resources.images[0]);
+		if (!binding.image_id || binding.declined) return false;
 		const auto& destination = binding.desc.info.data;
 		if (!FillSourcesDisjoint(resources.buffers, destination)) return false;
 		Common::ScopedLock lock {cache.m_lock};
@@ -987,9 +988,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		RebindBuffers(bindings, invocations_x, rt_pass == 0 || rt_pass >= 5 ? &reach_dispatch : nullptr);
 		m_context.GetOcclusionQueries().WriteForReaders();
 
-		const auto vk_buffer = buffer.Handle();
 		const bool counted =
-		    PrepareNativeRayTracing(m_context, vk_buffer, cs_regs, bindings, rt_pass == 1, rt_pass != 2 && !fell_back);
+		    PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings, rt_pass == 1, rt_pass != 2 && !fell_back);
 		if (rt_pass == 1) {
 			RtCheck().Before(bindings);
 		} else if (rt_pass == 5) {
@@ -1003,6 +1003,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});
+		const auto vk_buffer = buffer.Handle();
 #if defined(ANYPS5_KYTY)
 		m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
 		                                                              program.shader_hash);
@@ -1494,7 +1495,6 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings);
 
 	auto&      pass      = ThreadPass(m_indirect_thread_pass, m_context);
-	const auto vk_buffer = buffer.Handle();
 	const auto alignment = m_context.GetGraphics().StorageMinAlignment();
 	const auto args_base = Common::AlignDown(args_offset, alignment);
 	const vk::DescriptorBufferInfo infos[] {
@@ -1512,10 +1512,11 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	push.shared_groups  = shared_groups;
 	const bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
 	const bool chained            = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
-	pass.Record(vk_buffer, infos, push, program.shader_hash, has_storage_writes && !chained, chained);
+	pass.Record(buffer.Handle(), infos, push, program.shader_hash, has_storage_writes && !chained, chained);
 
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	const auto vk_buffer = buffer.Handle();
 #if defined(ANYPS5_KYTY)
 	m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
 	                                                              program.shader_hash);
