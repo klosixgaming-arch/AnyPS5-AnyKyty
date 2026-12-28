@@ -791,7 +791,7 @@ std::optional<TrampolineSite> relocateLeaf(
                 }
             }
             const bool hasAddrSizeOverride = std::any_of(code, code + info.OpcodeOffset, [](std::uint8_t b) { return b == 0x67; });
-            const bool leaIntoRsp = !info.IsTwoByteOpcode && info.Opcode == 0x8d && use.RspBased && !use.Indexed && !hasAddrSizeOverride && (info.RexPrefix & 8) != 0 && ((info.ModRmByte >> 3) & 7) == kRegRsp && (info.RexPrefix & 4) == 0;
+            const bool leaIntoRsp = !info.IsTwoByteOpcode && info.Opcode == 0x8d && use.RspBased && !use.Indexed && use.RspDisp == 0 && !hasAddrSizeOverride && (info.RexPrefix & 8) != 0 && ((info.ModRmByte >> 3) & 7) == kRegRsp && (info.RexPrefix & 4) == 0;
             if (!rspAdjustment(code, insn) && !leaIntoRsp) {
                 refusal = "register use of rsp";
                 return std::nullopt;

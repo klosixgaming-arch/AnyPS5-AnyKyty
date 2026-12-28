@@ -1183,6 +1183,25 @@ void refusesRelocatingSixteenBitPushesAndPops() {
     require(sites.empty() && report.Relocated == 0 && report.NotRelocated.at("pushes or pops 16 bits") == 1, "a leaf pushing and popping 16 bits was relocated with 8-byte slots");
 }
 
+void refusesRelocatingNonCanonicalLeaIntoRsp() {
+    const std::vector<std::vector<std::uint8_t>> forms{
+        {0x48, 0x8d, 0x64, 0x64, 0xf0},
+        {0x66, 0x48, 0x8d, 0x64, 0x24, 0xf0},
+        {0x8d, 0x64, 0x24, 0xf0},
+    };
+    for (std::size_t index = 0; index < forms.size(); ++index) {
+        std::vector<std::uint8_t> body = StoreBelowRsp;
+        append(body, forms[index]);
+        append(body, LoadBelowRsp);
+        const auto input = image({framelessLeaf({}, body, Ret)});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+        require(sites.empty() && report.Relocated == 0 && report.NotRelocated.at("register use of rsp") == 1,
+                "non-canonical lea into rsp form " + std::to_string(index) + " bypassed depth tracking");
+    }
+}
+
 void framesEachFunctionFromItsOwnFde() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, LoadBelowRsp);
@@ -1834,6 +1853,7 @@ int main() {
         refusesRelocatingLeavesWithCodeAfterData();
         refusesRelocatingLeavesEnteredMidwayFromElsewhere();
         refusesRelocatingSixteenBitPushesAndPops();
+        refusesRelocatingNonCanonicalLeaIntoRsp();
         relocatesFrameLocalsBelowTheSavedRegisterWithADeeperShift();
         refusesRelocatingStackReadsOfAPushedRegister();
         skipsWideningOverBranchTargets();
