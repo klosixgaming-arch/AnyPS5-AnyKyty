@@ -297,6 +297,7 @@ struct RenderExecutor::TablePair {
 	std::array<std::vector<ShaderRecompiler::IR::ImageResource>, 2> heap_profiles;
 	std::array<std::vector<std::vector<uint32_t>>, 2>               heap_fixed_kinds;
 	std::array<std::vector<std::vector<uint32_t>>, 2>               heap_samplers;
+	std::array<bool, 2>                                             has_written_buffers {};
 	bool                                                            uses_image_heap = false;
 };
 
@@ -384,6 +385,22 @@ struct RenderExecutor::TableXpr {
 	uint32_t                          start_generation   = 1;
 	uint64_t                          resolved_mapping_epoch = UINT64_MAX;
 	bool                              any_clamped            = false;
+	std::array<uint64_t, ResolvedEntries / 64u> resolved_live_mask {};
+	std::array<uint64_t, ResolvedEntries / 64u> clamped_mask {};
+	std::vector<uint32_t>             clamped_slots;
+	void MarkResolvedLive(size_t slot, bool clamped) noexcept {
+		const size_t   word = slot >> 6u;
+		const uint64_t bit  = uint64_t {1} << (slot & 63u);
+		resolved_live_mask[word] |= bit;
+		if (clamped && (clamped_mask[word] & bit) == 0u) {
+			clamped_mask[word] |= bit;
+			clamped_slots.push_back(static_cast<uint32_t>(slot));
+		}
+	}
+	void ClearResolvedSlot(size_t slot) noexcept {
+		resolved[slot].device = 0u;
+		resolved_live_mask[slot >> 6u] &= ~(uint64_t {1} << (slot & 63u));
+	}
 	static constexpr size_t                           NoImageStartEntries = 4096;
 	std::array<std::pair<uint64_t, uint64_t>, NoImageStartEntries> no_image_start {};
 	uint64_t                          resolved_start = UINT64_MAX, resolved_mapping = UINT64_MAX;
@@ -398,22 +415,32 @@ struct RenderExecutor::TableXpr {
 	static constexpr size_t                WrittenEntries = 1024;
 	std::array<WrittenRange, WrittenEntries> written;
 	struct PassSyncedRange {
-		uint64_t begin         = 0;
-		uint64_t end           = 0;
-		uint64_t pass_epoch    = 0;
-		uint64_t registration  = 0;
-		uint64_t gpu_gen       = 0;
-		uint64_t mapping_epoch = 0;
-		Buffer*  owner         = nullptr;
+		uint64_t begin = 0;
+		uint64_t end   = 0;
 	};
-	static constexpr size_t                        PassSyncedEntries = 32;
+	struct PassSyncedSeen {
+		uint64_t begin = 0;
+		uint64_t end   = 0;
+		uint64_t gen   = 0;
+		uint32_t slot  = 0;
+	};
+	static constexpr size_t                        PassSyncedEntries     = 64;
+	static constexpr size_t                        PassSyncedSeenEntries = 256;
 	std::array<PassSyncedRange, PassSyncedEntries> pass_synced {};
+	std::array<PassSyncedSeen, PassSyncedSeenEntries> pass_synced_seen {};
 	size_t                                         pass_synced_next         = 0;
 	uint64_t                                       pass_synced_epoch        = UINT64_MAX;
 	uint64_t                                       pass_synced_registration = UINT64_MAX;
 	uint64_t                                       pass_synced_gpu_gen      = UINT64_MAX;
 	uint64_t                                       pass_synced_mapping      = UINT64_MAX;
+	Buffer*                                        pass_synced_owner        = nullptr;
+	uint64_t                                       pass_synced_gen          = 1;
+	uint64_t                                       pass_synced_min          = UINT64_MAX;
+	uint64_t                                       pass_synced_max          = 0;
 	size_t                                         pass_synced_count        = 0;
+	static size_t PassSyncedHash(uint64_t begin, uint64_t end) noexcept {
+		return static_cast<size_t>(((begin * 0x9e3779b97f4a7c15ull) ^ (end * 0xc2b2ae3d27d4eb4full)) >> 56u);
+	}
 	struct PendingPassRange {
 		uint64_t begin = 0;
 		uint64_t end   = 0;
@@ -422,17 +449,29 @@ struct RenderExecutor::TableXpr {
 	std::vector<PendingPassRange> pending_pass_synced;
 	[[nodiscard]] Buffer* FindPassSynced(uint64_t address, uint64_t size, uint64_t pass_epoch, uint64_t registration,
 	                                     uint64_t gpu_gen, uint64_t mapping_epoch,
-	                                     const Buffer* cur_mirror) const noexcept {
-		if (pass_synced_count == 0 || cur_mirror == nullptr || pass_synced_epoch != pass_epoch ||
-		    pass_synced_registration != registration || pass_synced_gpu_gen != gpu_gen ||
-		    pass_synced_mapping != mapping_epoch) {
+	                                     const Buffer* cur_mirror) noexcept {
+		if (pass_synced_count == 0 || cur_mirror == nullptr || pass_synced_owner != cur_mirror ||
+		    pass_synced_epoch != pass_epoch || pass_synced_registration != registration ||
+		    pass_synced_gpu_gen != gpu_gen || pass_synced_mapping != mapping_epoch || size == 0) {
 			return nullptr;
 		}
 		const uint64_t end = address + size;
+		if (end <= pass_synced_min || address >= pass_synced_max) {
+			return nullptr;
+		}
+		auto& seen = pass_synced_seen[PassSyncedHash(address, end)];
+		if (seen.gen == pass_synced_gen && seen.begin == address && seen.end == end &&
+		    seen.slot < pass_synced_count) {
+			const auto& entry = pass_synced[seen.slot];
+			if (address >= entry.begin && end <= entry.end) {
+				return pass_synced_owner;
+			}
+		}
 		for (size_t i = 0; i < pass_synced_count; ++i) {
 			const auto& entry = pass_synced[i];
-			if (entry.owner == cur_mirror && address >= entry.begin && end <= entry.end) {
-				return entry.owner;
+			if (address >= entry.begin && end <= entry.end) {
+				seen = {address, end, pass_synced_gen, static_cast<uint32_t>(i)};
+				return pass_synced_owner;
 			}
 		}
 		return nullptr;
@@ -440,28 +479,46 @@ struct RenderExecutor::TableXpr {
 	void RecordPassSynced(uint64_t begin, uint64_t end, uint64_t pass_epoch, uint64_t registration, uint64_t gpu_gen,
 	                      uint64_t mapping_epoch, Buffer* owner) noexcept {
 		if (owner == nullptr || end <= begin) return;
-		if (pass_synced_epoch != pass_epoch || pass_synced_registration != registration ||
-		    pass_synced_gpu_gen != gpu_gen || pass_synced_mapping != mapping_epoch) {
+		if (pass_synced_owner != owner || pass_synced_epoch != pass_epoch ||
+		    pass_synced_registration != registration || pass_synced_gpu_gen != gpu_gen ||
+		    pass_synced_mapping != mapping_epoch) {
 			pass_synced_epoch        = pass_epoch;
 			pass_synced_registration = registration;
 			pass_synced_gpu_gen      = gpu_gen;
 			pass_synced_mapping      = mapping_epoch;
+			pass_synced_owner        = owner;
 			pass_synced_count        = 0;
 			pass_synced_next         = 0;
+			pass_synced_min          = UINT64_MAX;
+			pass_synced_max          = 0;
+			if (++pass_synced_gen == 0u) {
+				pass_synced_seen.fill({});
+				pass_synced_gen = 1u;
+			}
+		}
+		pass_synced_min = std::min(pass_synced_min, begin);
+		pass_synced_max = std::max(pass_synced_max, end);
+		auto& seen = pass_synced_seen[PassSyncedHash(begin, end)];
+		if (seen.gen == pass_synced_gen && seen.begin == begin && seen.end == end &&
+		    seen.slot < pass_synced_count) {
+			const auto& entry = pass_synced[seen.slot];
+			if (begin >= entry.begin && end <= entry.end) {
+				return;
+			}
 		}
 		for (size_t i = 0; i < pass_synced_count; ++i) {
 			auto& entry = pass_synced[i];
-			if (entry.owner == owner) {
-				if (begin >= entry.begin && end <= entry.end) return;
-				if (begin <= entry.begin && end >= entry.end) {
-					entry.begin = begin;
-					entry.end   = end;
-					return;
-				}
+			if (begin <= entry.end && end >= entry.begin) {
+				entry.begin = std::min(entry.begin, begin);
+				entry.end   = std::max(entry.end, end);
+				seen        = {begin, end, pass_synced_gen, static_cast<uint32_t>(i)};
+				return;
 			}
 		}
-		pass_synced[pass_synced_next] = {begin, end, pass_epoch, registration, gpu_gen, mapping_epoch, owner};
-		pass_synced_next              = (pass_synced_next + 1u) % PassSyncedEntries;
+		const size_t slot   = pass_synced_next;
+		pass_synced[slot]   = {begin, end};
+		seen                = {begin, end, pass_synced_gen, static_cast<uint32_t>(slot)};
+		pass_synced_next    = (pass_synced_next + 1u) % PassSyncedEntries;
 		if (pass_synced_count < PassSyncedEntries) ++pass_synced_count;
 	}
 	std::array<std::vector<uint32_t>, 2> blocks;
@@ -1761,8 +1818,14 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		++table.special_generation;
 		if (start_changed && ++table.start_generation == 0u) {
 			table.start_generation = 1u;
-			for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
-				if (table.resolved[s].special != 0u) table.resolved[s].device = 0u;
+			for (size_t w = 0; w < table.resolved_live_mask.size(); ++w) {
+				uint64_t bits = table.resolved_live_mask[w];
+				while (bits != 0u) {
+					const auto   b    = static_cast<uint32_t>(std::countr_zero(bits));
+					const size_t slot = (w << 6u) | b;
+					bits &= bits - 1u;
+					if (table.resolved[slot].special != 0u) table.ClearResolvedSlot(slot);
+				}
 			}
 		}
 	}
@@ -1848,36 +1911,58 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				unmaps.emplace_back(vaddr, vaddr + size);
 			});
 			if (!exact) {
-				for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
-					table.resolved[s].device = 0u;
+				for (size_t w = 0; w < table.resolved_live_mask.size(); ++w) {
+					uint64_t bits = table.resolved_live_mask[w];
+					if (bits == 0u) continue;
+					table.resolved_live_mask[w] = 0u;
+					while (bits != 0u) {
+						const auto b = static_cast<uint32_t>(std::countr_zero(bits));
+						bits &= bits - 1u;
+						table.resolved[(w << 6u) | b].device = 0u;
+					}
 				}
+				for (const uint32_t s: table.clamped_slots) table.clamped_mask[s >> 6u] = 0u;
+				table.clamped_slots.clear();
 				table.any_clamped = false;
 			} else if (!unmaps.empty()) {
-				for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
-					auto& entry = table.resolved[s];
-					if (entry.device == 0u) continue;
-					if ((entry.registration & TableXpr::ClampedMark) != 0u) {
-						entry.device = 0u;
-						continue;
-					}
-					if (entry.size != 0u) {
-						const uint64_t begin = entry.Address();
-						const uint64_t end   = begin + entry.size;
-						for (const auto& [u_begin, u_end]: unmaps) {
-							if (begin < u_end && u_begin < end) {
-								entry.device = 0u;
-								break;
+				for (size_t w = 0; w < table.resolved_live_mask.size(); ++w) {
+					uint64_t bits = table.resolved_live_mask[w];
+					while (bits != 0u) {
+						const auto   b    = static_cast<uint32_t>(std::countr_zero(bits));
+						const size_t slot = (w << 6u) | b;
+						bits &= bits - 1u;
+						auto& entry = table.resolved[slot];
+						if (entry.device == 0u) {
+							table.ClearResolvedSlot(slot);
+							continue;
+						}
+						if ((entry.registration & TableXpr::ClampedMark) != 0u) {
+							table.ClearResolvedSlot(slot);
+							continue;
+						}
+						if (entry.size != 0u) {
+							const uint64_t begin = entry.Address();
+							const uint64_t end   = begin + entry.size;
+							for (const auto& [u_begin, u_end]: unmaps) {
+								if (begin < u_end && u_begin < end) {
+									table.ClearResolvedSlot(slot);
+									break;
+								}
 							}
 						}
 					}
 				}
+				for (const uint32_t s: table.clamped_slots) table.clamped_mask[s >> 6u] = 0u;
+				table.clamped_slots.clear();
 				table.any_clamped = false;
 			} else if (table.any_clamped) {
-				for (size_t s = 0; s < TableXpr::ResolvedEntries; ++s) {
+				for (const uint32_t s: table.clamped_slots) {
+					table.clamped_mask[s >> 6u] = 0u;
 					if ((table.resolved[s].registration & TableXpr::ClampedMark) != 0u) {
-						table.resolved[s].device = 0u;
+						table.ClearResolvedSlot(s);
 					}
 				}
+				table.clamped_slots.clear();
 				table.any_clamped = false;
 			}
 		}
@@ -1974,14 +2059,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			table.spec_portable[st] = pair.portable[st];
 			table.spec_valid[st] = 0u;
 		}
-		bool        has_written = false;
-		for (size_t i = 0; i < plan.buffers.size(); ++i) {
-			const auto& resource = program.info.buffers[i];
-			if (resource.live && (resource.written || resource.atomic)) {
-				has_written = true;
-				break;
-			}
-		}
+		const bool has_written = pair.has_written_buffers[st];
 		const size_t passes = has_written ? 2 * plan.buffers.size() : plan.buffers.size();
 		for (size_t n = 0; n < passes; ++n) {
 			const auto  i         = has_written ? (n < plan.buffers.size() ? n : n - plan.buffers.size()) : n;
@@ -2135,7 +2213,9 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			}
 			if (!current) {
 				LiveCensus::Scope resolve(LiveCensus::DrawPhase, 0x7ab1e, 5);
+				const size_t held_slot = static_cast<size_t>(&held - table.resolved.get());
 				held = {};
+				table.ClearResolvedSlot(held_slot);
 				TableXpr::ResolvedBuffer fresh {.words = words4, .device = null_device};
 				const auto [address, size] = same_words ? std::pair<uint64_t, uint64_t> {prev_address, prev_size} : range_of(words4);
 				const bool clamped = same_words ? prev_clamped : (size < requested_of(words4));
@@ -2206,7 +2286,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 										           .device      = device};
 								}
 							}
-							if (device != 0 && shared != nullptr && cpu != 0)
+							if (device != 0 && shared != nullptr && cpu != 0) {
 								held = {.words            = words4,
 								        .dwords           = static_cast<uint32_t>(size / 4),
 								        .special          = fresh.special,
@@ -2216,6 +2296,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								        .cpu_epoch        = cpu,
 								        .registration     = TableXpr::RingCopyMark | table.ring_epoch |
 								                            (clamped ? TableXpr::ClampedMark : 0u)};
+								table.MarkResolvedLive(held_slot, clamped);
+							}
 							if (device != 0) {
 								const auto [word, stride]      = word_of(words4);
 								block[plan.BufferDword(i)]     = static_cast<uint32_t>(device);
@@ -2257,6 +2339,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					}
 				}
 				held = fresh;
+				table.MarkResolvedLive(held_slot, clamped);
 			}
 			if (spec != nullptr && held.size != 0) spec->NoteBufferRange(held.Address(), held.size);
 			const auto [word, stride]      = word_of(words4);
@@ -3196,6 +3279,7 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 	using Kind  = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto& table = *m_table_xpr;
 	pair.uses_image_heap = false;
+	pair.has_written_buffers = {};
 	std::array<TableFlatStage, 2> flat_forms;
 	for (uint32_t st = 0; st < 2; ++st) {
 		pair.heap_profiles[st].clear();
@@ -3204,6 +3288,13 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 		if (pair.programs[st] == nullptr) continue;
 		const auto&           program = *pair.programs[st];
 		const auto&           plan    = program.table_plan;
+		for (size_t i = 0; i < plan.buffers.size(); ++i) {
+			const auto& resource = program.info.buffers[i];
+			if (resource.live && (resource.written || resource.atomic)) {
+				pair.has_written_buffers[st] = true;
+				break;
+			}
+		}
 		if (!plan.heap_images.empty()) {
 			pair.uses_image_heap = true;
 			pair.heap_profiles[st].reserve(plan.heap_images.size());
