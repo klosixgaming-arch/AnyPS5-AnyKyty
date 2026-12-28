@@ -756,6 +756,21 @@ public:
 	[[nodiscard]] bool HasGenericGraphicsModules() const noexcept {
 		return m_has_generic_graphics.load(std::memory_order_relaxed);
 	}
+	struct RegistrationPrecompileStats {
+		uint32_t queued         = 0;
+		uint32_t compiled       = 0;
+		uint32_t persisted      = 0;
+		uint32_t skipped_cached = 0;
+		uint32_t skipped_large  = 0;
+		uint32_t skipped_budget = 0;
+		uint32_t yielded        = 0;
+		uint32_t failed         = 0;
+		uint32_t dropped_full   = 0;
+		uint32_t pending        = 0;
+		uint32_t running        = 0;
+	};
+	[[nodiscard]] RegistrationPrecompileStats GetRegistrationPrecompileStats() const;
+	bool WaitForRegistrationPrecompile(std::chrono::milliseconds timeout) const;
 	[[nodiscard]] uint64_t ExactMissGeneration() const noexcept { return m_exact_misses.Generation(); }
 	[[nodiscard]] static uint64_t ExactMissKey(const DrawRenderState& state);
 	[[nodiscard]] static uint64_t ExactMissKey(const std::array<const ShaderModule*, 4>& stages) noexcept;
@@ -1610,7 +1625,15 @@ private:
 	void CaptureQueuedPipeline(const GraphicsPipelineKey& key, const HW::Shader& shaders);
 	void NoteFloatModes(Pipeline& pipeline, const GraphicsPipelineKey& key, const HW::Shader& shaders);
 	void RecordLayout(uint64_t key, const ShaderTessellationInputInfo& layout);
-	static void OnShaderMapped(void* userdata, uint64_t hash, std::span<const uint32_t> code);
+	static void OnShaderMapped(void* userdata, uint64_t hash, std::span<const uint32_t> code,
+	                           const ShaderRegistrationInfo* registration);
+	void QueueRegistrationPrecompile(uint64_t hash, std::span<const uint32_t> code,
+	                                 const ShaderRegistrationInfo* registration);
+	void RunRegistrationPrecompile(uint64_t hash, std::span<const uint32_t> code,
+	                               const ShaderRegistrationInfo& registration, const std::stop_token& stop);
+	void DeferRegistrationStore(uint64_t module_id, const ProgramKey& key, std::vector<uint32_t> spirv,
+	                            std::vector<uint32_t> plain_spirv);
+	void FlushRegistrationStore(std::span<const ShaderModule* const> stages);
 	bool ProvideCode(uint64_t hash, std::span<const uint32_t> code, bool from_guest);
 	void PrepareSamplerCandidatePlan(uint32_t index, std::span<const uint32_t> code, const std::stop_token& stop);
 	void CodeStoreThread(const std::stop_token& stop);
@@ -1638,7 +1661,7 @@ private:
 	                                    bool from_assets, bool stored, const std::stop_token& stop, bool resumed = false,
 	                                    uint32_t manifest_index = UINT32_MAX);
 	void CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop,
-	                                   bool resumed = false);
+	                                   bool resumed = false, bool registration = false);
 	static ProgramKey ManifestProgramKey(const ManifestModule& record, bool guest_traversal,
 	                                    const ShaderComputeInputInfo* compute_input = nullptr);
 	void SetComputeLdsStorage(ShaderComputeInputInfo& input) const;

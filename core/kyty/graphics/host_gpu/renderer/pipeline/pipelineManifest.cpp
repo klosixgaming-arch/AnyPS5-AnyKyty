@@ -391,6 +391,41 @@ struct PipelineCache::ManifestState {
 		bool from_assets;
 	};
 	std::deque<ComputeJob>             large_compute;
+	struct RegistrationJob {
+		uint64_t               hash = 0;
+		std::vector<uint32_t>  code;
+		ShaderRegistrationInfo registration {};
+	};
+	static constexpr size_t   MaxRegistrationWords          = 512;
+	static constexpr size_t   MaxRegistrationQueue          = 512;
+	static constexpr uint32_t MaxRegistrationCompiled       = 256;
+	static constexpr size_t   MaxPendingRegStoreBytes       = 16u * 1024u * 1024u;
+	static constexpr int64_t  MinRegistrationRoomBytes      = 512 * ManifestAdmission::MiB;
+	static constexpr uint32_t MaxRegistrationFailureLogs    = 32;
+	static constexpr auto     RegistrationForegroundCooldown = std::chrono::milliseconds(500);
+	struct PendingRegStore {
+		ProgramKey            key;
+		std::vector<uint32_t> spirv;
+		std::vector<uint32_t> plain_spirv;
+	};
+	std::deque<RegistrationJob>                        reg_jobs;
+	std::unordered_set<uint64_t>                       reg_seen;
+	std::unordered_map<uint64_t, PendingRegStore>      reg_pending_store;
+	size_t                                             reg_pending_store_bytes = 0;
+	std::atomic<bool>                                  has_reg_pending_store {false};
+	std::chrono::steady_clock::time_point              last_foreground_activity {};
+	std::condition_variable_any                        reg_done;
+	uint32_t                                           reg_running        = 0;
+	uint32_t                                           reg_queued         = 0;
+	uint32_t                                           reg_compiled       = 0;
+	uint32_t                                           reg_persisted      = 0;
+	uint32_t                                           reg_skipped_cached = 0;
+	uint32_t                                           reg_skipped_large  = 0;
+	uint32_t                                           reg_skipped_budget = 0;
+	uint32_t                                           reg_yielded        = 0;
+	uint32_t                                           reg_failed         = 0;
+	uint32_t                                           reg_failure_logs   = 0;
+	uint32_t                                           reg_dropped_full   = 0;
 	std::condition_variable_any        available;
 	uint32_t                           running = 0;
 
@@ -629,14 +664,21 @@ struct PipelineCache::ManifestState {
 		const bool foreground = awaited || source == Source::Runtime;
 		bool       urgent     = false;
 		bool       parked     = false;
-		if (foreground) admission.NoteForegroundWaiting(true);
+		if (foreground) {
+			last_foreground_activity = since;
+			admission.NoteForegroundWaiting(true);
+		}
 		const auto unpark = [&] {
 			if (!std::exchange(parked, false)) return;
 			--driver_waiting;
 			available.notify_all();
 		};
 		const auto leave = [&] {
-			if (foreground) admission.NoteForegroundWaiting(false);
+			if (foreground) {
+				last_foreground_activity = std::chrono::steady_clock::now();
+				admission.NoteForegroundWaiting(false);
+				if (!reg_jobs.empty() && reg_running == 0) available.notify_one();
+			}
 			if (urgent) admission.NotePromotedWaiting(false);
 			unpark();
 			admission.Withdraw(caller);
@@ -696,11 +738,49 @@ struct PipelineCache::ManifestState {
 		return {};
 	}
 
+	[[nodiscard]] bool ForegroundRecentlyActive(std::chrono::steady_clock::time_point now) const {
+		return admission.Playing() && last_foreground_activity != std::chrono::steady_clock::time_point {} &&
+		       now < last_foreground_activity + RegistrationForegroundCooldown;
+	}
+
+	[[nodiscard]] bool ForegroundBusyLocked(std::chrono::steady_clock::time_point now) const {
+		return admission.ForegroundWaiting() != 0 || admission.ForegroundRunning() != 0 ||
+		       admission.PromotedWaiting() != 0 || HasPendingLookups() || ForegroundRecentlyActive(now);
+	}
+
+	CompilationTicket AdmitRegistration(const std::stop_token& stop, size_t words, bool driver) {
+		std::unique_lock lock(mutex);
+		if (stop.stop_requested() || admission_closed) return {};
+		const auto now = std::chrono::steady_clock::now();
+		SampleAdmission(now);
+		if (ForegroundBusyLocked(now)) {
+			return {};
+		}
+		if (admission.LastSample().total != 0 &&
+		    admission.Room() < static_cast<int64_t>(admission.Estimate(words, driver) + MinRegistrationRoomBytes)) {
+			return {};
+		}
+		const auto caller = std::this_thread::get_id();
+		const auto ticket = driver ? admission.AdmitOptimization(now, words)
+		                           : admission.Admit(now, words, false, caller, now);
+		if (!ticket) {
+			return {};
+		}
+		return {this, *ticket};
+	}
+
 	void Release(uint64_t ticket) {
 		std::scoped_lock lock(mutex);
+		const bool       had_fg = admission.ForegroundRunning() != 0;
 		admission.Finish(ticket);
+		if (had_fg && admission.ForegroundRunning() == 0) {
+			last_foreground_activity = std::chrono::steady_clock::now();
+		}
 		++admission_epoch;
 		admission_changed.notify_all();
+		if (!reg_jobs.empty() && reg_running == 0) {
+			available.notify_one();
+		}
 	}
 
 	void CloseAdmission() {
@@ -709,6 +789,7 @@ struct PipelineCache::ManifestState {
 		++admission_epoch;
 		admission_changed.notify_all();
 		available.notify_all();
+		reg_done.notify_all();
 	}
 
 	std::array<const ShaderModule*, 4> PipelineStages(const ManifestPipeline& pipeline) const {
@@ -1107,6 +1188,7 @@ void PipelineCache::OpenUseOrder(const std::filesystem::path& path) {
 
 void PipelineCache::NoteUse(Pipeline& pipeline, std::span<const ShaderModule* const> stages) {
 	pipeline.use_noted = true;
+	FlushRegistrationStore(stages);
 	if (m_use_order == nullptr) {
 		return;
 	}
@@ -2245,6 +2327,7 @@ void PipelineCache::RequestStopManifest() {
 	}
 	state.admission_changed.notify_all();
 	state.available.notify_all();
+	state.reg_done.notify_all();
 	state.code_available.notify_all();
 	state.save_available.notify_all();
 }
@@ -2275,6 +2358,9 @@ void PipelineCache::CloseManifest() {
 		state.available.notify_all();
 		state.threads.clear();
 		ManifestProgress(true);
+		state.reg_pending_store.clear();
+		state.reg_pending_store_bytes = 0;
+		state.has_reg_pending_store.store(false, std::memory_order_relaxed);
 	}
 	state.saver = {};
 	state.failed_plans.clear();
@@ -2312,7 +2398,8 @@ void PipelineCache::FlushManifestRecording() {
 #endif
 }
 
-void PipelineCache::OnShaderMapped(void* userdata, uint64_t hash, std::span<const uint32_t> code) {
+void PipelineCache::OnShaderMapped(void* userdata, uint64_t hash, std::span<const uint32_t> code,
+                                   const ShaderRegistrationInfo* registration) {
 	auto& cache = *static_cast<PipelineCache*>(userdata);
 	auto& state = *cache.m_manifest;
 	{
@@ -2327,6 +2414,615 @@ void PipelineCache::OnShaderMapped(void* userdata, uint64_t hash, std::span<cons
 		cache.m_use_order->mapped.insert(hash);
 	}
 	cache.ProvideCode(hash, code, true);
+	cache.QueueRegistrationPrecompile(hash, code, registration);
+}
+
+namespace {
+
+uint64_t RegistrationFingerprint(uint64_t hash, const ShaderRegistrationInfo& reg) {
+	struct KeyData {
+		uint64_t hash;
+		uint32_t kind;
+		uint32_t a;
+		uint32_t b;
+		uint32_t c;
+		uint32_t d;
+		uint32_t e;
+		uint32_t f;
+		uint32_t g;
+		uint32_t h;
+	} data {};
+	data.hash = hash;
+	if (reg.has_compute) {
+		data.kind = 1u;
+		data.a    = reg.compute.threads[0];
+		data.b    = reg.compute.threads[1];
+		data.c    = reg.compute.threads[2];
+		data.d    = reg.compute.rsrc1;
+		data.e    = reg.compute.rsrc2;
+		data.f    = reg.compute.modifier;
+		data.g    = reg.compute.scratch;
+	} else if (reg.has_vertex) {
+		data.kind = 2u;
+		data.a    = reg.vertex.user_sgpr;
+		data.b    = reg.vertex.lds_size_dwords;
+		data.c    = reg.vertex.wave_size;
+		data.d    = reg.vertex.scratch_size_dwords;
+		data.e    = reg.vertex.pa_cl_vs_out_cntl;
+		data.f    = static_cast<uint32_t>(reg.vertex.fetch_attrib_reg);
+		data.g    = static_cast<uint32_t>(reg.vertex.fetch_buffer_reg);
+		data.h    = reg.vertex.has_dynamic_fetch ? 1u : 0u;
+	}
+	return XXH3_64bits(&data, sizeof(data));
+}
+
+}
+
+void PipelineCache::DeferRegistrationStore(uint64_t module_id, const ProgramKey& key, std::vector<uint32_t> spirv,
+                                           std::vector<uint32_t> plain_spirv) {
+	if (!m_store || m_manifest == nullptr || ShaderRecompiler::MarkedProgram(key.hash) || spirv.empty()) {
+		return;
+	}
+	const size_t     bytes = (spirv.size() + plain_spirv.size()) * sizeof(uint32_t);
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	if (state.reg_pending_store_bytes + bytes > ManifestState::MaxPendingRegStoreBytes) {
+		return;
+	}
+	if (state.reg_pending_store
+	        .try_emplace(module_id, ManifestState::PendingRegStore {.key         = key,
+	                                                                .spirv       = std::move(spirv),
+	                                                                .plain_spirv = std::move(plain_spirv)})
+	        .second) {
+		state.reg_pending_store_bytes += bytes;
+		state.has_reg_pending_store.store(true, std::memory_order_release);
+	}
+}
+
+void PipelineCache::FlushRegistrationStore(std::span<const ShaderModule* const> stages) {
+	if (m_manifest == nullptr || !m_manifest->has_reg_pending_store.load(std::memory_order_acquire) || !m_store) {
+		return;
+	}
+	auto&                                                    state = *m_manifest;
+	std::vector<std::pair<uint64_t, ManifestState::PendingRegStore>> pending;
+	{
+		std::scoped_lock lock(state.mutex);
+		for (const auto* stage: stages) {
+			if (stage == nullptr) continue;
+			if (auto node = state.reg_pending_store.extract(stage->id); !node.empty()) {
+				const size_t bytes = (node.mapped().spirv.size() + node.mapped().plain_spirv.size()) * sizeof(uint32_t);
+				state.reg_pending_store_bytes -= bytes;
+				pending.emplace_back(stage->id, std::move(node.mapped()));
+			}
+		}
+		if (state.reg_pending_store.empty()) {
+			state.has_reg_pending_store.store(false, std::memory_order_release);
+		}
+	}
+	if (pending.empty()) {
+		return;
+	}
+	uint32_t persisted = 0;
+	{
+		LockPrograms();
+		for (const auto& [module_id, item]: pending) {
+			const auto found = m_program_cache.find(item.key);
+			if (found == m_program_cache.end() || found->second.resource_plan == nullptr) {
+				continue;
+			}
+			for (const auto& mod: found->second.modules) {
+				if (mod.id == module_id) {
+					StoreModule(item.key, found->second, mod, item.spirv, item.plain_spirv);
+					++persisted;
+					break;
+				}
+			}
+		}
+		UnlockPrograms();
+	}
+	if (persisted != 0) {
+		std::scoped_lock lock(state.mutex);
+		state.reg_persisted += persisted;
+	}
+}
+
+void PipelineCache::QueueRegistrationPrecompile(uint64_t hash, std::span<const uint32_t> code,
+                                                const ShaderRegistrationInfo* registration) {
+	if (!m_manifest_warm || m_manifest == nullptr || !Config::RegistrationPrecompileEnabled() ||
+	    registration == nullptr || (!registration->has_compute && !registration->has_vertex) || code.empty() ||
+	    ShaderRecompiler::MarkedProgram(hash)) {
+		return;
+	}
+	auto& state  = *m_manifest;
+	bool  queued = false;
+	{
+		std::scoped_lock lock(state.mutex);
+		if (state.admission_closed || state.code.contains(hash)) {
+			return;
+		}
+		if (code.size() > ManifestState::MaxRegistrationWords) {
+			++state.reg_skipped_large;
+			return;
+		}
+		const uint64_t fingerprint = RegistrationFingerprint(hash, *registration);
+		if (state.reg_seen.contains(fingerprint)) {
+			return;
+		}
+		if (state.reg_compiled >= ManifestState::MaxRegistrationCompiled) {
+			++state.reg_skipped_budget;
+			return;
+		}
+		if (state.reg_jobs.size() >= ManifestState::MaxRegistrationQueue) {
+			++state.reg_dropped_full;
+			return;
+		}
+		state.reg_seen.insert(fingerprint);
+		state.reg_jobs.push_back({.hash = hash,
+		                          .code = std::vector<uint32_t>(code.begin(), code.end()),
+		                          .registration = *registration});
+		++state.reg_queued;
+		queued = true;
+	}
+	if (queued) {
+		state.available.notify_one();
+	}
+}
+
+PipelineCache::RegistrationPrecompileStats PipelineCache::GetRegistrationPrecompileStats() const {
+	RegistrationPrecompileStats stats;
+	if (m_manifest == nullptr) {
+		return stats;
+	}
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	stats.queued         = state.reg_queued;
+	stats.compiled       = state.reg_compiled;
+	stats.persisted      = state.reg_persisted;
+	stats.skipped_cached = state.reg_skipped_cached;
+	stats.skipped_large  = state.reg_skipped_large;
+	stats.skipped_budget = state.reg_skipped_budget;
+	stats.yielded        = state.reg_yielded;
+	stats.failed         = state.reg_failed;
+	stats.dropped_full   = state.reg_dropped_full;
+	stats.pending        = static_cast<uint32_t>(state.reg_jobs.size());
+	stats.running        = state.reg_running;
+	return stats;
+}
+
+bool PipelineCache::WaitForRegistrationPrecompile(std::chrono::milliseconds timeout) const {
+	if (!m_manifest_warm || m_manifest == nullptr) {
+		return true;
+	}
+	auto&            state    = *m_manifest;
+	const auto       deadline = std::chrono::steady_clock::now() + timeout;
+	std::unique_lock lock(state.mutex);
+	return state.reg_done.wait_until(lock, deadline, [&] {
+		return state.admission_closed ||
+		       (state.reg_jobs.empty() && state.reg_running == 0 && state.compile_queue.Empty() && state.running == 0);
+	});
+}
+
+void PipelineCache::RunRegistrationPrecompile(uint64_t hash, std::span<const uint32_t> code,
+                                              const ShaderRegistrationInfo& registration,
+                                              const std::stop_token& stop) {
+	if (stop.stop_requested() || code.empty()) {
+		return;
+	}
+	auto& state = *m_manifest;
+	const auto note_result = [&](bool compiled, bool skipped, bool failed, std::string_view stage_name = {},
+	                             std::string_view reason = {}) {
+		bool log_failure = false;
+		{
+			std::scoped_lock lock(state.mutex);
+			if (compiled) ++state.reg_compiled;
+			else if (skipped) ++state.reg_skipped_cached;
+			else if (failed) {
+				++state.reg_failed;
+				if (state.reg_failure_logs < ManifestState::MaxRegistrationFailureLogs) {
+					++state.reg_failure_logs;
+					log_failure = true;
+				}
+			}
+		}
+		if (log_failure) {
+			ManifestLog("[kyty-reg-precompile] {} {:016x} failed: {}", stage_name.empty() ? "shader" : stage_name, hash,
+			            reason.empty() ? "unknown" : reason);
+		}
+	};
+	const auto note_yield = [&] {
+		std::scoped_lock lock(state.mutex);
+		++state.reg_yielded;
+	};
+	const auto foreground_busy = [&] {
+		std::scoped_lock lock(state.mutex);
+		return state.ForegroundBusyLocked(std::chrono::steady_clock::now());
+	};
+	if (registration.has_compute) {
+		const ComputeHeader header {
+		    .threads  = {registration.compute.threads[0], registration.compute.threads[1], registration.compute.threads[2]},
+		    .rsrc1    = registration.compute.rsrc1,
+		    .rsrc2    = registration.compute.rsrc2,
+		    .modifier = registration.compute.modifier,
+		    .scratch  = registration.compute.scratch,
+		};
+		auto base_info              = ComputeHeaderInput(header);
+		base_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
+		SetComputeLdsStorage(base_info);
+		ProgramKey base_key {.stage           = ShaderType::Compute,
+		                     .hash            = hash,
+		                     .user_data_count = static_cast<uint32_t>(base_info.workgroup_register)};
+		BuildStageStaticKey(base_info, base_key.static_state);
+
+		bool                              in_flight_or_skipped = false;
+		std::vector<const ShaderModule*>  existing_modules;
+		{
+			const auto rb_key   = WithRuntimeBuffers(base_key);
+			const auto rs_key   = WithRuntimeSamplers(base_key);
+			const auto rbrs_key = WithRuntimeSamplers(rb_key);
+			LockPrograms();
+			in_flight_or_skipped = m_in_flight.contains(base_key) || m_in_flight.contains(rb_key) ||
+			                       m_in_flight.contains(rs_key) || m_in_flight.contains(rbrs_key);
+			if (!in_flight_or_skipped) {
+				const std::array<const ProgramKey*, 4> candidates {&base_key, &rb_key, &rs_key, &rbrs_key};
+				for (const auto* candidate: candidates) {
+					const auto entry = m_program_cache.find(*candidate);
+					if (entry == m_program_cache.end()) continue;
+					if (entry->second.skip_dispatch) {
+						in_flight_or_skipped = true;
+						break;
+					}
+					for (const auto& mod: entry->second.modules) {
+						existing_modules.push_back(&mod);
+					}
+				}
+			}
+			UnlockPrograms();
+		}
+		if (in_flight_or_skipped) {
+			note_result(false, true, false);
+			return;
+		}
+		if (!existing_modules.empty()) {
+			std::vector<const ShaderModule*> need_pipeline;
+			{
+				std::scoped_lock lock(m_async_mutex);
+				for (const auto* mod: existing_modules) {
+					const bool ready = m_claimed_compute.contains(mod->id) ||
+					                   m_async_ready_compute.contains(mod->id)
+#if defined(ANYPS5_KYTY)
+					                   || m_installed_compute_ready.contains(mod->id) ||
+					                   m_released_compute.contains(mod->id)
+#endif
+					                   ;
+					if (!ready) {
+						need_pipeline.push_back(mod);
+					}
+				}
+			}
+			bool initiated = false;
+			for (const auto* mod: need_pipeline) {
+				if (stop.stop_requested()) return;
+				if (!m_graphics.precache_rebuild_vulkan && ComputePipelineOnDisk(m_graphics, *mod)) {
+					continue;
+				}
+				if (foreground_busy()) {
+					note_yield();
+					return;
+				}
+				CreateManifestComputePipeline(*mod, false, stop, false, true);
+				initiated = true;
+			}
+			note_result(initiated, !initiated, false);
+			return;
+		}
+
+		auto admitted = state.AdmitRegistration(stop, code.size(), false);
+		if (!admitted) {
+			if (!stop.stop_requested()) note_yield();
+			return;
+		}
+		PreparedComputeRecipe prepared;
+		const auto what = fmt::format("registration compute {:016x}", hash);
+		const bool prepared_ok = RunDroppable(state.dropped, false, hash, 0, what, [&] {
+			prepared = PrepareComputeModules(hash, code, header, {});
+		});
+		if (!prepared_ok || prepared.modules.empty() || stop.stop_requested()) {
+			admitted.Reset();
+			if (!stop.stop_requested()) {
+				note_result(false, false, true, "compute",
+				            !prepared_ok ? "prepare_dropped" : "no_compute_recipe");
+			}
+			return;
+		}
+
+		constexpr size_t                 MaxRegistrationVariants = 4u;
+		std::vector<const ShaderModule*> ready_modules;
+		bool                             any_built = false;
+		bool                             yielded   = false;
+		std::string                      last_reason;
+		const size_t variant_count = std::min(prepared.modules.size(), MaxRegistrationVariants);
+		for (size_t i = 0; i < variant_count && !stop.stop_requested(); ++i) {
+			if (i != 0 && foreground_busy()) {
+				yielded = true;
+				break;
+			}
+			auto& record = prepared.modules[i];
+			SetHostInput(record);
+			const auto& compute_input = std::get<ShaderComputeInputInfo>(record.input);
+			const auto  key           = ManifestProgramKey(record, false, &compute_input);
+			const bool  runtime_stride = RuntimeStride(ShaderType::Compute, key.hash);
+			const std::vector<uint32_t> user_data(record.user_data_count);
+			auto options = StageCompileOptions(compute_input, m_graphics.subgroup_size);
+			SetShaderCompileOptions(options, key.hash, user_data, {}, RayTracing::NativeTraversals(),
+			                        {.runtime_buffers  = record.runtime_buffers,
+			                         .runtime_samplers = record.runtime_samplers});
+
+			auto                specialization = record.specialization;
+			const ShaderModule* compiled       = nullptr;
+			bool                already_busy   = false;
+			{
+				LockPrograms();
+				already_busy = m_in_flight.contains(key);
+				if (!already_busy) {
+					compiled = FindCompiledModule(key, specialization, record.push_data_cursor, false,
+					                              record.function_code);
+				}
+				UnlockPrograms();
+			}
+			if (already_busy) {
+				continue;
+			}
+			if (compiled != nullptr) {
+				ready_modules.push_back(compiled);
+				continue;
+			}
+
+			std::shared_ptr<ShaderRecompiler::IR::ResourcePlan> plan;
+			std::optional<ShaderModule>                         module;
+			std::vector<uint32_t>                               spirv;
+			std::vector<uint32_t>                               plain_spirv;
+			std::string                                         refusal;
+			std::string                                         build_refusal;
+			const bool ran = RunDroppable(state.dropped, false, hash, 0, what, [&] {
+				auto source = PrepareManifestShader(record, code, options, refusal);
+				if (!source) return;
+				if (source->linked) {
+					refusal = "linked_calls";
+					return;
+				}
+				auto translated = ShaderRecompiler::TranslateProgram(source->decoded, options);
+				plan = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(
+				    ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+				if (!ResolveManifestSpecialization(record, translated.program, *plan, specialization, refusal)) {
+					return;
+				}
+				ShaderRecompiler::IR::ResourceSpecialization addressed;
+				FinishManifestSpecialization(record, *plan, runtime_stride, specialization, &addressed);
+				for (const auto* shape: {&addressed, &specialization}) {
+					LockPrograms();
+					compiled = FindCompiledModule(key, *shape, record.push_data_cursor, false, record.function_code);
+					UnlockPrograms();
+					if (compiled != nullptr) return;
+				}
+				module = BuildModule(key, options, std::move(translated), specialization, record.function_code,
+				                     record.push_data_cursor, spirv, plain_spirv, &build_refusal);
+			});
+			if (!ran || stop.stop_requested()) {
+				if (!ran && last_reason.empty()) last_reason = "dropped_exception";
+				if (module) DestroyModule(*module);
+				continue;
+			}
+			if (compiled != nullptr) {
+				if (module) DestroyModule(*module);
+				ready_modules.push_back(compiled);
+				continue;
+			}
+			if (!module) {
+				if (last_reason.empty()) {
+					last_reason = !build_refusal.empty() ? build_refusal : (!refusal.empty() ? refusal : "build_refused");
+				}
+				continue;
+			}
+			if (m_spill != nullptr) {
+				SpillShaderModules(m_graphics.device, *m_spill, SplitDescriptorSets(m_graphics), *module, spirv,
+				                   plain_spirv);
+			}
+			uint64_t deferred_module_id = 0;
+			{
+				LockPrograms();
+				auto       entry   = m_program_cache.find(key);
+				const bool created = entry == m_program_cache.end();
+				if (created) {
+					entry = m_program_cache.try_emplace(key, Program {}).first;
+					entry->second.UseLinkedPlan(std::move(*plan));
+				}
+				auto& program  = entry->second;
+				compiled       = FindCompiledModule(key, specialization, record.push_data_cursor, false,
+				                                    record.function_code);
+				const bool same_kind = program.call_source == nullptr;
+				if (compiled != nullptr || program.skip_dispatch || !same_kind) {
+					DestroyModule(*module);
+				} else {
+					auto& added_module     = program.modules.emplace_back(std::move(*module));
+					added_module.plan      = program.resource_plan.get();
+					added_module.held_plan = program.resource_plan;
+					compiled               = &added_module;
+					deferred_module_id     = compiled->id;
+					any_built              = true;
+				}
+				UnlockPrograms();
+			}
+			if (deferred_module_id != 0) {
+				DeferRegistrationStore(deferred_module_id, key, std::move(spirv), std::move(plain_spirv));
+			}
+			if (compiled != nullptr) {
+				ready_modules.push_back(compiled);
+			}
+		}
+		admitted.Reset();
+
+		bool initiated_pipeline = false;
+		for (const auto* mod: ready_modules) {
+			if (stop.stop_requested()) return;
+			if (foreground_busy()) {
+				yielded = true;
+				break;
+			}
+			bool already_ready = false;
+			{
+				std::scoped_lock lock(m_async_mutex);
+				already_ready = m_claimed_compute.contains(mod->id) ||
+				                m_async_ready_compute.contains(mod->id)
+#if defined(ANYPS5_KYTY)
+				                || m_installed_compute_ready.contains(mod->id) ||
+				                m_released_compute.contains(mod->id)
+#endif
+				                ;
+			}
+			if (already_ready) continue;
+			CreateManifestComputePipeline(*mod, false, stop, false, true);
+			initiated_pipeline = true;
+		}
+		if (any_built || initiated_pipeline) {
+			note_result(true, false, false);
+		} else if (yielded) {
+			note_yield();
+		} else if (!ready_modules.empty()) {
+			note_result(false, true, false);
+		} else if (!stop.stop_requested()) {
+			note_result(false, false, true, "compute", last_reason);
+		}
+		return;
+	}
+
+	if (registration.has_vertex) {
+		ShaderVertexInputInfo vinfo {};
+		vinfo.logical_stage            = ShaderType::Vertex;
+		vinfo.wave_size                = registration.vertex.wave_size;
+		vinfo.scratch_size_dwords      = registration.vertex.scratch_size_dwords;
+		vinfo.lds_size_dwords          = registration.vertex.lds_size_dwords;
+		vinfo.pa_cl_vs_out_cntl        = registration.vertex.pa_cl_vs_out_cntl;
+		vinfo.has_dynamic_vertex_fetch = registration.vertex.has_dynamic_fetch;
+		vinfo.fetch_attrib_reg         = registration.vertex.fetch_attrib_reg;
+		vinfo.fetch_buffer_reg         = registration.vertex.fetch_buffer_reg;
+
+		ManifestModule record {
+		    .stage            = ShaderType::Vertex,
+		    .code_hash        = hash,
+		    .user_data_count  = registration.vertex.user_sgpr,
+		    .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(ShaderType::Vertex),
+		    .generic_graphics = true,
+		    .input            = vinfo,
+		};
+		SetHostInput(record);
+		auto exact_record             = record;
+		exact_record.generic_graphics = false;
+		const auto exact_key          = ManifestProgramKey(exact_record, false);
+		const auto generic_key        = ManifestProgramKey(record, false);
+
+		bool already_cached = false;
+		{
+			LockPrograms();
+			already_cached = m_program_cache.contains(exact_key) || m_program_cache.contains(generic_key) ||
+			                 m_in_flight.contains(exact_key) || m_in_flight.contains(generic_key);
+			UnlockPrograms();
+		}
+		if (already_cached) {
+			note_result(false, true, false);
+			return;
+		}
+
+		auto admitted = state.AdmitRegistration(stop, code.size(), false);
+		if (!admitted) {
+			if (!stop.stop_requested()) note_yield();
+			return;
+		}
+		const std::vector<uint32_t> user_data(record.user_data_count);
+		auto options = StageCompileOptions(std::get<ShaderVertexInputInfo>(record.input), m_graphics.subgroup_size);
+		SetShaderCompileOptions(options, generic_key.hash, user_data, {}, RayTracing::NativeTraversals(),
+		                        {.generic_graphics = true});
+
+		std::shared_ptr<ShaderRecompiler::IR::ResourcePlan> plan;
+		std::optional<ShaderModule>                         module;
+		ShaderRecompiler::IR::ResourceSpecialization        specialization;
+		std::vector<uint32_t>                               spirv;
+		std::vector<uint32_t>                               plain_spirv;
+		std::string                                         refusal;
+		std::string                                         build_refusal;
+		const auto what = fmt::format("registration vertex {:016x}", hash);
+		const bool ran = RunDroppable(state.dropped, false, hash, 0, what, [&] {
+			auto source = PrepareManifestShader(record, code, options, refusal);
+			if (!source) return;
+			if (source->linked) {
+				refusal = "linked_calls";
+				return;
+			}
+			auto translated = ShaderRecompiler::TranslateProgram(source->decoded, options);
+			plan = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(
+			    ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+			if (!ResolveManifestSpecialization(record, translated.program, *plan, specialization, refusal)) {
+				return;
+			}
+			FinishManifestSpecialization(record, *plan, RuntimeStride(ShaderType::Vertex, generic_key.hash),
+			                             specialization);
+			module = BuildModule(generic_key, options, std::move(translated), specialization, {},
+			                     record.push_data_cursor, spirv, plain_spirv, &build_refusal);
+		});
+		admitted.Reset();
+		if (!ran || !module || stop.stop_requested()) {
+			if (module) DestroyModule(*module);
+			if (!stop.stop_requested()) {
+				const std::string_view reason =
+				    !ran ? "dropped_exception"
+				         : (!build_refusal.empty() ? std::string_view {build_refusal}
+				                                   : (!refusal.empty() ? std::string_view {refusal} : "build_refused"));
+				note_result(false, false, true, "vertex", reason);
+			}
+			return;
+		}
+		if (m_spill != nullptr) {
+			SpillShaderModules(m_graphics.device, *m_spill, SplitDescriptorSets(m_graphics), *module, spirv,
+			                   plain_spirv);
+		}
+		bool     added              = false;
+		bool     skipped            = false;
+		uint64_t deferred_module_id = 0;
+		{
+			LockPrograms();
+			if (m_program_cache.contains(exact_key) ||
+			    FindCompiledModule(generic_key, specialization, record.push_data_cursor, true) != nullptr) {
+				DestroyModule(*module);
+				skipped = true;
+			} else {
+				auto       entry   = m_program_cache.find(generic_key);
+				const bool created = entry == m_program_cache.end();
+				if (created) {
+					entry = m_program_cache.try_emplace(generic_key, Program {}).first;
+					entry->second.UseLinkedPlan(std::move(*plan));
+				}
+				auto& program = entry->second;
+				if (program.skip_dispatch || program.call_source != nullptr) {
+					DestroyModule(*module);
+					skipped = true;
+				} else {
+					auto& added_module     = program.modules.emplace_back(std::move(*module));
+					added_module.plan      = program.resource_plan.get();
+					added_module.held_plan = program.resource_plan;
+					deferred_module_id     = added_module.id;
+					m_has_generic_graphics.store(true, std::memory_order_relaxed);
+					if (program.GenericModule(record.push_data_cursor) != nullptr) {
+						m_generic_graphics_stages.insert({generic_key.stage, generic_key.hash});
+					}
+					added = true;
+				}
+			}
+			UnlockPrograms();
+		}
+		if (deferred_module_id != 0) {
+			DeferRegistrationStore(deferred_module_id, generic_key, std::move(spirv), std::move(plain_spirv));
+		}
+		note_result(added, skipped, !added && !skipped, "vertex", "cache_insert_skipped");
+	}
 }
 
 bool PipelineCache::ProvideCode(uint64_t hash, std::span<const uint32_t> code, bool from_guest) {
@@ -5379,6 +6075,9 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
 		std::scoped_lock lock(state.mutex);
 		state.scanning.store(false, std::memory_order_release);
 		FinishStartupIfIdle();
+		if (!state.reg_jobs.empty()) {
+			state.available.notify_all();
+		}
 		if (!state.BulkWarmupActive() && state.running == 0 && state.dirty && state.save_deferred) {
 			state.save_deferred = false;
 			state.save_urgent   = true;
@@ -5478,6 +6177,9 @@ void PipelineCache::FinishStartupIfIdle() {
 	m_store.CheckpointIndex();
 	state.save_urgent = true;
 	state.save_available.notify_all();
+	if (!state.reg_jobs.empty() && state.reg_running == 0) {
+		state.available.notify_one();
+	}
 #if defined(ANYPS5_KYTY)
 	if (state.warm_manifest.Active()) {
 		const bool saved = state.warm_manifest.Save();
@@ -5562,6 +6264,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 		std::optional<AsyncPipelineJob> restore;
 		std::optional<ManifestState::ComputeJob> compute;
 		std::optional<ManifestState::DeferredCompile> deferred;
+		std::optional<ManifestState::RegistrationJob> reg_job;
 		std::optional<ManifestState::ScopedLookup>    lookup_guard;
 		bool                                     lower = false;
 #if defined(ANYPS5_KYTY)
@@ -5584,41 +6287,88 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			const auto eligible = [&](auto& jobs, auto small) {
 				return any_size() ? jobs.begin() : std::ranges::find_if(jobs, small);
 			};
-			if (!state.available.wait(lock, stop, [&] {
-				    if (state.admission_closed) return true;
-				    translate    = false;
-				    module_job   = state.module_jobs.end();
-				    pipeline_job = state.pipeline_jobs.end();
-				    restore_job  = m_restore_jobs.end();
-				    compile_job  = state.NextWantedCompile();
-				    if (compile_job) return true;
-				    if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
-					    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
-					                                    prefer_large);
-					    translate  = module_job != state.module_jobs.end();
-					    if (translate) return true;
-				    }
-				    if (any_size() && !state.large_compute.empty()) return true;
-				    const auto restore_eligible = [&](bool library) {
-					    return std::ranges::find_if(m_restore_jobs, [&](const AsyncPipelineJob& job) {
-						    return job.library == library &&
-						           (any_size() || (job.compute ? job.module->spirv_words <= LargeSpirvWords
-						                                       : small_stages(job.stages)));
-					    });
-				    };
-				    restore_job = restore_eligible(false);
-				    if (restore_job != m_restore_jobs.end()) return true;
-				    pipeline_job = eligible(state.pipeline_jobs, [&](auto job) {
-					    return small_stages(state.PipelineStages(state.warm_pipelines[job]));
-				    });
-				    if (pipeline_job != state.pipeline_jobs.end()) return true;
-				    restore_job = restore_eligible(true);
-				    if (restore_job != m_restore_jobs.end()) return true;
-				    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(), prefer_large);
-				    if (module_job != state.module_jobs.end()) return true;
-				    compile_job = state.NextBackgroundCompile();
-				    return compile_job.has_value();
-			    }) || stop.stop_requested() || state.admission_closed) {
+			bool                                                 take_reg = false;
+			std::optional<std::chrono::steady_clock::time_point> reg_cooldown;
+			const auto has_work = [&] {
+				if (state.admission_closed) return true;
+				translate    = false;
+				take_reg     = false;
+				module_job   = state.module_jobs.end();
+				pipeline_job = state.pipeline_jobs.end();
+				restore_job  = m_restore_jobs.end();
+				compile_job  = state.NextWantedCompile();
+				if (compile_job) return true;
+				if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
+					module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
+					                                prefer_large);
+					translate  = module_job != state.module_jobs.end();
+					if (translate) return true;
+				}
+				if (any_size() && !state.large_compute.empty()) return true;
+				const auto restore_eligible = [&](bool library) {
+					return std::ranges::find_if(m_restore_jobs, [&](const AsyncPipelineJob& job) {
+						return job.library == library &&
+						       (any_size() || (job.compute ? job.module->spirv_words <= LargeSpirvWords
+						                                   : small_stages(job.stages)));
+					});
+				};
+				restore_job = restore_eligible(false);
+				if (restore_job != m_restore_jobs.end()) return true;
+				pipeline_job = eligible(state.pipeline_jobs, [&](auto job) {
+					return small_stages(state.PipelineStages(state.warm_pipelines[job]));
+				});
+				if (pipeline_job != state.pipeline_jobs.end()) return true;
+				restore_job = restore_eligible(true);
+				if (restore_job != m_restore_jobs.end()) return true;
+				module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(), prefer_large);
+				if (module_job != state.module_jobs.end()) return true;
+				compile_job = state.NextBackgroundCompile();
+				if (compile_job.has_value()) return true;
+				if (!state.startup && !state.scanning.load(std::memory_order_acquire) && !state.reg_jobs.empty() &&
+				    state.reg_running == 0 && state.running == 0 && state.compile_queue.Empty()) {
+					if (state.reg_compiled >= ManifestState::MaxRegistrationCompiled) {
+						state.reg_skipped_budget += static_cast<uint32_t>(state.reg_jobs.size());
+						state.reg_jobs.clear();
+						state.reg_done.notify_all();
+						return false;
+					}
+					const auto now = std::chrono::steady_clock::now();
+					if (!state.ForegroundBusyLocked(now)) {
+						reg_cooldown.reset();
+						take_reg = true;
+						return true;
+					}
+					if (state.admission.ForegroundWaiting() == 0 && state.admission.ForegroundRunning() == 0 &&
+					    state.admission.PromotedWaiting() == 0 && !state.HasPendingLookups() &&
+					    state.ForegroundRecentlyActive(now)) {
+						reg_cooldown = state.last_foreground_activity + ManifestState::RegistrationForegroundCooldown;
+					} else {
+						reg_cooldown.reset();
+					}
+				} else {
+					reg_cooldown.reset();
+				}
+				return false;
+			};
+			bool woke = false;
+			for (;;) {
+				reg_cooldown.reset();
+				if (has_work()) {
+					woke = true;
+					break;
+				}
+				if (reg_cooldown) {
+					if (state.available.wait_until(lock, stop, *reg_cooldown, has_work)) {
+						woke = true;
+						break;
+					}
+					if (stop.stop_requested()) break;
+					continue;
+				}
+				woke = state.available.wait(lock, stop, has_work);
+				break;
+			}
+			if (!woke || stop.stop_requested() || state.admission_closed) {
 				if (stop.stop_requested()) return;
 				compile_job = state.compile_queue.Front();
 				if (!compile_job) return;
@@ -5635,7 +6385,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			} else if (restore_job != m_restore_jobs.end()) {
 				restore = *restore_job;
 				m_restore_jobs.erase(restore_job);
-			} else {
+			} else if (pipeline_job != state.pipeline_jobs.end() || module_job != state.module_jobs.end()) {
 				pipeline = pipeline_job != state.pipeline_jobs.end() &&
 				           (module_job == state.module_jobs.end() ||
 				            state.PipelineRank(*pipeline_job) <= state.module_rank[*module_job]);
@@ -5644,9 +6394,18 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				index = *selected;
 				jobs.erase(selected);
 				if (!pipeline) state.TakeModuleCode(index, code, back_code);
+			} else if (take_reg && !state.reg_jobs.empty()) {
+				reg_job = std::move(state.reg_jobs.front());
+				state.reg_jobs.pop_front();
+			} else {
+				continue;
 			}
-			state.running++;
-			if (!deferred && state.defer_before_lookups && (compute || restore || pipeline)) {
+			if (reg_job) {
+				state.reg_running++;
+			} else {
+				state.running++;
+			}
+			if (!deferred && !reg_job && state.defer_before_lookups && (compute || restore || pipeline)) {
 				lookup_guard.emplace(state, true);
 			}
 			lower = !background && state.admission.Playing();
@@ -5661,7 +6420,9 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 #endif
 		t_manifest_deferred  = false;
 		t_manifest_compiling = deferred.has_value();
-		if (deferred) {
+		if (reg_job) {
+			RunRegistrationPrecompile(reg_job->hash, reg_job->code, reg_job->registration, stop);
+		} else if (deferred) {
 			deferred->run(stop);
 		} else if (compute) {
 			CreateManifestComputePipeline(*compute->module, compute->from_assets, stop);
@@ -5685,22 +6446,40 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 		lookup_guard.reset();
 		{
 			std::scoped_lock lock(state.mutex);
-			state.running--;
-			const bool left = std::exchange(t_manifest_deferred, false);
-			if (deferred) state.compile_queue.Done();
-			if (state.startup && (deferred ? deferred->counted : !left)) {
-				++state.startup_done;
-				if (state.startup_wait) state.startup_wait->last_progress = std::chrono::steady_clock::now();
-			}
-			if (deferred) state.available.notify_all();
-			FinishStartupIfIdle();
-			if (!state.BulkWarmupActive() && state.running == 0 && state.dirty && state.save_deferred) {
-				state.save_deferred = false;
-				state.save_urgent   = true;
-				state.save_available.notify_all();
+			if (reg_job) {
+				state.reg_running--;
+				if (!state.reg_jobs.empty() && state.reg_running == 0 && state.running == 0) {
+					state.available.notify_one();
+				}
+				if (state.reg_jobs.empty() && state.reg_running == 0 && state.compile_queue.Empty() && state.running == 0) {
+					state.reg_done.notify_all();
+				}
+			} else {
+				state.running--;
+				const bool left = std::exchange(t_manifest_deferred, false);
+				if (deferred) state.compile_queue.Done();
+				if (state.startup && (deferred ? deferred->counted : !left)) {
+					++state.startup_done;
+					if (state.startup_wait) state.startup_wait->last_progress = std::chrono::steady_clock::now();
+				}
+				if (deferred) state.available.notify_all();
+				if (state.running == 0 && !state.reg_jobs.empty() && state.reg_running == 0) {
+					state.available.notify_one();
+				}
+				if (state.reg_jobs.empty() && state.reg_running == 0 && state.compile_queue.Empty() && state.running == 0) {
+					state.reg_done.notify_all();
+				}
+				FinishStartupIfIdle();
+				if (!state.BulkWarmupActive() && state.running == 0 && state.dirty && state.save_deferred) {
+					state.save_deferred = false;
+					state.save_urgent   = true;
+					state.save_available.notify_all();
+				}
 			}
 		}
-		ManifestProgress(false);
+		if (!reg_job) {
+			ManifestProgress(false);
+		}
 	}
 }
 
@@ -6599,7 +7378,7 @@ void PipelineCache::PrepareManifestLibraries(const GraphicsPipelineKey& key, con
 #endif
 
 void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop,
-                                                  bool resumed) {
+                                                  bool resumed, bool registration) {
 	if (!m_compile_compute_pipelines) return;
 #if defined(ANYPS5_KYTY)
 	std::atomic_ref<bool>(module.pipeline_requested).store(true, std::memory_order_relaxed);
@@ -6677,9 +7456,11 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 			std::scoped_lock lock(state.mutex);
 			state.compute_promotion.Compile(module.id);
 		}
-		const auto ticket = state.Admit(stop, module.spirv_words, true, ManifestState::Source::Manifest,
-		                                [&] { return state.compute_promotion.Wanted(module.id); },
-		                                Deferrable(&deferred));
+		const auto ticket = registration
+		                        ? state.AdmitRegistration(stop, module.spirv_words, true)
+		                        : state.Admit(stop, module.spirv_words, true, ManifestState::Source::Manifest,
+		                                      [&] { return state.compute_promotion.Wanted(module.id); },
+		                                      Deferrable(&deferred));
 		admitted = static_cast<bool>(ticket);
 		if (admitted) {
 			const auto mode = m_graphics.precache_rebuild_vulkan || resumed ? ComputePipelineCacheMode::Full
@@ -6743,6 +7524,11 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		} else if (!ran) {
 #endif
 			m_claimed_compute.erase(module.id);
+#if defined(ANYPS5_KYTY)
+			if (!admitted) {
+				std::atomic_ref<bool>(module.pipeline_requested).store(false, std::memory_order_relaxed);
+			}
+#endif
 		}
 		m_async_pending_compute.erase(module.id);
 	}
@@ -6904,6 +7690,14 @@ void PipelineCache::ManifestProgress(bool force) {
 	            MemoryTelemetry::released_pipelines.load(std::memory_order_relaxed), m_use_order != nullptr ? m_use_order->startup : 0u);
 #endif
 	LogSrtWalkers(idle ? "when the manifest is idle" : "when the manifest stops");
+	if (state.reg_queued != 0 || state.reg_skipped_large != 0 || state.reg_skipped_budget != 0 ||
+	    state.reg_dropped_full != 0) {
+		ManifestLog("[kyty-reg-precompile] queued={} compiled={} persisted={} skipped_cached={} "
+		            "skipped_large={} skipped_budget={} yielded={} failed={} dropped_full={}",
+		            state.reg_queued, state.reg_compiled, state.reg_persisted, state.reg_skipped_cached,
+		            state.reg_skipped_large, state.reg_skipped_budget, state.reg_yielded, state.reg_failed,
+		            state.reg_dropped_full);
+	}
 }
 
 void PipelineCache::RecordModule(const ProgramKey&                       key,

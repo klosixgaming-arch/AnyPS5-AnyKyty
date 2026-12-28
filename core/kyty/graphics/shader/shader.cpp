@@ -134,6 +134,19 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	const auto hash = XXH3_64bits(binary, mapped.code_size_bytes);
 	mapped.vertex_error =
 	    ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, mapped.vertex);
+	if (mapped.registration.has_vertex) {
+		if (mapped.vertex_error != nullptr) {
+			mapped.registration.has_vertex = false;
+		} else if (mapped.vertex.vertex_attrib_reg >= 0) {
+			mapped.registration.vertex.has_dynamic_fetch = true;
+			mapped.registration.vertex.fetch_attrib_reg  = mapped.vertex.vertex_attrib_reg;
+			mapped.registration.vertex.fetch_buffer_reg  = mapped.vertex.vertex_buffer_reg;
+		} else {
+			mapped.registration.vertex.has_dynamic_fetch = false;
+			mapped.registration.vertex.fetch_attrib_reg  = 0;
+			mapped.registration.vertex.fetch_buffer_reg  = 0;
+		}
+	}
 	{
 		std::scoped_lock lock(g_shader_map_mutex);
 		(*g_shader_map)[addr] = {mapped, hash};
@@ -142,7 +155,8 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	std::scoped_lock listener_lock(g_shader_listener_mutex);
 	if (g_shader_listener != nullptr) {
 		g_shader_listener(g_shader_listener_userdata, hash,
-		                  std::span(binary, mapped.code_size_bytes / sizeof(uint32_t)));
+		                  std::span(binary, mapped.code_size_bytes / sizeof(uint32_t)),
+		                  &mapped.registration);
 	}
 }
 
@@ -167,7 +181,8 @@ void ShaderSetMapListener(ShaderMapListener listener, void* userdata) {
 	for (const auto& [addr, entry]: *g_shader_map) {
 		listener(userdata, entry.hash,
 		         std::span(reinterpret_cast<const uint32_t*>(addr),
-		                   entry.data.code_size_bytes / sizeof(uint32_t)));
+		                   entry.data.code_size_bytes / sizeof(uint32_t)),
+		         &entry.data.registration);
 	}
 }
 

@@ -995,6 +995,14 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_auto_precook COMMAND kyty_shim_auto_precook_tests)
     set_tests_properties(kyty_shim_auto_precook PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "kyty_shim_auto_precook: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/RegistrationPrecompile.cpp)
+    add_test_executable(kyty_shim_registration_precompile_tests ${CMAKE_CURRENT_SOURCE_DIR}/RegistrationPrecompileMain.cpp)
+    configure_host_test_executable(kyty_shim_registration_precompile_tests)
+    target_link_libraries(kyty_shim_registration_precompile_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_registration_precompile COMMAND kyty_shim_registration_precompile_tests)
+    set_tests_properties(kyty_shim_registration_precompile PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_registration_precompile: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)

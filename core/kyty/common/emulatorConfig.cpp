@@ -97,6 +97,10 @@ bool AutoPrecookEnabled() {
 	return g_config->auto_precook_enabled;
 }
 
+bool RegistrationPrecompileEnabled() {
+	return g_config->registration_precompile_enabled;
+}
+
 bool PipelineManifestEnabled() {
 	return g_config->pipeline_manifest_enabled;
 }

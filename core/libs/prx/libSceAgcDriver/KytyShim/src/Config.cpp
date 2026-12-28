@@ -56,6 +56,7 @@ constexpr Flag Flags[] = {
     {"KYTY_SHADER_VALIDATION", &Options::shader_validation_enabled},
     {"KYTY_SHADER_CACHE", &Options::shader_cache_enabled},
     {"KYTY_AUTO_PRECOOK", &Options::auto_precook_enabled},
+    {"KYTY_REGISTRATION_PRECOMPILE", &Options::registration_precompile_enabled},
     {"KYTY_PIPELINE_MANIFEST", &Options::pipeline_manifest_enabled},
     {"KYTY_RECORD_PIPELINE_MANIFEST", &Options::pipeline_manifest_record},
     {"KYTY_STRICT_PIPELINE_MANIFEST", &Options::pipeline_manifest_strict},

@@ -381,13 +381,38 @@ struct Shader {
 	uint8_t              num_sh_registers;
 };
 
+struct ShaderRegistrationInfo {
+	struct Compute {
+		uint32_t threads[3] {};
+		uint32_t rsrc1    = 0;
+		uint32_t rsrc2    = 0;
+		uint32_t modifier = 0;
+		uint32_t scratch  = 0;
+	};
+	struct Vertex {
+		uint32_t user_sgpr           = 0;
+		uint32_t lds_size_dwords     = 0;
+		uint32_t wave_size           = 64;
+		uint32_t scratch_size_dwords = 0;
+		uint32_t pa_cl_vs_out_cntl   = 0;
+		int      fetch_attrib_reg    = 0;
+		int      fetch_buffer_reg    = 0;
+		bool     has_dynamic_fetch   = false;
+	};
+	bool    has_compute = false;
+	bool    has_vertex  = false;
+	Compute compute {};
+	Vertex  vertex {};
+};
+
 struct ShaderMappedData {
 	Prospero::ShaderBinaryType type {};
-	ShaderUserData* user_data           = nullptr;
-	ShaderSemantic* input_semantics     = nullptr;
-	uint32_t        num_input_semantics = 0;
-	uint32_t        code_size_bytes     = 0;
-	uint32_t        scratch_size_dwords = 0;
+	ShaderUserData*        user_data           = nullptr;
+	ShaderSemantic*        input_semantics     = nullptr;
+	uint32_t               num_input_semantics = 0;
+	uint32_t               code_size_bytes     = 0;
+	uint32_t               scratch_size_dwords = 0;
+	ShaderRegistrationInfo registration {};
 };
 
 void ShaderInit();
@@ -404,7 +429,8 @@ uint32_t ShaderPixelExportTarget(uint32_t shader_mask, uint32_t export_index);
 uint32_t ShaderPixelPackedBlendSlots(const ShaderPixelInputInfo& info);
 #endif
 
-using ShaderMapListener = void (*)(void* userdata, uint64_t hash, std::span<const uint32_t> code);
+using ShaderMapListener = void (*)(void* userdata, uint64_t hash, std::span<const uint32_t> code,
+                                   const ShaderRegistrationInfo* registration);
 void ShaderSetMapListener(ShaderMapListener listener, void* userdata);
 
 void     ShaderDbgDumpInputInfo(const ShaderVertexInputInfo& info);
