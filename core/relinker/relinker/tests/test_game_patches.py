@@ -157,7 +157,7 @@ def main():
         (root / "in" / "picker" / "picker.bin").write_bytes(image)
         (root / "in" / "sce_module").mkdir()
         (root / "p.toml").write_text(patch_text(address, expected, "flip_bit") + patch_text(address, expected, target="picker/picker.bin").replace("format = 1\n", "", 1))
-        result = run("--windows", "--executable", "picker/picker.bin", "--patches", str(root / "p.toml"), str(source), str(output))
+        result = run("--windows", "--no-frame-red-zone", "--executable", "picker/picker.bin", "--patches", str(root / "p.toml"), str(source), str(output))
         assert result.returncode == 0, (result.stdout, result.stderr)
         manifest = output.parent / "app.patches.toml"
         text = manifest.read_text(encoding="utf-8")

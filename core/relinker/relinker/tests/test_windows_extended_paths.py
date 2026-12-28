@@ -28,7 +28,7 @@ def main():
             output = root / (name + ".exe")
 
             plan = subprocess.run(
-                [str(relinker), "--dry-run-json", "--windows", "--module-dir", "Media/Plugins",
+                [str(relinker), "--dry-run-json", "--windows", "--no-frame-red-zone", "--module-dir", "Media/Plugins",
                  prefix + str(source), prefix + str(output)],
                 capture_output=True, text=True, encoding="utf-8", timeout=20
             )
@@ -39,7 +39,7 @@ def main():
             assert not expected.exists() and not output.exists()
 
             result = subprocess.run(
-                [str(relinker), "--skip-sce-module", "--windows", "--registry",
+                [str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", "--registry",
                  prefix + str(source), prefix + str(output)],
                 capture_output=True,
                 text=True,
@@ -58,7 +58,7 @@ def main():
         long_output = Path("\\\\?\\" + str(root)) / ("long output " + "x" * 225 + ".exe")
         assert len(str(long_output)) > 260
         result = subprocess.run(
-            [str(relinker), "--skip-sce-module", "--windows", "--autorun", str(source), str(long_output)],
+            [str(relinker), "--skip-sce-module", "--windows", "--no-frame-red-zone", "--autorun", str(source), str(long_output)],
             capture_output=True, text=True, encoding="utf-8", timeout=20,
             env=dict(os.environ, ANYPS5_AUTORUN_NO_PAUSE="1"),
         )

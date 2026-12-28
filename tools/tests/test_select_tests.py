@@ -85,7 +85,7 @@ class SharedTargetTests(unittest.TestCase):
                     self.assertIn(reason, entries)
 
 
-@unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs cmake, ctest, ninja, and a C compiler")
 class SelectFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -156,8 +156,8 @@ class SelectTests(SelectFixture):
                 self.assertIsNone(selected)
                 self.assertIn(changed, output)
 
-@unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
-                     "needs CMake, Ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
+                     "needs CMake, CTest, Ninja and a C compiler")
 class NestedBuildTests(unittest.TestCase):
     def assert_header_selected(self, directory, source, build):
         graph = directory / "graph.json"
@@ -582,7 +582,7 @@ class SelectArgumentTests(SelectFixture):
 
 
 
-@unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs cmake, ctest, ninja, and a C compiler")
 class FixtureBuildTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -662,7 +662,7 @@ class FixtureBuildTests(unittest.TestCase):
             self.assertIn(name, output)
 
 
-@unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs cmake, ctest, ninja, and a C compiler")
 class NonAsciiDirectoryTests(unittest.TestCase):
     def test_header_under_a_non_ascii_directory_is_an_input_of_its_tests(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1170,7 +1170,7 @@ class CaseInsensitivePathTests(unittest.TestCase):
                              build.key(os.path.join("tests", "MemoryPoolTest.exe")))
 
 
-@unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs cmake, ctest, ninja, and a C compiler")
 class LinkedDirectoryTests(unittest.TestCase):
     def test_header_the_compiler_reports_under_the_resolved_root_is_an_input_of_its_tests(self):
         with tempfile.TemporaryDirectory() as directory:

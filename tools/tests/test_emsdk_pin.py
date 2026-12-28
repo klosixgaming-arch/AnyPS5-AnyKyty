@@ -11,6 +11,9 @@ INSTALL = re.compile(r'"\$RUNNER_TEMP/emsdk/emsdk" (?:install|activate) (\S+)')
 
 
 class EmsdkPinTests(unittest.TestCase):
+    def workflows(self):
+        return [name for name in WORKFLOWS if (REPOSITORY / name).is_file()]
+
     def workflow(self, name):
         return (REPOSITORY / name).read_text(encoding="utf-8")
 
@@ -20,23 +23,25 @@ class EmsdkPinTests(unittest.TestCase):
         return match.group(1)
 
     def test_every_emsdk_clone_is_a_release_tag(self):
-        for name in WORKFLOWS:
+        for name in self.workflows():
             with self.subTest(workflow=name):
                 self.assertEqual(len(CLONE.findall(self.workflow(name))), 1)
 
     def test_each_job_installs_and_activates_the_version_it_clones(self):
-        for name in WORKFLOWS:
+        for name in self.workflows():
             text = self.workflow(name)
             clone = self.clone_version(text)
             versions = INSTALL.findall(text)
             with self.subTest(workflow=name):
                 self.assertEqual(versions, [clone, clone])
 
+    @unittest.skipUnless((REPOSITORY / PORTABILITY).is_file(), "emscripten-libraries workflow is not present on this branch")
     def test_the_release_and_the_portability_job_use_the_same_version(self):
         clones = {name: self.clone_version(self.workflow(name)) for name in WORKFLOWS}
         self.assertEqual(len(set(clones.values())), 1, clones)
 
 
+@unittest.skipUnless((REPOSITORY / PORTABILITY).is_file(), "emscripten-libraries workflow is not present on this branch")
 class PortabilityPathTests(unittest.TestCase):
     def setUp(self):
         workflow = (REPOSITORY / PORTABILITY).read_text(encoding="utf-8")

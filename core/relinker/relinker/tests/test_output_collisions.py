@@ -38,7 +38,7 @@ def prepare(case, windows):
         paths["desktop"] = Path(f"{output}.desktop")
     for path in paths.values():
         path.parent.mkdir(parents=True, exist_ok=True)
-    options = ["--windows", "--windows-diagnostics"] if windows else []
+    options = ["--windows", "--no-frame-red-zone", "--windows-diagnostics"] if windows else []
     command = [*options, "--registry", str(source), str(output)]
     return command, paths, {source: source.read_bytes(), module: module.read_bytes()}
 
@@ -375,7 +375,7 @@ def main():
                 for path in outputs:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(b"previous output")
-            result = subprocess.run([str(relinker), *(["--windows"] if windows else []), "--registry",
+            result = subprocess.run([str(relinker), *(["--windows", "--no-frame-red-zone"] if windows else []), "--registry",
                                      "--executable", secondary.name, str(source), str(outputs[0])], cwd=case,
                                     capture_output=True, text=True, timeout=20)
             assert result.returncode == 2 and "Output paths collide" in result.stderr, (
@@ -432,7 +432,7 @@ def main():
                 output = case / name
                 if existing:
                     output.write_bytes(b"previous output")
-                result = subprocess.run([str(relinker), "--windows", "--windows-diagnostics", "--skip-sce-module",
+                result = subprocess.run([str(relinker), "--windows", "--no-frame-red-zone", "--windows-diagnostics", "--skip-sce-module",
                                          str(source), str(output)], cwd=case,
                                         capture_output=True, text=True, timeout=20)
                 assert result.returncode == 2 and "Output paths collide" in result.stderr, (result.stdout, result.stderr)
@@ -452,7 +452,7 @@ def main():
             if existing:
                 output.write_bytes(b"previous executable")
                 diagnostics.write_bytes(b"previous diagnostics")
-            result = subprocess.run([str(relinker), "--windows", "--windows-diagnostics", "--skip-sce-module",
+            result = subprocess.run([str(relinker), "--windows", "--no-frame-red-zone", "--windows-diagnostics", "--skip-sce-module",
                                      str(source), str(output)], cwd=case,
                                     capture_output=True, text=True, timeout=20)
             assert result.returncode == 0, (result.stdout, result.stderr)
