@@ -1601,6 +1601,9 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
 		if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 		if (GetScheduler().NeedsBegin()) BindState(operation.state);
+		if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
+			m_renderer.ApplyReplayedWrites();
+		}
 		m_renderer.NoteOperation(operation.submit_id, operation.after_wait,
 		                         operation.after_cpu_wait || operation.after_acquire);
 		auto& executor = m_renderer.GetRenderExecutor();
@@ -1621,6 +1624,9 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		}
 		crumb.reset();
 		m_renderer.GetBufferCache().CommitWriteTicks();
+		if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
+			m_renderer.ApplyReplayedWrites();
+		}
 		return;
 	}
 	m_renderer.GetBufferCache().PaceGuestMirror();
@@ -1628,6 +1634,9 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
 	if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 	BindState(operation.state);
+	if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
+		m_renderer.ApplyReplayedWrites();
+	}
 	m_renderer.GetRenderExecutor().SetTableTicket(operation.table_ticket);
 	m_renderer.NoteOperation(operation.submit_id, operation.after_wait,
 	                         operation.after_cpu_wait || operation.after_acquire);
@@ -1741,6 +1750,9 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		} else {
 			copies->FlushExternal();
 		}
+	}
+	if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
+		m_renderer.ApplyReplayedWrites();
 	}
 }
 
@@ -3047,7 +3059,50 @@ bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) 
 		}
 		target = m_emitted.load(std::memory_order_acquire);
 	}
-	if (!m_pipelined) return true;
+	if (!m_pipelined) {
+		if (!IsStopping() && m_renderer.HasReplayedWrites()) {
+			if (unlimited) {
+				bool                  pushed = false;
+				std::binary_semaphore done {0};
+				{
+					Common::LockGuard lock(m_queue_mutex);
+					if (m_accepting && !m_stopping) {
+						m_commands.push_back([this, &done] {
+							m_renderer.ApplyReplayedWrites();
+							done.release();
+						});
+						m_pending_commands.fetch_add(1, std::memory_order_release);
+						m_work_epoch.fetch_add(1, std::memory_order_release);
+						m_work_available.Signal();
+						pushed = true;
+					}
+				}
+				if (pushed) {
+					done.acquire();
+				}
+			} else {
+				bool pushed = false;
+				{
+					Common::LockGuard lock(m_queue_mutex);
+					if (m_accepting && !m_stopping) {
+						m_commands.push_back([this] { m_renderer.ApplyReplayedWrites(); });
+						m_pending_commands.fetch_add(1, std::memory_order_release);
+						m_work_epoch.fetch_add(1, std::memory_order_release);
+						m_work_available.Signal();
+						pushed = true;
+					}
+				}
+				if (pushed) {
+					while (!IsStopping() && m_renderer.HasReplayedWrites()) {
+						const auto now = Clock::now();
+						if (now >= deadline) return false;
+						std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(1)));
+					}
+				}
+			}
+		}
+		return true;
+	}
 	if (unlimited) {
 		WaitForExecution(target);
 		if (!IsStopping() && m_renderer.HasReplayedWrites()) {
@@ -3265,6 +3320,9 @@ void GuestGpu::ThreadRun(void* data) {
 			return gpu->Process(submission);
 		}();
 		if (complete) {
+		}
+		if (!gpu->m_pipelined && gpu->m_renderer.HasReplayedWrites()) {
+			gpu->m_renderer.ApplyReplayedWrites();
 		}
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
