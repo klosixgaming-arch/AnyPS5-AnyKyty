@@ -549,6 +549,7 @@ struct RenderExecutor::TableXpr {
 	uint64_t                     ring_gpu_gen = UINT64_MAX;
 	uint64_t                     ring_tick = UINT64_MAX;
 	uint64_t                     ring_lap = UINT64_MAX;
+	TableCount::Batch            count_batch;
 };
 void RenderExecutor::TableMemoRetired() {
 	if (m_table_xpr) ++m_table_xpr->memo_epoch;
@@ -3523,6 +3524,7 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
                                 bool primitive_restart_enable, const RenderState& rendering,
                                 const DynamicState& dynamic_state, const char* unstorable) {
 	auto& table = OwnTable();
+	const TableCount::UseBatch count_scope {&table.count_batch};
 	auto* pair  = std::exchange(table.store, nullptr);
 	if (pair == nullptr) return;
 	Spec::Refuse("store: called");
@@ -3946,6 +3948,7 @@ void TableReportIfDue(uint64_t frame, uint64_t now) {
 	    !g_table_line.compare_exchange_strong(last, now, std::memory_order_relaxed))
 		return;
 	const auto frames = frame - g_table_line_frame.exchange(frame, std::memory_order_relaxed);
+	TableCount::FlushCurrent();
 	const auto events = TableTake(TableCount::Event);
 	const auto pairs  = TableTake(TableCount::PairRefused);
 	const auto draws  = TableTake(TableCount::DrawRefused);
@@ -3977,6 +3980,7 @@ void TableReportIfDue(uint64_t frame, uint64_t now) {
 }
 
 void RenderExecutor::TableNoteNormalDraw(const DrawIndirectArgs& indirect, bool indexed, uint64_t started) noexcept {
+	const TableCount::UseBatch count_scope {m_table_xpr ? &m_table_xpr->count_batch : nullptr};
 	const auto now = TableNoteTime(TableTimeNormal, started);
 	Spec::Refuse(!indexed                         ? "normal: non-indexed"
 	             : indirect.address == 0          ? "normal: direct"
@@ -4020,6 +4024,7 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
                                  uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type,
                                  const DrawIndexArgs* direct, bool clean, const ShaderIndirectOffsets& offsets,
                                  const uint32_t* run_offsets) {
+	const TableCount::UseBatch count_scope {m_table_xpr ? &m_table_xpr->count_batch : nullptr};
 	bool drawn = false;
 	struct DrawnHint {
 		std::atomic<uint64_t>& slot;
