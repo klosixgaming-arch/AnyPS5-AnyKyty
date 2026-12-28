@@ -7,6 +7,7 @@
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 
 #include <algorithm>
@@ -150,7 +151,9 @@ PipelineLibraries::~PipelineLibraries() {
 	}
 	for (const auto& layout: m_layouts | std::views::values) {
 		m_graphics.device.destroyPipelineLayout(layout.pipeline_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(layout.descriptor_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(layout.descriptor_set_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(layout.fragment_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(layout.fragment_set_layout, nullptr);
 	}
 }
@@ -616,10 +619,18 @@ bool PipelineLibraries::Linkable(const GraphicsPipelineKey& key, const Stages& s
 	return fragment_ready && pre_rasterization_ready;
 }
 
-bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile) {
+bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile,
+                                      bool* built) {
+	if (built != nullptr) {
+		*built = false;
+	}
 	{
-		std::lock_guard lock(m_mutex);
+		std::unique_lock lock(m_mutex);
+		m_done.wait(lock, [&] { return library->state != Library::State::Building; });
 		if (library->state != Library::State::Queued) {
+			if (built != nullptr) {
+				*built = (library->state == Library::State::Ready);
+			}
 			return true;
 		}
 		if (!compile && library->cache_missed) {
@@ -629,7 +640,13 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 		library->restoring = !compile;
 	}
 	if (!Build(library, compile ? BuildMode::RecordedCompile : BuildMode::RecordedCached)) {
+		if (built != nullptr) {
+			*built = false;
+		}
 		return compile;
+	}
+	if (built != nullptr) {
+		*built = true;
 	}
 	BuiltGraphicsPipelineLibrary released;
 	const bool                   vram_pressure = m_graphics.CanReportMemoryUsage() && [&] {
@@ -724,8 +741,9 @@ bool PipelineLibraries::ReadyBinaryHashes(const GraphicsPipelineKey& key, const 
 }
 
 bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile,
-                                     uint64_t* binary_hash) {
+                                     uint64_t* binary_hash, bool* built) {
 	if (binary_hash != nullptr) *binary_hash = 0;
+	if (built != nullptr) *built = false;
 	if (!StagePart(key, stages)) {
 		return true;
 	}
@@ -738,10 +756,12 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 	if (!compile) {
 		m_stage_requested[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
 	}
-	auto       part_key = LibraryPartKey(part, key, stages, layout);
-	const auto library  = Request(part, std::string(part_key), key, stages, native, layout, false, Origin::Recorded);
-	const bool ok       = BuildRecorded(library, part_key, compile);
-	if (ok && binary_hash != nullptr) {
+	auto       part_key  = LibraryPartKey(part, key, stages, layout);
+	const auto library   = Request(part, std::string(part_key), key, stages, native, layout, false, Origin::Recorded);
+	bool       was_built = false;
+	const bool ok        = BuildRecorded(library, part_key, compile, &was_built);
+	if (built != nullptr) *built = was_built;
+	if (ok && was_built && binary_hash != nullptr) {
 		std::lock_guard lock(m_mutex);
 		*binary_hash = library->binary_hash;
 	}

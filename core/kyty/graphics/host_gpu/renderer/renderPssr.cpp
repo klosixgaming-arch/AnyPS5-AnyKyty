@@ -4,6 +4,7 @@
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -87,6 +88,7 @@ RenderExecutor::~RenderExecutor() {
 		device.destroyDescriptorUpdateTemplate(update_template, nullptr);
 	}
 	for (const auto& [signature, layout]: m_table_source_layouts) {
+		DescriptorHeap::UnregisterLayout(layout);
 		device.destroyDescriptorSetLayout(layout, nullptr);
 	}
 }

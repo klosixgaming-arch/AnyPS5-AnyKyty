@@ -107,8 +107,10 @@ bool ParseRecipeHeader(std::span<const uint8_t> data, size_t header_at, size_t h
 	return true;
 }
 
+}
+
 bool WriteAtomicBytes(const std::filesystem::path& path, std::span<const uint8_t> bytes) {
-	if (path.empty()) {
+	if (path.empty() || bytes.size() > std::numeric_limits<uint32_t>::max()) {
 		return false;
 	}
 	const auto parent = path.parent_path();
@@ -145,8 +147,6 @@ bool WriteAtomicBytes(const std::filesystem::path& path, std::span<const uint8_t
 		return false;
 	}
 	return true;
-}
-
 }
 
 std::filesystem::path AutoPrecookReceiptPath(const std::filesystem::path& cache_dir, const std::string& stem) {

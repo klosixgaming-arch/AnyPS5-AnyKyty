@@ -2977,7 +2977,9 @@ bool ComputePipelineOnDisk(GraphicContext& graphics, const ShaderModule& module)
 	                   vk::Result::eSuccess;
 	MemoryTelemetry::Destroy(graphics.device, probe.pipeline);
 	graphics.device.destroyPipelineLayout(probe.pipeline_layout, nullptr);
+	DescriptorHeap::UnregisterLayout(probe.descriptor_set_layout);
 	graphics.device.destroyDescriptorSetLayout(probe.descriptor_set_layout, nullptr);
+	DescriptorHeap::UnregisterLayout(probe.fragment_set_layout);
 	graphics.device.destroyDescriptorSetLayout(probe.fragment_set_layout, nullptr);
 	return found;
 }
@@ -3021,7 +3023,9 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 	}
 	MemoryTelemetry::Destroy(graphics.device, pipeline.pipeline);
 	graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	DescriptorHeap::UnregisterLayout(pipeline.descriptor_set_layout);
 	graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	DescriptorHeap::UnregisterLayout(pipeline.fragment_set_layout);
 	graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
 	pipeline = {};
 	return false;

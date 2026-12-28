@@ -1005,6 +1005,7 @@ private:
 		const char* route                = nullptr;
 		bool        driver_cache_written = true;
 		bool        cache_restorable     = false;
+		bool        queue_optimized      = false;
 	};
 	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
 	std::chrono::steady_clock::time_point m_use_logged {};
@@ -1294,7 +1295,8 @@ private:
 	void                             AddGenericSamplerForm(ManifestModule sister, std::span<const uint32_t> words);
 	void                             AddDeferredSamplerForms();
 	void                         QueueStoredStageLibraries();
-	void CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed = false);
+	void CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed = false,
+	                                uint32_t manifest_index = UINT32_MAX);
 	void PrepareManifestLibraries(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
 	                              bool from_assets, const std::stop_token& stop, bool resumed);
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_pending_graphics;
@@ -1327,13 +1329,13 @@ private:
 	[[nodiscard]] bool TakeReleasedGraphics(const GraphicsPipelineKey& key);
 	[[nodiscard]] bool TakeReleasedCompute(uint64_t module_id);
 	void               NoteReleasedReuse(bool reused, const char* kind, uint64_t key);
-	void               DestroyPreparedPipeline(Pipeline& pipeline) const;
 	size_t             ReleaseCachedReadyPipelines();
 	void               RehydrateReleasedComputeAhead(std::span<const ShaderModule* const> modules);
 	void               RehydrateReleasedGraphicsAhead(uint64_t stage_module_id);
 	size_t             QueueReleasedGraphicsRehydrates(uint64_t stage_module_id, size_t limit);
 	void               PreRehydrateWarmPipelines(bool has_headroom);
 #endif
+	void               DestroyPreparedPipeline(Pipeline& pipeline) const;
 	std::unordered_set<uint64_t>                                               m_async_asked_compute;
 	std::mutex                                                       m_async_mutex;
 	std::condition_variable                                          m_async_available;
@@ -1463,9 +1465,11 @@ private:
 	enum class GraphicsProbe { Whole, ReadyLibraries, CachedLibraries };
 	bool CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                               const std::array<const ShaderModule*, 4>& stages,
-	                               GraphicsProbe probe = GraphicsProbe::ReadyLibraries);
+	                               GraphicsProbe probe = GraphicsProbe::ReadyLibraries,
+	                               bool* queue_optimized = nullptr);
 	bool CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
-	                                const std::array<const ShaderModule*, 4>& stages);
+	                                const std::array<const ShaderModule*, 4>& stages,
+	                                bool* queue_optimized = nullptr);
 	Pipeline* CachedReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
 	                                      const HW::Shader& shaders, uint64_t shader_hash, bool released);
 	Pipeline* LinkReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,

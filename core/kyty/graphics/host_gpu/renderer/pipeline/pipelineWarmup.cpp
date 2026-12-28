@@ -347,10 +347,7 @@ void PipelineCache::WarmUpNativePipelines() {
 		CreateGraphicsPipelineLayout(m_graphics, pipeline, key, stages);
 		const auto result = CreateGraphicsPipelineWhole(m_graphics, pipeline, key, stages, m_driver_cache, {}, pipeline.pipeline);
 		if (result != vk::Result::eSuccess || pipeline.pipeline == nullptr || pipeline.pipeline_layout == nullptr) {
-			MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
-			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+			DestroyPreparedPipeline(pipeline);
 			continue;
 		}
 #else

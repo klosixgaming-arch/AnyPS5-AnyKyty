@@ -141,9 +141,10 @@ void DescriptorHeap::UnregisterLayout(vk::DescriptorSetLayout layout) {
 		return;
 	}
 	std::lock_guard lock(g_layout_mutex);
-	g_layout_sizes.erase(layout);
-	g_layout_signatures.erase(layout);
-	g_layout_generation.fetch_add(1u, std::memory_order_release);
+	const size_t    erased = g_layout_sizes.erase(layout) | g_layout_signatures.erase(layout);
+	if (erased != 0u) {
+		g_layout_generation.fetch_add(1u, std::memory_order_release);
+	}
 }
 
 uint64_t DescriptorHeap::LayoutSignature(vk::DescriptorSetLayout layout) {

@@ -3290,7 +3290,9 @@ void PipelineCache::StopCompileWorkers() {
 	for (const auto& abandoned: abandoned_pipelines) {
 		MemoryTelemetry::Destroy(m_graphics.device, abandoned.pipeline.pipeline);
 		m_graphics.device.destroyPipelineLayout(abandoned.pipeline.pipeline_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(abandoned.pipeline.descriptor_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.descriptor_set_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(abandoned.pipeline.fragment_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.fragment_set_layout, nullptr);
 	}
 	m_compile_workers_stopped = true;
@@ -3317,7 +3319,9 @@ PipelineCache::~PipelineCache() {
 		for (const auto& pipeline: pipelines | std::views::values) {
 			MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
 			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+			DescriptorHeap::UnregisterLayout(pipeline.descriptor_set_layout);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+			DescriptorHeap::UnregisterLayout(pipeline.fragment_set_layout);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
 		}
 	};
@@ -3329,7 +3333,9 @@ PipelineCache::~PipelineCache() {
 	for (const auto& native: m_async_native | std::views::values) {
 		MemoryTelemetry::Destroy(m_graphics.device, native.pipeline.pipeline);
 		m_graphics.device.destroyPipelineLayout(native.pipeline.pipeline_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(native.pipeline.descriptor_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.descriptor_set_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(native.pipeline.fragment_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.fragment_set_layout, nullptr);
 	}
 #if defined(ANYPS5_KYTY)
@@ -6131,16 +6137,24 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				pipeline.stored           = true;
 				pipeline.cache_restorable = true;
 			}
+			Pipeline duplicate;
 			{
 				std::lock_guard lock(m_async_mutex);
 				m_rehydrating_compute.erase(job.module->id);
 				if (ready) {
-					m_async_ready_compute.try_emplace(job.module->id, pipeline);
-					m_cached_ready_compute.insert(job.module->id);
+					if (m_async_ready_compute.try_emplace(job.module->id, pipeline).second) {
+						m_cached_ready_compute.insert(job.module->id);
+					} else {
+						duplicate = pipeline;
+					}
 				} else {
 					m_claimed_compute.erase(job.module->id);
 				}
 				m_async_pending_compute.erase(job.module->id);
+			}
+			if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
+			    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
+				DestroyPreparedPipeline(duplicate);
 			}
 		} else {
 			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, GraphicsProbe::CachedLibraries);
@@ -6150,17 +6164,25 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				pipeline.stored           = true;
 				pipeline.cache_restorable = true;
 			}
+			Pipeline duplicate;
 			{
 				std::lock_guard lock(m_async_mutex);
 				m_async_released_graphics.erase(job.key);
 				if (ready) {
-					m_async_ready.try_emplace(job.key, pipeline);
-					NoteGraphicsPipelineReady(job.stages);
-					m_cached_ready_graphics.insert(job.key);
+					if (m_async_ready.try_emplace(job.key, pipeline).second) {
+						NoteGraphicsPipelineReady(job.stages);
+						m_cached_ready_graphics.insert(job.key);
+					} else {
+						duplicate = pipeline;
+					}
 				} else {
 					m_claimed_graphics.erase(job.key);
 				}
 				m_async_pending_graphics.erase(job.key);
+			}
+			if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
+			    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
+				DestroyPreparedPipeline(duplicate);
 			}
 		}
 		m_async_finished.notify_all();
@@ -6216,6 +6238,9 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 			if (!cache_hit) pipeline.native_bindings = job.native;
 		}
 #endif
+#if defined(ANYPS5_KYTY)
+		bool queue_optimized = false;
+#endif
 		if (!cache_hit) {
 			const auto ticket = AdmitWorker(stop, words, true, job.awaited);
 			if (!ticket) return;
@@ -6236,7 +6261,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 				                             m_graphics.pipeline_cache_lookup_enabled);
 			} else {
 #if defined(ANYPS5_KYTY)
-				if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages)) {
+				if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages, &queue_optimized)) {
 					NoteDriverCacheWritten(false);
 					NotePipelineBinarySaved(false);
 					const auto whole = std::chrono::steady_clock::now();
@@ -6268,28 +6293,48 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 			NoteCreatedPipeline(started);
 		}
 		if (created && job.native) StoreNativePipeline(job.key, job.stages);
+		Pipeline duplicate;
 		{
 			std::lock_guard lock(m_async_mutex);
 			if (job.native) {
 				auto& native = m_async_native.at(job.key);
 				if (created) {
 					native.pipeline = pipeline;
+#if defined(ANYPS5_KYTY)
+					if (queue_optimized && m_libraries != nullptr) {
+						m_libraries->QueueOptimized(native.pipeline, job.key, job.stages);
+					}
+#endif
 				}
 				native.done->store(true, std::memory_order_release);
 			} else if (job.compute) {
 				if (created) {
-					m_async_ready_compute.try_emplace(job.module->id, pipeline);
+					if (!m_async_ready_compute.try_emplace(job.module->id, pipeline).second) {
+						duplicate = pipeline;
+					}
 				}
 				m_async_pending_compute.erase(job.module->id);
 			} else {
 				if (created) {
-					m_async_ready.try_emplace(job.key, pipeline);
-					NoteGraphicsPipelineReady(job.stages);
+					if (m_async_ready.try_emplace(job.key, pipeline).second) {
+						NoteGraphicsPipelineReady(job.stages);
+#if defined(ANYPS5_KYTY)
+						if (queue_optimized && m_libraries != nullptr) {
+							m_libraries->QueueOptimized(pipeline, job.key, job.stages);
+						}
+#endif
+					} else {
+						duplicate = pipeline;
+					}
 				} else {
 					m_async_failed_graphics.insert(job.key);
 				}
 				m_async_pending_graphics.erase(job.key);
 			}
+		}
+		if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
+		    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
+			DestroyPreparedPipeline(duplicate);
 		}
 		m_async_finished.notify_all();
 	}
@@ -7579,13 +7624,17 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 					continue;
 				}
 				if (probe_now) {
+					const bool claimed_here = m_manifest_warm && m_claimed_graphics.insert(key).second;
+					m_async_pending_graphics.insert(key);
 					lock.unlock();
 					Pipeline   created;
-					const auto probe_started = std::chrono::steady_clock::now();
-					bool       made          = false;
+					const auto probe_started   = std::chrono::steady_clock::now();
+					bool       made            = false;
+					bool       queue_optimized = false;
 					{
 						const StallScope probe(*this, "graphics-probe", stall_hash, sync_why, false);
-						made = CreateGraphicsPipelineNow(created, key, stages);
+						made = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::ReadyLibraries,
+						                                 &queue_optimized);
 					}
 					m_async_probes.fetch_add(1, std::memory_order_relaxed);
 					m_async_probe_ns.fetch_add(
@@ -7595,11 +7644,17 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 					    std::memory_order_relaxed);
 					lock.lock();
 					if (made) {
-						ClaimPipeline(key);
+						m_async_pending_graphics.erase(key);
 						QueueSiblingPipeline(key, stages, ps_active ? ps_input_info.stage.module : nullptr);
 						lock.unlock();
+						m_async_finished.notify_all();
 						m_async_created_now.fetch_add(1, std::memory_order_relaxed);
-						const auto [it, _] = m_graphics_pipelines.try_emplace(key, created);
+						const auto [it, inserted] = m_graphics_pipelines.try_emplace(key, created);
+						if (!inserted) {
+							DestroyPreparedPipeline(created);
+						} else if (queue_optimized && m_libraries != nullptr) {
+							m_libraries->QueueOptimized(it->second, key, stages);
+						}
 						auto&      ready   = it->second;
 						NoteGraphicsPipelineReady(stages);
 						RememberGraphicsMru(&it->first, &ready);
@@ -7608,6 +7663,23 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 						NoteUse(ready, stages);
 						NoteFloatModes(ready, key, command.GetShaders());
 						return &ready;
+					}
+					if (m_foreground_compile.Cancelled() || m_async_stopping) {
+						const bool cancelled = m_foreground_compile.Cancelled();
+						m_async_pending_graphics.erase(key);
+						if (claimed_here) {
+							m_claimed_graphics.erase(key);
+						}
+						m_async_finished.notify_all();
+						if (cancelled) {
+							continue;
+						}
+						break;
+					}
+					if (m_async_ready.contains(key) || m_async_failed_graphics.contains(key)) {
+						m_async_pending_graphics.erase(key);
+						m_async_finished.notify_all();
+						continue;
 					}
 				}
 #endif
@@ -7741,7 +7813,7 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 		created.pipeline.native_bindings = native;
 #if defined(ANYPS5_KYTY)
 		PipelineRouteNote() = nullptr;
-		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages)) {
+		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages, &created.queue_optimized)) {
 			const auto whole = std::chrono::steady_clock::now();
 			bool restored = false;
 			CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache, &restored);
@@ -7780,12 +7852,19 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 #endif
 	NoteDriverCacheWritten(compiled->driver_cache_written);
 	pipeline = std::move(compiled->pipeline);
+#if defined(ANYPS5_KYTY)
+	if (compiled->queue_optimized && m_libraries != nullptr) {
+		m_libraries->QueueOptimized(pipeline, key, stages);
+	}
+#endif
 	return true;
 }
 
 #if defined(ANYPS5_KYTY)
 bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
-                                              const std::array<const ShaderModule*, 4>& stages, GraphicsProbe probe) {
+                                              const std::array<const ShaderModule*, 4>& stages, GraphicsProbe probe,
+                                              bool* queue_optimized) {
+	if (queue_optimized != nullptr) *queue_optimized = false;
 	if (m_graphics.precache_rebuild_vulkan) return false;
 	const bool cached = PipelineBinariesUsable(m_graphics) ||
 	                    (m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr);
@@ -7808,21 +7887,21 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 		ClearLastPipelineBinaryHash();
 		if (link_cached) {
 			pipeline.cache_restorable = true;
+		} else if (queue_optimized != nullptr) {
+			*queue_optimized = true;
 		} else {
 			m_libraries->QueueOptimized(pipeline, key, stages);
 		}
 		return true;
 	}
-	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
-	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
-	pipeline = {};
+	DestroyPreparedPipeline(pipeline);
 	return false;
 }
 
 bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
-                                               const std::array<const ShaderModule*, 4>& stages) {
+                                               const std::array<const ShaderModule*, 4>& stages,
+                                               bool* queue_optimized) {
+	if (queue_optimized != nullptr) *queue_optimized = false;
 	auto& route = PipelineRouteNote();
 	if (m_libraries == nullptr || m_graphics.precache_rebuild_vulkan) {
 		route = "whole";
@@ -7846,7 +7925,11 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		}
 	}
 	if (m_libraries->Link(pipeline, key, stages)) {
-		m_libraries->QueueOptimized(pipeline, key, stages);
+		if (queue_optimized != nullptr) {
+			*queue_optimized = true;
+		} else {
+			m_libraries->QueueOptimized(pipeline, key, stages);
+		}
 		return true;
 	}
 	route = "whole-failed-link";

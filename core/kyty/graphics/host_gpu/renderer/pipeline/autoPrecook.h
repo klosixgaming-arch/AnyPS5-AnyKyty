@@ -62,6 +62,7 @@ void ExtractComputeRecipesFromBytes(std::span<const uint8_t> data, std::vector<E
 
 [[nodiscard]] bool IsLeafFunctionCode(std::span<const uint32_t> words);
 
+bool WriteAtomicBytes(const std::filesystem::path& path, std::span<const uint8_t> bytes);
 bool WriteManifestAtomic(const std::filesystem::path& path, const PipelineManifest& manifest);
 bool WriteComputeManifestAtomic(const std::filesystem::path& path, const std::vector<ManifestModule>& modules);
 

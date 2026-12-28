@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/autoPrecook.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 
@@ -1150,14 +1151,6 @@ void PipelineCache::NoteReleasedReuse(bool reused, const char* kind, uint64_t ke
 	ManifestLog("[kyty-startup] released_pipeline_missed kind={} key={:016x}", kind, key);
 }
 
-void PipelineCache::DestroyPreparedPipeline(Pipeline& pipeline) const {
-	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
-	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
-	pipeline = {};
-}
-
 size_t PipelineCache::ReleaseCachedReadyPipelines() {
 	std::vector<Pipeline> released;
 	{
@@ -1182,6 +1175,16 @@ size_t PipelineCache::ReleaseCachedReadyPipelines() {
 	return released.size();
 }
 #endif
+
+void PipelineCache::DestroyPreparedPipeline(Pipeline& pipeline) const {
+	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
+	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	DescriptorHeap::UnregisterLayout(pipeline.descriptor_set_layout);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	DescriptorHeap::UnregisterLayout(pipeline.fragment_set_layout);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+	pipeline = {};
+}
 
 uint32_t PipelineCache::UseRank(uint64_t program_hash) const {
 	if (m_use_order == nullptr) {
@@ -1507,14 +1510,21 @@ bool PipelineCache::LoadStartupComputeNow(const ShaderModule& module) {
 		const StallScope stall(*this, "compute-cache", module.info.shader_hash, "first-use", false);
 		hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache);
 	}
+	Pipeline duplicate;
 	{
 		std::scoped_lock lock(m_async_mutex);
 		m_async_pending_compute.erase(module.id);
 		if (hit) {
-			m_async_ready_compute.try_emplace(module.id, pipeline);
+			if (!m_async_ready_compute.try_emplace(module.id, pipeline).second) {
+				duplicate = pipeline;
+			}
 		} else {
 			m_claimed_compute.erase(module.id);
 		}
+	}
+	if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
+	    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
+		DestroyPreparedPipeline(duplicate);
 	}
 	m_async_finished.notify_all();
 	std::scoped_lock lock(state.mutex);
@@ -6228,19 +6238,22 @@ void PipelineCache::QueueStoredStageLibraries() {
 	m_manifest->available.notify_all();
 }
 
-void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed) {
+void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed,
+                                               uint32_t manifest_index) {
 	auto&          state     = *m_manifest;
 	const auto*    stage     = job.stages[0] != nullptr ? job.stages[0] : job.stages[3];
 	const auto     hash      = stage != nullptr ? stage->info.shader_hash : 0u;
 	const uint64_t stage_key = StageLibraryWarmKey(static_cast<uint64_t>(GraphicsPipelineKeyHash {}(job.key)), job.native);
 	bool           deferred  = false;
-	(void)RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
+	bool           built     = false;
+	const bool     ran       = RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
 		const std::array<const ShaderModule*, 1> used {stage};
 		const bool startup = stage != nullptr ? StartupStages(used) : m_use_order == nullptr;
 		if (!resumed && !m_graphics.precache_rebuild_vulkan && !startup) {
 			const auto warm = state.warm_manifest.Check(WarmEntryKind::StageLibrary, stage_key);
 			if (warm.decision == WarmDecision::Skip) {
 				m_libraries->NoteStageOnDiskSkip(job.stages[0] == nullptr);
+				built = true;
 				return;
 			}
 			uint64_t   bin_hash = 0;
@@ -6252,25 +6265,34 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 			}
 			if (on_disk) {
 				if (bin_hash != 0) state.warm_manifest.Note(WarmEntryKind::StageLibrary, stage_key, bin_hash);
+				built = true;
 				return;
 			}
 		}
 		uint64_t bin_hash = 0;
 		if (!resumed && !m_graphics.precache_rebuild_vulkan &&
-		    m_libraries->PrepareStage(job.key, job.stages, job.native, false, &bin_hash)) {
-			if (bin_hash != 0) state.warm_manifest.Note(WarmEntryKind::StageLibrary, stage_key, bin_hash);
+		    m_libraries->PrepareStage(job.key, job.stages, job.native, false, &bin_hash, &built)) {
+			if (built && bin_hash != 0) state.warm_manifest.Note(WarmEntryKind::StageLibrary, stage_key, bin_hash);
 			return;
 		}
 		if (const auto ticket = state.Admit(stop, stage != nullptr ? stage->spirv_words : 0u, true,
 		                                    ManifestState::Source::Manifest, {},
 		                                    Deferrable(&deferred))) {
-			if (m_libraries->PrepareStage(job.key, job.stages, job.native, true, &bin_hash) && bin_hash != 0) {
+			if (m_libraries->PrepareStage(job.key, job.stages, job.native, true, &bin_hash, &built) &&
+			    built && bin_hash != 0) {
 				state.warm_manifest.Note(WarmEntryKind::StageLibrary, stage_key, bin_hash);
 			}
 		}
 	});
 	if (deferred) {
-		state.Defer({.run = [this, job](const std::stop_token& token) { CreateManifestStageLibrary(job, token, true); }});
+		state.Defer({.run = [this, job, manifest_index](const std::stop_token& token) {
+			CreateManifestStageLibrary(job, token, true, manifest_index);
+		}});
+		return;
+	}
+	if (manifest_index != UINT32_MAX) {
+		std::scoped_lock lock(state.mutex);
+		state.ResolvePipeline(manifest_index, ran && built);
 	}
 }
 #endif
@@ -6294,15 +6316,19 @@ void PipelineCache::CreateManifestPipeline(uint32_t index, const std::stop_token
 			return;
 		}
 		if (pre_rasterization_library) {
-			state.ResolvePipeline(index, false);
 			state.pre_rasterization_requests++;
+#if defined(ANYPS5_KYTY)
+			if (m_libraries == nullptr) state.ResolvePipeline(index, false);
+#else
+			state.ResolvePipeline(index, false);
+#endif
 		}
 	}
 	if (pre_rasterization_library) {
 #if defined(ANYPS5_KYTY)
 		if (m_libraries != nullptr) {
 			job->library = true;
-			CreateManifestStageLibrary(*job, stop, false);
+			CreateManifestStageLibrary(*job, stop, false, index);
 		}
 #endif
 		return;
@@ -6324,7 +6350,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		}
 		std::scoped_lock lock(m_async_mutex);
 		std::scoped_lock manifest_lock(state.mutex);
-		if (!m_claimed_graphics.insert(key).second) {
+		if (m_async_pending_graphics.contains(key) || !m_claimed_graphics.insert(key).second) {
 			state.pipelines_known++;
 			state.ResolvePipeline(manifest_index, !m_async_failed_graphics.contains(key));
 			return;
@@ -6356,7 +6382,12 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 					on_disk = true;
 					return;
 				}
-				Pipeline probe;
+				struct ProbeGuard {
+					const PipelineCache* self;
+					Pipeline             probe;
+					~ProbeGuard() { self->DestroyPreparedPipeline(probe); }
+				} guard {this, {}};
+				auto& probe = guard.probe;
 				CreateGraphicsPipelineLayout(m_graphics, probe, key, stages);
 				uint64_t whole_hash    = 0;
 				uint64_t pre_hash      = 0;
@@ -6464,6 +6495,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	const bool release =
 	    on_disk || (created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages))));
 #endif
+	Pipeline duplicate;
 	{
 		std::scoped_lock lock(m_async_mutex);
 #if defined(ANYPS5_KYTY)
@@ -6474,12 +6506,17 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 				m_released_graphics_by_stage[anchor].push_back({key, stages});
 			}
 		} else if (created) {
-			m_async_ready.try_emplace(key, pipeline);
-			if (cache_hit) m_cached_ready_graphics.insert(key);
+			if (m_async_ready.try_emplace(key, pipeline).second) {
+				if (cache_hit) m_cached_ready_graphics.insert(key);
+			} else {
+				duplicate = pipeline;
+			}
 		} else if (ran) {
 #else
 		if (created) {
-			m_async_ready.try_emplace(key, pipeline);
+			if (!m_async_ready.try_emplace(key, pipeline).second) {
+				duplicate = pipeline;
+			}
 		} else if (ran) {
 #endif
 			m_async_failed_graphics.insert(key);
@@ -6488,10 +6525,24 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		}
 		m_async_pending_graphics.erase(key);
 	}
+	if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
+	    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
+		DestroyPreparedPipeline(duplicate);
+	}
 #if defined(ANYPS5_KYTY)
-	if (release) {
-		if (created) DestroyPreparedPipeline(pipeline);
-		MemoryTelemetry::released_pipelines.fetch_add(1, std::memory_order_relaxed);
+	if (release || !created) {
+		if (pipeline.pipeline != nullptr || pipeline.pipeline_layout != nullptr ||
+		    pipeline.descriptor_set_layout != nullptr || pipeline.fragment_set_layout != nullptr) {
+			DestroyPreparedPipeline(pipeline);
+		}
+		if (release) {
+			MemoryTelemetry::released_pipelines.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+#else
+	if (!created && (pipeline.pipeline != nullptr || pipeline.pipeline_layout != nullptr ||
+	                 pipeline.descriptor_set_layout != nullptr || pipeline.fragment_set_layout != nullptr)) {
+		DestroyPreparedPipeline(pipeline);
 	}
 #endif
 	m_async_finished.notify_all();
@@ -6664,6 +6715,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	const bool release =
 	    on_disk || (created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages))));
 #endif
+	Pipeline duplicate;
 	{
 		std::scoped_lock lock(m_async_mutex);
 		if (checkpoint_skipped) {
@@ -6677,22 +6729,41 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 			m_released_compute.insert(module.id);
 			m_released_compute_modules[module.id] = &module;
 		} else if (created) {
-			m_async_ready_compute.try_emplace(module.id, pipeline);
-			if (cache_hit) m_cached_ready_compute.insert(module.id);
+			if (m_async_ready_compute.try_emplace(module.id, pipeline).second) {
+				if (cache_hit) m_cached_ready_compute.insert(module.id);
+			} else {
+				duplicate = pipeline;
+			}
 		} else if (!ran) {
 #else
 		if (created) {
-			m_async_ready_compute.try_emplace(module.id, pipeline);
+			if (!m_async_ready_compute.try_emplace(module.id, pipeline).second) {
+				duplicate = pipeline;
+			}
 		} else if (!ran) {
 #endif
 			m_claimed_compute.erase(module.id);
 		}
 		m_async_pending_compute.erase(module.id);
 	}
+	if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
+	    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
+		DestroyPreparedPipeline(duplicate);
+	}
 #if defined(ANYPS5_KYTY)
-	if (release) {
-		if (created) DestroyPreparedPipeline(pipeline);
-		MemoryTelemetry::released_pipelines.fetch_add(1, std::memory_order_relaxed);
+	if (release || !created) {
+		if (pipeline.pipeline != nullptr || pipeline.pipeline_layout != nullptr ||
+		    pipeline.descriptor_set_layout != nullptr || pipeline.fragment_set_layout != nullptr) {
+			DestroyPreparedPipeline(pipeline);
+		}
+		if (release) {
+			MemoryTelemetry::released_pipelines.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+#else
+	if (!created && (pipeline.pipeline != nullptr || pipeline.pipeline_layout != nullptr ||
+	                 pipeline.descriptor_set_layout != nullptr || pipeline.fragment_set_layout != nullptr)) {
+		DestroyPreparedPipeline(pipeline);
 	}
 #endif
 	m_async_finished.notify_all();
@@ -7052,23 +7123,10 @@ void PipelineCache::SaveManifestRecording() {
 	    std::ranges::count_if(manifest.pipelines, [](const ManifestPipeline& pipeline) {
 		    return pipeline.float_modes[0].recorded;
 	    });
-	const auto bytes     = SaveManifest(manifest);
-	auto       temporary = state.record_path;
-	temporary += ".tmp";
-	Common::File::CreateDirectories(state.record_path.parent_path());
-	{
-		Common::File file;
-		if (!file.Create(temporary)) {
-			return;
-		}
-		file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()));
-		file.Flush();
-	}
-	std::error_code error;
-	std::filesystem::rename(temporary, state.record_path, error);
-	if (error) {
-		std::error_code rm_ec;
-		std::filesystem::remove(temporary, rm_ec);
+	const auto bytes = SaveManifest(manifest);
+	if (!WriteAtomicBytes(state.record_path, bytes)) {
+		std::scoped_lock lock(state.mutex);
+		state.dirty = true;
 		return;
 	}
 	if (write_stale && WriteStaleComputeIdentities(stale_path, ShaderStoreBuildStamp(), stale_identities)) {

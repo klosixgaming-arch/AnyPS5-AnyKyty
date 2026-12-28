@@ -156,7 +156,7 @@ public:
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
 	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile,
-	                                uint64_t* binary_hash = nullptr);
+	                                uint64_t* binary_hash = nullptr, bool* built = nullptr);
 	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native,
 	                               uint64_t* binary_hash = nullptr);
 	void NoteStageOnDiskSkip(bool fragment);
@@ -197,7 +197,8 @@ private:
 	void                     BuildClaimed(const std::shared_ptr<Library>& library, bool restore);
 	bool                     Build(const std::shared_ptr<Library>& library, BuildMode mode = BuildMode::Compile);
 	bool                     ReadyFromCache(const std::shared_ptr<Library>& library, bool claim_background = true);
-	bool                     BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile);
+	bool                     BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile,
+	                                       bool* built = nullptr);
 	struct PartLayouts {
 		vk::PipelineLayout pre_rasterization = nullptr;
 		vk::PipelineLayout fragment          = nullptr;
