@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define KYTY_DLL_ABI_VERSION 10u
+#define KYTY_DLL_ABI_VERSION 11u
 #define KYTY_DLL_CREATE_SYMBOL "KytyDllCreate"
 #define KYTY_DLL_FILE_NAME L"kyty_gpu.prx"
 
@@ -185,6 +185,8 @@ typedef struct KytyDllHost {
     KytyDllStatus (*rendering_wait)(KytyDllRenderingWait* wait);
     void (*rendering_wait_release)(KytyDllRenderingWait* wait);
     KytyDllStatus (*flip_source)(KytyDllFlipRequest* request, KytyDllDisplayBuffer* source, bool* has_source);
+    const void* (*flip_owner)(KytyDllFlipRequest* request);
+    bool (*flip_expired)(KytyDllFlipRequest* request);
     KytyDllStatus (*flip_gpu_ready)(KytyDllFlipRequest* request);
     void (*flip_fail)(KytyDllFlipRequest* request, const char* message);
     void (*flip_release)(KytyDllFlipRequest* request);

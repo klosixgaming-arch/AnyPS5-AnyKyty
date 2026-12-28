@@ -89,11 +89,16 @@ struct PendingFlip {
 
 struct ReadyFlip {
     std::weak_ptr<AgcDriver::IFlipRequest> request;
+    std::shared_ptr<AgcDriver::IFlipRequest> proxy;
     const void* owner = nullptr;
     std::uint32_t handle = 0;
     int index = 0;
     std::optional<AgcDriver::DisplayBuffer> source;
     Libs::Graphics::Presenter::Frame* frame = nullptr;
+
+    bool Expired() const noexcept {
+        return proxy ? proxy->Expired() : request.expired();
+    }
 };
 
 struct PresentationState {
@@ -374,7 +379,7 @@ std::optional<ReadyFlip> TakeReadyFlip(const void* context, Libs::Graphics::Pres
         auto& state = State();
         std::lock_guard lock(state.mutex);
         for (auto flip = state.ready.begin(); flip != state.ready.end();) {
-            if (flip->request.expired()) {
+            if (flip->Expired()) {
                 if (flip->frame != nullptr) abandoned.push_back(flip->frame);
                 flip = state.ready.erase(flip);
             } else if (!taken.has_value() && flip->owner == context) {
@@ -528,20 +533,35 @@ void VideoOutDriver::PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& b
 void VideoOutDriver::CompleteFlip(uint64_t request_id) {
     try {
         std::shared_ptr<AgcDriver::IFlipRequest> request;
+        std::vector<Libs::Graphics::Presenter::Frame*> abandoned;
+        bool dropped = false;
         {
             auto& state = KytyShim::Present::State();
             std::lock_guard lock(state.mutex);
+            for (auto flip = state.ready.begin(); flip != state.ready.end();) {
+                if (flip->Expired()) {
+                    if (flip->frame != nullptr) abandoned.push_back(flip->frame);
+                    flip = state.ready.erase(flip);
+                } else {
+                    ++flip;
+                }
+            }
             const auto found = state.flips.find(request_id);
             if (found == state.flips.end()) throw std::runtime_error("flip completion for an unknown request " + std::to_string(request_id));
             auto& pending = found->second;
             if (pending.dropped) {
+                if (pending.frame != nullptr) abandoned.push_back(pending.frame);
                 state.flips.erase(found);
-                return;
+                dropped = true;
+            } else {
+                request = std::move(pending.request);
+                std::shared_ptr<AgcDriver::IFlipRequest> proxy = request->HoldProxyInReadyQueue() ? request : nullptr;
+                state.ready.push_back({request, std::move(proxy), request->Owner(), pending.handle, pending.index, std::move(pending.source), pending.frame});
+                state.flips.erase(found);
             }
-            request = std::move(pending.request);
-            state.ready.push_back({request, dynamic_cast<const void*>(request.get()), pending.handle, pending.index, std::move(pending.source), pending.frame});
-            state.flips.erase(found);
         }
+        for (auto* frame : abandoned) State().presenter.Discard(*frame);
+        if (dropped) return;
         request->GpuReady(std::make_shared<AgcDriver::FrameTiming>(request_id));
     } catch (const ProcessShutdown&) {
     } catch (...) {
@@ -801,8 +821,21 @@ std::optional<GuestImage> DescribeGuestImage(const AgcDriver::DisplayBuffer* buf
     return GuestImage{DisplayImageInfo(*buffer), buffer->pixelFormat};
 }
 
+struct FrameGuard {
+    Libs::Graphics::Presenter& presenter;
+    Libs::Graphics::Presenter::Frame* frame = nullptr;
+    ~FrameGuard() {
+        if (frame != nullptr) presenter.Discard(*frame);
+    }
+    Libs::Graphics::Presenter::Frame* Release() noexcept {
+        return std::exchange(frame, nullptr);
+    }
+};
+
 struct PreparedFrames {
     std::promise<void> done;
+    std::atomic<bool> settled{false};
+    std::atomic<bool> caller_cancelled{false};
     std::uint64_t tick = 0;
     Libs::Graphics::Presenter::Frame* main = nullptr;
     Libs::Graphics::Presenter::Frame* overlay = nullptr;
@@ -812,21 +845,82 @@ std::shared_ptr<PreparedFrames> PrepareGuestFrames(Libs::Graphics::RenderContext
     auto prepared = std::make_shared<PreparedFrames>();
     auto done = prepared->done.get_future();
     renderer.GetGpu().PostUrgentCommand([&renderer, &presenter, main, overlay, prepared] {
+        if (prepared->settled.load(std::memory_order_acquire)) return;
         auto& scheduler = renderer.GetCommandScheduler();
-        if (main.has_value()) prepared->main = &presenter.PrepareFrame(scheduler.Current(), main->info, main->pixelFormat, false);
-        if (overlay.has_value()) prepared->overlay = &presenter.PrepareFrame(scheduler.Current(), overlay->info, overlay->pixelFormat, false);
-        if (main.has_value()) scheduler.DeferHostOperation([prepared] { prepared->done.set_value(); }, true);
-        prepared->tick = scheduler.CurrentTick();
-        scheduler.Flush();
-        if (!main.has_value()) prepared->done.set_value();
+        Libs::Graphics::Presenter::Frame* main_frame = nullptr;
+        Libs::Graphics::Presenter::Frame* overlay_frame = nullptr;
+        bool deferred_registered = false;
+        const auto defer_discard = [&](Libs::Graphics::Presenter::Frame*& frame) {
+            if (frame == nullptr) return;
+            auto* target = frame;
+            frame = nullptr;
+            if (prepared->tick != 0 && scheduler.IsFree(prepared->tick)) {
+                presenter.Discard(*target);
+            } else {
+                scheduler.DeferHostOperation([&presenter, target] { presenter.Discard(*target); }, false);
+            }
+        };
+        try {
+            if (main.has_value()) main_frame = &presenter.PrepareFrame(scheduler.Current(), main->info, main->pixelFormat, false);
+            if (overlay.has_value()) overlay_frame = &presenter.PrepareFrame(scheduler.Current(), overlay->info, overlay->pixelFormat, false);
+            prepared->main = main_frame;
+            prepared->overlay = overlay_frame;
+            prepared->tick = scheduler.CurrentTick();
+            if (main.has_value()) {
+                scheduler.DeferHostOperation([&presenter, prepared, main_frame, overlay_frame] {
+                    if (!prepared->settled.exchange(true, std::memory_order_acq_rel)) {
+                        prepared->done.set_value();
+                    } else {
+                        if (main_frame != nullptr) presenter.Discard(*main_frame);
+                        if (overlay_frame != nullptr) presenter.Discard(*overlay_frame);
+                        prepared->main = nullptr;
+                        prepared->overlay = nullptr;
+                    }
+                }, true);
+                deferred_registered = true;
+            }
+            scheduler.Flush();
+            if (!main.has_value()) {
+                if (!prepared->settled.exchange(true, std::memory_order_acq_rel)) {
+                    prepared->done.set_value();
+                } else {
+                    defer_discard(overlay_frame);
+                    prepared->overlay = nullptr;
+                }
+            }
+        } catch (...) {
+            const auto error = std::current_exception();
+            if (!deferred_registered) {
+                defer_discard(main_frame);
+                defer_discard(overlay_frame);
+                prepared->main = nullptr;
+                prepared->overlay = nullptr;
+            }
+            if (!prepared->settled.exchange(true, std::memory_order_acq_rel)) {
+                prepared->done.set_exception(error);
+            } else if (!prepared->caller_cancelled.load(std::memory_order_acquire)) {
+                std::rethrow_exception(error);
+            }
+        }
     }, true);
     const auto ready = [](void* context) {
         return static_cast<std::future<void>*>(context)->wait_for(Clock::duration::zero()) == std::future_status::ready;
     };
     while (done.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
+        if (renderer.GetGpu().IsStopping() || LibcShutdownToken_nid_postfix().stop_requested()) {
+            prepared->caller_cancelled.store(true, std::memory_order_release);
+            if (!prepared->settled.exchange(true, std::memory_order_acq_rel)) throw ProcessShutdown{};
+            break;
+        }
         if (pumpEvents != nullptr) pumpEvents();
         RepeatWhenIdle(ready, &done);
     }
+    done.get();
+    FrameGuard mainGuard{presenter, prepared->main};
+    FrameGuard overlayGuard{presenter, prepared->overlay};
+    if (prepared->caller_cancelled.load(std::memory_order_acquire)) throw ProcessShutdown{};
+    if (main.has_value() && mainGuard.frame == nullptr) throw std::runtime_error("kyty presentation: urgent frame preparation did not produce a main frame");
+    if (overlay.has_value() && overlayGuard.frame == nullptr) throw std::runtime_error("kyty presentation: urgent frame preparation did not produce an overlay frame");
     if (!main.has_value()) {
         auto& scheduler = renderer.GetCommandScheduler();
         struct TimelineWait {
@@ -850,6 +944,8 @@ std::shared_ptr<PreparedFrames> PrepareGuestFrames(Libs::Graphics::RenderContext
             RepeatWhenIdle(complete, &wait);
         }
     }
+    mainGuard.Release();
+    overlayGuard.Release();
     return prepared;
 }
 
@@ -880,14 +976,18 @@ extern "C" void AgcDriverPresentBuffer_nid_postfix(const AgcDriver::Presentation
     const auto overlayImage = KytyShim::Present::DescribeGuestImage(plane);
     const auto flip = KytyShim::Present::TakeReadyFlip(context, presenter);
     if (flip.has_value() && flip->frame != nullptr && flip->source == buffer) {
+        KytyShim::Present::FrameGuard mainGuard{presenter, flip->frame};
         const auto overlay = overlayImage.has_value() ? KytyShim::Present::PrepareGuestFrames(renderer, presenter, std::nullopt, overlayImage, window.pumpEvents) : nullptr;
-        KytyShim::Present::PresentLayers(presenter, *flip->frame, overlay != nullptr ? overlay->overlay : nullptr, true, window.frameNumber);
+        KytyShim::Present::FrameGuard overlayGuard{presenter, overlay != nullptr ? overlay->overlay : nullptr};
+        KytyShim::Present::PresentLayers(presenter, *mainGuard.Release(), overlayGuard.Release(), true, window.frameNumber);
         gpuReady(context);
         return;
     }
     if (flip.has_value() && flip->frame != nullptr) presenter.Discard(*flip->frame);
     const auto prepared = KytyShim::Present::PrepareGuestFrames(renderer, presenter, KytyShim::Present::DescribeGuestImage(&buffer), overlayImage, window.pumpEvents);
-    KytyShim::Present::PresentLayers(presenter, *prepared->main, prepared->overlay, true, window.frameNumber);
+    KytyShim::Present::FrameGuard mainGuard{presenter, prepared->main};
+    KytyShim::Present::FrameGuard overlayGuard{presenter, prepared->overlay};
+    KytyShim::Present::PresentLayers(presenter, *mainGuard.Release(), overlayGuard.Release(), true, window.frameNumber);
 #if !defined(ANYPS5_KYTY_DLL)
     if (auto* recorder = AgcDriver::FrameRecorder::Active()) recorder->PresentBuffer(buffer);
 #endif
@@ -903,8 +1003,10 @@ extern "C" void AgcDriverPresentClear_nid_postfix(const AgcDriver::PresentationW
     const auto overlayImage = KytyShim::Present::DescribeGuestImage(plane);
     if (const auto flip = KytyShim::Present::TakeReadyFlip(context, presenter); flip.has_value() && flip->frame != nullptr) presenter.Discard(*flip->frame);
     auto& blank = presenter.PrepareBlankFrame(window.width, window.height, opaque);
+    KytyShim::Present::FrameGuard mainGuard{presenter, &blank};
     const auto overlay = overlayImage.has_value() ? KytyShim::Present::PrepareGuestFrames(*host.render_context, presenter, std::nullopt, overlayImage, window.pumpEvents) : nullptr;
-    KytyShim::Present::PresentLayers(presenter, blank, overlay != nullptr ? overlay->overlay : nullptr, false, window.frameNumber);
+    KytyShim::Present::FrameGuard overlayGuard{presenter, overlay != nullptr ? overlay->overlay : nullptr};
+    KytyShim::Present::PresentLayers(presenter, *mainGuard.Release(), overlayGuard.Release(), false, window.frameNumber);
     gpuReady(context);
 }
 

@@ -172,7 +172,7 @@ private:
 
 class HostFlipRequest final : public AgcDriver::IFlipRequest {
 public:
-    explicit HostFlipRequest(KytyDllFlipRequest* request) : m_request(request) {}
+    explicit HostFlipRequest(KytyDllFlipRequest* request) : m_request(request), m_owner(Host(__func__)->flip_owner(request)) {}
     ~HostFlipRequest() override { Host(__func__)->flip_release(m_request); }
 
     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override {
@@ -191,6 +191,10 @@ public:
         return ToBuffer(source);
     }
 
+    const void* Owner() const noexcept override { return m_owner; }
+    bool Expired() const noexcept override { return Host(__func__)->flip_expired(m_request); }
+    bool HoldProxyInReadyQueue() const noexcept override { return true; }
+
     static std::string Message(std::exception_ptr error) noexcept {
         try {
             if (error) std::rethrow_exception(error);
@@ -203,6 +207,7 @@ public:
 
 private:
     KytyDllFlipRequest* m_request;
+    const void* m_owner = nullptr;
 };
 
 class HostVideoOutput final : public AgcDriver::IVideoOutput {

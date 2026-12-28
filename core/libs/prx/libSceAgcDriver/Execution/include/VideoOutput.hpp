@@ -47,6 +47,9 @@ public:
     virtual std::optional<DisplayBuffer> Source() {
         throw std::runtime_error("VideoOut: this flip request does not describe its display buffer");
     }
+    virtual const void* Owner() const noexcept { return dynamic_cast<const void*>(this); }
+    virtual bool Expired() const noexcept { return false; }
+    virtual bool HoldProxyInReadyQueue() const noexcept { return false; }
 };
 
 class IVideoOutput {
