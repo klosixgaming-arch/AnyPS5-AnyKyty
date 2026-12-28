@@ -238,13 +238,32 @@ public:
 	static constexpr size_t   CPU_DIRTY_CHUNKS      = TRACKER_REGION_PAGES / CPU_DIRTY_CHUNK_PAGES;
 	static_assert(TRACKER_REGION_PAGES % CPU_DIRTY_CHUNK_PAGES == 0);
 
-	[[nodiscard]] uint64_t RangeCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
-		const auto [start, end] = GetPageRange(offset, size);
-		uint64_t sum            = 1;
-		for (auto page = start; page < end; ++page) {
-			sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_relaxed);
+	[[nodiscard]] uint64_t SumPageCpuDirtyEpoch(size_t start, size_t end, std::memory_order order) const noexcept {
+		if (start >= end) return 0;
+		if (end - start > 1 && m_cpu_dirty_epoch.load(std::memory_order_acquire) == 1) return 0;
+		uint64_t sum = 0;
+		if (end - start <= 4) {
+			for (auto page = start; page < end; ++page) {
+				sum += m_page_cpu_dirty_epoch[page].load(order);
+			}
+			return sum;
+		}
+		const auto first_chunk = start / CPU_DIRTY_CHUNK_PAGES;
+		const auto last_chunk  = (end - 1) / CPU_DIRTY_CHUNK_PAGES;
+		for (auto chunk = first_chunk; chunk <= last_chunk; ++chunk) {
+			if (m_chunk_cpu_dirty_epoch[chunk].load(std::memory_order_acquire) == 0) continue;
+			const auto p0 = std::max(start, chunk * CPU_DIRTY_CHUNK_PAGES);
+			const auto p1 = std::min(end, (chunk + 1) * CPU_DIRTY_CHUNK_PAGES);
+			for (auto page = p0; page < p1; ++page) {
+				sum += m_page_cpu_dirty_epoch[page].load(order);
+			}
 		}
 		return sum;
+	}
+
+	[[nodiscard]] uint64_t RangeCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
+		const auto [start, end] = GetPageRange(offset, size);
+		return 1 + SumPageCpuDirtyEpoch(start, end, std::memory_order_relaxed);
 	}
 
 	[[nodiscard]] uint64_t RangeChunkCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
@@ -270,11 +289,8 @@ public:
 	[[nodiscard]] uint64_t RangeCpuModificationEpoch(uint64_t offset, uint64_t size) const {
 		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
 		const auto [start, end] = GetPageRange(offset, size);
-		uint64_t sum = m_host_write_epoch.load(std::memory_order_acquire) + 1;
-		for (auto page = start; page < end; ++page) {
-			sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_acquire);
-		}
-		return sum;
+		const uint64_t sum = m_host_write_epoch.load(std::memory_order_acquire) + 1;
+		return sum + SumPageCpuDirtyEpoch(start, end, std::memory_order_acquire);
 	}
 	[[nodiscard]] uint64_t RangeWrittenModificationEpoch(uint64_t offset, uint64_t size) const {
 		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
@@ -283,11 +299,9 @@ public:
 		uint64_t sum = m_gpu_clean_epoch.load(std::memory_order_acquire) +
 		               m_host_write_epoch.load(std::memory_order_acquire) + 1;
 		if (end - start <= 64) {
-			for (auto page = start; page < end; ++page) {
-				sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_acquire);
-			}
-			return sum;
+			return sum + SumPageCpuDirtyEpoch(start, end, std::memory_order_acquire);
 		}
+		if (m_cpu_dirty_epoch.load(std::memory_order_acquire) == 1) return sum;
 		const auto first_chunk = start / CPU_DIRTY_CHUNK_PAGES;
 		const auto last_chunk  = (end - 1) / CPU_DIRTY_CHUNK_PAGES;
 		for (auto chunk = first_chunk; chunk <= last_chunk; ++chunk) {

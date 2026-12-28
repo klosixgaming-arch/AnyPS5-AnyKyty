@@ -398,6 +398,24 @@ const char* CheckChunkCpuDirtyEpoch(BufferCache& buffers, uint64_t block) {
 	if (buffers.RangeChunkCpuDirtyEpoch(target, Page) == target_before) {
 		return "a write to the same 64 KiB chunk did not advance the target chunk CPU dirty epoch";
 	}
+	const auto tail_span        = other_chunk + Block;
+	const auto small_before     = buffers.RangeCpuDirtyEpoch(tail_span, 3 * Page);
+	const auto medium_before    = buffers.RangeCpuDirtyEpoch(tail_span, 20 * Page);
+	const auto written_before   = buffers.RangeWrittenModificationEpoch(tail_span, 20 * Page);
+	const auto large_before     = buffers.RangeWrittenModificationEpoch(region_base, 70 * Page);
+	buffers.InvalidateMemory(tail_span + 18 * Page, Page);
+	if (buffers.RangeCpuDirtyEpoch(tail_span, 3 * Page) != small_before) {
+		return "a write in the second chunk changed a 3-page RangeCpuDirtyEpoch in the first chunk";
+	}
+	if (buffers.RangeCpuDirtyEpoch(tail_span, 20 * Page) == medium_before) {
+		return "a write at page 18 did not advance a 20-page RangeCpuDirtyEpoch";
+	}
+	if (buffers.RangeWrittenModificationEpoch(tail_span, 20 * Page) == written_before) {
+		return "a write at page 18 did not advance a 20-page RangeWrittenModificationEpoch";
+	}
+	if (buffers.RangeWrittenModificationEpoch(region_base, 70 * Page) == large_before) {
+		return "a write inside a region did not advance a >64-page RangeWrittenModificationEpoch";
+	}
 	return nullptr;
 }
 
