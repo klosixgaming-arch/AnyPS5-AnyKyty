@@ -284,9 +284,8 @@ static std::uint64_t HostDeadlineFromClock(std::uint64_t clockDeadline) {
     if (clockDeadline == 0) {
         return 0;
     }
-    const std::uint64_t clockNow = TimedWait::ClockNanos();
+    const std::uint64_t remaining = TimedWait::WaitNanos(clockDeadline);
     const std::uint64_t hostNow = TimedWait::NowNanos();
-    const std::uint64_t remaining = clockDeadline > clockNow ? clockDeadline - clockNow : 0;
     const std::uint64_t candidate = remaining > std::numeric_limits<std::uint64_t>::max() - hostNow
         ? std::numeric_limits<std::uint64_t>::max()
         : hostNow + remaining;
