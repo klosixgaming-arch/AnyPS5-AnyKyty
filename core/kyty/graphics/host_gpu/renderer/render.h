@@ -185,6 +185,7 @@ struct SubmitInfo {
 			if (wait_is_timeline[index] && wait_semaphores[index] == semaphore &&
 			    wait_gates[index] == gate && wait_gate_owners[index] == owner) {
 				wait_ticks[index] = std::max(wait_ticks[index], tick);
+				wait_stages[index] |= vk::PipelineStageFlagBits::eAllCommands;
 				return;
 			}
 		}

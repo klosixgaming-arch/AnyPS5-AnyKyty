@@ -204,6 +204,13 @@ void DeduplicatesAndPrunesTimelineWaits() {
 	Check(mixed.num_wait_semaphores == 1u && mixed.wait_ticks[0] == 9u &&
 	          (mixed.wait_stages[0] & vk::PipelineStageFlagBits::eAllCommands),
 	      "PassWaitGates merges duplicate timeline semaphores in the same SubmitInfo");
+
+	SubmitInfo null_gate {};
+	null_gate.AddTimelineWait(sem_tl, 5u, vk::PipelineStageFlagBits::eTransfer);
+	null_gate.AddGatedWait(sem_tl, 8u, nullptr, nullptr);
+	Check(null_gate.num_wait_semaphores == 1u && null_gate.wait_ticks[0] == 8u &&
+	          (null_gate.wait_stages[0] & vk::PipelineStageFlagBits::eAllCommands),
+	      "AddGatedWait widens stage mask to eAllCommands when merging with an existing ungated wait");
 }
 
 }
