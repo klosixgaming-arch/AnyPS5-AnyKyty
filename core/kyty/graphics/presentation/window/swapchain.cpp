@@ -497,7 +497,7 @@ private:
 	void DrawCmaa2(vk::CommandBuffer command, Presenter::Frame* source,
 	               const vk::Rect2D& game_rect);
 	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
-	               const vk::Rect2D& rect);
+	               const vk::Rect2D& rect, bool opaque_base = false);
 
 	WindowContext&   m_window;
 	PresentCapture   m_capture;
@@ -535,10 +535,11 @@ private:
 		vk::ImageView view = nullptr;
 	};
 
-	vk::DescriptorSetLayout        m_overlay_descriptors = nullptr;
-	vk::PipelineLayout             m_overlay_layout      = nullptr;
-	vk::Pipeline                   m_overlay_pipeline    = nullptr;
-	vk::Sampler                    m_overlay_sampler     = nullptr;
+	vk::DescriptorSetLayout        m_overlay_descriptors     = nullptr;
+	vk::PipelineLayout             m_overlay_layout          = nullptr;
+	vk::Pipeline                   m_overlay_pipeline        = nullptr;
+	vk::Pipeline                   m_opaque_overlay_pipeline = nullptr;
+	vk::Sampler                    m_overlay_sampler         = nullptr;
 	AgcDriver::UpscaleMode                    m_upscale_mode {};
 	std::vector<std::unique_ptr<UpscaleSlot>> m_upscale_slots;
 	vk::DescriptorSetLayout        m_fsr_descriptors     = nullptr;
@@ -852,6 +853,7 @@ void Swapchain::Destroy(bool wait_queue) {
 		m_system_overlay->ReleaseVulkan();
 	}
 	MemoryTelemetry::Destroy(graphics.device, m_overlay_pipeline);
+	MemoryTelemetry::Destroy(graphics.device, m_opaque_overlay_pipeline);
 	graphics.device.destroyPipelineLayout(m_overlay_layout, nullptr);
 	graphics.device.destroyDescriptorSetLayout(m_overlay_descriptors, nullptr);
 	graphics.device.destroySampler(m_overlay_sampler, nullptr);
@@ -875,8 +877,9 @@ void Swapchain::Destroy(bool wait_queue) {
 		}
 	}
 	m_upscale_slots.clear();
-	m_overlay_pipeline    = nullptr;
-	m_overlay_layout      = nullptr;
+	m_overlay_pipeline        = nullptr;
+	m_opaque_overlay_pipeline = nullptr;
+	m_overlay_layout          = nullptr;
 	m_overlay_descriptors = nullptr;
 	m_overlay_sampler     = nullptr;
 	m_easu_pipeline       = nullptr;
@@ -1530,7 +1533,7 @@ void Swapchain::DrawCmaa2(vk::CommandBuffer command, Presenter::Frame* source,
 }
 
 void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
-                          const vk::Rect2D& rect) {
+                          const vk::Rect2D& rect, bool opaque_base) {
 	auto device = m_window.graphic_ctx.device;
 	if (m_overlay_pipeline == nullptr) {
 		vk::SamplerCreateInfo sampler {};
@@ -1611,6 +1614,10 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 		RequireVulkanSuccess(
 		    MemoryTelemetry::Create(device, nullptr, create, m_overlay_pipeline),
 		    "create video-out overlay pipeline");
+		attachment.blendEnable = VK_FALSE;
+		RequireVulkanSuccess(
+		    MemoryTelemetry::Create(device, nullptr, create, m_opaque_overlay_pipeline),
+		    "create video-out opaque overlay pipeline");
 		device.destroyShaderModule(fragment, nullptr);
 		device.destroyShaderModule(vertex, nullptr);
 	}
@@ -1636,11 +1643,14 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 	                       frame.source_flags | (layer.bus == 0 ? 16u : 0u);
 	command.pushConstants(m_overlay_layout, vk::ShaderStageFlagBits::eFragment, 0,
 	                      sizeof(flags), &flags);
-	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_overlay_pipeline);
+	command.bindPipeline(vk::PipelineBindPoint::eGraphics,
+	                     opaque_base ? m_opaque_overlay_pipeline : m_overlay_pipeline);
 	vk::RenderingAttachmentInfo attachment {};
 	attachment.imageView   = m_image_views[m_image_index];
 	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
-	attachment.loadOp      = vk::AttachmentLoadOp::eLoad;
+	attachment.loadOp      = opaque_base && rect.extent == m_extent
+	                             ? vk::AttachmentLoadOp::eDontCare
+	                             : vk::AttachmentLoadOp::eLoad;
 	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
 	vk::RenderingInfo rendering {};
 	rendering.renderArea.extent    = m_extent;
@@ -1696,85 +1706,90 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		                       vk::AccessFlagBits2::eShaderRead);
 	}
 
-	vk::ImageMemoryBarrier to_transfer {};
-	to_transfer.sType                           = vk::StructureType::eImageMemoryBarrier;
-	to_transfer.dstAccessMask                   = vk::AccessFlagBits::eTransferWrite;
-	to_transfer.oldLayout                       = vk::ImageLayout::eUndefined;
-	to_transfer.newLayout                       = vk::ImageLayout::eTransferDstOptimal;
-	to_transfer.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-	to_transfer.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-	to_transfer.image                           = m_images[m_image_index];
-	to_transfer.subresourceRange.aspectMask     = vk::ImageAspectFlagBits::eColor;
-	to_transfer.subresourceRange.baseMipLevel   = 0;
-	to_transfer.subresourceRange.levelCount     = 1;
-	to_transfer.subresourceRange.baseArrayLayer = 0;
-	to_transfer.subresourceRange.layerCount     = 1;
-	vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
-	                           nullptr, 0, nullptr, 1, &to_transfer);
-
-	if (source == nullptr || game_rect.extent != m_extent) {
-		vk::ClearColorValue black {};
-		if (source == nullptr && overlay.frame == nullptr) black.float32[3] = 1.0f;
-		vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal,
-		                           &black, 1, &to_transfer.subresourceRange);
-		if (blit_source) {
-			vk::ImageMemoryBarrier after_clear = to_transfer;
-			after_clear.srcAccessMask          = vk::AccessFlagBits::eTransferWrite;
-			after_clear.oldLayout              = vk::ImageLayout::eTransferDstOptimal;
-			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-			                           vk::PipelineStageFlagBits::eTransfer,
-			                           vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1,
-			                           &after_clear);
-		}
-	}
-	if (blit_source) {
-		vk::ImageBlit region {};
-		region.srcSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
-		region.srcSubresource.mipLevel       = 0;
-		region.srcSubresource.baseArrayLayer = 0;
-		region.srcSubresource.layerCount     = 1;
-		region.srcOffsets[1].x               = static_cast<int>(source->image.extent.width);
-		region.srcOffsets[1].y               = static_cast<int>(source->image.extent.height);
-		region.srcOffsets[1].z               = 1;
-		region.dstSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
-		region.dstSubresource.mipLevel       = 0;
-		region.dstSubresource.baseArrayLayer = 0;
-		region.dstSubresource.layerCount     = 1;
-		region.dstOffsets[0].x = game_rect.offset.x;
-		region.dstOffsets[0].y = game_rect.offset.y;
-		region.dstOffsets[1].x = game_rect.offset.x + static_cast<int>(game_rect.extent.width);
-		region.dstOffsets[1].y = game_rect.offset.y + static_cast<int>(game_rect.extent.height);
-		region.dstOffsets[1].z               = 1;
-		vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
-		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
-		                     &region, vk::Filter::eLinear);
-	}
-
+	const bool clear_target   = source == nullptr || game_rect.extent != m_extent;
+	const bool needs_transfer = clear_target || blit_source;
 	vk::ImageMemoryBarrier to_present {};
-	to_present.sType               = vk::StructureType::eImageMemoryBarrier;
-	to_present.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
-	to_present.dstAccessMask       = draw_attachment ? vk::AccessFlagBits::eColorAttachmentRead |
-	                                                       vk::AccessFlagBits::eColorAttachmentWrite
-	                                                 : vk::AccessFlagBits::eMemoryRead;
-	to_present.oldLayout           = vk::ImageLayout::eTransferDstOptimal;
-	to_present.newLayout           = draw_attachment ? vk::ImageLayout::eColorAttachmentOptimal
-	                                                 : vk::ImageLayout::ePresentSrcKHR;
-	to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	to_present.image               = m_images[m_image_index];
+	to_present.sType                           = vk::StructureType::eImageMemoryBarrier;
+	to_present.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+	to_present.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+	to_present.image                           = m_images[m_image_index];
 	to_present.subresourceRange.aspectMask     = vk::ImageAspectFlagBits::eColor;
 	to_present.subresourceRange.baseMipLevel   = 0;
 	to_present.subresourceRange.levelCount     = 1;
 	to_present.subresourceRange.baseArrayLayer = 0;
 	to_present.subresourceRange.layerCount     = 1;
-	vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                           draw_attachment ? vk::PipelineStageFlagBits::eColorAttachmentOutput
-	                                           : vk::PipelineStageFlagBits::eAllCommands,
-	                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
-	                           &to_present);
+	if (needs_transfer) {
+		vk::ImageMemoryBarrier to_transfer = to_present;
+		to_transfer.dstAccessMask          = vk::AccessFlagBits::eTransferWrite;
+		to_transfer.oldLayout              = vk::ImageLayout::eUndefined;
+		to_transfer.newLayout              = vk::ImageLayout::eTransferDstOptimal;
+		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
+		                           nullptr, 0, nullptr, 1, &to_transfer);
+
+		if (clear_target) {
+			vk::ClearColorValue black {};
+			if (source == nullptr && overlay.frame == nullptr) black.float32[3] = 1.0f;
+			vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal,
+			                           &black, 1, &to_transfer.subresourceRange);
+			if (blit_source) {
+				vk::ImageMemoryBarrier after_clear = to_transfer;
+				after_clear.srcAccessMask          = vk::AccessFlagBits::eTransferWrite;
+				after_clear.oldLayout              = vk::ImageLayout::eTransferDstOptimal;
+				vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+				                           vk::PipelineStageFlagBits::eTransfer,
+				                           vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1,
+				                           &after_clear);
+			}
+		}
+		if (blit_source) {
+			vk::ImageBlit region {};
+			region.srcSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
+			region.srcSubresource.mipLevel       = 0;
+			region.srcSubresource.baseArrayLayer = 0;
+			region.srcSubresource.layerCount     = 1;
+			region.srcOffsets[1].x               = static_cast<int>(source->image.extent.width);
+			region.srcOffsets[1].y               = static_cast<int>(source->image.extent.height);
+			region.srcOffsets[1].z               = 1;
+			region.dstSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
+			region.dstSubresource.mipLevel       = 0;
+			region.dstSubresource.baseArrayLayer = 0;
+			region.dstSubresource.layerCount     = 1;
+			region.dstOffsets[0].x = game_rect.offset.x;
+			region.dstOffsets[0].y = game_rect.offset.y;
+			region.dstOffsets[1].x = game_rect.offset.x + static_cast<int>(game_rect.extent.width);
+			region.dstOffsets[1].y = game_rect.offset.y + static_cast<int>(game_rect.extent.height);
+			region.dstOffsets[1].z               = 1;
+			vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
+			                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
+			                     &region, vk::Filter::eLinear);
+		}
+
+		to_present.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		to_present.dstAccessMask = draw_attachment ? vk::AccessFlagBits::eColorAttachmentRead |
+		                                                 vk::AccessFlagBits::eColorAttachmentWrite
+		                                           : vk::AccessFlagBits::eMemoryRead;
+		to_present.oldLayout     = vk::ImageLayout::eTransferDstOptimal;
+		to_present.newLayout     = draw_attachment ? vk::ImageLayout::eColorAttachmentOptimal
+		                                           : vk::ImageLayout::ePresentSrcKHR;
+		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                           draw_attachment ? vk::PipelineStageFlagBits::eColorAttachmentOutput
+		                                           : vk::PipelineStageFlagBits::eAllCommands,
+		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
+		                           &to_present);
+	} else {
+		to_present.dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+		to_present.oldLayout     = vk::ImageLayout::eUndefined;
+		to_present.newLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+		                           vk::PipelineStageFlagBits::eColorAttachmentOutput,
+		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
+		                           &to_present);
+	}
 	if (draw_attachment) {
 		to_present.srcAccessMask      = vk::AccessFlagBits::eColorAttachmentWrite;
+		to_present.dstAccessMask      = vk::AccessFlagBits::eColorAttachmentRead |
+		                                vk::AccessFlagBits::eColorAttachmentWrite;
 		to_present.oldLayout          = vk::ImageLayout::eColorAttachmentOptimal;
 		const auto attachment_barrier = [&] {
 			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
@@ -1799,7 +1814,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 			}
 		}
 		if (convert_source) {
-			DrawLayer(vk_command.Direct(), {source, 0, false}, game_rect);
+			DrawLayer(vk_command.Direct(), {source, 0, false}, game_rect, true);
 			if (draw_overlay || draw_system_overlay) {
 				attachment_barrier();
 			}
@@ -1824,7 +1839,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 
 uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	SubmitInfo submit;
-	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
+	submit.AddWait(m_image_acquired[m_frame_index], 1,
+	               vk::PipelineStageFlagBits::eTransfer |
+	                   vk::PipelineStageFlagBits::eColorAttachmentOutput);
 	submit.AddSignal(m_render_complete[RenderCompleteIndex()]);
 	const auto tick                       = scheduler.Submit(submit);
 	m_image_acquired_ticks[m_frame_index] = tick;
