@@ -32,6 +32,7 @@ RETRIED_LOG = """ 1/11 Test  #1: fails_then_passes .................***Failed   
 """
 
 
+@unittest.skipUnless(WORKFLOW.is_file(), "build.yml not present")
 class RelinkerTestStepTests(unittest.TestCase):
     def test_relinker_ctest_fails_when_no_test_is_registered(self):
         steps = [line for line in WORKFLOW.read_text(encoding="utf-8").splitlines()

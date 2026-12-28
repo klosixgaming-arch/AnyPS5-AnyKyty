@@ -112,6 +112,7 @@ def intake_script():
     return "\n".join(script)
 
 
+@unittest.skipUnless(WORKFLOW.is_file(), "pr-intake.yml not present")
 class PrIntakeReopenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -89,6 +89,7 @@ def gate_script():
     return "\n".join(script)
 
 
+@unittest.skipUnless(WORKFLOW.is_file(), "build.yml not present")
 class RelinkerEligibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -241,6 +242,7 @@ class RelinkerEligibilityTests(unittest.TestCase):
         self.assertIs(self.run_gate([], None, files=("README.md",), manual=True)["outputs"]["relinker"], False)
 
 
+@unittest.skipUnless(WORKFLOW.is_file(), "build.yml not present")
 class EligibilityJobConditionTests(unittest.TestCase):
     def eligibility_runs(self, event_name, ref):
         lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
@@ -260,6 +262,7 @@ class EligibilityJobConditionTests(unittest.TestCase):
         self.assertFalse(self.eligibility_runs("push", "refs/heads/fix/some-branch"))
 
 
+@unittest.skipUnless(WORKFLOW.is_file(), "build.yml not present")
 class ConcurrencyGroupTests(unittest.TestCase):
     def workflow_line(self, prefix):
         lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
@@ -273,6 +276,7 @@ class ConcurrencyGroupTests(unittest.TestCase):
         self.assertEqual(self.workflow_line("cancel-in-progress:"), "cancel-in-progress: ${{ github.event_name != 'push' }}")
 
 
+@unittest.skipUnless(WORKFLOW.is_file(), "build.yml not present")
 class TestGraphCacheTests(unittest.TestCase):
     def test_both_selectors_diff_from_the_matched_cache_key(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")

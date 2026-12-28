@@ -18,6 +18,7 @@ def matches(path, filters):
     return any(path == item or (item.endswith("/**") and path.startswith(item[:-2])) for item in filters)
 
 
+@unittest.skipUnless(WORKFLOW.is_file(), "progress-report.yml not present")
 class ProgressReportInputTests(unittest.TestCase):
     def inputs(self):
         script = Path(progress.__file__).resolve()

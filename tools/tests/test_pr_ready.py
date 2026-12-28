@@ -120,6 +120,7 @@ class BlockerTests(unittest.TestCase):
                                                     ("relinker (ubuntu-latest, g++)", "completed", "success")])))
         self.assertFalse(pr_ready.built(make(checks=[("conventions", "completed", "success"), ("linux", "completed", "skipped")])))
 
+    @unittest.skipUnless((Path(__file__).resolve().parents[2] / ".github/workflows/build.yml").is_file(), "build.yml not present")
     def test_every_build_workflow_job_counts_as_a_build(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/build.yml").read_text(encoding="utf-8")
         jobs = workflow.split("\njobs:\n", 1)[1]

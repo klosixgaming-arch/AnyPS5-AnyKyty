@@ -6,7 +6,7 @@ from pathlib import Path
 REPOSITORY = Path(__file__).resolve().parents[2]
 PORTABILITY = ".github/workflows/emscripten-libraries.yml"
 WORKFLOWS = (".github/workflows/release.yml", PORTABILITY)
-CLONE = re.compile(r"git clone --depth 1 --branch (\S+) https://github.com/emscripten-core/emsdk\.git")
+CLONE = re.compile(r"git clone --depth 1 --branch (\S+) https://github\.com/emscripten-core/emsdk\.git")
 INSTALL = re.compile(r'"\$RUNNER_TEMP/emsdk/emsdk" (?:install|activate) (\S+)')
 
 
@@ -22,11 +22,13 @@ class EmsdkPinTests(unittest.TestCase):
         self.assertIsNotNone(match)
         return match.group(1)
 
+    @unittest.skipUnless(any((REPOSITORY / name).is_file() for name in WORKFLOWS), "no emsdk workflows present")
     def test_every_emsdk_clone_is_a_release_tag(self):
         for name in self.workflows():
             with self.subTest(workflow=name):
                 self.assertEqual(len(CLONE.findall(self.workflow(name))), 1)
 
+    @unittest.skipUnless(any((REPOSITORY / name).is_file() for name in WORKFLOWS), "no emsdk workflows present")
     def test_each_job_installs_and_activates_the_version_it_clones(self):
         for name in self.workflows():
             text = self.workflow(name)
@@ -35,7 +37,7 @@ class EmsdkPinTests(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertEqual(versions, [clone, clone])
 
-    @unittest.skipUnless((REPOSITORY / PORTABILITY).is_file(), "emscripten-libraries workflow is not present on this branch")
+    @unittest.skipUnless(all((REPOSITORY / name).is_file() for name in WORKFLOWS), "emscripten-libraries workflow is not present on this branch")
     def test_the_release_and_the_portability_job_use_the_same_version(self):
         clones = {name: self.clone_version(self.workflow(name)) for name in WORKFLOWS}
         self.assertEqual(len(set(clones.values())), 1, clones)

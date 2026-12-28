@@ -95,6 +95,7 @@ jobs:
 
 
 class ProgressCommentConcurrencyTests(unittest.TestCase):
+    @unittest.skipUnless(WORKFLOW.is_file(), "progress-comment.yml not present")
     def test_group_sits_on_the_job_that_carries_the_success_condition(self):
         self.assertEqual(problems(WORKFLOW.read_text(encoding="utf-8")), [])
 

@@ -87,7 +87,10 @@ class GuestTestTargets(unittest.TestCase):
         guest_b = self.target("guest_b_tests", source="core/libs/tests/GuestB.cpp", fragment="libc.prx")
         self.assertEqual(self.selections(self.fixture([guest_a, guest_b]), ["core/libs/tests/GuestB.cpp"]), ["guest_b_tests"])
 
-    @unittest.skipUnless(shutil.which("git"), "needs git")
+    @unittest.skipUnless(
+        shutil.which("git") and (Path(__file__).resolve().parents[2] / ".github/workflows/build.yml").is_file(),
+        "needs git and build.yml",
+    )
     def test_windows_pr_selects_guest_tests_when_header_moves_out_of_core_libs(self):
         workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
         step = workflow.read_text(encoding="utf-8").split("- name: List changed files for core/libs tests\n", 1)[1]

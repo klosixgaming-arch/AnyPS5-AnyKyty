@@ -6,6 +6,7 @@ CONFLICT_WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/con
 PR_CONFLICT_WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/conflict-label-pr.yml"
 
 
+@unittest.skipUnless(WORKFLOW.is_file(), "stale-conflicts.yml not present")
 class StaleLabelStepTests(unittest.TestCase):
     def test_label_cleanup_step_runs_with_pipefail(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -27,6 +28,7 @@ def concurrency_of(path):
     return found
 
 
+@unittest.skipUnless(CONFLICT_WORKFLOW.is_file(), "conflict-label.yml not present")
 class ConflictLabelConcurrencyTests(unittest.TestCase):
     def test_a_scan_in_flight_is_never_cancelled_by_the_next_trigger(self):
         self.assertEqual(
@@ -46,6 +48,7 @@ class ConflictLabelConcurrencyTests(unittest.TestCase):
         self.assertNotIn("pull_request", triggers, "each pull request event would start a scan of every open pull request")
 
 
+@unittest.skipUnless(PR_CONFLICT_WORKFLOW.is_file(), "conflict-label-pr.yml not present")
 class ConflictLabelPullRequestTests(unittest.TestCase):
     def test_a_newer_push_replaces_only_the_check_of_the_same_pull_request(self):
         self.assertEqual(

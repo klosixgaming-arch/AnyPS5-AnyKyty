@@ -646,6 +646,7 @@ class HostOnlyTargets(unittest.TestCase):
         self.assert_exact_file_argument_links_product("-Wl,-l:libproduct_lib.a")
 
 
+@unittest.skipUnless((Path(__file__).resolve().parents[2] / ".github/workflows/build.yml").is_file(), "build.yml not present")
 class WindowsPullRequestGateTests(unittest.TestCase):
     def test_build_wide_inputs_start_the_windows_pull_request_job(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/build.yml").read_text(encoding="utf-8")

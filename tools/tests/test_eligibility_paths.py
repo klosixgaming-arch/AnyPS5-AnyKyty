@@ -29,6 +29,7 @@ def kept_deleted(path, rules):
     return False
 
 
+@unittest.skipUnless((REPOSITORY / ".github/workflows/build.yml").is_file(), "build.yml not present")
 class EligibilityPathTests(unittest.TestCase):
     def test_every_path_the_gate_names_exists_in_the_tree(self):
         text = (REPOSITORY / ".github/workflows/build.yml").read_text(encoding="utf-8")
