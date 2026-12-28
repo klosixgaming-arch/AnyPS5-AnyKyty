@@ -175,7 +175,7 @@ bool IndirectWriteTables::Prepare(uint64_t address, uint64_t size) {
 	table->last_use = ++m_use_count;
 
 	auto& buffer_cache = m_context.GetBufferCache();
-	if (buffer_cache.HasGpuDirtyBytes(address, bytes)) {
+	if (buffer_cache.MayBeGpuModified(address, bytes) && buffer_cache.HasGpuDirtyBytes(address, bytes)) {
 		buffer_cache.ReadMemory(address, bytes);
 		full = true;
 	}
@@ -213,10 +213,13 @@ bool IndirectWriteTables::Prepare(uint64_t address, uint64_t size) {
 		table->unmapped.clear();
 	}
 	if (!targets.empty()) {
+		const size_t unmapped_before = table->unmapped.size();
 		Cover(*table, targets);
-		std::ranges::sort(table->unmapped);
-		table->unmapped.erase(std::unique(table->unmapped.begin(), table->unmapped.end()),
-		                      table->unmapped.end());
+		if (table->unmapped.size() > unmapped_before) {
+			std::ranges::sort(table->unmapped);
+			table->unmapped.erase(std::unique(table->unmapped.begin(), table->unmapped.end()),
+			                      table->unmapped.end());
+		}
 	}
 	if (table->target_count == 0) {
 		return false;
@@ -262,11 +265,25 @@ void IndirectWriteTables::NoteWrites(std::span<const uint64_t> pages) {
 		}
 		return;
 	}
-	RangeSet written;
-	for (const auto page: pages) {
-		written.Add(page, BufferCache::CACHING_PAGESIZE);
+	constexpr uint64_t PageSize = BufferCache::CACHING_PAGESIZE;
+	std::array<uint64_t, 64> stack_pages;
+	std::vector<uint64_t>    heap_pages;
+	uint64_t*                sorted = stack_pages.data();
+	if (pages.size() > stack_pages.size()) {
+		heap_pages.resize(pages.size());
+		sorted = heap_pages.data();
 	}
-	written.ForEach([&](uint64_t start, uint64_t end) {
+	bool already_sorted = true;
+	for (size_t i = 0; i < pages.size(); ++i) {
+		sorted[i] = pages[i];
+		if (i != 0 && sorted[i] < sorted[i - 1u]) {
+			already_sorted = false;
+		}
+	}
+	if (!already_sorted) {
+		std::sort(sorted, sorted + pages.size());
+	}
+	const auto emit_run = [&](uint64_t start, uint64_t end) {
 		bool targeted = false;
 		m_targets.ForEachInRange(start, end - start, [&](uint64_t begin, uint64_t finish) {
 			targeted = true;
@@ -275,7 +292,24 @@ void IndirectWriteTables::NoteWrites(std::span<const uint64_t> pages) {
 		if (!targeted) {
 			note(start, end);
 		}
-	});
+	};
+	const auto page_end = [](uint64_t page) noexcept {
+		return page <= UINT64_MAX - PageSize ? page + PageSize : UINT64_MAX;
+	};
+	uint64_t run_start = sorted[0];
+	uint64_t run_end   = page_end(run_start);
+	for (size_t i = 1u; i < pages.size(); ++i) {
+		const uint64_t page = sorted[i];
+		const uint64_t end  = page_end(page);
+		if (page <= run_end) {
+			run_end = std::max(run_end, end);
+		} else {
+			emit_run(run_start, run_end);
+			run_start = page;
+			run_end   = end;
+		}
+	}
+	emit_run(run_start, run_end);
 }
 
 }
