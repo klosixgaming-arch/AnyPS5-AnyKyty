@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/submitStats.h"
 
 #include <cstdio>
@@ -142,6 +143,54 @@ void NoFramesNoFrameLines() {
 	Check(AnyContains(lines, "0 frames; sparse: 1 calls"), "the sparse path is reported");
 }
 
+void DeduplicatesAndPrunesTimelineWaits() {
+	using Libs::Graphics::SubmitInfo;
+	const vk::Semaphore sem_tl {reinterpret_cast<VkSemaphore>(uintptr_t {0x7001})};
+	const vk::Semaphore sem_bin {reinterpret_cast<VkSemaphore>(uintptr_t {0x7002})};
+	const auto          always_pass = [](void*, uint64_t) -> bool { return true; };
+
+	SubmitInfo first {};
+	first.AddTimelineWait(sem_tl, 5u, vk::PipelineStageFlagBits::eTransfer);
+	first.AddTimelineWait(sem_tl, 8u, vk::PipelineStageFlagBits::eComputeShader);
+	Check(first.num_wait_semaphores == 1u, "duplicate ungated timeline waits merge into one entry");
+	Check(first.wait_ticks[0] == 8u, "merged timeline wait keeps max tick");
+	Check(first.wait_stages[0] ==
+	          (vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader),
+	      "merged timeline wait unions stages");
+
+	SubmitInfo gated {};
+	gated.AddGatedWait(sem_tl, 10u, always_pass, nullptr);
+	gated.AddGatedWait(sem_tl, 12u, always_pass, nullptr);
+	Check(gated.num_wait_semaphores == 1u && gated.wait_ticks[0] == 12u,
+	      "duplicate gated waits with same gate merge to max tick");
+	gated.PassWaitGates();
+	Check(gated.num_wait_semaphores == 1u && gated.wait_is_timeline[0],
+	      "PassWaitGates preserves wait_is_timeline");
+
+	SubmitInfo::TimelineWaitTracker tracker {};
+	gated.PruneRedundantTimelineWaits(tracker);
+	Check(gated.num_wait_semaphores == 1u, "first timeline wait in batch is kept");
+
+	SubmitInfo second {};
+	second.AddWait(sem_bin, 1u, vk::PipelineStageFlagBits::eTransfer);
+	second.AddTimelineWait(sem_tl, 12u, vk::PipelineStageFlagBits::eAllCommands);
+	second.PruneRedundantTimelineWaits(tracker);
+	Check(second.num_wait_semaphores == 1u && second.wait_semaphores[0] == sem_bin,
+	      "redundant timeline wait at equal tick is pruned while binary wait is preserved");
+
+	SubmitInfo third {};
+	third.AddTimelineWait(sem_tl, 15u, vk::PipelineStageFlagBits::eTransfer);
+	third.PruneRedundantTimelineWaits(tracker);
+	Check(third.num_wait_semaphores == 1u && third.wait_ticks[0] == 15u,
+	      "higher timeline wait value is kept");
+
+	SubmitInfo fourth {};
+	fourth.AddTimelineWait(sem_tl, 15u, vk::PipelineStageFlagBits::eComputeShader);
+	fourth.PruneRedundantTimelineWaits(tracker);
+	Check(fourth.num_wait_semaphores == 1u,
+	      "timeline wait requiring uncovered stage is not pruned");
+}
+
 }
 
 int main() {
@@ -151,6 +200,7 @@ int main() {
 	CrossWindowFrame();
 	TailPercentiles();
 	NoFramesNoFrameLines();
+	DeduplicatesAndPrunesTimelineWaits();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_submit_stats: %d failure(s)\n", g_failures);
 		return 1;

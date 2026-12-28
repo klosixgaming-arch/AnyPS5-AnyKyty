@@ -139,6 +139,7 @@ struct SubmitInfo {
 	std::array<vk::Semaphore, MaxSemaphores>          wait_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               wait_ticks {};
 	std::array<vk::PipelineStageFlags, MaxSemaphores> wait_stages {};
+	std::array<bool, MaxSemaphores>                   wait_is_timeline {};
 	std::array<vk::Semaphore, MaxSemaphores>          signal_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               signal_ticks {};
 	std::array<WaitGate, MaxSemaphores>               wait_gates {};
@@ -150,17 +151,50 @@ struct SubmitInfo {
 	void AddWait(vk::Semaphore semaphore, uint64_t tick = 1,
 	             vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
 		EXIT_IF(semaphore == nullptr || num_wait_semaphores >= MaxSemaphores);
-		wait_semaphores[num_wait_semaphores] = semaphore;
-		wait_ticks[num_wait_semaphores]      = tick;
+		wait_semaphores[num_wait_semaphores]  = semaphore;
+		wait_ticks[num_wait_semaphores]       = tick;
+		wait_is_timeline[num_wait_semaphores] = false;
 		wait_gates[num_wait_semaphores]       = nullptr;
 		wait_gate_owners[num_wait_semaphores] = nullptr;
-		wait_stages[num_wait_semaphores++]   = stage;
+		wait_stages[num_wait_semaphores++]    = stage;
+	}
+
+	void AddTimelineWait(vk::Semaphore semaphore, uint64_t tick,
+	                     vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
+		EXIT_IF(semaphore == nullptr);
+		for (uint32_t index = 0; index < num_wait_semaphores; ++index) {
+			if (wait_is_timeline[index] && wait_semaphores[index] == semaphore &&
+			    wait_gates[index] == nullptr) {
+				wait_ticks[index] = std::max(wait_ticks[index], tick);
+				wait_stages[index] |= stage;
+				return;
+			}
+		}
+		EXIT_IF(num_wait_semaphores >= MaxSemaphores);
+		wait_semaphores[num_wait_semaphores]  = semaphore;
+		wait_ticks[num_wait_semaphores]       = tick;
+		wait_is_timeline[num_wait_semaphores] = true;
+		wait_gates[num_wait_semaphores]       = nullptr;
+		wait_gate_owners[num_wait_semaphores] = nullptr;
+		wait_stages[num_wait_semaphores++]    = stage;
 	}
 
 	void AddGatedWait(vk::Semaphore semaphore, uint64_t tick, WaitGate gate, void* owner) {
-		AddWait(semaphore, tick);
-		wait_gates[num_wait_semaphores - 1]       = gate;
-		wait_gate_owners[num_wait_semaphores - 1] = owner;
+		EXIT_IF(semaphore == nullptr);
+		for (uint32_t index = 0; index < num_wait_semaphores; ++index) {
+			if (wait_is_timeline[index] && wait_semaphores[index] == semaphore &&
+			    wait_gates[index] == gate && wait_gate_owners[index] == owner) {
+				wait_ticks[index] = std::max(wait_ticks[index], tick);
+				return;
+			}
+		}
+		EXIT_IF(num_wait_semaphores >= MaxSemaphores);
+		wait_semaphores[num_wait_semaphores]  = semaphore;
+		wait_ticks[num_wait_semaphores]       = tick;
+		wait_is_timeline[num_wait_semaphores] = true;
+		wait_gates[num_wait_semaphores]       = gate;
+		wait_gate_owners[num_wait_semaphores] = owner;
+		wait_stages[num_wait_semaphores++]    = vk::PipelineStageFlagBits::eAllCommands;
 	}
 
 	[[nodiscard]] bool HasWaitGates() const noexcept {
@@ -179,9 +213,73 @@ struct SubmitInfo {
 			wait_semaphores[kept]  = wait_semaphores[index];
 			wait_ticks[kept]       = wait_ticks[index];
 			wait_stages[kept]      = wait_stages[index];
+			wait_is_timeline[kept] = wait_is_timeline[index];
 			wait_gates[kept]       = nullptr;
 			wait_gate_owners[kept] = nullptr;
 			kept++;
+		}
+		num_wait_semaphores = kept;
+	}
+
+	struct TimelineWaitTracker {
+		static constexpr size_t MaxTracked = 16;
+
+		struct Entry {
+			vk::Semaphore          semaphore = nullptr;
+			uint64_t               value     = 0;
+			vk::PipelineStageFlags stages {};
+		};
+
+		std::array<Entry, MaxTracked> entries {};
+		size_t                        count = 0;
+
+		bool IsSatisfied(vk::Semaphore semaphore, uint64_t value, vk::PipelineStageFlags stage) const noexcept {
+			for (size_t i = 0; i < count; ++i) {
+				if (entries[i].semaphore == semaphore && entries[i].value >= value &&
+				    ((entries[i].stages & vk::PipelineStageFlagBits::eAllCommands) ||
+				     (entries[i].stages & vk::PipelineStageFlagBits::eTopOfPipe) ||
+				     (entries[i].stages & stage) == stage)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void Record(vk::Semaphore semaphore, uint64_t value, vk::PipelineStageFlags stage) noexcept {
+			for (size_t i = 0; i < count; ++i) {
+				if (entries[i].semaphore == semaphore) {
+					if (value > entries[i].value) {
+						entries[i].value  = value;
+						entries[i].stages = stage;
+					} else if (value == entries[i].value) {
+						entries[i].stages |= stage;
+					}
+					return;
+				}
+			}
+			if (count < MaxTracked) {
+				entries[count++] = {semaphore, value, stage};
+			}
+		}
+	};
+
+	void PruneRedundantTimelineWaits(TimelineWaitTracker& tracker) noexcept {
+		uint32_t kept = 0;
+		for (uint32_t index = 0; index < num_wait_semaphores; ++index) {
+			if (wait_is_timeline[index] &&
+			    tracker.IsSatisfied(wait_semaphores[index], wait_ticks[index], wait_stages[index])) {
+				continue;
+			}
+			if (wait_is_timeline[index]) {
+				tracker.Record(wait_semaphores[index], wait_ticks[index], wait_stages[index]);
+			}
+			wait_semaphores[kept]  = wait_semaphores[index];
+			wait_ticks[kept]       = wait_ticks[index];
+			wait_stages[kept]      = wait_stages[index];
+			wait_is_timeline[kept] = wait_is_timeline[index];
+			wait_gates[kept]       = wait_gates[index];
+			wait_gate_owners[kept] = wait_gate_owners[index];
+			++kept;
 		}
 		num_wait_semaphores = kept;
 	}

@@ -1643,36 +1643,51 @@ void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
 
 	std::array<vk::TimelineSemaphoreSubmitInfo, MaxSubmitBatch> timelines {};
 	std::array<vk::SubmitInfo, MaxSubmitBatch>                  submit_infos {};
-	uint32_t                                                    total_command_buffers = 0;
-	uint32_t                                                    total_signal_only     = 0;
-	uint32_t                                                    total_waits           = 0;
-	bool                                                        any_ends_frame        = false;
+	SubmitInfo::TimelineWaitTracker                             waited_timelines {};
+	uint32_t                                                    out_count               = 0;
+	size_t                                                      prev_emitted_idx        = 0;
+	uint32_t                                                    prev_master_signal_slot = 0;
+	uint32_t                                                    total_command_buffers   = 0;
+	uint32_t                                                    total_signal_only       = 0;
+	uint32_t                                                    total_waits             = 0;
+	bool                                                        any_ends_frame          = false;
 	for (size_t i = 0; i < batch.size(); ++i) {
 		auto& item = batch[i];
 		EnterSubmit(SubmitStage::WaitGates, item.tick);
 		item.info.PassWaitGates();
+		item.info.PruneRedundantTimelineWaits(waited_timelines);
+		any_ends_frame |= item.info.ends_frame;
+
+		if (out_count > 0 && item.buffer == nullptr && item.info.num_wait_semaphores == 0 &&
+		    item.info.num_signal_semaphores == 0) {
+			batch[prev_emitted_idx].info.signal_ticks[prev_master_signal_slot] = item.tick;
+			continue;
+		}
+
 		item.info.AddSignal(m_master.Handle(), item.tick);
 
-		timelines[i].waitSemaphoreValueCount   = item.info.num_wait_semaphores;
-		timelines[i].pWaitSemaphoreValues      = item.info.wait_ticks.data();
-		timelines[i].signalSemaphoreValueCount = item.info.num_signal_semaphores;
-		timelines[i].pSignalSemaphoreValues    = item.info.signal_ticks.data();
+		timelines[out_count].waitSemaphoreValueCount   = item.info.num_wait_semaphores;
+		timelines[out_count].pWaitSemaphoreValues      = item.info.wait_ticks.data();
+		timelines[out_count].signalSemaphoreValueCount = item.info.num_signal_semaphores;
+		timelines[out_count].pSignalSemaphoreValues    = item.info.signal_ticks.data();
 
-		submit_infos[i].pNext                = &timelines[i];
-		submit_infos[i].waitSemaphoreCount   = item.info.num_wait_semaphores;
-		submit_infos[i].pWaitSemaphores      = item.info.wait_semaphores.data();
-		submit_infos[i].pWaitDstStageMask    = item.info.wait_stages.data();
-		submit_infos[i].commandBufferCount   = item.buffer != nullptr ? 1u : 0u;
-		submit_infos[i].pCommandBuffers      = item.buffer != nullptr ? &item.buffer : nullptr;
-		submit_infos[i].signalSemaphoreCount = item.info.num_signal_semaphores;
-		submit_infos[i].pSignalSemaphores    = item.info.signal_semaphores.data();
+		submit_infos[out_count].pNext                = &timelines[out_count];
+		submit_infos[out_count].waitSemaphoreCount   = item.info.num_wait_semaphores;
+		submit_infos[out_count].pWaitSemaphores      = item.info.wait_semaphores.data();
+		submit_infos[out_count].pWaitDstStageMask    = item.info.wait_stages.data();
+		submit_infos[out_count].commandBufferCount   = item.buffer != nullptr ? 1u : 0u;
+		submit_infos[out_count].pCommandBuffers      = item.buffer != nullptr ? &item.buffer : nullptr;
+		submit_infos[out_count].signalSemaphoreCount = item.info.num_signal_semaphores;
+		submit_infos[out_count].pSignalSemaphores    = item.info.signal_semaphores.data();
 
-		total_command_buffers += submit_infos[i].commandBufferCount;
-		total_waits += submit_infos[i].waitSemaphoreCount;
-		if (submit_infos[i].commandBufferCount == 0 && submit_infos[i].waitSemaphoreCount == 0) {
+		total_command_buffers += submit_infos[out_count].commandBufferCount;
+		total_waits += submit_infos[out_count].waitSemaphoreCount;
+		if (submit_infos[out_count].commandBufferCount == 0 && submit_infos[out_count].waitSemaphoreCount == 0) {
 			++total_signal_only;
 		}
-		any_ends_frame |= item.info.ends_frame;
+		prev_emitted_idx        = i;
+		prev_master_signal_slot = item.info.num_signal_semaphores - 1u;
+		++out_count;
 	}
 
 	const auto last_tick  = batch.back().tick;
@@ -1690,7 +1705,7 @@ void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
 		m_master.NoteSubmitting(last_tick);
 		KYTY_FRAME_STAGE(VkSubmit);
 		call_start = stats ? Common::SteadyNs() : 0;
-		result     = graphics.queue.submit(static_cast<uint32_t>(batch.size()), submit_infos.data(), nullptr);
+		result     = graphics.queue.submit(out_count, submit_infos.data(), nullptr);
 		call_end   = stats ? Common::SteadyNs() : 0;
 	}
 	EnterSubmit(SubmitStage::None, last_tick);
@@ -1715,7 +1730,7 @@ void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
 #endif
 	if (stats) {
 		SubmitStats::Record({.queue           = SubmitStats::Queue::Graphics,
-		                     .batches         = static_cast<uint32_t>(batch.size()),
+		                     .batches         = out_count,
 		                     .command_buffers = total_command_buffers,
 		                     .signal_only     = total_signal_only,
 		                     .waits           = total_waits,
