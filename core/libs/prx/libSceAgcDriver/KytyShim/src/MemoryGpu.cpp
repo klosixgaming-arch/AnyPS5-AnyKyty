@@ -26,19 +26,15 @@ static Graphics::RenderContext* LoadGpuResources() noexcept {
 	return g_gpu_resources.load(std::memory_order_acquire);
 }
 
-static Graphics::RenderContext& GetGpuResources() {
-	auto* resources = LoadGpuResources();
-	if (resources == nullptr) Shim::Fail("KytyShim memory: a GPU memory call came before InstallGpuResources\n");
-	return *resources;
-}
-
 static bool IsGpuAddressRange(uint64_t vaddr, uint64_t size) {
 	return Graphics::GuestRange {vaddr, size}.Valid();
 }
 
 static bool AdmitGpuRange(uint64_t address, uint64_t size) {
-	return Graphics::AdmitGuestMapping(address, size, [](uint64_t start, uint64_t bytes) {
-		return GetGpuResources().AdmitMemory(start, bytes);
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr) return true;
+	return Graphics::AdmitGuestMapping(address, size, [resources](uint64_t start, uint64_t bytes) {
+		return resources->AdmitMemory(start, bytes);
 	});
 }
 
@@ -398,7 +394,9 @@ bool TryReadAroundGpuWritesAheadLine(uint64_t vaddr, void* data, uint64_t size, 
 }
 
 bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing) {
-	auto& buffers = GetGpuResources().GetBufferCache();
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr) return false;
+	auto& buffers = resources->GetBufferCache();
 	if (buffers.HasGpuDirtyBytes(vaddr, size)) return buffers.TryReadMirroredGpuWrites(vaddr, data, size);
 	std::memcpy(data, page_backing + (vaddr & 0xfffu), size);
 	return true;
@@ -407,9 +405,11 @@ bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size, con
 bool TryReadAroundGpuWritesOnPageLine(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing,
                                       bool& line_clean) {
 	line_clean = false;
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr) return false;
 	if (size != 0 && ((vaddr ^ (vaddr + size - 1)) >> 6u) == 0) {
 		const uint64_t line_base = vaddr & ~uint64_t {63u};
-		auto&          buffers   = GetGpuResources().GetBufferCache();
+		auto&          buffers   = resources->GetBufferCache();
 		if (!buffers.HasGpuDirtyBytes(line_base, 64u)) {
 			line_clean = true;
 			std::memcpy(data, page_backing + (vaddr & 0xfffu), size);
@@ -436,7 +436,9 @@ bool WriteDeferredReadbackBacking(uint64_t vaddr, const void* data, uint64_t siz
 
 void InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (size == 0) return;
-	(void)GetGpuResources().InvalidateMemory(vaddr, size);
+	if (auto* resources = LoadGpuResources(); resources != nullptr) {
+		(void)resources->InvalidateMemory(vaddr, size);
+	}
 }
 
 #if defined(ANYPS5_KYTY)
@@ -537,8 +539,6 @@ void InstallGpuResources(Graphics::RenderContext* resources) {
 	if (resources != nullptr) {
 		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory(
 		    {&WalkerGuestPage, &WalkerGuestRead, &WalkerGuestReadLine, &WalkerGuestReadLineNonBlocking});
-	} else {
-		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory({});
 	}
 #endif
 }

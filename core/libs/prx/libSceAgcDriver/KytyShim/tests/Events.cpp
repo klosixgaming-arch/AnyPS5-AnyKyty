@@ -63,6 +63,7 @@ void VerifyInterruptRoute() {
     Require(Route(computeEvent, 9) == OK, "the route refused a compute interrupt");
     Require(Poll(compute, events, 4) == 1, "the compute interrupt did not reach the guest's queue");
     Require(events[0].ident == static_cast<std::uintptr_t>(computeEvent) && events[0].udata == &computeTag && sceAgcDriverGetEqContextId(&events[0]) == 9, "the compute event is wrong");
+    Require(sceAgcDriverGetEqEventType(&events[0]) == static_cast<int>((9u << 16u) | static_cast<std::uint32_t>(computeEvent)), "the compute event type lost the low 32 bits");
     Require(Poll(graphics, events, 4) == 0, "a compute interrupt reached the graphics queue");
 
     Require(Route(KytyShim::FirstComputeInterruptEvent + KytyShim::ComputeInterruptEvents - 1, 3) == OK, "the route refused an interrupt nobody waits for");
