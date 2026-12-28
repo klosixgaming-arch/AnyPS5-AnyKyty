@@ -29,11 +29,6 @@ bool IsLanePure(uint32_t op) {
 		case spv::OpIAdd:
 		case spv::OpISub:
 		case spv::OpIMul:
-		case spv::OpUDiv:
-		case spv::OpSDiv:
-		case spv::OpUMod:
-		case spv::OpSRem:
-		case spv::OpSMod:
 		case spv::OpFAdd:
 		case spv::OpFSub:
 		case spv::OpFMul:

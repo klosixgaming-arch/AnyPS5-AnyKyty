@@ -430,7 +430,6 @@ bool IsLaneLocal(ValueOpcode op) {
 		case ValueOpcode::ISub32:
 		case ValueOpcode::ISub64:
 		case ValueOpcode::IMul32:
-		case ValueOpcode::UDiv32:
 		case ValueOpcode::SMulHi:
 		case ValueOpcode::UMulHi:
 		case ValueOpcode::IAbs32:
