@@ -1243,6 +1243,11 @@ std::optional<CallLadder> FindCallLadder(const IR::Program& program, std::vector
 			const auto op = inst.GetOpcode();
 			if (op == Op::Phi || op == Op::UDiv32 || op == Op::LoadDeviceAddressU32 ||
 			    op == Op::BvhIntersect || op == Op::Bvh8Intersect || op == Op::BvhStack ||
+			    op == Op::GetTessellationAttribute ||
+			    (op == Op::ReadConst && !inst.Arg(1).IsImmediate()) ||
+			    op == Op::RayQueryCandidate || op == Op::RayQueryCandidateInstance ||
+			    op == Op::RayQueryCandidateFrontFace || op == Op::RayQueryValid ||
+			    op == Op::LoadRelativeVgpr ||
 			    IR::BufferAccessOf(op) != IR::BufferAccess::None ||
 			    IR::SharedAccessOf(op) != IR::SharedAccess::None ||
 			    IR::AddressOpcodeInfoOf(op).access != IR::AddressAccess::None ||
