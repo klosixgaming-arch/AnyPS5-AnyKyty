@@ -1195,6 +1195,7 @@ static bool TableRefreshPending(const Image& image, const TextureCache::ImageDes
 }
 
 bool RenderExecutor::TableValidateSet(TableImageSet& set) {
+	if (set.images.empty()) return true;
 	auto&      textures   = m_context.GetTextureCache();
 	auto&      buffers    = m_context.GetBufferCache();
 	const auto frame      = m_context.FrameNumber();
@@ -1203,14 +1204,18 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		auto& mine = set.ResolutionEpoch(Role());
 		mine        = std::max(mine, set.RoleZeroEpoch());
 	}
-	const bool own             = Role() == 0 && Spec::Current() == nullptr;
-	const bool unsettled_fresh = !set.has_unsettled_dcc.load(std::memory_order_relaxed) ||
-	                             (own && set.validated_images_epoch == textures.ImagesEpoch() &&
-	                              set.validated_gpu_gen == buffers.GpuWriteGeneration() &&
-	                              set.validated_clear_epoch == textures.ColorClearEpoch() &&
-	                              set.validated_cpu_epoch == RegionManager::GlobalCpuModificationEpoch() &&
-	                              set.validated_backing_epoch == Libs::LibKernel::Memory::BackingEpoch());
-	if (set.ValidatedFrame(Role()) == frame && set.ResolutionEpoch(Role()) == resolution && unsettled_fresh) return true;
+	const bool own           = Role() == 0 && Spec::Current() == nullptr;
+	const bool unsettled_dcc = set.has_unsettled_dcc.load(std::memory_order_relaxed);
+	if (set.ValidatedFrame(Role()) == frame && set.ResolutionEpoch(Role()) == resolution) {
+		if (!unsettled_dcc ||
+		    (own && set.validated_images_epoch == textures.ImagesEpoch() &&
+		     set.validated_gpu_gen == buffers.GpuWriteGeneration() &&
+		     set.validated_clear_epoch == textures.ColorClearEpoch() &&
+		     set.validated_cpu_epoch == RegionManager::GlobalCpuModificationEpoch() &&
+		     set.validated_backing_epoch == Libs::LibKernel::Memory::BackingEpoch())) {
+			return true;
+		}
+	}
 	LiveCensus::Scope census(LiveCensus::DrawPhase, 0x7ab1e, 7);
 	const bool full  = !own || textures.GcTick() >= set.touched_tick + TableImageSet::TouchTicks ||
 	                  textures.CurrentFrame() >= set.touched_frame + TableImageSet::TouchTicks ||
@@ -1234,8 +1239,9 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		for (const auto& dep: set.images) textures.m_slot_images.prefetch(dep.id);
 	const uint64_t gc_tick = textures.GcTick();
 	if (!full && !set.images.empty()) {
-		bool all_held    = true;
-		bool needs_touch = false;
+		const auto color_clear_epoch = textures.ColorClearEpoch();
+		bool       all_held          = true;
+		bool       needs_touch       = false;
 		for (const auto& dep: set.images) {
 			auto* image = textures.m_slot_images.try_get(dep.id);
 			if (image == nullptr || image->serial != dep.serial || !image->registered) return false;
@@ -1250,7 +1256,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 			                                                         dep.desc.view_info.layer_count))
 			                          : (dep.desc.info.metadata.kind != ImageMetadataKind::Dcc &&
 			                             dep.desc.info.metadata.kind != ImageMetadataKind::Cmask) ||
-			                                dep.clear_memo == textures.ColorClearEpoch());
+			                                dep.clear_memo == color_clear_epoch);
 			if (!dep.proven || !meta_ok || TableValidity(*image) != dep.validity ||
 			    (moved && textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
 			                                          set.resolution_epoch))) {
@@ -1270,7 +1276,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 					dep.materialized_draw = 0;
 					textures.TouchImage(*live);
 				}
-			} else {
+			} else if (unsettled_dcc) {
 				for (auto& dep: set.images) {
 					dep.materialized_draw = 0;
 				}
@@ -2029,6 +2035,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		auto&       cached      = table.block_upload[s];
 		if (dedup && allow_dedup && cached.tick == cur_tick && cached.lap == cur_lap &&
 		    cached.words.size() == stage_block.size() &&
+		    (stage_block.empty() || (cached.words[0] == stage_block[0] && cached.words.back() == stage_block.back())) &&
 		    std::memcmp(cached.words.data(), stage_block.data(), bytes) == 0) {
 			blocks[s] = cached.device;
 			return true;
@@ -2051,7 +2058,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			cached.tick   = m_context.GetCommandScheduler().CurrentTick();
 			cached.lap    = upload.Lap();
 			cached.device = blocks[s];
-			cached.words.assign(stage_block.begin(), stage_block.end());
+			cached.words.resize(stage_block.size());
+			if (bytes != 0) std::memcpy(cached.words.data(), stage_block.data(), bytes);
 		}
 		return true;
 	};
