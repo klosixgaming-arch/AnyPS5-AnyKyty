@@ -885,7 +885,7 @@ class ShaderStoreTieBreakerAndDropIndexTest(unittest.TestCase):
             )
             args = argparse.Namespace(root=root, stem=store.stem, title=store.title, stamp=stamp, index=None, also_index=[], dry_run=False)
             with unittest.mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("KYTY_RAY_TRACING", None)
+                os.environ.pop("KYTY_NATIVE_RT", None)
                 with contextlib.redirect_stdout(io.StringIO()):
                     cache_store.cmd_gc(args)
             self.assertTrue(os.path.isfile(os.path.join(store.compute_binaries, default_key)))
