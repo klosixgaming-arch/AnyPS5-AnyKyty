@@ -177,13 +177,83 @@ void TestReceiptAndNeeded(const fs::path& dir) {
 	Check(!IsAutoPrecookNeeded(cache_dir, stem, app_dir), "existing compute.kpm skips auto precook");
 	fs::remove(cache_dir / (stem + ".compute.kpm"));
 
+	for (const char* suffix: {".compute.kpm", ".shared.kpm"}) {
+		const fs::path target = cache_dir / (stem + suffix);
+		{ std::ofstream out(target, std::ios::binary | std::ios::trunc); }
+		Check(!HasValidManifestHeader(target), (std::string("zero-byte ") + suffix + " header rejected").c_str());
+		Check(IsAutoPrecookNeeded(cache_dir, stem, app_dir),
+		      (std::string("zero-byte ") + suffix + " does not suppress auto precook").c_str());
+		{ std::ofstream out(target, std::ios::binary | std::ios::trunc); out << "not a manifest\n"; }
+		Check(!HasValidManifestHeader(target), (std::string("garbage ") + suffix + " header rejected").c_str());
+		Check(IsAutoPrecookNeeded(cache_dir, stem, app_dir),
+		      (std::string("garbage ") + suffix + " does not suppress auto precook").c_str());
+		{ std::ofstream out(target, std::ios::binary | std::ios::trunc); out << "# kyty pipeline manifest v999\n"; }
+		Check(!HasValidManifestHeader(target), (std::string("wrong-version ") + suffix + " header rejected").c_str());
+		Check(IsAutoPrecookNeeded(cache_dir, stem, app_dir),
+		      (std::string("wrong-version ") + suffix + " does not suppress auto precook").c_str());
+		fs::remove(target);
+	}
+
+	{
+		const std::string canon_root = fs::canonical(app_dir).string();
+		{
+			std::ofstream out(receipt_path, std::ios::binary | std::ios::trunc);
+			out << "# kyty auto precook v1\nversion=4294967297\nroot=" << canon_root << "\n";
+		}
+		Check(!ReadAutoPrecookReceipt(receipt_path).has_value(), "version=4294967297 receipt rejected");
+		Check(IsAutoPrecookNeeded(cache_dir, stem, app_dir), "version=4294967297 receipt does not suppress auto precook");
+		{
+			std::ofstream out(receipt_path, std::ios::binary | std::ios::trunc);
+			out << "# kyty auto precook v1\nversion=0\nroot=" << canon_root << "\n";
+		}
+		Check(!ReadAutoPrecookReceipt(receipt_path).has_value(), "version=0 receipt rejected");
+		Check(IsAutoPrecookNeeded(cache_dir, stem, app_dir), "version=0 receipt does not suppress auto precook");
+		fs::remove(receipt_path);
+	}
+
+	Check(!ShouldWriteAutoPrecookReceipt(true, 10, 0, 1), "read_failures prevents receipt write");
+	Check(!ShouldWriteAutoPrecookReceipt(false, 10, 0, 0), "failed manifest write prevents receipt write");
+	Check(!ShouldWriteAutoPrecookReceipt(true, 0, 0, 0), "empty scan prevents receipt write");
+	Check(ShouldWriteAutoPrecookReceipt(true, 10, 0, 0), "clean scan with files allows receipt write");
+	Check(ShouldWriteAutoPrecookReceipt(true, 0, 3, 0), "clean scan with skipped media allows receipt write");
+
+	{
+		const fs::path packaged_path = cache_dir / (stem + ".compute.kpm");
+		PipelineManifest packaged;
+		ManifestModule   gfx_mod;
+		gfx_mod.stage     = ShaderType::Vertex;
+		gfx_mod.code_hash = 0x5555ull;
+		gfx_mod.input     = ShaderVertexInputInfo {};
+		packaged.modules.push_back(gfx_mod);
+		ManifestPipeline gfx_pipe;
+		gfx_pipe.stages[0] = 0u;
+		packaged.pipelines.push_back(gfx_pipe);
+		Check(WriteManifestAtomic(packaged_path, packaged), "packaged-only manifest persisted atomically");
+		Check(HasValidManifestHeader(packaged_path), "persisted packaged-only manifest has valid header");
+		Check(!IsAutoPrecookNeeded(cache_dir, stem, app_dir), "persisted packaged-only manifest skips Run 2 rescan");
+		std::ifstream in(packaged_path, std::ios::binary);
+		std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		PipelineManifest reloaded;
+		uint32_t         skipped = 0;
+		Check(LoadManifest(raw, reloaded, &skipped) && skipped == 0 && reloaded.modules.size() == 1 &&
+		          reloaded.pipelines.size() == 1 && reloaded.modules[0].code_hash == 0x5555ull,
+		      "persisted packaged-only manifest round-trips modules and pipelines");
+		fs::remove(packaged_path);
+	}
+
 	const fs::path asset_dir = dir / "assets";
 	fs::create_directories(asset_dir);
+	{
+		std::ofstream out(asset_dir / (stem + ".shared.kpm"), std::ios::binary | std::ios::trunc);
+		out << "garbage";
+	}
+	const std::array<fs::path, 2> manifest_dirs {asset_dir, cache_dir};
+	Check(IsAutoPrecookNeeded(cache_dir, stem, app_dir, manifest_dirs),
+	      "corrupt shared.kpm in asset folder does not suppress auto precook");
 	{
 		std::ofstream out(asset_dir / (stem + ".shared.kpm"));
 		out << "# kyty pipeline manifest v1\n";
 	}
-	const std::array<fs::path, 2> manifest_dirs {asset_dir, cache_dir};
 	Check(!IsAutoPrecookNeeded(cache_dir, stem, app_dir, manifest_dirs),
 	      "shipped shared.kpm in asset folder skips auto precook");
 
@@ -312,6 +382,123 @@ void TestSpecializationAdaptation() {
 	Check(!ManifestGuestTraversalWorthRetrying("function_code_does_not_fit"), "skip traversal retry on function mismatch");
 	Check(!ManifestGuestTraversalWorthRetrying("calls_2"), "skip traversal retry on unresolved calls");
 	Check(ManifestGuestTraversalWorthRetrying("build_refused"), "allow traversal retry on build refusal");
+
+	{
+		ShaderRecompiler::IR::Program      img_prog;
+		ShaderRecompiler::IR::ResourcePlan img_plan;
+		img_plan.stage = ShaderType::Compute;
+		img_prog.info.buffers.resize(2);
+		img_plan.info.buffers.resize(2);
+		img_plan.info.buffers[0].formatted = true;
+		img_plan.info.buffers[1].formatted = true;
+		img_plan.info.buffers[1].atomic    = true;
+		img_prog.info.images.resize(2);
+		img_plan.info.images.resize(2);
+		img_plan.info.images[0].dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim3D;
+		img_plan.info.images[1].dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
+		img_plan.info.images[1].numeric_class = Prospero::TextureNumericClass::Sint;
+
+		ShaderRecompiler::IR::ResourceSpecialization drift_spec;
+		drift_spec.buffers.resize(1);
+		drift_spec.buffers[0].descriptor_format = Prospero::BufferFormat::k16_16Float;
+		drift_spec.images.resize(1);
+		drift_spec.images[0].numeric_class = Prospero::TextureNumericClass::Uint;
+		drift_spec.images[0].dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim3D;
+
+		bool adapted_img = false;
+		Check(ResolveManifestSpecialization(record, img_prog, img_plan, drift_spec, refusal, &adapted_img) &&
+		          adapted_img,
+		      "compute image-count drift adapts");
+		Check(drift_spec.buffers[0].descriptor_format == Prospero::BufferFormat::k16_16Float,
+		      "compatible recorded buffer format preserved on image drift");
+		Check(drift_spec.buffers[1].descriptor_format == Prospero::BufferFormat::k32UInt,
+		      "new atomic formatted buffer derives k32UInt");
+		Check(drift_spec.images[0].numeric_class == Prospero::TextureNumericClass::Uint &&
+		          drift_spec.images[0].dimension == ShaderRecompiler::Decoder::ImageDimension::Dim3D,
+		      "compatible recorded image metadata preserved on image drift");
+		Check(drift_spec.images[1].numeric_class == Prospero::TextureNumericClass::Sint &&
+		          drift_spec.images[1].dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray,
+		      "new image derives numeric class and dimension from resource plan");
+	}
+	{
+		ShaderRecompiler::IR::Program      depth_prog;
+		ShaderRecompiler::IR::ResourcePlan depth_plan;
+		depth_plan.stage = ShaderType::Compute;
+		depth_prog.info.images.resize(1);
+		depth_plan.info.images.resize(1);
+		depth_plan.info.images[0].dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		depth_plan.info.images[0].depth_compare = true;
+
+		ShaderRecompiler::IR::ResourceSpecialization bad_depth;
+		bad_depth.images.resize(1);
+		bad_depth.images[0].dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		bad_depth.images[0].numeric_class = Prospero::TextureNumericClass::Uint;
+		bad_depth.samplers.resize(1);
+
+		bool adapted_depth = false;
+		Check(ResolveManifestSpecialization(record, depth_prog, depth_plan, bad_depth, refusal, &adapted_depth) &&
+		          adapted_depth,
+		      "depth-compare mismatch adapts");
+		Check(bad_depth.images[0].numeric_class == Prospero::TextureNumericClass::Float,
+		      "incompatible uint depth-compare image replaced with float");
+	}
+	{
+		ShaderRecompiler::IR::Program      heap_prog;
+		ShaderRecompiler::IR::ResourcePlan heap_plan;
+		heap_plan.stage = ShaderType::Compute;
+		heap_prog.info.buffers.resize(2);
+		heap_plan.info.buffers.resize(2);
+		heap_prog.info.images.resize(1);
+		heap_plan.info.images.resize(1);
+		heap_plan.info.images[0].dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
+		heap_plan.info.images[0].cube      = true;
+
+		ShaderRecompiler::IR::ResourceSpecialization heap_spec;
+		heap_spec.buffers.resize(1);
+		heap_spec.images.resize(1);
+		heap_spec.images[0].dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
+		heap_spec.images[0].numeric_class = Prospero::TextureNumericClass::Float;
+		heap_spec.images[0].heap          = true;
+		heap_spec.images[0].cube          = false;
+
+		bool adapted_heap = false;
+		Check(ResolveManifestSpecialization(record, heap_prog, heap_plan, heap_spec, refusal, &adapted_heap) &&
+		          adapted_heap,
+		      "compute cube heap root adapts on buffer drift");
+		Check(heap_spec.buffers.size() == 2 && heap_spec.images[0].heap,
+		      "cube heap root preserved across adaptation");
+	}
+	{
+		ShaderRecompiler::IR::Program      rt_prog;
+		ShaderRecompiler::IR::ResourcePlan rt_plan;
+		rt_plan.stage = ShaderType::Compute;
+		rt_plan.descriptor_sources.resize(1);
+		rt_plan.descriptor_sources[0].dword_count = 4u;
+		rt_prog.info.buffers.resize(2);
+		rt_plan.info.buffers.resize(2);
+		rt_plan.info.buffers[0].source    = 0u;
+		rt_plan.info.buffers[0].formatted = true;
+		rt_plan.info.buffers[1].source    = 0u;
+		rt_plan.buffer_vector_access      = {true, true};
+		ShaderRecompiler::IR::MemoryInfo mem;
+		mem.kind      = ShaderRecompiler::IR::ResourceKind::Buffer;
+		mem.resource  = 0u;
+		mem.formatted = true;
+		mem.typed     = false;
+		rt_plan.memory_info.push_back(mem);
+
+		ShaderRecompiler::IR::ResourceSpecialization rt_spec;
+		rt_spec.buffers.resize(1);
+		rt_spec.buffers[0].descriptor_format = Prospero::BufferFormat::k32Float;
+
+		bool adapted_rt = false;
+		Check(ResolveManifestSpecialization(record, rt_prog, rt_plan, rt_spec, refusal, &adapted_rt) && adapted_rt,
+		      "runtime-addressed formatted compute buffer adapts after normalization");
+		Check(rt_spec.buffers.size() == 2 &&
+		          rt_spec.buffers[0].descriptor_format == Prospero::BufferFormat::kInvalid &&
+		          (rt_spec.buffers[0].packed_stride & ShaderRecompiler::IR::RuntimeBufferFormat) != 0u,
+		      "adapted direct formatted compute buffer uses runtime buffer format");
+	}
 }
 
 void TestStoreSelectionAndPruning(const fs::path& dir) {
@@ -380,6 +567,18 @@ void TestStoreSelectionAndPruning(const fs::path& dir) {
 		Check(fs::exists(rel_base), "relative base store preserved");
 		Check(fs::exists(rel_active), "relative active store preserved even when older than sibling");
 		Check(!fs::exists(rel_old), "relative unpinned sibling removed");
+
+		{ std::ofstream out(rel_old, std::ios::binary); out << "o"; }
+		fs::last_write_time(rel_old, base_time + std::chrono::minutes(10));
+		const size_t dot_removed = PruneOldShaderStores(rel_base, "./PPSA88888.000000000000000a.shaders", 2);
+		Check(dot_removed == 1 && fs::exists(rel_active) && !fs::exists(rel_old),
+		      "dot-prefixed active path stays pinned against relative base");
+
+		{ std::ofstream out(rel_old, std::ios::binary); out << "o"; }
+		fs::last_write_time(rel_old, base_time + std::chrono::minutes(10));
+		const size_t abs_removed = PruneOldShaderStores(rel_base, fs::absolute(rel_active), 2);
+		Check(abs_removed == 1 && fs::exists(rel_active) && !fs::exists(rel_old),
+		      "absolute active path stays pinned against relative base");
 		Check(WriteStaleComputeIdentities("rel_test.stale", 0x1234ull, {0x99ull}),
 		      "WriteStaleComputeIdentities succeeds with bare relative filename");
 		Check(ReadStaleComputeIdentities("rel_test.stale", 0x1234ull).contains(0x99ull),

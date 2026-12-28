@@ -777,5 +777,38 @@ class DriverCacheEnvTest(unittest.TestCase):
         self.assertIn("'", [line for line in out.splitlines() if "CACHE_PATH" in line][0])
 
 
+class ShaderStoreTieBreakerAndDropIndexTest(unittest.TestCase):
+    def test_find_matching_shader_store_prefers_base_on_equal_mtime_ns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stamp = "0123456789abcdef"
+            header = struct.pack("<Q", int(stamp, 16)) + b"payload"
+            base = os.path.join(folder, "PPSA00001.shaders")
+            hashed = os.path.join(folder, "PPSA00001.aaaaaaaaaaaaaaaa.shaders")
+            for p in (base, hashed):
+                Path(p).write_bytes(header)
+            os.utime(base, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+            os.utime(hashed, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+            self.assertEqual(cache_store.find_matching_shader_store(folder, "PPSA00001", stamp), base)
+
+    @unittest.skipUnless(libraries_available(), "libzstd and libxxhash are needed")
+    def test_drop_from_store_removes_stale_idx(self):
+        with tempfile.TemporaryDirectory() as folder:
+            digest = cache_store.xxh3()
+            store_path = Path(folder) / "PPSA00001.shaders"
+            idx_path = Path(str(store_path) + ".idx")
+            header = struct.pack("<Q", 0x1111222233334444) + b"hdr"
+            raw = bytearray([cache_store.STORE_RECORD_MODULE, 0, 0, 0, 0])
+            raw += struct.pack("<QII", 0xCAFEBABE, 0, 0)
+            raw += struct.pack("<I", 0)
+            raw += struct.pack("<Q", 0x1234)
+            payload = compress(bytes(raw))
+            frame = cache_store.STORE_FRAME.pack(len(raw), len(payload), digest(payload, len(payload))) + payload
+            store_path.write_bytes(header + frame)
+            idx_path.write_bytes(b"stale-index")
+            result = cache_store.drop_from_store(str(store_path), {0xCAFEBABE})
+            self.assertEqual(result, (1, 1, 0, 0))
+            self.assertFalse(idx_path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

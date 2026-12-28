@@ -2171,6 +2171,9 @@ static bool AdaptComputeSpecialization(const ShaderRecompiler::IR::Program& prog
 	if (plan.stage != ShaderType::Compute) {
 		return false;
 	}
+	using Numeric   = Prospero::TextureNumericClass;
+	using Dimension = ShaderRecompiler::Decoder::ImageDimension;
+	using Format    = Prospero::BufferFormat;
 	const auto roots_valid = [](const auto& elements, uint32_t none) {
 		for (const auto& element: elements) {
 			if (element.indirect_root != none && element.indirect_root >= elements.size()) {
@@ -2187,6 +2190,70 @@ static bool AdaptComputeSpecialization(const ShaderRecompiler::IR::Program& prog
 	    !roots_valid(specialization.samplers, smp_none)) {
 		return false;
 	}
+	const auto default_buffer_format = [](const ShaderRecompiler::IR::BufferResource& resource) {
+		if (!resource.formatted) {
+			return Format::kInvalid;
+		}
+		if (resource.descriptor_format != Format::kInvalid) {
+			return resource.descriptor_format;
+		}
+		return resource.atomic ? Format::k32UInt : Format::k32Float;
+	};
+	const auto image_element_compatible = [](const ShaderRecompiler::IR::ImageResource& resource,
+	                                         const ShaderRecompiler::IR::ResourceSpecialization::Image& image) {
+		if (image.numeric_class == Numeric::Unsupported || image.dimension == Dimension::Unknown) {
+			return false;
+		}
+		if (resource.dimension != Dimension::Unknown && image.dimension != resource.dimension) {
+			return false;
+		}
+		if (!image.heap && resource.cube && !image.cube) {
+			return false;
+		}
+		if (resource.atomic && image.numeric_class != Numeric::Uint && image.numeric_class != Numeric::Sint) {
+			return false;
+		}
+		if (resource.depth_compare && image.numeric_class != Numeric::Float) {
+			return false;
+		}
+		return true;
+	};
+	const auto derive_image_element = [](const ShaderRecompiler::IR::ImageResource& resource) {
+		ShaderRecompiler::IR::ResourceSpecialization::Image view {};
+		view.dimension = resource.dimension != Dimension::Unknown ? resource.dimension : Dimension::Dim2D;
+		if (resource.numeric_class != Numeric::Unsupported) {
+			view.numeric_class = resource.numeric_class;
+		} else if (resource.atomic) {
+			view.numeric_class = Numeric::Uint;
+		} else if (resource.depth_compare) {
+			view.numeric_class = Numeric::Float;
+		} else if (ShaderRecompiler::IR::ReadsDepthBits(resource)) {
+			view.numeric_class = Numeric::Uint;
+		} else if (resource.conversion_format != Format::kInvalid) {
+			const auto sampled = Prospero::SampledTextureNumericClass(resource.conversion_format);
+			view.numeric_class = sampled != Numeric::Unsupported ? sampled : Numeric::Float;
+		} else {
+			view.numeric_class = Numeric::Float;
+		}
+		view.cube              = resource.cube;
+		view.conversion_format = resource.conversion_format;
+		view.srgb_decode       = resource.srgb_decode;
+		view.skip_degamma      = resource.skip_degamma;
+		return view;
+	};
+	const auto specialization_types_sound = [&](const ShaderRecompiler::IR::ResourceSpecialization& candidate) {
+		for (size_t i = 0; i < plan.info.buffers.size(); ++i) {
+			if (plan.info.buffers[i].formatted && candidate.buffers[i].descriptor_format == Format::kInvalid) {
+				return false;
+			}
+		}
+		for (size_t i = 0; i < plan.info.images.size(); ++i) {
+			if (!image_element_compatible(plan.info.images[i], candidate.images[i])) {
+				return false;
+			}
+		}
+		return true;
+	};
 	const bool images_fit = specialization.images.size() >= plan.info.images.size();
 	const bool samplers_fit = specialization.samplers.size() >= plan.info.samplers.size();
 	const bool buffers_grew_only =
@@ -2196,42 +2263,72 @@ static bool AdaptComputeSpecialization(const ShaderRecompiler::IR::Program& prog
 		auto candidate = specialization;
 		const size_t old_size = candidate.buffers.size();
 		candidate.buffers.resize(plan.info.buffers.size());
-		for (size_t i = old_size; i < candidate.buffers.size(); ++i) {
-			if (plan.info.buffers[i].formatted) {
-				candidate.buffers[i].descriptor_format = Prospero::BufferFormat::k32Float;
+		for (size_t i = 0; i < old_size; ++i) {
+			const auto& resource = plan.info.buffers[i];
+			if (!resource.formatted) {
+				candidate.buffers[i].descriptor_format = Format::kInvalid;
+			} else if (candidate.buffers[i].descriptor_format == Format::kInvalid) {
+				candidate.buffers[i].descriptor_format = default_buffer_format(resource);
 			}
 		}
-		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, candidate);
-		ShaderRecompiler::IR::PadComputeSelections(plan, candidate);
-		if (ShaderRecompiler::IR::ResourceSpecializationFits(program, candidate)) {
-			specialization = std::move(candidate);
-			return true;
+		for (size_t i = old_size; i < candidate.buffers.size(); ++i) {
+			candidate.buffers[i].descriptor_format = default_buffer_format(plan.info.buffers[i]);
+		}
+		if (specialization_types_sound(candidate)) {
+			ShaderRecompiler::IR::NormalizeComputeRecipe(plan, candidate);
+			ShaderRecompiler::IR::PadComputeSelections(plan, candidate);
+			if (ShaderRecompiler::IR::ResourceSpecializationFits(program, candidate)) {
+				specialization = std::move(candidate);
+				return true;
+			}
 		}
 	}
-	using Numeric   = Prospero::TextureNumericClass;
-	using Dimension = ShaderRecompiler::Decoder::ImageDimension;
-	ShaderRecompiler::IR::ResourceSpecialization fallback;
-	fallback.buffers.resize(plan.info.buffers.size());
-	for (size_t i = 0; i < fallback.buffers.size(); ++i) {
-		if (plan.info.buffers[i].formatted) {
-			fallback.buffers[i].descriptor_format = Prospero::BufferFormat::k32Float;
+	ShaderRecompiler::IR::ResourceSpecialization candidate;
+	candidate.buffers.resize(plan.info.buffers.size());
+	for (size_t i = 0; i < candidate.buffers.size(); ++i) {
+		const auto& resource = plan.info.buffers[i];
+		if (i < specialization.buffers.size() && specialization.buffers[i].indirect_root == buf_none) {
+			candidate.buffers[i] = specialization.buffers[i];
+			if (!resource.formatted) {
+				candidate.buffers[i].descriptor_format = Format::kInvalid;
+			} else if (candidate.buffers[i].descriptor_format == Format::kInvalid) {
+				candidate.buffers[i].descriptor_format = default_buffer_format(resource);
+			}
+		} else {
+			candidate.buffers[i].descriptor_format = default_buffer_format(resource);
 		}
 	}
-	fallback.samplers.resize(plan.info.samplers.size());
-	fallback.images.resize(plan.info.images.size());
-	for (size_t i = 0; i < fallback.images.size(); ++i) {
+	candidate.samplers.resize(plan.info.samplers.size());
+	candidate.images.resize(plan.info.images.size());
+	for (size_t i = 0; i < candidate.images.size(); ++i) {
 		const auto& resource = plan.info.images[i];
-		auto&       view     = fallback.images[i];
-		view.dimension       = resource.dimension == Dimension::Unknown ? Dimension::Dim2D : resource.dimension;
-		view.numeric_class   = resource.atomic ? Numeric::Uint : Numeric::Float;
-		view.cube            = resource.cube;
+		if (i < specialization.images.size() && image_element_compatible(resource, specialization.images[i])) {
+			auto view = specialization.images[i];
+			if (view.heap) {
+				view.cube = resource.cube;
+			}
+			view.indirect_root              = img_none;
+			view.indirect_mapping_offset    = 0;
+			view.indirect_search_iterations = 0;
+			view.table                      = ShaderRecompiler::IR::ImageResource::NoImageTable;
+			view.table_capacity             = 0;
+			view.table_mapping_offset       = 0;
+			view.table_entry_mask           = 0;
+			view.heap                       = false;
+			candidate.images[i]             = view;
+		} else {
+			candidate.images[i] = derive_image_element(resource);
+		}
 	}
-	ShaderRecompiler::IR::NormalizeComputeRecipe(plan, fallback);
-	ShaderRecompiler::IR::PadComputeSelections(plan, fallback);
-	if (!ShaderRecompiler::IR::ResourceSpecializationFits(program, fallback)) {
+	if (!specialization_types_sound(candidate)) {
 		return false;
 	}
-	specialization = std::move(fallback);
+	ShaderRecompiler::IR::NormalizeComputeRecipe(plan, candidate);
+	ShaderRecompiler::IR::PadComputeSelections(plan, candidate);
+	if (!ShaderRecompiler::IR::ResourceSpecializationFits(program, candidate)) {
+		return false;
+	}
+	specialization = std::move(candidate);
 	return true;
 }
 

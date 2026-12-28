@@ -613,7 +613,7 @@ def find_matching_shader_store(cache, title, stamp):
     if not candidates:
         return None
     base = os.path.join(cache, title + ".shaders")
-    return max(candidates, key=lambda p: (os.path.getmtime(p), p == base, os.path.getsize(p)))
+    return max(candidates, key=lambda p: (os.stat(p).st_mtime_ns, p == base, os.path.getsize(p)))
 
 
 def checkpoint(store, cache, stamp, recovering):
@@ -868,6 +868,8 @@ def drop_from_store(path, hashes):
                 os.fsync(out.fileno())
             handle.close()
             os.replace(tmp, path)
+            with contextlib.suppress(OSError):
+                os.remove(path + ".idx")
         except BaseException:
             with contextlib.suppress(OSError):
                 os.remove(tmp)

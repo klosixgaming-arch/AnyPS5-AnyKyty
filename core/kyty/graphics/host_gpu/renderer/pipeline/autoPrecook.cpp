@@ -13,6 +13,7 @@
 #include <fmt/format.h>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
@@ -24,6 +25,7 @@ namespace {
 
 constexpr std::string_view ReceiptHeader      = "# kyty auto precook v1";
 constexpr std::string_view StaleComputeHeader = "# kyty stale compute v1";
+constexpr std::string_view ManifestHeader     = "# kyty pipeline manifest v";
 constexpr std::string_view CreationMagic("1234\x18\0\0\0", 8);
 constexpr std::string_view FooterMagic("barefoot", 8);
 constexpr size_t           MinHeaderSize = 96;
@@ -181,7 +183,10 @@ std::optional<AutoPrecookReceipt> ReadAutoPrecookReceipt(const std::filesystem::
 		const std::string_view value(line.data() + eq + 1, line.size() - eq - 1);
 		if (key == "version") {
 			uint64_t parsed = 0;
-			if (!ManifestText::ParseNumber(value, parsed)) return std::nullopt;
+			if (!ManifestText::ParseNumber(value, parsed) || parsed == 0 ||
+			    parsed > std::numeric_limits<uint32_t>::max()) {
+				return std::nullopt;
+			}
 			receipt.version = static_cast<uint32_t>(parsed);
 			has_version     = true;
 		} else if (key == "root") {
@@ -213,6 +218,43 @@ bool AutoPrecookReceiptMatches(const AutoPrecookReceipt& receipt, const std::str
 	       receipt.root == canonical_root;
 }
 
+bool HasValidManifestHeader(const std::filesystem::path& path) {
+	if (path.empty()) {
+		return false;
+	}
+	std::error_code ec;
+	if (!std::filesystem::is_regular_file(path, ec) || ec) {
+		return false;
+	}
+	const uint64_t size = std::filesystem::file_size(path, ec);
+	if (ec || size == 0) {
+		return false;
+	}
+	std::ifstream file(path, std::ios::binary);
+	if (!file) {
+		return false;
+	}
+	std::string line;
+	for (uint32_t skipped = 0; skipped < 16u && std::getline(file, line); ++skipped) {
+		if (!line.empty() && line.back() == '\r') {
+			line.pop_back();
+		}
+		if (line.empty()) {
+			continue;
+		}
+		uint64_t format = 0;
+		return std::string_view(line).starts_with(ManifestHeader) &&
+		       ManifestText::ParseNumber(std::string_view(line).substr(ManifestHeader.size()), format) &&
+		       format == ManifestFormat;
+	}
+	return false;
+}
+
+bool ShouldWriteAutoPrecookReceipt(bool wrote_manifest, uint64_t files_scanned, uint64_t skipped_media,
+                                   uint64_t read_failures) {
+	return wrote_manifest && read_failures == 0 && (files_scanned > 0 || skipped_media > 0);
+}
+
 bool IsAutoPrecookNeeded(const std::filesystem::path&           cache_dir, const std::string& stem,
                          const std::filesystem::path&           app_root,
                          std::span<const std::filesystem::path> manifest_dirs) {
@@ -227,10 +269,8 @@ bool IsAutoPrecookNeeded(const std::filesystem::path&           cache_dir, const
 	}
 	const auto has_manifest_in = [&](const std::filesystem::path& folder) {
 		if (folder.empty()) return false;
-		std::error_code ec;
-		if (std::filesystem::is_regular_file(folder / (stem + ".compute.kpm"), ec) && !ec) return true;
-		ec.clear();
-		return std::filesystem::is_regular_file(folder / (stem + ".shared.kpm"), ec) && !ec;
+		return HasValidManifestHeader(folder / (stem + ".compute.kpm")) ||
+		       HasValidManifestHeader(folder / (stem + ".shared.kpm"));
 	};
 	if (has_manifest_in(cache_dir)) {
 		return false;
@@ -244,7 +284,7 @@ bool IsAutoPrecookNeeded(const std::filesystem::path&           cache_dir, const
 		std::error_code ec;
 		return std::filesystem::is_regular_file(p, ec) && !ec && std::filesystem::file_size(p, ec) > 0 && !ec;
 	};
-	if (is_nonempty_file(cache_dir / (stem + ".kpm")) && is_nonempty_file(cache_dir / (stem + ".code"))) {
+	if (HasValidManifestHeader(cache_dir / (stem + ".kpm")) && is_nonempty_file(cache_dir / (stem + ".code"))) {
 		return false;
 	}
 	const auto receipt = ReadAutoPrecookReceipt(AutoPrecookReceiptPath(cache_dir, stem));
@@ -384,11 +424,15 @@ bool IsLeafFunctionCode(std::span<const uint32_t> words) {
 	return std::ranges::find(words, EndProgram) == words.end();
 }
 
+bool WriteManifestAtomic(const std::filesystem::path& path, const PipelineManifest& manifest) {
+	const auto bytes = SaveManifest(manifest);
+	return WriteAtomicBytes(path, bytes);
+}
+
 bool WriteComputeManifestAtomic(const std::filesystem::path& path, const std::vector<ManifestModule>& modules) {
 	PipelineManifest manifest;
 	manifest.modules = modules;
-	const auto bytes = SaveManifest(manifest);
-	return WriteAtomicBytes(path, bytes);
+	return WriteManifestAtomic(path, manifest);
 }
 
 }

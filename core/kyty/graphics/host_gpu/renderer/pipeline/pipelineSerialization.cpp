@@ -139,7 +139,17 @@ size_t PruneOldShaderStores(const std::filesystem::path& base_path, const std::f
 	const auto base_name   = Common::PathToString(base_path.filename());
 	const auto active_name = active_path.empty() ? std::string {} : Common::PathToString(active_path.filename());
 	const auto active_dir  = active_path.parent_path().empty() ? std::filesystem::path(".") : active_path.parent_path();
-	const bool active_in_dir = !active_name.empty() && active_dir == dir;
+	const auto normalize_dir = [](const std::filesystem::path& p) {
+		std::error_code ec;
+		const auto      canon = std::filesystem::weakly_canonical(p, ec);
+		return (ec ? p : canon).lexically_normal();
+	};
+	const auto norm_dir        = normalize_dir(dir);
+	const auto norm_active_dir = active_name.empty() ? std::filesystem::path {} : normalize_dir(active_dir);
+	std::error_code eq_ec;
+	const bool active_in_dir =
+	    !active_name.empty() &&
+	    (norm_active_dir == norm_dir || (std::filesystem::equivalent(active_dir, dir, eq_ec) && !eq_ec));
 	std::error_code          error;
 	std::vector<StoreEntry>  siblings;
 	size_t                   kept_pinned = 0;

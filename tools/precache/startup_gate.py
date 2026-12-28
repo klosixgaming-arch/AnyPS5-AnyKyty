@@ -64,7 +64,7 @@ def store_stamp(cache, title):
     if not candidates:
         target = root / f"{title}.shaders"
     else:
-        target = max(candidates, key=lambda p: (p.stat().st_mtime_ns, p.name != f"{title}.shaders"))
+        target = max(candidates, key=lambda p: (p.stat().st_mtime_ns, p.name == f"{title}.shaders", p.stat().st_size))
     with open(target, "rb") as store:
         return f"0x{struct.unpack('<Q', store.read(8))[0]:016x}"
 

@@ -41,9 +41,14 @@ struct AutoPrecookReceipt {
 bool WriteAutoPrecookReceipt(const std::filesystem::path& path, const AutoPrecookReceipt& receipt);
 [[nodiscard]] bool AutoPrecookReceiptMatches(const AutoPrecookReceipt& receipt, const std::string& canonical_root);
 
+[[nodiscard]] bool HasValidManifestHeader(const std::filesystem::path& path);
+
 [[nodiscard]] bool IsAutoPrecookNeeded(const std::filesystem::path&           cache_dir, const std::string& stem,
                                        const std::filesystem::path&           app_root,
                                        std::span<const std::filesystem::path> manifest_dirs = {});
+
+[[nodiscard]] bool ShouldWriteAutoPrecookReceipt(bool wrote_manifest, uint64_t files_scanned,
+                                                 uint64_t skipped_media, uint64_t read_failures);
 
 [[nodiscard]] AutoPrecookFileTier ClassifyAutoPrecookRawFile(const std::filesystem::path& path, uint64_t file_size);
 
@@ -57,6 +62,7 @@ void ExtractComputeRecipesFromBytes(std::span<const uint8_t> data, std::vector<E
 
 [[nodiscard]] bool IsLeafFunctionCode(std::span<const uint32_t> words);
 
+bool WriteManifestAtomic(const std::filesystem::path& path, const PipelineManifest& manifest);
 bool WriteComputeManifestAtomic(const std::filesystem::path& path, const std::vector<ManifestModule>& modules);
 
 }

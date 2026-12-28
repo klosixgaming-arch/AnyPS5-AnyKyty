@@ -195,6 +195,18 @@ class StartupGateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("the game lock is exclusive", out)
 
+    def test_store_stamp_prefers_base_on_equal_mtime_ns(self):
+        from startup_gate import store_stamp
+        cache = self.root / "tie_cache"
+        cache.mkdir()
+        base = cache / "T.shaders"
+        hashed = cache / "T.00000000000000ab.shaders"
+        base.write_bytes(struct.pack("<Q", STAMP) + b"base")
+        hashed.write_bytes(struct.pack("<Q", STAMP + 1) + b"hash")
+        os.utime(base, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+        os.utime(hashed, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+        self.assertEqual(store_stamp(cache, "T"), f"0x{STAMP:016x}")
+
 
 if __name__ == "__main__":
     unittest.main()
