@@ -304,8 +304,26 @@ struct DispatcherFunctionState {
 	uint32_t                                      merge_label        = 0;
 };
 
-void StoreDispatcherPhiEdge(ValueEmitContext& ctx, const DispatcherFunctionState& dispatcher,
-                            const IR::Block* from, const IR::Block* to) {
+bool HasDispatcherPhiEdge(const IR::Block* from, const IR::Block* to) {
+	if (to == nullptr) {
+		return false;
+	}
+	for (const auto& phi: *to) {
+		if (phi.GetOpcode() != IR::ValueOpcode::Phi) {
+			break;
+		}
+		for (size_t index = 0; index < phi.NumArgs(); index++) {
+			if (phi.PhiBlock(index) == from) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void CollectDispatcherPhiEdge(ValueEmitContext& ctx, const DispatcherFunctionState& dispatcher,
+                              const IR::Block* from, const IR::Block* to,
+                              std::vector<std::pair<uint32_t, uint32_t>>& stores) {
 	if (to == nullptr) {
 		return;
 	}
@@ -315,8 +333,7 @@ void StoreDispatcherPhiEdge(ValueEmitContext& ctx, const DispatcherFunctionState
 		}
 		for (size_t index = 0; index < phi.NumArgs(); index++) {
 			if (phi.PhiBlock(index) == from) {
-				ctx.state.builder.AddFunction(spv::OpStore, dispatcher.spills[ctx.half].at(&phi),
-				                              ctx.Def(phi.Arg(index)));
+				stores.emplace_back(dispatcher.spills[ctx.half].at(&phi), ctx.Def(phi.Arg(index)));
 				break;
 			}
 		}
@@ -397,11 +414,16 @@ void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block) {
 
 void EmitDispatcherTarget(ValueEmitContext& ctx, const DispatcherFunctionState& dispatcher,
                           const IR::Block* from, const IR::Block* block) {
-	if (block != nullptr) {
-		StoreDispatcherPhiEdge(ctx, dispatcher, from, block);
-		if (ctx.other_half != nullptr) {
-			StoreDispatcherPhiEdge(*ctx.other_half, dispatcher, from, block);
-		}
+	if (block == nullptr) {
+		return;
+	}
+	std::vector<std::pair<uint32_t, uint32_t>> stores;
+	CollectDispatcherPhiEdge(ctx, dispatcher, from, block, stores);
+	if (ctx.other_half != nullptr) {
+		CollectDispatcherPhiEdge(*ctx.other_half, dispatcher, from, block, stores);
+	}
+	for (const auto& [spill, value]: stores) {
+		ctx.state.builder.AddFunction(spv::OpStore, spill, value);
 	}
 }
 
@@ -417,21 +439,42 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 			if (term.true_block == nullptr && term.false_block == nullptr) {
 				return ConstantU32(ctx.state, UINT32_MAX);
 			}
-			EmitDispatcherTarget(ctx, dispatcher, block, term.true_block);
-			EmitDispatcherTarget(ctx, dispatcher, block, term.false_block);
+			if (term.true_block == term.false_block) {
+				EmitDispatcherTarget(ctx, dispatcher, block, term.true_block);
+				return ConstantU32(ctx.state, term.true_block->id);
+			}
+			const auto condition  = ctx.Def(block->condition);
+			const bool true_phis  = HasDispatcherPhiEdge(block, term.true_block);
+			const bool false_phis = HasDispatcherPhiEdge(block, term.false_block);
+			if (true_phis || false_phis) {
+				const auto merge_label = ctx.state.builder.AllocateId();
+				const auto true_label  = true_phis ? ctx.state.builder.AllocateId() : merge_label;
+				const auto false_label = false_phis ? ctx.state.builder.AllocateId() : merge_label;
+				ctx.state.builder.AddFunction(spv::OpSelectionMerge, merge_label,
+				                              spv::SelectionControlMaskNone);
+				ctx.state.builder.AddFunction(spv::OpBranchConditional, condition, true_label,
+				                              false_label);
+				if (true_phis) {
+					EmitLabel(ctx.state, true_label);
+					EmitDispatcherTarget(ctx, dispatcher, block, term.true_block);
+					ctx.state.builder.AddFunction(spv::OpBranch, merge_label);
+				}
+				if (false_phis) {
+					EmitLabel(ctx.state, false_label);
+					EmitDispatcherTarget(ctx, dispatcher, block, term.false_block);
+					ctx.state.builder.AddFunction(spv::OpBranch, merge_label);
+				}
+				EmitLabel(ctx.state, merge_label);
+			}
 			const auto true_id  = term.true_block != nullptr ? term.true_block->id : UINT32_MAX;
 			const auto false_id = term.false_block != nullptr ? term.false_block->id : UINT32_MAX;
 			const auto selected = ctx.state.builder.AllocateId();
-			ctx.state.builder.AddFunction(spv::OpSelect, TypeU32(ctx.state), selected,
-			                              ctx.Def(block->condition),
+			ctx.state.builder.AddFunction(spv::OpSelect, TypeU32(ctx.state), selected, condition,
 			                              ConstantU32(ctx.state, true_id),
 			                              ConstantU32(ctx.state, false_id));
 			return selected;
 		}
 		case CFG::TerminatorKind::IndirectBranch: {
-			for (const auto* target: block->ImmSuccessors()) {
-				EmitDispatcherTarget(ctx, dispatcher, block, target);
-			}
 			uint32_t selected = ConstantU32(ctx.state, UINT32_MAX);
 			if (!block->indirect_target.IsEmpty()) {
 				const auto selector = ctx.Def(block->indirect_target);
@@ -446,6 +489,32 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 					                              selected);
 					selected = next;
 				}
+			}
+			std::vector<std::pair<const IR::Block*, uint32_t>> targets;
+			for (const auto* target: block->ImmSuccessors()) {
+				if (!HasDispatcherPhiEdge(block, target)) continue;
+				const bool seen = std::ranges::any_of(
+				    targets, [&](const auto& entry) { return entry.first->id == target->id; });
+				if (!seen) {
+					targets.emplace_back(target, ctx.state.builder.AllocateId());
+				}
+			}
+			if (!targets.empty()) {
+				const auto merge_label = ctx.state.builder.AllocateId();
+				ctx.state.builder.AddFunction(spv::OpSelectionMerge, merge_label,
+				                              spv::SelectionControlMaskNone);
+				std::vector<uint32_t> words {spv::OpSwitch, selected, merge_label};
+				for (const auto& [target, label]: targets) {
+					words.push_back(target->id);
+					words.push_back(label);
+				}
+				ctx.state.builder.AddFunction(words);
+				for (const auto& [target, label]: targets) {
+					EmitLabel(ctx.state, label);
+					EmitDispatcherTarget(ctx, dispatcher, block, target);
+					ctx.state.builder.AddFunction(spv::OpBranch, merge_label);
+				}
+				EmitLabel(ctx.state, merge_label);
 			}
 			return selected;
 		}
@@ -1172,8 +1241,16 @@ std::optional<CallLadder> FindCallLadder(const IR::Program& program, std::vector
 	const auto only_reads = [](const IR::Block* block) {
 		return std::ranges::all_of(*block, [](const IR::Inst& inst) {
 			const auto op = inst.GetOpcode();
-			return op != Op::Phi && (!inst.MayHaveSideEffects() || op == Op::Reference ||
-			                         op == Op::ReferenceU32 || op == Op::ConditionRef);
+			if (op == Op::Phi || op == Op::UDiv32 || op == Op::LoadDeviceAddressU32 ||
+			    op == Op::BvhIntersect || op == Op::Bvh8Intersect || op == Op::BvhStack ||
+			    IR::BufferAccessOf(op) != IR::BufferAccess::None ||
+			    IR::SharedAccessOf(op) != IR::SharedAccess::None ||
+			    IR::AddressOpcodeInfoOf(op).access != IR::AddressAccess::None ||
+			    IR::ImageOpcodeInfoOf(op).access != IR::ImageAccess::None) {
+				return false;
+			}
+			return !inst.MayHaveSideEffects() || op == Op::Reference ||
+			       op == Op::ReferenceU32 || op == Op::ConditionRef;
 		});
 	};
 	const auto branches = [](const IR::Block* block, const IR::Block* on_true, const IR::Block* on_false) {
@@ -1297,15 +1374,30 @@ void EmitCallLadder(ValueEmitContext& ctx, StructuredFunctionState& structured, 
 		instructions(level.b);
 		for (uint32_t half = 0; half < state.lane_count; half++) {
 			auto& lane = half == 0 ? ctx : *ctx.other_half;
-			for (const auto* merge: {level.m1, level.m2}) {
-				const auto* from = merge == level.m1 ? level.b : level.a;
-				for (const auto& phi: *merge) {
-					if (phi.GetOpcode() != IR::ValueOpcode::Phi) continue;
-					size_t index = 0;
-					while (index < phi.NumArgs() && phi.PhiBlock(index) != from) index++;
-					if (index == phi.NumArgs()) ctx.Fail(phi, "has no operand for a level of its call table");
-					lane.Define(phi, lane.Def(phi.Arg(index)));
+			for (const auto& phi: *level.m1) {
+				if (phi.GetOpcode() != IR::ValueOpcode::Phi) continue;
+				size_t index = 0;
+				while (index < phi.NumArgs() && phi.PhiBlock(index) != level.b) index++;
+				if (index == phi.NumArgs()) ctx.Fail(phi, "has no operand for a level of its call table");
+				lane.Define(phi, lane.Def(phi.Arg(index)));
+			}
+			const auto a_cond = lane.Def(level.a->condition);
+			for (const auto& phi: *level.m2) {
+				if (phi.GetOpcode() != IR::ValueOpcode::Phi) continue;
+				size_t a_index  = phi.NumArgs();
+				size_t m1_index = phi.NumArgs();
+				for (size_t index = 0; index < phi.NumArgs(); index++) {
+					if (phi.PhiBlock(index) == level.a) a_index = index;
+					if (phi.PhiBlock(index) == level.m1) m1_index = index;
 				}
+				if (a_index == phi.NumArgs() || m1_index == phi.NumArgs()) {
+					ctx.Fail(phi, "has no operand for a level of its call table");
+				}
+				const auto a_val  = lane.Def(phi.Arg(a_index));
+				const auto m1_val = lane.Def(phi.Arg(m1_index));
+				lane.Define(phi, a_val == m1_val
+				                     ? a_val
+				                     : Select(state, TypeId(state, phi.GetType()), a_cond, m1_val, a_val));
 			}
 		}
 	}
