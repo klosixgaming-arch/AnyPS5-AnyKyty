@@ -186,11 +186,45 @@ void CommandStream::QueueBufferCopies(vk::Buffer source, vk::Buffer destination,
 	}
 }
 
+uint32_t CommandStream::CoalesceContiguousBufferCopies(std::span<vk::BufferCopy> regions) noexcept {
+	const size_t n = regions.size();
+	if (n <= 1u) {
+		return static_cast<uint32_t>(n);
+	}
+	const auto less = [](const vk::BufferCopy& a, const vk::BufferCopy& b) noexcept {
+		return a.dstOffset < b.dstOffset || (a.dstOffset == b.dstOffset && a.srcOffset < b.srcOffset);
+	};
+	bool sorted = true;
+	for (size_t i = 1u; i < n; ++i) {
+		if (less(regions[i], regions[i - 1u])) {
+			sorted = false;
+			break;
+		}
+	}
+	if (!sorted) {
+		std::sort(regions.begin(), regions.end(), less);
+	}
+	size_t out = 1u;
+	for (size_t i = 1u; i < n; ++i) {
+		auto&       prev = regions[out - 1u];
+		const auto& cur  = regions[i];
+		if (prev.size <= UINT64_MAX - cur.size &&
+		    prev.dstOffset + prev.size == cur.dstOffset &&
+		    prev.srcOffset + prev.size == cur.srcOffset) {
+			prev.size += cur.size;
+		} else {
+			regions[out++] = cur;
+		}
+	}
+	return static_cast<uint32_t>(out);
+}
+
 void CommandStream::FlushPendingCopies() {
 	if (m_pending_copies.empty() || m_flushing_copies) {
 		return;
 	}
 	m_flushing_copies = true;
+	m_last_flushed_copy_regions = 0;
 	m_flush_copies.clear();
 	m_flush_copies.swap(m_pending_copies);
 
@@ -257,7 +291,9 @@ void CommandStream::FlushPendingCopies() {
 				m_flush_regions.push_back(m_flush_copies[j].region);
 			}
 		}
-		const uint32_t count = static_cast<uint32_t>(m_flush_regions.size());
+		const uint32_t count = CoalesceContiguousBufferCopies(m_flush_regions);
+		m_flush_regions.resize(count);
+		m_last_flushed_copy_regions += count;
 		Reserve(RoundUp(sizeof(vk::BufferCopy) * count) + 128);
 		const auto* copy = CopyUnchecked(m_flush_regions.data(), count);
 		RecordUnchecked(
@@ -978,7 +1014,26 @@ void CommandRecorder::copyBufferWithBarriers(vk::Buffer source, vk::Buffer desti
 	before_dep.bufferMemoryBarrierCount = barrier_count;
 	before_dep.pBufferMemoryBarriers    = barriers.data();
 	pipelineBarrier2(before_dep);
-	copyBuffer(source, destination, count, regions);
+	if (regions_disjoint && count > 1u) {
+		bool may_merge = false;
+		for (uint32_t i = 1u; i < count; ++i) {
+			if (regions[i].dstOffset < regions[i - 1u].dstOffset ||
+			    (regions[i - 1u].dstOffset + regions[i - 1u].size == regions[i].dstOffset &&
+			     regions[i - 1u].srcOffset + regions[i - 1u].size == regions[i].srcOffset)) {
+				may_merge = true;
+				break;
+			}
+		}
+		if (may_merge) {
+			std::vector<vk::BufferCopy> merged(regions, regions + count);
+			const uint32_t merged_count = CommandStream::CoalesceContiguousBufferCopies(merged);
+			copyBuffer(source, destination, merged_count, merged.data());
+		} else {
+			copyBuffer(source, destination, count, regions);
+		}
+	} else {
+		copyBuffer(source, destination, count, regions);
+	}
 	for (uint32_t i = 0; i < barrier_count; ++i) {
 		const bool is_dst_only_or_both = barriers[i].buffer == destination;
 		barriers[i].srcStageMask  = vk::PipelineStageFlagBits2::eCopy;

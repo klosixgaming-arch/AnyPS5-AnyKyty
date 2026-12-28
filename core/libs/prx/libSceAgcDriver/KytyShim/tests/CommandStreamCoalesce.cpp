@@ -371,6 +371,72 @@ void CoalescesDisjointBufferedCopies() {
 	}
 }
 
+void CoalescesContiguousCopyRegions() {
+	{
+		std::array<vk::BufferCopy, 3> sorted {{
+		    {0, 1024, 64},
+		    {64, 1088, 128},
+		    {192, 1216, 64},
+		}};
+		const auto merged = CommandStream::CoalesceContiguousBufferCopies(sorted);
+		Require(merged == 1u, "sorted contiguous regions collapse to one");
+		Require(sorted[0].srcOffset == 0u && sorted[0].dstOffset == 1024u && sorted[0].size == 256u,
+		        "sorted merged region has combined size");
+	}
+	{
+		std::array<vk::BufferCopy, 3> reversed {{
+		    {192, 1216, 64},
+		    {0, 1024, 64},
+		    {64, 1088, 128},
+		}};
+		const auto merged = CommandStream::CoalesceContiguousBufferCopies(reversed);
+		Require(merged == 1u, "out-of-order contiguous regions sort and collapse to one");
+		Require(reversed[0].srcOffset == 0u && reversed[0].dstOffset == 1024u && reversed[0].size == 256u,
+		        "out-of-order merged region has combined size");
+	}
+	{
+		std::array<vk::BufferCopy, 2> src_gap {{
+		    {0, 1024, 64},
+		    {128, 1088, 64},
+		}};
+		Require(CommandStream::CoalesceContiguousBufferCopies(src_gap) == 2u,
+		        "gap in srcOffset prevents merging");
+	}
+	{
+		std::array<vk::BufferCopy, 2> dst_gap {{
+		    {0, 1024, 64},
+		    {64, 1152, 64},
+		}};
+		Require(CommandStream::CoalesceContiguousBufferCopies(dst_gap) == 2u,
+		        "gap in dstOffset prevents merging");
+	}
+	{
+		const vk::Buffer              buf_a {reinterpret_cast<VkBuffer>(uintptr_t {0x6001})};
+		const vk::Buffer              buf_b {reinterpret_cast<VkBuffer>(uintptr_t {0x6002})};
+		const vk::PipelineStageFlags2 stages =
+		    vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eCopy;
+		const vk::AccessFlags2 write_access =
+		    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite;
+		const vk::AccessFlags2 rw_access = vk::AccessFlagBits2::eShaderRead |
+		                                   vk::AccessFlagBits2::eShaderWrite |
+		                                   vk::AccessFlagBits2::eTransferRead |
+		                                   vk::AccessFlagBits2::eTransferWrite;
+		CommandStream   stream;
+		CommandRecorder recorder(&stream);
+		const std::array<vk::BufferCopy, 4> batch {{
+		    {256, 4096 + 256, 128},
+		    {0, 4096, 256},
+		    {512, 8192, 64},
+		    {576, 8192 + 64, 64},
+		}};
+		recorder.copyBufferWithBarriers(buf_a, buf_b, static_cast<uint32_t>(batch.size()), batch.data(),
+		                                stages, write_access, rw_access, false, true);
+		recorder.dispatch(1, 1, 1);
+		Require(stream.LastFlushedCopyRegions() == 2u,
+		        "four regions forming two contiguous runs flush as two vk::BufferCopy regions");
+	}
+}
+
 }
 
 int main() {
@@ -380,6 +446,7 @@ int main() {
 	CoalescesImageAndBufferBarriers();
 	DeduplicatesImageHeapBinds();
 	CoalescesDisjointBufferedCopies();
+	CoalescesContiguousCopyRegions();
 	std::printf("kyty_shim_command_stream_coalesce: ok\n");
 	return 0;
 }

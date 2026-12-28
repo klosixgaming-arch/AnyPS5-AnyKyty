@@ -139,6 +139,8 @@ public:
 	[[nodiscard]] bool HasPendingBarrier() const noexcept { return m_has_pending_barrier; }
 	[[nodiscard]] bool HasPendingCopies() const noexcept { return !m_pending_copies.empty(); }
 	[[nodiscard]] size_t PendingCopyCount() const noexcept { return m_pending_copies.size(); }
+	[[nodiscard]] size_t LastFlushedCopyRegions() const noexcept { return m_last_flushed_copy_regions; }
+	[[nodiscard]] static uint32_t CoalesceContiguousBufferCopies(std::span<vk::BufferCopy> regions) noexcept;
 	[[nodiscard]] bool InRenderPass() const noexcept { return m_in_render_pass; }
 	void               SetInRenderPass(bool active) noexcept { m_in_render_pass = active; }
 
@@ -251,7 +253,8 @@ private:
 	std::vector<vk::BufferCopy>           m_flush_regions;
 	std::vector<uint8_t>                  m_flush_done;
 	std::vector<std::unique_ptr<Chunk>>   m_free;
-	uint64_t                              m_commands = 0;
+	uint64_t                              m_commands                  = 0;
+	size_t                                m_last_flushed_copy_regions = 0;
 };
 
 class CommandChunkQueue {
