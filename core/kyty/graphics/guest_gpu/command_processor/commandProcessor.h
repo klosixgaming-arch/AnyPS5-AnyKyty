@@ -94,6 +94,7 @@ private:
 		bool flushed_sample = false;
 		bool counted_shader = false;
 		bool compare_valid = false;
+		bool gpu_label = false;
 		std::chrono::steady_clock::time_point host_retry;
 	};
 	std::shared_ptr<WaitProbe> m_wait_probe;
@@ -203,7 +204,8 @@ public:
 	Psr::Shader ComputePsrShader(uint64_t data_addr);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
 	std::optional<bool> CompareMemory(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
-	                                  bool wait = false, bool* same_queue_gpu_wait = nullptr);
+	                                  bool wait = false, bool* same_queue_gpu_wait = nullptr,
+	                                  bool* gpu_publication_wait = nullptr);
 
 	void Execute(GpuOperation& operation);
 

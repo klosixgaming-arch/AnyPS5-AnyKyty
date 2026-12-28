@@ -1964,6 +1964,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 	auto* const notifier = m_pipeline != nullptr ? m_pipeline : g_gpu_state;
 	const auto [address, reference, mask, bytes, function, wait] = probe->condition;
 	probe->flushed_sample = false;
+	probe->gpu_label = false;
 	scheduler.PopPendingOperations();
 	probe->dependency_tick = std::max(probe->dependency_tick, m_label_write_tick.load(std::memory_order_relaxed));
 	const bool valid = GuestRange {address, bytes}.Valid();
@@ -1985,6 +1986,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 				Common::FrameProfile::Count(Counter::LabelGpuDma);
 			}
 			probe->dependency_tick = std::max(probe->dependency_tick, label->tick);
+			probe->gpu_label = true;
 			probe->result.store(Result::Passed, std::memory_order_release);
 			if (notifier != nullptr) notifier->NotifyLabelProgress();
 			return;
@@ -2118,7 +2120,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 
 std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t bytes, uint64_t reference,
                                                     uint64_t mask, uint32_t function, bool wait,
-                                                    bool* same_queue_gpu_wait) {
+                                                    bool* same_queue_gpu_wait, bool* gpu_publication_wait) {
 	using Result = Pm4Execution::WaitResult;
 	const Pm4Execution::WaitCondition condition {address, reference, mask, bytes, function, wait};
 	auto& probe = g_current_execution->m_wait_probe;
@@ -2176,6 +2178,9 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 				m_pipeline->NoteQueueSynchronization(writer->queue);
 			} else if (passed && same_queue_gpu_wait != nullptr) {
 				*same_queue_gpu_wait = true;
+			}
+			if (passed && gpu_publication_wait != nullptr) {
+				*gpu_publication_wait = true;
 			}
 			const auto sequence = m_pipeline->NextSequence();
 			m_label_write_sequence = sequence;
@@ -2284,6 +2289,9 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 	} else {
 		const auto previous = probe->result.load(std::memory_order_acquire);
 		if (previous == Result::Passed || (previous == Result::Failed && !wait)) {
+			if (previous == Result::Passed && probe->gpu_label && gpu_publication_wait != nullptr) {
+				*gpu_publication_wait = true;
+			}
 			m_label_dependency_tick = probe->dependency_tick;
 			probe.reset();
 			return previous == Result::Passed;
@@ -2364,6 +2372,9 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 	}
 	const auto sampled = probe->result.load(std::memory_order_acquire);
 	if (sampled == Result::Passed || (sampled == Result::Failed && !wait)) {
+		if (sampled == Result::Passed && probe->gpu_label && gpu_publication_wait != nullptr) {
+			*gpu_publication_wait = true;
+		}
 		m_label_dependency_tick = probe->dependency_tick;
 		probe.reset();
 		return sampled == Result::Passed;
@@ -2381,14 +2392,17 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 
 	EXIT_NOT_IMPLEMENTED(func > 6);
 	bool same_queue_gpu_wait = false;
+	bool gpu_publication_wait = false;
 	if (CompareMemory(reinterpret_cast<uint64_t>(addr), sizeof(T), ref, mask, func, true,
-	                  &same_queue_gpu_wait)
+	                  &same_queue_gpu_wait, &gpu_publication_wait)
 	        .value_or(false)) {
 		m_wait_since_operation = true;
 		if (!same_queue_gpu_wait) {
 			m_cpu_wait_since_operation = true;
 		}
-		m_renderer.CollectHotPageWrites();
+		if (!gpu_publication_wait) {
+			m_renderer.CollectHotPageWrites();
+		}
 	} else {
 		if (g_gpu_state != nullptr) {
 #if defined(ANYPS5_KYTY)

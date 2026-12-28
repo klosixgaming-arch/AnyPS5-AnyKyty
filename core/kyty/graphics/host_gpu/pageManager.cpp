@@ -85,7 +85,7 @@ constexpr uint32_t HOT_IDLE_SECONDS   = 4;
 constexpr uint32_t HOT_PAGE_CAP       = 16384;
 constexpr size_t   HOT_IDLE_PER_SWEEP = 1024;
 constexpr uint64_t HOT_GRANULE_SIZE   = 2 * 1024 * 1024;
-constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
+constexpr uint64_t HOT_CLUSTER_GAP    = 64 * 1024;
 
 [[noreturn]] void Fatal(const char* format, ...) {
 	char    text[1024];
@@ -259,10 +259,12 @@ struct PageManager::Impl {
 	};
 
 	struct Region {
+		static_assert(REGION_PAGES % 64u == 0u);
 		std::array<AlignedLock, LOCK_BANDS>            state_locks;
 		std::array<AlignedProtectLock, LOCK_BANDS>     protect_locks;
 		std::array<PageState, REGION_PAGES>            pages;
 		std::array<std::atomic<uint8_t>, REGION_PAGES> read_hint {};
+		std::array<std::atomic<uint64_t>, REGION_PAGES / 64> hot_bitmap {};
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
 		uint64_t trace_index = 0;
 #endif
@@ -836,10 +838,45 @@ struct PageManager::Impl {
 		hot_granules[granule / 64].fetch_or(uint64_t {1} << (granule % 64), std::memory_order_release);
 	}
 
+	void SetHotBit(Region& region, size_t page_idx) noexcept {
+		region.hot_bitmap[page_idx / 64u].fetch_or(uint64_t {1} << (page_idx % 64u), std::memory_order_release);
+	}
+
+	void ClearHotBit(Region& region, size_t page_idx) noexcept {
+		region.hot_bitmap[page_idx / 64u].fetch_and(~(uint64_t {1} << (page_idx % 64u)), std::memory_order_release);
+	}
+
 	[[nodiscard]] bool MayHaveHotPages(uint64_t vaddr, uint64_t size) const noexcept {
 		if (size == 0 || vaddr >= ADDRESS_SIZE) return false;
 		const auto last = std::min(vaddr + size - 1, ADDRESS_SIZE - 1);
 		return AnyBitSet(hot_granules.get(), vaddr / HOT_GRANULE_SIZE, last / HOT_GRANULE_SIZE);
+	}
+
+	[[nodiscard]] bool HasHotPagesInRange(uint64_t vaddr, uint64_t size) const noexcept {
+		if (size == 0 || vaddr >= ADDRESS_SIZE) return false;
+		const uint64_t limit = vaddr > UINT64_MAX - size ? ADDRESS_SIZE : std::min(vaddr + size, ADDRESS_SIZE);
+		if (!MayHaveHotPages(vaddr, limit - vaddr)) return false;
+		const uint64_t begin = Common::AlignDown(vaddr, PAGE_SIZE);
+		const uint64_t end   = std::min(Common::AlignUp(limit, PAGE_SIZE), ADDRESS_SIZE);
+		if (begin >= end) return false;
+		for (uint64_t chunk = begin; chunk < end;) {
+			const uint64_t region_base = Common::AlignDown(chunk, REGION_SIZE);
+			const uint64_t chunk_end   = std::min(end, region_base + REGION_SIZE);
+			if (const auto* region = FindRegion(chunk); region != nullptr) {
+				const size_t first_page = static_cast<size_t>((chunk - region_base) / PAGE_SIZE);
+				const size_t last_page  = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+				const size_t first_word = first_page / 64u;
+				const size_t last_word  = (last_page - 1u) / 64u;
+				for (size_t w = first_word; w <= last_word; ++w) {
+					uint64_t mask = ~uint64_t {0};
+					if (w == first_word) mask &= ~uint64_t {0} << (first_page % 64u);
+					if (w == last_word && (last_page % 64u) != 0u) mask &= (uint64_t {1} << (last_page % 64u)) - 1u;
+					if ((region->hot_bitmap[w].load(std::memory_order_acquire) & mask) != 0u) return true;
+				}
+			}
+			chunk = chunk_end;
+		}
+		return false;
 	}
 
 	PageState* FindPage(uint64_t page, Region** region) const noexcept KYTY_NO_THREAD_SAFETY_ANALYSIS {
@@ -848,10 +885,12 @@ struct PageManager::Impl {
 	}
 
 	void MergePendingHotPages(uint32_t now) {
+		if (!hot_pending_any.load(std::memory_order_acquire)) return;
 		std::vector<uint64_t> pending;
 		{
 			std::lock_guard lock(hot_pending_mutex);
 			pending.swap(hot_pending);
+			hot_pending_any.store(false, std::memory_order_release);
 		}
 		for (const auto page: pending) {
 			Region* region = nullptr;
@@ -912,8 +951,12 @@ struct PageManager::Impl {
 		Region* region = nullptr;
 		auto*   state  = FindPage(page, &region);
 		if (state == nullptr) return;
-		SpinGuard lock(region->StateLockForPage(static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE)));
-		if (state->hot == HOT_DEMOTING) state->hot = HOT_COLD;
+		const auto page_idx = static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE);
+		SpinGuard lock(region->StateLockForPage(page_idx));
+		if (state->hot == HOT_DEMOTING) {
+			ClearHotBit(*region, page_idx);
+			state->hot = HOT_COLD;
+		}
 	}
 
 	void LogHotSummary(uint64_t now_ns) {
@@ -982,6 +1025,7 @@ struct PageManager::Impl {
 	std::array<std::atomic<uint64_t>, 4>        protects {};
 	std::mutex                                  hot_pending_mutex;
 	std::vector<uint64_t>                       hot_pending;
+	std::atomic<bool>                           hot_pending_any {false};
 	std::atomic<bool>                           hot_any {false};
 	DemandZeroPtr<std::atomic<uint64_t>> hot_granules =
 	    MakeDemandZero<std::atomic<uint64_t>>(ADDRESS_SIZE / HOT_GRANULE_SIZE / 64);
@@ -1289,9 +1333,11 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 			} else {
 				impl.hot_count.fetch_add(1, std::memory_order_acq_rel);
 				impl.MarkHotGranule(page);
+				impl.SetHotBit(*region, page_idx);
 				{
 					std::lock_guard pending_lock(impl.hot_pending_mutex);
 					impl.hot_pending.push_back(page);
+					impl.hot_pending_any.store(true, std::memory_order_release);
 					impl.hot_any.store(true, std::memory_order_release);
 				}
 				impl.hot_promoted.fetch_add(1, std::memory_order_relaxed);
@@ -1316,7 +1362,7 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 	const bool scoped = size != 0;
 	if (!scoped) impl.LogHotSummary(TracedNow());
 	if (!impl.hot_any.load(std::memory_order_acquire)) return;
-	if (scoped && (vaddr > UINT64_MAX - size || !impl.MayHaveHotPages(vaddr, size))) return;
+	if (scoped && (vaddr > UINT64_MAX - size || !impl.HasHotPagesInRange(vaddr, size))) return;
 	std::vector<uint64_t> reported;
 	std::vector<uint64_t> lost;
 	std::vector<uint64_t> idle;
@@ -1353,15 +1399,23 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 		std::lock_guard lock(impl.hot_mutex);
 		impl.MergePendingHotPages(now);
 		if (scoped) {
-			const auto end   = vaddr + size;
-			auto       it    = impl.hot_pages.lower_bound(Common::AlignDown(vaddr, PAGE_SIZE));
-			uint64_t   first = 0;
-			uint64_t   last  = 0;
+			const auto end           = vaddr + size;
+			auto       it            = impl.hot_pages.lower_bound(Common::AlignDown(vaddr, PAGE_SIZE));
+			uint64_t   cluster_begin = 0;
+			uint64_t   cluster_end   = 0;
 			for (; it != impl.hot_pages.end() && it->first < end; ++it) {
-				if (last == 0) first = it->first;
-				last = it->first + PAGE_SIZE;
+				if (cluster_end == 0) {
+					cluster_begin = it->first;
+					cluster_end   = it->first + PAGE_SIZE;
+				} else if (it->first - cluster_end <= HOT_CLUSTER_GAP) {
+					cluster_end = it->first + PAGE_SIZE;
+				} else {
+					if (!collect(cluster_begin, cluster_end, false)) lose(cluster_begin, cluster_end);
+					cluster_begin = it->first;
+					cluster_end   = it->first + PAGE_SIZE;
+				}
 			}
-			if (last != 0 && !collect(first, last, false)) lose(first, last);
+			if (cluster_end != 0 && !collect(cluster_begin, cluster_end, false)) lose(cluster_begin, cluster_end);
 		} else {
 			if (impl.hot_runs_dirty) impl.RebuildHotRuns();
 			if (now != impl.hot_last_sweep) {
@@ -1472,7 +1526,7 @@ void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 			cur = region_end;
 		}
 	}
-	if (!impl.hot_any.load(std::memory_order_acquire)) return;
+	if (!impl.hot_any.load(std::memory_order_acquire) || !impl.HasHotPagesInRange(vaddr, size)) return;
 	std::vector<uint64_t> pages;
 	{
 		std::lock_guard lock(impl.hot_mutex);
