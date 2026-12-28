@@ -479,6 +479,10 @@ std::optional<TrampolineSite> relocateLeaf(
     for (std::size_t k = 0; k < body.size(); ++k) index.emplace(body[k].Offset, k);
     std::set<std::size_t> internal;
     for (const auto& insn : body) {
+        if (insn.Info.TruncatesBranchTarget) {
+            refusal = "16-bit branch target";
+            return std::nullopt;
+        }
         if (!insn.Info.HasBranchTarget || insn.Info.FlowKind == ControlFlowKind::Call || insn.Info.HasRipRelativeDisp) continue;
         const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;
         if (target < static_cast<std::int64_t>(start) || target >= static_cast<std::int64_t>(end)) continue;
@@ -786,7 +790,8 @@ std::optional<TrampolineSite> relocateLeaf(
                     continue;
                 }
             }
-            const bool leaIntoRsp = !info.IsTwoByteOpcode && info.Opcode == 0x8d && use.RspBased && ((info.ModRmByte >> 3) & 7) == kRegRsp && (info.RexPrefix & 4) == 0;
+            const bool hasAddrSizeOverride = std::any_of(code, code + info.OpcodeOffset, [](std::uint8_t b) { return b == 0x67; });
+            const bool leaIntoRsp = !info.IsTwoByteOpcode && info.Opcode == 0x8d && use.RspBased && !use.Indexed && !hasAddrSizeOverride && (info.RexPrefix & 8) != 0 && ((info.ModRmByte >> 3) & 7) == kRegRsp && (info.RexPrefix & 4) == 0;
             if (!rspAdjustment(code, insn) && !leaIntoRsp) {
                 refusal = "register use of rsp";
                 return std::nullopt;
@@ -1318,6 +1323,7 @@ void frameSegment(
                     }
                 }
                 if (flow == ControlFlowKind::IndirectJump) { reason = "indirect jump"; continue; }
+                if (insn.Info.TruncatesBranchTarget) { reason = "16-bit branch target"; continue; }
                 bool tailJump = false;
                 if ((flow == ControlFlowKind::UnconditionalJump || flow == ControlFlowKind::ConditionalBranch) && insn.Info.HasBranchTarget) {
                     const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;

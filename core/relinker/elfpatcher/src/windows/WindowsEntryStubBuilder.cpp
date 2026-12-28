@@ -821,6 +821,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
                 code.U64(imports[index].Addend);
                 code.Emit({0x48, 0x01, 0xd0});
             }
+            trace(imports[index], symbolNames[index]);
             writeImport(imports[index]);
             code.PatchBranch(skipGotWrite, code.GetRva());
             continue;

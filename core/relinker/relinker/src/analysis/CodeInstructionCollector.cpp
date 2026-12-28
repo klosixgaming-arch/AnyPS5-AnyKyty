@@ -1012,7 +1012,7 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
                 bool decodedFull = false;
                 bool tailHasFsPrefix = false;
                 for (auto probe = address; probe < std::min(end, availableEnd); ++probe) {
-                    const auto b = bytes[offset + probe - address];
+                    const auto b = bytes[offset + probe - begin];
                     if (b == 0x64) {
                         tailHasFsPrefix = true;
                         break;
@@ -1311,17 +1311,17 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
             }
             bool spanHasFsPrefix = false;
             if (const auto* header = findCodeHeader(address)) {
-                const auto base = header->Offset + address - header->MappedAddress;
+                const auto offset = address - header->MappedAddress;
                 try {
-                    const auto dec = decoder.DecodeInstruction(bytes.data() + base, bytes.size() - base);
+                    const auto dec = decoder.DecodeInstruction(bytes.data() + header->Offset + offset, header->FileSize - offset);
                     if (dec.SegmentPrefix == 0x64 && dec.HasMemoryOperand) spanHasFsPrefix = true;
                 } catch (const Codegen::CodegenException&) {}
             }
             if (!spanHasFsPrefix && hasPreviousStart) {
                 if (const auto* header = findCodeHeader(previousStart)) {
-                    const auto base = header->Offset + previousStart - header->MappedAddress;
+                    const auto offset = previousStart - header->MappedAddress;
                     try {
-                        const auto dec = decoder.DecodeInstruction(bytes.data() + base, bytes.size() - base);
+                        const auto dec = decoder.DecodeInstruction(bytes.data() + header->Offset + offset, header->FileSize - offset);
                         if (dec.SegmentPrefix == 0x64 && dec.HasMemoryOperand) spanHasFsPrefix = true;
                     } catch (const Codegen::CodegenException&) {}
                 }
