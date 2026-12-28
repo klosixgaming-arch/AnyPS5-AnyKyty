@@ -159,6 +159,8 @@ public:
 	void ForgetGuestMemory(uint64_t vaddr, uint64_t size);
 	void EnsureRangeContents(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NoImageStartsAt(uint64_t vaddr) const noexcept;
+	[[nodiscard]] Buffer* TryFastMirrorRead(uint64_t vaddr, uint64_t size, bool is_texel_buffer,
+	                                        bool cpu_known_clean = false) noexcept;
 	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept { return buffer != nullptr && buffer == m_storage.get(); }
 	[[nodiscard]] Buffer* MirrorBuffer() const noexcept { return m_storage.get(); }
 	[[nodiscard]] std::pair<uint64_t, uint64_t> OwnedRun(uint64_t vaddr, uint64_t size, uint64_t low, uint64_t high) const;

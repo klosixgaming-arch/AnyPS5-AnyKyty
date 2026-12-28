@@ -602,6 +602,7 @@ public:
 				}
 			}
 			bits.SetRange(start, end);
+			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
 			for (auto& written: m_cpu_written) {
 				written.SetRangeAtomic(start, end);
 			}
@@ -609,7 +610,6 @@ public:
 			AdvancePageCpuDirtyEpoch(start, end);
 			m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 			s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
-			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
 			if (deferred == nullptr) {
 				UpdateProtection<false, false>(changed, nullptr);
 			}
@@ -651,6 +651,7 @@ public:
 		}
 		RegionBits cpu_changed(~m_cpu_dirty, c_start, c_end);
 		m_cpu_dirty.SetRange(c_start, c_end);
+		m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
 		for (auto& written: m_cpu_written) {
 			written.SetRangeAtomic(c_start, c_end);
 		}
@@ -658,7 +659,6 @@ public:
 		AdvancePageCpuDirtyEpoch(c_start, c_end);
 		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
-		m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
 		if (!gpu_changed.None() && !cpu_changed.None()) {
 			m_page_manager.UntrackReadAndWriteForRegion(m_cpu_addr, gpu_changed, cpu_changed);
 		} else if (!gpu_changed.None()) {

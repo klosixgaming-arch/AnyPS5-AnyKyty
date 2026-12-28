@@ -329,10 +329,12 @@ struct RenderExecutor::TableXpr {
 	struct BlockUploadCache {
 		uint64_t              tick   = UINT64_MAX;
 		uint64_t              lap    = UINT64_MAX;
+		uint64_t              hash   = 0;
 		vk::DeviceAddress     device = 0;
 		std::vector<uint32_t> words;
 	};
-	std::array<BlockUploadCache, 2> block_upload;
+	static constexpr size_t                                        BlockUploadEntries = 16;
+	std::array<std::array<BlockUploadCache, BlockUploadEntries>, 2> block_upload;
 	Pair*                     last_pair    = nullptr;
 	size_t                    last_variant = 0;
 	const NativeXprDrawState* last_state   = nullptr;
@@ -376,10 +378,22 @@ struct RenderExecutor::TableXpr {
 	static constexpr uint64_t RingCopyMark     = uint64_t {1} << 63u;
 	static constexpr uint64_t ClampedMark      = uint64_t {1} << 62u;
 	static constexpr uint64_t RegistrationMask = ~(RingCopyMark | ClampedMark);
+	static constexpr uint64_t RingEpochBits    = 22u;
+	static constexpr uint64_t RingEpochMask    = (uint64_t {1} << RingEpochBits) - 1u;
+	static constexpr uint64_t RingGenShift     = 22u;
+	static constexpr uint64_t RingGenBits      = 24u;
+	static constexpr uint64_t RingGenMask      = (uint64_t {1} << RingGenBits) - 1u;
+	static constexpr uint64_t RingTickShift    = 46u;
+	static constexpr uint64_t RingTickMask     = (uint64_t {1} << 16u) - 1u;
+	[[nodiscard]] static constexpr uint64_t PackRingRegistration(uint64_t epoch, uint64_t gen_delta,
+	                                                             uint64_t tick_delta, bool clamped) noexcept {
+		return RingCopyMark | (clamped ? ClampedMark : 0u) | (epoch & RingEpochMask) |
+		       ((gen_delta & RingGenMask) << RingGenShift) | ((tick_delta & RingTickMask) << RingTickShift);
+	}
 	static constexpr size_t           ResolvedEntries = 65536;
 	std::unique_ptr<ResolvedBuffer[]> resolved = std::make_unique<ResolvedBuffer[]>(ResolvedEntries);
 	struct RingCopy {
-		uint64_t          address = 0, size = 0, observation = 0, tick = 0, lap = 0, cpu_epoch = 0;
+		uint64_t          address = 0, size = 0, observation = 0, tick = 0, lap = 0, cpu_epoch = 0, gpu_gen = 0;
 		vk::DeviceAddress device = 0;
 	};
 	static constexpr size_t           RingCopies = 4096;
@@ -547,7 +561,9 @@ struct RenderExecutor::TableXpr {
 	uint64_t                     ring_epoch = 1;
 	uint64_t                     ring_window = UINT64_MAX;
 	uint64_t                     ring_gpu_gen = UINT64_MAX;
+	uint64_t                     ring_gpu_gen_base = 0;
 	uint64_t                     ring_tick = UINT64_MAX;
+	uint64_t                     ring_tick_base = 0;
 	uint64_t                     ring_lap = UINT64_MAX;
 	TableCount::Batch            count_batch;
 };
@@ -1992,14 +2008,36 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		const auto cur_gpu_gen = buffer_cache.GpuWriteGeneration();
 		const auto cur_tick    = m_context.GetCommandScheduler().CurrentTick();
 		const auto cur_lap     = upload.Lap();
-		if (table.ring_window != cur_window || table.ring_gpu_gen != cur_gpu_gen ||
-		    table.ring_tick != cur_tick || table.ring_lap != cur_lap) {
-			table.ring_window  = cur_window;
-			table.ring_gpu_gen = cur_gpu_gen;
-			table.ring_tick    = cur_tick;
-			table.ring_lap     = cur_lap;
+		const bool base_unset  = table.ring_window == UINT64_MAX;
+		const bool gen_overflow =
+		    base_unset || cur_gpu_gen < table.ring_gpu_gen_base ||
+		    (cur_gpu_gen - table.ring_gpu_gen_base) > TableXpr::RingGenMask;
+		const bool tick_overflow =
+		    base_unset || cur_tick < table.ring_tick_base ||
+		    (cur_tick - table.ring_tick_base) > TableXpr::RingTickMask;
+		if (table.ring_window != cur_window || table.ring_lap != cur_lap || gen_overflow || tick_overflow) {
+			table.ring_window       = cur_window;
+			table.ring_lap          = cur_lap;
+			table.ring_gpu_gen_base = cur_gpu_gen;
+			table.ring_tick_base    = cur_tick;
 			++table.ring_epoch;
+			if ((table.ring_epoch & TableXpr::RingEpochMask) == 0u) {
+				table.ring_epoch = 1u;
+				for (size_t w = 0; w < table.resolved_live_mask.size(); ++w) {
+					uint64_t bits = table.resolved_live_mask[w];
+					while (bits != 0u) {
+						const auto   b    = static_cast<uint32_t>(std::countr_zero(bits));
+						const size_t slot = (w << 6u) | b;
+						bits &= bits - 1u;
+						if ((table.resolved[slot].registration & TableXpr::RingCopyMark) != 0u) {
+							table.ClearResolvedSlot(slot);
+						}
+					}
+				}
+			}
 		}
+		table.ring_gpu_gen = cur_gpu_gen;
+		table.ring_tick    = cur_tick;
 	};
 	sync_ring_epoch();
 	uint64_t cur_gpu_gen = table.ring_gpu_gen;
@@ -2033,11 +2071,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		const bool  dedup       = spec == nullptr && Role() == 0;
 		const auto  cur_tick    = dedup ? m_context.GetCommandScheduler().CurrentTick() : 0u;
 		const auto  cur_lap     = dedup ? upload.Lap() : 0u;
-		auto&       cached      = table.block_upload[s];
-		if (dedup && allow_dedup && cached.tick == cur_tick && cached.lap == cur_lap &&
+		const auto  blk_hash    = dedup ? XXH3_64bits(stage_block.data(), bytes) : 0u;
+		auto&       cached      = table.block_upload[s][blk_hash & (TableXpr::BlockUploadEntries - 1u)];
+		if (dedup && allow_dedup && cached.lap == cur_lap && cached.hash == blk_hash &&
 		    cached.words.size() == stage_block.size() &&
-		    (stage_block.empty() || (cached.words[0] == stage_block[0] && cached.words.back() == stage_block.back())) &&
-		    std::memcmp(cached.words.data(), stage_block.data(), bytes) == 0) {
+		    (bytes == 0u ||
+		     (cached.words[0] == stage_block[0] && cached.words.back() == stage_block.back() &&
+		      std::memcmp(cached.words.data(), stage_block.data(), bytes) == 0))) {
+			if (cached.tick != cur_tick) {
+				upload.ExtendWatch(cur_lap, cached.device - null_device, bytes, cur_tick);
+				cached.tick = cur_tick;
+			}
 			blocks[s] = cached.device;
 			return true;
 		}
@@ -2054,13 +2098,15 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		}
 		if (!copied) return false;
 		sync_ring_epoch();
+		cur_gpu_gen = table.ring_gpu_gen;
 		blocks[s] = upload.BufferDeviceAddress() + *copied;
 		if (dedup) {
 			cached.tick   = m_context.GetCommandScheduler().CurrentTick();
 			cached.lap    = upload.Lap();
+			cached.hash   = blk_hash;
 			cached.device = blocks[s];
 			cached.words.resize(stage_block.size());
-			if (bytes != 0) std::memcpy(cached.words.data(), stage_block.data(), bytes);
+			if (bytes != 0u) std::memcpy(cached.words.data(), stage_block.data(), bytes);
 		}
 		return true;
 	};
@@ -2169,12 +2215,27 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				}
 			}
 			if (current && (held.registration & TableXpr::RingCopyMark) != 0u) {
+				const uint64_t entry_epoch = held.registration & TableXpr::RingEpochMask;
+				const uint64_t entry_gpu_gen =
+				    table.ring_gpu_gen_base +
+				    ((held.registration >> TableXpr::RingGenShift) & TableXpr::RingGenMask);
+				const uint64_t entry_tick_delta =
+				    (held.registration >> TableXpr::RingTickShift) & TableXpr::RingTickMask;
+				const uint64_t cur_tick_delta = table.ring_tick - table.ring_tick_base;
 				if (Role() == 0 && spec == nullptr &&
-				    (held.registration & ~TableXpr::ClampedMark) == (TableXpr::RingCopyMark | table.ring_epoch) &&
+				    entry_epoch == (table.ring_epoch & TableXpr::RingEpochMask) &&
+				    (entry_gpu_gen == cur_gpu_gen ||
+				     buffer_cache.GpuUnwrittenSince(entry_gpu_gen, held.Address(), held.size)) &&
 				    ((held.cpu_epoch != 0 &&
 				      (held.global_cpu_epoch == cur_global_cpu ||
 				       region_still_clean(held.Address(), held.size, held.global_cpu_epoch))) ||
 				     mirror_cpu_epoch(held.Address(), held.size) == held.cpu_epoch)) {
+					if (entry_tick_delta != cur_tick_delta) {
+						upload.ExtendWatch(upload.Lap(), held.device - null_device, held.size, table.ring_tick);
+					}
+					held.registration = TableXpr::PackRingRegistration(
+					    table.ring_epoch, cur_gpu_gen - table.ring_gpu_gen_base, cur_tick_delta,
+					    (held.registration & TableXpr::ClampedMark) != 0u);
 					if (held.cpu_epoch != 0) held.global_cpu_epoch = cur_global_cpu;
 					LiveCounters::Add(LiveCounters::TableRingShared);
 					LiveCounters::Add(LiveCounters::TableRingSharedBytes, held.size);
@@ -2274,8 +2335,15 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							                             : buffer_cache.CpuModificationEpoch(address, size);
 							vk::DeviceAddress device = 0;
 							if (shared != nullptr && cpu != 0 && shared->address == address && shared->size == size &&
-							    shared->observation == observation && shared->tick == tick && shared->lap == lap &&
-							    shared->cpu_epoch == cpu) {
+							    shared->observation == observation && shared->lap == lap &&
+							    shared->cpu_epoch == cpu &&
+							    (shared->gpu_gen == cur_gpu_gen ||
+							     buffer_cache.GpuUnwrittenSince(shared->gpu_gen, address, size))) {
+								if (shared->tick != tick) {
+									upload.ExtendWatch(lap, shared->device - null_device, size, tick);
+									shared->tick = tick;
+								}
+								shared->gpu_gen = cur_gpu_gen;
 								device = shared->device;
 								LiveCounters::Add(LiveCounters::TableRingShared);
 								LiveCounters::Add(LiveCounters::TableRingSharedBytes, size);
@@ -2292,6 +2360,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								if (copied) {
 									upload.Commit();
 									sync_ring_epoch();
+									cur_gpu_gen = table.ring_gpu_gen;
 									if (spec != nullptr) spec->NoteCleanRead(address, size);
 									device = upload.BufferDeviceAddress() + offset;
 									LiveCounters::Add(LiveCounters::TableRingCopies);
@@ -2300,9 +2369,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 										*shared = {.address     = address,
 										           .size        = size,
 										           .observation = observation,
-										           .tick        = m_context.GetCommandScheduler().CurrentTick(),
-										           .lap         = upload.Lap(),
+										           .tick        = table.ring_tick,
+										           .lap         = table.ring_lap,
 										           .cpu_epoch   = cpu,
+										           .gpu_gen     = table.ring_gpu_gen,
 										           .device      = device};
 								}
 							}
@@ -2314,8 +2384,9 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								        .global_cpu_epoch = cur_global_cpu,
 								        .size             = size,
 								        .cpu_epoch        = cpu,
-								        .registration     = TableXpr::RingCopyMark | table.ring_epoch |
-								                            (clamped ? TableXpr::ClampedMark : 0u)};
+								        .registration     = TableXpr::PackRingRegistration(
+								            table.ring_epoch, cur_gpu_gen - table.ring_gpu_gen_base,
+								            table.ring_tick - table.ring_tick_base, clamped)};
 								table.MarkResolvedLive(held_slot, clamped);
 							}
 							if (device != 0) {
@@ -2329,32 +2400,50 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							}
 						}
 						if (cpu_written) buffer_cache.EnsureRangeContents(address, size);
-						const auto registration_before = registration;
-						const auto [owner, offset] = buffer_cache.ObtainRange(address, size, false, formatted);
-						registration = buffer_cache.RegistrationEpoch();
-						region_epochs.fill({UINT64_MAX, 0});
-						++table.region_clean_seq;
-						sync_ring_epoch();
-						cur_gpu_gen = table.ring_gpu_gen;
-						cur_mirror  = buffer_cache.MirrorBuffer();
-						const bool still_cpu_modified = buffer_cache.IsRegionCpuModified(address, size);
-						if (!buffer_cache.InMirror(owner) || (spec != nullptr && still_cpu_modified))
-							return Spec::Refuse(owner == nullptr ? "blocks: read no owner"
-							                    : still_cpu_modified ? "blocks: read still CPU-modified"
-							                                         : "blocks: read not from the mirror"),
-							       false;
-						fresh.cpu_epoch = still_cpu_modified || (spec != nullptr && buffer_cache.IsRegionCpuDirty(address, size))
-						                      ? 0u
-						                      : (spec == nullptr ? mirror_cpu_epoch(address, size)
-						                                         : buffer_cache.CpuModificationEpoch(address, size));
-						fresh.device           = owner->BufferDeviceAddress() + offset;
-						fresh.dwords           = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
-						fresh.global_cpu_epoch = (spec == nullptr && fresh.cpu_epoch != 0u) ? cur_global_cpu : 0u;
-						fresh.size             = size;
-						fresh.registration     = (spec != nullptr ? registration_before : registration) |
-						                         (clamped ? TableXpr::ClampedMark : 0u);
-						if (pass_sync_track) {
-							table.pending_pass_synced.push_back({address, address + size, owner});
+						const uint64_t fast_cpu_epoch =
+						    !read_state.cpu_dirty && spec == nullptr ? mirror_cpu_epoch(address, size) : 0u;
+						if (Buffer* const fast_owner =
+						        !read_state.cpu_dirty && spec == nullptr
+						            ? buffer_cache.TryFastMirrorRead(address, size, formatted, false)
+						            : nullptr;
+						    fast_owner != nullptr) {
+							fresh.cpu_epoch        = fast_cpu_epoch;
+							fresh.device           = fast_owner->BufferDeviceAddress() + fast_owner->Offset(address);
+							fresh.dwords           = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
+							fresh.global_cpu_epoch = fresh.cpu_epoch != 0u ? cur_global_cpu : 0u;
+							fresh.size             = size;
+							fresh.registration     = registration | (clamped ? TableXpr::ClampedMark : 0u);
+							if (pass_sync_track) {
+								table.pending_pass_synced.push_back({address, address + size, fast_owner});
+							}
+						} else {
+							const auto registration_before = registration;
+							const auto [owner, offset] = buffer_cache.ObtainRange(address, size, false, formatted);
+							registration = buffer_cache.RegistrationEpoch();
+							region_epochs.fill({UINT64_MAX, 0});
+							++table.region_clean_seq;
+							sync_ring_epoch();
+							cur_gpu_gen = table.ring_gpu_gen;
+							cur_mirror  = buffer_cache.MirrorBuffer();
+							const bool still_cpu_modified = buffer_cache.IsRegionCpuModified(address, size);
+							if (!buffer_cache.InMirror(owner) || (spec != nullptr && still_cpu_modified))
+								return Spec::Refuse(owner == nullptr ? "blocks: read no owner"
+								                    : still_cpu_modified ? "blocks: read still CPU-modified"
+								                                         : "blocks: read not from the mirror"),
+								       false;
+							fresh.cpu_epoch = still_cpu_modified || (spec != nullptr && buffer_cache.IsRegionCpuDirty(address, size))
+							                      ? 0u
+							                      : (spec == nullptr ? mirror_cpu_epoch(address, size)
+							                                         : buffer_cache.CpuModificationEpoch(address, size));
+							fresh.device           = owner->BufferDeviceAddress() + offset;
+							fresh.dwords           = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
+							fresh.global_cpu_epoch = (spec == nullptr && fresh.cpu_epoch != 0u) ? cur_global_cpu : 0u;
+							fresh.size             = size;
+							fresh.registration     = (spec != nullptr ? registration_before : registration) |
+							                         (clamped ? TableXpr::ClampedMark : 0u);
+							if (pass_sync_track) {
+								table.pending_pass_synced.push_back({address, address + size, owner});
+							}
 						}
 					}
 				}
@@ -2496,9 +2585,15 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			}
 		}
 	}
-	if (stages > 1u && st0_has_block &&
-	    (upload.Lap() != st0_lap || m_context.GetCommandScheduler().CurrentTick() != st0_tick)) {
-		if (!upload_stage_block(0u, false)) return Spec::Refuse("table: upload ring busy"), false;
+	if (stages > 1u && st0_has_block) {
+		const auto end_lap  = upload.Lap();
+		const auto end_tick = m_context.GetCommandScheduler().CurrentTick();
+		if (end_lap != st0_lap) {
+			if (!upload_stage_block(0u, false)) return Spec::Refuse("table: upload ring busy"), false;
+		} else if (end_tick != st0_tick) {
+			const auto bytes = table.blocks[0].size() * sizeof(uint32_t);
+			upload.ExtendWatch(st0_lap, blocks[0] - null_device, bytes, end_tick);
+		}
 	}
 	return true;
 }

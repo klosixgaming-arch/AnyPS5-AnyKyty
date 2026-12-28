@@ -2441,7 +2441,7 @@ extern "C" int RunKytyBufferCachePagesTest() {
 			const char* err      = nullptr;
 			guest_gpu.SendCommandSync([&] {
 				scheduler.Begin(producer->GetCtx(), producer->GetUcfg(), producer->GetShCtx());
-				(void)renderer->MapMemory(page, 2 * Page);
+				(void)renderer->MapMemory(page, 4 * Page);
 				Libs::LibKernel::Memory::InstallGpuResources(renderer.get());
 				const auto epoch_before = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
 				const auto epoch_same   = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
@@ -2464,10 +2464,64 @@ extern "C" int RunKytyBufferCachePagesTest() {
 				const bool stale_after_mutate = !log_b.StillValid();
 				BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page, Page, page, page + Page);
 				const auto epoch_after_clear = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
+				const uint64_t expected_upload =
+				    gpu.graphics.IsLowVramDiscreteGpu() ? uint64_t {8} * 1024 * 1024 : uint64_t {32} * 1024 * 1024;
+				auto&          table_upload = buffers.GetTableUploadBuffer();
+				const uint64_t page_a       = page + 2u * Page;
+				const uint64_t page_b       = page + 3u * Page;
+				if (table_upload.Size() != expected_upload) {
+					err = "GetTableUploadBuffer size did not match GPU VRAM tier";
+				} else if (buffers.TryFastMirrorRead(page_a, 0, false) != nullptr) {
+					err = "TryFastMirrorRead accepted zero-size range";
+				} else if (buffers.TryFastMirrorRead(page_a, 256, false) != nullptr) {
+					err = "TryFastMirrorRead accepted unowned range";
+				} else {
+					const auto [owner, offset] =
+					    buffers.ObtainRange(page_a, Page, false, false, ObtainFrom::Mirror);
+					(void)offset;
+					if (!buffers.InMirror(owner)) {
+						err = "ObtainRange did not place clean read range in mirror";
+					} else if (buffers.TryFastMirrorRead(page_a, 256, false) != buffers.MirrorBuffer()) {
+						err = "TryFastMirrorRead rejected clean owned mirror range";
+					} else if (buffers.TryFastMirrorRead(page_a, 256, true) != buffers.MirrorBuffer()) {
+						err = "TryFastMirrorRead rejected clean owned texel range with no image start";
+					} else {
+						const uint64_t base_gen  = buffers.GpuWriteGeneration();
+						const auto     base_tick = scheduler.CurrentTick();
+						buffers.NoteWaitLabel(page_a + 128, 4, base_tick);
+						if (buffers.TryFastMirrorRead(page_a, 256, false) != nullptr) {
+							err = "TryFastMirrorRead accepted range overlapping pending wait label";
+						}
+						buffers.DropWaitLabels(page_a + 128, 4);
+						if (err == nullptr) {
+							const auto [wb, woff] = buffers.ObtainRange(page_b, 256, true);
+							(void)wb;
+							(void)woff;
+							if (!buffers.GpuUnwrittenSince(base_gen, page_a, 256)) {
+								err = "GpuUnwrittenSince invalidated ring range after unrelated GPU write";
+							} else if (buffers.GpuUnwrittenSince(base_gen, page_b, 256)) {
+								err = "GpuUnwrittenSince failed to detect GPU write to target range";
+							}
+						}
+						if (err == nullptr) {
+							const uint64_t mark = 0xdeadbeefu;
+							const auto     off  = table_upload.Copy(&mark, sizeof(mark), 16);
+							table_upload.ExtendWatch(table_upload.Lap(), off, sizeof(mark), base_tick + 1);
+							const uint32_t cpu_val = 0x12345678u;
+							Libs::LibKernel::Memory::TryWriteBacking(page_a, &cpu_val, sizeof(cpu_val));
+							buffers.InvalidateMemory(page_a, Page, false);
+							if (buffers.TryFastMirrorRead(page_a, 256, false, false) != nullptr) {
+								err = "TryFastMirrorRead accepted CPU-modified range";
+							}
+						}
+						BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page_b, Page, page_b, page_b + Page);
+					}
+				}
 				Libs::LibKernel::Memory::InstallGpuResources(nullptr);
-				renderer->UnmapMemory(page, 2 * Page);
+				renderer->UnmapMemory(page, 4 * Page);
 				scheduler.Finish();
-				if (!epoch_before.valid || epoch_before != epoch_same) {
+				if (err != nullptr) {
+				} else if (!epoch_before.valid || epoch_before != epoch_same) {
 					err = "CurrentAroundBackingEpoch was not valid and stable on the GPU thread";
 				} else if (!epoch_after_write.valid || epoch_after_write == epoch_before) {
 					err = "CurrentAroundBackingEpoch did not advance after a GPU write";

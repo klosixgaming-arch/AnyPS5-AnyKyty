@@ -136,6 +136,15 @@ public:
 	[[nodiscard]] bool InOneWindow(uint64_t address, uint64_t bytes) const noexcept {
 		return Holds(address, bytes) && bytes <= WindowRemaining(address) && bytes <= m_size && Offset(address) <= m_size - bytes;
 	}
+	[[nodiscard]] bool WindowMappedAndPinned(uint64_t address, uint64_t size) const noexcept {
+		if (!Holds(address, size)) return false;
+		if (!m_windows) return true;
+		const uint64_t relative = address - m_base;
+		const uint32_t first    = static_cast<uint32_t>(relative >> WindowBits);
+		const uint32_t last     = static_cast<uint32_t>((relative + size - 1) >> WindowBits);
+		return first == last && size <= m_size && m_windows->Offset(relative) <= m_size - size &&
+		       m_windows->Pinned(relative);
+	}
 	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size, bool pin = false);
 	void FreeWindow(uint64_t address);
 	[[nodiscard]] uint64_t ContiguousSize(uint64_t address, uint64_t bytes) const noexcept;

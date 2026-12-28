@@ -2932,6 +2932,32 @@ bool BufferCache::NoImageStartsAt(uint64_t vaddr) const noexcept {
 	return GuestRange {vaddr, 1}.Valid() && !m_texture_cache.MayHoldRegisteredPages(vaddr, 1);
 }
 
+Buffer* BufferCache::TryFastMirrorRead(uint64_t vaddr, uint64_t size, bool is_texel_buffer,
+                                       bool cpu_known_clean) noexcept {
+	if (m_storage == nullptr || m_guest_mirror == nullptr || size == 0 ||
+	    !GuestRange {vaddr, size}.Valid()) {
+		return nullptr;
+	}
+	if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+		return nullptr;
+	}
+	if (MayOverlapWaitLabels(vaddr, vaddr + size)) {
+		return nullptr;
+	}
+	if (is_texel_buffer && !NoImageStartsAt(vaddr)) {
+		return nullptr;
+	}
+	if (!cpu_known_clean && m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+		return nullptr;
+	}
+	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0 ||
+	    !m_guest_mirror->WindowMappedAndPinned(vaddr, size) || !m_guest_mirror->Owned(vaddr, size)) {
+		return nullptr;
+	}
+	m_guest_mirror->Use(vaddr, size);
+	return m_storage.get();
+}
+
 bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer) {
 	if (!is_written && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		if (is_texel_buffer && !NoImageStartsAt(vaddr)) {
@@ -3255,7 +3281,9 @@ void BufferCache::NoteStreamCopy(uint64_t vaddr, uint64_t size, uint64_t offset)
 
 StreamBuffer& BufferCache::GetTableUploadBuffer() {
 	if (!m_table_upload) {
-		m_table_upload = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, 8 * MiB, MemoryTelemetry::Kind::Upload);
+		const uint64_t table_upload_bytes = m_graphics.IsLowVramDiscreteGpu() ? 8 * MiB : 32 * MiB;
+		m_table_upload = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream,
+		                                                table_upload_bytes, MemoryTelemetry::Kind::Upload);
 	}
 	return *m_table_upload;
 }

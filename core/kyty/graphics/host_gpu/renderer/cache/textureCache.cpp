@@ -6183,6 +6183,7 @@ bool BufferCache::SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size) {
 	m_texture_cache.MaterializeHtileClear(selected);
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	m_gpu_write_epochs.NoteWrite(address, copy_size);
+	NoteGpuLines(address, copy_size);
 	NoteHeapTransfer(address, copy_size);
 	return true;
 }
