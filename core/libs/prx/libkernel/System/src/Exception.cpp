@@ -744,6 +744,13 @@ void ClearReturnBreak(CONTEXT& context) {
 
 LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     const auto unframedSite = LibcUnframedFaultSite_nid_no_patch(info);
+#if defined(ANYPS5_KYTY)
+    const auto* record = info->ExceptionRecord;
+    if ((((record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || record->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) && record->NumberParameters >= 2) || record->ExceptionCode == EXCEPTION_SINGLE_STEP) && GuestArena::GuestArenaHandleGpuFault_nid_no_patch(info)) {
+        LibcRefuseUnframedFault_nid_no_patch(unframedSite);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+#endif
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) {
         LibcRefuseUnframedFault_nid_no_patch(unframedSite);
         return EXCEPTION_CONTINUE_EXECUTION;
