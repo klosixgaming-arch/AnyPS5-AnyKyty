@@ -44,11 +44,13 @@ struct RawDwordBuffer {
 struct ScanScratch {
 	std::array<RawDwordBuffer, MaxDepth + 1> chained;
 	std::array<RawDwordBuffer, MaxDepth + 1> indirect;
+	RawDwordBuffer                           registers;
 	bool                                     in_use = false;
 
 	void Trim(size_t max_keep) {
 		for (auto& buffer: chained) buffer.Trim(max_keep);
 		for (auto& buffer: indirect) buffer.Trim(max_keep);
+		registers.Trim(max_keep);
 	}
 };
 
@@ -181,6 +183,11 @@ private:
 		const uint64_t address     = (body[0] & 0xfffffffcu) | (static_cast<uint64_t>(body[1]) << 32u);
 		const bool     interleaved = (body[2] & Pm4::LOAD_REG_INDEX_OFFSET_AND_DATA) != 0u;
 		const uint32_t dwords      = count * (interleaved ? 2u : 1u);
+		if (dwords > m_budget) {
+			Stop(SubmitScanEnd::Budget);
+			return;
+		}
+		m_budget -= dwords;
 		const uint64_t bytes       = uint64_t {dwords} * sizeof(uint32_t);
 		const auto     cpu_visible = [&] {
 			return !LibKernel::Memory::MayFaultOnGpuRead(address, bytes) &&
@@ -190,8 +197,7 @@ private:
 			Stop(SubmitScanEnd::Unreadable);
 			return;
 		}
-		RawDwordBuffer scratch;
-		uint32_t*      dst = scratch.Ensure(dwords);
+		uint32_t* dst = m_scratch.registers.Ensure(dwords);
 		if (!LibKernel::Memory::TryReadBacking(address, dst, bytes) || !cpu_visible()) {
 			Stop(SubmitScanEnd::Unreadable);
 			return;
