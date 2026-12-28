@@ -174,7 +174,17 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 				bp.page = page;
 			}
 			if (bp.ptr != nullptr) {
+				if (Libs::LibKernel::Memory::BackingEpoch() != cur_backing) {
+					state.backing_pages.fill({});
+					state.backing_epoch = UINT64_MAX;
+					return false;
+				}
 				std::memcpy(dst, bp.ptr + (address & 0x3fffu), bytes);
+				if (Libs::LibKernel::Memory::BackingEpoch() != cur_backing) {
+					state.backing_pages.fill({});
+					state.backing_epoch = UINT64_MAX;
+					return false;
+				}
 				return true;
 			}
 		}
