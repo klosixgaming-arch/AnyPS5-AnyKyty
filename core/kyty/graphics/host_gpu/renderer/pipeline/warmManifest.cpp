@@ -91,7 +91,14 @@ void ScanPresentBinaries(const std::filesystem::path& binary_dir, uint64_t devic
 	}
 	do {
 		if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-		const uint64_t size = (uint64_t {data.nFileSizeHigh} << 32u) | uint64_t {data.nFileSizeLow};
+		uint64_t size = (uint64_t {data.nFileSizeHigh} << 32u) | uint64_t {data.nFileSizeLow};
+		if (size == 0 && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+			std::error_code sz_ec;
+			const auto      target_path = binary_dir / data.cFileName;
+			if (!std::filesystem::is_regular_file(target_path, sz_ec) || sz_ec) continue;
+			size = std::filesystem::file_size(target_path, sz_ec);
+			if (sz_ec) continue;
+		}
 		if (size < MinPipelineBinaryBytes) continue;
 		std::array<char, 37> ascii {};
 		size_t               len = 0;
@@ -526,7 +533,7 @@ void WarmManifest::PruneOldFiles() const {
 	if (files.size() <= MaxKeptFiles) return;
 	std::sort(files.begin(), files.end(), [](const Candidate& a, const Candidate& b) { return a.mtime > b.mtime; });
 	for (size_t i = MaxKeptFiles; i < files.size(); ++i) {
-		if (files[i].path == m_path) continue;
+		if (files[i].path.filename() == m_path.filename()) continue;
 		std::error_code rm_ec;
 		std::filesystem::remove(files[i].path, rm_ec);
 	}

@@ -231,7 +231,6 @@ void TestEdgeCasesAndHardening(const fs::path& root) {
 		std::string   payload(128, 'U');
 		upper.write(payload.data(), static_cast<std::streamsize>(payload.size()));
 	}
-#if !defined(_WIN32)
 	const fs::path sym_src = cache_dir / "sym_target.bin";
 	{
 		std::ofstream target(sym_src, std::ios::binary | std::ios::trunc);
@@ -240,7 +239,9 @@ void TestEdgeCasesAndHardening(const fs::path& root) {
 	}
 	std::error_code sym_ec;
 	fs::create_symlink(sym_src, bin_dir / fmt::format("{:016x}-{:016x}.bin", dev, 0x1005ull), sym_ec);
-	Check(!sym_ec, "created symlinked binary");
+	const bool has_symlink = !sym_ec;
+#if !defined(_WIN32)
+	Check(has_symlink, "created symlinked binary");
 #endif
 
 	WarmManifest writer;
@@ -256,9 +257,9 @@ void TestEdgeCasesAndHardening(const fs::path& root) {
 	writer.Note(WarmEntryKind::Compute, 201u, 0x1003ull);
 	writer.Note(WarmEntryKind::Compute, 202u, 0x1004ull);
 	writer.Note(WarmEntryKind::Compute, 203u, 0xabcdef0123456789ull);
-#if !defined(_WIN32)
-	writer.Note(WarmEntryKind::Compute, 204u, 0x1005ull);
-#endif
+	if (has_symlink) {
+		writer.Note(WarmEntryKind::Compute, 204u, 0x1005ull);
+	}
 	Check(writer.Save(), "saved edge manifest");
 
 	WarmManifest reader;
@@ -279,10 +280,10 @@ void TestEdgeCasesAndHardening(const fs::path& root) {
 	      "84-byte header-sized binary accepted by ScanPresentBinaries");
 	Check(reader.Check(WarmEntryKind::Compute, 203u).decision == WarmDecision::Miss,
 	      "uppercase hex binary rejected by ScanPresentBinaries");
-#if !defined(_WIN32)
-	Check(reader.Check(WarmEntryKind::Compute, 204u).decision != WarmDecision::Miss,
-	      "symlinked binary accepted on POSIX");
-#endif
+	if (has_symlink) {
+		Check(reader.Check(WarmEntryKind::Compute, 204u).decision != WarmDecision::Miss,
+		      "symlinked binary accepted by ScanPresentBinaries");
+	}
 
 	const fs::path stale_tmp = cache_dir / fmt::format("{}.warm-v1-{:016x}.bin.tmp.123.0", stem, identity);
 	const fs::path fresh_tmp = cache_dir / fmt::format("{}.warm-v1-{:016x}.bin.tmp.123.1", stem, identity);
