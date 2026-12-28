@@ -284,7 +284,10 @@ static std::uint64_t HostDeadlineFromClock(std::uint64_t clockDeadline) {
     if (clockDeadline == 0) {
         return 0;
     }
-    const std::uint64_t remaining = TimedWait::WaitNanos(clockDeadline);
+    std::uint64_t remaining = TimedWait::WaitNanos(clockDeadline);
+    if (remaining != 0 && TimedWait::FollowsGuestClock() && TimedWait::GuestClockPaused()) {
+        remaining = std::max<std::uint64_t>(remaining, 2000000ULL);
+    }
     const std::uint64_t hostNow = TimedWait::NowNanos();
     const std::uint64_t candidate = remaining > std::numeric_limits<std::uint64_t>::max() - hostNow
         ? std::numeric_limits<std::uint64_t>::max()
@@ -337,8 +340,9 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
         const bool ready = std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) {
             return event.enabled && event.triggered;
         });
-        if (!ready && !m_closed) {
-            m_cond.WaitUntil(lock, deadlineNanos);
+        if (!ready && !m_closed && hostDeadline != 0 && !(TimedWait::FollowsGuestClock() && TimedWait::GuestClockPaused())) {
+            TimedWait::HostClockScope hostClock;
+            m_cond.WaitUntil(lock, hostDeadline);
         }
     }
 }
