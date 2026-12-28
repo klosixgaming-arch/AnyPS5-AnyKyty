@@ -1577,7 +1577,13 @@ void ImageHeap::Mark(uint32_t index, State state) {
 		m_repends.emplace_back(profile, element.key.value.dwords);
 	}
 	element.hashed = false;
-	if (state == State::Stale) m_requeue.push_back(index);
+	if (state == State::Stale) {
+		m_requeue.push_back({.key         = element.key,
+		                     .kind        = element.kind,
+		                     .speculative = element.speculative,
+		                     .profiles    = std::move(element.table_profiles)});
+		element.table_profiles.clear();
+	}
 	Settle(index);
 }
 
@@ -1643,12 +1649,14 @@ void ImageHeap::Repoint() {
 
 void ImageHeap::Requeue() {
 	if (m_requeue.empty()) return;
-	for (const auto index: m_requeue) {
-		const auto key         = m_elements[index].key;
-		const auto kind        = m_elements[index].kind;
-		const bool speculative = m_elements[index].speculative;
-		auto       profiles    = std::move(m_elements[index].table_profiles);
-		uint32_t   reserve     = ReserveFor(key.profile);
+	auto requeue = std::move(m_requeue);
+	m_requeue.clear();
+	for (auto& pending: requeue) {
+		const auto& key         = pending.key;
+		const auto  kind        = pending.kind;
+		const bool  speculative = pending.speculative;
+		auto        profiles    = std::move(pending.profiles);
+		uint32_t    reserve     = ReserveFor(key.profile);
 		for (const auto profile: profiles) {
 			reserve = std::max(reserve, ReserveFor(profile));
 		}
@@ -1667,7 +1675,6 @@ void ImageHeap::Requeue() {
 			}
 		}
 	}
-	m_requeue.clear();
 }
 
 void ImageHeap::TakeChanges() {

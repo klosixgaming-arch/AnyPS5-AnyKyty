@@ -21,6 +21,14 @@ public:
 	void               Invalidate() noexcept { m_valid = false; }
 
 	void Begin(uint32_t count) {
+		if (count < m_is_pending.size()) {
+			for (size_t e = count; e < m_is_pending.size(); ++e) {
+				if (m_is_pending[e] != 0) {
+					m_pending_count--;
+				}
+			}
+			std::erase_if(m_pending, [count](uint32_t e) { return e >= count; });
+		}
 		m_tracked = std::min(m_tracked, count);
 		m_images.Resize(count);
 		m_slots.Resize(count);
@@ -167,7 +175,12 @@ public:
 
 	void Track(uint32_t element, bool checked, bool has_image, uint32_t image, uint32_t slot) {
 		if (element >= m_is_pending.size()) {
-			m_is_pending.resize(size_t {element} + 1, 0);
+			const auto next_size = element + 1u;
+			m_images.Resize(next_size);
+			m_slots.Resize(next_size);
+			m_considered.resize(next_size, 0);
+			m_is_pending.resize(next_size, 0);
+			m_count = std::max(m_count, next_size);
 		}
 		if (!checked) {
 			m_images.Unwatch(element);
@@ -354,6 +367,9 @@ private:
 		[[nodiscard]] bool Empty() const noexcept { return head_count == 0u; }
 
 		void Resize(uint32_t count) {
+			for (size_t e = count; e < watched.size(); ++e) {
+				Unwatch(static_cast<uint32_t>(e));
+			}
 			next.resize(count, None);
 			prev.resize(count, None);
 			watched.resize(count, None);

@@ -718,7 +718,13 @@ private:
 		m_away.emplace_back(serial, id);
 		m_away_dirty = true;
 	}
-	std::vector<uint32_t>                                               m_requeue;
+	struct RequeueEntry final {
+		Key                   key {};
+		uint32_t              kind        = 0;
+		bool                  speculative = false;
+		std::vector<uint32_t> profiles;
+	};
+	std::vector<RequeueEntry>                                           m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
 	bool                                                                m_away_dirty = false;
 	std::vector<ImageId>                                                m_rebind_update_ids;

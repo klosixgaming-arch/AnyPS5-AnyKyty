@@ -41,7 +41,9 @@ vk::MemoryBarrier MakeShaderWriteDependency() {
 	                        vk::AccessFlagBits::eIndirectCommandRead |
 	                        vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite |
 	                        vk::AccessFlagBits::eColorAttachmentRead |
-	                        vk::AccessFlagBits::eColorAttachmentWrite;
+	                        vk::AccessFlagBits::eColorAttachmentWrite |
+	                        vk::AccessFlagBits::eDepthStencilAttachmentRead |
+	                        vk::AccessFlagBits::eDepthStencilAttachmentWrite;
 	return barrier;
 }
 

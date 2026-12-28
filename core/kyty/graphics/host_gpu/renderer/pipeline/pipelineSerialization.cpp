@@ -939,6 +939,11 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 			const auto  compressed =
 			    std::span<const uint8_t>(parsed_index.bytes).subspan(parsed_index.chunk_offsets[c], desc.compressed_size);
 			if (XXH3_64bits(compressed.data(), compressed.size()) != desc.checksum) return false;
+			constexpr uint32_t MaxIndexChunkRawSize = 64u << 20;
+			if (desc.raw_size > MaxIndexChunkRawSize) return false;
+			const auto content_size = ZSTD_getFrameContentSize(compressed.data(), compressed.size());
+			if (content_size == ZSTD_CONTENTSIZE_ERROR) return false;
+			if (content_size != ZSTD_CONTENTSIZE_UNKNOWN && content_size != desc.raw_size) return false;
 			raw.resize(desc.raw_size);
 			const auto decoded = dctx != nullptr
 			                         ? ZSTD_decompressDCtx(dctx, raw.data(), raw.size(), compressed.data(), compressed.size())
