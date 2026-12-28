@@ -1262,8 +1262,8 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 		if (++state->write_faults < HOT_FAULTS) return;
 		state->write_faults = 0;
 		if (impl.hot_count.load(std::memory_order_relaxed) >= HOT_PAGE_CAP) return;
-		state->hot = HOT_PROMOTING;
 		impl.hot_promoting.fetch_add(1, std::memory_order_acq_rel);
+		state->hot = HOT_PROMOTING;
 	}
 	struct PromotingGuard {
 		std::atomic<uint32_t>& count;
@@ -1287,14 +1287,14 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 			if (state->hot != HOT_PROMOTING) {
 				cancelled = true;
 			} else {
-				impl.hot_count.fetch_add(1, std::memory_order_relaxed);
+				impl.hot_count.fetch_add(1, std::memory_order_acq_rel);
 				impl.MarkHotGranule(page);
 				{
 					std::lock_guard pending_lock(impl.hot_pending_mutex);
 					impl.hot_pending.push_back(page);
+					impl.hot_any.store(true, std::memory_order_release);
 				}
 				impl.hot_promoted.fetch_add(1, std::memory_order_relaxed);
-				impl.hot_any.store(true, std::memory_order_release);
 				state->hot   = HOT_ON;
 				need_protect = state->write_watchers != 0 && state->access_watchers == 0;
 			}
@@ -1387,10 +1387,14 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 			size_t removed = 0;
 			for (const auto page: *pages) removed += impl.hot_pages.erase(page);
 			impl.hot_runs_dirty |= removed != 0;
-			impl.hot_count.fetch_sub(static_cast<uint32_t>(removed), std::memory_order_relaxed);
+			impl.hot_count.fetch_sub(static_cast<uint32_t>(removed), std::memory_order_acq_rel);
 		}
-		impl.hot_any.store(!impl.hot_pages.empty() || impl.hot_count.load(std::memory_order_relaxed) != 0,
-		                   std::memory_order_release);
+		{
+			std::lock_guard pending_lock(impl.hot_pending_mutex);
+			impl.hot_any.store(!impl.hot_pages.empty() || !impl.hot_pending.empty() ||
+			                       impl.hot_count.load(std::memory_order_acquire) != 0,
+			                   std::memory_order_release);
+		}
 		impl.hot_page_total.store(impl.hot_pages.size(), std::memory_order_relaxed);
 		if (!scoped) impl.hot_run_total.store(impl.hot_clusters.size(), std::memory_order_relaxed);
 		impl.hot_lost.fetch_add(lost.size(), std::memory_order_relaxed);
@@ -1480,9 +1484,13 @@ void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 		}
 		if (pages.empty()) return;
 		impl.hot_runs_dirty = true;
-		impl.hot_count.fetch_sub(static_cast<uint32_t>(pages.size()), std::memory_order_relaxed);
-		impl.hot_any.store(!impl.hot_pages.empty() || impl.hot_count.load(std::memory_order_relaxed) != 0,
-		                   std::memory_order_release);
+		impl.hot_count.fetch_sub(static_cast<uint32_t>(pages.size()), std::memory_order_acq_rel);
+		{
+			std::lock_guard pending_lock(impl.hot_pending_mutex);
+			impl.hot_any.store(!impl.hot_pages.empty() || !impl.hot_pending.empty() ||
+			                       impl.hot_count.load(std::memory_order_acquire) != 0,
+			                   std::memory_order_release);
+		}
 	}
 	const auto& watch = HotWriteWatch::Get();
 	for (const auto page: pages) {
