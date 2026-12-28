@@ -411,12 +411,20 @@ void CoalescesContiguousCopyRegions() {
 		        "gap in dstOffset prevents merging");
 	}
 	{
-		std::array<vk::BufferCopy, 2> wrap_guard {{
-		    {UINT64_MAX - 15u, UINT64_MAX - 15u, 32u},
-		    {16u, 16u, 32u},
+		std::array<vk::BufferCopy, 2> src_wrap_guard {{
+		    {UINT64_MAX - 15u, 0u, 32u},
+		    {16u, 32u, 32u},
 		}};
-		Require(CommandStream::CoalesceContiguousBufferCopies(wrap_guard) == 2u,
-		        "overflowing offset+size does not wrap into a false merge");
+		Require(CommandStream::CoalesceContiguousBufferCopies(src_wrap_guard) == 2u,
+		        "overflowing srcOffset+size does not wrap into a false merge");
+	}
+	{
+		std::array<vk::BufferCopy, 2> size_wrap_guard {{
+		    {0u, 0u, UINT64_MAX - 16u},
+		    {UINT64_MAX - 16u, UINT64_MAX - 16u, 32u},
+		}};
+		Require(CommandStream::CoalesceContiguousBufferCopies(size_wrap_guard) == 2u,
+		        "overflowing merged size does not wrap into a false merge");
 	}
 	{
 		const vk::Buffer              buf_a {reinterpret_cast<VkBuffer>(uintptr_t {0x6001})};
