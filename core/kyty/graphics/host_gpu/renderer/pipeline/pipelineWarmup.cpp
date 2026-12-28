@@ -170,7 +170,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 			for (const auto* module: modules | std::views::values) {
 				if (module != nullptr && module->info.stage == ShaderType::Compute &&
 				    SampledDescriptorBudgetFits(std::span(&module, 1))) {
-					m_restore_jobs.push_back({.compute = true, .module = module});
+					m_restore_jobs.push_back({.compute = true, .module = module, .from_store = true});
 				}
 			}
 		}

@@ -826,7 +826,7 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 }
 
 bool PipelineLibraries::StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native,
-                                    uint64_t* binary_hash) {
+                                    uint64_t* binary_hash, bool record_stats) {
 	if (binary_hash != nullptr) *binary_hash = 0;
 	if (!StagePart(key, stages) || MeshLinkBlocked(stages) || !PipelineBinariesUsable(m_graphics)) {
 		return false;
@@ -837,8 +837,10 @@ bool PipelineLibraries::StageOnDisk(const GraphicsPipelineKey& key, const Stages
 	ClearLastPipelineBinaryHash();
 	if (layout == nullptr || !GraphicsPipelineLibraryOnDisk(m_graphics, layout, key, stages, part)) return false;
 	if (binary_hash != nullptr) *binary_hash = LastPipelineBinaryHash();
-	m_stage_requested[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
-	m_stage_on_disk[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+	if (record_stats) {
+		m_stage_requested[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+		m_stage_on_disk[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+	}
 	return true;
 }
 

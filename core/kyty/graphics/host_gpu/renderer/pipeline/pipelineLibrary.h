@@ -160,7 +160,7 @@ public:
 	                                uint64_t* binary_hash = nullptr, bool* built = nullptr);
 	[[nodiscard]] bool MeshLinkBlocked(const Stages& stages) const;
 	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native,
-	                               uint64_t* binary_hash = nullptr);
+	                               uint64_t* binary_hash = nullptr, bool record_stats = true);
 	void NoteStageOnDiskSkip(bool fragment);
 	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused, bool include_linked = false);
 	[[nodiscard]] uint64_t ReleasedCount() const {
@@ -181,6 +181,7 @@ public:
 	[[nodiscard]] bool     Active() const { return m_active.load(std::memory_order_relaxed); }
 
 private:
+	friend struct PipelineCacheTestAccess;
 	struct Library;
 	struct OptimizedJob {
 		GraphicsPipelineKey key {};
