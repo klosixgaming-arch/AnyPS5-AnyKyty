@@ -312,6 +312,8 @@ void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* target
 }
 
 bool ReapDeliveryDrain() {
+    bool delivered = false;
+    while (SleepEx(0, TRUE) == WAIT_IO_COMPLETION) delivered = true;
     std::vector<DeferredDrain> deferred;
     {
         const std::lock_guard lock(drainBoxesLock);
@@ -322,7 +324,6 @@ bool ReapDeliveryDrain() {
         }
         for (const auto& entry : deferred) entry.queued->fetch_sub(1, std::memory_order_relaxed);
     }
-    bool delivered = false;
     for (const auto& entry : deferred)
         if (entry.run(entry.argument)) delivered = true;
     return delivered;

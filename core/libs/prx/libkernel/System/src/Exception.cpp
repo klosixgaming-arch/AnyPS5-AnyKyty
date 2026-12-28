@@ -314,7 +314,7 @@ bool CodeReadable(DWORD64 low, DWORD64 high) {
 bool StackWritable(DWORD64 low, DWORD64 high) {
     for (DWORD64 address = low; address < high;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (!GuestArena::GuestPageTrackQuery_nid_no_patch(reinterpret_cast<void*>(address), &info)) return false;
+        if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != sizeof(info)) return false;
         if (info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0 || (info.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0) return false;
         address = reinterpret_cast<DWORD64>(info.BaseAddress) + info.RegionSize;
     }
@@ -851,6 +851,7 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
     const auto contextDeadline = std::chrono::steady_clock::now() + RetryLimit;
+    if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
     for (;;) {
         const LONG suspended = SuspendTarget(native);
         if (suspended == ThreadIsTerminating) return Attempt::Exited;
@@ -862,7 +863,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             ResumeThread(native);
             return Attempt::Exited;
         }
-        if (queued != nullptr && queued->taken.load(std::memory_order_acquire)) {
+        if (queued->taken.load(std::memory_order_acquire)) {
             ResumeThread(native);
             return Attempt::Delivered;
         }
@@ -874,7 +875,6 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             continue;
         }
         if (thread->waitCount.load(std::memory_order_seq_cst) > 0) {
-            if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
             const bool accepted = QueueWaitingDelivery(native, queued);
             ResumeThread(native);
             if (!accepted) throw std::runtime_error("sceKernelRaiseException: cannot queue delivery to the waiting thread");
@@ -888,7 +888,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             return Attempt::Host;
         }
         if (running == CodeKind::Guest) {
-            if (queued != nullptr && queued->taken.exchange(true, std::memory_order_acq_rel)) {
+            if (queued->taken.exchange(true, std::memory_order_acq_rel)) {
                 ResumeThread(native);
                 return Attempt::Delivered;
             }
@@ -897,7 +897,6 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         }
         bool postAfterResume = false;
         if (running == CodeKind::Host) {
-            if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
             postAfterResume = !queued->posted.exchange(true, std::memory_order_acq_rel);
             if (postAfterResume) queued->references.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -1008,7 +1007,15 @@ bool RaiseOn(Pthread thread, GuestExceptionHandler handler, int signum) {
     QueuedDelivery* queued = nullptr;
     ReturnArm arm;
     for (;;) {
-        const auto attempt = TryDeliver(thread, native, handler, signum, queued, &arm);
+        Attempt attempt;
+        try {
+            attempt = TryDeliver(thread, native, handler, signum, queued, &arm);
+        } catch (...) {
+            DisarmReturnBreak(native, arm);
+            SettleQueued(queued);
+            ReleaseQueued(queued);
+            throw;
+        }
         if (attempt == Attempt::Delivered || attempt == Attempt::Exited) {
             DisarmReturnBreak(native, arm);
             SettleQueued(queued);
@@ -1357,15 +1364,6 @@ struct ReturnFrame {
 };
 static_assert(sizeof(ReturnFrame) == 136 && offsetof(ReturnFrame, target) == 128, "Aps5ReturnDeliveryStub pushes the registers in this order below the return target");
 
-struct ArmSearch {
-    std::uintptr_t rip;
-    std::uintptr_t slot;
-    std::uintptr_t target;
-    int frames;
-    bool started;
-    bool armed;
-};
-
 bool SyscallAt(std::uintptr_t address) {
     const auto* code = reinterpret_cast<const volatile unsigned char*>(address);
     return code[0] == 0x0f && code[1] == 0x05;
@@ -1431,47 +1429,57 @@ bool QueueRetry() {
     return false;
 }
 
-_Unwind_Reason_Code ArmStep(_Unwind_Context* context, void* argument) {
-    auto& search = *static_cast<ArmSearch*>(argument);
-    if (++search.frames > MaxArmFrames) return _URC_END_OF_STACK;
-    int beforeInstruction = 0;
-    const auto ip = static_cast<std::uintptr_t>(_Unwind_GetIPInfo(context, &beforeInstruction));
-    if (!search.started) {
-        if (ip == search.rip && beforeInstruction != 0) search.started = true;
-        return _URC_NO_REASON;
-    }
-    if (ip == reinterpret_cast<std::uintptr_t>(&Aps5ReturnDeliveryStub)) {
-        search.armed = true;
-        return _URC_END_OF_STACK;
-    }
-    if (GuestCode(ip)) {
-        search.slot = static_cast<std::uintptr_t>(_Unwind_GetCFA(context)) - sizeof(std::uintptr_t);
-        search.target = ip;
-        return _URC_END_OF_STACK;
-    }
-    return _URC_NO_REASON;
+bool ThreadStackEnd(const PthreadPrivate* self, std::uintptr_t rsp, std::uintptr_t& high) {
+    if (self == nullptr) return false;
+    const auto check = [&](const void* basePointer, std::size_t bytes) {
+        if (basePointer == nullptr || bytes == 0) return false;
+        const auto low = reinterpret_cast<std::uintptr_t>(basePointer);
+        if (bytes > std::numeric_limits<std::uintptr_t>::max() - low) return false;
+        const auto end = low + bytes;
+        if (rsp < low || rsp >= end) return false;
+        high = end;
+        return true;
+    };
+    return check(self->guestStack, self->guestStackBytes) || check(self->stackAddress, self->stackSize);
 }
 
-bool ArmReturn(const mcontext_t& host) {
+bool ArmReturn(const mcontext_t& host, const PthreadPrivate* self) {
     if (returnArmed.load()) return true;
-    ArmSearch search{static_cast<std::uintptr_t>(host.gregs[REG_RIP]), 0, 0, 0, false, false};
-    _Unwind_Backtrace(&ArmStep, &search);
-    if (search.armed) {
-        returnArmed.store(true);
-        return true;
+    const auto rsp = static_cast<std::uintptr_t>(host.gregs[REG_RSP]);
+    std::uintptr_t stackHigh = 0;
+    if (!ThreadStackEnd(self, rsp, stackHigh)) return false;
+    std::uintptr_t slotAddress = 0;
+    std::uintptr_t target = 0;
+    auto fp = static_cast<std::uintptr_t>(host.gregs[REG_RBP]);
+    for (int frame = 0; frame < MaxArmFrames; ++frame) {
+        if ((fp & (sizeof(std::uintptr_t) - 1)) != 0 || fp < rsp || fp > stackHigh - 2 * sizeof(std::uintptr_t)) break;
+        const auto nextFp = *reinterpret_cast<const std::uintptr_t*>(fp);
+        const auto returnSlot = fp + sizeof(std::uintptr_t);
+        const auto returnIp = *reinterpret_cast<const std::uintptr_t*>(returnSlot);
+        if (returnIp == reinterpret_cast<std::uintptr_t>(&Aps5ReturnDeliveryStub)) {
+            returnArmed.store(true);
+            return true;
+        }
+        if (GuestCode(returnIp)) {
+            slotAddress = returnSlot;
+            target = returnIp;
+            break;
+        }
+        if (nextFp <= fp) break;
+        fp = nextFp;
     }
-    if (search.slot == 0 || search.slot < static_cast<std::uintptr_t>(host.gregs[REG_RSP])) return false;
-    auto* slot = reinterpret_cast<std::uintptr_t*>(search.slot);
-    if (*slot != search.target) return false;
+    if (slotAddress == 0 || slotAddress < rsp) return false;
+    auto* slot = reinterpret_cast<std::uintptr_t*>(slotAddress);
+    if (*slot != target) return false;
     for (auto& arm : returnArms) {
-        if (arm.slot.load(std::memory_order_acquire) != search.slot) continue;
+        if (arm.slot.load(std::memory_order_acquire) != slotAddress) continue;
         arm.original.store(0, std::memory_order_relaxed);
         arm.slot.store(0, std::memory_order_release);
     }
     for (auto& arm : returnArms) {
         std::uintptr_t empty = 0;
-        if (!arm.slot.compare_exchange_strong(empty, search.slot, std::memory_order_acq_rel)) continue;
-        arm.original.store(search.target, std::memory_order_release);
+        if (!arm.slot.compare_exchange_strong(empty, slotAddress, std::memory_order_acq_rel)) continue;
+        arm.original.store(target, std::memory_order_release);
         *slot = reinterpret_cast<std::uintptr_t>(&Aps5ReturnDeliveryStub);
         returnArmed.store(true);
         return true;
@@ -1500,11 +1508,11 @@ bool PendingExpired() {
     return now - since >= ForceAfterNanos;
 }
 
-bool DeferUntilSafe(const mcontext_t& host) {
+bool DeferUntilSafe(const mcontext_t& host, const PthreadPrivate* self) {
     const auto rip = static_cast<std::uintptr_t>(host.gregs[REG_RIP]);
     if (TimedWait::DeliveryAllowed() || GuestCode(rip) || InterruptedWait(host)) return false;
     if (PendingExpired()) return false;
-    ArmReturn(host);
+    ArmReturn(host, self);
     return QueueRetry();
 }
 
@@ -1576,7 +1584,7 @@ void Deliver(int signum, siginfo_t*, void* context) {
         QueueRetry();
         return;
     }
-    if (DeferUntilSafe(static_cast<ucontext_t*>(context)->uc_mcontext)) return;
+    if (DeferUntilSafe(static_cast<ucontext_t*>(context)->uc_mcontext, self)) return;
     TakeRaises(self);
 #else
     if (TimedWait::DeferDelivery(signum)) return;
