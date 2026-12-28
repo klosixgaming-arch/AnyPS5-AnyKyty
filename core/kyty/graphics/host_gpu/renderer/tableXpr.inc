@@ -2644,18 +2644,22 @@ static const Scout::Ticket* TableScoutTicket(const Pair& pair, std::array<std::s
 		if (write_back) LiveCounters::Add(LiveCounters::ScoutLostWriteBack);
 		return LiveCounters::Add(LiveCounters::ScoutLostWritten), nullptr;
 	}
-	const auto* pages    = Scout::Pages(*ticket);
-	const auto* granules = resources.ReadGranules();
-	uint64_t    clear    = UINT64_MAX;
+	const auto* pages           = Scout::Pages(*ticket);
+	const auto* granules        = resources.ReadGranules();
+	uint64_t    cached_word_idx = UINT64_MAX;
+	uint64_t    cached_word     = 0;
 	for (uint32_t i = 0; i < ticket->pages; ++i) {
-		if ((pages[2 * i + 1] & Scout::Ticket::PageBacking) != 0) continue;
-		const auto page    = Scout::PageAt(pages, i);
-		const auto granule = page >> (PageManager::READ_GRANULE_BITS - 12u);
-		if (granule == clear) continue;
-		if ((page << 12u) < TRACKER_ADDRESS_SIZE &&
-		    ((granules[granule / 64u].load(std::memory_order_acquire) >> (granule % 64u)) & 1u) == 0) {
-			clear = granule;
-			continue;
+		const uint32_t hi = pages[2 * i + 1];
+		if ((hi & Scout::Ticket::PageBacking) != 0) continue;
+		const uint64_t page = pages[2 * i] | (uint64_t {hi} << 32u);
+		if ((page << 12u) < TRACKER_ADDRESS_SIZE) {
+			const uint64_t granule  = page >> (PageManager::READ_GRANULE_BITS - 12u);
+			const uint64_t word_idx = granule >> 6u;
+			if (word_idx != cached_word_idx) {
+				cached_word_idx = word_idx;
+				cached_word     = granules[word_idx].load(std::memory_order_acquire);
+			}
+			if (((cached_word >> (granule & 63u)) & 1u) == 0u) continue;
 		}
 		if (resources.HasReadWatchers(page << 12u, 4096)) return LiveCounters::Add(LiveCounters::ScoutLostWatched), nullptr;
 	}
@@ -2713,24 +2717,31 @@ static void TableScoutApply(Table& table, const Pair& pair, const Scout::Ticket&
 		segments += ticket.segments[st];
 	}
 	in = segments;
-	table.words.assign(in, in + ticket.image_words);
+	table.words.resize(ticket.image_words);
+	if (ticket.image_words != 0) std::memcpy(table.words.data(), in, ticket.image_words * sizeof(uint32_t));
 	in += ticket.image_words;
-	table.lod_stats.assign(in, in + ticket.lod_stats);
+	table.lod_stats.resize(ticket.lod_stats);
+	if (ticket.lod_stats != 0) std::memcpy(table.lod_stats.data(), in, ticket.lod_stats * sizeof(uint32_t));
 	in += ticket.lod_stats;
+	auto* const resolved = table.resolved.get();
 	for (uint32_t st = 0; st < stages; ++st) {
-		auto& entries = table.entries[st];
-		entries.resize(ticket.buffers[st]);
-		for (auto& [words4, entry]: entries) {
-			std::copy_n(in, 4, words4.begin());
-			entry = &table.resolved[in[4]];
-			__builtin_prefetch(entry);
+		auto&          entries = table.entries[st];
+		const uint32_t count   = ticket.buffers[st];
+		entries.resize(count);
+		auto* dst = entries.data();
+		for (uint32_t i = 0; i < count; ++i) {
+			std::memcpy(dst[i].first.data(), in, 16);
+			dst[i].second = resolved + in[4];
+			__builtin_prefetch(dst[i].second);
 			in += 5;
 		}
 	}
 	for (uint32_t st = 0; st < stages; ++st) {
-		if (ticket.heap_words[st] != 0) {
-			table.heap_words[st].assign(in, in + ticket.heap_words[st]);
-			in += ticket.heap_words[st];
+		const uint32_t count = ticket.heap_words[st];
+		if (count != 0) {
+			table.heap_words[st].resize(count);
+			std::memcpy(table.heap_words[st].data(), in, count * sizeof(uint32_t));
+			in += count;
 		} else {
 			table.heap_words[st].clear();
 		}
