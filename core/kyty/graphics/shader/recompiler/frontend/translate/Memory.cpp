@@ -852,11 +852,9 @@ void Translator::DS_WRITE2(const Decoder::Instruction& inst) {
 	first.data_dwords     = width;
 	first.component_count = width;
 	WriteSharedU32(width, address, first_values, first, inst.pc);
-	if (memory.secondary_offset != memory.offset) {
-		auto second   = first;
-		second.offset = memory.secondary_offset;
-		WriteSharedU32(width, address, second_values, second, inst.pc);
-	}
+	auto second   = first;
+	second.offset = memory.secondary_offset;
+	WriteSharedU32(width, address, second_values, second, inst.pc);
 }
 
 void Translator::DS_APPEND_CONSUME(const Decoder::Instruction& inst, IR::ValueOpcode opcode) {

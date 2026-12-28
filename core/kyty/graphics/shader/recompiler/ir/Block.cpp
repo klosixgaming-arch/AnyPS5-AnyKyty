@@ -118,6 +118,7 @@ struct ThreadSlabCleanup {
 			return;
 		}
 		g_slab.alive = false;
+		g_slab.tid   = 0;
 		DetachList(g_slab.partial_head);
 		DetachList(g_slab.full_head);
 		while (auto* chunk = g_slab.empty_head) {
@@ -249,7 +250,7 @@ void* AllocateInstNode(size_t size, size_t align) {
 
 void DeallocateInstNode(void* ptr, size_t, size_t) noexcept {
 	auto* chunk = reinterpret_cast<InstSlabChunk**>(ptr)[-1];
-	if (g_slab.alive && chunk->owner_tid == g_slab.tid) [[likely]] {
+	if (const uint64_t tid = g_slab.tid; tid != 0 && chunk->owner_tid == tid) [[likely]] {
 		auto* node = static_cast<FreeNode*>(ptr);
 		node->next = chunk->local_free;
 		chunk->local_free = node;
