@@ -602,6 +602,23 @@ int main() {
 		Check(out.empty(), "HostOnly collect yields no candidates when host bitmap is zero");
 		Check(host_calls == 1u, "Collect skips host loads on empty bound words");
 		Check(device_calls == 0u, "HostOnly collect skips device loads when no host bits match");
+
+		used.Mark(192);
+		bound[3] = uint64_t {1} << 0u;
+		hst[1]   = uint64_t {1} << 1u;
+		bound[1] |= uint64_t {1} << 3u;
+		device_calls = 0;
+		host_calls   = 0;
+		MirrorEviction::Collect<MirrorEviction::CollectFilter::IdleLocalOnly>(
+		    bound.size(),
+		    [&](uint64_t w) { return bound[w]; },
+		    [&](uint64_t w) { ++device_calls; return dev[w]; },
+		    [&](uint64_t w) { ++host_calls; return hst[w]; },
+		    used, 100u, out);
+		Check(out.size() == 1u && out[0].block == 67u && !out[0].device && !out[0].host,
+		      "IdleLocalOnly collect keeps only non-host non-device idle local bits");
+		Check(host_calls == 1u && device_calls == 1u,
+		      "Collect skips host and device loads on empty and all-pending words");
 	}
 	std::printf("kyty_shim_mirror_eviction: ok (%u checks)\n", checks);
 	return 0;
