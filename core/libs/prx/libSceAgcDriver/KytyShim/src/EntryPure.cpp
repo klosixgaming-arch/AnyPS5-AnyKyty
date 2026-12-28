@@ -46,7 +46,40 @@ const std::uint32_t* IndirectTarget(std::uint32_t low, std::uint32_t high) {
     return reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(low & ~3u) | (static_cast<std::uintptr_t>(high & 0xffffu) << 32u));
 }
 
-std::optional<std::uint32_t> ScanIndirect(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending, std::size_t depth, std::size_t& budget) {
+bool ReadableMappedRange(const void* pointer, std::size_t bytes) {
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (address == 0 || (address & 3u) != 0) return false;
+#ifdef _WIN32
+    const std::uintptr_t page = 0x1000;
+#else
+    const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+#endif
+    if (page == 0 || address > std::numeric_limits<std::uintptr_t>::max() - page ||
+        bytes > std::numeric_limits<std::uintptr_t>::max() - address - page) {
+        return false;
+    }
+    if (bytes == 0) return true;
+    const auto begin = address & ~(page - 1u);
+    const auto end = (address + bytes + page - 1u) & ~(page - 1u);
+#ifdef _WIN32
+    constexpr DWORD readableMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    for (auto cursor = begin; cursor < end;) {
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) ||
+            memory.State != MEM_COMMIT || (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+            (memory.Protect & readableMask) == 0) {
+            return false;
+        }
+        cursor = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+    }
+    return true;
+#else
+    return msync(reinterpret_cast<void*>(begin), end - begin, MS_ASYNC) == 0;
+#endif
+}
+
+std::optional<std::uint32_t> ScanIndirect(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending, std::size_t depth, std::size_t& budget, ReadIndirectBuffer read) {
     for (std::size_t cursor = 0; cursor < commands.size();) {
         const auto header = commands[cursor];
         const auto words = PacketWords(header);
@@ -66,8 +99,17 @@ std::optional<std::uint32_t> ScanIndirect(std::span<const std::uint32_t> command
                 targetWords = packet[10] & 0xfffffu;
             }
             if (target != nullptr && targetWords != 0 && targetWords <= budget) {
-                budget -= targetWords;
-                if (const auto token = ScanIndirect(std::span(target, targetWords), pending, depth + 1, budget)) return token;
+                const auto bytes = targetWords * sizeof(std::uint32_t);
+                if (read != nullptr) {
+                    std::vector<std::uint32_t> copy(targetWords);
+                    if (read(target, copy.data(), bytes)) {
+                        budget -= targetWords;
+                        if (const auto token = ScanIndirect(copy, pending, depth + 1, budget, read)) return token;
+                    }
+                } else if (ReadableMappedRange(target, bytes)) {
+                    budget -= targetWords;
+                    if (const auto token = ScanIndirect(std::span(target, targetWords), pending, depth + 1, budget, read)) return token;
+                }
             }
         }
         cursor += words;
@@ -125,10 +167,10 @@ std::vector<EopFlipPoint> FindEopFlipPoints(std::span<const std::uint32_t> comma
     return points;
 }
 
-std::optional<std::uint32_t> FindIndirectEopToken(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending) {
+std::optional<std::uint32_t> FindIndirectEopToken(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending, ReadIndirectBuffer read) {
     if (pending.empty()) return std::nullopt;
     std::size_t budget = IndirectScanWords;
-    return ScanIndirect(commands, pending, 0, budget);
+    return ScanIndirect(commands, pending, 0, budget, read);
 }
 
 std::size_t DisplayBufferBytes(const AgcDriver::DisplayBuffer& buffer) {

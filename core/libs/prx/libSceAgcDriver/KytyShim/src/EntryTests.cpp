@@ -147,6 +147,11 @@ void EopInIndirectBuffer() {
     Expect(!KytyShim::Entry::FindIndirectEopToken(inner, pending).has_value(), "a top-level release is not reported as indirect");
     const std::array<std::uint32_t, 1> other{0x04000006u};
     Expect(!KytyShim::Entry::FindIndirectEopToken(outer, other).has_value(), "a release of another token is ignored");
+    const std::uintptr_t invalid = 0x00000000dead0000ull;
+    const std::vector<std::uint32_t> unmapped{0xc0023f00u, static_cast<std::uint32_t>(invalid), static_cast<std::uint32_t>(invalid >> 32u), 16u};
+    Expect(!KytyShim::Entry::FindIndirectEopToken(unmapped, pending).has_value(), "an unmapped indirect buffer is skipped safely");
+    const auto failRead = [](const void*, void*, std::size_t) -> bool { return false; };
+    Expect(!KytyShim::Entry::FindIndirectEopToken(outer, pending, failRead).has_value(), "a failed guarded read skips the indirect buffer safely");
 }
 
 void DisplayBuffers() {

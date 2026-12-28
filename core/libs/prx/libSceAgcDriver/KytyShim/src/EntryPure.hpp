@@ -34,7 +34,8 @@ bool HasFlipPacket(std::span<const std::uint32_t> commands);
 std::optional<RenderingWaitTarget> DecodeRenderingWaitPacket(std::span<const std::uint32_t> packet);
 std::optional<std::uint32_t> EopReleaseToken(std::span<const std::uint32_t> packet);
 std::vector<EopFlipPoint> FindEopFlipPoints(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending);
-std::optional<std::uint32_t> FindIndirectEopToken(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending);
+using ReadIndirectBuffer = bool (*)(const void* source, void* destination, std::size_t bytes);
+std::optional<std::uint32_t> FindIndirectEopToken(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending, ReadIndirectBuffer read = nullptr);
 std::size_t DisplayBufferBytes(const AgcDriver::DisplayBuffer& buffer);
 void CheckMappedRange(const void* pointer, std::size_t bytes, std::size_t alignment);
 
