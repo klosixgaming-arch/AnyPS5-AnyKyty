@@ -31,7 +31,6 @@
  */
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -642,7 +641,7 @@ int SemWait(UserSemaphore* semaphore, const void* sizeArgument, const void* time
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(semaphore))) {
         APS5_INVALID_ARG_EX;
     }
-    if (!TryLoadAddressValue(&semaphore->hasWaiters) || !TryLoadAddressValue(&semaphore->count)) {
+    if (!AddressWritable(&semaphore->hasWaiters) || !TryLoadAddressValue(&semaphore->count)) {
         return GUEST_EFAULT;
     }
     const bool woken = WaitOnKeyUntil(reinterpret_cast<std::uintptr_t>(semaphore), [&] {
@@ -660,7 +659,7 @@ int SemWake(UserSemaphore* semaphore) {
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(semaphore))) {
         APS5_INVALID_ARG_EX;
     }
-    if (!TryLoadAddressValue(&semaphore->hasWaiters)) {
+    if (!AddressWritable(&semaphore->hasWaiters)) {
         return GUEST_EFAULT;
     }
     const auto key = reinterpret_cast<std::uintptr_t>(semaphore);
@@ -679,6 +678,9 @@ int Sem2Wait(UserSemaphore2* semaphore, const void* sizeArgument, const void* ti
     }
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(semaphore))) {
         APS5_INVALID_ARG_EX;
+    }
+    if (!AddressWritable(&semaphore->count)) {
+        return GUEST_EFAULT;
     }
     bool faulted = false;
     const bool woken = WaitOnKeyUntil(reinterpret_cast<std::uintptr_t>(semaphore), [&] {
@@ -704,7 +706,7 @@ int Sem2Wake(UserSemaphore2* semaphore) {
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(semaphore))) {
         APS5_INVALID_ARG_EX;
     }
-    if (!TryLoadAddressValue(&semaphore->flags)) {
+    if (!TryLoadAddressValue(&semaphore->flags) || !AddressWritable(&semaphore->count)) {
         return GUEST_EFAULT;
     }
     const auto key = reinterpret_cast<std::uintptr_t>(semaphore);
@@ -1308,11 +1310,7 @@ std::optional<ShmIdentity> MappedIdentity(void* address) {
 }
 
 bool ShmKeyWritable(void* address) {
-    if (!TryLoadAddressValue(static_cast<std::uint8_t*>(address))) {
-        return false;
-    }
-    const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(address), false);
-    return range == nullptr || range->writable;
+    return AddressWritable(static_cast<std::uint8_t*>(address));
 }
 
 int CreateShmRegistration(ShmRegistration& created) {
