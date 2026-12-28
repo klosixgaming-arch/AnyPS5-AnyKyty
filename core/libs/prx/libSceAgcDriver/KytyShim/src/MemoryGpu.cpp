@@ -20,11 +20,16 @@
 
 namespace Libs::LibKernel::Memory {
 
-static Graphics::RenderContext* g_gpu_resources = nullptr;
+static std::atomic<Graphics::RenderContext*> g_gpu_resources {nullptr};
+
+static Graphics::RenderContext* LoadGpuResources() noexcept {
+	return g_gpu_resources.load(std::memory_order_acquire);
+}
 
 static Graphics::RenderContext& GetGpuResources() {
-	if (g_gpu_resources == nullptr) Shim::Fail("KytyShim memory: a GPU memory call came before InstallGpuResources\n");
-	return *g_gpu_resources;
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr) Shim::Fail("KytyShim memory: a GPU memory call came before InstallGpuResources\n");
+	return *resources;
 }
 
 static bool IsGpuAddressRange(uint64_t vaddr, uint64_t size) {
@@ -38,25 +43,31 @@ static bool AdmitGpuRange(uint64_t address, uint64_t size) {
 }
 
 static void CancelGpuAdmission(uint64_t address, uint64_t size) {
-	if (g_gpu_resources != nullptr && IsGpuAddressRange(address, size)) g_gpu_resources->CancelMemoryAdmission(address, size);
+	if (auto* resources = LoadGpuResources(); resources != nullptr && IsGpuAddressRange(address, size)) {
+		resources->CancelMemoryAdmission(address, size);
+	}
 }
 
 static void MapGpuRange(uint64_t vaddr, uint64_t size) {
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) return;
-	g_gpu_resources->MapMemory(vaddr, size);
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr || !IsGpuAddressRange(vaddr, size)) return;
+	resources->MapMemory(vaddr, size);
 }
 
 static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
-	if (g_gpu_resources == nullptr) return;
-	Graphics::ForEachGpuUnmap(vaddr, size, [](uint64_t start, uint64_t bytes) { g_gpu_resources->UnmapMemory(start, bytes); });
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr) return;
+	Graphics::ForEachGpuUnmap(vaddr, size, [resources](uint64_t start, uint64_t bytes) { resources->UnmapMemory(start, bytes); });
 }
 
 bool TryPrepareHostWrite(uint64_t vaddr, uint64_t size) {
-	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) && g_gpu_resources->InvalidateMemory(vaddr, size);
+	auto* resources = LoadGpuResources();
+	return resources != nullptr && IsGpuAddressRange(vaddr, size) && resources->InvalidateMemory(vaddr, size);
 }
 
 bool TryPrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
-	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) && g_gpu_resources->InvalidateMemoryForWrite(vaddr, size);
+	auto* resources = LoadGpuResources();
+	return resources != nullptr && IsGpuAddressRange(vaddr, size) && resources->InvalidateMemoryForWrite(vaddr, size);
 }
 
 bool TryPrepareHostImageWrite(uint64_t vaddr, uint64_t size) {
@@ -66,18 +77,19 @@ bool TryPrepareHostImageWrite(uint64_t vaddr, uint64_t size) {
 void NoteGameFree(uint64_t vaddr, uint64_t size) {
 	uint64_t first = 0;
 	uint64_t end = 0;
-	if (g_gpu_resources != nullptr && size != 0 && IsGpuAddressRange(vaddr, size) && g_gpu_resources->WatchedSpan(vaddr, size, &first, &end)) {
-		g_gpu_resources->FreedByGame(vaddr, size);
+	if (auto* resources = LoadGpuResources();
+	    resources != nullptr && size != 0 && IsGpuAddressRange(vaddr, size) && resources->WatchedSpan(vaddr, size, &first, &end)) {
+		resources->FreedByGame(vaddr, size);
 	}
 }
 
 void DropHotReadsBacking(uint64_t, uint64_t) {}
 
 void NoteEmulatorWrite(uint64_t vaddr, uint64_t size) {
-	if (g_gpu_resources != nullptr) {
-		g_gpu_resources->GetBufferCache().NoteHostWrite(vaddr, size);
-		g_gpu_resources->GetTextureCache().NoteMetadataWrite(vaddr, size);
-		g_gpu_resources->GetStrictWatch().InvalidateMemory(vaddr, size);
+	if (auto* resources = LoadGpuResources(); resources != nullptr) {
+		resources->GetBufferCache().NoteHostWrite(vaddr, size);
+		resources->GetTextureCache().NoteMetadataWrite(vaddr, size);
+		resources->GetStrictWatch().InvalidateMemory(vaddr, size);
 	}
 	Graphics::Scout::NoteHostWriteIfOn(vaddr, size);
 }
@@ -95,10 +107,10 @@ bool TryWriteBackingQwords(uint64_t vaddr, const uint64_t* values, uint32_t coun
 }
 
 static bool IsGpuCleanBacking(uint64_t vaddr, uint64_t size) {
-	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
-		auto& buffers = GetGpuResources().GetBufferCache();
+	if (auto* resources = LoadGpuResources(); resources != nullptr && IsGpuAddressRange(vaddr, size)) {
+		auto& buffers = resources->GetBufferCache();
 		if (!Graphics::GuestGpu::IsGpuThread() || (buffers.MayBeGpuModified(vaddr, size) && buffers.HasGpuDirtyBytes(vaddr, size)) ||
-		    GetGpuResources().GetTextureCache().IsRegionGpuModified(vaddr, size)) {
+		    resources->GetTextureCache().IsRegionGpuModified(vaddr, size)) {
 			return false;
 		}
 	}
@@ -127,21 +139,23 @@ bool GpuCleanBackingEquals(uint64_t vaddr, const void* expected, uint64_t size, 
 }
 
 uint64_t WatchStrictRead(uint64_t vaddr, uint64_t size) {
-	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) ? GetGpuResources().GetStrictWatch().Watch(vaddr, size) : 0;
+	auto* resources = LoadGpuResources();
+	return resources != nullptr && IsGpuAddressRange(vaddr, size) ? resources->GetStrictWatch().Watch(vaddr, size) : 0;
 }
 
 bool GpuCleanBackingEqualsSince(uint64_t vaddr, const void* expected, uint64_t size, uint64_t version, bool (*equal)(const void*, const void*, uint64_t)) {
-	if (version != 0 && g_gpu_resources != nullptr) {
+	auto* resources = LoadGpuResources();
+	if (version != 0 && resources != nullptr) {
 		if (!IsGpuCleanBacking(vaddr, size)) return false;
-		if (g_gpu_resources->GetStrictWatch().UnchangedSince(version)) {
+		if (resources->GetStrictWatch().UnchangedSince(version)) {
 			return true;
 		}
 	}
 	const auto* backing = static_cast<const uint8_t*>(FindBackingPointer(vaddr, size));
-	if (version == 0 || backing == nullptr || g_gpu_resources == nullptr) return GpuCleanBackingEquals(vaddr, expected, size, equal);
+	if (version == 0 || backing == nullptr || resources == nullptr) return GpuCleanBackingEquals(vaddr, expected, size, equal);
 	if (!IsGpuCleanBacking(vaddr, size)) return false;
 	thread_local std::vector<std::pair<uint64_t, uint64_t>> runs;
-	GetGpuResources().GetStrictWatch().Changed(vaddr, size, version, runs);
+	resources->GetStrictWatch().Changed(vaddr, size, version, runs);
 	const auto* recorded = static_cast<const uint8_t*>(expected);
 	for (const auto& [offset, bytes] : runs) {
 		if (equal != nullptr ? !equal(backing + offset, recorded + offset, bytes) : std::memcmp(backing + offset, recorded + offset, bytes) != 0) {
@@ -152,9 +166,9 @@ bool GpuCleanBackingEqualsSince(uint64_t vaddr, const void* expected, uint64_t s
 }
 
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
-	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
+	if (auto* resources = LoadGpuResources(); resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) return false;
-		auto& buffers = GetGpuResources().GetBufferCache();
+		auto& buffers = resources->GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
 			if (buffers.TryReadMirroredGpuWrites(vaddr, data, size)) return true;
 			buffers.ReadMemory(vaddr, size);
@@ -166,44 +180,51 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 bool GuestRangeWatched(uint64_t vaddr, uint64_t size) {
 	uint64_t first = 0;
 	uint64_t end = 0;
-	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) && g_gpu_resources->WatchedSpan(vaddr, size, &first, &end);
+	auto*    resources = LoadGpuResources();
+	return resources != nullptr && IsGpuAddressRange(vaddr, size) && resources->WatchedSpan(vaddr, size, &first, &end);
 }
 
 bool MayBeGpuWritten(uint64_t vaddr, uint64_t size) {
-	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) && GetGpuResources().GetBufferCache().MayBeGpuModified(vaddr, size);
+	auto* resources = LoadGpuResources();
+	return resources != nullptr && IsGpuAddressRange(vaddr, size) && resources->GetBufferCache().MayBeGpuModified(vaddr, size);
 }
 
 bool HasGpuWrittenBytes(uint64_t vaddr, uint64_t size) {
-	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) && Graphics::GuestGpu::IsGpuThread() &&
-	       GetGpuResources().GetBufferCache().MayBeGpuModified(vaddr, size) && GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size);
+	auto* resources = LoadGpuResources();
+	return resources != nullptr && IsGpuAddressRange(vaddr, size) && Graphics::GuestGpu::IsGpuThread() &&
+	       resources->GetBufferCache().MayBeGpuModified(vaddr, size) && resources->GetBufferCache().HasGpuDirtyBytes(vaddr, size);
 }
 
 bool MayFaultOnGpuRead(uint64_t vaddr, uint64_t size) {
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) return false;
-	auto& buffers = GetGpuResources().GetBufferCache();
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr || !IsGpuAddressRange(vaddr, size)) return false;
+	auto& buffers = resources->GetBufferCache();
 	return buffers.MayBeGpuModified(vaddr, size) && buffers.IsRegionGpuModified(vaddr, size);
 }
 
 bool MayHaveGpuBytesAhead(uint64_t vaddr, uint64_t size) {
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) return false;
-	auto& buffers = GetGpuResources().GetBufferCache();
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr || !IsGpuAddressRange(vaddr, size)) return false;
+	auto& buffers = resources->GetBufferCache();
 	if (!buffers.MayBeGpuModified(vaddr, size) || !buffers.IsRegionGpuModified(vaddr, size)) {
 		return false;
 	}
 	return !buffers.NoGpuBytesNow(vaddr, size) ||
-	       GetGpuResources().GetTextureCache().MayHoldGpuModifiedImages(vaddr, size);
+	       resources->GetTextureCache().MayHoldGpuModifiedImages(vaddr, size);
 }
 
 bool ReplayableGpuRead(uint64_t vaddr, uint64_t size) {
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) return false;
-	auto& buffers = GetGpuResources().GetBufferCache();
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr || !IsGpuAddressRange(vaddr, size)) return false;
+	auto& buffers = resources->GetBufferCache();
 	return buffers.MayBeGpuModified(vaddr, size) && buffers.IsRegionGpuModified(vaddr, size) && buffers.NoGpuBytesNow(vaddr, size) &&
-	       !GetGpuResources().GetTextureCache().IsRegionGpuModified(vaddr, size);
+	       !resources->GetTextureCache().IsRegionGpuModified(vaddr, size);
 }
 
 bool CanRetireReplayedGpuRead(uint64_t vaddr) {
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, 1)) return true;
-	return GetGpuResources().GetBufferCache().CanRetireReplayPage(vaddr);
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr || !IsGpuAddressRange(vaddr, 1)) return true;
+	return resources->GetBufferCache().CanRetireReplayPage(vaddr);
 }
 
 void NoteReplayedGpuRead() {
@@ -211,15 +232,17 @@ void NoteReplayedGpuRead() {
 }
 
 bool ReplayableGpuWrite(uint64_t vaddr, uint64_t size) {
-	return g_gpu_resources != nullptr && size != 0 && IsGpuAddressRange(vaddr, size) && g_gpu_resources->PrepareReplayedWrite(vaddr, size);
+	auto* resources = LoadGpuResources();
+	return resources != nullptr && size != 0 && IsGpuAddressRange(vaddr, size) && resources->PrepareReplayedWrite(vaddr, size);
 }
 
 void PublishReplayedGpuWrite(uint64_t vaddr, uint64_t size) {
-	if (g_gpu_resources != nullptr) g_gpu_resources->PublishReplayedWrite(vaddr, size);
+	if (auto* resources = LoadGpuResources(); resources != nullptr) resources->PublishReplayedWrite(vaddr, size);
 }
 
 bool TextureGpuModified(uint64_t vaddr, uint64_t size) {
-	return g_gpu_resources != nullptr && g_gpu_resources->GetTextureCache().IsRegionGpuModified(vaddr, size);
+	auto* resources = LoadGpuResources();
+	return resources != nullptr && resources->GetTextureCache().IsRegionGpuModified(vaddr, size);
 }
 
 void AllowReplayAfterReadback(uint8_t load_size) {
@@ -232,15 +255,16 @@ bool TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** cop
 
 void FinishReplayAfterReadback(bool replayed) {
 	Graphics::BufferCache::NoteReplayAfterReadback(replayed);
-	if (!replayed && g_gpu_resources != nullptr) {
-		g_gpu_resources->GetBufferCache().WaitReadbackRelease();
+	if (auto* resources = LoadGpuResources(); !replayed && resources != nullptr) {
+		resources->GetBufferCache().WaitReadbackRelease();
 	}
 }
 
 bool TryReadAroundGpuWrites(uint64_t vaddr, void* data, uint64_t size) {
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) || !Graphics::GuestGpu::IsGpuThread()) return false;
-	auto& buffers = GetGpuResources().GetBufferCache();
-	if (!buffers.MayBeGpuModified(vaddr, size) || !buffers.IsRegionGpuModified(vaddr, size) || GetGpuResources().GetTextureCache().IsRegionGpuModified(vaddr, size)) {
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr || !IsGpuAddressRange(vaddr, size) || !Graphics::GuestGpu::IsGpuThread()) return false;
+	auto& buffers = resources->GetBufferCache();
+	if (!buffers.MayBeGpuModified(vaddr, size) || !buffers.IsRegionGpuModified(vaddr, size) || resources->GetTextureCache().IsRegionGpuModified(vaddr, size)) {
 		return false;
 	}
 	if (buffers.HasGpuDirtyBytes(vaddr, size)) return buffers.TryReadMirroredGpuWrites(vaddr, data, size);
@@ -262,15 +286,16 @@ AheadAroundCounters g_ahead_around;
 const uint8_t* FindAheadAroundBackingPage(uint64_t vaddr) {
 	constexpr uint64_t PageSize = 4096;
 	const auto         page     = vaddr & ~(PageSize - 1);
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(page, PageSize)) return nullptr;
+	if (LoadGpuResources() == nullptr || !IsGpuAddressRange(page, PageSize)) return nullptr;
 	return static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
 }
 
 bool TryReadAroundGpuWritesAhead(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing) {
-	if (page_backing == nullptr || g_gpu_resources == nullptr || ((vaddr ^ (vaddr + size - 1)) & ~uint64_t {0xfff}) != 0) {
+	auto* resources = LoadGpuResources();
+	if (page_backing == nullptr || resources == nullptr || ((vaddr ^ (vaddr + size - 1)) & ~uint64_t {0xfff}) != 0) {
 		return false;
 	}
-	auto& textures = GetGpuResources().GetTextureCache();
+	auto& textures = resources->GetTextureCache();
 	if (textures.MayHoldGpuModifiedImages(vaddr, size)) {
 		const auto modified = textures.TryIsRegionGpuModified(vaddr, size);
 		if (!modified.has_value() || *modified) {
@@ -278,7 +303,7 @@ bool TryReadAroundGpuWritesAhead(uint64_t vaddr, void* data, uint64_t size, cons
 			return false;
 		}
 	}
-	auto& buffers = GetGpuResources().GetBufferCache();
+	auto& buffers = resources->GetBufferCache();
 	if (!buffers.NoGpuBytesNow(vaddr, size)) {
 		if (buffers.TryReadAheadMirrored(vaddr, data, size)) {
 			g_ahead_around.read.fetch_add(1, std::memory_order_relaxed);
@@ -301,9 +326,10 @@ AheadAroundReads TakeAheadAroundReads() {
 const uint8_t* FindAroundBackingPage(uint64_t vaddr) {
 	constexpr uint64_t PageSize = 4096;
 	const auto page = vaddr & ~(PageSize - 1);
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(page, PageSize) || !Graphics::GuestGpu::IsGpuThread()) return nullptr;
-	auto& buffers = GetGpuResources().GetBufferCache();
-	if (!buffers.MayBeGpuModified(page, PageSize) || !buffers.IsRegionGpuModified(page, PageSize) || GetGpuResources().GetTextureCache().IsRegionGpuModified(page, PageSize)) {
+	auto*      resources = LoadGpuResources();
+	if (resources == nullptr || !IsGpuAddressRange(page, PageSize) || !Graphics::GuestGpu::IsGpuThread()) return nullptr;
+	auto& buffers = resources->GetBufferCache();
+	if (!buffers.MayBeGpuModified(page, PageSize) || !buffers.IsRegionGpuModified(page, PageSize) || resources->GetTextureCache().IsRegionGpuModified(page, PageSize)) {
 		return nullptr;
 	}
 	return static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
@@ -312,12 +338,13 @@ const uint8_t* FindAroundBackingPage(uint64_t vaddr) {
 AroundBackingPage QueryAroundBackingPage(uint64_t vaddr) {
 	constexpr uint64_t PageSize = 4096;
 	const auto page = vaddr & ~(PageSize - 1);
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(page, PageSize)) return {};
-	auto& buffers = GetGpuResources().GetBufferCache();
+	auto*      resources = LoadGpuResources();
+	if (resources == nullptr || !IsGpuAddressRange(page, PageSize)) return {};
+	auto& buffers = resources->GetBufferCache();
 	if (!buffers.MayBeGpuModified(page, PageSize) || !buffers.IsRegionGpuModified(page, PageSize)) {
 		return {};
 	}
-	if (!Graphics::GuestGpu::IsGpuThread() || GetGpuResources().GetTextureCache().IsRegionGpuModified(page, PageSize)) {
+	if (!Graphics::GuestGpu::IsGpuThread() || resources->GetTextureCache().IsRegionGpuModified(page, PageSize)) {
 		return {.gpu_owned = true, .gpu_clean = false, .backing = nullptr};
 	}
 	const auto* backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
@@ -326,26 +353,28 @@ AroundBackingPage QueryAroundBackingPage(uint64_t vaddr) {
 }
 
 AroundBackingEpoch CurrentAroundBackingEpoch() noexcept {
-	if (g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread()) {
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr || !Graphics::GuestGpu::IsGpuThread()) {
 		return {};
 	}
 	return {.backing         = BackingEpoch(),
-	        .gpu_write       = g_gpu_resources->GetBufferCache().GpuWriteGeneration(),
+	        .gpu_write       = resources->GetBufferCache().GpuWriteGeneration(),
 	        .gpu_clean       = Graphics::RegionManager::GpuCleanEpoch(),
-	        .texture_gpu_mod = g_gpu_resources->GetTextureCache().GpuModifiedEpoch(),
+	        .texture_gpu_mod = resources->GetTextureCache().GpuModifiedEpoch(),
 	        .valid           = true};
 }
 
 bool TryReadAroundGpuWritesAheadLine(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing,
                                      bool& line_clean) {
 	line_clean = false;
-	if (page_backing == nullptr || g_gpu_resources == nullptr || ((vaddr ^ (vaddr + size - 1)) & ~uint64_t {0xfff}) != 0) {
+	auto* resources = LoadGpuResources();
+	if (page_backing == nullptr || resources == nullptr || ((vaddr ^ (vaddr + size - 1)) & ~uint64_t {0xfff}) != 0) {
 		return false;
 	}
 	const uint64_t line_base = vaddr & ~uint64_t {63u};
 	const bool     same_line = ((vaddr ^ (vaddr + size - 1)) >> 6u) == 0;
-	auto&          textures  = GetGpuResources().GetTextureCache();
-	auto&          buffers   = GetGpuResources().GetBufferCache();
+	auto&          textures  = resources->GetTextureCache();
+	auto&          buffers   = resources->GetBufferCache();
 	if (same_line && !textures.MayHoldGpuModifiedImages(line_base, 64u)) {
 		if (buffers.NoGpuBytesNow(line_base, 64u)) {
 			line_clean = true;
@@ -421,10 +450,11 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 		backing = FindAroundBackingPage(address);
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 	}
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(page, PageSize)) {
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr || !IsGpuAddressRange(page, PageSize)) {
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
 	}
-	auto& buffers = GetGpuResources().GetBufferCache();
+	auto& buffers = resources->GetBufferCache();
 	if (!buffers.MayBeGpuModified(page, PageSize) || !buffers.IsRegionGpuModified(page, PageSize)) {
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
 	}
@@ -432,7 +462,7 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 		if (!ahead) return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
 		backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
 		if (backing != nullptr &&
-		    !GetGpuResources().GetTextureCache().MayHoldGpuModifiedImages(page, PageSize) &&
+		    !resources->GetTextureCache().MayHoldGpuModifiedImages(page, PageSize) &&
 		    buffers.NoGpuBytesNow(page, PageSize)) {
 			g_ahead_around.read.fetch_add(1, std::memory_order_relaxed);
 			return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Backing;
@@ -442,7 +472,7 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 	if (ahead) {
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
 	}
-	if (GetGpuResources().GetTextureCache().IsRegionGpuModified(page, PageSize)) {
+	if (resources->GetTextureCache().IsRegionGpuModified(page, PageSize)) {
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 	}
 	backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
@@ -475,13 +505,14 @@ bool WalkerGuestReadLine(uint64_t address, uint32_t& value, bool ahead, const ui
 bool WalkerGuestReadLineNonBlocking(uint64_t address, uint32_t& value, const uint8_t* backing, bool& line_clean) {
 	line_clean = false;
 	if (Graphics::PipelineCache::ReadExecuteGuestWord(address, value)) return true;
-	if (backing == nullptr || g_gpu_resources == nullptr) return false;
-	if (GetGpuResources().GetTextureCache().IsRegionGpuModified(address, sizeof(value))) return false;
-	auto&          buffers   = GetGpuResources().GetBufferCache();
+	auto* resources = LoadGpuResources();
+	if (backing == nullptr || resources == nullptr) return false;
+	if (resources->GetTextureCache().IsRegionGpuModified(address, sizeof(value))) return false;
+	auto&          buffers   = resources->GetBufferCache();
 	const uint64_t line_base = address & ~uint64_t {63u};
 	if (!Graphics::PipelineCache::HasExecuteGuestWrite(line_base, 64u) &&
 	    !buffers.HasGpuDirtyBytes(line_base, 64u) &&
-	    !GetGpuResources().GetTextureCache().IsRegionGpuModified(line_base, 64u)) {
+	    !resources->GetTextureCache().IsRegionGpuModified(line_base, 64u)) {
 		line_clean = true;
 		std::memcpy(&value, backing + (address & 0xfffu), sizeof(value));
 		return true;
@@ -495,23 +526,26 @@ bool WalkerGuestReadLineNonBlocking(uint64_t address, uint32_t& value, const uin
 #endif
 
 void InstallGpuResources(Graphics::RenderContext* resources) {
-	if (resources != nullptr && g_gpu_resources != nullptr) Shim::Fail("KytyShim memory: InstallGpuResources called twice\n");
+	if (resources != nullptr && LoadGpuResources() != nullptr) Shim::Fail("KytyShim memory: InstallGpuResources called twice\n");
 	if (resources == nullptr) Shim::SetGpuRangeHooks(nullptr, nullptr);
-	g_gpu_resources = resources;
+	g_gpu_resources.store(resources, std::memory_order_release);
 	if (resources != nullptr && !Shim::SetGpuRangeHooks(&MapGpuRange, &UnmapGpuRange, &AdmitGpuRange, &CancelGpuAdmission)) {
-		g_gpu_resources = nullptr;
+		g_gpu_resources.store(nullptr, std::memory_order_release);
 		Shim::RefuseGpuMappings();
 	}
 #if defined(ANYPS5_KYTY)
 	if (resources != nullptr) {
 		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory(
 		    {&WalkerGuestPage, &WalkerGuestRead, &WalkerGuestReadLine, &WalkerGuestReadLineNonBlocking});
+	} else {
+		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory({});
 	}
 #endif
 }
 
 bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept {
-	return g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr);
+	auto* resources = LoadGpuResources();
+	return resources != nullptr && resources->HandleFault(access, fault_vaddr);
 }
 
 }

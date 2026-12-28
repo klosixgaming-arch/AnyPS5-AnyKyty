@@ -298,6 +298,8 @@ bool HandleHostFault(void* exceptionPointers) {
 
 void InstallFaultChain() {
     TraceBulkStores();
+    (void)ReplayEnabled();
+    (void)ReplayAfterReadbackEnabled();
     GuestArena::GuestArenaSetHostWriteHold_nid_no_patch(&Libs::LibKernel::Memory::Shim::HoldHostWrite, &Libs::LibKernel::Memory::Shim::ReleaseHostWrite);
     GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(&PrepareHostWrite);
     GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(&HandleHostFault);
@@ -319,6 +321,8 @@ bool HandleHostFault(int signal, siginfo_t* info, void* native) {
 
 void InstallFaultChain() {
     TraceBulkStores();
+    (void)ReplayEnabled();
+    (void)ReplayAfterReadbackEnabled();
     if (!g_trap_installed) {
         struct sigaction action {};
         action.sa_sigaction = &OnTrap;

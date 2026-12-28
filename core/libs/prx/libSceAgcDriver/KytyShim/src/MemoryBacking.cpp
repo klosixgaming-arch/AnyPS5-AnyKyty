@@ -185,7 +185,9 @@ public:
 		const auto end = (vaddr + size) >> PageBits;
 		auto entry = first;
 		for (auto page = vaddr >> PageBits; page < end;) {
-			auto& slot = m_buckets[page / BucketPages];
+			const auto bucket_index = page / BucketPages;
+			if (bucket_index >= BucketCount) break;
+			auto& slot = m_buckets[bucket_index];
 			auto* bucket = slot.load(std::memory_order_acquire);
 			if (bucket == nullptr) {
 				if (first == 0) {
@@ -1383,6 +1385,7 @@ bool TryWriteBackedRuns(uint64_t vaddr, const void* data, uint64_t size) {
 
 bool TryWriteBackedQwords(uint64_t vaddr, const uint64_t* values, uint32_t count, uint64_t stride) {
 	if (count == 0 || values == nullptr) return false;
+	if (count > 1u && stride > (UINT64_MAX - sizeof(uint64_t)) / uint64_t {count - 1u}) return false;
 	const auto size = uint64_t {count - 1u} * stride + sizeof(uint64_t);
 	if (!InGuestSpace(vaddr, size) || OverlapsPrivate(vaddr, size)) return false;
 	if (const auto* backing = static_cast<const uint8_t*>(FindBackingPointer(vaddr, size)); backing != nullptr) {

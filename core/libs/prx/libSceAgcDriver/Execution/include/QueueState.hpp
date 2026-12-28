@@ -318,6 +318,9 @@ struct QueueState {
     }
 
     void PopContext() {
+        if (!savedContext.has_value()) {
+            throw std::runtime_error("QueueState::PopContext without saved context");
+        }
         std::swap(context, *savedContext);
         spareContext.registers = std::move(*savedContext);
         savedContext.reset();
