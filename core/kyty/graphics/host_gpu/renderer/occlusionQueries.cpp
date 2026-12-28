@@ -276,18 +276,19 @@ void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
 		EndQuery(recorder);
 	}
 	const auto tick           = scheduler.CurrentTick();
-	const auto seq            = ++m_dump_seq;
+	uint64_t   seq            = 0;
 	bool       high_watermark = false;
 	{
 		std::lock_guard lock(m_mutex);
+		seq = ++m_dump_seq;
 		m_pending.push_back({.dump         = m_segments.OnDump(address),
 		                     .tick         = tick,
 		                     .frame        = m_frame,
 		                     .seq          = seq,
 		                     .priority_seq = 0});
+		NotePendingPages(address, seq);
 		high_watermark = m_segments.UsedSlots() >= PoolCapacity / 2u;
 	}
-	NotePendingPages(address, seq);
 	const auto pseq = scheduler.DeferPriorityOperation([this, seq] { PublishUpTo(seq); }, address,
 	                                                   OcclusionCounters::DumpSize);
 	if (pseq != 0) {
@@ -435,16 +436,19 @@ void OcclusionQueries::NotePendingPages(uint64_t address, uint64_t seq) {
 }
 
 bool OcclusionQueries::MayReadPendingDump(uint64_t address, uint64_t size) const {
-	const auto published = m_published_seq.load(std::memory_order_acquire);
-	if (m_dump_seq <= published || size == 0 || address >= m_pending_high ||
-	    address + size <= m_pending_low) {
+	if (size == 0) {
+		return false;
+	}
+	std::lock_guard lock(m_mutex);
+	const auto      published = m_published_seq.load(std::memory_order_acquire);
+	const auto      end       = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	if (m_dump_seq <= published || address >= m_pending_high || end <= m_pending_low) {
 		return false;
 	}
 	if (m_evicted_seq > published) {
 		return true;
 	}
 	const auto first = address >> PageBits;
-	const auto end   = address + size;
 	const auto last  = (end - 1u) >> PageBits;
 	if (last - first >= PendingPageCount) {
 		return true;
