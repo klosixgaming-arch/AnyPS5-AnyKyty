@@ -802,6 +802,10 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_filtered_manifest_restore PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_ASYNC_PIPELINES=1;KYTY_STARTUP_WAIT_SECONDS=0;KYTY_PIPELINE_MANIFEST=1"
             PASS_REGULAR_EXPRESSION "kyty_shim_filtered_manifest_restore: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_mirrored_compute_manifest COMMAND kyty_shim_async_pipeline_waits_tests mirrored-compute-manifest)
+    set_tests_properties(kyty_shim_mirrored_compute_manifest PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_ASYNC_PIPELINES=1;KYTY_STARTUP_WAIT_SECONDS=0;KYTY_PIPELINE_MANIFEST=1"
+            PASS_REGULAR_EXPRESSION "kyty_shim_mirrored_compute_manifest: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFile.cpp)
     add_test_executable(kyty_shim_driver_cache_file_tests ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFileMain.cpp)
     configure_host_test_executable(kyty_shim_driver_cache_file_tests)

@@ -56,6 +56,7 @@ struct ManifestModule {
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
 	std::vector<uint32_t> function_code;
 	bool from_assets = false;
+	bool from_compute_manifest = false;
 
 	[[nodiscard]] uint64_t ProgramHash() const;
 };

@@ -2086,9 +2086,14 @@ void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uin
 			generic_indices[i] = found->second;
 		}
 		const bool generic           = module.generic_graphics;
+		const bool from_compute      = module.from_compute_manifest;
 		const auto [found, inserted] = module_index.try_emplace(
 		    ManifestModuleIdentity(module, sk), static_cast<uint32_t>(all.modules.size()));
-		if (inserted) all.modules.push_back(std::move(module));
+		if (inserted) {
+			all.modules.push_back(std::move(module));
+		} else if (!from_compute) {
+			all.modules[found->second].from_compute_manifest = false;
+		}
 		indices[i] = found->second;
 		if (generic) generic_indices[i] = indices[i];
 	}

@@ -6240,6 +6240,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 					m_released_compute_modules[job.module->id] = job.module;
 					m_claimed_compute.erase(job.module->id);
 					m_async_pending_compute.erase(job.module->id);
+					m_compute_non_store_demand.erase(job.module->id);
 				} else {
 					m_async_released_graphics.erase(job.key);
 					m_released_graphics.insert(job.key);
@@ -6274,6 +6275,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 					m_claimed_compute.erase(job.module->id);
 				}
 				m_async_pending_compute.erase(job.module->id);
+				m_compute_non_store_demand.erase(job.module->id);
 			}
 			if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
 			    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
@@ -6437,6 +6439,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 					}
 				}
 				m_async_pending_compute.erase(job.module->id);
+				m_compute_non_store_demand.erase(job.module->id);
 			} else {
 				if (created) {
 					if (m_async_ready.try_emplace(job.key, pipeline).second) {
@@ -6528,9 +6531,15 @@ void PipelineCache::CreateComputePipelineAhead(const ShaderModule& module) {
 			return;
 		}
 		if (m_async_ready_compute.contains(module.id) ||
-		    m_installed_compute_ready.contains(module.id) ||
-		    (!released && m_manifest_warm && m_claimed_compute.contains(module.id)) ||
+		    m_installed_compute_ready.contains(module.id)) {
+			return;
+		}
+		if ((!released && m_manifest_warm && m_claimed_compute.contains(module.id)) ||
 		    !m_async_pending_compute.insert(module.id).second) {
+			if (!released && m_claimed_compute.contains(module.id) &&
+			    m_async_pending_compute.contains(module.id)) {
+				m_compute_non_store_demand.insert(module.id);
+			}
 			return;
 		}
 		if (released) {
@@ -8429,6 +8438,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			        },
 			        &stolen)) {
 				m_async_pending_compute.erase(module.id);
+				m_compute_non_store_demand.erase(module.id);
 #if defined(ANYPS5_KYTY)
 				if (stolen.released) {
 					m_rehydrating_compute.erase(module.id);
@@ -8441,6 +8451,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			}
 			if (m_manifest_warm && (stolen_manifest_compile = TakeQueuedManifestCompute(module.id))) {
 				m_async_pending_compute.erase(module.id);
+				m_compute_non_store_demand.erase(module.id);
 				ClaimComputePipeline(module.id);
 				m_async_finished.notify_all();
 				break;

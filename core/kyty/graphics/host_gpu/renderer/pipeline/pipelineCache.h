@@ -1300,15 +1300,16 @@ private:
 		GraphicsPipelineKey                key {};
 		std::array<const ShaderModule*, 4> stages {};
 		const ShaderModule*                module  = nullptr;
-		bool                               awaited = false;
-		bool                               library = false;
+		bool                               awaited    = false;
+		bool                               library    = false;
+		bool                               from_store = false;
 	};
 	std::deque<AsyncPipelineJob> m_restore_jobs;
 	std::vector<GraphicsPipelineKey> m_stage_raster_keys;
 	std::vector<GraphicsPipelineKey> m_stage_fragment_keys;
 	std::unordered_set<uint64_t>     m_stage_library_queued;
 	void                             ChooseStageLibraryKeys();
-	void                             QueueStageLibrary(const ShaderModule& module, bool native);
+	void                             QueueStageLibrary(const ShaderModule& module, bool native, bool from_store = false);
 	void                             QueueGenericSamplerForm(const ManifestModule& form, std::span<const uint32_t> words);
 	void                             AddGenericSamplerForm(ManifestModule sister, std::span<const uint32_t> words);
 	void                             AddDeferredSamplerForms();
@@ -1374,6 +1375,7 @@ private:
 	bool                                                             m_async_handoff = false;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_claimed_graphics;
 	std::unordered_set<uint64_t>                                     m_claimed_compute;
+	std::unordered_set<uint64_t>                                     m_compute_non_store_demand;
 
 	std::mutex              m_precompile_mutex;
 	std::condition_variable m_precompile_done;
@@ -1665,7 +1667,8 @@ private:
 	                                    bool from_assets, bool stored, const std::stop_token& stop, bool resumed = false,
 	                                    uint32_t manifest_index = UINT32_MAX);
 	void CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop,
-	                                   bool resumed = false, bool registration = false);
+	                                   bool resumed = false, bool registration = false, bool from_store = false);
+	[[nodiscard]] bool ShouldDeferUnbinariedStoreRestore(uint64_t program_hash, bool compute = true) const;
 	static ProgramKey ManifestProgramKey(const ManifestModule& record, bool guest_traversal,
 	                                    const ShaderComputeInputInfo* compute_input = nullptr);
 	void SetComputeLdsStorage(ShaderComputeInputInfo& input) const;
@@ -1678,6 +1681,9 @@ private:
 	void RequestManifestSave(bool urgent);
 	void SaveManifestRecording();
 	void RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module);
+	void SaveManifestForTest();
+	[[nodiscard]] std::filesystem::path ManifestRecordPathForTest() const;
+	[[nodiscard]] bool IsExactComputeHashForTest(uint64_t hash) const;
 	void SeedRegistrationQueueForTest(uint32_t compiled_count, bool hold_startup);
 	void ResetStageLibraryQueueForTest(bool clear_fragment_keys);
 	[[nodiscard]] size_t PendingRestoreLibraryCountForTest() const;
