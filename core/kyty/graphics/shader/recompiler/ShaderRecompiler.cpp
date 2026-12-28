@@ -633,11 +633,29 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 				                  (!ir.generic_graphics || ir.info.images[resource].indirect_search_iterations != 0u ||
 				                   ir.info.images[resource].heap)) ||
 				                 ir.info.images[resource].table_capacity != 0u) ? 1u : 0u;
+				if (first == 1u) {
+					const auto source = ir.info.images[resource].source;
+					if (source < ir.descriptor_sources.size() &&
+					    ir.descriptor_sources[source].indirect_descriptor &&
+					    ir.descriptor_sources[source].indirect_descriptor->pointer_table &&
+					    ir.descriptor_sources[source].indirect_descriptor->pointer_table->buffer) {
+						first = 2u;
+					}
+				}
 			} else if (op == IR::ValueOpcode::GetSamplerResource) {
 				const auto resource = inst.Flags<uint32_t>();
 				if (resource < ir.info.samplers.size() && ir.info.samplers[resource].runtime_descriptor) continue;
 				first = resource < ir.info.samplers.size() &&
 				                !ir.info.samplers[resource].indirect_resources.empty() ? 1u : 0u;
+				if (first == 1u) {
+					const auto source = ir.info.samplers[resource].source;
+					if (source < ir.descriptor_sources.size() &&
+					    ir.descriptor_sources[source].indirect_descriptor &&
+					    ir.descriptor_sources[source].indirect_descriptor->pointer_table &&
+					    ir.descriptor_sources[source].indirect_descriptor->pointer_table->buffer) {
+						first = 2u;
+					}
+				}
 			} else {
 				continue;
 			}

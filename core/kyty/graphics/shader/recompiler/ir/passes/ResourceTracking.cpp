@@ -761,17 +761,99 @@ public:
 				}
 			}
 		}
+		std::unordered_map<const Inst*, Value> read_keys;
+		std::unordered_set<const Inst*>        planned_image_handles;
 		for (const auto& plan: m_indirect_descriptors) {
-			if (plan.handle->GetOpcode() != ValueOpcode::GetImageResource || plan.reads[0] == nullptr)
+			if (plan.handle->GetOpcode() != ValueOpcode::GetImageResource || plan.reads[0] == nullptr ||
+			    plan.table_read != nullptr)
 				continue;
-			for (const auto* read: std::span(plan.reads).first(plan.read_dwords)) {
-				const auto first = std::ranges::find_if(m_indirect_descriptors, [&](const auto& candidate) {
-					return candidate.reads[0] == read;
-				});
-				const auto key = first != m_indirect_descriptors.end() ? first->key : Value(0u);
+			read_keys.try_emplace(plan.reads[0], plan.key);
+			planned_image_handles.insert(plan.handle);
+		}
+		for (const auto& plan: m_indirect_descriptors) {
+			if (plan.handle->GetOpcode() != ValueOpcode::GetImageResource || plan.reads[0] == nullptr ||
+			    plan.table_read != nullptr)
+				continue;
+			for (uint32_t word = 0; word < plan.read_dwords; ++word) {
+				const auto* read = plan.reads[word];
+				if (read == nullptr) continue;
+				const auto found = read_keys.find(read);
+				const auto key   = found != read_keys.end() ? found->second : Value(0u);
+				if (word == 0u && plan.handle->Arg(0).Resolve().TryInstruction() == read) {
+					plan.handle->SetArg(0, key);
+				}
 				const auto uses = read->Uses();
-				for (const auto& use: uses) use.user->SetArg(use.operand, key);
+				for (const auto& use: uses) {
+					if (planned_image_handles.contains(use.user) ||
+					    (use.user->GetOpcode() == ValueOpcode::Phi &&
+					     UsesOnlyImageDescriptors(*use.user, &planned_image_handles))) {
+						use.user->SetArg(use.operand, key);
+					}
+				}
 			}
+		}
+		std::unordered_map<const Inst*, Value> projected;
+		for (const auto& plan: m_indirect_descriptors) {
+			if (plan.handle->GetOpcode() != ValueOpcode::GetImageResource || plan.reads[0] == nullptr ||
+			    plan.table_read != nullptr)
+				continue;
+			const auto* top = plan.handle->Arg(0).Resolve().TryInstruction();
+			if (top == nullptr || top->GetOpcode() != ValueOpcode::Phi)
+				continue;
+			if (const auto found = projected.find(top); found != projected.end()) {
+				plan.handle->SetArg(0, found->second);
+				continue;
+			}
+			std::vector<const Inst*>                             web {top};
+			std::unordered_map<const Inst*, std::vector<const Inst*>> users {{top, {}}};
+			std::vector<const Inst*>                             reaching;
+			for (size_t next = 0; next < web.size(); ++next) {
+				const auto* phi    = web[next];
+				bool        direct = false;
+				for (uint32_t arm = 0; arm < phi->NumArgs(); ++arm) {
+					const auto* arg = phi->Arg(arm).Resolve().TryInstruction();
+					if (arg == nullptr) continue;
+					if (projected.contains(arg) || read_keys.contains(arg)) {
+						direct = true;
+					} else if (arg->GetOpcode() == ValueOpcode::Phi) {
+						const auto [found, inserted] = users.try_emplace(arg);
+						found->second.push_back(phi);
+						if (inserted) web.push_back(arg);
+					}
+				}
+				if (direct) reaching.push_back(phi);
+			}
+			std::unordered_set<const Inst*> relevant(reaching.begin(), reaching.end());
+			for (size_t next = 0; next < reaching.size(); ++next) {
+				for (const auto* user: users[reaching[next]]) {
+					if (relevant.insert(user).second) reaching.push_back(user);
+				}
+			}
+			if (!relevant.contains(top)) continue;
+			std::vector<std::pair<const Inst*, Inst*>> created;
+			created.reserve(reaching.size());
+			for (const auto* phi: reaching) {
+				auto*      parent   = phi->Parent();
+				const auto position = std::ranges::find_if(parent->Instructions(),
+				    [&](const Inst& item) { return &item == phi; });
+				auto& selected = *parent->PrependNewInst(position, ValueOpcode::Phi);
+				selected.SetFlags(Type::U32);
+				projected.emplace(phi, Value(&selected));
+				created.emplace_back(phi, &selected);
+			}
+			for (const auto& [phi, selected]: created) {
+				for (uint32_t arm = 0; arm < phi->NumArgs(); ++arm) {
+					const auto* arg = phi->Arg(arm).Resolve().TryInstruction();
+					Value       operand(UINT32_MAX);
+					if (const auto found = projected.find(arg); found != projected.end()) {
+						operand = found->second;
+					} else if (const auto found = read_keys.find(arg); found != read_keys.end()) {
+						operand = found->second;
+					}
+					selected->AddPhiOperand(phi->PhiBlock(arm), operand);
+				}
+			}
+			plan.handle->SetArg(0, projected.at(top));
 		}
 		for (const auto& [use, resource]: m_view_uses) {
 			const auto* handle = use->Arg(0).ResolveInstruction();
@@ -1554,17 +1636,23 @@ private:
 		return image;
 	}
 
-	static bool UsesOnlyImageDescriptors(const Inst& value) {
+	static bool UsesOnlyImageDescriptors(const Inst& value,
+	                                     const std::unordered_set<const Inst*>* allowed = nullptr) {
 		if (value.Uses().empty()) return false;
 		std::vector<const Inst*> values {&value};
+		bool                     saw_image = false;
 		for (size_t index = 0; index < values.size(); ++index) {
 			for (const auto& use: values[index]->Uses()) {
-				if (use.user->GetOpcode() == ValueOpcode::GetImageResource) continue;
+				if (use.user->GetOpcode() == ValueOpcode::GetImageResource) {
+					if (allowed != nullptr && !allowed->contains(use.user)) return false;
+					saw_image = true;
+					continue;
+				}
 				if (use.user->GetOpcode() != ValueOpcode::Phi) return false;
 				if (std::ranges::find(values, use.user) == values.end()) values.push_back(use.user);
 			}
 		}
-		return true;
+		return saw_image;
 	}
 
 	const MemoryInfo* ScalarReadMemory(const Inst& read, uint32_t& index) const {
@@ -3482,7 +3570,9 @@ private:
 			    handle.GetOpcode() != ValueOpcode::GetImageResource || UsesOnlyImageDescriptors(*read);
 			if (handle.GetOpcode() != ValueOpcode::GetBufferResource) {
 				plan.retain_reads |= handle.GetOpcode() == ValueOpcode::GetSamplerResource ||
-				    (memory->kind == ResourceKind::ScalarAddress && !images_only);
+				    ((memory->kind == ResourceKind::ScalarAddress ||
+				      memory->kind == ResourceKind::ScalarBuffer) &&
+				     !images_only);
 			} else if (std::ranges::any_of(read->Uses(), [&](const Use& use) {
 				return use.user->GetOpcode() != ValueOpcode::GetBufferResource ||
 				       std::ranges::any_of(use.user->Uses(), [&](const Use& consumer) {
