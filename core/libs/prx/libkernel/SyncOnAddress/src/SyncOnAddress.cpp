@@ -31,6 +31,7 @@
  */
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -397,13 +398,16 @@ bool AddressWritable(TValue* address) {
     if (guestAddress > std::numeric_limits<std::uintptr_t>::max() - sizeof(TValue)) {
         return false;
     }
+    bool hasUnregistered = false;
     const auto end = guestAddress + sizeof(TValue);
     for (auto cursor = guestAddress; cursor < end;) {
-        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(cursor, false);
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(cursor, true);
         if (range == nullptr || range->address >= end) {
+            hasUnregistered = true;
             break;
         }
         if (range->address > cursor) {
+            hasUnregistered = true;
             cursor = range->address;
         }
         if (!range->writable || range->address > std::numeric_limits<std::uintptr_t>::max() - range->bytes) {
@@ -415,7 +419,7 @@ bool AddressWritable(TValue* address) {
         }
         cursor = std::min<std::uintptr_t>(end, rangeEnd);
     }
-    return true;
+    return hasUnregistered ? GuestWritable_nid_no_patch(address, sizeof(TValue)) : true;
 }
 
 template <class TValue>
