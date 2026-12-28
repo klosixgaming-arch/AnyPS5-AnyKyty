@@ -944,9 +944,22 @@ private:
 				results = {probe.opened, probe.gpu, probe.tracked, probe.done};
 				break;
 			}
+			case Op::FaultWriteSpan: {
+				const auto probe =
+				    m_tracker->FaultWriteSpan(v.Arg(0), v.Arg(1), v.Arg(2), v.Arg(3), v.Arg(4) != 0, v.Arg(5));
+				results = {probe.opened, probe.gpu, probe.tracked, probe.done};
+				break;
+			}
 			case Op::WriteFaultFindsOpen: {
 				bool gpu = false;
 				const bool found = m_tracker->WriteFaultFindsOpen(v.Arg(0), v.Arg(1), v.Arg(2) != 0, v.Arg(3), &gpu);
+				results = {found, gpu};
+				break;
+			}
+			case Op::WriteFaultFindsOpenSpan: {
+				bool gpu = false;
+				const bool found = m_tracker->WriteFaultFindsOpenSpan(v.Arg(0), v.Arg(1), v.Arg(2), v.Arg(3),
+				                                                      v.Arg(4) != 0, v.Arg(5), &gpu);
 				results = {found, gpu};
 				break;
 			}
@@ -1392,6 +1405,29 @@ void CaptureInterleavedWindowFixture() {
 	Require(!pages.IsWatched(FixtureAddress), "interleaved fixture left a watched page");
 }
 
+void CaptureSpanFaultFixture() {
+	PageManager    pages;
+	MemoryTracker  tracker(pages);
+	const uint64_t block      = FixtureAddress;
+	const uint64_t block_size = 16 * TRACKER_PAGE_SIZE;
+	const uint64_t span_vaddr = block + 2 * TRACKER_PAGE_SIZE;
+	const uint64_t span_size  = 4 * TRACKER_PAGE_SIZE;
+	tracker.ForEachUploadRange(block, block_size, false, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+	const auto probe = tracker.FaultWriteSpan(block + 3 * TRACKER_PAGE_SIZE, block_size, span_vaddr, span_size, true,
+	                                          TRACKER_PAGE_SIZE);
+	Require(probe.done && probe.tracked && probe.opened == 4, "span fault fixture did not open subspan");
+	bool gpu = true;
+	Require(tracker.WriteFaultFindsOpenSpan(block + 4 * TRACKER_PAGE_SIZE, block_size, span_vaddr, span_size, true,
+	                                        TRACKER_PAGE_SIZE, &gpu) &&
+	            !gpu,
+	        "span fault fixture did not find open subspan");
+	Require(tracker.IsRegionCpuModified(span_vaddr, span_size) &&
+	            !tracker.IsRegionCpuModified(block, 2 * TRACKER_PAGE_SIZE) &&
+	            !tracker.IsRegionCpuModified(block + 6 * TRACKER_PAGE_SIZE, 10 * TRACKER_PAGE_SIZE),
+	        "span fault fixture modified outside subspan");
+	tracker.MarkRegionAsCpuModified(block, block_size);
+}
+
 void CaptureLiveFixture() {
 	auto pages = std::make_unique<PageManager>();
 	auto tracker = std::make_unique<MemoryTracker>(*pages);
@@ -1400,6 +1436,23 @@ void CaptureLiveFixture() {
 	TT::Finalize();
 	(void)tracker.release();
 	(void)pages.release();
+}
+
+void CheckSpanFaultFixture(const Trace& trace, const Index& index) {
+	uint64_t span_faults = 0;
+	uint64_t span_finds  = 0;
+	for (const auto& [seq, offset]: index.top) {
+		const auto view = Decode(trace.words + offset);
+		if (view.op == static_cast<uint8_t>(TT::Op::FaultWriteSpan) && view.args == 6 && view.results == 4) {
+			if (view.Results()[0] == 4 && view.Results()[3] == 1) span_faults++;
+		}
+		if (view.op == static_cast<uint8_t>(TT::Op::WriteFaultFindsOpenSpan) && view.args == 6 && view.results == 2) {
+			if (view.Results()[0] == 1 && view.Results()[1] == 0) span_finds++;
+		}
+	}
+	Require(index.skipped == 0 && index.overflows == 0 && index.stop == UINT64_MAX,
+	        "span fault fixture trace has gaps, unreadable records or dropped events");
+	Require(span_faults == 1 && span_finds == 1, "span fault operations were not recorded with span args");
 }
 
 void CheckFixture(const Trace& trace, const Index& index) {
@@ -1777,7 +1830,7 @@ int SelfTest(const char* executable) {
 	const auto root = std::filesystem::temp_directory_path() / ("kyty-tracker-replay-" + std::to_string(id));
 	Require(std::filesystem::create_directory(root), "cannot make tracker replay test directory");
 	const auto tool = '"' + std::filesystem::absolute(executable).string() + '"';
-	for (const int fixture: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+	for (const int fixture: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}) {
 #if defined(_WIN32)
 		const auto path = root / (fixture == 1 ? L"hot-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 2 ? L"deferred-\u8ffd\u8de1-\u03a9.bin" :
@@ -1787,13 +1840,15 @@ int SelfTest(const char* executable) {
 		                          fixture == 6 ? L"interleaved-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 7 ? L"live-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 8 ? L"partial-deferred-\u8ffd\u8de1-\u03a9.bin" :
-		                          fixture == 9 ? L"partial-queued-\u8ffd\u8de1-\u03a9.bin" : L"cold-\u8ffd\u8de1-\u03a9.bin");
+		                          fixture == 9 ? L"partial-queued-\u8ffd\u8de1-\u03a9.bin" :
+		                          fixture == 10 ? L"span-fault-\u8ffd\u8de1-\u03a9.bin" : L"cold-\u8ffd\u8de1-\u03a9.bin");
 #else
 		const auto path = root / (fixture == 1 ? "hot.bin" : fixture == 2 ? "deferred.bin" :
 		                          fixture == 3 ? "threads.bin" : fixture == 4 ? "queued.bin" :
 		                          fixture == 5 ? "dropped.bin" : fixture == 6 ? "interleaved.bin" :
 		                          fixture == 7 ? "live.bin" : fixture == 8 ? "partial-deferred.bin" :
-		                          fixture == 9 ? "partial-queued.bin" : "cold.bin");
+		                          fixture == 9 ? "partial-queued.bin" :
+		                          fixture == 10 ? "span-fault.bin" : "cold.bin");
 #endif
 		SetTracePath(path);
 		const auto capture = tool + (fixture == 1 ? " --capture-hot" : fixture == 2 ? " --capture-deferred" :
@@ -1803,7 +1858,8 @@ int SelfTest(const char* executable) {
 		                             fixture == 6 ? " --capture-interleaved-window" :
 		                             fixture == 7 ? " --capture-live" :
 		                             fixture == 8 ? " --capture-partial-deferred" :
-		                             fixture == 9 ? " --capture-partial-queued" : " --capture");
+		                             fixture == 9 ? " --capture-partial-queued" :
+		                             fixture == 10 ? " --capture-span-fault" : " --capture");
 		const auto result = std::system(capture.c_str());
 		SetTracePath({});
 		Require(result == 0, "enabled tracker recorder fixture failed");
@@ -1818,6 +1874,7 @@ int SelfTest(const char* executable) {
 			else if (fixture == 6) CheckInterleavedWindowFixture(trace, index);
 			else if (fixture == 7) CheckLiveFixture(trace, index);
 			else if (fixture == 8 || fixture == 9) CheckPartialDeferredFixture(trace, index, fixture == 9);
+			else if (fixture == 10) CheckSpanFaultFixture(trace, index);
 			else CheckFixture(trace, index);
 			{
 				Driver driver(trace, index, nullptr, false, UINT64_MAX, true);
@@ -1912,6 +1969,11 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--capture-live") {
 			SetHotMode(false);
 			CaptureLiveFixture();
+			return 0;
+		}
+		if (argc == 2 && std::string_view(argv[1]) == "--capture-span-fault") {
+			SetHotMode(false);
+			CaptureSpanFaultFixture();
 			return 0;
 		}
 		if (argc == 2 && std::string_view(argv[1]) == "--self-test") return SelfTest(argv[0]);

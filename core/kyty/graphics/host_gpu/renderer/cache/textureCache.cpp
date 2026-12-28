@@ -892,11 +892,39 @@ bool TextureCache::AtomicPageCounts::Any(uint64_t first,
 	return false;
 }
 
+uint16_t TextureCache::AtomicPageCounts::BlockMask16(uint64_t block_address) const noexcept {
+	static_assert(kLeafSize >= 64 && (kLeafSize % 64) == 0);
+	uint64_t first          = 0;
+	uint64_t last_exclusive = 0;
+	if ((block_address & ((uint64_t {16} << kPageBits) - 1u)) != 0 ||
+	    !TryGetPageRange(block_address, uint64_t {16} << kPageBits, first, last_exclusive) || (first & 15u) != 0) {
+		return 0xFFFFu;
+	}
+	const size_t root_index = static_cast<size_t>(first >> (kMidBits + kLeafBits));
+	const auto*  mid        = m_root[root_index].load(std::memory_order_acquire);
+	if (mid == nullptr) {
+		return 0u;
+	}
+	const size_t mid_index = static_cast<size_t>((first >> kLeafBits) & (kMidSize - 1));
+	const auto*  leaf      = (*mid)[mid_index].load(std::memory_order_acquire);
+	if (leaf == nullptr || leaf->active.load(std::memory_order_acquire) == 0) {
+		return 0u;
+	}
+	const size_t leaf_start = static_cast<size_t>(first & (kLeafSize - 1));
+	const size_t word_index = leaf_start >> 6u;
+	const size_t shift      = leaf_start & 63u;
+	return static_cast<uint16_t>((leaf->occupied[word_index].load(std::memory_order_acquire) >> shift) & 0xFFFFu);
+}
+
 bool TextureCache::MayHoldRegisteredPages(uint64_t address, uint64_t size) const noexcept {
 	uint64_t first          = 0;
 	uint64_t last_exclusive = 0;
 	return !AtomicPageCounts::TryGetPageRange(address, size, first, last_exclusive) ||
 	       m_registered_4k_pages.Any(first, last_exclusive);
+}
+
+uint16_t TextureCache::RegisteredBlockPageMask(uint64_t block_address) const noexcept {
+	return m_registered_4k_pages.BlockMask16(block_address);
 }
 
 bool TextureCache::MayHoldGpuModifiedImages(uint64_t address, uint64_t size) const noexcept {

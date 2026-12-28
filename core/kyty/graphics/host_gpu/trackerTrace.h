@@ -65,6 +65,8 @@ enum class Op : uint8_t {
 	IsSegmentBlock                       = 70,
 	MarkRegionAsCpuModifiedUnlessGpuDirty = 71,
 	TakeWrittenUploadStats               = 72,
+	FaultWriteSpan                       = 73,
+	WriteFaultFindsOpenSpan              = 74,
 	Thread                               = 250,
 };
 

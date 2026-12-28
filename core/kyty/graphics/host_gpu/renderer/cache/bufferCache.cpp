@@ -839,13 +839,47 @@ void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size,
 	}
 }
 
+namespace {
+
+struct NonImageBlockSpan {
+	uint64_t begin      = 0;
+	uint64_t end        = 0;
+	bool     full_block = false;
+	bool     image_page = false;
+};
+
+[[nodiscard]] NonImageBlockSpan FindNonImageBlockSpan(const TextureCache& textures, uint64_t block,
+                                                      uint64_t page) noexcept {
+	static_assert(CommandBlocks::BlockSize == 16 * TRACKER_PAGE_SIZE);
+	constexpr uint32_t BlockPages = static_cast<uint32_t>(CommandBlocks::BlockSize / TRACKER_PAGE_SIZE);
+	const uint16_t     mask       = textures.RegisteredBlockPageMask(block);
+	if (mask == 0u) {
+		return {block, block + CommandBlocks::BlockSize, true, false};
+	}
+	const uint32_t page_index = static_cast<uint32_t>((page - block) / TRACKER_PAGE_SIZE);
+	if ((mask & (uint16_t {1} << page_index)) != 0u) {
+		return {page, page + TRACKER_PAGE_SIZE, false, true};
+	}
+	const uint32_t lo    = static_cast<uint32_t>(mask & ((1u << page_index) - 1u));
+	const uint32_t first = lo == 0u ? 0u : static_cast<uint32_t>(32 - std::countl_zero(lo));
+	const uint32_t hi    = static_cast<uint32_t>(mask) >> (page_index + 1u);
+	const uint32_t last  = hi == 0u ? BlockPages : page_index + 1u + static_cast<uint32_t>(std::countr_zero(hi));
+	return {block + uint64_t {first} * TRACKER_PAGE_SIZE, block + uint64_t {last} * TRACKER_PAGE_SIZE, false, false};
+}
+
+}
+
 BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vaddr) {
 	static constexpr uint64_t FaultBlockSize = CommandBlocks::BlockSize;
-	const auto page       = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-	const auto block      = Common::AlignDown(page, FaultBlockSize);
-	const bool command    = m_memory_tracker.IsCommandBlock(page);
-	const bool segment    = !command && m_memory_tracker.IsSegmentBlock(page);
-	const bool open_block = command || segment;
+	const auto        page       = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const auto        block      = Common::AlignDown(page, FaultBlockSize);
+	const bool        command    = m_memory_tracker.IsCommandBlock(page);
+	const bool        segment    = !command && m_memory_tracker.IsSegmentBlock(page);
+	NonImageBlockSpan span {block, block + FaultBlockSize, true, false};
+	if (command || segment) {
+		span = FindNonImageBlockSpan(m_texture_cache, block, page);
+	}
+	const bool open_block = (command || segment) && !span.image_page && (span.end - span.begin > TRACKER_PAGE_SIZE);
 	const auto owner_of   = [&](bool gpu, bool tracked) {
 		return command   ? WriteFaultOwner::CommandBuffer
 		       : segment ? WriteFaultOwner::CommandSegment
@@ -855,7 +889,7 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vad
 	};
 	const auto end  = block + FaultBlockSize;
 	uint64_t   mark = TRACKER_PAGE_SIZE;
-	if (!open_block && page >= TRACKER_PAGE_SIZE && GuestRange {page - TRACKER_PAGE_SIZE, end - page}.Valid() &&
+	if (!command && !segment && page >= TRACKER_PAGE_SIZE && GuestRange {page - TRACKER_PAGE_SIZE, end - page}.Valid() &&
 	    m_memory_tracker.IsRegionCpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) && MayMarkAhead()) {
 		const auto clean = m_memory_tracker.CleanGpuPrefix(page, end - page);
 		if (clean > TRACKER_PAGE_SIZE) {
@@ -863,13 +897,21 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vad
 		}
 	}
 	m_texture_cache.NoteMetadataWrite(page, mark);
-	auto& stats   = g_write_block_stats;
-	bool  gpu_any = false;
-	if (m_memory_tracker.WriteFaultFindsOpen(page, FaultBlockSize, open_block, mark, &gpu_any)) {
+	auto&      stats   = g_write_block_stats;
+	bool       gpu_any = false;
+	const bool already_open =
+	    open_block && !span.full_block
+	        ? m_memory_tracker.WriteFaultFindsOpenSpan(page, FaultBlockSize, span.begin, span.end - span.begin, true,
+	                                                   mark, &gpu_any)
+	        : m_memory_tracker.WriteFaultFindsOpen(page, FaultBlockSize, open_block, mark, &gpu_any);
+	if (already_open) {
 		stats.already_open.fetch_add(1, std::memory_order_relaxed);
 		return owner_of(gpu_any, false);
 	}
-	const auto probe = m_memory_tracker.FaultWrite(page, FaultBlockSize, open_block, mark);
+	const auto probe = open_block && !span.full_block
+	                       ? m_memory_tracker.FaultWriteSpan(page, FaultBlockSize, span.begin, span.end - span.begin,
+	                                                         true, mark)
+	                       : m_memory_tracker.FaultWrite(page, FaultBlockSize, open_block, mark);
 	const auto owner = owner_of(probe.gpu, probe.tracked);
 	if (probe.opened != 0) {
 		stats.blocks.fetch_add(1, std::memory_order_relaxed);

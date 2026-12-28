@@ -438,11 +438,76 @@ public:
 		const auto page  = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
 		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
 		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
-		WriteFaultProbe probe {.gpu = m_gpu_written.Any(first, last), .tracked = !m_cpu_dirty.Get(page)};
+		return FaultWritePages(offset, page, first, last, first, last, open_block, mark_size, deferred);
+	}
+
+	[[nodiscard]] WriteFaultProbe FaultWriteSpan(uint64_t offset, uint64_t block_size, uint64_t span_offset,
+	                                             uint64_t span_size, bool open_block, uint64_t mark_size,
+	                                             DeferredRanges* deferred = nullptr) KYTY_REQUIRES(lock) {
+		const auto page                   = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto first                  = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last                   = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		const auto [span_first, span_last] = ClampSpanPages(page, first, last, span_offset, span_size);
+		return FaultWritePages(offset, page, first, last, span_first, span_last, open_block, mark_size, deferred);
+	}
+
+	[[nodiscard]] bool WriteFaultFindsOpen(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size,
+	                                       bool* gpu) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto page  = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		return WriteFaultFindsOpenPages(offset, page, first, last, first, last, open_block, mark_size, gpu);
+	}
+
+	[[nodiscard]] bool WriteFaultFindsOpenSpan(uint64_t offset, uint64_t block_size, uint64_t span_offset,
+	                                           uint64_t span_size, bool open_block, uint64_t mark_size,
+	                                           bool* gpu) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto page                   = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto first                  = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last                   = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		const auto [span_first, span_last] = ClampSpanPages(page, first, last, span_offset, span_size);
+		return WriteFaultFindsOpenPages(offset, page, first, last, span_first, span_last, open_block, mark_size, gpu);
+	}
+
+	void NoteCpuWriteOnOpenPage(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size) noexcept
+	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		NoteCpuWriteOnOpenPagePages(offset, first, last, open_block, mark_size);
+	}
+
+	void NoteCpuWriteOnOpenPageSpan(uint64_t offset, uint64_t block_size, uint64_t span_offset, uint64_t span_size,
+	                                bool open_block, uint64_t mark_size) noexcept KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto page                   = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto first                  = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last                   = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		const auto [span_first, span_last] = ClampSpanPages(page, first, last, span_offset, span_size);
+		NoteCpuWriteOnOpenPagePages(offset, span_first, span_last, open_block, mark_size);
+	}
+
+private:
+	[[nodiscard]] static std::pair<size_t, size_t> ClampSpanPages(size_t page, size_t first, size_t last,
+	                                                              uint64_t span_offset, uint64_t span_size) noexcept {
+		if (span_offset >= TRACKER_REGION_SIZE || span_size == 0) {
+			return {page, page + 1};
+		}
+		const uint64_t clamped_end =
+		    span_size > TRACKER_REGION_SIZE - span_offset ? TRACKER_REGION_SIZE : span_offset + span_size;
+		const auto raw_first = std::max(first, static_cast<size_t>(span_offset / TRACKER_PAGE_SIZE));
+		const auto raw_last  = std::min(last, static_cast<size_t>(clamped_end / TRACKER_PAGE_SIZE));
+		if (raw_first >= raw_last || page < raw_first || page >= raw_last) {
+			return {page, page + 1};
+		}
+		return {raw_first, raw_last};
+	}
+	[[nodiscard]] WriteFaultProbe FaultWritePages(uint64_t offset, size_t page, size_t block_first, size_t block_last,
+	                                              size_t span_first, size_t span_last, bool open_block,
+	                                              uint64_t mark_size, DeferredRanges* deferred) KYTY_REQUIRES(lock) {
+		WriteFaultProbe probe {.gpu = m_gpu_written.Any(block_first, block_last), .tracked = !m_cpu_dirty.Get(page)};
 		NoteGuestWriteFault(offset);
 		if (open_block) {
 			if (!m_gpu_dirty.Get(page)) {
-				probe.opened = OpenBlockPages(page, first, last, deferred);
+				probe.opened = OpenBlockPages(page, span_first, span_last, deferred);
 				probe.done   = true;
 			}
 			return probe;
@@ -455,35 +520,31 @@ public:
 		return probe;
 	}
 
-	[[nodiscard]] bool WriteFaultFindsOpen(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size,
-	                                       bool* gpu) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
-		const auto page  = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
-		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
-		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+	[[nodiscard]] bool WriteFaultFindsOpenPages(uint64_t offset, size_t page, size_t block_first, size_t block_last,
+	                                            size_t span_first, size_t span_last, bool open_block,
+	                                            uint64_t mark_size, bool* gpu) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		if (!m_cpu_dirty.Get(page) || m_gpu_dirty.Get(page)) {
 			return false;
 		}
-		*gpu = m_gpu_written.Any(first, last);
+		*gpu = m_gpu_written.Any(block_first, block_last);
 		if (!open_block) {
 			const auto [start, end] = GetPageRange(offset, mark_size);
 			RegionBits closed(~m_cpu_dirty, start, end);
 			return closed.None() && !m_gpu_dirty.Any(start, end);
 		}
-		RegionBits closed(~m_cpu_dirty, first, last);
-		closed &= RegionBits(~m_gpu_dirty, first, last);
-		closed &= RegionBits(~m_gpu_noted, first, last);
+		RegionBits closed(~m_cpu_dirty, span_first, span_last);
+		closed &= RegionBits(~m_gpu_dirty, span_first, span_last);
+		closed &= RegionBits(~m_gpu_noted, span_first, span_last);
 		return closed.None();
 	}
 
-	void NoteCpuWriteOnOpenPage(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size) noexcept
-	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
+	void NoteCpuWriteOnOpenPagePages(uint64_t offset, size_t span_first, size_t span_last, bool open_block,
+	                                 uint64_t mark_size) noexcept KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const auto page         = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
-		const auto first        = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
-		const auto last         = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
-		const auto [start, end] = open_block ? std::pair {first, last} : GetPageRange(offset, mark_size);
+		const auto [start, end] = open_block ? std::pair {span_first, span_last} : GetPageRange(offset, mark_size);
 		RegionBits written(m_cpu_dirty, start, end);
 		if (open_block) {
-			RegionBits noted(m_gpu_noted, first, last);
+			RegionBits noted(m_gpu_noted, span_first, span_last);
 			noted.Unset(page);
 			written &= ~noted;
 		}
@@ -498,6 +559,8 @@ public:
 		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 	}
+
+public:
 
 	[[nodiscard]] static uint64_t TakeOpenedUploadBytes() noexcept {
 		TrackerTrace::Call trace(TrackerTrace::Op::TakeOpenedUploadBytes);

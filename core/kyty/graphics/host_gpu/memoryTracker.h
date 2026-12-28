@@ -161,6 +161,45 @@ public:
 	[[nodiscard]] RegionManager::WriteFaultProbe FaultWrite(uint64_t vaddr, uint64_t block_size, bool open_block,
 	                                                        uint64_t mark_size) {
 		TrackerTrace::Call trace(TrackerTrace::Op::FaultWrite, vaddr, block_size, open_block, mark_size);
+		return FaultWriteImpl(trace, vaddr, block_size, 0, 0, false, open_block, mark_size);
+	}
+
+	[[nodiscard]] RegionManager::WriteFaultProbe FaultWriteSpan(uint64_t vaddr, uint64_t block_size, uint64_t span_vaddr,
+	                                                            uint64_t span_size, bool open_block, uint64_t mark_size) {
+		TrackerTrace::Call trace(TrackerTrace::Op::FaultWriteSpan, vaddr, block_size, span_vaddr, span_size, open_block,
+		                         mark_size);
+		return FaultWriteImpl(trace, vaddr, block_size, span_vaddr, span_size, true, open_block, mark_size);
+	}
+
+	[[nodiscard]] bool WriteFaultFindsOpen(uint64_t vaddr, uint64_t block_size, bool open_block, uint64_t mark_size,
+	                                       bool* gpu) {
+		TrackerTrace::Call trace(TrackerTrace::Op::WriteFaultFindsOpen, vaddr, block_size, open_block, mark_size);
+		return WriteFaultFindsOpenImpl(trace, vaddr, block_size, 0, 0, false, open_block, mark_size, gpu);
+	}
+
+	[[nodiscard]] bool WriteFaultFindsOpenSpan(uint64_t vaddr, uint64_t block_size, uint64_t span_vaddr,
+	                                           uint64_t span_size, bool open_block, uint64_t mark_size, bool* gpu) {
+		TrackerTrace::Call trace(TrackerTrace::Op::WriteFaultFindsOpenSpan, vaddr, block_size, span_vaddr, span_size,
+		                         open_block, mark_size);
+		return WriteFaultFindsOpenImpl(trace, vaddr, block_size, span_vaddr, span_size, true, open_block, mark_size, gpu);
+	}
+
+private:
+	[[nodiscard]] static std::pair<uint64_t, uint64_t> ClampSpanToRegion(uint64_t index, uint64_t vaddr,
+	                                                                     uint64_t span_vaddr,
+	                                                                     uint64_t span_size) noexcept {
+		const uint64_t span_offset = span_vaddr % TRACKER_REGION_SIZE;
+		if (span_vaddr / TRACKER_REGION_SIZE != index || span_size == 0 ||
+		    span_size > TRACKER_REGION_SIZE - span_offset) {
+			return {vaddr % TRACKER_REGION_SIZE, TRACKER_PAGE_SIZE};
+		}
+		return {span_offset, span_size};
+	}
+
+	[[nodiscard]] RegionManager::WriteFaultProbe FaultWriteImpl(TrackerTrace::Call& trace, uint64_t vaddr,
+	                                                            uint64_t block_size, uint64_t span_vaddr,
+	                                                            uint64_t span_size, bool has_span, bool open_block,
+	                                                            uint64_t mark_size) {
 		const auto index = vaddr / TRACKER_REGION_SIZE;
 		if (index >= REGION_COUNT) {
 			trace.Result(0, false, false, false);
@@ -176,7 +215,13 @@ public:
 		RegionManager::WriteFaultProbe probe;
 		{
 			Common::ScopedLock lock(manager->lock);
-			probe = manager->FaultWrite(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size, &unprotect);
+			if (has_span) {
+				const auto [clamped_offset, clamped_size] = ClampSpanToRegion(index, vaddr, span_vaddr, span_size);
+				probe = manager->FaultWriteSpan(vaddr % TRACKER_REGION_SIZE, block_size, clamped_offset, clamped_size,
+				                                open_block, mark_size, &unprotect);
+			} else {
+				probe = manager->FaultWrite(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size, &unprotect);
+			}
 		}
 		ApplyDeferredUnprotects(manager, unprotect);
 		unprotect.clear();
@@ -185,9 +230,9 @@ public:
 		return probe;
 	}
 
-	[[nodiscard]] bool WriteFaultFindsOpen(uint64_t vaddr, uint64_t block_size, bool open_block, uint64_t mark_size,
-	                                       bool* gpu) {
-		TrackerTrace::Call trace(TrackerTrace::Op::WriteFaultFindsOpen, vaddr, block_size, open_block, mark_size);
+	[[nodiscard]] bool WriteFaultFindsOpenImpl(TrackerTrace::Call& trace, uint64_t vaddr, uint64_t block_size,
+	                                           uint64_t span_vaddr, uint64_t span_size, bool has_span, bool open_block,
+	                                           uint64_t mark_size, bool* gpu) {
 		*gpu             = false;
 		const auto index = vaddr / TRACKER_REGION_SIZE;
 		if (index >= REGION_COUNT) {
@@ -199,17 +244,30 @@ public:
 			trace.Result(true, *gpu);
 			return true;
 		}
-		if (!manager->WriteFaultFindsOpen(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size, gpu)) {
-			trace.Result(false, *gpu);
-			return false;
+		if (has_span) {
+			const auto [clamped_offset, clamped_size] = ClampSpanToRegion(index, vaddr, span_vaddr, span_size);
+			if (!manager->WriteFaultFindsOpenSpan(vaddr % TRACKER_REGION_SIZE, block_size, clamped_offset, clamped_size,
+			                                      open_block, mark_size, gpu)) {
+				trace.Result(false, *gpu);
+				return false;
+			}
+			manager->NoteCpuWriteOnOpenPageSpan(vaddr % TRACKER_REGION_SIZE, block_size, clamped_offset, clamped_size,
+			                                    open_block, mark_size);
+		} else {
+			if (!manager->WriteFaultFindsOpen(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size, gpu)) {
+				trace.Result(false, *gpu);
+				return false;
+			}
+			manager->NoteCpuWriteOnOpenPage(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size);
 		}
-		manager->NoteCpuWriteOnOpenPage(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size);
 		if (manager->PendingUnprotect(vaddr % TRACKER_REGION_SIZE)) [[unlikely]] {
 			m_page_manager.ReapplyWritable(vaddr & ~(TRACKER_PAGE_SIZE - 1), TRACKER_PAGE_SIZE);
 		}
 		trace.Result(true, *gpu);
 		return true;
 	}
+
+public:
 
 	[[nodiscard]] bool EverGpuWritten(uint64_t vaddr, uint64_t size) const {
 		TrackerTrace::Call trace(TrackerTrace::Op::EverGpuWritten, vaddr, size);

@@ -424,6 +424,65 @@ void OpenPageFaultCountsForBusyPages(PageManager& pages) {
 	tracker.MarkRegionAsCpuModified(vaddr, TRACKER_PAGE_SIZE);
 }
 
+void SpanFaultsRespectSubspanAndSignalOnlySpan(PageManager& pages) {
+	MemoryTracker  tracker(pages);
+	const uint64_t base  = RegionBase + 66 * TRACKER_REGION_SIZE;
+	const uint64_t index = base / TRACKER_REGION_SIZE;
+	tracker.ForEachUploadRange(base, Block, false, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+	tracker.ConsumeCpuWrites(CpuWriteConsumer::BufferTables, base, Block, [](uint64_t, uint64_t) {});
+	Check(!tracker.IsRegionCpuModified(base, Block), "span: block did not start CPU-clean");
+	const auto span_vaddr = base + 2 * TRACKER_PAGE_SIZE;
+	const auto span_size  = 4 * TRACKER_PAGE_SIZE;
+	const auto probe = tracker.FaultWriteSpan(base + 3 * TRACKER_PAGE_SIZE, Block, span_vaddr, span_size, true,
+	                                          TRACKER_PAGE_SIZE);
+	Check(probe.done && probe.tracked && probe.opened == 4, "span: FaultWriteSpan did not open exact subspan");
+	Check(tracker.IsRegionCpuModified(span_vaddr, span_size), "span: subspan pages were not marked CPU-dirty");
+	Check(!tracker.IsRegionCpuModified(base, 2 * TRACKER_PAGE_SIZE), "span: leading pages outside subspan were opened");
+	Check(!tracker.IsRegionCpuModified(base + 6 * TRACKER_PAGE_SIZE, 10 * TRACKER_PAGE_SIZE),
+	      "span: trailing pages outside subspan were opened");
+
+	const auto consumed = [&](CpuWriteConsumer consumer, uint64_t address, uint64_t size) {
+		uint64_t bytes = 0;
+		tracker.ConsumeCpuWrites(consumer, address, size, [&](uint64_t, uint64_t run) { bytes += run; });
+		return bytes;
+	};
+	Check(consumed(CpuWriteConsumer::BufferTables, base, Block) == span_size,
+	      "span: initial consume did not match exact subspan");
+	const auto before_epoch = tracker.RegionCpuDirtyEpoch(index);
+	bool       gpu          = true;
+	Check(tracker.WriteFaultFindsOpenSpan(base + 4 * TRACKER_PAGE_SIZE, Block, span_vaddr, span_size, true,
+	                                      TRACKER_PAGE_SIZE, &gpu),
+	      "span: WriteFaultFindsOpenSpan missed open subspan");
+	Check(!gpu && tracker.RegionCpuDirtyEpoch(index) > before_epoch,
+	      "span: open subspan fault did not advance region epoch");
+	Check(consumed(CpuWriteConsumer::BufferTables, base, Block) == span_size,
+	      "span: open subspan fault signaled pages outside subspan");
+
+	const auto clamped_block = base + Block;
+	tracker.ForEachUploadRange(clamped_block, Block, false, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+	const auto clamped_probe = tracker.FaultWriteSpan(clamped_block + 5 * TRACKER_PAGE_SIZE, Block,
+	                                                  clamped_block + 9 * TRACKER_PAGE_SIZE, 2 * TRACKER_PAGE_SIZE,
+	                                                  true, TRACKER_PAGE_SIZE);
+	Check(clamped_probe.done && clamped_probe.opened == 1, "span: disjoint span did not clamp to faulted page");
+	Check(tracker.IsRegionCpuModified(clamped_block + 5 * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) &&
+	          !tracker.IsRegionCpuModified(clamped_block + 9 * TRACKER_PAGE_SIZE, 2 * TRACKER_PAGE_SIZE),
+	      "span: disjoint span touched wrong pages");
+
+	const auto foreign_probe = tracker.FaultWriteSpan(clamped_block + 7 * TRACKER_PAGE_SIZE, Block,
+	                                                  clamped_block + TRACKER_REGION_SIZE + 7 * TRACKER_PAGE_SIZE,
+	                                                  4 * TRACKER_PAGE_SIZE, true, TRACKER_PAGE_SIZE);
+	Check(foreign_probe.done && foreign_probe.opened == 1, "span: foreign-region span did not clamp to faulted page");
+	Check(tracker.IsRegionCpuModified(clamped_block + 7 * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) &&
+	          !tracker.IsRegionCpuModified(clamped_block + 8 * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE),
+	      "span: foreign-region span aliased another region offset");
+
+	const auto overflow_probe = tracker.FaultWriteSpan(clamped_block + 10 * TRACKER_PAGE_SIZE, Block,
+	                                                   clamped_block + 10 * TRACKER_PAGE_SIZE, UINT64_MAX, true,
+	                                                   TRACKER_PAGE_SIZE);
+	Check(overflow_probe.done && overflow_probe.opened == 1, "span: overflowing span did not clamp to faulted page");
+	tracker.MarkRegionAsCpuModified(base, 2 * Block);
+}
+
 void AtomicBitsLoseNoConcurrentWrite() {
 	constexpr size_t   Setters = 4;
 	constexpr uint32_t Rounds  = 5000;
@@ -691,6 +750,7 @@ extern "C" int RunKytyWriteFaultTrackingTest() {
 	ConcurrentFaultsOnOpenPagesTakeNoLock(region);
 	OpenPageFaultStillSignalsTheWrite(pages);
 	OpenPageFaultCountsForBusyPages(pages);
+	SpanFaultsRespectSubspanAndSignalOnlySpan(pages);
 	HandOverGpuToCpuTransitions(pages);
 	PendingUnprotectIsolatesPagesAndChunksBatches(pages);
 	SparseMultiBandRegionWatchers(pages);

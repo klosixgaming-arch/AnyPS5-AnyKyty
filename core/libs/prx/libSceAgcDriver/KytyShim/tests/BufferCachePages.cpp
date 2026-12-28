@@ -1896,6 +1896,195 @@ const char* CheckCallerReadFromFeedbackBypassesGpuThread(Libs::Graphics::Graphic
 	return nullptr;
 }
 
+const char* CheckWriteBlockAndMarkAheadRespectRegisteredImages(RenderContext& renderer, CommandScheduler& scheduler,
+                                                               BufferCache& buffers, TextureCache& textures) {
+	constexpr uint64_t TestBlocks = 6u;
+	constexpr uint64_t MapBytes   = (TestBlocks + 1u) * Block;
+	void*              mapped     = nullptr;
+	if (sceKernelMapFlexibleMemory(&mapped, MapBytes, CpuReadWrite, 0) != 0 || mapped == nullptr) {
+		return "could not map flexible memory for write-block image-overlap test";
+	}
+	const auto base         = reinterpret_cast<uint64_t>(mapped);
+	const auto aligned_base = Common::AlignUp(base, Block);
+	if (!renderer.MapMemory(aligned_base, TestBlocks * Block)) {
+		(void)sceKernelMunmap(base, MapBytes);
+		return "could not register write-block image-overlap range in renderer";
+	}
+
+	const auto cleanup = [&] {
+		scheduler.Finish();
+		renderer.UnmapMemory(aligned_base, TestBlocks * Block);
+		(void)buffers.DropFreedRange(aligned_base, TestBlocks * Block);
+		(void)sceKernelMunmap(base, MapBytes);
+	};
+	const auto all_pages_dirty = [&](uint64_t addr, uint32_t page_count) {
+		for (uint32_t i = 0; i < page_count; ++i) {
+			if (!buffers.IsRegionCpuDirty(addr + uint64_t {i} * Page, Page)) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const auto register_image = [&](uint64_t addr, uint32_t page_count) -> bool {
+		TextureCache::ImageDesc desc {};
+		desc.type                       = TextureCache::BindingType::Texture;
+		desc.info.data                  = {addr, 0};
+		desc.info.pixel_format          = vk::Format::eR8G8B8A8Unorm;
+		desc.info.guest_format          = Prospero::BufferFormat::k8_8_8_8UNorm;
+		desc.info.type                  = Prospero::ImageType::kColor2D;
+		desc.info.extent                = vk::Extent3D {64u, page_count * 16u, 1u};
+		desc.info.resources             = {.levels = 1u, .layers = 1u};
+		desc.info.pitch                 = 64u;
+		desc.info.bytes_per_block       = 4u;
+		desc.info.samples               = 1u;
+		desc.info.tile_mode             = Prospero::TileMode::kLinear;
+		desc.info.UpdateSize();
+		desc.view_info.format      = desc.info.pixel_format;
+		desc.view_info.type        = vk::ImageViewType::e2D;
+		desc.view_info.aspect      = vk::ImageAspectFlagBits::eColor;
+		desc.view_info.level_count = 1u;
+		desc.view_info.layer_count = 1u;
+		desc.view_info.usage       = vk::ImageUsageFlagBits::eSampled;
+		const auto id              = textures.FindImage(desc);
+		if (!id || !textures.FindTexture(id, desc)) {
+			return false;
+		}
+		const auto& data = textures.GetImage(id).info.data;
+		return data.address == addr && data.size == uint64_t {page_count} * Page &&
+		       textures.MayHoldRegisteredPages(addr, data.size);
+	};
+
+	const uint64_t b0 = aligned_base;
+	const uint64_t b1 = aligned_base + Block;
+	const uint64_t b2 = aligned_base + 2u * Block;
+	const uint64_t b3 = aligned_base + 3u * Block;
+	const uint64_t b4 = aligned_base + 4u * Block;
+	const uint64_t b5 = aligned_base + 5u * Block;
+
+	(void)buffers.ObtainRange(b0, TestBlocks * Block, false, false);
+	if (buffers.IsRegionCpuDirty(b0, TestBlocks * Block)) {
+		cleanup();
+		return "write-block overlap fixture did not start CPU-clean";
+	}
+
+	buffers.NoteCommandBuffer(b0, Block);
+	if (!register_image(b0 + 12u * Page, 4u) || textures.RegisteredBlockPageMask(b0) != 0xF000u) {
+		cleanup();
+		return "failed to register 4-page tail image in b0";
+	}
+	if (buffers.InvalidateFaultedPage(b0 + 12u * Page) != BufferCache::WriteFaultOwner::CommandBuffer) {
+		cleanup();
+		return "image page fault inside command block misattributed owner";
+	}
+	if (!buffers.IsRegionCpuDirty(b0 + 12u * Page, Page) || buffers.IsRegionCpuDirty(b0, 12u * Page) ||
+	    buffers.IsRegionCpuDirty(b0 + 13u * Page, 3u * Page)) {
+		cleanup();
+		return "faulting on registered image page opened neighboring command or image pages";
+	}
+	if (buffers.InvalidateFaultedPage(b0 + 8u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !all_pages_dirty(b0, 12u) || buffers.IsRegionCpuDirty(b0 + 13u * Page, 3u * Page)) {
+		cleanup();
+		return "command fault sharing 64 KiB block with tail image did not open non-image span or touched image";
+	}
+	if (buffers.InvalidateFaultedPage(b0 + 2u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    buffers.IsRegionCpuDirty(b0 + 13u * Page, 3u * Page)) {
+		cleanup();
+		return "follow-up fault in non-image command span touched trailing image pages";
+	}
+
+	buffers.NoteCommandSegment(b1, Block);
+	if (!register_image(b1 + 4u * Page, 4u) || textures.RegisteredBlockPageMask(b1) != 0x00F0u) {
+		cleanup();
+		return "failed to register 4-page middle image in b1";
+	}
+	if (buffers.InvalidateFaultedPage(b1 + Page) != BufferCache::WriteFaultOwner::CommandSegment ||
+	    !all_pages_dirty(b1, 4u) || buffers.IsRegionCpuDirty(b1 + 4u * Page, 12u * Page)) {
+		cleanup();
+		return "segment fault before middle image did not open leading non-image subspan or crossed image";
+	}
+	if (buffers.InvalidateFaultedPage(b1 + 4u * Page) != BufferCache::WriteFaultOwner::CommandSegment ||
+	    !buffers.IsRegionCpuDirty(b1 + 4u * Page, Page) || buffers.IsRegionCpuDirty(b1 + 5u * Page, 11u * Page)) {
+		cleanup();
+		return "middle image fault after open leading command subspan triggered mark-ahead";
+	}
+	if (buffers.InvalidateFaultedPage(b1 + 11u * Page) != BufferCache::WriteFaultOwner::CommandSegment ||
+	    !all_pages_dirty(b1 + 8u * Page, 8u) || buffers.IsRegionCpuDirty(b1 + 5u * Page, 3u * Page)) {
+		cleanup();
+		return "segment fault after middle image did not open trailing non-image subspan or touched image";
+	}
+
+	if (!register_image(b2 + 10u * Page, 6u) || textures.RegisteredBlockPageMask(b2) != 0xFC00u) {
+		cleanup();
+		return "failed to register 6-page tail image in b2";
+	}
+	(void)buffers.InvalidateFaultedPage(b2 + Page);
+	if (!buffers.IsRegionCpuDirty(b2 + Page, Page) || buffers.IsRegionCpuDirty(b2 + 2u * Page, 14u * Page)) {
+		cleanup();
+		return "isolated buffer fault in b2 marked past its page";
+	}
+	(void)buffers.InvalidateFaultedPage(b2 + 2u * Page);
+	if (!all_pages_dirty(b2 + 2u * Page, 14u)) {
+		cleanup();
+		return "sequential mark-ahead did not coalesce remaining clean pages in b2";
+	}
+
+	buffers.NoteCommandBuffer(b3, Block);
+	if (textures.RegisteredBlockPageMask(b3) != 0u) {
+		cleanup();
+		return "clean command block unexpectedly reported registered image pages";
+	}
+	(void)buffers.InvalidateFaultedPage(b3 + 5u * Page);
+	if (!all_pages_dirty(b3, 16u)) {
+		cleanup();
+		return "clean command block did not open all 16 pages";
+	}
+
+	buffers.NoteCommandBuffer(b4, Block);
+	if (!register_image(b4 + 12u * Page, 4u) || textures.RegisteredBlockPageMask(b4) != 0xF000u) {
+		cleanup();
+		return "failed to register 4-page tail image in b4";
+	}
+	if (buffers.InvalidateFaultedPage(b4 + 8u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !all_pages_dirty(b4, 12u) || buffers.IsRegionCpuDirty(b4 + 12u * Page, 4u * Page)) {
+		cleanup();
+		return "command fault before tail image in b4 did not isolate image";
+	}
+	if (buffers.InvalidateFaultedPage(b4 + 12u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !buffers.IsRegionCpuDirty(b4 + 12u * Page, Page) || buffers.IsRegionCpuDirty(b4 + 13u * Page, 3u * Page)) {
+		cleanup();
+		return "tail image fault after open command subspan in b4 triggered mark-ahead";
+	}
+
+	buffers.NoteCommandBuffer(b5, Block);
+	if (!register_image(b5, 11u) || !register_image(b5 + 12u * Page, 4u) ||
+	    textures.RegisteredBlockPageMask(b5) != 0xF7FFu) {
+		cleanup();
+		return "failed to register bracketing images around 1-page gap in b5";
+	}
+	if (buffers.InvalidateFaultedPage(b5 + 10u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !buffers.IsRegionCpuDirty(b5 + 10u * Page, Page) || buffers.IsRegionCpuDirty(b5 + 11u * Page, 5u * Page)) {
+		cleanup();
+		return "image page fault before 1-page gap in b5 opened neighbors";
+	}
+	if (buffers.InvalidateFaultedPage(b5 + 11u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !buffers.IsRegionCpuDirty(b5 + 11u * Page, Page) || buffers.IsRegionCpuDirty(b5 + 12u * Page, 4u * Page)) {
+		cleanup();
+		return "1-page command gap fault in b5 triggered mark-ahead into trailing image";
+	}
+	if (textures.RegisteredBlockPageMask(b0 + 1u) != 0xFFFFu || textures.RegisteredBlockPageMask(UINT64_MAX) != 0xFFFFu) {
+		cleanup();
+		return "unaligned or overflowing RegisteredBlockPageMask did not return conservative mask";
+	}
+
+	cleanup();
+	if (textures.RegisteredBlockPageMask(b0) != 0u || textures.RegisteredBlockPageMask(b1) != 0u ||
+	    textures.RegisteredBlockPageMask(b2) != 0u || textures.RegisteredBlockPageMask(b4) != 0u ||
+	    textures.RegisteredBlockPageMask(b5) != 0u) {
+		return "registered image block page mask stayed non-zero after unmap";
+	}
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -2005,6 +2194,10 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckUnreadMirrorLineExpiration(scheduler, buffers, first));
+	}
+	if (failures == 0) {
+		failures += Report(CheckWriteBlockAndMarkAheadRespectRegisteredImages(
+		    renderer, scheduler, buffers, renderer.GetTextureCache()));
 	}
 	if (failures == 0) {
 		failures += Report(CheckCopyBufferStreamsCpuSource(graphics, scheduler, buffers, first));

@@ -192,9 +192,10 @@ public:
 	                                                  bool include_depth_aliases = false);
 	[[nodiscard]] std::optional<bool> TryIsRegionGpuModified(uint64_t address, uint64_t size,
 	                                                         bool include_depth_aliases = false);
-	[[nodiscard]] bool MayHoldImages(uint64_t address, uint64_t size) const noexcept;
-	[[nodiscard]] bool MayHoldRegisteredPages(uint64_t address, uint64_t size) const noexcept;
-	[[nodiscard]] bool MayHoldGpuModifiedImages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] bool     MayHoldImages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] bool     MayHoldRegisteredPages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] uint16_t RegisteredBlockPageMask(uint64_t block_address) const noexcept;
+	[[nodiscard]] bool     MayHoldGpuModifiedImages(uint64_t address, uint64_t size) const noexcept;
 	[[nodiscard]] bool MayHoldLazyReadbackPages(uint64_t address, uint64_t size) const noexcept;
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
@@ -534,8 +535,9 @@ private:
 			return true;
 		}
 
-		void               AddRange(uint64_t address, uint64_t size, int32_t delta);
-		[[nodiscard]] bool Any(uint64_t first, uint64_t last_exclusive) const noexcept;
+		void                   AddRange(uint64_t address, uint64_t size, int32_t delta);
+		[[nodiscard]] bool     Any(uint64_t first, uint64_t last_exclusive) const noexcept;
+		[[nodiscard]] uint16_t BlockMask16(uint64_t block_address) const noexcept;
 
 	private:
 		struct Leaf {
