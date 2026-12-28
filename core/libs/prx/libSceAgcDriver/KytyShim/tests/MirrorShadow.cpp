@@ -677,6 +677,46 @@ int Sparse() {
 	Check(totals.bound_blocks == 1 && totals.chunks == 1, "a block is bound again in a new chunk");
 	Check(RoundTrip(graphics, mirror.Handle(), start, block, 5), "the block bound again holds data");
 
+	{
+		const std::array<uint64_t, 1> window_sizes {GuestMirror::WindowSize * 4};
+		GuestMirror windowed(graphics, window_sizes, 0, GuestMirror::WindowSize * 8);
+		Require(windowed.Available(), "a windowed mirror exists");
+		const uint64_t wblock = windowed.BlockSize();
+		const uint64_t waddr  = GuestMirror::WindowSize * 5;
+		Check(windowed.MapWindows(waddr, GuestMirror::WindowSize), "a high guest window maps into the windowed mirror");
+		windowed.NoteRange(waddr, wblock);
+		windowed.Flush();
+		windowed.WaitIdle();
+		Check(windowed.Ready(waddr, wblock) && windowed.Totals().bound_blocks == 1,
+		      "the windowed mirror block is ready before release");
+		windowed.Release({{waddr, waddr + wblock}});
+		windowed.FreeWindow(waddr);
+		Check(windowed.Offset(waddr) == UINT64_MAX && !windowed.Ready(waddr, wblock) &&
+		          windowed.Totals().bound_blocks == 0,
+		      "FreeWindow drains pending unbind before freeing the window");
+		windowed.NoteRange(waddr, wblock);
+		windowed.Flush();
+		windowed.WaitIdle();
+		Check(!windowed.Ready(waddr, wblock) && windowed.Totals().bound_blocks == 0,
+		      "Bind skips unmapped windows without marking blocks ready");
+		windowed.Release({{waddr, waddr + wblock}});
+		windowed.WaitIdle();
+		Check(windowed.MapWindows(waddr, GuestMirror::WindowSize), "the freed window maps again cleanly");
+		for (int iter = 0; iter < 32; ++iter) {
+			windowed.NoteRange(waddr, wblock);
+			windowed.Flush();
+			windowed.Release({{waddr, waddr + wblock}});
+			Check(!windowed.Ready(waddr, wblock), "Release clears ready immediately even while binds race");
+			windowed.NoteRange(waddr, wblock);
+			Check(!windowed.Ready(waddr, wblock), "NoteRange after Release does not resurrect ready before rebind");
+			windowed.Flush();
+			windowed.Release({{waddr, waddr + wblock}});
+		}
+		windowed.WaitIdle();
+		Check(!windowed.Ready(waddr, wblock) && windowed.Totals().bound_blocks == 0,
+		      "rapid bind-release-rebind churn leaves no stale ready bits or bound blocks");
+	}
+
 	const auto stats = mirror.TakeStats();
 	Check(stats.calls == mirror.Totals().calls && stats.done_ns >= stats.call_ns, "the first stats cover everything");
 	Check(mirror.TakeStats().calls == 0, "stats are taken as differences");

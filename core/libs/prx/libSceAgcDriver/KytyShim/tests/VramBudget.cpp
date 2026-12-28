@@ -41,6 +41,42 @@ struct StreamBufferTestAccess {
 		return peak == 1024 && ring.m_lap == 2 && ring.m_current_watches.size() == 256 &&
 		       std::memcmp(ring.Mapped().data(), pattern.data(), size) == 0;
 	}
+
+	static bool CheckExtendWatchRewind(GraphicContext& graphics, CommandScheduler& scheduler) {
+		const uint64_t chunk = std::max<uint64_t>(256, graphics.physical_device_properties.limits.nonCoherentAtomSize);
+		const uint64_t size  = 4 * chunk;
+		StreamBuffer ring(graphics, scheduler, MemoryUsage::Upload, size);
+		const uint64_t lap0 = ring.Lap();
+		std::vector<uint8_t> fill(chunk, 0x33);
+		for (uint64_t i = 0; i < 4; ++i) {
+			if (ring.Copy(fill.data(), chunk, chunk) != i * chunk) return false;
+			scheduler.Flush();
+		}
+		scheduler.Wait(scheduler.CurrentTick());
+		const auto [first_ptr, first_off] = ring.Map(chunk, chunk, false);
+		if (first_ptr == nullptr || first_off != 0) return false;
+		ring.Commit();
+		if (ring.Lap() != lap0 + 1u || ring.m_wait_cursor != 1u || ring.m_wait_bound != chunk) return false;
+		const auto [second_ptr, second_off] = ring.Map(chunk, chunk, false);
+		if (second_ptr == nullptr || second_off != chunk) return false;
+		ring.Commit();
+		if (ring.m_wait_cursor != 2u || ring.m_wait_bound != 2u * chunk) return false;
+		const uint64_t future_tick = scheduler.CurrentTick() + 1000u;
+		ring.ExtendWatch(lap0, chunk, chunk, future_tick);
+		if (ring.m_wait_cursor != 1u || ring.m_wait_bound != chunk) return false;
+		const auto [blocked1_ptr, blocked1_off] = ring.Map(chunk, chunk, false);
+		if (blocked1_ptr != nullptr || blocked1_off != 0) return false;
+		ring.ExtendWatch(lap0, 0, chunk, future_tick);
+		if (ring.m_wait_cursor != 0u || ring.m_wait_bound != 0u) return false;
+		const auto [blocked0_ptr, blocked0_off] = ring.Map(chunk, chunk, false);
+		if (blocked0_ptr != nullptr || blocked0_off != 0) return false;
+		ring.m_previous_watches[0].tick = 0u;
+		ring.m_previous_watches[1].tick = 0u;
+		const auto [unblocked_ptr, unblocked_off] = ring.Map(chunk, chunk, false);
+		if (unblocked_ptr == nullptr || unblocked_off != 2u * chunk) return false;
+		ring.Commit();
+		return ring.m_wait_cursor == 3u && ring.m_wait_bound == 3u * chunk;
+	}
 };
 
 struct VramBudgetTestAccess {
@@ -1296,6 +1332,7 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 		}
 		if (!VramBudgetTestAccess::CheckCommandPool(graphics, scheduler)) return "command pool retirement lost a recording";
 		if (!StreamBufferTestAccess::CheckWatchRetention(graphics, scheduler)) return "stream ring did not release idle timeline watches";
+		if (!StreamBufferTestAccess::CheckExtendWatchRewind(graphics, scheduler)) return "stream ring ExtendWatch did not rewind wait cursor and bound";
 		if (!VramBudgetTestAccess::CheckReadbackReserve(graphics, scheduler)) return "readback retained an oversized buffer";
 		if (!VramBudgetTestAccess::CheckScratch(textures)) return "scratch did not shrink and regrow after a burst";
 		if (renderer.GetBufferCache().GetUtilityBuffer(MemoryUsage::Upload).Size() != (64ull << 20)) return "upload ring capacity";

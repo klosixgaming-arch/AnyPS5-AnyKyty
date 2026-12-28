@@ -1565,12 +1565,29 @@ void GuestMirror::Bind(const Command& command) {
 	Enter(Stage::Bookkeeping);
 	{
 		Common::ScopedLock lock(m_mutex);
+		const bool has_unbind = std::any_of(
+		    m_commands.begin(), m_commands.end(), [](const Command& queued) { return queued.kind == Kind::Unbind; });
 		for (const auto& run: command.runs) {
 			for (auto block = run.first; block < run.first + run.count; block++) {
-				if ((m_bound[block / 64].load(std::memory_order_acquire) & (uint64_t {1} << (block % 64))) != 0 &&
-				    m_block_slots.contains(block)) {
-					m_ready[block / 64].fetch_or(uint64_t {1} << (block % 64), std::memory_order_acq_rel);
+				if ((m_bound[block / 64].load(std::memory_order_acquire) & (uint64_t {1} << (block % 64))) == 0 ||
+				    !m_block_slots.contains(block)) {
+					continue;
 				}
+				if (has_unbind) {
+					bool pending_unbind = false;
+					for (const auto& queued: m_commands) {
+						if (queued.kind != Kind::Unbind) continue;
+						for (const auto& unbind_run: queued.runs) {
+							if (block >= unbind_run.first && block < unbind_run.first + unbind_run.count) {
+								pending_unbind = true;
+								break;
+							}
+						}
+						if (pending_unbind) break;
+					}
+					if (pending_unbind) continue;
+				}
+				m_ready[block / 64].fetch_or(uint64_t {1} << (block % 64), std::memory_order_acq_rel);
 			}
 		}
 	}
@@ -1809,6 +1826,10 @@ GuestMirror::TeardownStats GuestMirror::Teardown() {
 	std::vector<vk::SparseMemoryBind> binds;
 	for (size_t at = 0; at < blocks.size();) {
 		const auto offset = Offset(m_base + (blocks[at] << m_block_bits));
+		if (offset == UINT64_MAX) {
+			at++;
+			continue;
+		}
 		const auto room   = (WindowSize - (offset & (WindowSize - 1))) >> m_block_bits;
 		uint64_t   count  = 1;
 		while (at + count < blocks.size() && count < room && blocks[at + count] == blocks[at] + count) count++;
