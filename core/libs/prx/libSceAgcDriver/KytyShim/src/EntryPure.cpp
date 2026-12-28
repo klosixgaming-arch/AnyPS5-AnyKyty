@@ -13,6 +13,9 @@
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -50,7 +53,7 @@ const std::uint32_t* IndirectTarget(std::uint32_t low, std::uint32_t high) {
     return reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(low & ~3u) | (static_cast<std::uintptr_t>(high & 0xffffu) << 32u));
 }
 
-#if !defined(_WIN32) && !defined(__linux__)
+#if !defined(_WIN32) && !defined(__linux__) && !defined(__APPLE__)
 bool ReadableMappedRange(const void* pointer, std::size_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     if (address == 0 || (address & 3u) != 0) return false;
@@ -78,6 +81,10 @@ bool ReadMappedIndirect(const void* pointer, void* destination, std::size_t byte
     iovec remote{const_cast<void*>(pointer), bytes};
     const auto copied = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
     return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
+#elif defined(__APPLE__)
+    mach_vm_size_t copied = 0;
+    return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(pointer), bytes,
+        reinterpret_cast<mach_vm_address_t>(destination), &copied) == KERN_SUCCESS && copied == bytes;
 #else
     if (!ReadableMappedRange(pointer, bytes)) return false;
     std::memcpy(destination, pointer, bytes);
