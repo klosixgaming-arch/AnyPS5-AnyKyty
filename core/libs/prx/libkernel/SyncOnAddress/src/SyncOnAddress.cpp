@@ -389,14 +389,33 @@ std::optional<TValue> TryLoadAddressValue(TValue* address) {
 }
 
 template <class TValue>
-bool WaitOnAddressUntil(TValue* address, TValue expected, std::optional<std::uint64_t> deadlineNanos, const void* caller, bool& differed) {
-    return WaitOnKeyUntil(reinterpret_cast<std::uintptr_t>(address), [&] { return differed = LoadAddressValue(address) != expected; }, deadlineNanos, caller);
-}
-
-template <class TValue>
-bool WaitOnAddressUntil(TValue* address, TValue expected, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
-    bool differed = false;
-    return WaitOnAddressUntil(address, expected, deadlineNanos, caller, differed);
+bool AddressWritable(TValue* address) {
+    if (!TryLoadAddressValue(address)) {
+        return false;
+    }
+    const auto guestAddress = reinterpret_cast<std::uintptr_t>(address);
+    if (guestAddress > std::numeric_limits<std::uintptr_t>::max() - sizeof(TValue)) {
+        return false;
+    }
+    const auto end = guestAddress + sizeof(TValue);
+    for (auto cursor = guestAddress; cursor < end;) {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(cursor, false);
+        if (range == nullptr || range->address >= end) {
+            break;
+        }
+        if (range->address > cursor) {
+            cursor = range->address;
+        }
+        if (!range->writable || range->address > std::numeric_limits<std::uintptr_t>::max() - range->bytes) {
+            return false;
+        }
+        const auto rangeEnd = range->address + range->bytes;
+        if (rangeEnd <= cursor) {
+            return false;
+        }
+        cursor = std::min<std::uintptr_t>(end, rangeEnd);
+    }
+    return true;
 }
 
 template <class TValue>
@@ -502,7 +521,10 @@ int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::option
     } else {
         if (!KernelClockStandsStillInPauses(static_cast<int>(time.clockId))) civil.Engage();
         KernelTimespec now{};
-        clock_gettime_nid_postfix(static_cast<int>(time.clockId), &now);
+        if (clock_gettime_nid_postfix(static_cast<int>(time.clockId), &now) != 0) {
+            const int err = *__error_nid_postfix();
+            return err != 0 ? err : GUEST_EINVAL;
+        }
         if (time.timeout.tv_sec < now.tv_sec) {
             remaining = 0;
         } else {
@@ -539,14 +561,24 @@ int UmtxWait(void* object, std::uint64_t expected, const void* sizeArgument, con
     if (expected > std::numeric_limits<TValue>::max()) {
         return 0;
     }
-    return WaitOnAddressUntil(static_cast<TValue*>(object), static_cast<TValue>(expected), deadline, caller) ? 0 : GUEST_ETIMEDOUT;
+    bool faulted = false;
+    const bool woken = WaitOnKeyUntil(reinterpret_cast<std::uintptr_t>(object), [&] {
+        const auto value = TryLoadAddressValue(static_cast<TValue*>(object));
+        if (!value) return faulted = true;
+        return *value != static_cast<TValue>(expected);
+    }, deadline, caller);
+    if (faulted) {
+        return GUEST_EFAULT;
+    }
+    return woken ? 0 : GUEST_ETIMEDOUT;
 }
 
 int UmtxWake(void* object, std::uint64_t count, bool isPrivate) {
     if (object == nullptr) {
         return isPrivate ? 0 : GUEST_EFAULT;
     }
-    WakeAddress(reinterpret_cast<std::uintptr_t>(object), static_cast<std::int32_t>(count), true);
+    const auto limit = static_cast<std::int32_t>(std::min<std::uint64_t>(count, static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())));
+    WakeAddress(reinterpret_cast<std::uintptr_t>(object), limit, true);
     return 0;
 }
 
@@ -694,6 +726,19 @@ int Sem2Wake(UserSemaphore2* semaphore) {
     return 0;
 }
 
+int CheckMutex(UserMutex* mutex) {
+    if (mutex == nullptr) {
+        return GUEST_EFAULT;
+    }
+    if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(mutex))) {
+        APS5_INVALID_ARG_EX;
+    }
+    if (!AddressWritable(&mutex->owner) || !TryLoadAddressValue(&mutex->flags)) {
+        return GUEST_EFAULT;
+    }
+    return 0;
+}
+
 int MutexWake2(void* object, std::uint64_t value) {
     const auto flags = static_cast<std::uint32_t>(value);
     const std::uint32_t protocol = flags & (UMUTEX_PRIO_INHERIT | UMUTEX_PRIO_PROTECT);
@@ -704,6 +749,7 @@ int MutexWake2(void* object, std::uint64_t value) {
         NotImplemented_nid_no_patch("_umtx_op MUTEX_WAKE2 on a robust priority mutex");
     }
     const auto key = reinterpret_cast<std::uintptr_t>(object);
+    int error = 0;
     DeferringDelivery([&] {
         auto& bucket = BucketOf(key);
         std::lock_guard<std::mutex> lock(bucket.mutex);
@@ -711,8 +757,13 @@ int MutexWake2(void* object, std::uint64_t value) {
         if (entry == bucket.waiters.end()) {
             return;
         }
+        auto* mutex = static_cast<UserMutex*>(object);
+        if (mutex == nullptr || !IsAlignedAddress<std::uint32_t>(key) || !AddressWritable(&mutex->owner)) {
+            error = GUEST_EFAULT;
+            return;
+        }
         auto& queue = entry->second;
-        std::atomic_ref<std::uint32_t> owner(static_cast<UserMutex*>(object)->owner);
+        std::atomic_ref<std::uint32_t> owner(mutex->owner);
         std::uint32_t current = owner.load();
         while ((current & UMUTEX_CONTESTED) == 0 && (queue.size() > 1 || (current & ~UMUTEX_CONTESTED) != 0) &&
                !owner.compare_exchange_weak(current, current | UMUTEX_CONTESTED)) {
@@ -728,7 +779,7 @@ int MutexWake2(void* object, std::uint64_t value) {
             bucket.waiters.erase(entry);
         }
     });
-    return 0;
+    return error;
 }
 
 std::uint32_t CurrentOwnerId() {
@@ -738,16 +789,6 @@ std::uint32_t CurrentOwnerId() {
 std::size_t WaiterCount(const WaiterBucket& bucket, std::uintptr_t key) {
     const auto entry = bucket.waiters.find(key);
     return entry == bucket.waiters.end() ? 0 : entry->second.size();
-}
-
-int CheckMutex(UserMutex* mutex) {
-    if (mutex == nullptr) {
-        return GUEST_EFAULT;
-    }
-    if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(mutex))) {
-        APS5_INVALID_ARG_EX;
-    }
-    return 0;
 }
 
 bool TryAcquireMutex(UserMutex* mutex, std::uint32_t id, int& error) {
@@ -903,6 +944,19 @@ int MutexWake(UserMutex* mutex) {
     return 0;
 }
 
+int CheckCondition(UserCondition* condition) {
+    if (condition == nullptr) {
+        return GUEST_EFAULT;
+    }
+    if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(condition))) {
+        APS5_INVALID_ARG_EX;
+    }
+    if (!AddressWritable(&condition->hasWaiters) || !TryLoadAddressValue(&condition->clockId)) {
+        return GUEST_EFAULT;
+    }
+    return 0;
+}
+
 int ConditionDeadline(UserCondition* condition, std::uint64_t flags, const void* timeArgument, std::optional<std::uint64_t>& deadlineNanos, TimedWait::CivilClockWait& civil) {
     deadlineNanos.reset();
     if (timeArgument == nullptr) {
@@ -922,18 +976,33 @@ int ConditionDeadline(UserCondition* condition, std::uint64_t flags, const void*
         const int clock = (flags & CVWAIT_CLOCKID) != 0 ? static_cast<int>(std::atomic_ref<std::uint32_t>(condition->clockId).load()) : GUEST_CLOCK_REALTIME;
         if (!KernelClockStandsStillInPauses(clock)) civil.Engage();
         KernelTimespec now{};
-        clock_gettime_nid_postfix(clock, &now);
-        remaining = SaturatingNanos(timeout.tv_sec - now.tv_sec, timeout.tv_nsec - now.tv_nsec);
+        if (clock_gettime_nid_postfix(clock, &now) != 0) {
+            const int err = *__error_nid_postfix();
+            return err != 0 ? err : GUEST_EINVAL;
+        }
+        if (timeout.tv_sec < now.tv_sec) {
+            remaining = 0;
+        } else {
+            const std::uint64_t secDiff = static_cast<std::uint64_t>(timeout.tv_sec) - static_cast<std::uint64_t>(now.tv_sec);
+            if (secDiff >= UNBOUNDED_WAIT_NANOS / NANOS_PER_SECOND) {
+                remaining = UNBOUNDED_WAIT_NANOS;
+            } else {
+                remaining = SaturatingNanos(static_cast<std::int64_t>(secDiff), timeout.tv_nsec - now.tv_nsec);
+            }
+        }
     }
     if (remaining < UNBOUNDED_WAIT_NANOS) {
-        deadlineNanos = TimedWait::ClockNanos() + remaining;
+        const std::uint64_t clockNow = TimedWait::ClockNanos();
+        deadlineNanos = remaining > std::numeric_limits<std::uint64_t>::max() - clockNow
+            ? std::numeric_limits<std::uint64_t>::max()
+            : clockNow + remaining;
     }
     return 0;
 }
 
 int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flags, const void* timeArgument, const void* caller) {
-    if (condition == nullptr) {
-        return GUEST_EFAULT;
+    if (const int error = CheckCondition(condition); error != 0) {
+        return error;
     }
     if (const int error = CheckMutex(mutex); error != 0) {
         return error;
@@ -973,17 +1042,32 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
             } else {
                 waiter.condition.WaitUntil(lock, *deadline, isWoken);
             }
-            exitCleanup.Unregister();
             if (traceEnabled) {
                 waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
             }
         }
+        exitCleanup.Unregister();
         woken = waiter.woken;
         if (!woken) {
             auto& current = bucket.waiters[key];
             current.erase(&waiter);
             if (current.empty()) {
                 bucket.waiters.erase(key);
+                std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(0);
+            }
+        } else if (error != 0) {
+            const auto entry = bucket.waiters.find(key);
+            if (entry != bucket.waiters.end()) {
+                auto& current = entry->second;
+                AddressWaiter* next = current.front();
+                current.pop_front();
+                next->woken = true;
+                next->condition.NotifyOne();
+                if (current.empty()) {
+                    bucket.waiters.erase(entry);
+                    std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(0);
+                }
+            } else {
                 std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(0);
             }
         }
@@ -998,8 +1082,8 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
 }
 
 int ConditionWake(UserCondition* condition, bool all) {
-    if (condition == nullptr) {
-        return GUEST_EFAULT;
+    if (const int error = CheckCondition(condition); error != 0) {
+        return error;
     }
     const auto key = reinterpret_cast<std::uintptr_t>(condition);
     DeferringDelivery([&] {
@@ -1031,6 +1115,10 @@ int CheckRwlock(UserRwlock* rwlock) {
     }
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(rwlock))) {
         APS5_INVALID_ARG_EX;
+    }
+    if (!AddressWritable(&rwlock->state) || !TryLoadAddressValue(&rwlock->flags) ||
+        !AddressWritable(&rwlock->blockedReaders) || !AddressWritable(&rwlock->blockedWriters)) {
+        return GUEST_EFAULT;
     }
     return 0;
 }
