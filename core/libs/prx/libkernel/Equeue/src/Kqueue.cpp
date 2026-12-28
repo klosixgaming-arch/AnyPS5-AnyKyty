@@ -728,7 +728,10 @@ std::optional<std::uint64_t> ScanDeadline(const KernelTimespec& timeout) {
         return std::nullopt;
     }
     const std::uint64_t span = static_cast<std::uint64_t>(timeout.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(timeout.tv_nsec);
-    return TimedWait::NowNanos() + span;
+    const std::uint64_t now = TimedWait::ClockNanos();
+    return span > std::numeric_limits<std::uint64_t>::max() - now
+        ? std::numeric_limits<std::uint64_t>::max()
+        : now + span;
 }
 
 }

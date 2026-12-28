@@ -272,12 +272,33 @@ void KernelEqueuePrivate::ReleaseWatched(WaitSet& wait, GuestSockets::WakerState
     wait.queues.clear();
 }
 
+static std::uint64_t ClockDeadlineAfter(std::uint64_t span) {
+    const std::uint64_t now = TimedWait::ClockNanos();
+    const std::uint64_t candidate = span > std::numeric_limits<std::uint64_t>::max() - now
+        ? std::numeric_limits<std::uint64_t>::max()
+        : now + span;
+    return candidate == 0 ? 1 : candidate;
+}
+
+static std::uint64_t HostDeadlineFromClock(std::uint64_t clockDeadline) {
+    if (clockDeadline == 0) {
+        return 0;
+    }
+    const std::uint64_t clockNow = TimedWait::ClockNanos();
+    const std::uint64_t hostNow = TimedWait::NowNanos();
+    const std::uint64_t remaining = clockDeadline > clockNow ? clockDeadline - clockNow : 0;
+    const std::uint64_t candidate = remaining > std::numeric_limits<std::uint64_t>::max() - hostNow
+        ? std::numeric_limits<std::uint64_t>::max()
+        : hostNow + remaining;
+    return candidate == 0 ? 1 : candidate;
+}
+
 void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock, std::uint64_t deadlineNanos) {
     GuestSockets::WakerState* const waker = GuestSockets::CurrentWaker();
     WaitSet wait;
     GatherInterests(wait, waker, false);
     if (wait.repoll) {
-        const std::uint64_t soon = TimedWait::NowNanos() + FileRepollNs;
+        const std::uint64_t soon = ClockDeadlineAfter(FileRepollNs);
         if (deadlineNanos == 0 || deadlineNanos > soon) {
             deadlineNanos = soon;
         }
@@ -293,14 +314,15 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
         if (wait.nearestTimerNs != std::numeric_limits<uint64_t>::max()) {
             const uint64_t nowMonotonic = MonotonicNs();
             const uint64_t remainingNs = wait.nearestTimerNs > nowMonotonic ? wait.nearestTimerNs - nowMonotonic : 0;
-            const uint64_t timerDeadline = TimedWait::NowNanos() + std::clamp<uint64_t>(remainingNs, 1000, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) * 1000ULL);
+            const uint64_t timerDeadline = ClockDeadlineAfter(std::clamp<uint64_t>(remainingNs, 1000, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) * 1000ULL));
             deadlineNanos = deadlineNanos == 0 ? timerDeadline : std::min(deadlineNanos, timerDeadline);
         }
     }
+    const std::uint64_t hostDeadline = HostDeadlineFromClock(deadlineNanos);
     lock.unlock();
     bool waited = false;
     try {
-        waited = GuestSockets::WaitAny(wait.interests, deadlineNanos);
+        waited = GuestSockets::WaitAny(wait.interests, hostDeadline);
     } catch (...) {
         ReleaseWatched(wait, waker);
         lock.lock();
@@ -506,7 +528,7 @@ int KernelEqueuePrivate::WaitForEventsUntil(KernelEvent* ev, int num, std::uint6
         if (deadline == 0) {
             uint32_t timerWait = 0;
             const bool hasTimer = NextTimerWaitMicros(MonotonicNs(), &timerWait);
-            const std::uint64_t wake = hasTimer ? TimedWait::NowNanos() + static_cast<std::uint64_t>(timerWait) * 1000ULL : 0;
+            const std::uint64_t wake = hasTimer ? ClockDeadlineAfter(static_cast<std::uint64_t>(timerWait) * 1000ULL) : 0;
             if (polling) {
                 WaitForDescriptors(lock, wake);
             } else if (hasTimer) {
@@ -517,11 +539,14 @@ int KernelEqueuePrivate::WaitForEventsUntil(KernelEvent* ev, int num, std::uint6
         } else {
             uint32_t timerWait = 0;
             const bool hasTimer = NextTimerWaitMicros(MonotonicNs(), &timerWait);
-            const std::uint64_t now = TimedWait::NowNanos();
+            const std::uint64_t now = TimedWait::ClockNanos();
             if (now >= deadline) {
                 return 0;
             }
-            const std::uint64_t timerDeadline = now + static_cast<std::uint64_t>(timerWait) * 1000ULL;
+            const std::uint64_t timerSpan = static_cast<std::uint64_t>(timerWait) * 1000ULL;
+            const std::uint64_t timerDeadline = timerSpan > std::numeric_limits<std::uint64_t>::max() - now
+                ? std::numeric_limits<std::uint64_t>::max()
+                : now + timerSpan;
             const std::uint64_t wake = hasTimer ? std::min(deadline, timerDeadline) : deadline;
             if (polling) {
                 WaitForDescriptors(lock, wake);
