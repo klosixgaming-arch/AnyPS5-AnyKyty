@@ -169,11 +169,37 @@ private:
 		return {dst, dwords};
 	}
 
-	[[nodiscard]] bool IndirectRegistersReadable(std::span<const uint32_t> body) const {
-		if (body.size() != 4) return false;
-		const uint64_t address = (body[0] & 0xfffffffcu) | (static_cast<uint64_t>(body[1]) << 32u);
-		const uint32_t count   = body[3] & 0x3fffu;
-		return count == 0 || m_renderer.IsMapped(address, uint64_t {count} * 8u);
+	void ApplyIndirectRegisters(uint32_t header, std::span<const uint32_t> body, cp_op_parser_func_t handler) {
+		if (body.size() != 4) {
+			Stop(SubmitScanEnd::Unreadable);
+			return;
+		}
+		const uint32_t count = body[3] & 0x3fffu;
+		if (count == 0) {
+			return;
+		}
+		const uint64_t address     = (body[0] & 0xfffffffcu) | (static_cast<uint64_t>(body[1]) << 32u);
+		const bool     interleaved = (body[2] & Pm4::LOAD_REG_INDEX_OFFSET_AND_DATA) != 0u;
+		const uint32_t dwords      = count * (interleaved ? 2u : 1u);
+		const uint64_t bytes       = uint64_t {dwords} * sizeof(uint32_t);
+		const auto     cpu_visible = [&] {
+			return !LibKernel::Memory::MayFaultOnGpuRead(address, bytes) &&
+			       !LibKernel::Memory::TextureGpuModified(address, bytes);
+		};
+		if (address == 0 || !m_renderer.IsMapped(address, bytes) || !cpu_visible()) {
+			Stop(SubmitScanEnd::Unreadable);
+			return;
+		}
+		RawDwordBuffer scratch;
+		uint32_t*      dst = scratch.Ensure(dwords);
+		if (!LibKernel::Memory::TryReadBacking(address, dst, bytes) || !cpu_visible()) {
+			Stop(SubmitScanEnd::Unreadable);
+			return;
+		}
+		const auto                  ptr = reinterpret_cast<uintptr_t>(dst);
+		const std::array<uint32_t, 4> patched {static_cast<uint32_t>(ptr), static_cast<uint32_t>(ptr >> 32u), body[2],
+		                                       body[3]};
+		Apply(header, patched, handler);
 	}
 
 	void Apply(uint32_t header, std::span<const uint32_t> body, cp_op_parser_func_t handler) {
@@ -191,11 +217,7 @@ private:
 			case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
 			case Pm4::IT_SET_SH_REG_INDIRECT:
 			case Pm4::IT_SET_UCONFIG_REG_INDIRECT:
-				if (!IndirectRegistersReadable(body)) {
-					Stop(SubmitScanEnd::Unreadable);
-					return;
-				}
-				Apply(header, body, g_cp_op_func[opcode]);
+				ApplyIndirectRegisters(header, body, g_cp_op_func[opcode]);
 				break;
 			case Pm4::IT_SET_UCONFIG_REG:
 			case Pm4::IT_SET_UCONFIG_REG_INDEX:

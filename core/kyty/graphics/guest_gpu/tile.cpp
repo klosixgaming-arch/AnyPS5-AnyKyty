@@ -357,11 +357,30 @@ bool TileGetTiledTextureLayout(const TileSurfaceDescription& description, TileSu
 			mip.tail_y        = tail.locations[level - result.first_tail_level].y;
 			continue;
 		}
-		mip.padded_width  = Common::AlignUp(std::max(ShiftCeil(width0, level), 1u), block.block_width);
-		mip.padded_height = Common::AlignUp(std::max(ShiftCeil(height0, level), 1u), block.block_height);
-		mip.size = static_cast<uint64_t>(block.block_depth) * mip.padded_width * mip.padded_height *
-		           block.bytes_per_element;
+		const uint64_t aligned_w =
+		    Common::AlignUp(static_cast<uint64_t>(std::max(ShiftCeil(width0, level), 1u)),
+		                    static_cast<uint64_t>(block.block_width));
+		const uint64_t aligned_h =
+		    Common::AlignUp(static_cast<uint64_t>(std::max(ShiftCeil(height0, level), 1u)),
+		                    static_cast<uint64_t>(block.block_height));
+		if (aligned_w > UINT32_MAX || aligned_h > UINT32_MAX) {
+			return false;
+		}
+		mip.padded_width  = static_cast<uint32_t>(aligned_w);
+		mip.padded_height = static_cast<uint32_t>(aligned_h);
+		const uint64_t depth_w = static_cast<uint64_t>(block.block_depth) * aligned_w;
+		if (aligned_h != 0 && depth_w > UINT64_MAX / aligned_h) {
+			return false;
+		}
+		const uint64_t texels = depth_w * aligned_h;
+		if (block.bytes_per_element != 0 && texels > UINT64_MAX / block.bytes_per_element) {
+			return false;
+		}
+		mip.size   = texels * block.bytes_per_element;
 		mip.offset = offset;
+		if (mip.size > UINT64_MAX - offset) {
+			return false;
+		}
 		offset += mip.size;
 	}
 	if (offset > UINT64_MAX / block_slices) {

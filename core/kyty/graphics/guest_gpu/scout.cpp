@@ -227,6 +227,7 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
         const auto address = ((low | high << 32u) & 0x0000fffffffffffcull) + (offset & ~3u) +
                              static_cast<uint64_t>(int64_t {immediate});
         const auto end = address + count * 4ull;
+        if (count == 0 || end <= address) return Loss::Refused;
         for (auto page = address >> 14u; page <= (end - 1) >> 14u; ++page) {
             auto& seen = state.mapped[page & 2047u];
             if (seen == page) continue;

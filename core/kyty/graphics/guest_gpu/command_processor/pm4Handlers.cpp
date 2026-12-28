@@ -984,12 +984,11 @@ KYTY_CP_OP_PARSER(CpOpSetBase) {
 
 	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 4u);
 
-	auto base_index = buffer[0] & 0xfu;
-	auto base_addr  = (buffer[1] & ~0x7ull) | (static_cast<uint64_t>(buffer[2] & 0xffffu) << 32u);
-	auto shader_type = (cmd_id >> 1u) & 0x3u;
+	auto base_index  = buffer[0] & 0xfu;
+	auto base_addr   = (buffer[1] & ~0x7ull) | (static_cast<uint64_t>(buffer[2] & 0xffffu) << 32u);
+	auto shader_type = (cmd_id >> 1u) & 0x1u;
 
 	EXIT_NOT_IMPLEMENTED(base_index != 1u);
-	EXIT_NOT_IMPLEMENTED(shader_type > 1u);
 
 	if (shader_type == 0u) {
 		cp.SetDrawIndirectArgsBaseAddress(base_addr);
