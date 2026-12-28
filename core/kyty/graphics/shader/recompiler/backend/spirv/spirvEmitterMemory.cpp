@@ -674,8 +674,19 @@ uint32_t BdaGroupDwordPointer(EmitterState& state, const BdaGroupPointers& group
 }
 
 uint32_t LoadGroupedBda(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem, const BdaGroupPlan& plan) {
-	auto&      state  = ctx.state;
-	const auto active = plan.scalar ? ConstantBool(state, true) : ctx.Arg(inst, inst.NumArgs() - 1);
+	auto&    state  = ctx.state;
+	uint32_t active = ConstantBool(state, true);
+	if (!plan.scalar) {
+		const size_t exec_index = inst.NumArgs() - 1u;
+		active                  = ctx.Arg(inst, exec_index);
+		if (state.lane_count == 2u && state.pair_shared.contains(&inst)) {
+			const auto exec_val = inst.Arg(exec_index).Resolve();
+			if (!exec_val.IsImmediate() && !state.pair_shared.contains(exec_val.TryInstruction())) {
+				active = Binary(state, spv::OpLogicalOr, TypeBool(state), active,
+				                ctx.HalfArg(inst, exec_index, 1u));
+			}
+		}
+	}
 	auto       found  = ctx.bda_groups.find(plan.leader);
 	if (found == ctx.bda_groups.end() || found->second.epoch != state.block_epoch) {
 		found = ctx.bda_groups.insert_or_assign(plan.leader, EmitBdaGroup(ctx, plan, GuestAddress(ctx, inst, mem), active)).first;
