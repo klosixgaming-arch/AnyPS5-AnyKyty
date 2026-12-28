@@ -3477,9 +3477,11 @@ public:
         slot->state.store(Queued, std::memory_order_release);
         ReleaseSemaphore(_wake, 1, nullptr);
         WaitForSingleObject(slot->done, INFINITE);
+        const bool resolved = slot->resolved;
+        slot->resolved = false;
         slot->thread.store(0, std::memory_order_release);
         slot->state.store(Free, std::memory_order_release);
-        return true;
+        return resolved;
     }
 
     void Rearm() {
@@ -3540,6 +3542,7 @@ private:
         std::atomic<DWORD> thread{0};
         std::uintptr_t page = 0;
         HANDLE done = nullptr;
+        bool resolved = false;
     };
 
     struct Trap {
@@ -3629,10 +3632,13 @@ private:
                 if (!slot.state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel)) continue;
                 const auto page = slot.page;
                 waitForResolving(page, page + PageBytes);
+                bool ok = true;
                 try {
                     resolve(page, page + PageBytes);
                 } catch (...) {
+                    ok = false;
                 }
+                slot.resolved = ok;
                 slot.state.store(Done, std::memory_order_release);
                 ReleaseSemaphore(slot.done, 1, nullptr);
             }
