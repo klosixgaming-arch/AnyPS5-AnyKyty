@@ -9,6 +9,10 @@
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -46,14 +50,11 @@ const std::uint32_t* IndirectTarget(std::uint32_t low, std::uint32_t high) {
     return reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(low & ~3u) | (static_cast<std::uintptr_t>(high & 0xffffu) << 32u));
 }
 
+#if !defined(_WIN32) && !defined(__linux__)
 bool ReadableMappedRange(const void* pointer, std::size_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     if (address == 0 || (address & 3u) != 0) return false;
-#ifdef _WIN32
-    const std::uintptr_t page = 0x1000;
-#else
     const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
-#endif
     if (page == 0 || address > std::numeric_limits<std::uintptr_t>::max() - page ||
         bytes > std::numeric_limits<std::uintptr_t>::max() - address - page) {
         return false;
@@ -61,21 +62,26 @@ bool ReadableMappedRange(const void* pointer, std::size_t bytes) {
     if (bytes == 0) return true;
     const auto begin = address & ~(page - 1u);
     const auto end = (address + bytes + page - 1u) & ~(page - 1u);
-#ifdef _WIN32
-    constexpr DWORD readableMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    for (auto cursor = begin; cursor < end;) {
-        MEMORY_BASIC_INFORMATION memory{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) ||
-            memory.State != MEM_COMMIT || (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
-            (memory.Protect & readableMask) == 0) {
-            return false;
-        }
-        cursor = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
-    }
-    return true;
-#else
     return msync(reinterpret_cast<void*>(begin), end - begin, MS_ASYNC) == 0;
+}
+#endif
+
+bool ReadMappedIndirect(const void* pointer, void* destination, std::size_t bytes) {
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (address == 0 || (address & 3u) != 0) return false;
+    if (bytes == 0) return true;
+#ifdef _WIN32
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), pointer, destination, bytes, &copied) != 0 && copied == bytes;
+#elif defined(__linux__)
+    iovec local{destination, bytes};
+    iovec remote{const_cast<void*>(pointer), bytes};
+    const auto copied = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
+#else
+    if (!ReadableMappedRange(pointer, bytes)) return false;
+    std::memcpy(destination, pointer, bytes);
+    return true;
 #endif
 }
 
@@ -100,15 +106,11 @@ std::optional<std::uint32_t> ScanIndirect(std::span<const std::uint32_t> command
             }
             if (target != nullptr && targetWords != 0 && targetWords <= budget) {
                 const auto bytes = targetWords * sizeof(std::uint32_t);
-                if (read != nullptr) {
-                    std::vector<std::uint32_t> copy(targetWords);
-                    if (read(target, copy.data(), bytes)) {
-                        budget -= targetWords;
-                        if (const auto token = ScanIndirect(copy, pending, depth + 1, budget, read)) return token;
-                    }
-                } else if (ReadableMappedRange(target, bytes)) {
+                std::vector<std::uint32_t> copy(targetWords);
+                const bool ok = read != nullptr ? read(target, copy.data(), bytes) : ReadMappedIndirect(target, copy.data(), bytes);
+                if (ok) {
                     budget -= targetWords;
-                    if (const auto token = ScanIndirect(std::span(target, targetWords), pending, depth + 1, budget, read)) return token;
+                    if (const auto token = ScanIndirect(copy, pending, depth + 1, budget, read)) return token;
                 }
             }
         }
