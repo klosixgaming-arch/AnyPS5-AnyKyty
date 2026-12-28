@@ -284,6 +284,9 @@ void IndirectWriteTables::NoteWrites(std::span<const uint64_t> pages) {
 		std::sort(sorted, sorted + pages.size());
 	}
 	const auto emit_run = [&](uint64_t start, uint64_t end) {
+		if (end <= start) {
+			return;
+		}
 		bool targeted = false;
 		m_targets.ForEachInRange(start, end - start, [&](uint64_t begin, uint64_t finish) {
 			targeted = true;
