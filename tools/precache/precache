@@ -609,7 +609,7 @@ def excluded_device(policy_path, cache):
                     if match and match[1] in denied:
                         return key
     header = bytes.fromhex(policy['shader_header'])
-    if len(header) not in (26, 34, 37):
+    if len(header) not in (26, 34, 37, 50):
         raise ValueError('invalid shader store header in driver exclusion policy')
     decompress = zstd_decoder()
     for store in cache.glob('*.shaders'):
@@ -617,6 +617,8 @@ def excluded_device(policy_path, cache):
             if stream.read(len(header)) != header:
                 return key
             while frame := stream.read(16):
+                if len(frame) != 16:
+                    raise ValueError('truncated shader store frame')
                 compressed, size, _ = struct.unpack('<IIQ', frame)
                 if not 0 < compressed < 256 * 1024**2 or not 13 <= size < 1024**3:
                     raise ValueError('invalid shader store frame')

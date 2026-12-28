@@ -1,6 +1,7 @@
 import argparse
-import fcntl
 import os
+if os.name != "nt":
+    import fcntl
 import re
 import shutil
 import struct
@@ -130,6 +131,8 @@ def verdict(summary, code, timed_out, tolerated, min_found, max_seconds):
     if summary["loaded_mb"] is None or summary["invalidated"]:
         problems.append("driver cache not loaded")
     untolerated = {key: count for key, count in summary["unresolved_reasons"].items() if key[1] not in tolerated}
+    tolerated_compute = sum(count for (kind, reason), count in summary["unresolved_reasons"].items()
+                            if kind == "compute" and reason in tolerated)
     if untolerated:
         problems.append("unresolved " + ", ".join(f"{kind} {reason} {count}"
                                                   for (kind, reason), count in sorted(untolerated.items())))
@@ -149,6 +152,8 @@ def verdict(summary, code, timed_out, tolerated, min_found, max_seconds):
             problems.append(f"startup built {built} modules, {graphics} graphics and {compute} compute pipelines")
         if graphics_failed:
             problems.append(f"{graphics_failed} graphics pipelines failed")
+        if compute_failed > tolerated_compute:
+            problems.append(f"{compute_failed} compute pipelines failed")
         if known + cached < min_found:
             problems.append(f"only {known + cached} pipelines found (minimum {min_found})")
     return problems

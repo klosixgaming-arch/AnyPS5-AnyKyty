@@ -18,6 +18,39 @@ import time
 if os.name == "nt":
     import _winapi
     import msvcrt
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _lock_file_ex = _kernel32.LockFileEx
+    _lock_file_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_Overlapped),
+    ]
+    _lock_file_ex.restype = ctypes.c_int
+    _unlock_file_ex = _kernel32.UnlockFileEx
+    _unlock_file_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_Overlapped),
+    ]
+    _unlock_file_ex.restype = ctypes.c_int
+    LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+    LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+    ERROR_LOCK_VIOLATION = 33
 else:
     import fcntl
 
@@ -43,27 +76,24 @@ LINK_TAGS = {IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_
 
 @contextlib.contextmanager
 def file_lock(path, exclusive=True, wait=True):
-    with open(path, "a") as handle:
+    with open(path, "a+") as handle:
         if os.name == "nt":
-            handle.seek(0)
-            while True:
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as error:
-                    if error.errno not in (errno.EACCES, errno.EDEADLOCK):
-                        raise
-                    if not wait:
-                        raise BlockingIOError(errno.EWOULDBLOCK, "locked", path) from error
-                time.sleep(0.1)
+            osf = msvcrt.get_osfhandle(handle.fileno())
+            flags = (LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0) | (0 if wait else LOCKFILE_FAIL_IMMEDIATELY)
+            overlapped = _Overlapped()
+            if not _lock_file_ex(osf, flags, 0, 1, 0, ctypes.byref(overlapped)):
+                winerror = ctypes.get_last_error()
+                if not wait and winerror == ERROR_LOCK_VIOLATION:
+                    raise BlockingIOError(errno.EWOULDBLOCK, "locked", path)
+                raise ctypes.WinError(winerror)
         else:
             fcntl.flock(handle, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (0 if wait else fcntl.LOCK_NB))
         try:
             yield
         finally:
             if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                overlapped = _Overlapped()
+                _unlock_file_ex(osf, 0, 1, 0, ctypes.byref(overlapped))
             else:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
@@ -420,6 +450,7 @@ def same_driver_cache(left, right):
 
 
 def link_binary(source, target):
+    link_fallback = (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.ENOTSUP, errno.EINVAL)
     try:
         os.link(source, target)
         return "linked"
@@ -428,15 +459,23 @@ def link_binary(source, target):
     except FileNotFoundError:
         return "gone"
     except OSError as error:
-        if error.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.ENOTSUP):
+        if error.errno not in link_fallback:
             raise
     tmp = target + f".{os.getpid()}.seed.tmp"
     try:
         shutil.copyfile(source, tmp)
-        os.link(tmp, target)
+        try:
+            os.link(tmp, target)
+            return "copied"
+        except FileExistsError:
+            return "present"
+        except OSError as error:
+            if error.errno not in link_fallback:
+                raise
+        if os.path.exists(target):
+            return "present"
+        os.replace(tmp, target)
         return "copied"
-    except FileExistsError:
-        return "present"
     except FileNotFoundError:
         return "gone"
     finally:
@@ -616,6 +655,17 @@ def find_matching_shader_store(cache, title, stamp):
     return max(candidates, key=lambda p: (os.stat(p).st_mtime_ns, p == base, os.path.getsize(p)))
 
 
+def shader_store_paths(directory, title):
+    if not os.path.isdir(directory):
+        return []
+    pattern = re.compile(re.escape(title) + r"(?:\.[0-9a-f]{16})?\.shaders$")
+    return sorted(
+        os.path.join(directory, name)
+        for name in os.listdir(directory)
+        if pattern.fullmatch(name) and os.path.isfile(os.path.join(directory, name))
+    )
+
+
 def checkpoint(store, cache, stamp, recovering):
     profile = session_profile(cache)
     target = store.binary_dir(stamp, profile)
@@ -625,7 +675,7 @@ def checkpoint(store, cache, stamp, recovering):
     saved = []
     with store.locked():
         os.makedirs(target, exist_ok=True)
-        previous = os.path.join(target, store.title + ".shaders")
+        previous = os.path.join(target, os.path.basename(native))
         if os.path.isfile(previous):
             size = os.path.getsize(previous)
             save_store = os.path.getsize(native) > size and follows_native_store(native, previous)
@@ -897,14 +947,12 @@ def cmd_drop(args):
     stores = list(args.store)
     if args.stamp:
         for profile in ("default", "emulated"):
-            stores.append(os.path.join(store.binary_dir(args.stamp, profile), store.title + ".shaders"))
+            directory = store.binary_dir(args.stamp, profile)
+            matched = shader_store_paths(directory, store.title)
+            stores.extend(matched if matched else [os.path.join(directory, store.title + ".shaders")])
     for cache in args.cache:
-        pattern = re.compile(re.escape(store.title) + r"(?:\.[0-9a-f]{16})?\.shaders$")
-        matched = [os.path.join(cache, name) for name in os.listdir(cache) if pattern.fullmatch(name)] if os.path.isdir(cache) else []
-        if matched:
-            stores.extend(sorted(matched))
-        else:
-            stores.append(os.path.join(cache, store.title + ".shaders"))
+        matched = shader_store_paths(cache, store.title)
+        stores.extend(matched if matched else [os.path.join(cache, store.title + ".shaders")])
     with store.locked():
         for path in dict.fromkeys(os.path.abspath(p) for p in manifests):
             result = drop_from_manifest(path, hashes)
@@ -1013,7 +1061,7 @@ def cmd_gc(args):
                 store.binary_dir(stamp, requested)
                 for profile in ("default", "emulated"):
                     directory = store.binary_dir(stamp, profile)
-                    if profile != requested and not os.path.isfile(os.path.join(directory, store.title + ".shaders")):
+                    if profile != requested and not shader_store_paths(directory, store.title):
                         continue
                     index = override if profile == requested and override else os.path.join(directory, BINARY_INDEX)
                     device, names = read_binary_index(index, stamp, digest, profile)

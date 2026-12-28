@@ -323,15 +323,28 @@ void ReportProgress(unsigned second, const Backlog& backlog, const Common::HostS
 	std::fputs(row.c_str(), stderr);
 }
 
+bool IsShaderStoreFile(const std::string& name, const std::string& title) {
+	std::string_view view(name);
+	if (view.ends_with(".idx")) view.remove_suffix(4);
+	if (!view.ends_with(".shaders")) return false;
+	view.remove_suffix(8);
+	if (view == title) return true;
+	if (view.size() != title.size() + 17 || !view.starts_with(title) || view[title.size()] != '.') return false;
+	const std::string_view hex = view.substr(title.size() + 1);
+	return std::all_of(hex.begin(), hex.end(), [](unsigned char c) {
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+	});
+}
+
 bool HasComputeProbeInputs() {
 	const auto directory = std::filesystem::path("_PipelineCache");
 	const auto stem = g_title + "_" + g_version;
 	const auto manifest = directory / (stem + ".shared.kpm");
 	const auto code = directory / (stem + ".code");
-	const auto store = directory / (g_title + ".shaders");
 	std::error_code error;
 	for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
-		if (it->path() != manifest && it->path() != code && it->path() != store) return false;
+		const auto& path = it->path();
+		if (path != manifest && path != code && !IsShaderStoreFile(path.filename().string(), g_title)) return false;
 	}
 	if (error || !std::filesystem::is_regular_file(code, error)) return false;
 	std::ifstream input(manifest);

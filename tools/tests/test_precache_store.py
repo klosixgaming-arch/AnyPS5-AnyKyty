@@ -1,7 +1,9 @@
 from pathlib import Path
+import argparse
 import contextlib
 import ctypes
 import ctypes.util
+import errno
 import io
 import os
 import shlex
@@ -802,12 +804,136 @@ class ShaderStoreTieBreakerAndDropIndexTest(unittest.TestCase):
             raw += struct.pack("<I", 0)
             raw += struct.pack("<Q", 0x1234)
             payload = compress(bytes(raw))
-            frame = cache_store.STORE_FRAME.pack(len(raw), len(payload), digest(payload, len(payload))) + payload
+            frame = cache_store.STORE_FRAME.pack(len(payload), len(raw), digest(payload, len(payload))) + payload
             store_path.write_bytes(header + frame)
             idx_path.write_bytes(b"stale-index")
             result = cache_store.drop_from_store(str(store_path), {0xCAFEBABE})
             self.assertEqual(result, (1, 1, 0, 0))
             self.assertFalse(idx_path.exists())
+
+    def test_file_lock_allows_concurrent_shared_locks_and_blocks_exclusive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lock_path = os.path.join(folder, "lock")
+            with cache_store.file_lock(lock_path, exclusive=False, wait=False):
+                with cache_store.file_lock(lock_path, exclusive=False, wait=False):
+                    with self.assertRaises(BlockingIOError):
+                        with cache_store.file_lock(lock_path, exclusive=True, wait=False):
+                            pass
+            with cache_store.file_lock(lock_path, exclusive=True, wait=False):
+                with self.assertRaises(BlockingIOError):
+                    with cache_store.file_lock(lock_path, exclusive=False, wait=False):
+                        pass
+
+    def test_link_binary_falls_back_to_replace_when_hardlinks_unsupported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "src.bin")
+            target = os.path.join(folder, "dst.bin")
+            Path(source).write_bytes(b"payload")
+            original_link = os.link
+
+            def deny_link(src, dst):
+                raise OSError(errno.EINVAL, "hardlinks unsupported")
+
+            os.link = deny_link
+            try:
+                self.assertEqual(cache_store.link_binary(source, target), "copied")
+                self.assertEqual(Path(target).read_bytes(), b"payload")
+                self.assertEqual(cache_store.link_binary(source, target), "present")
+            finally:
+                os.link = original_link
+
+    def test_checkpoint_preserves_profile_hashed_store_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = os.path.join(folder, "store")
+            cache = os.path.join(folder, "cache")
+            os.makedirs(cache)
+            stamp = "0x1122334455667788"
+            hashed_name = "PPSA00001.0123456789abcdef.shaders"
+            Path(cache, hashed_name).write_bytes(struct.pack("<Q", int(stamp, 16)) + b"data")
+            store = cache_store.Store(root, stem="PPSA00001_01.000", title="PPSA00001")
+            cache_store.checkpoint(store, cache, stamp, recovering=False)
+            saved = os.path.join(store.binary_dir(stamp, "default"), hashed_name)
+            self.assertTrue(os.path.isfile(saved))
+            self.assertFalse(os.path.exists(os.path.join(store.binary_dir(stamp, "default"), "PPSA00001.shaders")))
+
+    def test_cmd_gc_retains_binaries_for_profile_hashed_sibling_profile(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = os.path.join(folder, "store")
+            store = cache_store.Store(root, stem="PPSA00001_01.000", title="PPSA00001")
+            os.makedirs(store.shared)
+            os.makedirs(store.compute_binaries)
+            cache_store.write_kpm(store.kpm, {}, [], {})
+            digest = cache_store.manifest_digest(store.kpm)
+            stamp = "0x1122334455667788"
+            device = "0123456789abcdef"
+            default_key = f"{device}-0000000000000001.bin"
+            emulated_key = f"{device}-0000000000000002.bin"
+            stale_key = f"{device}-0000000000000003.bin"
+            for name in (default_key, emulated_key, stale_key):
+                Path(store.compute_binaries, name).write_bytes(b"bin")
+            default_dir = store.binary_dir(stamp, "default")
+            emulated_dir = store.binary_dir(stamp, "emulated")
+            os.makedirs(default_dir)
+            os.makedirs(emulated_dir)
+            Path(default_dir, "PPSA00001.shaders").write_bytes(struct.pack("<Q", int(stamp, 16)) + b"def")
+            Path(emulated_dir, "PPSA00001.aaaaaaaaaaaaaaaa.shaders").write_bytes(struct.pack("<Q", int(stamp, 16)) + b"emu")
+            Path(default_dir, cache_store.BINARY_INDEX).write_text(
+                f"{stamp} {digest} default {device} 1\n{default_key}\n", encoding="ascii"
+            )
+            Path(emulated_dir, cache_store.BINARY_INDEX).write_text(
+                f"{stamp} {digest} emulated {device} 1\n{emulated_key}\n", encoding="ascii"
+            )
+            args = argparse.Namespace(root=root, stem=store.stem, title=store.title, stamp=stamp, index=None, also_index=[], dry_run=False)
+            with unittest.mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("KYTY_RAY_TRACING", None)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cache_store.cmd_gc(args)
+            self.assertTrue(os.path.isfile(os.path.join(store.compute_binaries, default_key)))
+            self.assertTrue(os.path.isfile(os.path.join(store.compute_binaries, emulated_key)))
+            self.assertFalse(os.path.exists(os.path.join(store.compute_binaries, stale_key)))
+
+    def test_startup_gate_verdict_flags_untolerated_compute_failures(self):
+        import startup_gate
+        summary = {
+            "compiles": {},
+            "refused": 0,
+            "loaded_mb": 100.0,
+            "invalidated": False,
+            "release": "partial",
+            "elapsed": 1.0,
+            "unresolved": (0, 0, 0, 0),
+            "unresolved_reasons": {("compute", "traversal_failed"): 1},
+            "startup": (0, 100, 0, 0, 500, 0, 0, 600, 2),
+        }
+        problems = startup_gate.verdict(summary, 0, False, {"traversal_failed"}, 1000, 60.0)
+        self.assertIn("2 compute pipelines failed", problems)
+        summary["startup"] = (0, 100, 0, 0, 500, 0, 0, 600, 1)
+        self.assertEqual(startup_gate.verdict(summary, 0, False, {"traversal_failed"}, 1000, 60.0), [])
+
+    @unittest.skipUnless(libraries_available(), "libzstd and libxxhash are needed")
+    def test_cmd_drop_by_stamp_reaches_profile_hashed_store(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = os.path.join(folder, "store")
+            store = cache_store.Store(root, stem="PPSA00001_01.000", title="PPSA00001")
+            os.makedirs(store.shared)
+            cache_store.write_kpm(store.kpm, {}, [], {})
+            stamp = "0x1122334455667788"
+            binary_dir = store.binary_dir(stamp, "default")
+            os.makedirs(binary_dir)
+            digest = cache_store.xxh3()
+            hashed_path = Path(binary_dir) / "PPSA00001.0123456789abcdef.shaders"
+            header = struct.pack("<Q", int(stamp, 16)) + b"hdr"
+            raw = bytearray([cache_store.STORE_RECORD_MODULE, 0, 0, 0, 0])
+            raw += struct.pack("<QII", 0xDEADBEEF, 0, 0)
+            raw += struct.pack("<I", 0)
+            raw += struct.pack("<Q", 0x1234)
+            payload = compress(bytes(raw))
+            frame = cache_store.STORE_FRAME.pack(len(payload), len(raw), digest(payload, len(payload))) + payload
+            hashed_path.write_bytes(header + frame)
+            code, out, _ = run("--root", root, "--stem", store.stem, "--title", store.title, "drop", "0xdeadbeef", "--stamp", stamp)
+            self.assertEqual(code, 0)
+            self.assertIn("1 modules", out)
+            self.assertEqual(hashed_path.read_bytes(), header)
 
 
 if __name__ == "__main__":
