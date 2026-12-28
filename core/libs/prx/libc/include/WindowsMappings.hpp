@@ -106,10 +106,13 @@ public:
 
     std::vector<std::pair<std::uintptr_t, std::size_t>> Commit(void* address, std::size_t bytes, DWORD protection, std::size_t granule, bool watched) {
         if (granule == 0) throw std::invalid_argument("guest memory commit granule is zero");
+        const auto start = reinterpret_cast<std::uintptr_t>(address);
+        settleTraps(start, bytes);
         std::vector<std::pair<std::uintptr_t, std::size_t>> created;
         const SiteLock lock(mutex, MappingLockCaller::Commit);
+        releaseTraps(start, start + bytes);
         forgetCollectable();
-        disown(reinterpret_cast<std::uintptr_t>(address), reinterpret_cast<std::uintptr_t>(address) + bytes);
+        disown(start, start + bytes);
         const DWORD flags = MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | (watched ? MEM_WRITE_WATCH : 0);
         const auto cut = [](std::uintptr_t at, std::size_t size, const char* operation) {
             if (!VirtualFree(reinterpret_cast<void*>(at), size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail(operation);
@@ -156,6 +159,7 @@ public:
                 cursor += size;
             } else {
                 if (memory.State != MEM_COMMIT) throw std::runtime_error("guest memory is not committed");
+                forgetArmed(cursor, stop);
                 for (auto mapped = views.lower_bound(cursor & ~(pageBytes - 1)); mapped != views.end() && mapped->first < stop; ++mapped) {
                     mapped->second.protection = protection;
                     publishView(mapped->first, mapped->second);
@@ -176,9 +180,10 @@ public:
     bool Protect(std::uintptr_t address, std::size_t bytes, DWORD protection, bool requireCommitted) {
         settleTraps(address, bytes);
         ReleaseReads(address, bytes);
-        std::unique_lock lock(mutex, std::defer_lock);
-        if (track.Enabled()) lock.lock();
+        const SiteLock lock(mutex, MappingLockCaller::SetProtection);
         const auto end = address + bytes;
+        releaseTraps(address, end);
+        forgetArmed(address, end);
         if (protection != PAGE_READWRITE) track.Bar(address, end, PageTrackOrigin::Protect);
         else track.Open(address, end);
         for (auto cursor = address; cursor < end;) {
@@ -426,6 +431,7 @@ public:
         settleTraps(address, bytes);
         const SiteLock lock(mutex, MappingLockCaller::SetProtection);
         releaseTraps(address, address + bytes);
+        forgetArmed(address, address + bytes);
         disown(address, address + bytes);
         if (protection != PAGE_READWRITE) track.Bar(address, address + bytes, PageTrackOrigin::SetProtection);
         else track.Open(address, address + bytes);
@@ -631,7 +637,7 @@ public:
     }
 
     void CloseHostWrite(std::uintptr_t address, std::size_t bytes, std::uint64_t token) {
-        if (token == 0) return;
+        if (token == 0 || token == emptyWriteToken || bytes == 0) return;
         if (token == unlockedWriteToken) leaveUnlockedWrite(address, bytes);
         else endHostWrite(address, bytes, true, (token >> 1) - 1);
     }
@@ -652,7 +658,10 @@ public:
     }
 
     bool beginHostWrite(std::uintptr_t address, std::size_t bytes, bool store, std::uint64_t* token) {
-        if (bytes == 0) return true;
+        if (bytes == 0) {
+            if (token != nullptr) *token = emptyWriteToken;
+            return true;
+        }
         if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return false;
         if (store) settleTraps(address, bytes);
         const bool ranged = rangedHostWrites();
@@ -701,6 +710,7 @@ public:
     }
 
     void endHostWrite(std::uintptr_t address, std::size_t bytes, bool store, std::uint64_t serial) {
+        if (bytes == 0) return;
         const bool ranged = rangedHostWrites();
         const SiteLock lock(mutex, LockSite::Other, ranged ? address : 0, ranged ? address + bytes : UINTPTR_MAX, MappingLockCaller::EndHostWrite);
         const auto end = address + bytes;
@@ -723,8 +733,9 @@ public:
 
     bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
-        if (ownedHostStores.empty() && waitingHostStores.empty()) return false;
-        return hostStoresOverlap(pointerImportSpans(address, address + bytes));
+        const auto spans = pointerImportSpans(address, address + bytes);
+        if ((!ownedHostStores.empty() || !waitingHostStores.empty()) && hostStoresOverlap(spans)) return true;
+        return std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return writersIn(span.first, span.second); });
     }
 
     bool BeginPointerImport(std::uintptr_t address, std::size_t bytes) {
@@ -1454,7 +1465,7 @@ private:
             }
             if (entry.clean < ArmAfterCleanWalks) ++entry.clean;
             if (entry.clean < ArmAfterCleanWalks || entry.faults >= ArmFaultLimit || ownedPending.contains(block)) continue;
-            if (overlapsOwnedRange(ownedPins, block, block + ownedBlockBytes) || overlapsOwnedRange(ownedHostAccess, block, block + ownedBlockBytes)) continue;
+            if (overlapsOwnedRange(ownedPins, block, block + ownedBlockBytes) || overlapsOwnedRange(ownedHostAccess, block, block + ownedBlockBytes) || writersIn(block, block + ownedBlockBytes)) continue;
             armBlock(block, entry);
         }
     }
@@ -2577,6 +2588,7 @@ private:
     static constexpr std::uint32_t viewProtection = (std::uint32_t{1} << viewUnreportedShift) - 1;
     static_assert(viewTrappedShift == viewUnreportedShift + subpages && viewTrappedShift + subpages == 30, "a published view holds one unreported and one trapped bit per subpage below its compared bit");
     static constexpr std::uint64_t unlockedWriteToken = 1;
+    static constexpr std::uint64_t emptyWriteToken = 3;
     static constexpr std::size_t unlockedWriteBytes = 0x10000;
     using ViewLeaf = std::array<std::atomic<std::uint32_t>, viewLeafPages>;
     static constexpr std::size_t chunkBytes = 0x200000;
@@ -3001,6 +3013,7 @@ private:
         const auto start = run->first;
         const auto stop = run->second.end;
         for (auto page = start; page < stop; page += pageBytes) fenceView(page);
+        while (writersIn(start, stop)) SwitchToThread();
         disown(start, stop);
         track.Forget(start, stop);
         forgetOwnedPending(start, stop);
@@ -3258,15 +3271,15 @@ private:
             const auto opened = std::max(from, address & ~(subpageBytes - 1));
             const auto stop = std::min(to, (end + subpageBytes - 1) & ~(subpageBytes - 1));
             trap = privateTraps.erase(trap);
-            trappedViews.fetch_sub(1, std::memory_order_release);
             if (from < opened) {
                 privateTraps.emplace(from, opened);
-                trappedViews.fetch_add(1, std::memory_order_release);
+                trappedViews.fetch_add(1, std::memory_order_acq_rel);
             }
             if (stop < to) {
                 trap = std::next(privateTraps.emplace(stop, to).first);
-                trappedViews.fetch_add(1, std::memory_order_release);
+                trappedViews.fetch_add(1, std::memory_order_acq_rel);
             }
+            trappedViews.fetch_sub(1, std::memory_order_release);
             for (auto cursor = opened; cursor < stop;) {
                 MEMORY_BASIC_INFORMATION memory{};
                 if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) fail("query trapped private guest memory");
@@ -3408,6 +3421,7 @@ private:
         forgetZero(address, address + bytes);
         forgetCollectable();
         const auto end = address + bytes;
+        releasePrivateTraps(address, end);
         privateAllocations.erase(privateAllocations.lower_bound(address), privateAllocations.lower_bound(end));
         forgetClean(address, end);
         forgetArmed(address, end);
