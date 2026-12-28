@@ -3629,7 +3629,10 @@ private:
                 if (!slot.state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel)) continue;
                 const auto page = slot.page;
                 waitForResolving(page, page + PageBytes);
-                resolve(page, page + PageBytes);
+                try {
+                    resolve(page, page + PageBytes);
+                } catch (...) {
+                }
                 slot.state.store(Done, std::memory_order_release);
                 ReleaseSemaphore(slot.done, 1, nullptr);
             }

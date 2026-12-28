@@ -968,7 +968,12 @@ bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* s
 
 bool GuestArenaStoreGuarded_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
-    if (destination == 0 || source == nullptr || bytes > std::numeric_limits<std::uintptr_t>::max() - destination) return false;
+    static const std::uintptr_t maxAddress = [] {
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return reinterpret_cast<std::uintptr_t>(info.lpMaximumApplicationAddress);
+    }();
+    if (destination == 0 || source == nullptr || destination > maxAddress || bytes - 1 > maxAddress - destination) return false;
     return GuardedStore(destination, source, bytes) == 0;
 }
 
