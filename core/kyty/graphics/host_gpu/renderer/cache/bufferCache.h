@@ -427,6 +427,7 @@ public:
 	void CommitWriteTicks();
 	void NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick);
 	void DropWaitLabels(uint64_t address, uint64_t bytes);
+	[[nodiscard]] bool HasWaitLabels() const noexcept { return m_wait_label_count != 0; }
 	void MaterializeWaitLabels(uint64_t address, uint64_t bytes);
 	void MaterializeWaitLabelsInSpans(std::span<const std::pair<uint64_t, uint64_t>> spans);
 	void MaterializeWaitLabelsInSet(const RangeSet& set);

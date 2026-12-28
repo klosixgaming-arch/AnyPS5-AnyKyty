@@ -945,6 +945,49 @@ void CheckReads(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	      "a content change of a texture is not hidden by a layout-only change of the same texture");
 	Access::Find(textures, images[Target])->usage.render_target = true;
 	Access::Find(textures, images[Written])->MarkGpuModified();
+	{
+		const auto rel_before = Image::BindingReleaseEpoch();
+		Image::NoteBindingRelease();
+		Check(Image::BindingReleaseEpoch() == rel_before + 1u,
+		      "Image::NoteBindingRelease advances Image::BindingReleaseEpoch");
+		{
+			auto& test_img = *Access::Find(textures, images[Target]);
+			const auto auto_before = Image::BindingReleaseEpoch();
+			test_img.binding.is_target = true;
+			Check(Image::BindingReleaseEpoch() == auto_before,
+			      "setting binding.is_target true does not advance BindingReleaseEpoch");
+			test_img.binding.is_target = false;
+			Check(Image::BindingReleaseEpoch() == auto_before + 1u,
+			      "clearing binding.is_target automatically advances BindingReleaseEpoch");
+			test_img.binding.shader_write = true;
+			test_img.binding = {};
+			Check(Image::BindingReleaseEpoch() == auto_before + 2u,
+			      "resetting binding={} automatically advances BindingReleaseEpoch");
+		}
+		const bool wl_init = buffers.HasWaitLabels();
+		buffers.NoteWaitLabel(address, 4, scheduler.CurrentTick());
+		Check(buffers.HasWaitLabels(), "BufferCache::HasWaitLabels reports active wait labels");
+		buffers.DropWaitLabels(address, 4);
+		Check(buffers.HasWaitLabels() == wl_init,
+		      "BufferCache::HasWaitLabels returns to prior state after DropWaitLabels");
+		auto* const w_img = Access::Find(textures, images[Written]);
+		const auto  w_ver = textures.ImageVersion(images[Written]);
+		const auto  w_view = !w_img->views.empty() ? w_img->views.front().view : vk::ImageView {};
+		Check(!textures.ConfirmStorageTexture(images[Written], w_img->serial, w_ver, vk::ImageView {}),
+		      "ConfirmStorageTexture rejects null image view");
+		Check(!textures.ConfirmStorageTexture(images[Written], w_img->serial, w_ver + 1u, w_view),
+		      "ConfirmStorageTexture rejects mismatched image version");
+		if (w_view && w_img->IsTracked() && !w_img->IsCpuDirty() && !w_img->IsBufferModified()) {
+			const auto prev_rb = w_img->readback_begin;
+			if (prev_rb == 0) {
+				w_img->readback_begin = Common::AlignDown(w_img->info.data.address, TRACKER_PAGE_SIZE);
+			}
+			const bool confirmed = textures.ConfirmStorageTexture(images[Written], w_img->serial, w_ver, w_view);
+			w_img->readback_begin = prev_rb;
+			Check(confirmed && textures.ImageVersion(images[Written]) > w_ver,
+			      "ConfirmStorageTexture confirms clean tracked GPU-modified storage image and advances version");
+		}
+	}
 	const auto before = ReadImage(scheduler, graphics, *Access::Find(textures, images[Unread]));
 	Check(std::ranges::equal(before, texels[Unread]), "the unread texture holds the guest bytes before eviction");
 

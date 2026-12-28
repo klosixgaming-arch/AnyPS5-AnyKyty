@@ -1076,9 +1076,11 @@ void ImageHeap::UnpinImage(uint32_t index) {
 	auto& textures = m_context.GetTextureCache();
 	if (auto* image = textures.m_slot_images.try_get(element.image);
 	    image != nullptr && image->serial == element.serial) {
-		if (image->heap_refs.fetch_sub(1u, std::memory_order_relaxed) == 1u &&
-		    m_held_filter.Overlaps(image->info.data)) {
-			m_held_dirty = true;
+		if (image->heap_refs.fetch_sub(1u, std::memory_order_relaxed) == 1u) {
+			++m_unpin_epoch;
+			if (m_held_filter.Overlaps(image->info.data)) {
+				m_held_dirty = true;
+			}
 		}
 		image->tick_accessed_last = textures.m_gc_tick;
 	}
@@ -1696,9 +1698,11 @@ void ImageHeap::TakeChanges() {
 	}
 }
 
-ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
+ImageId ImageHeap::CurrentImage(const Image::HeapChange& change, const std::vector<uint32_t>** slots_out) {
+	if (slots_out != nullptr) *slots_out = nullptr;
 	auto& textures = m_context.GetTextureCache();
 	if (const auto found = m_by_serial.find(change.serial); found != m_by_serial.end()) {
+		if (slots_out != nullptr) *slots_out = &found->second;
 		for (const auto index: found->second) {
 			const auto& element = m_elements[index];
 			if (!element.freed && element.image && element.serial == change.serial) {
@@ -3204,8 +3208,10 @@ void ImageHeap::SetElementDeferredUpdate(uint32_t index, bool value) {
 	if (element.deferred_update == value) return;
 	element.deferred_update = value;
 	if (value) {
+		++m_deferred_update_elements;
 		for (const auto& use: m_uses[index]) ++use.list->deferred_update_count;
 	} else {
+		--m_deferred_update_elements;
 		for (const auto& use: m_uses[index]) --use.list->deferred_update_count;
 	}
 }
@@ -3727,7 +3733,7 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	return true;
 }
 
-void ImageHeap::Rebind(RenderExecutor& executor) {
+bool ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
 	KYTY_FRAME_STAGE(ImageHeap);
 	++m_rebind_stats.rebinds;
@@ -3750,20 +3756,20 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		m_rebind_stats.changes += m_changes.size();
 		cost.changes += m_changes.size();
 		std::erase_if(m_changes, [&](const Image::HeapChange& change) {
-			const auto id = CurrentImage(change);
+			const std::vector<uint32_t>* change_slots = nullptr;
+			const auto                   id           = CurrentImage(change, &change_slots);
 			if (id) {
 				auto& image       = textures.m_slot_images[id];
 				bool  skip_update = false;
 				if (change.layout_only && !image.HasPendingHtileClear() && image.stencil_ids.empty()) {
 					image.tick_accessed_last = textures.m_gc_tick;
 				} else {
-					const auto                       by_serial    = m_by_serial.find(change.serial);
-					const bool                       have_serial  = by_serial != m_by_serial.end();
+					const bool                       have_serial  = change_slots != nullptr;
 					bool                             all_inactive = false;
 					Common::SmallVector<uint32_t, 8> live_slots;
 					if (have_serial) {
 						all_inactive = true;
-						for (const auto idx: by_serial->second) {
+						for (const auto idx: *change_slots) {
 							const auto& el = m_elements[idx];
 							if (el.freed || el.parked || el.state != State::Live || el.serial != change.serial) {
 								continue;
@@ -3871,7 +3877,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 		m_promoted_deferred.clear();
 	}
-	if (!m_active_lists.empty()) {
+	if (m_deferred_update_elements != 0u && !m_active_lists.empty()) {
 		for (const auto* list: m_active_lists) {
 			if (list->deferred_update_count == 0u) continue;
 			for (const uint32_t slot_entry: list->slots) {
@@ -4708,6 +4714,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	lap(cost.retry_barriers);
 	if (stale) Repoint();
 	Requeue();
+	const bool had_pending = !m_pending.empty();
 	if (!m_pending.empty()) {
 		m_rebind_stats.pending += m_pending.size();
 		cost.pending += m_pending.size();
@@ -4823,12 +4830,14 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		Repoint();
 	}
 	m_rebind_stats.away_pending += m_away.size();
-	if (!m_writes.empty()) {
+	const bool wrote_descriptors = !m_writes.empty();
+	if (wrote_descriptors) {
 		m_rebind_stats.writes += m_writes.size();
 		WriteDescriptors();
 	}
 	lap(cost.pending_barriers);
 	LogRebindStats();
+	return had_changes || !m_rebind_update_ids.empty() || had_pending || stale || wrote_descriptors;
 }
 
 void ImageHeap::WriteDescriptors() {
@@ -4929,38 +4938,48 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		}
 	}
 	if (!m_away.empty()) {
-		if (m_away_dirty) {
-			if (m_away.size() > 1u) {
-				std::ranges::sort(m_away);
-				m_away.erase(std::ranges::unique(m_away).begin(), m_away.end());
+		const auto cur_release   = Image::BindingReleaseEpoch();
+		const auto cur_img_epoch = textures.ImageSetEpoch();
+		if (m_away_dirty || m_away_busy_release_epoch != cur_release ||
+		    m_away_busy_image_epoch != cur_img_epoch || m_away_busy_unpin_epoch != m_unpin_epoch) {
+			if (m_away_dirty) {
+				if (m_away.size() > 1u) {
+					std::ranges::sort(m_away);
+					m_away.erase(std::ranges::unique(m_away).begin(), m_away.end());
+				}
+				m_away_dirty = false;
 			}
-			m_away_dirty = false;
-		}
-		m_commit_barriers.clear();
-		std::erase_if(m_away, [&](const std::pair<uint64_t, ImageId>& away) {
-			auto* image = textures.m_slot_images.try_get(away.second);
-			if (image == nullptr || image->serial != away.first ||
-			    image->heap_refs.load(std::memory_order_relaxed) == 0u) {
+			m_commit_barriers.clear();
+			std::erase_if(m_away, [&](const std::pair<uint64_t, ImageId>& away) {
+				auto* image = textures.m_slot_images.try_get(away.second);
+				if (image == nullptr || image->serial != away.first ||
+				    image->heap_refs.load(std::memory_order_relaxed) == 0u) {
+					return true;
+				}
+				if (image->binding.is_target || image->binding.shader_write ||
+				    image->binding.force_general) {
+					return false;
+				}
+				const size_t added = image->AppendBarriers(
+				    m_commit_barriers, image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+				    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
+				    std::nullopt);
+				if (added != 0u) {
+					++cost.transits;
+				}
 				return true;
+			});
+			if (!m_commit_barriers.empty()) {
+				buffer.EndRendering();
+				vk::DependencyInfo dependency {};
+				dependency.setImageMemoryBarriers(m_commit_barriers);
+				buffer.Handle().pipelineBarrier2(dependency);
 			}
-			if (image->binding.is_target || image->binding.shader_write ||
-			    image->binding.force_general) {
-				return false;
+			if (!m_away.empty()) {
+				m_away_busy_release_epoch = cur_release;
+				m_away_busy_image_epoch   = cur_img_epoch;
+				m_away_busy_unpin_epoch   = m_unpin_epoch;
 			}
-			const size_t added = image->AppendBarriers(
-			    m_commit_barriers, image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
-			    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
-			    std::nullopt);
-			if (added != 0u) {
-				++cost.transits;
-			}
-			return true;
-		});
-		if (!m_commit_barriers.empty()) {
-			buffer.EndRendering();
-			vk::DependencyInfo dependency {};
-			dependency.setImageMemoryBarriers(m_commit_barriers);
-			buffer.Handle().pipelineBarrier2(dependency);
 		}
 	}
 	lap(cost.transit_barriers);

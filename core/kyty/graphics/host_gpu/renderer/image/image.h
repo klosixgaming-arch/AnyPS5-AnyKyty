@@ -54,14 +54,44 @@ struct ImageUsage {
 };
 
 struct ImageBinding {
+	struct ReleaseFlag {
+		bool value = false;
+		constexpr ReleaseFlag() noexcept = default;
+		constexpr ReleaseFlag(bool initial) noexcept: value(initial) {}
+		constexpr ReleaseFlag(const ReleaseFlag&) noexcept = default;
+		constexpr ReleaseFlag(ReleaseFlag&&) noexcept      = default;
+		ReleaseFlag& operator=(bool next) noexcept {
+			if (value && !next) ImageBinding::NoteRelease();
+			value = next;
+			return *this;
+		}
+		ReleaseFlag& operator=(const ReleaseFlag& other) noexcept {
+			return (*this = other.value);
+		}
+		ReleaseFlag& operator=(ReleaseFlag&& other) noexcept {
+			return (*this = other.value);
+		}
+		ReleaseFlag& operator|=(bool next) noexcept {
+			value |= next;
+			return *this;
+		}
+		[[nodiscard]] constexpr operator bool() const noexcept { return value; }
+	};
+	static inline std::atomic<uint64_t> release_epoch {1};
+	static void NoteRelease() noexcept {
+		release_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
+	[[nodiscard]] static uint64_t ReleaseEpoch() noexcept {
+		return release_epoch.load(std::memory_order_relaxed);
+	}
 	vk::ImageLayout  attachment_layout      = vk::ImageLayout::eUndefined;
 	vk::ImageLayout  attachment_host_layout = vk::ImageLayout::eUndefined;
 	vk::AccessFlags2 attachment_access;
 	bool             is_bound      = false;
-	bool             is_target     = false;
+	ReleaseFlag      is_target     = false;
 	bool             needs_rebind  = false;
-	bool             force_general = false;
-	bool             shader_write  = false;
+	ReleaseFlag      force_general = false;
+	ReleaseFlag      shader_write  = false;
 };
 
 class Image final {
@@ -393,6 +423,12 @@ public:
 	static inline std::mutex              heap_mutex;
 	static inline std::mutex              depth_copy_mutex;
 	static inline std::vector<HeapChange> heap_changes;
+	[[nodiscard]] static uint64_t BindingReleaseEpoch() noexcept {
+		return ImageBinding::ReleaseEpoch();
+	}
+	static void NoteBindingRelease() noexcept {
+		ImageBinding::NoteRelease();
+	}
 	static inline std::atomic<bool>       heap_has_changes {false};
 	static inline std::atomic<uint64_t>   serials {0};
 	static inline std::atomic<uint64_t>   gpu_write_sequences {0};

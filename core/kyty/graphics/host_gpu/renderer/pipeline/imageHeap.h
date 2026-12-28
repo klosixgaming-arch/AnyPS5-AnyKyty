@@ -72,7 +72,7 @@ public:
 	bool AcquireList(const ShaderRecompiler::IR::ImageHeapList& list,
 	                 ShaderRecompiler::IR::ImageHeapView&       result) override;
 	bool NullSlots(ShaderRecompiler::IR::ImageHeapView& result) override;
-	void Rebind(RenderExecutor& executor);
+	bool Rebind(RenderExecutor& executor);
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
@@ -582,7 +582,7 @@ private:
 	void     Repoint();
 	void     Requeue();
 	void     TakeChanges();
-	ImageId  CurrentImage(const Image::HeapChange& change);
+	ImageId  CurrentImage(const Image::HeapChange& change, const std::vector<uint32_t>** slots_out = nullptr);
 	[[nodiscard]] uint32_t ReserveFor(uint32_t profile) const;
 	uint32_t Allocate(uint32_t reserve);
 	size_t   FreeSlots(uint32_t reserve) const;
@@ -715,6 +715,13 @@ private:
 	uint64_t                                                            m_dcc_watched_gc_tick       = 0;
 	GuestPageFilter                                                     m_dcc_watched_filter;
 	void NoteAway(uint64_t serial, ImageId id) {
+		if (m_away.size() <= 16u) {
+			for (const auto& entry: m_away) {
+				if (entry.first == serial && entry.second == id) {
+					return;
+				}
+			}
+		}
 		m_away.emplace_back(serial, id);
 		m_away_dirty = true;
 	}
@@ -727,6 +734,11 @@ private:
 	std::vector<RequeueEntry>                                           m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
 	bool                                                                m_away_dirty = false;
+	uint64_t                                                            m_unpin_epoch = 0;
+	uint64_t                                                            m_away_busy_release_epoch = 0;
+	uint64_t                                                            m_away_busy_image_epoch = 0;
+	uint64_t                                                            m_away_busy_unpin_epoch = 0;
+	uint32_t                                                            m_deferred_update_elements = 0;
 	std::vector<ImageId>                                                m_rebind_update_ids;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_promoted_deferred;
 	std::vector<DccEntry>                                               m_rebind_demoted;

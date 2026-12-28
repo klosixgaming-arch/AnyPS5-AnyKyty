@@ -5449,6 +5449,28 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc, bool 
 	return image.FindView(desc.view_info, caller);
 }
 
+bool TextureCache::ConfirmStorageTexture(ImageId id, uint64_t expected_serial, uint32_t expected_version,
+                                         vk::ImageView expected_view) {
+	if (expected_view == nullptr || m_page_manager.HasHotPages()) {
+		return false;
+	}
+	Common::ScopedLock lock {m_lock};
+	auto* const        image = m_slot_images.try_get(id);
+	if (image == nullptr || !image->registered || image->serial != expected_serial || image->depth_id ||
+	    image->is_depth_copy || image->is_stencil_copy || image->binding.needs_rebind || image->info.HasStencil() ||
+	    image->HasPendingHtileClear() || !FullyWatched(*image) || image->IsCpuDirty() || image->IsBufferModified() ||
+	    image->IsPartialBufferModified() || !image->IsGpuModified() || image->backing.image == nullptr ||
+	    image->readback_begin == 0 || ImageVersion(id) != expected_version) {
+		return false;
+	}
+	if (!m_readback_consumers.empty() && m_readback_consumers.contains(ReadbackConsumerKey(image->info))) {
+		return false;
+	}
+	TouchImage(*image);
+	CommitGpuWrite(*image, false);
+	return true;
+}
+
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
 	CollectHotPagesOf(id);
 	Common::ScopedLock lock {m_lock};

@@ -159,6 +159,8 @@ public:
 	[[nodiscard]] vk::ImageView FindTexture(
 	    ImageId id, const ImageDesc& desc, bool discard_contents,
 	    std::source_location caller = std::source_location::current());
+	[[nodiscard]] bool ConfirmStorageTexture(ImageId id, uint64_t expected_serial, uint32_t expected_version,
+	                                         vk::ImageView expected_view);
 	[[nodiscard]] ImageId CopyDepthForFeedback(ImageId depth_id, const ImageSubresourceRange& range,
 	                                           vk::ImageAspectFlags aspects);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);

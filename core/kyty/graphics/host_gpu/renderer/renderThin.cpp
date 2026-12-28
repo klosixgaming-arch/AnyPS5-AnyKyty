@@ -841,7 +841,9 @@ bool RenderExecutor::PrepareThinStageResources(
 					    entry.address == address && entry.size == size &&
 					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
 					    entry.flags == flags) {
-						buffer_cache.MaterializeWaitLabels(lookup_addr, lookup_size);
+						if (buffer_cache.HasWaitLabels()) {
+							buffer_cache.MaterializeWaitLabels(lookup_addr, lookup_size);
+						}
 						if (m_context.HasReplayedWrites()) {
 							m_context.ApplyReplayedWrites(lookup_addr, lookup_size);
 						}
@@ -1209,13 +1211,14 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 			return false;
 		}
 	}
+	bool rebind_did_work = false;
 	if (bound.uses_image_heap) {
 		for (const auto& img: bound.images) {
 			if (img.image_id) {
 				BindImage(img.image_id, img.storage);
 			}
 		}
-		m_context.GetImageHeap().Rebind(*this);
+		rebind_did_work = m_context.GetImageHeap().Rebind(*this);
 	}
 	if (!bound.images.empty()) {
 		const auto& limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxComputeWorkGroupCount;
@@ -1230,7 +1233,7 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 		    .dispatch_threads      = {input_info.dispatch_threads_num[0], input_info.dispatch_threads_num[1],
 		                              input_info.dispatch_threads_num[2]},
 		    .use_thread_dimensions = args_addr == 0 && input_info.dispatch_thread_dimensions};
-		const bool recheck_metadata = bound.uses_image_heap ||
+		const bool recheck_metadata = rebind_did_work ||
 		                              texture_cache.ImagesEpoch() != images_epoch_pre ||
 		                              texture_cache.ColorClearEpoch() != clear_epoch_pre;
 		if (!ValidateBoundImages(bound.images, bound.image_set_epoch, true,
@@ -1242,6 +1245,8 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 			op->m_learning_resolved_dispatch = true;
 			return false;
 		}
+	} else {
+		bound.image_set_epoch = texture_cache.ImageSetEpoch();
 	}
 	for (const auto& [addr, sz]: written_ranges) {
 		texture_cache.InvalidateMemoryFromGPU(addr, sz);
@@ -1427,12 +1432,12 @@ bool RenderExecutor::ValidateBoundImages(
     const ShaderRecompiler::IR::ComputeOverwriteDispatch*           overwrite_dispatch,
     const std::vector<ShaderRecompiler::IR::ProvenImageOverwrite>* live_overwrites,
     bool                                                            recheck_metadata) {
-	if (images.empty()) {
-		image_set_epoch = m_context.GetTextureCache().ImageSetEpoch();
-		return true;
-	}
 	auto&      texture_cache = m_context.GetTextureCache();
 	const auto set_epoch     = texture_cache.ImageSetEpoch();
+	if (images.empty()) {
+		image_set_epoch = set_epoch;
+		return true;
+	}
 	const bool set_moved     = image_set_epoch != set_epoch;
 	if (!check_view) {
 		for (auto& img: images) {
@@ -1497,6 +1502,11 @@ bool RenderExecutor::ValidateBoundImages(
 			continue;
 		}
 		if (!img.storage && texture_cache.ImageVersion(img.image_id) == img.image_version) {
+			continue;
+		}
+		if (img.storage &&
+		    texture_cache.ConfirmStorageTexture(img.image_id, img.image_serial, img.image_version, img.image_view)) {
+			img.image_version = texture_cache.ImageVersion(img.image_id);
 			continue;
 		}
 		bool discard_contents = false;
