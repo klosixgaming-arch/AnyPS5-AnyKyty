@@ -189,6 +189,21 @@ void DeduplicatesAndPrunesTimelineWaits() {
 	fourth.PruneRedundantTimelineWaits(tracker);
 	Check(fourth.num_wait_semaphores == 1u,
 	      "timeline wait requiring uncovered stage is not pruned");
+
+	SubmitInfo fifth {};
+	fifth.AddTimelineWait(sem_tl, 10u, vk::PipelineStageFlagBits::eComputeShader);
+	fifth.PruneRedundantTimelineWaits(tracker);
+	Check(fifth.num_wait_semaphores == 0u,
+	      "earlier eAllCommands wait at 12 still satisfies lower tick 10 after narrower higher wait at 15");
+
+	SubmitInfo mixed {};
+	mixed.AddTimelineWait(sem_tl, 5u, vk::PipelineStageFlagBits::eTransfer);
+	mixed.AddGatedWait(sem_tl, 9u, always_pass, nullptr);
+	Check(mixed.num_wait_semaphores == 2u, "ungated and gated waits stay distinct before gate evaluation");
+	mixed.PassWaitGates();
+	Check(mixed.num_wait_semaphores == 1u && mixed.wait_ticks[0] == 9u &&
+	          (mixed.wait_stages[0] & vk::PipelineStageFlagBits::eAllCommands),
+	      "PassWaitGates merges duplicate timeline semaphores in the same SubmitInfo");
 }
 
 }

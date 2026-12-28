@@ -210,6 +210,18 @@ struct SubmitInfo {
 		uint32_t kept = 0;
 		for (uint32_t index = 0; index < num_wait_semaphores; index++) {
 			if (wait_gates[index] != nullptr && !wait_gates[index](wait_gate_owners[index], wait_ticks[index])) continue;
+			if (wait_is_timeline[index]) {
+				bool merged = false;
+				for (uint32_t existing = 0; existing < kept; ++existing) {
+					if (wait_is_timeline[existing] && wait_semaphores[existing] == wait_semaphores[index]) {
+						wait_ticks[existing] = std::max(wait_ticks[existing], wait_ticks[index]);
+						wait_stages[existing] |= wait_stages[index];
+						merged = true;
+						break;
+					}
+				}
+				if (merged) continue;
+			}
 			wait_semaphores[kept]  = wait_semaphores[index];
 			wait_ticks[kept]       = wait_ticks[index];
 			wait_stages[kept]      = wait_stages[index];
@@ -233,12 +245,16 @@ struct SubmitInfo {
 		std::array<Entry, MaxTracked> entries {};
 		size_t                        count = 0;
 
+		[[nodiscard]] static bool StageCovers(vk::PipelineStageFlags held, vk::PipelineStageFlags needed) noexcept {
+			return (held & vk::PipelineStageFlagBits::eAllCommands) ||
+			       (held & vk::PipelineStageFlagBits::eTopOfPipe) ||
+			       (held & needed) == needed;
+		}
+
 		bool IsSatisfied(vk::Semaphore semaphore, uint64_t value, vk::PipelineStageFlags stage) const noexcept {
 			for (size_t i = 0; i < count; ++i) {
 				if (entries[i].semaphore == semaphore && entries[i].value >= value &&
-				    ((entries[i].stages & vk::PipelineStageFlagBits::eAllCommands) ||
-				     (entries[i].stages & vk::PipelineStageFlagBits::eTopOfPipe) ||
-				     (entries[i].stages & stage) == stage)) {
+				    StageCovers(entries[i].stages, stage)) {
 					return true;
 				}
 			}
@@ -247,13 +263,14 @@ struct SubmitInfo {
 
 		void Record(vk::Semaphore semaphore, uint64_t value, vk::PipelineStageFlags stage) noexcept {
 			for (size_t i = 0; i < count; ++i) {
-				if (entries[i].semaphore == semaphore) {
-					if (value > entries[i].value) {
-						entries[i].value  = value;
-						entries[i].stages = stage;
-					} else if (value == entries[i].value) {
-						entries[i].stages |= stage;
-					}
+				if (entries[i].semaphore != semaphore) continue;
+				if (value > entries[i].value && StageCovers(stage, entries[i].stages)) {
+					entries[i].value  = value;
+					entries[i].stages = stage;
+					return;
+				}
+				if (value == entries[i].value) {
+					entries[i].stages |= stage;
 					return;
 				}
 			}
