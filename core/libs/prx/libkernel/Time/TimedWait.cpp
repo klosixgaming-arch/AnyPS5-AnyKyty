@@ -311,9 +311,16 @@ void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* target
     if (!queued) run(argument);
 }
 
+thread_local std::uint64_t apcDeliveredCount = 0;
+
+void NoteApcDelivered() {
+    ++apcDeliveredCount;
+}
+
 bool ReapDeliveryDrain() {
-    bool delivered = false;
-    while (SleepEx(0, TRUE) == WAIT_IO_COMPLETION) delivered = true;
+    const std::uint64_t before = apcDeliveredCount;
+    while (SleepEx(0, TRUE) == WAIT_IO_COMPLETION) {}
+    bool delivered = apcDeliveredCount != before;
     std::vector<DeferredDrain> deferred;
     {
         const std::lock_guard lock(drainBoxesLock);

@@ -153,6 +153,7 @@ private:
 
 #ifdef _WIN32
 void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, std::atomic<int>* targetQueued, bool (*run)(void*), void* argument);
+void NoteApcDelivered();
 bool ReapDeliveryDrain();
 std::size_t DeliveryDrainPending();
 void SetDeliveryDrainPostHook(void (*hook)());
