@@ -2122,9 +2122,11 @@ public:
         slot->state.store(Queued, std::memory_order_release);
         sem_post(&_wake);
         while (sem_wait(&slot->done) != 0) {}
+        const bool resolved = slot->resolved;
+        slot->resolved = false;
         slot->thread.store(0, std::memory_order_release);
         slot->state.store(Free, std::memory_order_release);
-        return true;
+        return resolved;
     }
 
     bool Awaits(pid_t thread) const {
@@ -2187,6 +2189,7 @@ private:
         std::atomic<pid_t> thread{0};
         std::uintptr_t page = 0;
         sem_t done{};
+        bool resolved = false;
     };
 
     struct Trap {
@@ -2350,7 +2353,14 @@ private:
                 if (!slot.state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel)) continue;
                 const auto page = slot.page;
                 waitForResolving(page, page + PageBytes);
-                resolve(page, page + PageBytes);
+                bool ok = true;
+                try {
+                    resolve(page, page + PageBytes);
+                } catch (...) {
+                    const std::lock_guard lock(_lock);
+                    ok = !closed(page) && protectionIs(page, page + PageBytes, PROT_READ | PROT_WRITE);
+                }
+                slot.resolved = ok;
                 slot.state.store(Done, std::memory_order_release);
                 sem_post(&slot.done);
             }
@@ -2382,7 +2392,13 @@ private:
         }
         if (taken.empty()) return;
         const auto resolver = _resolver.load(std::memory_order_acquire);
-        for (const auto& [first, last] : taken) resolver(first, last);
+        std::size_t stored = 0;
+        try {
+            for (; stored < taken.size(); ++stored) resolver(taken[stored].first, taken[stored].second);
+        } catch (...) {
+            abandon(batch, taken, stored);
+            throw;
+        }
         const std::lock_guard lock(_lock);
         std::vector<Trap> resolved;
         for (auto it = _traps.begin(); it != _traps.end();) {
@@ -2394,6 +2410,32 @@ private:
             }
         }
         for (const auto& trap : resolved) restore(trap);
+    }
+
+    void abandon(std::uint64_t batch, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& taken, std::size_t stored) noexcept {
+        const std::lock_guard lock(_lock);
+        const auto storedEnd = taken.begin() + static_cast<std::ptrdiff_t>(stored);
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (it->batch != batch) {
+                ++it;
+                continue;
+            }
+            if (std::find(taken.begin(), storedEnd, std::pair{it->begin, it->end}) != storedEnd) {
+                auto removed = std::move(*it);
+                it = _traps.erase(it);
+                restore(removed);
+                continue;
+            }
+            for (std::size_t page = 0; page < it->open.size(); ++page) {
+                if (it->open[page] == 0) continue;
+                static_cast<void>(::mprotect(reinterpret_cast<void*>(it->first + page * PageBytes), PageBytes, PROT_NONE));
+                it->open[page] = 0;
+            }
+            it->owner = 0;
+            it->batch = 0;
+            ++it;
+        }
+        ++_generation;
     }
 
     void waitForResolving(std::uintptr_t begin, std::uintptr_t end) {
@@ -3636,7 +3678,8 @@ private:
                 try {
                     resolve(page, page + PageBytes);
                 } catch (...) {
-                    ok = false;
+                    const std::lock_guard lock(_lock);
+                    ok = !closed(page) && readWrite(page, page + PageBytes);
                 }
                 slot.resolved = ok;
                 slot.state.store(Done, std::memory_order_release);
