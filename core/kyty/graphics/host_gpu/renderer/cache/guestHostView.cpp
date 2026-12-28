@@ -2117,20 +2117,28 @@ void GuestHostView::WriteEntriesBatch(std::span<const Imported> batch) {
 		auto& command = m_scheduler.Current();
 		command.EndRendering();
 		barriers.clear();
-		barriers.reserve(end_run - begin);
 		for (size_t i = begin; i < end_run; ++i) {
 			auto&      chunk      = Chunk(runs[i].chunk_idx);
+			const auto handle     = chunk.Handle();
 			const auto dst_offset = runs[i].first * sizeof(uint64_t);
 			const auto copy_bytes = runs[i].word_count * sizeof(uint64_t);
-			barriers.push_back({.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
-			                    .srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite,
-			                    .dstStageMask        = vk::PipelineStageFlagBits2::eCopy,
-			                    .dstAccessMask       = vk::AccessFlagBits2::eTransferWrite,
-			                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			                    .buffer              = chunk.Handle(),
-			                    .offset              = dst_offset,
-			                    .size                = copy_bytes});
+			const auto dst_end    = dst_offset + copy_bytes;
+			if (!barriers.empty() && barriers.back().buffer == handle) {
+				const auto lo = std::min<uint64_t>(barriers.back().offset, dst_offset);
+				const auto hi = std::max<uint64_t>(barriers.back().offset + barriers.back().size, dst_end);
+				barriers.back().offset = lo;
+				barriers.back().size   = hi - lo;
+			} else {
+				barriers.push_back({.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
+				                    .srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite,
+				                    .dstStageMask        = vk::PipelineStageFlagBits2::eCopy,
+				                    .dstAccessMask       = vk::AccessFlagBits2::eTransferWrite,
+				                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				                    .buffer              = handle,
+				                    .offset              = dst_offset,
+				                    .size                = copy_bytes});
+			}
 		}
 		const auto native = command.Handle();
 		native.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barriers));
