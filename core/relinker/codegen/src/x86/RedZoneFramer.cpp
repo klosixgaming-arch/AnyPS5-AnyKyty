@@ -27,12 +27,14 @@ constexpr std::int64_t kStackAlignment = 16;
 constexpr std::uint8_t kJumpBack[] = {0xe9, 0x00, 0x00, 0x00, 0x00};
 
 std::vector<std::uint8_t> lowerRsp(const std::int64_t shift) {
+    if (shift <= 0 || shift > std::numeric_limits<std::int32_t>::max()) throw CodegenException("Red-zone stack shift exceeds int32 range");
     if (shift <= -static_cast<std::int64_t>(std::numeric_limits<std::int8_t>::min())) return {0x48, 0x8d, 0x64, 0x24, static_cast<std::uint8_t>(-shift)};
     const auto value = static_cast<std::uint32_t>(static_cast<std::int32_t>(-shift));
     return {0x48, 0x8d, 0xa4, 0x24, static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(value >> 8), static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 24)};
 }
 
 std::vector<std::uint8_t> raiseRsp(const std::int64_t shift) {
+    if (shift <= 0 || shift > std::numeric_limits<std::int32_t>::max()) throw CodegenException("Red-zone stack shift exceeds int32 range");
     const auto value = static_cast<std::uint32_t>(shift);
     return {0x48, 0x8d, 0xa4, 0x24, static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(value >> 8), static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 24)};
 }
@@ -421,7 +423,7 @@ std::optional<std::pair<std::uint8_t, std::uint64_t>> comparedWithImmediate(cons
     const auto& info = insn.Info;
     if (info.IsTwoByteOpcode || info.FlowKind != ControlFlowKind::Sequential) return std::nullopt;
     const auto op = info.Opcode;
-    const bool word = legacyPp(code, insn) == 1;
+    const bool word = (info.RexPrefix & 8) == 0 && legacyPp(code, insn) == 1;
     const auto last = [&](const std::size_t bytes) {
         std::uint64_t value = 0;
         for (std::size_t index = 0; index < bytes; ++index) value |= static_cast<std::uint64_t>(code[insn.Length - bytes + index]) << (8 * index);
@@ -787,6 +789,10 @@ std::optional<TrampolineSite> relocateLeaf(
         }
     }
 
+    if (deepest < 0 || deepest > std::numeric_limits<std::int32_t>::max() - kRedZoneBytes - (kStackAlignment - 1)) {
+        refusal = "stack frame too large for red-zone shift";
+        return std::nullopt;
+    }
     const std::int64_t shift = (kRedZoneBytes + deepest + kStackAlignment - 1) / kStackAlignment * kStackAlignment;
     std::vector<std::uint8_t> out = lowerRsp(shift);
     std::vector<StubRelocation> relocations;
@@ -1259,7 +1265,7 @@ void frameSegment(
         if (bound && info.FlowKind == ControlFlowKind::Sequential) retarget(boundCopies, at, info);
         compared.reset();
         comparedRegister.reset();
-        const bool word = legacyPp(seg.data() + at, Insn{at, info.Length, info}) == 1;
+        const bool word = (info.RexPrefix & 8) == 0 && legacyPp(seg.data() + at, Insn{at, info.Length, info}) == 1;
         const bool register7 = info.HasModRm && (info.ModRmByte >> 6) == 3 && ((info.ModRmByte >> 3) & 7) == 7;
         const auto immediate = [&](const std::size_t bytes) {
             std::uint64_t value = 0;

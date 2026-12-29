@@ -893,6 +893,8 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
             auto& site = SegmentAt(segments, access.Rva, access.Length);
             const auto at = access.Rva - site.Rva;
             const auto displacement = static_cast<std::int64_t>(stub) - static_cast<std::int64_t>(access.Rva + 5);
+            if (displacement < std::numeric_limits<std::int32_t>::min() || displacement > std::numeric_limits<std::int32_t>::max())
+                throw Domain::RelinkerException("Mach-O TLS trampoline exceeds rel32 range", access.Rva);
             std::fill_n(site.Data.begin() + static_cast<std::ptrdiff_t>(at), access.Length, 0x90);
             site.Data[at] = 0xe9;
             Io::WriteU32(site.Data, at + 1, static_cast<std::uint32_t>(static_cast<std::int32_t>(displacement)));
@@ -906,6 +908,8 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
         auto& site = SegmentAt(segments, trap.Rva, trap.Length);
         const auto at = trap.Rva - site.Rva;
         const auto displacement = static_cast<std::int64_t>(stub) - static_cast<std::int64_t>(trap.Rva + 5);
+        if (displacement < std::numeric_limits<std::int32_t>::min() || displacement > std::numeric_limits<std::int32_t>::max())
+            throw Domain::RelinkerException("Mach-O GS trampoline exceeds rel32 range", trap.Rva);
         std::fill_n(site.Data.begin() + static_cast<std::ptrdiff_t>(at), trap.Length, 0x90);
         site.Data[at] = 0xe9;
         Io::WriteU32(site.Data, at + 1, static_cast<std::uint32_t>(static_cast<std::int32_t>(displacement)));

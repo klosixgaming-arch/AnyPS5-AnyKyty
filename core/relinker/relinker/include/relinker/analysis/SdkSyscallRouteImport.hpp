@@ -47,8 +47,8 @@ inline std::string SdkSyscallRouteNeededLibrary(std::vector<std::string>& librar
 }
 
 inline bool IsSdkSyscallRouteReachable(const Domain::VirtualAddress target, const Domain::VirtualAddress rip) {
-    const auto distance = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(rip);
-    return distance >= std::numeric_limits<std::int32_t>::min() && distance <= std::numeric_limits<std::int32_t>::max();
+    if (target >= rip) return target - rip <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+    return rip - target <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) + 1;
 }
 
 struct SdkSyscallRouteSlot {
