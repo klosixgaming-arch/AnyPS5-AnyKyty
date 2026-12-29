@@ -22,10 +22,12 @@ struct Registration {
     std::uint32_t queueCount;
     std::uintptr_t ident;
     bool identData;
+    std::uint64_t generation;
 };
 
 AgcDriver::Mutex g_mutex;
 std::vector<Registration> g_registrations;
+std::uint64_t g_nextGeneration = 1;
 
 int AddEvent(KernelEqueue eq, std::uint32_t queue, std::uint32_t queueCount, std::uintptr_t ident, void* udata, bool identData, const char* caller) {
     if (eq == 0 || !EqueuePin_nid_postfix(eq)) {
@@ -51,9 +53,10 @@ int AddEvent(KernelEqueue eq, std::uint32_t queue, std::uint32_t queueCount, std
     if (result != EQUEUE_OK) {
         throw std::runtime_error(std::string(caller) + ": event queue rejected the event");
     }
+    const std::uint64_t generation = g_nextGeneration++;
     const auto found = std::find_if(g_registrations.begin(), g_registrations.end(), [&](const Registration& r) { return r.eq == eq && r.ident == ident; });
-    if (found == g_registrations.end()) g_registrations.push_back({eq, queue, queueCount, ident, identData});
-    else *found = {eq, queue, queueCount, ident, identData};
+    if (found == g_registrations.end()) g_registrations.push_back({eq, queue, queueCount, ident, identData, generation});
+    else *found = {eq, queue, queueCount, ident, identData, generation};
     return 0;
 }
 
@@ -77,20 +80,27 @@ void AgcDriverDeliverEopInterrupt(std::uint32_t queue, std::uint32_t context) {
         std::lock_guard lock(g_mutex);
         registrations = g_registrations;
     }
-    std::vector<std::pair<KernelEqueue, std::uintptr_t>> stale;
+    struct StaleKey {
+        KernelEqueue eq;
+        std::uintptr_t ident;
+        std::uint64_t generation;
+    };
+    std::vector<StaleKey> stale;
     for (const auto& registration : registrations) {
         if (queue < registration.queue || queue - registration.queue >= registration.queueCount) continue;
         std::uint64_t data = registration.identData ? static_cast<std::uint64_t>(registration.ident)
             : static_cast<std::uint64_t>(static_cast<std::uint8_t>(registration.queue)) | (static_cast<std::uint64_t>(context) << 16u);
         const int rc = EqueueTriggerEvent_nid_postfix(registration.eq, registration.ident, EvfiltGraphicsCore, &data);
         if (rc == SCE_KERNEL_ERROR_EBADF || rc == SCE_KERNEL_ERROR_ENOENT) {
-            stale.emplace_back(registration.eq, registration.ident);
+            stale.push_back({registration.eq, registration.ident, registration.generation});
         }
     }
     if (!stale.empty()) {
         std::lock_guard lock(g_mutex);
-        for (const auto& [eq, ident] : stale) {
-            std::erase_if(g_registrations, [&](const Registration& r) { return r.eq == eq && r.ident == ident; });
+        for (const auto& key : stale) {
+            std::erase_if(g_registrations, [&](const Registration& r) {
+                return r.eq == key.eq && r.ident == key.ident && r.generation == key.generation;
+            });
         }
     }
 }

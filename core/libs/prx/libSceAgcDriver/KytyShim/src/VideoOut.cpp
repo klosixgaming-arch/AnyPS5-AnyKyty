@@ -943,28 +943,33 @@ std::shared_ptr<PreparedFrames> PrepareGuestFrames(Libs::Graphics::RenderContext
         };
         const auto semaphore = scheduler.GetMasterSemaphore().Handle();
         const vk::SemaphoreWaitInfo info{.semaphoreCount = 1, .pSemaphores = &semaphore, .pValues = &wait.tick};
-        const auto releaseOverlay = [&] {
-            auto* f = overlayGuard.frame;
-            overlayGuard.Release();
-            if (f == nullptr) return;
-            if (scheduler.IsFree(prepared->tick)) presenter.Discard(*f);
-            else scheduler.DeferHostOperation([&presenter, f] { presenter.Discard(*f); });
-        };
+        struct OverlayWaitGuard {
+            FrameGuard& guard;
+            Libs::Graphics::CommandScheduler& scheduler;
+            std::uint64_t tick;
+            bool active = true;
+            ~OverlayWaitGuard() {
+                if (!active) return;
+                auto* f = guard.Release();
+                if (f != nullptr && scheduler.IsFree(tick)) {
+                    guard.presenter.Discard(*f);
+                }
+            }
+        } overlayWaitGuard{overlayGuard, scheduler, prepared->tick};
         while (!complete(&wait)) {
             if (renderer.GetGpu().IsStopping() || LibcShutdownToken_nid_postfix().stop_requested()) {
-                releaseOverlay();
                 throw ProcessShutdown{};
             }
             const auto result = scheduler.Graphics().device.waitSemaphores(&info, 10'000'000);
             if (result == vk::Result::eSuccess) break;
             if (result != vk::Result::eTimeout) {
-                releaseOverlay();
                 Libs::Graphics::GpuBreadcrumbs::ReportDeviceLost(scheduler.Graphics(), result, "vkWaitSemaphores", "overlay", wait.tick);
                 Libs::Graphics::RequireVulkanSuccess(result, "wait for prepared overlay");
             }
             if (pumpEvents != nullptr) pumpEvents();
             RepeatWhenIdle(complete, &wait);
         }
+        overlayWaitGuard.active = false;
     }
     mainGuard.Release();
     overlayGuard.Release();
