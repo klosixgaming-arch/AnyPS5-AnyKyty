@@ -725,7 +725,8 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	auto&       cache   = *m_native_xpr;
 	const auto& sh      = buffer.GetShaders();
 	const auto& vs      = sh.GetVs();
-	if (vs.es_regs.data_addr == 0 || vs.ls_regs.data_addr != 0 || vs.hs_regs.data_addr != 0)
+	if (vs.es_regs.data_addr == 0 ||
+	    buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch)
 		return Spec::Refuse("table: stages"), TableResult::Native;
 	const auto frame      = m_context.FrameNumber();
 	const auto vs_address = vs.es_regs.data_addr, ps_address = sh.GetPs().ps_regs.data_addr;
@@ -4134,6 +4135,10 @@ bool TablePlainTrianglePrimitive(Prospero::PrimitiveType type) noexcept {
 	return type == Prospero::PrimitiveType::kTriList || type == Prospero::PrimitiveType::kTriStrip;
 }
 
+bool TablePrimitiveResetAllowsPlain(Prospero::PrimitiveType type, uint32_t control) noexcept {
+	return (control & 0x1u) == 0 || type == Prospero::PrimitiveType::kTriList;
+}
+
 bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint32_t count, uint32_t stride,
                                  uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type,
                                  const DrawIndexArgs* direct, bool clean, const ShaderIndirectOffsets& offsets,
@@ -4189,11 +4194,10 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 	const auto mode = TableXprMode();
 	if (mode == 0 || buffer.IsInvalid()) return Spec::Refuse("xpr: off or invalid"), false;
 	const auto& try_vs = buffer.GetShaders().GetVs();
-	if (try_vs.es_regs.data_addr == 0 || try_vs.ls_regs.data_addr != 0 || try_vs.hs_regs.data_addr != 0)
+	if (try_vs.es_regs.data_addr == 0 ||
+	    buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch)
 		return Spec::Refuse(try_vs.es_regs.data_addr == 0 ? "xpr: stages (no ES program)"
-		                    : buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch
-		                        ? "xpr: stages (tessellation)"
-		                        : "xpr: stages (LS or HS registers left set)"),
+		                                                  : "xpr: stages (tessellation)"),
 		       false;
 	const auto refused_tag =
 	    (likely_tag ^ (uint64_t {static_cast<uint32_t>(g_table_offsets_key)} * 0xff51afd7ed558ccdull)) | 1ull;
@@ -4271,7 +4275,8 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 			    rc.copy_depth_to_color || rc.depth_clear_enable || rc.stencil_clear_enable || depth_stencil_copy;
 		}
 		if (TablePlainTrianglePrimitive(ucfg.GetPrimType()) && !ctx.HasObjectPrimitiveIdOutput() &&
-		    ctx.GetColorControl().mode <= 1u && (ucfg.GetPrimitiveResetControl() & 0x1u) == 0 &&
+		    ctx.GetColorControl().mode <= 1u &&
+		    TablePrimitiveResetAllowsPlain(ucfg.GetPrimType(), ucfg.GetPrimitiveResetControl()) &&
 		    !depth_control_refused) {
 			m_native_xpr->state_key = NativeXprStateKeyOf(buffer, &m_state_key_cache, m_context_id, m_user_config_id);
 			m_table_try_refused     = false;

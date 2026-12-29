@@ -1012,8 +1012,11 @@ void GuestGpu::ResolveThread() {
 		if ((operation->kind == GpuOperationKind::DrawIndex ||
 		     operation->kind == GpuOperationKind::DrawAuto ||
 		     operation->kind == GpuOperationKind::DrawIndirect) &&
-		    table_hint == 1u) {
-			operation->ahead_note = RenderExecutor::AheadNote::TableSkip;
+		    (table_hint == 1u ||
+		     (operation->state.user_config->GetPrimType() != Prospero::PrimitiveType::kPatch &&
+		      executor.ThinDrawLikely(*operation->state.shaders)))) {
+			operation->ahead_note =
+			    table_hint == 1u ? RenderExecutor::AheadNote::TableSkip : RenderExecutor::AheadNote::ThinSkip;
 		} else if (operation->kind == GpuOperationKind::DrawIndex ||
 		           operation->kind == GpuOperationKind::DrawAuto) {
 			operation->ahead_note = RenderExecutor::AheadNote::NotPrepared;
@@ -1032,20 +1035,26 @@ void GuestGpu::ResolveThread() {
 			}
 		} else if (operation->kind == GpuOperationKind::DispatchDirect ||
 		           operation->kind == GpuOperationKind::DispatchIndirect) {
-			operation->ahead_note = RenderExecutor::AheadNote::NotPrepared;
-			const ComputeDispatchTrace::Scope origin(operation->dispatch.origin);
-			if (operation->kind == GpuOperationKind::DispatchDirect) {
-				const uint32_t groups[] = {operation->dispatch.thread_group_x,
-				                           operation->dispatch.thread_group_y,
-				                           operation->dispatch.thread_group_z};
-				operation->resolved = executor.ResolveDispatchAhead(
-				    *operation->state.context, *operation->state.shaders, groups,
-				    operation->dispatch.mode, operation->processor->IsAsyncComputeQueue());
+			const bool indirect = operation->kind == GpuOperationKind::DispatchIndirect;
+			if (executor.ThinDispatchLikely(operation->state.shaders->GetCs(), operation->dispatch.mode,
+			                                operation->processor->IsAsyncComputeQueue(), indirect)) {
+				operation->ahead_note = RenderExecutor::AheadNote::ThinSkip;
 			} else {
-				operation->resolved = executor.ResolveIndirectDispatchAhead(
-				    *operation->state.context, *operation->state.shaders, operation->dispatch.mode,
-				    operation->dispatch.args_addr,
-				    operation->processor->IsAsyncComputeQueue());
+				operation->ahead_note = RenderExecutor::AheadNote::NotPrepared;
+				const ComputeDispatchTrace::Scope origin(operation->dispatch.origin);
+				if (!indirect) {
+					const uint32_t groups[] = {operation->dispatch.thread_group_x,
+					                           operation->dispatch.thread_group_y,
+					                           operation->dispatch.thread_group_z};
+					operation->resolved = executor.ResolveDispatchAhead(
+					    *operation->state.context, *operation->state.shaders, groups,
+					    operation->dispatch.mode, operation->processor->IsAsyncComputeQueue());
+				} else {
+					operation->resolved = executor.ResolveIndirectDispatchAhead(
+					    *operation->state.context, *operation->state.shaders, operation->dispatch.mode,
+					    operation->dispatch.args_addr,
+					    operation->processor->IsAsyncComputeQueue());
+				}
 			}
 		}
 		if (operation->resolved != nullptr) {

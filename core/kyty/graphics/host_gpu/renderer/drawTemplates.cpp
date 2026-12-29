@@ -188,12 +188,21 @@ uint64_t DrawStateKey(uint64_t resource_key, uint64_t context_key, uint64_t user
 		std::memcpy(cursor, source, bytes);
 		cursor += bytes;
 	};
+	const bool tess_active = vertex_input.tess.input_control_points != 0;
 	const std::array<uint64_t, 8> words64 {
-	    resource_key,          context_key,           user_config_key,       vs.es_regs.data_addr,
-	    vs.ls_regs.data_addr,  vs.hs_regs.data_addr,  vs.gs_regs.data_addr,  ps.ps_regs.data_addr};
+	    resource_key,
+	    context_key,
+	    user_config_key,
+	    vs.es_regs.data_addr,
+	    tess_active ? vs.ls_regs.data_addr : 0ull,
+	    tess_active ? vs.hs_regs.data_addr : 0ull,
+	    vs.gs_regs.data_addr,
+	    ps.ps_regs.data_addr};
 	append(words64.data(), sizeof(words64));
-	append(&vs.hs_regs.rsrc1, sizeof(vs.hs_regs.rsrc1));
-	append(&vs.hs_regs.rsrc2, sizeof(vs.hs_regs.rsrc2));
+	const decltype(vs.hs_regs.rsrc1) hs_rsrc1 = tess_active ? vs.hs_regs.rsrc1 : decltype(vs.hs_regs.rsrc1) {};
+	const decltype(vs.hs_regs.rsrc2) hs_rsrc2 = tess_active ? vs.hs_regs.rsrc2 : decltype(vs.hs_regs.rsrc2) {};
+	append(&hs_rsrc1, sizeof(hs_rsrc1));
+	append(&hs_rsrc2, sizeof(hs_rsrc2));
 	append(&vs.gs_regs.rsrc1, sizeof(vs.gs_regs.rsrc1));
 	append(&vs.gs_regs.rsrc2, sizeof(vs.gs_regs.rsrc2));
 	append(&ps.ps_regs.rsrc1, sizeof(ps.ps_regs.rsrc1));

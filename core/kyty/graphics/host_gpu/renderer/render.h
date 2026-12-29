@@ -474,7 +474,7 @@ public:
 	}
 	static ResolvedDraw* WaitResolvedDraw(ResolvedDraw* resolved) noexcept;
 	static void ReleaseResolvedDraw(ResolvedDraw* resolved) noexcept;
-	enum class AheadNote : uint8_t { NotAttempted, Prepared, NotPrepared, TableSkip };
+	enum class AheadNote : uint8_t { NotAttempted, Prepared, NotPrepared, TableSkip, ThinSkip };
 	enum class ExecuteCause : uint8_t { TableSkip, Revalidation, NotPrepared, Again, Other, Count };
 	void BeginAheadOperation(ResolvedDraw* resolved, AheadNote note) noexcept;
 	void EndAheadOperation() noexcept;
@@ -540,6 +540,9 @@ public:
 	void TableNoteNormalDraw(const DrawIndirectArgs& indirect, bool indexed, uint64_t started) noexcept;
 	[[nodiscard]] bool TableLikely(const HW::Shader& shaders) const noexcept;
 	[[nodiscard]] uint32_t TableHint(const HW::Shader& shaders) const noexcept;
+	[[nodiscard]] bool ThinDispatchLikely(const HW::ComputeShaderInfo& cs_regs, uint32_t mode,
+	                                      bool async_compute, bool indirect) const noexcept;
+	[[nodiscard]] bool ThinDrawLikely(const HW::Shader& shaders) const noexcept;
 	[[nodiscard]] bool TableDrewDraws() const noexcept { return m_table_drew_draws.load(std::memory_order_relaxed); }
 	void SetTableTicket(const void* ticket) noexcept { m_table_ticket = ticket; }
 	[[nodiscard]] bool TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint32_t count, uint32_t stride,
@@ -1451,6 +1454,8 @@ private:
 	std::array<std::atomic<uint64_t>, 16384> m_table_drawn {};
 	std::atomic<bool>                        m_table_drew_draws {false};
 	std::array<std::atomic<uint64_t>, 16384> m_table_mixed_until {};
+	Thin::HintTable<4096>                    m_thin_dispatch_hints;
+	Thin::HintTable<4096>                    m_thin_draw_hints;
 	std::array<uint64_t, 4096> m_table_refused {};
 	std::array<uint64_t, 4096> m_table_refused_generation {};
 	std::array<const char*, 4096> m_table_refused_why {};
@@ -1465,6 +1470,7 @@ private:
 };
 
 [[nodiscard]] bool TablePlainTrianglePrimitive(Prospero::PrimitiveType type) noexcept;
+[[nodiscard]] bool TablePrimitiveResetAllowsPlain(Prospero::PrimitiveType type, uint32_t control) noexcept;
 
 [[nodiscard]] bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
                                             uint32_t group_y, uint32_t group_z, uint32_t mode,

@@ -533,6 +533,23 @@ RenderExecutor::ThinOperation::~ThinOperation() {
 	thin.counters  = {};
 }
 
+bool RenderExecutor::ThinDispatchLikely(const HW::ComputeShaderInfo& cs_regs, uint32_t mode,
+                                        bool async_compute, bool indirect) const noexcept {
+	if (cs_regs.cs_regs.data_addr == 0) {
+		return false;
+	}
+	return m_thin_dispatch_hints.Likely(
+	    Thin::DispatchHintTag(cs_regs.cs_regs.data_addr, mode, async_compute, indirect));
+}
+
+bool RenderExecutor::ThinDrawLikely(const HW::Shader& shaders) const noexcept {
+	const auto es = shaders.GetVs().es_regs.data_addr;
+	if (es == 0) {
+		return false;
+	}
+	return m_thin_draw_hints.Likely(Thin::DrawHintTag(es, shaders.GetPs().ps_regs.data_addr));
+}
+
 bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
                                      const uint32_t (&groups)[3], uint32_t mode, bool async_compute,
                                      uint64_t args_addr, bool cpu_args,
@@ -542,6 +559,15 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 	if (op == nullptr) {
 		return false;
 	}
+	const bool indirect = op->m_kind != Thin::OperationKind::Direct;
+	const auto hint_tag = Thin::DispatchHintTag(cs_regs.cs_regs.data_addr, mode, async_compute, indirect);
+	bool       hint_hit = false;
+	struct HintGuard {
+		Thin::HintTable<4096>& table;
+		uint64_t               tag;
+		bool&                  hit;
+		~HintGuard() { table.Note(tag, hit); }
+	} const hint_guard {m_thin_dispatch_hints, hint_tag, hint_hit};
 	const auto frame  = m_context.FrameNumber();
 	op->m_key         = Thin::MakeDispatchKey(cs_regs.cs_regs, ShaderMapGeneration(), mode, async_compute, op->m_kind);
 	const auto* entry = thin.table.Find(op->m_key, frame);
@@ -649,6 +675,7 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 		}
 		CommitThinDispatch(buffer, bound, cs_regs, group_counts, args_addr, cpu_args, indirect_args,
 		                   shader_data_span, {}, {}, {});
+		hint_hit = true;
 		return true;
 	}
 	if (op->m_kind != Thin::OperationKind::Direct) {
@@ -702,6 +729,7 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 		m_deferred_barrier_queue = m_guest_queue;
 	}
 	op->m_served             = true;
+	hint_hit                 = true;
 	return true;
 }
 
@@ -2495,8 +2523,15 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	const auto& hw   = buffer.GetRegisters();
 	const auto& sh   = buffer.GetShaders();
 	const auto& vs   = sh.GetVs();
-	if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch || vs.ls_regs.data_addr != 0 ||
-	    vs.hs_regs.data_addr != 0 ||
+	const auto  hint_tag = Thin::DrawHintTag(vs.es_regs.data_addr, sh.GetPs().ps_regs.data_addr);
+	bool        hint_hit = false;
+	struct HintGuard {
+		Thin::HintTable<4096>& table;
+		uint64_t               tag;
+		bool&                  hit;
+		~HintGuard() { table.Note(tag, hit); }
+	} const hint_guard {m_thin_draw_hints, hint_tag, hint_hit};
+	if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch ||
 	    (indirect.address != 0 &&
 	     (indirect.count == 0 || ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy))) {
 		return false;
@@ -2534,6 +2569,7 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	if ((vp.screen_scissor_right <= vp.screen_scissor_left || vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
 	    !bound.vertex_writes) {
 		op->m_served = true;
+		hint_hit     = true;
 		return true;
 	}
 	if (m_context.GetOcclusionQueries().Counting()) {
@@ -2670,6 +2706,7 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	CommitThinDraw(buffer, bound, live_rendering, targets_acquired, draw, vertex_bindings, index_vk_buffer,
 	               index_offset, index_type, args_buffer, count_buffer, indirect, stage_data_spans, {}, {}, {},
 	               vertex_offset, emit_instance);
+	hint_hit = true;
 	return true;
 }
 
@@ -2689,10 +2726,7 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto& ucfg = buffer.GetUserConfig();
 	const auto& hw   = buffer.GetRegisters();
-	const auto& sh   = buffer.GetShaders();
-	const auto& vs   = sh.GetVs();
-	if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch || vs.ls_regs.data_addr != 0 ||
-	    vs.hs_regs.data_addr != 0 ||
+	if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch ||
 	    (indirect.address != 0 &&
 	     (indirect.count == 0 || ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy))) {
 		return false;
@@ -2942,9 +2976,7 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 		return;
 	}
 	const auto& ucfg = buffer.GetUserConfig();
-	const auto& vs   = buffer.GetShaders().GetVs();
-	if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch || vs.ls_regs.data_addr != 0 ||
-	    vs.hs_regs.data_addr != 0 ||
+	if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch ||
 	    (indirect.address != 0 &&
 	     (indirect.count == 0 || ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy))) {
 		return;

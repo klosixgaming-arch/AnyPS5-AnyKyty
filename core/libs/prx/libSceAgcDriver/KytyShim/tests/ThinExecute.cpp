@@ -914,6 +914,45 @@ void DepthAttachmentLayouts() {
 	Check(depth_attachment_layout(ds, d, d) == vk::ImageLayout::eDepthStencilReadOnlyOptimal, "ds feedback drops sampled write");
 }
 
+void ThinHintsAndStaleTessStateKey() {
+	Thin::HintTable<64> hints;
+	const auto          direct   = Thin::DispatchHintTag(0x100000ull, 0u, false, false);
+	const auto          indirect = Thin::DispatchHintTag(0x100000ull, 0u, false, true);
+	const auto          async    = Thin::DispatchHintTag(0x100000ull, 0u, true, false);
+	Check(direct != indirect && direct != async, "dispatch hint tag distinguishes indirect and async");
+	Check(!hints.Likely(direct), "fresh hint table does not predict likely");
+	hints.Note(direct, false);
+	Check(!hints.Likely(direct), "miss on empty slot does not enable hint");
+	hints.Note(direct, true);
+	Check(hints.Likely(direct), "first hit reaches threshold");
+	hints.Note(direct, false);
+	Check(!hints.Likely(direct), "single miss after initial hit drops below threshold");
+	for (int i = 0; i < 30; ++i) {
+		hints.Note(direct, true);
+	}
+	Check(hints.Likely(direct), "repeated hits saturate confidence");
+	hints.Note(direct, false);
+	Check(hints.Likely(direct), "saturated hint survives an occasional miss");
+	for (int i = 0; i < 4; ++i) {
+		hints.Note(direct, false);
+	}
+	Check(!hints.Likely(direct), "repeated misses disable hint");
+
+	HW::Shader            sh_a {}, sh_b {};
+	ShaderVertexInputInfo vi {};
+	sh_a.SetEsShaderBase(0x200000ull);
+	sh_b.SetEsShaderBase(0x200000ull);
+	sh_a.SetPsShaderBase(0x300000ull);
+	sh_b.SetPsShaderBase(0x300000ull);
+	sh_b.SetLsShaderBase(0x400000ull);
+	sh_b.SetHsShaderBase(0x500000ull);
+	Check(DrawStateKey(1u, 2u, 3u, sh_a, vi) == DrawStateKey(1u, 2u, 3u, sh_b, vi),
+	      "DrawStateKey ignores stale LS/HS registers on non-tessellated draws");
+	vi.tess.input_control_points = 3u;
+	Check(DrawStateKey(1u, 2u, 3u, sh_a, vi) != DrawStateKey(1u, 2u, 3u, sh_b, vi),
+	      "DrawStateKey tracks LS/HS registers on tessellated draws");
+}
+
 }
 
 int main() {
@@ -927,6 +966,7 @@ int main() {
 	BoundDraw();
 	DrawUserConfigKeyPadding();
 	DepthAttachmentLayouts();
+	ThinHintsAndStaleTessStateKey();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u of %u checks FAILED\n", Name, g_failures, g_checks);
 		return 1;

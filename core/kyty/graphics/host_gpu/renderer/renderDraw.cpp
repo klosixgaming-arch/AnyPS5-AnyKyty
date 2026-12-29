@@ -614,6 +614,7 @@ struct alignas(64) AheadResolveCounters {
 	std::array<std::atomic<uint64_t>, 2>                                 prepared {};
 	std::array<std::array<std::atomic<uint64_t>, AheadRefusals>, 2>      refused {};
 	std::atomic<uint64_t>                                                table_skips {0};
+	std::array<std::atomic<uint64_t>, 2>                                 thin_skips {};
 	std::array<std::atomic<uint64_t>, 2>                                 ns {};
 };
 
@@ -640,6 +641,8 @@ void RenderExecutor::NoteAhead(bool dispatch, AheadNote note, uint64_t ns) noexc
 		Bump(g_ahead_resolve.prepared[kind]);
 	} else if (note == AheadNote::TableSkip) {
 		Bump(g_ahead_resolve.table_skips);
+	} else if (note == AheadNote::ThinSkip) {
+		Bump(g_ahead_resolve.thin_skips[kind]);
 	}
 	Bump(g_ahead_resolve.ns[kind], ns);
 }
@@ -689,7 +692,8 @@ RenderExecutor::ExecuteCause RenderExecutor::MissingAheadCause() const noexcept 
 	if (m_ahead_taken) return ExecuteCause::Again;
 	if (m_ahead_present) return ExecuteCause::Revalidation;
 	switch (m_ahead_note) {
-		case AheadNote::TableSkip: return ExecuteCause::TableSkip;
+		case AheadNote::TableSkip:
+		case AheadNote::ThinSkip: return ExecuteCause::TableSkip;
 		case AheadNote::NotPrepared: return ExecuteCause::NotPrepared;
 		default: return ExecuteCause::Other;
 	}
@@ -780,12 +784,13 @@ void RenderExecutor::LogResolveSummary() {
 	const auto around             = Libs::LibKernel::Memory::TakeAheadAroundReads();
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-resolve] summary of the last {:.1f} s, {} frames: draws: {}; dispatches: {}; resolve thread: draws {}, "
-	    "skipped by the table hint {}; dispatches {}; walker loads on GPU written pages: read around GPU writes {}, "
-	    "refused on GPU written lines {}, pages refused for images {}; ms per frame: execute resolution {:.2f} (draws "
-	    "{:.2f}, dispatches {:.2f}), execute revalidation {:.2f}, resolve thread resolution {:.2f} (draws {:.2f}, "
-	    "dispatches {:.2f})\n",
+	    "skipped by the table hint {}, skipped by the thin hint {}; dispatches {}, skipped by the thin hint {}; walker "
+	    "loads on GPU written pages: read around GPU writes {}, refused on GPU written lines {}, pages refused for images "
+	    "{}; ms per frame: execute resolution {:.2f} (draws {:.2f}, dispatches {:.2f}), execute revalidation {:.2f}, "
+	    "resolve thread resolution {:.2f} (draws {:.2f}, dispatches {:.2f})\n",
 	    static_cast<double>(now - last) / 1e9, frames, execute_draws, execute_dispatches, ahead_draws,
-	    Take(g_ahead_resolve.table_skips), ahead_dispatches, around.read, around.gpu_bytes, around.image_page,
+	    Take(g_ahead_resolve.table_skips), Take(g_ahead_resolve.thin_skips[0]), ahead_dispatches,
+	    Take(g_ahead_resolve.thin_skips[1]), around.read, around.gpu_bytes, around.image_page,
 	    per_frame(draws_here + dispatches_here),
 	    per_frame(draws_here), per_frame(dispatches_here), per_frame(Take(g_execute_resolve.revalidation_ns)),
 	    per_frame(draws_ahead + dispatches_ahead), per_frame(draws_ahead), per_frame(dispatches_ahead)));

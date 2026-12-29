@@ -9,6 +9,7 @@
 #include "graphics/shader/shader.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -364,6 +365,54 @@ struct Counters {
 };
 
 inline constexpr uint32_t TimingPeriod = 64;
+
+inline constexpr uint64_t HintConfidenceMax         = 32;
+inline constexpr uint64_t HintConfidenceThreshold   = 8;
+inline constexpr uint64_t HintConfidenceMissPenalty = 6;
+
+[[nodiscard]] inline uint64_t DispatchHintTag(uint64_t data_addr, uint32_t mode, bool async_compute,
+                                              bool indirect) noexcept {
+	const uint64_t flags = uint64_t {mode} | (uint64_t {async_compute} << 32u) | (uint64_t {indirect} << 33u);
+	return ((data_addr * 0x9e3779b97f4a7c15ull) ^ (flags * 0xc2b2ae3d27d4eb4full)) | 1ull;
+}
+
+[[nodiscard]] inline uint64_t DrawHintTag(uint64_t es_addr, uint64_t ps_addr) noexcept {
+	return ((es_addr * 0x9e3779b97f4a7c15ull) ^ (ps_addr * 0xc2b2ae3d27d4eb4full)) | 1ull;
+}
+
+template <size_t Slots>
+class HintTable {
+public:
+	static_assert((Slots & (Slots - 1)) == 0 && Slots != 0);
+
+	[[nodiscard]] bool Likely(uint64_t tag) const noexcept {
+		const auto slot = (tag >> 40u) & (Slots - 1);
+		return m_tags[slot].load(std::memory_order_acquire) == tag &&
+		       m_scores[slot].load(std::memory_order_relaxed) >= HintConfidenceThreshold;
+	}
+
+	void Note(uint64_t tag, bool hit) noexcept {
+		const auto slot = (tag >> 40u) & (Slots - 1);
+		if (m_tags[slot].load(std::memory_order_relaxed) == tag) {
+			const auto score = m_scores[slot].load(std::memory_order_relaxed);
+			if (hit) {
+				if (score < HintConfidenceMax) {
+					m_scores[slot].store(score + 1u, std::memory_order_relaxed);
+				}
+			} else {
+				m_scores[slot].store(score > HintConfidenceMissPenalty ? score - HintConfidenceMissPenalty : 0u,
+				                     std::memory_order_relaxed);
+			}
+		} else if (hit) {
+			m_scores[slot].store(HintConfidenceThreshold, std::memory_order_relaxed);
+			m_tags[slot].store(tag, std::memory_order_release);
+		}
+	}
+
+private:
+	std::array<std::atomic<uint64_t>, Slots> m_tags {};
+	std::array<std::atomic<uint64_t>, Slots> m_scores {};
+};
 
 }
 
