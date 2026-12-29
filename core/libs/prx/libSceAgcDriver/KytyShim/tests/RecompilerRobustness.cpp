@@ -2359,6 +2359,245 @@ bool SpirvEmitterCseAndRuntimeAddr() {
 	return true;
 }
 
+bool CoherentNoVolatileAndSubgroupOpts() {
+	namespace Recompiler = KytyFuzz::Recompiler;
+	namespace IR         = KytyFuzz::IR;
+	namespace Gfx        = KytyFuzz::Gfx;
+	struct ScanResult {
+		uint32_t volatile_loads   = 0;
+		uint32_t volatile_stores  = 0;
+		uint32_t coherent_decs    = 0;
+		uint32_t member_coherent  = 0;
+		uint32_t shuffle          = 0;
+		uint32_t shuffle_xor      = 0;
+		uint32_t quad_broadcast   = 0;
+		uint32_t broadcast        = 0;
+	};
+	const auto scan = [](const std::vector<uint32_t>& spv) -> ScanResult {
+		ScanResult r {};
+		for (size_t off = 5u; off < spv.size();) {
+			const uint32_t cnt = spv[off] >> 16u;
+			if (cnt == 0u || off + cnt > spv.size()) break;
+			const auto op = static_cast<spv::Op>(spv[off] & 0xffffu);
+			if (op == spv::OpLoad && cnt >= 5u && (spv[off + 4u] & spv::MemoryAccessVolatileMask) != 0u) {
+				++r.volatile_loads;
+			} else if (op == spv::OpStore && cnt >= 4u &&
+			           (spv[off + 3u] & spv::MemoryAccessVolatileMask) != 0u) {
+				++r.volatile_stores;
+			} else if (op == spv::OpDecorate && cnt >= 3u && spv[off + 2u] == spv::DecorationCoherent) {
+				++r.coherent_decs;
+			} else if (op == spv::OpMemberDecorate && cnt >= 4u &&
+			           spv[off + 3u] == spv::DecorationCoherent) {
+				++r.member_coherent;
+			} else if (op == spv::OpGroupNonUniformShuffle) {
+				++r.shuffle;
+			} else if (op == spv::OpGroupNonUniformShuffleXor) {
+				++r.shuffle_xor;
+			} else if (op == spv::OpGroupNonUniformQuadBroadcast) {
+				++r.quad_broadcast;
+			} else if (op == spv::OpGroupNonUniformBroadcast) {
+				++r.broadcast;
+			}
+			off += cnt;
+		}
+		return r;
+	};
+	const auto pack_flags = [](const auto& flags) -> uint64_t {
+		uint64_t raw = 0u;
+		static_assert(sizeof(flags) <= sizeof(raw));
+		std::memcpy(&raw, &flags, sizeof(flags));
+		return raw;
+	};
+	const auto make_block = [](IR::Program& program, uint32_t start_pc, uint32_t end_pc) -> IR::Block& {
+		program.block_storage.push_back(std::make_unique<IR::Block>());
+		auto& block    = *program.block_storage.back();
+		block.id       = static_cast<uint32_t>(program.blocks.size());
+		block.start_pc = start_pc;
+		block.end_pc   = end_pc;
+		program.blocks.push_back(&block);
+		return block;
+	};
+	const auto emit_coherent_case = [&](bool in_loop, bool with_barrier, bool table_mode,
+	                                    ScanResult& out) -> bool {
+		Common::SoftExitScope soft;
+		IR::Program           program;
+		program.stage       = KytyFuzz::ShaderType::Compute;
+		program.wave_size   = 64u;
+		program.shader_hash = 0x55c0de00ull + (in_loop ? 1u : 0u) + (with_barrier ? 2u : 0u) +
+		                      (table_mode ? 4u : 0u);
+		program.table_mode  = table_mode;
+		IR::BufferResource buf {};
+		buf.source           = 0u;
+		buf.descriptor_index = 0u;
+		buf.written          = true;
+		program.info.buffers.push_back(buf);
+		if (table_mode) {
+			program.table_plan.buffers.push_back({});
+		}
+		auto& entry  = make_block(program, 0u, 4u);
+		auto& header = make_block(program, 4u, 6u);
+		auto& body   = make_block(program, 6u, 12u);
+		auto& exit   = make_block(program, 12u, 16u);
+		entry.terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+		entry.terminator.true_block = &header;
+		entry.AddBranch(&header);
+		header.terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+		header.terminator.true_block = &body;
+		header.AddBranch(&body);
+		IR::Block* latch = nullptr;
+		if (in_loop) {
+			latch                            = &make_block(program, 10u, 12u);
+			header.terminator.loop_header    = true;
+			header.terminator.merge_block    = &exit;
+			header.terminator.continue_block = latch;
+		}
+		program.memory_info.push_back({.kind        = IR::ResourceKind::Buffer,
+		                               .resource    = 0u,
+		                               .data_dwords = 1u,
+		                               .coherent    = true});
+		program.memory_info.push_back({.kind        = IR::ResourceKind::Buffer,
+		                               .resource    = 0u,
+		                               .data_dwords = 1u,
+		                               .coherent    = true});
+		auto& res = entry.AppendNewInst(
+		    IR::ValueOpcode::GetBufferResource,
+		    {IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u)});
+		auto& load = body.AppendNewInst(
+		    IR::ValueOpcode::LoadBufferU32,
+		    {IR::Value(&res), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(true)},
+		    pack_flags(IR::MemoryFlags {.index = 0u}));
+		body.AppendNewInst(
+		    IR::ValueOpcode::StoreBufferU32,
+		    {IR::Value(&res), IR::Value(0u), IR::Value(4u), IR::Value(0u), IR::Value(&load), IR::Value(true)},
+		    pack_flags(IR::MemoryFlags {.index = 1u}));
+		if (with_barrier) {
+			body.AppendNewInst(IR::ValueOpcode::Barrier, {});
+		}
+		if (in_loop) {
+			auto& cond                  = body.AppendNewInst(IR::ValueOpcode::IEqual32, {IR::Value(&load), IR::Value(0u)});
+			body.condition              = IR::Value(&cond);
+			body.terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+			body.terminator.true_block  = latch;
+			body.terminator.false_block = &exit;
+			body.AddBranch(latch);
+			body.AddBranch(&exit);
+			latch->terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+			latch->terminator.true_block = &header;
+			latch->AddBranch(&header);
+		} else {
+			body.terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+			body.terminator.true_block = &exit;
+			body.AddBranch(&exit);
+		}
+		exit.terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+		Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = 64u;
+		compute.host_subgroup_size = 64u;
+		compute.threads_num[0]     = 64u;
+		compute.threads_num[1]     = 1u;
+		compute.threads_num[2]     = 1u;
+		program.srt_plan_complete          = true;
+		program.resource_tracking_complete = true;
+		IR::CollectShaderInfo(program, {.compute = &compute});
+		const auto profile = KytyFuzz::Profile();
+		const auto spv     = Recompiler::Spirv::EmitProgram(program, {.compute = &compute}, 0u, profile);
+		std::string validation;
+		if (spv.empty() || !KytyFuzz::Valid(spv, validation)) {
+			std::printf("coherent-no-volatile-and-subgroup: FAILED invalid SPIR-V (loop=%d bar=%d tbl=%d): %s\n",
+			            in_loop, with_barrier, table_mode, validation.c_str());
+			return false;
+		}
+		out = scan(spv);
+		return true;
+	};
+	for (const bool table_mode: {false, true}) {
+		ScanResult straight {};
+		ScanResult poll {};
+		ScanResult synced {};
+		if (!emit_coherent_case(false, false, table_mode, straight) ||
+		    !emit_coherent_case(true, false, table_mode, poll) ||
+		    !emit_coherent_case(true, true, table_mode, synced)) {
+			return false;
+		}
+		const bool has_coherent = table_mode ? (straight.member_coherent != 0u) : (straight.coherent_decs != 0u);
+		if (!has_coherent || straight.volatile_loads != 0u || straight.volatile_stores != 0u) {
+			std::printf("coherent-no-volatile-and-subgroup: FAILED straight tbl=%d vload=%u vstore=%u coh=%u mcoh=%u\n",
+			            table_mode, straight.volatile_loads, straight.volatile_stores,
+			            straight.coherent_decs, straight.member_coherent);
+			return false;
+		}
+		if (poll.volatile_loads == 0u || poll.volatile_stores != 0u) {
+			std::printf("coherent-no-volatile-and-subgroup: FAILED poll tbl=%d vload=%u vstore=%u\n",
+			            table_mode, poll.volatile_loads, poll.volatile_stores);
+			return false;
+		}
+		if (synced.volatile_loads != 0u || synced.volatile_stores != 0u) {
+			std::printf("coherent-no-volatile-and-subgroup: FAILED synced tbl=%d vload=%u vstore=%u\n",
+			            table_mode, synced.volatile_loads, synced.volatile_stores);
+			return false;
+		}
+	}
+	{
+		Common::SoftExitScope soft;
+		IR::Program           program;
+		program.stage       = KytyFuzz::ShaderType::Compute;
+		program.wave_size   = 64u;
+		program.shader_hash = 0x55c0de99ull;
+		IR::BufferResource buf {};
+		buf.source           = 0u;
+		buf.descriptor_index = 0u;
+		buf.written          = true;
+		program.info.buffers.push_back(buf);
+		program.memory_info.push_back({.kind = IR::ResourceKind::Buffer, .resource = 0u, .data_dwords = 1u});
+		auto& block = make_block(program, 0u, 32u);
+		auto& lane  = block.AppendNewInst(IR::ValueOpcode::LaneId, {});
+		auto& dpp_xor = block.AppendNewInst(
+		    IR::ValueOpcode::DppMoveU32, {IR::Value(&lane), IR::Value(true)},
+		    pack_flags(IR::DppMoveFlags {.control = 0xb1u, .fetch_inactive = true}));
+		auto& dpp_quad = block.AppendNewInst(
+		    IR::ValueOpcode::DppMoveU32, {IR::Value(&dpp_xor), IR::Value(true)},
+		    pack_flags(IR::DppMoveFlags {.control = 0x55u, .fetch_inactive = true}));
+		auto& perm = block.AppendNewInst(
+		    IR::ValueOpcode::Permlane16U32,
+		    {IR::Value(&dpp_quad), IR::Value(0x76543210u), IR::Value(0xfedcba98u), IR::Value(true),
+		     IR::Value(0u)},
+		    pack_flags(IR::PermlaneFlags {.x16 = true, .fetch_inactive = true}));
+		auto& res = block.AppendNewInst(
+		    IR::ValueOpcode::GetBufferResource,
+		    {IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u)});
+		auto& bcast = block.AppendNewInst(IR::ValueOpcode::ReadLane, {IR::Value(&perm), IR::Value(37u)});
+		block.AppendNewInst(
+		    IR::ValueOpcode::StoreBufferU32,
+		    {IR::Value(&res), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(&bcast), IR::Value(true)},
+		    pack_flags(IR::MemoryFlags {.index = 0u}));
+		block.terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+		Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = 64u;
+		compute.host_subgroup_size = 32u;
+		compute.threads_num[0]     = 64u;
+		compute.threads_num[1]     = 1u;
+		compute.threads_num[2]     = 1u;
+		program.srt_plan_complete          = true;
+		program.resource_tracking_complete = true;
+		IR::CollectShaderInfo(program, {.compute = &compute});
+		const auto profile = KytyFuzz::Profile();
+		const auto spv     = Recompiler::Spirv::EmitProgram(program, {.compute = &compute}, 0u, profile);
+		std::string validation;
+		if (spv.empty() || !KytyFuzz::Valid(spv, validation)) {
+			std::printf("coherent-no-volatile-and-subgroup: FAILED subgroup invalid SPIR-V: %s\n",
+			            validation.c_str());
+			return false;
+		}
+		const auto r = scan(spv);
+		if (r.shuffle != 0u || r.shuffle_xor != 4u || r.quad_broadcast != 2u || r.broadcast != 1u) {
+			std::printf("coherent-no-volatile-and-subgroup: FAILED subgroup counts shuf=%u xor=%u quad=%u bcast=%u\n",
+			            r.shuffle, r.shuffle_xor, r.quad_broadcast, r.broadcast);
+			return false;
+		}
+	}
+	return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -2529,6 +2768,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!SpirvEmitterCseAndRuntimeAddr()) return 1;
 		std::printf("spirv-emitter-cse-and-runtime-addr: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "coherent-no-volatile-and-subgroup") {
+		found = true;
+		if (!CoherentNoVolatileAndSubgroupOpts()) return 1;
+		std::printf("coherent-no-volatile-and-subgroup: ok\n");
 	}
 	if (!found) {
 		std::printf("kyty_shim_recompiler_robustness: unknown case %s\n", argv[1]);

@@ -48,17 +48,56 @@ DppTargetLane EmitDppRowRotateRightTargetLane(EmitterState& state, uint32_t subi
 	        ConstantBool(state, true)};
 }
 
-DppTargetLane EmitDppMirrorTargetLane(EmitterState& state, uint32_t subid, bool half_row) {
-	return {Binary(state, spv::OpBitwiseXor, TypeU32(state), subid,
-	               ConstantU32(state, half_row ? 7u : 15u)),
-	        ConstantBool(state, true)};
 }
 
+std::optional<uint32_t> DppXorMask(const IR::DppMoveFlags& flags) {
+	if (flags.dpp8) {
+		return std::nullopt;
+	}
+	switch (flags.control) {
+		case 0xb1u: return 1u;
+		case 0x4eu: return 2u;
+		case 0x1bu: return 3u;
+		case 0xe4u: return 0u;
+		case 0x140u: return 15u;
+		case 0x141u: return 7u;
+		default:
+			if (flags.control >= 0x160u && flags.control <= 0x16fu) {
+				return flags.control & 0xfu;
+			}
+			return std::nullopt;
+	}
+}
+
+std::optional<uint32_t> DppQuadBroadcastLane(const IR::DppMoveFlags& flags) {
+	if (flags.dpp8) {
+		return std::nullopt;
+	}
+	switch (flags.control) {
+		case 0x00u:
+		case 0x55u:
+		case 0xaau:
+		case 0xffu: return flags.control & 3u;
+		default: return std::nullopt;
+	}
 }
 
 DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags) {
 	const auto subid = EmitSubgroupLocalInvocationId(state);
 	const auto control = flags.control;
+	if (const auto xor_mask = DppXorMask(flags)) {
+		const auto target = *xor_mask == 0u
+		                        ? subid
+		                        : EmitBinaryU32(state, spv::OpBitwiseXor, subid,
+		                                        ConstantU32(state, *xor_mask));
+		return {target, ConstantBool(state, true)};
+	}
+	if (const auto quad_lane = DppQuadBroadcastLane(flags)) {
+		return {EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
+		            state, subid, ConstantU32(state, *quad_lane), ConstantU32(state, 0),
+		            ConstantU32(state, 2)),
+		        ConstantBool(state, true)};
+	}
 	if (flags.dpp8) {
 		return EmitDppPermTargetLane(state, subid, control, 3u);
 	}
@@ -74,23 +113,11 @@ DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& fla
 	if (control >= 0x121u && control <= 0x12fu) {
 		return EmitDppRowRotateRightTargetLane(state, subid, control & 0xfu);
 	}
-	if (control == 0x140u) {
-		return EmitDppMirrorTargetLane(state, subid, false);
-	}
-	if (control == 0x141u) {
-		return EmitDppMirrorTargetLane(state, subid, true);
-	}
 	if (control >= 0x150u && control <= 0x15fu) {
 		return {EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
 		            state, subid, ConstantU32(state, control & 0xfu), ConstantU32(state, 0),
 		            ConstantU32(state, 4)),
 		        ConstantBool(state, true)};
-	}
-	if (control >= 0x160u && control <= 0x16fu) {
-		const auto target = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpBitwiseXor, TypeU32(state), target, subid,
-		                          ConstantU32(state, control & 0xfu));
-		return {target, ConstantBool(state, true)};
 	}
 	return {subid, ConstantBool(state, true)};
 }

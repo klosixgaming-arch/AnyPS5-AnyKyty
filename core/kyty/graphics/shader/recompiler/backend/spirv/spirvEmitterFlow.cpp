@@ -966,24 +966,65 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 }
 
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	auto&      state    = ctx.state;
-	const auto flags    = inst.Flags<IR::DppMoveFlags>();
-	const auto target   = EmitDppTargetLane(state, flags);
-	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
+	auto&      state       = ctx.state;
+	const auto flags       = inst.Flags<IR::DppMoveFlags>();
+	const auto type        = TypeId(state, inst.Arg(0).GetType());
+	const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
+	const auto stage_bit   = 1u << static_cast<uint32_t>(state.program.stage);
+	const bool quad_lanes  = QuadLanes(state);
+	const bool has_shuffle = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_shuffle;
+	const bool has_quad    = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_quad;
+	uint32_t   shuffled    = 0;
+	uint32_t   target_lane = 0;
+	uint32_t   valid       = ConstantBool(state, true);
+	if (const auto xor_mask = DppXorMask(flags); xor_mask && !quad_lanes && (*xor_mask == 0u || has_shuffle)) {
+		if (*xor_mask == 0u) {
+			shuffled = ctx.Arg(inst, 0);
+		} else {
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
+			shuffled = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformShuffleXor, type, shuffled, scope,
+			                          ctx.Arg(inst, 0), ConstantU32(state, *xor_mask));
+		}
+	} else if (const auto quad_lane = DppQuadBroadcastLane(flags); quad_lane && has_quad) {
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+		shuffled = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, shuffled, scope,
+		                          ctx.Arg(inst, 0), ConstantU32(state, *quad_lane));
+	} else {
+		const auto target = EmitDppTargetLane(state, flags);
+		target_lane       = target.lane;
+		valid             = target.valid;
+		shuffled          = ctx.ShuffleInHalf(inst, 0, target.lane);
+	}
 	if (flags.fetch_inactive) {
 		const bool row_shift = !flags.dpp8 && flags.control > 0x100u && flags.control < 0x120u &&
 		                       flags.control != 0x110u;
 		return row_shift
-		           ? EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, target.valid, shuffled,
+		           ? EmitNative<spv::OpSelect, IR::Type::U32>(state, valid, shuffled,
 		                                                      ConstantU32(state, 0))
 		           : shuffled;
 	}
-	const auto ballot        = ctx.Ballot(inst.Arg(1));
-	const auto source_active = EmitBallotLaneActiveBool(state, ballot, target.lane);
-	const auto can_fetch     = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLogicalAnd, TypeBool(state), can_fetch, target.valid,
-	                          source_active);
-	return EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, can_fetch, shuffled,
+	if (target_lane == 0u) {
+		target_lane = EmitDppTargetLane(state, flags).lane;
+	}
+	uint32_t source_active = 0;
+	if (!quad_lanes) {
+		const auto safe_lane = valid == ConstantBool(state, true)
+		                           ? target_lane
+		                           : EmitAndConstant(state, target_lane,
+		                                             ctx.other_half != nullptr
+		                                                 ? 31u
+		                                                 : state.program.wave_size - 1u);
+		source_active = EmitSourceLaneActive(ctx, ctx.Arg(inst, 1), safe_lane);
+	} else {
+		const auto ballot = ctx.Ballot(inst.Arg(1));
+		source_active     = EmitBallotLaneActiveBool(state, ballot, target_lane);
+	}
+	const auto can_fetch = valid == ConstantBool(state, true)
+	                           ? source_active
+	                           : EmitLogicalAndBool(state, valid, source_active);
+	return EmitNative<spv::OpSelect, IR::Type::U32>(state, can_fetch, shuffled,
 	                                                ConstantU32(state, 0));
 }
 
@@ -1108,6 +1149,25 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto stage_bit  = 1u << static_cast<uint32_t>(ctx.state.program.stage);
+	const bool has_ballot = (ctx.state.profile.subgroup_stages & stage_bit) != 0 && ctx.state.profile.subgroup_ballot;
+	const auto lane       = inst.Arg(1).Resolve();
+	if (has_ballot && !QuadLanes(ctx.state) && lane.IsImmediate() && lane.GetType() == IR::Type::U32) {
+		const auto index = lane.U32();
+		if (ctx.other_half != nullptr ? index < 64u : index < ctx.state.program.wave_size) {
+			auto&      state     = ctx.state;
+			const auto type      = TypeId(state, inst.Arg(0).GetType());
+			const auto src       = ctx.other_half != nullptr ? ctx.HalfArg(inst, 0, index >> 5u)
+			                                                 : ctx.Arg(inst, 0);
+			const auto phys_lane = ctx.other_half != nullptr ? index & 31u : index;
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
+			const auto result = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformBroadcast, type, result,
+			                          ConstantU32(state, spv::ScopeSubgroup), src,
+			                          ConstantU32(state, phys_lane));
+			return result;
+		}
+	}
 	ctx.quad_read     = true;
 	const auto result = ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
 	ctx.quad_read     = false;
@@ -1152,6 +1212,32 @@ uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::PermlaneFlags>();
+	const auto lo       = inst.Arg(1).Resolve();
+	const auto hi       = inst.Arg(2).Resolve();
+	const auto stage_bit   = 1u << static_cast<uint32_t>(state.program.stage);
+	const bool has_shuffle = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_shuffle;
+	const bool identity    = lo.IsImmediate() && lo.GetType() == IR::Type::U32 && lo.U32() == 0x76543210u &&
+	                         hi.IsImmediate() && hi.GetType() == IR::Type::U32 && hi.U32() == 0xfedcba98u;
+	if (identity && (!flags.x16 || (!QuadLanes(state) && has_shuffle))) {
+		uint32_t shuffled = ctx.Arg(inst, 0);
+		if (flags.x16) {
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
+			shuffled = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformShuffleXor, TypeU32(state), shuffled,
+			                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0),
+			                          ConstantU32(state, 16u));
+		}
+		if (flags.fetch_inactive) {
+			return shuffled;
+		}
+		if (!flags.x16) {
+			return Select(state, TypeU32(state), ctx.Arg(inst, 3), shuffled, ctx.Arg(inst, 4));
+		}
+		const auto target = Binary(state, spv::OpBitwiseXor, TypeU32(state),
+		                           EmitSubgroupLocalInvocationId(state), ConstantU32(state, 16u));
+		return Select(state, TypeU32(state), EmitSourceLaneActive(ctx, ctx.Arg(inst, 3), target),
+		              shuffled, ctx.Arg(inst, 4));
+	}
 	const auto subid    = EmitSubgroupLocalInvocationId(state);
 	const auto row      = state.builder.AllocateId();
 	const auto lane     = state.builder.AllocateId();
@@ -1181,7 +1267,7 @@ uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), index, shifted,
 	                          ConstantU32(state, 15));
 	state.builder.AddFunction(spv::OpBitwiseOr, TypeU32(state), target, row_value, index);
-	const auto shuffled = ctx.Shuffle(inst, 0, target);
+	const auto shuffled = ctx.ShuffleInHalf(inst, 0, target);
 	if (flags.fetch_inactive) {
 		return shuffled;
 	}

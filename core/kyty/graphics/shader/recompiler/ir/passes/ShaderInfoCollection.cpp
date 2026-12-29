@@ -495,6 +495,9 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				info.uses_dma = true;
 				info.subgroup_local_invocation_id |= op != ValueOpcode::ReadConstBuffer;
 			}
+			if (kind == ResourceKind::ScalarBuffer) {
+				info.coherent_buffers |= memory.coherent;
+			}
 			if (kind == ResourceKind::Buffer) {
 				info.coherent_buffers |= memory.coherent;
 				info.buffer_int64_atomics |= memory.IsCoherentBufferPairLoad(op) || memory.IsCoherentBufferPairStore(op);

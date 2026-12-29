@@ -146,6 +146,7 @@ const ImageDimensionInfo& ImageDimensionInfoFor(ImageDimension dimension);
 struct BufferDefinition {
 	uint32_t variable             = 0;
 	uint32_t type                 = 0;
+	uint32_t coherent_type        = 0;
 	uint32_t element_type         = 0;
 	uint32_t pointer_type         = 0;
 	uint32_t element_pointer_type = 0;
@@ -528,6 +529,8 @@ struct EmitterState {
 	std::vector<uint32_t>                            table_bases;
 	std::vector<uint32_t>                            table_safe_bases;
 	std::vector<std::array<uint32_t, 4>>             table_pointers;
+	std::vector<std::array<uint32_t, 4>>             table_coherent_pointers;
+	std::unordered_map<const IR::Block*, bool>       unsynced_loops;
 	std::vector<uint32_t>                            table_lengths;
 	std::vector<uint32_t>                            table_strides;
 	struct TableBounds {
@@ -962,6 +965,7 @@ struct ValueEmitContext {
 	uint32_t              Ballot(IR::Value predicate);
 	uint32_t              FirstLane(uint32_t ballot);
 	uint32_t              Shuffle(const IR::Inst& inst, size_t index, uint32_t lane);
+	uint32_t              ShuffleInHalf(const IR::Inst& inst, size_t index, uint32_t lane);
 	uint32_t              Result(const IR::Inst& inst);
 	uint32_t              Define(const IR::Inst& inst, uint32_t value);
 	uint32_t              ResourceIndex(IR::Value value, IR::ValueOpcode opcode);
@@ -1097,7 +1101,9 @@ uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32
 uint32_t MeshPrimitivePointer(EmitterState& state);
 void     EmitMeshLayerStore(EmitterState& state, uint32_t layer);
 
-DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
+std::optional<uint32_t> DppXorMask(const IR::DppMoveFlags& flags);
+std::optional<uint32_t> DppQuadBroadcastLane(const IR::DppMoveFlags& flags);
+DppTargetLane           EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
 
 uint32_t InputVariableForKind(const EmitterState& state, IR::StageInputKind kind);
 
@@ -1156,7 +1162,9 @@ uint32_t EmitAccessLoad(EmitterState& state, uint32_t type, uint32_t pointer, co
 void     EmitAccessStore(EmitterState& state, uint32_t pointer, uint32_t value, const MemoryResourceAccess& access);
 void EmitTableMode(EmitterState& state);
 void EmitDispatchThreadExtents(EmitterState& state);
-uint32_t TypePhysicalStorageBufferPointer(EmitterState& state, uint32_t bits);
+uint32_t TypePhysicalStorageBufferPointer(EmitterState& state, uint32_t bits, bool coherent = false);
+bool     LoopsWithoutSync(EmitterState& state, const IR::Block* block);
+bool     LoadPolls(EmitterState& state);
 
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
                                    uint32_t search_iterations, uint32_t default_resource);

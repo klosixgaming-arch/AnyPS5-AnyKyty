@@ -631,6 +631,24 @@ private:
 					if (inst.type == m_bool || HasFlag(inst.type, IdFlagBit32Type)) break;
 					refusal = "shuffle of a value wider than 32 bits";
 					return false;
+				case spv::OpGroupNonUniformShuffleXor: {
+					uint32_t mask = 0u;
+					if (Operands(inst) == 3u && TryConst(Word(inst, 2), mask) && mask < 32u &&
+					    (inst.type == m_bool || HasFlag(inst.type, IdFlagBit32Type))) {
+						break;
+					}
+					refusal = "unsupported subgroup operation";
+					return false;
+				}
+				case spv::OpGroupNonUniformQuadBroadcast: {
+					uint32_t lane = 0u;
+					if (Operands(inst) == 3u && TryConst(Word(inst, 2), lane) && lane < 4u &&
+					    (inst.type == m_bool || HasFlag(inst.type, IdFlagBit32Type))) {
+						break;
+					}
+					refusal = "unsupported subgroup operation";
+					return false;
+				}
 				default:
 					if (IsReduction(inst.op) && Word(inst, 1) == spv::GroupOperationReduce && Operands(inst) == 3u &&
 					    (inst.type == m_bool || HasFlag(inst.type, IdFlagBit32Type))) {
@@ -1727,6 +1745,12 @@ private:
 				     {inst.type, inst.result,
 				      job_slot == None ? Word(inst, 1) : FromWord(inst.type, m_jobs[job_slot].loaded)});
 				break;
+			case spv::OpGroupNonUniformShuffleXor:
+			case spv::OpGroupNonUniformQuadBroadcast: {
+				const auto src = std::span(m_in).subspan(inst.offset, inst.count);
+				m_out->insert(m_out->end(), src.begin(), src.end());
+				break;
+			}
 			case spv::OpGroupNonUniformBallotBitExtract: {
 				const auto index_id = Word(inst, 2);
 				const auto word     = U32(spv::OpVectorExtractDynamic,

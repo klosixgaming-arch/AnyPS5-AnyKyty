@@ -131,23 +131,36 @@ uint32_t TypeFunction(EmitterState& state) {
 	return state.function_type;
 }
 
-uint32_t StorageBufferType(EmitterState& state, BufferDefinition& buffer, uint32_t bits = 32) {
-	if (buffer.type == 0) {
-		if (bits == 32u) {
-			buffer.element_type = TypeU32(state);
-		} else if (bits == 64u) {
-			buffer.element_type = TypeU64(state);
-		} else {
-			buffer.element_type = state.builder.Type(spv::OpTypeInt, bits, 0);
+uint32_t StorageBufferType(EmitterState& state, BufferDefinition& buffer, uint32_t bits = 32,
+                           bool coherent = false) {
+	uint32_t& target = coherent ? buffer.coherent_type : buffer.type;
+	if (target == 0) {
+		if (buffer.element_type == 0) {
+			if (bits == 32u) {
+				buffer.element_type = TypeU32(state);
+			} else if (bits == 64u) {
+				buffer.element_type = TypeU64(state);
+			} else {
+				buffer.element_type = state.builder.Type(spv::OpTypeInt, bits, 0);
+			}
 		}
 		const auto array = state.builder.DecoratedType(
 		    spv::OpTypeRuntimeArray,
 		    {{spv::OpDecorate, {spv::DecorationArrayStride, bits / 8u}}}, buffer.element_type);
-		buffer.type = state.builder.DecoratedType(
-		    spv::OpTypeStruct, {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
-		                        {spv::OpDecorate, {spv::DecorationBlock}}}, array);
+		if (coherent) {
+			target = state.builder.DecoratedType(
+			    spv::OpTypeStruct, {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
+			                        {spv::OpMemberDecorate, {0, spv::DecorationCoherent}},
+			                        {spv::OpDecorate, {spv::DecorationBlock}}},
+			    array);
+		} else {
+			target = state.builder.DecoratedType(
+			    spv::OpTypeStruct, {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
+			                        {spv::OpDecorate, {spv::DecorationBlock}}},
+			    array);
+		}
 	}
-	return buffer.type;
+	return target;
 }
 
 uint32_t TypeStorageBufferElementPointer(EmitterState& state, uint32_t bits) {
@@ -166,10 +179,10 @@ uint32_t TypeStorageBufferElementPointer(EmitterState& state, uint32_t bits) {
 	return buffer->element_pointer_type;
 }
 
-uint32_t TypePhysicalStorageBufferPointer(EmitterState& state, uint32_t bits) {
+uint32_t TypePhysicalStorageBufferPointer(EmitterState& state, uint32_t bits, bool coherent) {
 	const uint32_t alias = bits == 8u ? 0u : bits == 16u ? 1u : bits == 64u ? 3u : 2u;
 	return TypePointer(state, spv::StorageClassPhysicalStorageBuffer,
-	                   StorageBufferType(state, state.storage_buffers[alias], bits));
+	                   StorageBufferType(state, state.storage_buffers[alias], bits, coherent));
 }
 
 uint32_t TypePhysicalU32Pointer(EmitterState& state) {

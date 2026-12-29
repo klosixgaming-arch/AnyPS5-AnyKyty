@@ -758,6 +758,10 @@ bool PairPureOpcode(IR::ValueOpcode op) {
 bool PairSharedRoot(const IR::Program& program, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
+	if (op == Op::ReadLane) {
+		const auto lane = inst.Arg(1).Resolve();
+		return lane.IsImmediate() && lane.GetType() == IR::Type::U32 && lane.U32() < 64u;
+	}
 	return op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupUMinU32 || op == Op::SubgroupUMaxU32 ||
 	       op == Op::SubgroupOrU32 || op == Op::RayQueryNext || op == Op::ReadConstBuffer ||
 	       op == Op::ReadRealtimeClock || op == Op::ReadCallWord ||
@@ -1749,6 +1753,21 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 	                          EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 32)),
 	                          ConstantU32(state, 0));
 	state.builder.AddFunction(spv::OpSelect, type, value, in_high, high, low);
+	return value;
+}
+
+uint32_t ValueEmitContext::ShuffleInHalf(const IR::Inst& inst, size_t index, uint32_t lane) {
+	const auto type  = TypeId(state, inst.Arg(index).GetType());
+	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
+	if (other_half == nullptr && quad_read && QuadLanes(state)) {
+		return QuadShuffle(state, type, Arg(inst, index), lane);
+	}
+	if (other_half != nullptr) {
+		lane = EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31));
+	}
+	const auto value = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, value, scope, Arg(inst, index),
+	                          lane);
 	return value;
 }
 
