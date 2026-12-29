@@ -5098,6 +5098,7 @@ constexpr size_t AheadMirrorHash(uint64_t line) noexcept {
 }
 
 void BufferCache::PublishAheadMirrorLine(uint64_t line, uint32_t slot, uint64_t copy_tick) noexcept {
+	std::lock_guard write_lock(m_ahead_mirror_write_mutex);
 	const auto base   = AheadMirrorHash(line) & (AheadMirrorSlots - 1);
 	size_t     target = AheadMirrorSlots;
 	for (size_t probe = 0; probe < AheadMirrorProbes; probe++) {
@@ -5130,6 +5131,8 @@ void BufferCache::PublishAheadMirrorLine(uint64_t line, uint32_t slot, uint64_t 
 }
 
 void BufferCache::InvalidateAheadMirrorLine(uint64_t line) noexcept {
+	if (m_ahead_mirror_active.load(std::memory_order_acquire) == 0) return;
+	std::lock_guard write_lock(m_ahead_mirror_write_mutex);
 	if (m_ahead_mirror_active.load(std::memory_order_relaxed) == 0) return;
 	const auto base = AheadMirrorHash(line) & (AheadMirrorSlots - 1);
 	for (size_t probe = 0; probe < AheadMirrorProbes; probe++) {
@@ -5168,13 +5171,40 @@ bool BufferCache::HasActiveAheadMirror(uint64_t begin, uint64_t end) const noexc
 }
 
 void BufferCache::InvalidateAheadMirror(uint64_t vaddr, uint64_t size) noexcept {
-	if (size == 0 || !GuestGpu::IsGpuThread() || m_ahead_mirror_active.load(std::memory_order_relaxed) == 0 ||
-	    m_mirror_lines.empty()) {
+	if (size == 0 || m_ahead_mirror_active.load(std::memory_order_acquire) == 0) {
 		return;
 	}
 	const auto first = Common::AlignDown(vaddr, MirrorLineSize);
 	const auto last  = size > UINT64_MAX - vaddr ? UINT64_MAX : Common::AlignUp(vaddr + size, MirrorLineSize);
-	if (last <= first || last <= m_mirror_lines.begin()->first || first > m_mirror_lines.rbegin()->first) return;
+	if (last <= first) return;
+	if (!GuestGpu::IsGpuThread()) {
+		const uint64_t line_count = (last - first) / MirrorLineSize;
+		if (line_count <= AheadMirrorSlots) {
+			for (uint64_t line = first; line < last; line += MirrorLineSize) {
+				InvalidateAheadMirrorLine(line);
+			}
+			return;
+		}
+		std::lock_guard write_lock(m_ahead_mirror_write_mutex);
+		for (size_t idx = 0; idx < AheadMirrorSlots; ++idx) {
+			auto& entry = m_ahead_mirror_table[idx];
+			if (entry.copy_tick.load(std::memory_order_relaxed) == 0) continue;
+			const auto entry_line = entry.line.load(std::memory_order_relaxed);
+			if (entry_line < first || entry_line >= last) continue;
+			const auto seq = entry.seq.load(std::memory_order_relaxed);
+			entry.seq.store(seq + 1, std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_release);
+			entry.copy_tick.store(0, std::memory_order_relaxed);
+			entry.line.store(0, std::memory_order_relaxed);
+			entry.seq.store(seq + 2, std::memory_order_release);
+			m_ahead_mirror_active.fetch_sub(1, std::memory_order_relaxed);
+		}
+		return;
+	}
+	if (m_mirror_lines.empty()) {
+		return;
+	}
+	if (last <= m_mirror_lines.begin()->first || first > m_mirror_lines.rbegin()->first) return;
 	for (auto it = m_mirror_lines.lower_bound(first); it != m_mirror_lines.end() && it->first < last; ++it) {
 		InvalidateAheadMirrorLine(it->first);
 	}
@@ -6992,6 +7022,9 @@ void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction)
 		{
 			std::lock_guard readback_lock(m_readback_state_mutex);
 			UnmarkGpuModified(begin, end - begin);
+			if (m_gpu_modified_ranges.Subtract(begin, end - begin)) {
+				NoteGpuModifiedChange(begin, end - begin, false);
+			}
 		}
 		m_memory_tracker.MarkRegionAsCpuModified(begin, end - begin);
 		if (m_record_released) {

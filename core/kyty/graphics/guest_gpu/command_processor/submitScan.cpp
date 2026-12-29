@@ -78,6 +78,11 @@ public:
 		for (size_t position = 0; position < commands.size() && Running();) {
 			const uint32_t header = commands[position];
 			if (header == 0x80000000u || Pm4::PacketSizeDw(header) == 1u) {
+				if (m_budget == 0) {
+					Stop(SubmitScanEnd::Budget);
+					return;
+				}
+				m_budget--;
 				position++;
 				continue;
 			}

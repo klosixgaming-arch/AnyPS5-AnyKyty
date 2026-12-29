@@ -7531,8 +7531,17 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		});
 	}
 	DiscardParkedImages(address, size);
-	const auto meta_first = m_surface_metas.lower_bound(address);
-	const auto meta_last  = m_surface_metas.lower_bound(address + size);
+	const auto meta_end  = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	auto       meta_first = m_surface_metas.lower_bound(address);
+	const auto meta_last  = m_surface_metas.lower_bound(meta_end);
+	if (meta_first != m_surface_metas.begin()) {
+		const auto prev = std::prev(meta_first);
+		if (auto* owner = m_slot_images.try_get(prev->second.owner);
+		    owner != nullptr && owner->info.metadata.range.address < address &&
+		    owner->info.metadata.range.End() > address) {
+			meta_first = prev;
+		}
+	}
 	for (auto it = meta_first; it != meta_last; ++it) {
 		if (auto* owner = m_slot_images.try_get(it->second.owner)) {
 			owner->pending_htile_clear.store(false, std::memory_order_release);

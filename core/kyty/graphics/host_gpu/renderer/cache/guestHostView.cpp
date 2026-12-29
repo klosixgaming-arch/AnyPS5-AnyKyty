@@ -1814,14 +1814,14 @@ void GuestHostView::ClaimSpans(std::span<const std::pair<uint64_t, uint64_t>> sp
 	uint64_t       guest_epoch   = UINT64_MAX;
 	bool           counted       = false;
 	if (use_populated) {
-		counted = LibKernel::Memory::TryGetBackingFileBlocks(guest_blocks, direct_blocks) &&
+		counted = LibKernel::Memory::TryGetBackingAllocationCounters(guest_blocks, direct_blocks, guest_epoch) &&
 		          LibKernel::Memory::GuestViewRange(&view, &guest_bytes, &view_bytes);
 		if (counted) {
-			epoch       = LibKernel::Memory::BackingEpoch();
-			guest_epoch = LibKernel::Memory::GuestDiscardEpoch();
+			epoch = LibKernel::Memory::BackingEpoch();
 		} else {
 			guest_blocks  = UINT64_MAX;
 			direct_blocks = UINT64_MAX;
+			guest_epoch   = UINT64_MAX;
 		}
 	}
 	const auto is_fresh_hole = [&](uint64_t guest, const Hole& hole) {

@@ -973,6 +973,7 @@ private:
 		}
 	};
 	std::unique_ptr<AheadMirrorEntry[]> m_ahead_mirror_table = std::make_unique<AheadMirrorEntry[]>(AheadMirrorSlots);
+	mutable std::mutex                  m_ahead_mirror_write_mutex;
 	mutable AheadMirrorRequests         m_ahead_mirror_requests {};
 	std::atomic<const uint8_t*>         m_ahead_mirror_mapped {nullptr};
 	std::atomic<uint64_t>               m_ahead_mirror_active {0};

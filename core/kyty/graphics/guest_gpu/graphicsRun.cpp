@@ -1318,6 +1318,7 @@ void CommandProcessor::Reset() {
 	m_num_instances.value              = 1;
 	m_num_instances.sequence++;
 	m_predicate_skip                   = false;
+	m_occlusion_wait_requested         = false;
 	m_draw_indirect_args_base_addr     = 0;
 	m_dispatch_indirect_args_base_addr = 0;
 	if (TableContinueEnabled()) {
@@ -2472,11 +2473,12 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 		return;
 	}
 	if (dst_sel == 6) {
-		EmitCallback([this, address, src, dw_num, write_one_address] {
+		auto words = std::make_shared<std::vector<uint32_t>>(src, src + dw_num);
+		EmitCallback([this, address, words = std::move(words), dw_num, write_one_address] {
 			auto& buffers = m_renderer.GetBufferCache();
 			auto  offset  = address;
 			for (uint32_t i = 0; i < dw_num; i++, offset += !write_one_address) {
-				buffers.FillBuffer((offset & 0xffffu) * 4u, 4u, src[i], true);
+				buffers.FillBuffer((offset & 0xffffu) * 4u, 4u, (*words)[i], true);
 			}
 		}, {}, GuestMemoryEffects::Tracked);
 		return;
@@ -2488,8 +2490,9 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 	if (TryDeferLabelWrite(write, GpuWriteSource::WriteData)) return;
 	if (!WaitForLabelOnCpu(true)) return;
 
-	const auto sequence = EmitCallback([this, dst, src, dw_num, write_one_address] {
-		ExecuteWriteData(dst, src, dw_num, write_one_address);
+	auto words = std::make_shared<std::vector<uint32_t>>(src, src + dw_num);
+	const auto sequence = EmitCallback([this, dst, words = std::move(words), dw_num, write_one_address] {
+		ExecuteWriteData(dst, words->data(), dw_num, write_one_address);
 	}, write, GuestMemoryEffects::Tracked);
 	NoteGuestWrite(sequence, address, bytes, data, {}, GpuWriteSource::WriteData);
 }
@@ -2687,7 +2690,7 @@ bool CommandProcessor::TryDeferDmaCopy(uint64_t dst_addr, uint8_t src_sel, uint6
 		return false;
 	}
 
-	GpuGuestWrite write {.address = dst_addr, .bytes = bytes, .known = true};
+	GpuGuestWrite write {.address = dst_addr, .bytes = bytes, .known = false};
 	if (bytes > sizeof(write.immediate)) {
 		auto words = std::make_shared<std::vector<uint32_t>>(bytes / sizeof(uint32_t));
 		if (!LibKernel::Memory::TryReadBacking(src_addr, words->data(), bytes)) {
@@ -4029,7 +4032,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			     cursor.offset_dw, packet_header, opcode, KYTY_PM4_LEN(packet_header));
 		}
 
-		const auto raw_packet_dw = std::min(KYTY_PM4_LEN(packet_header), remaining_dw);
+		const auto expected_packet_dw = KYTY_PM4_LEN(packet_header);
+		EXIT_IF(expected_packet_dw > remaining_dw);
+		const auto raw_packet_dw = expected_packet_dw;
 		bool uconfig_needs_guest = opcode == Pm4::IT_SET_UCONFIG_REG_INDEX;
 		if (opcode == Pm4::IT_SET_UCONFIG_REG) {
 			if (raw_packet_dw < 2) {
@@ -4164,6 +4169,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			if (execution.m_chain) {
 				cursor = execution.m_next_buffer;
 			} else {
+				constexpr size_t MaxIndirectDepth = 64;
+				EXIT_IF(execution.m_buffer_stack.size() >= MaxIndirectDepth);
 				execution.m_buffer_stack.push_back(execution.m_next_buffer);
 			}
 			execution.m_next_buffer = {};
@@ -4260,7 +4267,8 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 						}
 						SuspendPm4();
 					} else {
-						m_predicate_skip = false;
+						m_occlusion_wait_requested = false;
+						m_predicate_skip           = false;
 					}
 					return;
 				}
@@ -4357,6 +4365,12 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                                                : sizeof(vk::DrawIndirectCommand)));
 
 	auto operation          = MakeOperation(GpuOperationKind::DrawIndirect);
+	if (run_offsets != nullptr && max_count_or_count != 0) {
+		auto storage = std::make_shared<std::vector<uint32_t>>(
+		    run_offsets, run_offsets + static_cast<size_t>(max_count_or_count) * 5u);
+		run_offsets                     = storage->data();
+		operation.run_offsets_storage   = std::move(storage);
+	}
 	operation.draw_indirect = {.args_base         = m_draw_indirect_args_base_addr,
 	                           .data_offset       = data_offset,
 	                           .max_count         = max_count_or_count,

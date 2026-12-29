@@ -126,6 +126,7 @@ struct GpuOperation {
 	};
 	GpuCallback callback;
 	GpuGuestWrite guest_write;
+	std::shared_ptr<const std::vector<uint32_t>> run_offsets_storage {};
 
 	GpuOperation(): draw_index {} {}
 };
