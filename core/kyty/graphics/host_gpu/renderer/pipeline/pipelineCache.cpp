@@ -192,55 +192,152 @@ bool ReadAheadStrict(void* userdata, uint64_t address, std::span<uint32_t> value
 
 struct AheadWrites {
 	static constexpr size_t   Capacity        = 512;
+	static constexpr size_t   DedupSize       = 1024;
+	static constexpr size_t   DedupMask       = DedupSize - 1u;
 	static constexpr uint64_t BlockShift      = 16;
 	static constexpr size_t   FilterBits      = 12;
-	static constexpr uint64_t MaxFilterBlocks = 4096;
+	static constexpr uint64_t MaxFilterBlocks = 256;
 	std::array<std::pair<uint64_t, uint64_t>, Capacity> ranges {};
-	std::array<uint32_t, size_t {1} << FilterBits>     filter {};
-	uint32_t                                            wide = 0;
-	size_t                                              next = 0;
+	std::array<uint16_t, DedupSize>                     dedup {};
+	std::array<uint16_t, size_t {1} << FilterBits>      filter {};
+	std::array<uint16_t, Capacity>                      wide_slots {};
+	uint32_t                                            wide_count = 0;
+	size_t                                              live_count = 0;
+	size_t                                              next       = 0;
+
+	AheadWrites() { Clear(); }
+
+	void Clear() {
+		ranges.fill({0, 0});
+		dedup.fill(UINT16_MAX);
+		filter.fill(0);
+		wide_count = 0;
+		live_count = 0;
+		next       = 0;
+	}
 
 	static size_t Slot(uint64_t block) {
 		return static_cast<size_t>((block * 0x9e3779b97f4a7c15ull) >> (64u - FilterBits));
+	}
+	static size_t DedupBucket(uint64_t begin, uint64_t end) {
+		const uint64_t h = (begin ^ (end * 0xbf58476d1ce4e5b9ull)) * 0x9e3779b97f4a7c15ull;
+		return static_cast<size_t>(h >> 54u);
+	}
+	static bool IsWide(uint64_t begin, uint64_t end) {
+		if (begin >= end) return false;
+		const auto first = begin >> BlockShift;
+		const auto last  = (end - 1) >> BlockShift;
+		return last - first >= MaxFilterBlocks;
+	}
+	void RemoveWide(uint16_t slot) {
+		for (uint32_t i = 0; i < wide_count; ++i) {
+			if (wide_slots[i] == slot) {
+				wide_slots[i] = wide_slots[--wide_count];
+				return;
+			}
+		}
 	}
 	void Count(uint64_t begin, uint64_t end, int delta) {
 		if (begin >= end) return;
 		const auto first = begin >> BlockShift;
 		const auto last  = (end - 1) >> BlockShift;
-		if (last - first >= MaxFilterBlocks) {
-			wide = static_cast<uint32_t>(static_cast<int>(wide) + delta);
-			return;
-		}
+		if (last - first >= MaxFilterBlocks) return;
 		for (auto block = first; block <= last; block++) {
 			auto& count = filter[Slot(block)];
-			count += delta;
+			count       = static_cast<uint16_t>(static_cast<int>(count) + delta);
 		}
 	}
 	[[nodiscard]] bool Has(uint64_t begin, uint64_t end) const {
-		return std::ranges::any_of(ranges, [&](const auto& range) { return range.first == begin && range.second == end; });
+		if (live_count == 0u) return false;
+		for (size_t pos = DedupBucket(begin, end);; pos = (pos + 1u) & DedupMask) {
+			const uint16_t slot = dedup[pos];
+			if (slot == UINT16_MAX) return false;
+			if (ranges[slot].first == begin && ranges[slot].second == end) return true;
+		}
+	}
+	void EraseDedup(uint16_t target_slot, uint64_t begin, uint64_t end) {
+		size_t pos = DedupBucket(begin, end);
+		while (dedup[pos] != UINT16_MAX && dedup[pos] != target_slot) {
+			pos = (pos + 1u) & DedupMask;
+		}
+		if (dedup[pos] != target_slot) return;
+		size_t hole = pos;
+		for (size_t cur = (hole + 1u) & DedupMask; dedup[cur] != UINT16_MAX; cur = (cur + 1u) & DedupMask) {
+			const uint16_t s         = dedup[cur];
+			const size_t   home      = DedupBucket(ranges[s].first, ranges[s].second);
+			const size_t   dist_cur  = (cur - home) & DedupMask;
+			const size_t   dist_hole = (hole - home) & DedupMask;
+			if (dist_hole < dist_cur) {
+				dedup[hole] = s;
+				hole        = cur;
+			}
+		}
+		dedup[hole] = UINT16_MAX;
+	}
+	void InsertDedup(uint16_t slot, uint64_t begin, uint64_t end) {
+		size_t pos = DedupBucket(begin, end);
+		while (dedup[pos] != UINT16_MAX) {
+			pos = (pos + 1u) & DedupMask;
+		}
+		dedup[pos] = slot;
 	}
 	void Add(uint64_t begin, uint64_t end) {
-		if (Has(begin, end)) return;
-		Count(ranges[next].first, ranges[next].second, -1);
-		ranges[next] = {begin, end};
-		Count(begin, end, 1);
+		if (begin >= end || Has(begin, end)) return;
+		const auto slot = static_cast<uint16_t>(next);
+		const auto old  = ranges[slot];
+		if (old.first < old.second) {
+			EraseDedup(slot, old.first, old.second);
+			if (IsWide(old.first, old.second)) {
+				RemoveWide(slot);
+			} else {
+				Count(old.first, old.second, -1);
+			}
+		}
+		ranges[slot] = {begin, end};
+		if (IsWide(begin, end)) {
+			wide_slots[wide_count++] = slot;
+		} else {
+			Count(begin, end, 1);
+		}
+		InsertDedup(slot, begin, end);
+		if (live_count < Capacity) ++live_count;
 		next = (next + 1) % Capacity;
 	}
 	[[nodiscard]] bool Contains(uint64_t address) const {
-		if (wide == 0 && filter[Slot(address >> BlockShift)] == 0) return false;
-		for (const auto& [begin, end]: ranges) {
+		if (live_count == 0u) return false;
+		for (uint32_t i = 0; i < wide_count; ++i) {
+			const auto& [begin, end] = ranges[wide_slots[i]];
+			if (address >= begin && address < end) return true;
+		}
+		if (filter[Slot(address >> BlockShift)] == 0) return false;
+		for (size_t i = 0; i < live_count; ++i) {
+			const auto& [begin, end] = ranges[i];
 			if (address >= begin && address < end) return true;
 		}
 		return false;
 	}
 };
-AheadWrites                               g_ahead_writes;
-std::atomic<uint64_t>                     g_ahead_writes_sequence {0};
-thread_local std::unique_ptr<AheadWrites> t_ahead_writes_copy;
-thread_local uint64_t                     t_ahead_writes_copied = UINT64_MAX;
+struct AheadWriteRingSlot {
+	std::atomic<uint64_t> seq {0};
+	uint64_t              index = 0;
+	uint64_t              begin = 0;
+	uint64_t              end   = 0;
+};
+AheadWrites                                           g_ahead_writes;
+std::array<AheadWriteRingSlot, AheadWrites::Capacity> g_ahead_writes_ring {};
+std::atomic<uint64_t>                                 g_ahead_writes_sequence {0};
+thread_local std::unique_ptr<AheadWrites>             t_ahead_writes_copy;
+thread_local std::unique_ptr<AheadWrites>             t_ahead_writes_local;
+thread_local uint64_t                                 t_ahead_writes_copied = UINT64_MAX;
 
-AheadWrites& ThreadAheadWrites() {
-	return t_ahead_writes_copy != nullptr ? *t_ahead_writes_copy : g_ahead_writes;
+bool ThreadAheadWritesContains(uint64_t address) {
+	if (t_ahead_writes_copy == nullptr) {
+		return g_ahead_writes.Contains(address);
+	}
+	if (t_ahead_writes_copy->Contains(address)) {
+		return true;
+	}
+	return t_ahead_writes_local != nullptr && t_ahead_writes_local->Contains(address);
 }
 
 struct AheadGuestWrites {
@@ -504,7 +601,7 @@ void LearnGpuProducedBound(uint64_t address) {
 }
 
 bool AheadGpuProduced(uint64_t address) {
-	if (!ThreadAheadWrites().Contains(address) && !g_gpu_produced_bounds.Contains(address) &&
+	if (!ThreadAheadWritesContains(address) && !g_gpu_produced_bounds.Contains(address) &&
 	    !Libs::LibKernel::Memory::MayHaveGpuBytesAhead(address, sizeof(uint32_t))) {
 		return false;
 	}
@@ -522,15 +619,26 @@ void NoteAheadWrites(const ShaderRecompiler::IR::ResourcePlan&     plan,
 		const uint64_t size    = uint64_t {descriptor.dwords[2]} * (stride != 0u ? stride : 1u);
 		if (base == 0 || size == 0) continue;
 		if (t_ahead_writes_copy != nullptr) {
-			t_ahead_writes_copy->Add(base, base + size);
+			if (t_ahead_writes_local == nullptr) {
+				t_ahead_writes_local = std::make_unique<AheadWrites>();
+			}
+			if (!t_ahead_writes_copy->Has(base, base + size)) {
+				t_ahead_writes_local->Add(base, base + size);
+			}
 			continue;
 		}
 		if (g_ahead_writes.Has(base, base + size)) continue;
-		const auto sequence = g_ahead_writes_sequence.load(std::memory_order_relaxed);
-		g_ahead_writes_sequence.store(sequence + 1, std::memory_order_relaxed);
-		std::atomic_thread_fence(std::memory_order_release);
 		g_ahead_writes.Add(base, base + size);
-		g_ahead_writes_sequence.store(sequence + 2, std::memory_order_release);
+		const auto  tail = g_ahead_writes_sequence.load(std::memory_order_relaxed);
+		auto&       slot = g_ahead_writes_ring[tail & (AheadWrites::Capacity - 1u)];
+		const auto  seq  = slot.seq.load(std::memory_order_relaxed);
+		slot.seq.store(seq + 1u, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		slot.index = tail;
+		slot.begin = base;
+		slot.end   = base + size;
+		slot.seq.store(seq + 2u, std::memory_order_release);
+		g_ahead_writes_sequence.store(tail + 1u, std::memory_order_release);
 	}
 }
 
@@ -6887,21 +6995,49 @@ void PipelineCache::SyncAheadWrites(uint64_t sequence) {
 	if (t_ahead_writes_copy == nullptr) {
 		t_ahead_writes_copy = std::make_unique<AheadWrites>();
 	}
-	if (t_ahead_writes_copied == sequence) {
+	if (t_ahead_writes_copied != UINT64_MAX && t_ahead_writes_copied >= sequence) {
 		return;
 	}
-	for (;;) {
-		const auto before = g_ahead_writes_sequence.load(std::memory_order_acquire);
-		if ((before & 1u) != 0) {
-			Common::SpinPause();
+	uint64_t target  = g_ahead_writes_sequence.load(std::memory_order_acquire);
+	bool     changed = false;
+	if (t_ahead_writes_copied == UINT64_MAX || target < t_ahead_writes_copied ||
+	    target - t_ahead_writes_copied > AheadWrites::Capacity) {
+		t_ahead_writes_copy->Clear();
+		t_ahead_writes_copied = target > AheadWrites::Capacity ? target - AheadWrites::Capacity : 0u;
+		changed               = true;
+	}
+	while (t_ahead_writes_copied < target) {
+		const auto& slot = g_ahead_writes_ring[t_ahead_writes_copied & (AheadWrites::Capacity - 1u)];
+		uint64_t    idx  = 0;
+		uint64_t    b    = 0;
+		uint64_t    e    = 0;
+		for (;;) {
+			const auto s1 = slot.seq.load(std::memory_order_acquire);
+			if ((s1 & 1u) != 0u) {
+				Common::SpinPause();
+				continue;
+			}
+			idx = slot.index;
+			b   = slot.begin;
+			e   = slot.end;
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (slot.seq.load(std::memory_order_relaxed) == s1) {
+				break;
+			}
+		}
+		if (idx != t_ahead_writes_copied) {
+			target = g_ahead_writes_sequence.load(std::memory_order_acquire);
+			t_ahead_writes_copy->Clear();
+			t_ahead_writes_copied = target > AheadWrites::Capacity ? target - AheadWrites::Capacity : 0u;
+			changed               = true;
 			continue;
 		}
-		std::memcpy(static_cast<void*>(t_ahead_writes_copy.get()), &g_ahead_writes, sizeof(AheadWrites));
-		std::atomic_thread_fence(std::memory_order_acquire);
-		if (g_ahead_writes_sequence.load(std::memory_order_relaxed) == before) {
-			t_ahead_writes_copied = before;
-			return;
-		}
+		t_ahead_writes_copy->Add(b, e);
+		++t_ahead_writes_copied;
+		changed = true;
+	}
+	if (changed && t_ahead_writes_local != nullptr && t_ahead_writes_local->live_count != 0u) {
+		t_ahead_writes_local->Clear();
 	}
 }
 

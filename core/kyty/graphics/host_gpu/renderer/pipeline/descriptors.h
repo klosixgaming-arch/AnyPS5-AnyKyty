@@ -238,6 +238,10 @@ ComputeBufferReachRange(const ShaderRecompiler::IR::CompiledShaderInfo& program,
                         const PreparedBindings::BufferSource& source,
                         const ShaderRecompiler::IR::BufferReachDispatch& dispatch);
 
+void CopyGpuFlatLoads(RenderContext& context, const vk::DescriptorBufferInfo& target,
+                      std::span<const ShaderRecompiler::IR::GpuFlatLoad> loads,
+                      vk::PipelineStageFlags consumer_stage);
+
 }
 
 #endif

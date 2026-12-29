@@ -717,8 +717,12 @@ bool RenderExecutor::RevalidateAhead(ResolvedDraw& resolved, bool dispatch) {
 
 const ShaderModule* RenderExecutor::ResolveComputeHere(const HW::ComputeShaderInfo& regs,
                                                        ShaderComputeInputInfo&      input_info) {
-	const auto begin  = Common::SteadyNs();
+	const auto  begin  = Common::SteadyNs();
 	const auto* module = m_context.GetPipelineCache().GetComputeProgram(regs, input_info);
+	if (module != nullptr && input_info.stage.module != nullptr && input_info.stage.resources != nullptr) {
+		const ShaderStageRuntime* stage = &input_info.stage;
+		m_dispatch_resource_key         = DrawResourceKey(std::span {&stage, 1u});
+	}
 	Bump(g_execute_resolve.here_ns[1], Common::SteadyNs() - begin);
 	Bump(g_execute_resolve.here[1][static_cast<size_t>(m_execute_cause)]);
 	return module;
@@ -1030,8 +1034,25 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 		}
 	}
 #endif
-	m_draw_resource_key =
-	    shaders_resolved && !resolved->programs.refreshed_words ? resolved->resource_key : 0;
+	if (!shaders_resolved) {
+		m_draw_resource_key = 0;
+	} else if (!resolved->programs.refreshed_words) {
+		m_draw_resource_key = resolved->resource_key;
+	} else {
+		std::array<const ShaderStageRuntime*, 4> stages {};
+		uint32_t                                 stage_count = 0;
+		const auto&                              rstate      = resolved->storage.state;
+		for (const auto& vertex: rstate.VertexStages()) {
+			if (vertex.stage.module != nullptr && vertex.stage.resources != nullptr) {
+				stages[stage_count++] = &vertex.stage;
+			}
+		}
+		if (rstate.ps_active && rstate.ps_input_info.stage.module != nullptr &&
+		    rstate.ps_input_info.stage.resources != nullptr) {
+			stages[stage_count++] = &rstate.ps_input_info.stage;
+		}
+		m_draw_resource_key = DrawResourceKey(std::span {stages.data(), stage_count});
+	}
 	m_resolved_programs = shaders_resolved ? &resolved->programs : nullptr;
 	if (shaders_resolved) {
 		m_resolved_reads = &resolved->programs.reads;
@@ -1963,7 +1984,14 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 		NoteFlatDefer(words, resolved->programs.reads.DeferredGpuWords());
 	}
 #endif
-	m_dispatch_resource_key = !resolved->programs.refreshed_words ? resolved->resource_key : 0;
+	if (!resolved->programs.refreshed_words) {
+		m_dispatch_resource_key = resolved->resource_key;
+	} else if (resolved->compute.stage.module != nullptr && resolved->compute.stage.resources != nullptr) {
+		const ShaderStageRuntime* stage = &resolved->compute.stage;
+		m_dispatch_resource_key         = DrawResourceKey(std::span {&stage, 1u});
+	} else {
+		m_dispatch_resource_key = 0;
+	}
 	m_resolved_reads        = &resolved->programs.reads;
 	input_info              = resolved->compute;
 	module                  = resolved->compute_module;

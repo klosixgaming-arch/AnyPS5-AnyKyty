@@ -1007,7 +1007,8 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
                                         const vk::DispatchIndirectCommand& indirect_args,
                                         std::span<const uint32_t> shader_data, std::span<const uint32_t> srt_override,
                                         std::span<const vk::DescriptorBufferInfo> buffer_override,
-                                        std::span<const vk::DescriptorBufferInfo> uniform_override) {
+                                        std::span<const vk::DescriptorBufferInfo> uniform_override,
+                                        std::span<const ShaderRecompiler::IR::GpuFlatLoad> gpu_flat_loads) {
 	(void)cs_regs;
 	EmitBoundImagesAndBarriers(buffer, bound.images, bound.touched_tick);
 	buffer.EndRendering();
@@ -1029,9 +1030,12 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 	const std::array<std::span<const uint32_t>, 2>                 shader_data_spans {shader_data, {}};
 	const std::array<std::span<const uint32_t>, 2>                 srt_overrides {srt_override, {}};
 	const std::array<std::span<const vk::DescriptorBufferInfo>, 2> buffer_overrides {buffer_override, {}};
-	const std::array<std::span<const vk::DescriptorBufferInfo>, 2> uniform_overrides {uniform_override, {}};
+	const std::array<std::span<const vk::DescriptorBufferInfo>, 2>          uniform_overrides {uniform_override, {}};
+	const std::array<std::span<const ShaderRecompiler::IR::GpuFlatLoad>, 2> flat_loads {gpu_flat_loads, {}};
+	const std::array<vk::PipelineStageFlags, 2>                             flat_stages {
+	    vk::PipelineStageFlagBits::eComputeShader, {}};
 	CommitBoundSet(buffer, vk::PipelineBindPoint::eCompute, bound.layout, bound.set, shader_data_spans, srt_overrides,
-	               buffer_overrides, uniform_overrides);
+	               buffer_overrides, uniform_overrides, flat_loads, flat_stages);
 	if (bound.uses_image_heap && m_context.GetCommandScheduler().CurrentTick() != heap_tick) {
 		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eCompute, bound.layout);
 	}
@@ -1094,7 +1098,6 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	auto& thin = OwnThin();
 	auto* op   = thin.current;
 	if (op == nullptr || op->m_dispatch_bound_ineligible || m_dispatch_resource_key == 0 ||
-	    m_resolved_reads == nullptr || m_resolved_reads->HasDescriptorRefresh() ||
 	    m_context.GetOcclusionQueries().Counting() || m_refused_fill.address != 0) {
 		return false;
 	}
@@ -1138,8 +1141,7 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	const auto& program  = input_info.stage.module->info;
 	const auto& snapshot = *input_info.stage.resources;
 	const auto& layout   = program.bindings;
-	if (!snapshot.gpu_flat_loads.empty() || input_info.lds_storage ||
-	    input_info.dispatch_thread_dimensions != bound.thread_dimensions) {
+	if (input_info.lds_storage || input_info.dispatch_thread_dimensions != bound.thread_dimensions) {
 		return false;
 	}
 	if ((layout.descriptor_mask & (uint64_t {1} << static_cast<uint32_t>(BindingKind::FlattenedSrt))) != 0 &&
@@ -1252,7 +1254,7 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 		texture_cache.InvalidateMemoryFromGPU(addr, sz);
 	}
 	CommitThinDispatch(buffer, bound, cs_regs, groups, args_addr, cpu_args, indirect_args, local_shader_data,
-	                   snapshot.flattened_srt, stage_buffers, stage_uniforms);
+	                   snapshot.flattened_srt, stage_buffers, stage_uniforms, snapshot.gpu_flat_loads);
 	return true;
 }
 
@@ -1316,9 +1318,9 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	});
 	const bool gpu_written_reads = m_resolved_reads != nullptr &&
 	                               (m_resolved_reads->MayHaveReadGpuWrites() || m_resolved_reads->ReadAroundGpuWrites());
-	entry.resolved_only    = facts.image_heap || program_has_reach || has_color_meta || has_depth_image ||
-	                         gpu_written_reads || program.info.uses_dma || !program.info.address_bases.empty() ||
-	                         !program.info.user_address_bases.empty();
+	entry.resolved_only    = facts.image_heap || facts.gpu_flat_loads || program_has_reach || has_color_meta ||
+	                         has_depth_image || gpu_written_reads || program.info.uses_dma ||
+	                         !program.info.address_bases.empty() || !program.info.user_address_bases.empty();
 	entry.learned          = m_context.FrameNumber();
 	plan.pipeline          = pipeline.pipeline;
 	plan.last_use          = &pipeline.last_use;
@@ -1337,7 +1339,9 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	    entry.refusals == 0 || !entry.bound_eligible) {
 		return;
 	}
-	if (m_resolved_reads == nullptr || m_resolved_reads->Failed() || m_resolved_reads->HasDescriptorRefresh()) {
+	const bool reads_valid =
+	    m_resolved_reads != nullptr && !m_resolved_reads->Failed() && !m_resolved_reads->HasDescriptorRefresh();
+	if (!was_learning_resolved && !reads_valid) {
 		return;
 	}
 	if (pipeline.split_sets || pipeline.uses_runtime_tables || pipeline.native_bindings ||
@@ -1391,10 +1395,10 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 
 	const bool store_resolved = was_learning_resolved && m_dispatch_resource_key != 0 &&
 	                            m_dispatch_resource_key == op->m_resolved_dispatch_key.resource_key;
-	const bool store_bound = (was_learning || was_learning_bound) && !bound.uses_dma && !bound.uses_image_heap &&
-	                         !has_reach && !has_color_meta && !has_depth_image && !gpu_written_reads &&
-	                         m_resolved_reads->WordCount() <= 1024u && program.info.address_bases.empty() &&
-	                         program.info.user_address_bases.empty();
+	const bool store_bound = (was_learning || was_learning_bound) && reads_valid && !facts.gpu_flat_loads &&
+	                         !bound.uses_dma && !bound.uses_image_heap && !has_reach && !has_color_meta &&
+	                         !has_depth_image && !gpu_written_reads && m_resolved_reads->WordCount() <= 1024u &&
+	                         program.info.address_bases.empty() && program.info.user_address_bases.empty();
 	if ((store_bound || store_resolved) && TemplateCommitsSupported()) {
 		BuildBoundSetTemplate(m_context.GetGraphics().device, m_commit_templates, vk::PipelineBindPoint::eCompute,
 		                      bound.layout, bound.set);
@@ -1877,16 +1881,29 @@ bool RenderExecutor::CaptureStageResources(const PreparedBindings& bindings, std
 					return false;
 				}
 			}
-			const auto expected_layout = storage ? vk::ImageLayout::eGeneral : image->ReadLayout();
+			const bool shared_general = !allow_image_heap && !is_depth && !storage &&
+			                            image->binding.force_general && binding.layout == vk::ImageLayout::eGeneral;
+			const auto expected_layout =
+			    (storage || shared_general) ? vk::ImageLayout::eGeneral : image->ReadLayout();
 			if (binding.layout != expected_layout) {
 				return false;
 			}
+			const auto& view = desc.view_info;
 			for (const auto& prev: images_out) {
 				if (prev.image_id == binding.image_id && prev.storage != storage) {
-					return false;
+					if (allow_image_heap || is_depth || prev.expected_layout != vk::ImageLayout::eGeneral ||
+					    expected_layout != vk::ImageLayout::eGeneral) {
+						return false;
+					}
+					const bool levels_overlap = prev.range.base_level < view.base_level + view.level_count &&
+					                            view.base_level < prev.range.base_level + prev.range.level_count;
+					const bool layers_overlap = prev.range.base_layer < view.base_layer + view.layer_count &&
+					                            view.base_layer < prev.range.base_layer + prev.range.layer_count;
+					if (levels_overlap && layers_overlap) {
+						return false;
+					}
 				}
 			}
-			const auto& view           = desc.view_info;
 			uint32_t    overwrite_root = UINT32_MAX;
 			bool        has_overwrite  = false;
 			ShaderRecompiler::IR::ProvenImageOverwrite overwrite {};
@@ -2075,12 +2092,14 @@ bool RenderExecutor::AppendStageToSet(const PreparedBindings& bindings, uint32_t
 	return true;
 }
 
-void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
-                                    const BoundSetSpec& set,
-                                    const std::array<std::span<const uint32_t>, 2>& stage_shader_data,
-                                    const std::array<std::span<const uint32_t>, 2>& stage_srt_overrides,
-                                    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_buffer_overrides,
-                                    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_uniform_overrides) {
+void RenderExecutor::CommitBoundSet(
+    CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout, const BoundSetSpec& set,
+    const std::array<std::span<const uint32_t>, 2>&                          stage_shader_data,
+    const std::array<std::span<const uint32_t>, 2>&                          stage_srt_overrides,
+    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_buffer_overrides,
+    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_uniform_overrides,
+    const std::array<std::span<const ShaderRecompiler::IR::GpuFlatLoad>, 2>& stage_gpu_flat_loads,
+    const std::array<vk::PipelineStageFlags, 2>&                             stage_gpu_flat_stages) {
 	if (set.writes_spec.empty()) {
 		return;
 	}
@@ -2134,6 +2153,10 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 					if (!srt_words.empty()) {
 						const auto bytes  = srt_words.size_bytes();
 						const auto offset = buffer_cache.StreamUpload(srt_words.data(), bytes, 256);
+						if (!stage_gpu_flat_loads[slot].empty()) {
+							CopyGpuFlatLoads(m_context, {stream, offset, bytes}, stage_gpu_flat_loads[slot],
+							                 stage_gpu_flat_stages[slot]);
+						}
 						const vk::DescriptorBufferInfo srt_view {
 						    stream, offset,
 						    set.stage_srt_uniform[slot] ? std::min<vk::DeviceSize>(bytes, limits.maxUniformBufferRange)
@@ -2216,6 +2239,10 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 				if (!srt_words.empty()) {
 					const auto bytes  = srt_words.size_bytes();
 					const auto offset = buffer_cache.StreamUpload(srt_words.data(), bytes, 256);
+					if (!stage_gpu_flat_loads[slot].empty()) {
+						CopyGpuFlatLoads(m_context, {stream, offset, bytes}, stage_gpu_flat_loads[slot],
+						                 stage_gpu_flat_stages[slot]);
+					}
 					const vk::DescriptorBufferInfo srt_view {
 					    stream, offset,
 					    set.stage_srt_uniform[slot] ? std::min<vk::DeviceSize>(bytes, limits.maxUniformBufferRange) : bytes};
@@ -2363,11 +2390,13 @@ void RenderExecutor::CommitThinDraw(
     const DrawCallInfo& draw, const PreparedVertexBuffers& vertex_bindings, vk::Buffer index_vk_buffer,
     vk::DeviceSize index_offset, vk::IndexType index_type, std::pair<Buffer*, uint64_t> args_buffer,
     std::pair<Buffer*, uint64_t> count_buffer, const DrawIndirectArgs& indirect,
-    const std::array<std::span<const uint32_t>, 2>&                 stage_data_spans,
-    const std::array<std::span<const uint32_t>, 2>&                 stage_srt_overrides,
-    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_buffer_overrides,
-    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_uniform_overrides, int32_t vertex_offset,
-    uint32_t emit_instance) {
+    const std::array<std::span<const uint32_t>, 2>&                          stage_data_spans,
+    const std::array<std::span<const uint32_t>, 2>&                          stage_srt_overrides,
+    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_buffer_overrides,
+    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_uniform_overrides,
+    int32_t vertex_offset, uint32_t emit_instance,
+    const std::array<std::span<const ShaderRecompiler::IR::GpuFlatLoad>, 2>& stage_gpu_flat_loads,
+    const std::array<vk::PipelineStageFlags, 2>&                             stage_gpu_flat_stages) {
 	const auto& ucfg = buffer.GetUserConfig();
 
 	if (!targets_acquired) {
@@ -2398,7 +2427,8 @@ void RenderExecutor::CommitThinDraw(
 		bool rotated = false;
 		for (uint32_t i = 0; i < bound.set_count; ++i) {
 			CommitBoundSet(buffer, vk::PipelineBindPoint::eGraphics, bound.layout, bound.sets[i], stage_data_spans,
-			               stage_srt_overrides, stage_buffer_overrides, stage_uniform_overrides);
+			               stage_srt_overrides, stage_buffer_overrides, stage_uniform_overrides,
+			               stage_gpu_flat_loads, stage_gpu_flat_stages);
 			const auto now_tick = scheduler.CurrentTick();
 			if (now_tick != tick) {
 				tick = now_tick;
@@ -2679,8 +2709,7 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
                                          const DrawIndirectArgs& indirect) {
 	auto& thin = OwnThin();
 	auto* op   = thin.current;
-	if (op == nullptr || m_draw_resource_key == 0 || m_resolved_reads == nullptr ||
-	    m_resolved_reads->HasDescriptorRefresh()) {
+	if (op == nullptr || m_draw_resource_key == 0) {
 		return false;
 	}
 	const auto vertex_stages = state.VertexStages();
@@ -2786,8 +2815,10 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 	std::array<std::span<const uint32_t>, 2>              stage_srt_overrides {};
 	auto&                                                 stage_buffers = thin.scratch_buffers;
 	auto&                                                 stage_uniforms = thin.scratch_uniforms;
-	std::array<std::span<const vk::DescriptorBufferInfo>, 2> stage_buffer_overrides {};
-	std::array<std::span<const vk::DescriptorBufferInfo>, 2> stage_uniform_overrides {};
+	std::array<std::span<const vk::DescriptorBufferInfo>, 2>          stage_buffer_overrides {};
+	std::array<std::span<const vk::DescriptorBufferInfo>, 2>          stage_uniform_overrides {};
+	std::array<std::span<const ShaderRecompiler::IR::GpuFlatLoad>, 2> stage_gpu_flat_loads {};
+	std::array<vk::PipelineStageFlags, 2>                             stage_gpu_flat_stages {};
 	auto&                                                 written_ranges = thin.scratch_written_ranges;
 	written_ranges.clear();
 	const auto                                            draw_words =
@@ -2798,14 +2829,14 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 		const auto& program  = runtime.module->info;
 		const auto& snapshot = *runtime.resources;
 		const auto& layout   = program.bindings;
-		if (!snapshot.gpu_flat_loads.empty()) {
-			return false;
-		}
 		if ((layout.descriptor_mask & (uint64_t {1} << static_cast<uint32_t>(BindingKind::FlattenedSrt))) != 0 &&
 		    snapshot.flattened_srt.empty()) {
 			return false;
 		}
-		stage_srt_overrides[s] = snapshot.flattened_srt;
+		stage_srt_overrides[s]   = snapshot.flattened_srt;
+		stage_gpu_flat_loads[s]  = snapshot.gpu_flat_loads;
+		stage_gpu_flat_stages[s] = program.stage == ShaderType::Pixel ? vk::PipelineStageFlagBits::eFragmentShader
+		                                                              : vk::PipelineStageFlagBits::eVertexShader;
 		local_shader_data[s].clear();
 		stage_buffers[s].clear();
 		stage_uniforms[s].clear();
@@ -2909,7 +2940,8 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 	m_resolved_programs = nullptr;
 	CommitThinDraw(buffer, bound, live_rendering, targets_acquired, draw, vertex_bindings, index_vk_buffer,
 	               index_offset, index_type, args_buffer, count_buffer, indirect, stage_data_spans,
-	               stage_srt_overrides, stage_buffer_overrides, stage_uniform_overrides, vertex_offset, emit_instance);
+	               stage_srt_overrides, stage_buffer_overrides, stage_uniform_overrides, vertex_offset, emit_instance,
+	               stage_gpu_flat_loads, stage_gpu_flat_stages);
 	return true;
 }
 
@@ -2938,7 +2970,9 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	if (pipeline.uses_runtime_tables || pipeline.native_bindings || pipeline.pipeline == nullptr) {
 		return;
 	}
-	if (m_resolved_reads == nullptr || m_resolved_reads->Failed() || m_resolved_reads->HasDescriptorRefresh()) {
+	const bool reads_valid =
+	    m_resolved_reads != nullptr && !m_resolved_reads->Failed() && !m_resolved_reads->HasDescriptorRefresh();
+	if (!learn_resolved && !reads_valid) {
 		return;
 	}
 	const auto& ucfg = buffer.GetUserConfig();
@@ -2955,10 +2989,11 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	if ((draw_refusals & ~allowed_draw_mask) != 0) {
 		return;
 	}
-	bool uses_dma        = false;
-	bool bda_writes      = false;
-	bool uses_hack_marks = false;
-	bool uses_image_heap = pipeline.uses_image_heap;
+	bool uses_dma           = false;
+	bool bda_writes         = false;
+	bool uses_hack_marks    = false;
+	bool uses_image_heap    = pipeline.uses_image_heap;
+	bool has_gpu_flat_loads = false;
 	for (const auto* prepared: stages) {
 		const auto& runtime = *prepared->runtime;
 		const auto& program = runtime.module->info;
@@ -2967,6 +3002,7 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 		    facts.gpu_flat_loads ||
 		    (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0 &&
 		     !prepared->flattened_srt_known);
+		has_gpu_flat_loads |= facts.gpu_flat_loads;
 		Thin::NotePipeline(facts, pipeline.pipeline != nullptr, pipeline.uses_image_heap);
 		facts.lds_storage = prepared->shared_memory.buffer != nullptr;
 		const uint32_t non_heap_images = static_cast<uint32_t>(std::ranges::count_if(
@@ -3002,9 +3038,9 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 		return;
 	}
 	bound.vertex_count = vertex_bindings.count;
-	bool can_store_bound = learn_bound && !bound.uses_dma && !bound.uses_image_heap &&
-	                       !m_resolved_reads->MayHaveReadGpuWrites() && !m_resolved_reads->ReadAroundGpuWrites() &&
-	                       m_resolved_reads->WordCount() <= 1024u;
+	bool can_store_bound = learn_bound && reads_valid && !has_gpu_flat_loads && !bound.uses_dma &&
+	                       !bound.uses_image_heap && !m_resolved_reads->MayHaveReadGpuWrites() &&
+	                       !m_resolved_reads->ReadAroundGpuWrites() && m_resolved_reads->WordCount() <= 1024u;
 	if (can_store_bound) {
 		struct RangeWork {
 			uint64_t addr;

@@ -1940,9 +1940,9 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 	return {buffer.Handle(), offset, data.size_bytes()};
 }
 
-static void CopyGpuFlatLoads(RenderContext& context, const vk::DescriptorBufferInfo& target,
-                             std::span<const ShaderRecompiler::IR::GpuFlatLoad> loads,
-                             vk::PipelineStageFlags consumer_stage) {
+void CopyGpuFlatLoads(RenderContext& context, const vk::DescriptorBufferInfo& target,
+                      std::span<const ShaderRecompiler::IR::GpuFlatLoad> loads,
+                      vk::PipelineStageFlags consumer_stage) {
 	if (loads.empty()) {
 		return;
 	}

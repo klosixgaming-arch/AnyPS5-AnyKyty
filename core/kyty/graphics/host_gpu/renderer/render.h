@@ -1326,7 +1326,8 @@ private:
 	                        const vk::DispatchIndirectCommand& indirect_args,
 	                        std::span<const uint32_t> shader_data, std::span<const uint32_t> srt_override,
 	                        std::span<const vk::DescriptorBufferInfo> buffer_override,
-	                        std::span<const vk::DescriptorBufferInfo> uniform_override);
+	                        std::span<const vk::DescriptorBufferInfo> uniform_override,
+	                        std::span<const ShaderRecompiler::IR::GpuFlatLoad> gpu_flat_loads = {});
 	[[nodiscard]] bool VertexBuffersMayReadOcclusion(const ShaderVertexInputInfo& vs_input_info) const;
 	static void AcquireDrawVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
 	                                     PreparedVertexBuffers& prepared);
@@ -1376,20 +1377,24 @@ private:
 	                                    std::span<const uint32_t> resolved_shader_data, BoundSetSpec& set);
 	void CommitBoundSet(
 	    CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout, const BoundSetSpec& set,
-	    const std::array<std::span<const uint32_t>, 2>&                 stage_shader_data,
-	    const std::array<std::span<const uint32_t>, 2>&                 stage_srt_overrides     = {},
-	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_buffer_overrides  = {},
-	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_uniform_overrides = {});
+	    const std::array<std::span<const uint32_t>, 2>&                          stage_shader_data,
+	    const std::array<std::span<const uint32_t>, 2>&                          stage_srt_overrides     = {},
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_buffer_overrides  = {},
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_uniform_overrides = {},
+	    const std::array<std::span<const ShaderRecompiler::IR::GpuFlatLoad>, 2>& stage_gpu_flat_loads    = {},
+	    const std::array<vk::PipelineStageFlags, 2>&                             stage_gpu_flat_stages   = {});
 	void CommitThinDraw(
 	    CommandBuffer& buffer, BoundDrawEntry& bound, const RenderState& rendering, bool targets_acquired,
 	    const DrawCallInfo& draw, const PreparedVertexBuffers& vertex_bindings, vk::Buffer index_vk_buffer,
 	    vk::DeviceSize index_offset, vk::IndexType index_type, std::pair<Buffer*, uint64_t> args_buffer,
 	    std::pair<Buffer*, uint64_t> count_buffer, const DrawIndirectArgs& indirect,
-	    const std::array<std::span<const uint32_t>, 2>&                 stage_data_spans,
-	    const std::array<std::span<const uint32_t>, 2>&                 stage_srt_overrides,
-	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_buffer_overrides,
-	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_uniform_overrides, int32_t vertex_offset,
-	    uint32_t emit_instance);
+	    const std::array<std::span<const uint32_t>, 2>&                          stage_data_spans,
+	    const std::array<std::span<const uint32_t>, 2>&                          stage_srt_overrides,
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_buffer_overrides,
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_uniform_overrides,
+	    int32_t vertex_offset, uint32_t emit_instance,
+	    const std::array<std::span<const ShaderRecompiler::IR::GpuFlatLoad>, 2>& stage_gpu_flat_loads  = {},
+	    const std::array<vk::PipelineStageFlags, 2>&                             stage_gpu_flat_stages = {});
 	std::unique_ptr<NativeXprCache, void (*)(NativeXprCache*)> m_native_xpr {nullptr, nullptr};
 	struct TableXpr;
 	struct TablePair;
