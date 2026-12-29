@@ -692,7 +692,7 @@ int g_next_epoll = 0x4000;
 int g_next_pool = 1;
 constexpr int NET_RESOLVER_ID_FIRST = 1024;
 constexpr int NET_RESOLVER_ID_END = 0x4000;
-bool g_net_inited = false;
+std::atomic<bool> g_net_inited{false};
 bool g_net_init_param_set = false;
 std::array<std::uint8_t, 32> g_net_init_param{};
 std::atomic<GuestSceNetTest::ResolverLookup> g_resolverLookupForTests{nullptr};
@@ -829,8 +829,11 @@ std::optional<std::uint32_t> HostInterfaceIndex(std::uint32_t interfaceId) {
 }
 
 void* APS5_VABI RunNetThread(void* param) {
-    const auto* thread = static_cast<const NetThreadParameter*>(param);
-    thread->entry(thread->arg);
+    std::unique_ptr<NetThreadParameter> thread(static_cast<NetThreadParameter*>(param));
+    const auto entry = thread->entry;
+    void* const arg = thread->arg;
+    thread.reset();
+    entry(arg);
     return nullptr;
 }
 
@@ -5237,7 +5240,8 @@ int APS5_VABI sceNetSyncSignal(NetSyncObject* sync, std::uint32_t signals) {
     if (result >= 0) {
         sync->signals |= signals;
         result = scePthreadCondSignal(&sync->condition);
-        if (result >= 0) result = scePthreadMutexUnlock(&sync->mutex);
+        const int unlockResult = scePthreadMutexUnlock(&sync->mutex);
+        if (result >= 0) result = unlockResult;
     }
     return result < 0 ? fail_with_status(result) : result;
 }
@@ -5280,15 +5284,20 @@ int APS5_VABI sceNetSysctl(const int* name, std::uint32_t nameLength, void* oldV
 
 int APS5_VABI sceNetThreadCreate(Pthread* thread, const NetThreadParameter* parameter, const char* name) {
     if (!parameter) return fail(NET_EINVAL);
+    NetThreadParameter localParam{};
+    if (!GuestCopyIn_nid_no_patch(&localParam, parameter, sizeof(localParam))) return fail(NET_EFAULT);
+    if (localParam.entry == nullptr) return fail(NET_EINVAL);
     if (thread && !GuestWritable_nid_no_patch(thread, sizeof(*thread))) return fail(NET_EFAULT);
+    auto ownedParam = std::make_unique<NetThreadParameter>(localParam);
     constexpr int DetachDetached = 1;
     PthreadAttr attribute = nullptr;
     int result = thread ? 0 : scePthreadAttrInit(&attribute);
     if (result == 0 && !thread) result = scePthreadAttrSetdetachstate(&attribute, DetachDetached);
     Pthread created = nullptr;
-    if (result == 0) result = scePthreadCreate(&created, thread ? nullptr : &attribute, RunNetThread, const_cast<NetThreadParameter*>(parameter), name != nullptr ? name : "");
+    if (result == 0) result = scePthreadCreate(&created, thread ? nullptr : &attribute, RunNetThread, ownedParam.get(), name != nullptr ? name : "");
     if (attribute) scePthreadAttrDestroy(&attribute);
     if (result != 0) return result;
+    ownedParam.release();
     if (thread && !GuestCopyOut_nid_no_patch(thread, &created, sizeof(created))) return fail(NET_EFAULT);
     return 0;
 }

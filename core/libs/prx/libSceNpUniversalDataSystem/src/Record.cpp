@@ -331,8 +331,12 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordArraySetBinary(void* record, cons
     auto* array = FindArray(record);
     if (array == nullptr) return kNullArray;
     if (value == nullptr) return kNullValue;
-    const auto* bytes = static_cast<const std::uint8_t*>(value);
-    array->Add(Uds::Binary(bytes, bytes + size));
+    Uds::Binary copied;
+    if (size != 0) {
+        copied.resize(size);
+        if (!GuestCopyIn_nid_no_patch(copied.data(), value, size)) return kNullValue;
+    }
+    array->Add(std::move(copied));
     return 0;
 }
 
@@ -460,8 +464,12 @@ int APS5_VABI sceNpUniversalDataSystemIntRecordObjectSetBinary(void* record, con
     if (object == nullptr) return kNullObject;
     if (!ValidKey(key)) return kInvalidKey;
     if (value == nullptr) return kNullValue;
-    const auto* bytes = static_cast<const std::uint8_t*>(value);
-    object->Set(key, Uds::Binary(bytes, bytes + size));
+    Uds::Binary copied;
+    if (size != 0) {
+        copied.resize(size);
+        if (!GuestCopyIn_nid_no_patch(copied.data(), value, size)) return kNullValue;
+    }
+    object->Set(key, std::move(copied));
     return 0;
 }
 

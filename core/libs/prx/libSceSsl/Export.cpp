@@ -1018,8 +1018,9 @@ int APS5_VABI sceSslCreateConnection(int sslCtxId, int sockId, const char* host)
 }
 
 int SslTrustSystemRoots_nid_no_patch(int sslConnectionId) {
+    auto& state = State();
     SystemRoots();
-    std::lock_guard lock(State().mutex);
+    std::lock_guard lock(state.mutex);
     auto* connection = FindConnection(sslConnectionId);
     if (!connection) return ErrorInvalidId;
     if (connection->session) throw std::logic_error("SslTrustSystemRoots_nid_no_patch: the connection has already started");
@@ -1356,7 +1357,9 @@ const char* APS5_VABI sceSslGetAlpnSelected(int sslConnectionId) {
     if (!session) return nullptr;
     std::lock_guard sessionLock(session->mutex);
     if (!session->handshaken || session->alpnSelected.empty()) return nullptr;
-    return session->alpnSelected.c_str();
+    thread_local std::string selected;
+    selected = session->alpnSelected;
+    return selected.c_str();
 }
 
 int APS5_VABI sceSslSetAlpn(int sslConnectionId, const char* proto) {
@@ -1489,8 +1492,13 @@ int APS5_VABI sceSslGetPem(int sslCtxId, void* sslCert, char* buf, std::size_t* 
     std::size_t capacity = 0;
     if (!CopyGuestIn(capacity, bufLen)) return ErrorInvalidValue;
     if (buf && capacity != 0) {
-        std::vector<char> zeros(capacity, 0);
-        if (!CopyGuestOutBytes(buf, zeros.data(), capacity)) return ErrorInvalidValue;
+        std::array<char, 4096> zeros{};
+        std::size_t cleared = 0;
+        while (cleared < capacity) {
+            const std::size_t chunk = std::min(zeros.size(), capacity - cleared);
+            if (!CopyGuestOutBytes(static_cast<char*>(buf) + cleared, zeros.data(), chunk)) return ErrorInvalidValue;
+            cleared += chunk;
+        }
     }
     if (!CopyGuestOut(bufLen, required)) return ErrorInvalidValue;
     if (!buf) return 0;

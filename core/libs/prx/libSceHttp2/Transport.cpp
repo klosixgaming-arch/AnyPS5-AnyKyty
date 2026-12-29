@@ -1457,11 +1457,13 @@ int Request::Status(int* status) {
     auto lock = state->Lock();
     if (state->networkResult) {
         Require(status, "sceHttp2GetStatusCode: null output");
-        *status = 0;
+        const int zero = 0;
+        if (!GuestCopyOut_nid_no_patch(status, &zero, sizeof(zero))) throw std::invalid_argument("sceHttp2GetStatusCode: unwritable output");
         return 0;
     }
     Require(status && state->ready, "sceHttp2GetStatusCode: null output or response unavailable");
-    *status = state->status;
+    const int value = state->status;
+    if (!GuestCopyOut_nid_no_patch(status, &value, sizeof(value))) throw std::invalid_argument("sceHttp2GetStatusCode: unwritable output");
     return 0;
 }
 

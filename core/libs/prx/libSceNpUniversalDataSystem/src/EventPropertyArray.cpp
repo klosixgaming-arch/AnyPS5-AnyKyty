@@ -228,8 +228,12 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetBinary(
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
-    const auto* bytes = static_cast<const std::uint8_t*>(value);
-    array->Add(Uds::Binary(bytes, bytes + value_size));
+    Uds::Binary copied;
+    if (value_size != 0) {
+        copied.resize(value_size);
+        if (!GuestCopyIn_nid_no_patch(copied.data(), value, value_size)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
+    }
+    array->Add(std::move(copied));
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
