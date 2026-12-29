@@ -29,12 +29,15 @@ constexpr uint32_t Registers = Scc + 1u;
 struct Known {
 	uint32_t hs_count = 0;
 	bool     ls       = false;
+	uint32_t ls_count = 0;
 };
 
 struct State {
 	std::array<Known, Registers> registers {};
 	bool                         hs                 = false;
 	bool                         ls_branch_diverged = false;
+	bool                         ls_exec_narrowed   = false;
+	bool                         ls_gate_branch     = false;
 };
 
 enum class Edit : uint8_t { Keep, Drop, End, SaveExec, Point, Load, Unreached };
@@ -272,13 +275,35 @@ std::optional<uint32_t> Constant(const Operand& operand) {
 
 uint32_t FieldMask(uint32_t width) { return width >= 32u ? UINT32_MAX : (1u << width) - 1u; }
 
-uint32_t HsCountBits(const Instruction& inst, const State& state) {
+bool IsFullExecRestore(const Instruction& inst, uint32_t wave_size) {
+	if (inst.dst.kind != OperandKind::ExecLo || inst.dst2.kind != OperandKind::Unknown) return false;
+	const bool move = inst.opcode == Opcode::S_MOV_B64 ||
+	                  (wave_size == 32u && inst.opcode == Opcode::S_MOV_B32);
+	return move && Constant(inst.src0) == UINT32_MAX;
+}
+
+bool IsLsLaneGate(const Instruction& inst) {
+	if (inst.dst.kind != OperandKind::ExecLo || inst.dst2.kind != OperandKind::Unknown || WritesScc(inst)) {
+		return false;
+	}
+	switch (inst.opcode) {
+		case Opcode::V_CMPX_LT_U32:
+		case Opcode::V_CMPX_LE_U32:
+		case Opcode::V_CMPX_GT_U32:
+		case Opcode::V_CMPX_GE_U32:
+		case Opcode::S_MOV_B32:
+		case Opcode::S_MOV_B64: return true;
+		default: return false;
+	}
+}
+
+uint32_t CountBits(const Instruction& inst, const State& state, uint32_t Known::*field) {
 	const auto bits = [&](const Operand& operand) {
 		uint32_t code = 0, value = 0;
 		if (operand.kind == OperandKind::Vgpr) {
-			value = state.registers[operand.reg].hs_count;
+			value = state.registers[operand.reg].*field;
 		} else if (CFG::ScalarOperandCode(operand, code) && code < Scc - Scalars) {
-			value = state.registers[Scalars + code].hs_count;
+			value = state.registers[Scalars + code].*field;
 		}
 		if (operand.sdwa_sel < 4u) return (value >> (operand.sdwa_sel * 8u)) & 0xffu;
 		if (operand.sdwa_sel < 6u) return (value >> ((operand.sdwa_sel - 4u) * 16u)) & 0xffffu;
@@ -320,7 +345,7 @@ uint32_t HsCountBits(const Instruction& inst, const State& state) {
 		default: break;
 	}
 	const bool any = (a | b | bits(inst.src2)) != 0u ||
-	                 (ReadsScc(inst.opcode) && state.registers[Scc].hs_count != 0u);
+	                 (ReadsScc(inst.opcode) && state.registers[Scc].*field != 0u);
 	return any && !IsVectorMemory(inst) && inst.family != Family::SMEM ? UINT32_MAX : 0u;
 }
 
@@ -337,8 +362,9 @@ public:
 			m_refusal.clear();
 			m_joins.clear();
 			bool point                              = m_carry;
-			m_state                                 = State {};
+			m_state                                   = State {};
 			m_state->registers[Scalars + 3u].hs_count = 0xff00u;
+			if (!m_control) m_state->registers[Scalars + 3u].ls_count = 0x00ffu;
 			for (uint32_t reg = 2; m_control && reg < 6u; reg++) m_state->registers[reg].ls = true;
 			for (uint32_t index = 0; index < m_instructions.size(); index++) {
 				const auto pc = m_instructions[index].pc;
@@ -419,12 +445,21 @@ private:
 			into.ls_branch_diverged = true;
 			changed                 = true;
 		}
+		if (!into.ls_exec_narrowed && from.ls_exec_narrowed) {
+			into.ls_exec_narrowed = true;
+			changed               = true;
+		}
+		if (into.ls_gate_branch && !from.ls_gate_branch) {
+			into.ls_gate_branch = false;
+			changed             = true;
+		}
 		for (uint32_t i = 0; i < Registers; i++) {
 			auto&      to   = into.registers[i];
 			const auto last = to;
 			to.hs_count |= from.registers[i].hs_count;
+			to.ls_count |= from.registers[i].ls_count;
 			to.ls |= from.registers[i].ls;
-			changed |= to.hs_count != last.hs_count || to.ls != last.ls;
+			changed |= to.hs_count != last.hs_count || to.ls_count != last.ls_count || to.ls != last.ls;
 		}
 		return changed;
 	}
@@ -462,6 +497,11 @@ private:
 		const bool  back  = inst.branch_target <= inst.pc;
 		const bool  exec  = inst.opcode == Opcode::S_CBRANCH_EXECZ || inst.opcode == Opcode::S_CBRANCH_EXECNZ;
 		const bool  vcc   = inst.opcode == Opcode::S_CBRANCH_VCCZ || inst.opcode == Opcode::S_CBRANCH_VCCNZ;
+		if (!m_control && !m_state->hs && !back && inst.opcode == Opcode::S_CBRANCH_EXECZ &&
+		    m_state->ls_gate_branch) {
+			m_state->ls_gate_branch = false;
+			return Edit::Drop;
+		}
 		if (m_control && !m_state->hs) {
 			if (back) {
 				for (uint32_t i = index; i > 0 && m_instructions[i - 1u].pc >= inst.branch_target; i--) {
@@ -498,7 +538,8 @@ private:
 		const bool save_exec   = IsSaveExec(inst.opcode);
 		const bool writes_exec = save_exec || CFG::MayWriteScalarRegister(inst, 126u, m_wave_size) ||
 		                         (m_wave_size == 64u && CFG::MayWriteScalarRegister(inst, 127u, m_wave_size));
-		const auto hs_bits     = HsCountBits(inst, *m_state);
+		const auto hs_bits     = CountBits(inst, *m_state, &Known::hs_count);
+		const auto ls_bits     = !m_control ? CountBits(inst, *m_state, &Known::ls_count) : 0u;
 		uint32_t   ls_register = Registers;
 		bool       ls_exec     = false;
 		ForEachRead(inst, [&](uint32_t reg) {
@@ -527,7 +568,7 @@ private:
 				                         ls_register < Scalars ? "v" : "scalar register ",
 				                         ls_register < Scalars ? ls_register : ls_register - Scalars));
 			}
-			ForEachWritten(inst, m_wave_size, [&](uint32_t reg) { known[reg] = {hs_bits, false}; });
+			ForEachWritten(inst, m_wave_size, [&](uint32_t reg) { known[reg] = {.hs_count = hs_bits, .ls = false}; });
 			if (save_exec) known[Exec].hs_count |= hs_bits;
 			return index == m_barrier ? Edit::Drop : Edit::Keep;
 		}
@@ -546,7 +587,23 @@ private:
 			return Edit::Load;
 		}
 		if (!m_control) {
-			ForEachWritten(inst, m_wave_size, [&](uint32_t reg) { known[reg].hs_count = hs_bits; });
+			if (writes_exec) {
+				if (IsFullExecRestore(inst, m_wave_size)) {
+					m_state->ls_exec_narrowed = false;
+					m_state->ls_gate_branch   = false;
+				} else if (!save_exec && !m_state->ls_exec_narrowed && ls_bits != 0u &&
+				           hs_bits == 0u && IsLsLaneGate(inst)) {
+					m_state->ls_gate_branch = true;
+					return Edit::Drop;
+				} else {
+					m_state->ls_exec_narrowed = true;
+					m_state->ls_gate_branch   = false;
+				}
+			}
+			ForEachWritten(inst, m_wave_size, [&](uint32_t reg) {
+				known[reg].hs_count = hs_bits;
+				known[reg].ls_count = ls_bits;
+			});
 			return Edit::Keep;
 		}
 
@@ -570,13 +627,14 @@ private:
 			known[Scc].ls |= WritesScc(inst);
 			if (!save_exec) return Edit::Drop;
 			ForEachWritten(inst, m_wave_size, [&](uint32_t reg) {
-				if (reg != Scc) known[reg] = {0u, narrowed};
+				if (reg != Scc) known[reg] = {.hs_count = 0u, .ls = narrowed};
 			});
 			uint32_t dst_code = 0;
 			return CFG::ScalarOperandCode(inst.dst, dst_code) ? Edit::SaveExec : Edit::Drop;
 		}
 		ls |= vector && known[Exec].ls;
-		ForEachWritten(inst, m_wave_size, [&](uint32_t reg) { known[reg] = {ls ? 0u : hs_bits, ls}; });
+		ForEachWritten(inst, m_wave_size,
+		               [&](uint32_t reg) { known[reg] = {.hs_count = ls ? 0u : hs_bits, .ls = ls}; });
 		return ls ? Edit::Drop : Edit::Keep;
 	}
 

@@ -848,6 +848,9 @@ void RequireWholeHullSplit() {
 	const auto local = Compile(ShaderType::Local, code, tess);
 	RequireValid(local.spirv, "the local stage of a split whole-hull program");
 	const auto vertex = Parse(local.spirv);
+	Require(!Has(vertex, spv::CapabilityGroupNonUniform) &&
+	            !Has(vertex, spv::CapabilityGroupNonUniformBallot),
+	        "the local stage of a split whole-hull program kept merged-wave subgroup operations");
 	Require(Find(vertex, spv::StorageClassOutput, 0u, false).Is(0u, 4u),
 	        "the local stage of a split whole-hull program does not write its LDS as vertex "
 	        "outputs" +
@@ -914,6 +917,14 @@ void RequireWholeHullSplit() {
 	                                   .local_write0_src = 0x00000808u});
 	Require(Recompiler::WholeHullSplitMask(overlap_carry) == 0u,
 	        "register-carry splitting converted a DS_WRITE whose address overlaps its data vector");
+
+	const auto divergent_ls = Merged(
+	    {.local_after_addr = {0x7d820480u, 0xbe94246au, 0xbf880001u, 0x7e100280u, 0xbefe0414u}});
+	const auto divergent_ls_tess = Analyzed(divergent_ls, divergent_ls, 3u, 3u, false);
+	const auto divergent_ls_local = Compile(ShaderType::Local, divergent_ls, divergent_ls_tess);
+	RequireValid(divergent_ls_local.spirv, "the local stage of a split whole-hull program with a body branch");
+	Require(Has(Parse(divergent_ls_local.spirv), spv::CapabilityGroupNonUniformBallot),
+	        "splitting a whole-hull program dropped a divergent exec branch inside the local body");
 
 	Require(Recompiler::WholeHullSplitMask(UnsplittableMerged()) == 0u,
 	        "an unsplittable whole-hull program reading an unstored LS VGPR reported splittable");
