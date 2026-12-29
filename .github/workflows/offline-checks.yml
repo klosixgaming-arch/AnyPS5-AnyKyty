@@ -10,19 +10,21 @@ on:
       - 'tools/lavapipe_*'
       - 'tools/tests/test_lavapipe_validation_report.py'
       - '.github/workflows/offline-checks.yml'
-  # No path filter on pull requests: a workflow that path filters leave out reports nothing, so a check required on it
-  # waits forever. The `eligibility` job applies the same paths, and a job it skips is reported as skipped.
-  pull_request:
-    branches: [AnyKyty]
-    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: '47 5 * * *'
   workflow_call:
   workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to build merged into its base (empty builds the selected branch)
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: offline-checks-${{ github.event.pull_request.number || github.ref }}
+  group: offline-checks-${{ inputs.pr || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -92,6 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || '' }}
           persist-credentials: false
       - name: Check lavapipe validation report fixtures
         run: python3 -I tools/tests/test_lavapipe_validation_report.py
@@ -160,7 +163,7 @@ jobs:
       - name: Build
         run: |
           mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|agc_kyty_shaders_tests):' | tr -d ':' | sort -u)
-          cmake --build build --target kyty_gpu libs relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$(nproc)"
+          cmake --build build --target kyty_gpu libs_libc libs_libkernel libs_libkernel_sys libs_libSceAgcDriver libs_libSceVideoOut relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$(nproc)"
       - name: Run the shim tests on lavapipe
         run: bash tools/lavapipe_tests.sh build build/lavapipe
       - uses: actions/upload-artifact@v7
@@ -188,6 +191,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || '' }}
           persist-credentials: false
       - name: Install the compiler
         run: |

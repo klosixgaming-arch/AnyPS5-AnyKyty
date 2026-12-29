@@ -39,6 +39,7 @@ jobs:
     outputs:
       conventions: ${{ steps.detect.outputs.conventions }}
       build: ${{ steps.detect.outputs.build }}
+      full_libs: ${{ steps.detect.outputs.full_libs }}
       summary: ${{ steps.detect.outputs.summary }}
     steps:
       - if: github.event_name == 'pull_request'
@@ -50,43 +51,64 @@ jobs:
         name: Look for changes beyond the documentation
         env:
           EVENT: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT" != pull_request ]; then
             {
               echo "conventions=true"
               echo "build=true"
+              echo "full_libs=true"
               echo "summary=true"
             } >> "$GITHUB_OUTPUT"
             echo "$EVENT: everything runs"
             exit 0
           fi
           code=false
+          full_libs=false
           total=0
           docs=0
-          # The checkout is the merge commit of the pull request: its first parent is the base, so the diff is what the pull request changes.
+          have_diff=false
           if git rev-parse -q --verify 'HEAD^2' > /dev/null; then
             git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed-files"
+            have_diff=true
+          elif [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ]; then
+            git fetch -q --no-tags --filter=blob:none origin "$PR_BASE_SHA" "$PR_HEAD_SHA" || true
+            if git rev-parse -q --verify "$PR_BASE_SHA^{commit}" > /dev/null && git rev-parse -q --verify "$PR_HEAD_SHA^{commit}" > /dev/null; then
+              if git diff --name-only --no-renames -z "$PR_BASE_SHA...$PR_HEAD_SHA" > "$RUNNER_TEMP/changed-files" 2>/dev/null || \
+                 git diff --name-only --no-renames -z "$PR_BASE_SHA" "$PR_HEAD_SHA" > "$RUNNER_TEMP/changed-files"; then
+                have_diff=true
+              fi
+            fi
+          fi
+          if [ "$have_diff" = true ]; then
             while IFS= read -r -d '' path; do
               total=$((total + 1))
               case "$path" in
                 *.md | docs/* | .github/ISSUE_TEMPLATE/* | .github/DISCUSSION_TEMPLATE/* | LICENSE) docs=$((docs + 1)) ;;
-                *) code=true; echo "code: $path" ;;
+                core/kyty/* | core/libs/prx/libSceAgcDriver/* | core/libs/prx/libSceVideoOut/* | core/libs/prx/libkernel/* | core/libs/prx/libc/* | core/relinker/* | tools/* | .github/*)
+                  code=true; echo "code (kyty-core): $path" ;;
+                *)
+                  code=true; full_libs=true; echo "code (full-libs): $path" ;;
               esac
             done < "$RUNNER_TEMP/changed-files"
           else
-            echo "::warning::The checkout is not a merge commit; building everything"
+            echo "::warning::Could not compute changed files; building everything"
             code=true
+            full_libs=true
           fi
           if [ "$total" -eq 0 ]; then
             echo "::warning::No changed file found; building everything"
             code=true
+            full_libs=true
           fi
           {
             echo "conventions=true"
             echo "build=$code"
+            echo "full_libs=$full_libs"
             echo "summary=true"
           } >> "$GITHUB_OUTPUT"
-          echo "$total changed file(s), $docs of them documentation: code=$code"
+          echo "$total changed file(s), $docs of them documentation: code=$code full_libs=$full_libs"
           if [ "$code" = false ]; then
             echo "Documentation only: the builds and the GPU tests are skipped, the conventions still run." >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -108,12 +130,26 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR: ${{ inputs.pr }}
           BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT" = push ] && [ -n "$BEFORE" ] && ! [[ "$BEFORE" =~ ^0+$ ]] && ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             git fetch -q --no-tags origin "$BEFORE" || echo "::warning::$BEFORE is not reachable; checking the last commit only"
           fi
           if [ "$EVENT" = pull_request ] || [ -n "$PR" ]; then
-            base=HEAD^1; head=HEAD^2
+            if git rev-parse -q --verify 'HEAD^2' > /dev/null; then
+              base=HEAD^1; head=HEAD^2
+            elif [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ]; then
+              git fetch -q --no-tags --filter=blob:none origin "$PR_BASE_SHA" "$PR_HEAD_SHA" || true
+              if git rev-parse -q --verify "$PR_BASE_SHA^{commit}" > /dev/null && git rev-parse -q --verify "$PR_HEAD_SHA^{commit}" > /dev/null; then
+                base=$(git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA" 2>/dev/null || echo "$PR_BASE_SHA")
+                head=$PR_HEAD_SHA
+              else
+                base=HEAD^1; head=HEAD
+              fi
+            else
+              base=HEAD^1; head=HEAD
+            fi
           elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && ! [[ "$BEFORE" =~ ^0+$ ]]; then
             if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then base=$BEFORE; else base=HEAD^1; fi
             head=HEAD
@@ -224,9 +260,17 @@ jobs:
           path: build/externals
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Build
+        env:
+          FULL_LIBS: ${{ needs.eligibility.outputs.full_libs }}
         run: |
-          targets=(kyty_gpu libs relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests)
+          if [ "$FULL_LIBS" = true ]; then
+            lib_targets=(libs)
+          else
+            lib_targets=(libs_libc libs_libkernel libs_libkernel_sys libs_libSceAgcDriver libs_libSceVideoOut)
+          fi
+          targets=(kyty_gpu "${lib_targets[@]}" relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests)
           mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
+          echo "Lib targets: ${lib_targets[*]}"
           echo "Shim test targets: ${tests[*]}"
           targets+=("${tests[@]}")
           set -o pipefail
@@ -356,10 +400,18 @@ jobs:
           path: build/externals
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Build
+        env:
+          FULL_LIBS: ${{ needs.eligibility.outputs.full_libs }}
         run: |
+          if [ "$FULL_LIBS" = true ]; then
+            lib_targets=(libs)
+          else
+            lib_targets=(libs_libc libs_libkernel libs_libkernel_sys libs_libSceAgcDriver libs_libSceVideoOut)
+          fi
           mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_clock_pause_tests|guest_semaphore(_handoff)?_tests|guest_kernel_sync_contention_tests|guest_event_flag_clear_all_queue_tests):' | tr -d ':' | sort -u)
+          echo "Lib targets: ${lib_targets[*]}"
           echo "Shim test targets: ${tests[*]}"
-          cmake --build build --target kyty_gpu libs relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$NUMBER_OF_PROCESSORS"
+          cmake --build build --target kyty_gpu "${lib_targets[@]}" relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$NUMBER_OF_PROCESSORS"
       - name: Check the GCC emulated TLS imports of the modules
         run: |
           python3 tools/tests/test_check_emutls_imports.py

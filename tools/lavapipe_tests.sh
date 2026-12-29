@@ -30,10 +30,13 @@ grep -E 'deviceName|apiVersion|driverName|driverInfo|subgroupSize' "$out/vulkani
 
 tests='^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|agc_kyty_shaders)$'
 excluded=$(grep -vE '^\s*(#|$)' "$skip_file" 2>/dev/null | cut -f1 | paste -sd'|')
-exclude_args=()
+lavapipe_non_gpu='kyty_shim_memory|kyty_shim_memory_plain_reads'
 if [ -n "$excluded" ]; then
-  exclude_args=(-E "^(${excluded})$")
+  excluded="${excluded}|${lavapipe_non_gpu}"
+else
+  excluded="${lavapipe_non_gpu}"
 fi
+exclude_args=(-E "^(${excluded})$")
 
 sysctl_args=(-w vm.unprivileged_userfaultfd=1 vm.max_map_count=2147483642 kernel.core_pattern=core)
 if [ "$(id -u)" = 0 ]; then
