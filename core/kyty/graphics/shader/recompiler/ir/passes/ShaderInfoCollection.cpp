@@ -483,7 +483,6 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			} else if (address_access == AddressAccess::Write) {
 				return Fail("writable FLAT/GLOBAL addresses require GPU ownership tracking");
 			} else {
-				info.coherent_buffers |= memory.coherent;
 				info.uses_dma |= !memory.planning_only;
 			}
 		}

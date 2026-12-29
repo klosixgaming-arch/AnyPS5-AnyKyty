@@ -542,11 +542,15 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::Buffers: {
 				const std::array used {info.buffer_u8, info.buffer_u16, true, info.buffer_int64_atomics};
 				constexpr std::array names {"buffers_u8", "buffers_u16", "buffers", "buffers_u64"};
+				const bool read_only = std::ranges::none_of(info.buffers, &IR::BufferResource::written);
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {
 					if (!used[alias]) continue;
 					auto& buffer = state.storage_buffers[alias];
 					const auto type = StorageBufferType(state, buffer, 8u << alias);
 					buffer.variable = Define(ArrayType(type), names[alias]);
+					if (read_only) {
+						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationNonWritable);
+					}
 					if (info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
 					}

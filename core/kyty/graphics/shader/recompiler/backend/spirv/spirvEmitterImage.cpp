@@ -1146,19 +1146,34 @@ uint32_t SelectImageVector(EmitterState& state, uint32_t components, uint32_t ty
 template <typename Emit>
 uint32_t EmitImageResult(ValueEmitContext& ctx, const IR::Inst& inst, const Emit& emit,
                          uint32_t key_override = 0u) {
-	auto& state = ctx.state;
-	const auto view = ctx.Memory(inst).resource;
-	const auto decoded = EmitImageViewResult(ctx, inst, emit, key_override, view);
-	const auto raw_view = state.program.info.images[view].paired_view;
-	if (raw_view == IR::ImageResource::NoIndirectImage) return decoded;
+	auto&       state    = ctx.state;
+	const auto& mem      = ctx.Memory(inst);
+	const auto  view     = mem.resource;
+	const auto  raw_view = state.program.info.images[view].paired_view;
+	if (raw_view == IR::ImageResource::NoIndirectImage) {
+		return EmitImageViewResult(ctx, inst, emit, key_override, view);
+	}
 	const auto& raw = state.program.info.images[raw_view];
 	if (!raw.skip_degamma && !raw.heap && raw.table_capacity == 0u &&
 	    std::ranges::none_of(raw.indirect_resources, [&](uint32_t child) {
 		    return state.program.info.images[child].skip_degamma;
-	    })) return decoded;
+	    })) {
+		return EmitImageViewResult(ctx, inst, emit, key_override, view);
+	}
 	const auto* handle = inst.Arg(1).ResolveInstruction();
-	const auto skip = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state),
-	                         ctx.Def(handle->Arg(0)), ConstantU32(state, 0x80000000u));
+	const auto  skip   = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state),
+	                            ctx.Def(handle->Arg(0)), ConstantU32(state, 0x80000000u));
+	const bool  implicit_lod =
+	    state.program.stage == ShaderType::Pixel && inst.GetOpcode() == IR::ValueOpcode::ImageSampleRaw &&
+	    !HasFlag(mem, Decoder::ImageSampleFlagLevelZero) && !HasFlag(mem, Decoder::ImageSampleFlagLod) &&
+	    !HasFlag(mem, Decoder::ImageSampleFlagDerivative);
+	if (!implicit_lod) {
+		return EmitValueIfElse(
+		    state, skip, TypeU32Vector(state, 4),
+		    [&] { return EmitImageViewResult(ctx, inst, emit, key_override, raw_view); },
+		    [&] { return EmitImageViewResult(ctx, inst, emit, key_override, view); });
+	}
+	const auto decoded = EmitImageViewResult(ctx, inst, emit, key_override, view);
 	const auto encoded = EmitImageViewResult(ctx, inst, emit, key_override, raw_view);
 	return SelectImageVector(state, 4u, TypeU32Vector(state, 4), skip, encoded, decoded);
 }
@@ -1303,30 +1318,33 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 uint32_t SampleCoordinates(EmitterState& state, const ImageSampler& sampler, uint32_t resource,
                            uint32_t array_index, uint32_t coords, bool spatial_only = false) {
 	if (sampler.texel_coords == 0u) return coords;
-	const auto dimension = state.program.info.images[resource].dimension;
-	const auto& info = ImageDimensionInfoFor(dimension);
-	const auto count = (spatial_only ? info.spatial_components : info.coordinate_components) + info.one_dimensional;
+	const auto  dimension = state.program.info.images[resource].dimension;
+	const auto& info      = ImageDimensionInfoFor(dimension);
+	const auto  count     = (spatial_only ? info.spatial_components : info.coordinate_components) + info.one_dimensional;
+	const auto  type      = TypeF32Vector(state, count);
 	state.builder.RequireCapability(spv::CapabilityImageQuery);
-	const auto size_type = ImageViewSizeType(state, dimension);
-	const auto size = EmitSubgroupUniformImageQuery(
-	    state, resource, 0u, array_index, size_type, [&](uint32_t image) {
-		    const auto queried = state.builder.AllocateId();
-		    state.builder.AddFunction(spv::OpImageQuerySizeLod, size_type, queried, image,
-		                              ConstantU32(state, 0u));
-		    return queried;
-	    });
-	std::array<uint32_t, 3> scale;
-	for (uint32_t i = 0; i < count; ++i) {
-		scale[i] = ConstantF32Value(state, 1.0f);
-		if (i >= info.spatial_components) continue;
-		const auto extent = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), extent, size, i);
-		scale[i] = Unary(state, spv::OpConvertUToF, TypeF32(state), EmitUMax32(state, extent, ConstantU32(state, 1u)));
-	}
-	const auto type = TypeF32Vector(state, count);
-	const auto divisor = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpCompositeConstruct, type, divisor, std::span(scale).first(count));
-	return SelectImageVector(state, count, type, sampler.texel_coords, Binary(state, spv::OpFDiv, type, coords, divisor), coords);
+	return EmitValueOrDefaultIfCondition(state, sampler.texel_coords, type, coords, [&] {
+		const auto size_type = ImageViewSizeType(state, dimension);
+		const auto size      = EmitSubgroupUniformImageQuery(
+		    state, resource, 0u, array_index, size_type, [&](uint32_t image) {
+			    const auto queried = state.builder.AllocateId();
+			    state.builder.AddFunction(spv::OpImageQuerySizeLod, size_type, queried, image,
+			                              ConstantU32(state, 0u));
+			    return queried;
+		    });
+		std::array<uint32_t, 3> scale;
+		for (uint32_t i = 0; i < count; ++i) {
+			scale[i] = ConstantF32Value(state, 1.0f);
+			if (i >= info.spatial_components) continue;
+			const auto extent = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), extent, size, i);
+			scale[i] =
+			    Unary(state, spv::OpConvertUToF, TypeF32(state), EmitUMax32(state, extent, ConstantU32(state, 1u)));
+		}
+		const auto divisor = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, type, divisor, std::span(scale).first(count));
+		return Binary(state, spv::OpFDiv, type, coords, divisor);
+	});
 }
 
 constexpr uint32_t MipStatsEntries       = 257;

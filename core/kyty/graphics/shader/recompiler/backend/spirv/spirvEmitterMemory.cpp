@@ -414,7 +414,8 @@ uint32_t EmitBdaPointerLoad(EmitterState& state, uint32_t bda, bool coherent) {
 	constexpr uint32_t alignment = sizeof(uint32_t);
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer,
 	                          spv::MemoryAccessAlignedMask |
-	                              (coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone),
+	                              ((coherent && LoadPolls(state)) ? spv::MemoryAccessVolatileMask
+	                                                              : spv::MemoryAccessMaskNone),
 	                          alignment);
 	return value;
 }
