@@ -18,25 +18,64 @@ uint32_t Vector(EmitterState& s, uint32_t type, std::span<const uint32_t> compon
 	return result;
 }
 
+uint32_t TypePhysicalU32x4BufferPointer(EmitterState& s) {
+	const auto array = s.builder.DecoratedType(
+	    spv::OpTypeRuntimeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 16u}}},
+	    TypeU32Vector(s, 4));
+	const auto block = s.builder.DecoratedType(
+	    spv::OpTypeStruct,
+	    {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}}, {spv::OpDecorate, {spv::DecorationBlock}}},
+	    array);
+	return TypePointer(s, spv::StorageClassPhysicalStorageBuffer, block);
+}
+
+uint32_t BvhNodeQuads(EmitterState& s, uint32_t address) {
+	return Unary(s, spv::OpConvertUToPtr, TypePhysicalU32x4BufferPointer(s), address);
+}
+
+uint32_t BvhNodeQuad(EmitterState& s, uint32_t block, uint32_t quad) {
+	const auto pointer = s.builder.AllocateId();
+	s.builder.AddFunction(spv::OpAccessChain,
+	                      TypePointer(s, spv::StorageClassPhysicalStorageBuffer, TypeU32Vector(s, 4)),
+	                      pointer, block, ConstantU32(s, 0), ConstantU32(s, quad));
+	const auto result = s.builder.AllocateId();
+	s.builder.AddFunction(spv::OpLoad, TypeU32Vector(s, 4), result, pointer,
+	                      spv::MemoryAccessAlignedMask, 16u);
+	return result;
+}
+
 uint32_t Triangle(EmitterState& s, uint32_t block, uint32_t kind, uint32_t bary,
                   Vec3 origin, Vec3 direction) {
 	const auto f = TypeF32(s), u = TypeU32(s), b = TypeBool(s);
 	const auto cmp = [&](spv::Op code, uint32_t x, uint32_t y) { return Binary(s, code, b, x, y); };
 	const auto is_kind = [&](uint32_t n) { return cmp(spv::OpIEqual, kind, ConstantU32(s, n)); };
-	const std::array vertices {
-		EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, kind, ConstantU32(s, 2)),
-		Select(s, u, is_kind(0), ConstantU32(s, 1),
-		       Select(s, u, is_kind(3), ConstantU32(s, 4), ConstantU32(s, 3))),
-		Select(s, u, is_kind(2), ConstantU32(s, 4),
-		       Select(s, u, is_kind(3), ConstantU32(s, 0), ConstantU32(s, 2))) };
-	std::array<Vec3, 3> positions;
-	for (uint32_t i = 0; i < 3; ++i) {
-		const auto first = Binary(s, spv::OpIMul, u, vertices[i], ConstantU32(s, 3));
-		for (uint32_t axis = 0; axis < 3; ++axis)
-			positions[i][axis] = Unary(s, spv::OpBitcast, f,
-			    BvhNodeWord(s, block, Binary(s, spv::OpIAdd, u, first, ConstantU32(s, axis))));
+	std::array<uint32_t, 16> raw {};
+	for (uint32_t q = 0; q < 4; ++q) {
+		const auto vec = BvhNodeQuad(s, block, q);
+		for (uint32_t lane = 0; lane < 4; ++lane) {
+			raw[q * 4 + lane] = Extract(s, u, vec, lane);
+		}
 	}
-	const auto flag = BvhNodeWord(s, block, ConstantU32(s, 15));
+	std::array<Vec3, 5> verts {};
+	for (uint32_t v = 0; v < 5; ++v) {
+		for (uint32_t axis = 0; axis < 3; ++axis) {
+			verts[v][axis] = Unary(s, spv::OpBitcast, f, raw[v * 3 + axis]);
+		}
+	}
+	const auto k0 = is_kind(0);
+	const auto k1 = is_kind(1);
+	const auto k2 = is_kind(2);
+	const auto k3 = is_kind(3);
+	std::array<Vec3, 3> positions {};
+	for (uint32_t axis = 0; axis < 3; ++axis) {
+		positions[0][axis] = Select(s, f, k0, verts[0][axis],
+		                            Select(s, f, k1, verts[1][axis], verts[2][axis]));
+		positions[1][axis] = Select(s, f, k0, verts[1][axis],
+		                            Select(s, f, k3, verts[4][axis], verts[3][axis]));
+		positions[2][axis] = Select(s, f, k2, verts[4][axis],
+		                            Select(s, f, k3, verts[0][axis], verts[2][axis]));
+	}
+	const auto flag = raw[15];
 	const auto remap = Binary(s, spv::OpShiftRightLogical, u, flag,
 	    Binary(s, spv::OpIMul, u, kind, ConstantU32(s, 8)));
 	return EmitBvhTriangle(s, positions, origin, direction, remap,
@@ -149,28 +188,46 @@ namespace {
 using NodeBounds = std::array<std::array<uint32_t, 6>, 4>;
 
 NodeBounds ReadNodeBounds(EmitterState& s, uint32_t first, uint32_t second, uint32_t half) {
-	const auto f = TypeF32(s);
+	const auto f = TypeF32(s), u = TypeU32(s);
 	const auto half_label = s.builder.AllocateId(), full_label = s.builder.AllocateId();
 	const auto merge = s.builder.AllocateId();
 	s.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
 	s.builder.AddFunction(spv::OpBranchConditional, half, half_label, full_label);
 	EmitLabel(s, half_label);
 	NodeBounds packed, full, result;
+	std::array<uint32_t, 12> half_words {};
+	for (uint32_t q = 0; q < 3; ++q) {
+		const auto vec = BvhNodeQuad(s, first, 1u + q);
+		for (uint32_t lane = 0; lane < 4; ++lane) {
+			half_words[q * 4 + lane] = Extract(s, u, vec, lane);
+		}
+	}
 	for (uint32_t child = 0; child < packed.size(); ++child) {
 		for (uint32_t pair = 0; pair < 3; ++pair) {
-			const auto word = BvhNodeWord(s, first, ConstantU32(s, 4 + child * 3 + pair));
-			const auto unpacked = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(s, word);
+			const auto unpacked = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(
+			    s, half_words[child * 3 + pair]);
 			packed[child][pair * 2] = Extract(s, f, unpacked, 0);
 			packed[child][pair * 2 + 1] = Extract(s, f, unpacked, 1);
 		}
 	}
 	s.builder.AddFunction(spv::OpBranch, merge);
 	EmitLabel(s, full_label);
+	std::array<uint32_t, 24> full_words {};
+	for (uint32_t q = 0; q < 3; ++q) {
+		const auto vec = BvhNodeQuad(s, first, 1u + q);
+		for (uint32_t lane = 0; lane < 4; ++lane) {
+			full_words[q * 4 + lane] = Extract(s, u, vec, lane);
+		}
+	}
+	for (uint32_t q = 0; q < 3; ++q) {
+		const auto vec = BvhNodeQuad(s, second, q);
+		for (uint32_t lane = 0; lane < 4; ++lane) {
+			full_words[12 + q * 4 + lane] = Extract(s, u, vec, lane);
+		}
+	}
 	for (uint32_t child = 0; child < full.size(); ++child) {
 		for (uint32_t component = 0; component < full[child].size(); ++component) {
-			const auto word = 4 + child * 6 + component;
-			full[child][component] = Unary(s, spv::OpBitcast, f,
-			    BvhNodeWord(s, word < 16 ? first : second, ConstantU32(s, word % 16)));
+			full[child][component] = Unary(s, spv::OpBitcast, f, full_words[child * 6 + component]);
 		}
 	}
 	s.builder.AddFunction(spv::OpBranch, merge);
@@ -194,6 +251,7 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 	Vec3 forward;
 	for (uint32_t axis = 0; axis < 3; ++axis)
 		forward[axis] = Binary(s, spv::OpFOrdGreaterThanEqual, b, inverse[axis], zero);
+	const auto child_ids = BvhNodeQuad(s, first, 0u);
 	const auto boxes = ReadNodeBounds(s, first, second, half);
 	for (uint32_t child = 0; child < boxes.size(); ++child) {
 		const auto& box = boxes[child];
@@ -228,7 +286,7 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 		    Select(s, f, Binary(s, spv::OpFOrdGreaterThan, b, entry, zero), entry, zero),
 		    ConstantF32(s, 0x7f800000)));
 		indices[child] =
-		    Select(s, u, hit, BvhNodeWord(s, first, ConstantU32(s, child)), ConstantU32(s, ~0u));
+		    Select(s, u, hit, Extract(s, u, child_ids, child), ConstantU32(s, ~0u));
 	}
 	constexpr std::array<std::pair<uint32_t, uint32_t>, 5> network {{{0,1}, {2,3}, {0,2}, {1,3}, {1,2}}};
 	for (size_t step = 0; step < network.size(); ++step) {
@@ -346,7 +404,7 @@ uint32_t DefineBvhFunction(EmitterState& s, bool boxes) {
 		const auto result = EmitValueOrDefaultIfCondition(s, valid, vec4, invalid, [&] {
 			const auto first = GetBdaPointer(s, address, 64);
 			return EmitValueOrDefaultIfCondition(s, Binary(s, spv::OpINotEqual, b, first, ConstantU64(s, 0)), vec4,
-			                                     invalid, [&] { return Triangle(s, BvhNode(s, first), kind, bary, origin, direction); });
+			                                     invalid, [&] { return Triangle(s, BvhNodeQuads(s, first), kind, bary, origin, direction); });
 		});
 		s.builder.AddFunction(spv::OpReturnValue, result);
 		s.builder.AddFunction(spv::OpFunctionEnd);
@@ -362,7 +420,7 @@ uint32_t DefineBvhFunction(EmitterState& s, bool boxes) {
 		    Binary(s, spv::OpLogicalOr, b, Unary(s, spv::OpLogicalNot, b, full),
 		           Binary(s, spv::OpINotEqual, b, second, ConstantU64(s, 0))));
 		return EmitValueOrDefaultIfCondition(s, present, vec4, invalid, [&] {
-			const auto block = BvhNode(s, first);
+			const auto block = BvhNodeQuads(s, first);
 			const auto tri_label = s.builder.AllocateId(), box_label = s.builder.AllocateId();
 			const auto merge = s.builder.AllocateId();
 			s.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
@@ -373,7 +431,7 @@ uint32_t DefineBvhFunction(EmitterState& s, bool boxes) {
 			s.builder.AddFunction(spv::OpBranch, merge);
 			EmitLabel(s, box_label);
 			const auto box_value =
-			    Boxes(s, block, BvhNode(s, second), half, grow, sort, extent, origin, inverse);
+			    Boxes(s, block, BvhNodeQuads(s, second), half, grow, sort, extent, origin, inverse);
 			const auto box_exit = s.current_label;
 			s.builder.AddFunction(spv::OpBranch, merge);
 			EmitLabel(s, merge);

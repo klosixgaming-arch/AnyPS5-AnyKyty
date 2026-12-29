@@ -41,6 +41,7 @@ struct Profile {
 	bool subgroup_ballot = true;
 	bool subgroup_shuffle = true;
 	bool subgroup_quad = true;
+	bool subgroup_vote = true;
 	uint32_t subgroup_stages = ~0u;
 	bool shader_resource_min_lod = true;
 	bool mesh_lds_padding = false;

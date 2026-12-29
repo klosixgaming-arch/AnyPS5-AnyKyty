@@ -147,6 +147,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .subgroup_ballot     = bool(operations & vk::SubgroupFeatureFlagBits::eBallot),
 	        .subgroup_shuffle    = bool(operations & vk::SubgroupFeatureFlagBits::eShuffle),
 	        .subgroup_quad       = bool(operations & vk::SubgroupFeatureFlagBits::eQuad),
+	        .subgroup_vote       = bool(operations & vk::SubgroupFeatureFlagBits::eVote),
 	        .subgroup_stages     = SubgroupStages(graphics.subgroup_supported_stages),
 	        .shader_resource_min_lod = graphics.shader_resource_min_lod_enabled,
 	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr,

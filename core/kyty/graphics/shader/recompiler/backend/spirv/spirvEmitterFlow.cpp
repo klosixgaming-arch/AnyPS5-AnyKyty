@@ -1046,7 +1046,17 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 		predicate = Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr,
 		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
 	}
-	auto&      state  = ctx.state;
+	auto&      state     = ctx.state;
+	const auto stage_bit = 1u << static_cast<uint32_t>(state.program.stage);
+	if (state.profile.subgroup_vote && (state.profile.subgroup_stages & stage_bit) != 0) {
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformVote);
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
+		                          TypeBool(state), result, ConstantU32(state, spv::ScopeSubgroup),
+		                          predicate);
+		return result;
+	}
 	const auto u32    = TypeU32(state);
 	const auto ballot = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4), ballot,
