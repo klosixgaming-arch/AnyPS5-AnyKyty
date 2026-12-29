@@ -154,6 +154,8 @@ static bool AttachmentKeepsShaderRead(vk::ImageLayout layout, vk::AccessFlags2 a
 	       (layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal ||
 	        layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal) &&
 	       (access & attachment) == attachment && (destination_access & attachment) == attachment &&
+	       static_cast<bool>(access & vk::AccessFlagBits2::eShaderRead) &&
+	       !(destination_access & vk::AccessFlagBits2::eShaderRead) &&
 	       (access ^ destination_access) == vk::AccessFlagBits2::eShaderRead;
 }
 
@@ -492,20 +494,41 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	return barriers;
 }
 
+namespace {
+
+[[nodiscard]] vk::PipelineStageFlags2 AccessStages(vk::AccessFlags2 access) noexcept {
+	constexpr auto transfer =
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+	constexpr auto color =
+	    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+	constexpr auto depth = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+	                       vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	if (access) {
+		if (!(access & ~color)) {
+			return vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+		}
+		if (!(access & ~depth)) {
+			return vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+			       vk::PipelineStageFlagBits2::eLateFragmentTests;
+		}
+	}
+	vk::PipelineStageFlags2 stages {};
+	if (static_cast<bool>(access & transfer)) {
+		stages |= vk::PipelineStageFlagBits2::eTransfer;
+	}
+	if (!access || static_cast<bool>(access & ~vk::AccessFlags2 {transfer})) {
+		stages |=
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+	}
+	return stages;
+}
+
+}
+
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                     std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer,
                     bool from_color_clear) {
-	const auto transfer_access =
-	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
-	vk::PipelineStageFlags2 destination_stage {};
-	if (static_cast<bool>(destination_access & transfer_access)) {
-		destination_stage |= vk::PipelineStageFlagBits2::eTransfer;
-	}
-	if (!destination_access ||
-	    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
-		destination_stage |=
-		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
-	}
+	const auto destination_stage = AccessStages(destination_access);
 	vk::ImageMemoryBarrier2 single {};
 	bool                    emitted = false;
 	Barriers                barriers;

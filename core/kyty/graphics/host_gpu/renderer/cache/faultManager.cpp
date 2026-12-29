@@ -129,8 +129,10 @@ bool FaultManager::ProcessHackMarks() {
 	constexpr auto offset = BufferCache::HACK_MARKS_OFFSET;
 	constexpr auto size   = BufferCache::HACK_MARKS_SIZE;
 
+	constexpr auto shader_stages =
+	    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
 	std::array<vk::BufferMemoryBarrier2, 2> barriers {};
-	barriers[0].srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barriers[0].srcStageMask  = shader_stages;
 	barriers[0].srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
 	barriers[0].dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
 	barriers[0].dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
@@ -152,7 +154,7 @@ bool FaultManager::ProcessHackMarks() {
 	command.pipelineBarrier2(dependency);
 	command.fillBuffer(m_fault_buffer.Handle(), offset, size, 0);
 	barriers[0].srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-	barriers[0].dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barriers[0].dstStageMask  = shader_stages;
 	barriers[0].dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
 	barriers[1]               = barriers[0];
 	barriers[1].dstStageMask  = vk::PipelineStageFlagBits2::eHost;
@@ -226,8 +228,10 @@ bool FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&
 
 	const bool page_writes = bitmap_offset == BufferCache::WRITE_BITMAP_OFFSET;
 	const auto bitmap_size = page_writes ? BufferCache::CACHING_NUMPAGES / 8 : BufferCache::MIRROR_BITMAP_SIZE;
+	constexpr auto shader_stages =
+	    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
 	vk::BufferMemoryBarrier2 pre_barrier {};
-	pre_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	pre_barrier.srcStageMask  = shader_stages;
 	pre_barrier.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
 	pre_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 	pre_barrier.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
@@ -237,7 +241,7 @@ bool FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&
 	auto post_barrier          = pre_barrier;
 	post_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 	post_barrier.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
-	post_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	post_barrier.dstStageMask  = shader_stages;
 	post_barrier.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
 
 	const vk::DescriptorBufferInfo infos[] {

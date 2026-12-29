@@ -663,12 +663,17 @@ void RayTracing::InvalidateContext(const CommandRecorder& command, uint32_t cont
 	if (!m_enabled || !m_slots_initialized.load(std::memory_order_acquire) || context >= MaxContexts || m_context_table == nullptr) {
 		return;
 	}
-	MemoryBarrier(command, vk::PipelineStageFlagBits2::eAllCommands,
-	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-	              vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+	constexpr auto context_stages = vk::PipelineStageFlagBits2::eAllGraphics |
+	                                  vk::PipelineStageFlagBits2::eComputeShader |
+	                                  vk::PipelineStageFlagBits2::eTransfer;
+	constexpr auto context_access = vk::AccessFlagBits2::eShaderRead |
+	                                  vk::AccessFlagBits2::eShaderWrite |
+	                                  vk::AccessFlagBits2::eTransferWrite;
+	MemoryBarrier(command, context_stages, context_access, vk::PipelineStageFlagBits2::eTransfer,
+	              vk::AccessFlagBits2::eTransferWrite);
 	command.fillBuffer(m_context_table->Handle(), uint64_t {context} * ContextStride + ContextValidAt, sizeof(uint32_t), 0);
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
-	              vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+	              context_stages, context_access);
 }
 
 RayTracing::TlasSource RayTracing::ExtraTlasSource(const ShaderRecompiler::IR::RayQueryExtraSource& extra) noexcept {
@@ -2168,7 +2173,9 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	StampPhase(cmd, 0);
 	m_prepare_id++;
 
-	MemoryBarrier(cmd, vk::PipelineStageFlagBits2::eAllCommands,
+	MemoryBarrier(cmd,
+	              vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader |
+	                  vk::PipelineStageFlagBits2::eTransfer | AsBuildStage,
 	              vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
 	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
 	                  AsBuildStage,
@@ -2671,7 +2678,10 @@ void RayTracing::RecordHleTlas(const CommandRecorder& command, uint64_t input_va
 	if (!m_enabled || header_va == 0 || (count != 0 && input_va == 0) || !EnsureSlots()) {
 		return;
 	}
-	MemoryBarrier(command, vk::PipelineStageFlagBits2::eAllCommands,
+	constexpr auto rt_producer_stages =
+	    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader |
+	    vk::PipelineStageFlagBits2::eTransfer | AsBuildStage;
+	MemoryBarrier(command, rt_producer_stages,
 	              vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
 	              vk::PipelineStageFlagBits2::eComputeShader,
 	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
@@ -2694,7 +2704,7 @@ void RayTracing::RecordHleTlas(const CommandRecorder& command, uint64_t input_va
 	command.pushConstants(m_hle_tlas_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
 	command.dispatch(1, 1, 1);
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
-	              vk::PipelineStageFlagBits2::eAllCommands,
+	              rt_producer_stages,
 	              vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
 }
 
