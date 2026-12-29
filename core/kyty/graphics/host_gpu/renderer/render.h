@@ -1365,7 +1365,7 @@ private:
 	    uint64_t& image_set_epoch,
 	    const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch = nullptr);
 	void EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vector<BoundImageSpec>& images,
-	                                uint64_t& touched_tick);
+	                                uint64_t& touched_tick, vk::PipelineStageFlags2 stages);
 	[[nodiscard]] bool CaptureStageResources(const PreparedBindings& bindings,
 	                                         std::vector<BoundBufferSpec>& buffers_out,
 	                                         std::vector<BoundImageSpec>& images_out,

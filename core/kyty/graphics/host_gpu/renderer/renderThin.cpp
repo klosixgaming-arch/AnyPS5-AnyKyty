@@ -67,6 +67,7 @@ struct RenderExecutor::BoundImageSpec {
 	bool                    storage        = false;
 	bool                    has_color_meta = false;
 	bool                    is_depth       = false;
+	bool                    duplicate      = false;
 	uint32_t                overwrite_root = UINT32_MAX;
 	bool                    has_overwrite  = false;
 	ShaderRecompiler::IR::ProvenImageOverwrite overwrite {};
@@ -1038,7 +1039,8 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
                                         std::span<const vk::DescriptorBufferInfo> uniform_override,
                                         std::span<const ShaderRecompiler::IR::GpuFlatLoad> gpu_flat_loads) {
 	(void)cs_regs;
-	EmitBoundImagesAndBarriers(buffer, bound.images, bound.touched_tick);
+	EmitBoundImagesAndBarriers(buffer, bound.images, bound.touched_tick,
+	                           vk::PipelineStageFlagBits2::eComputeShader);
 	buffer.EndRendering();
 	m_context.GetOcclusionQueries().WriteForReaders();
 
@@ -1703,7 +1705,7 @@ bool RenderExecutor::ValidateBoundStageResources(
 }
 
 void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vector<BoundImageSpec>& images,
-                                                uint64_t& touched_tick) {
+                                                uint64_t& touched_tick, vk::PipelineStageFlags2 stages) {
 	auto&           texture_cache = m_context.GetTextureCache();
 	const auto      tick          = texture_cache.m_gc_tick;
 	const bool      touch         = touched_tick != tick;
@@ -1722,17 +1724,8 @@ void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vect
 		if (!img.image_id) {
 			continue;
 		}
-		bool seen = false;
-		for (size_t j = 0; j < i; ++j) {
-			if (images[j].image_id == img.image_id && images[j].range == img.range) {
-				seen = true;
-				break;
-			}
-		}
 		auto* image = texture_cache.m_slot_images.try_get(img.image_id);
-		if (!seen) {
-			constexpr auto stages = vk::PipelineStageFlagBits2::eAllGraphics |
-			                        vk::PipelineStageFlagBits2::eComputeShader;
+		if (!img.duplicate) {
 			const auto access = img.storage
 			                        ? (vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite)
 			                        : vk::AccessFlagBits2::eShaderRead;
@@ -1953,6 +1946,11 @@ bool RenderExecutor::CaptureStageResources(const PreparedBindings& bindings, std
 					}
 				}
 			}
+			const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer,
+			                                   view.layer_count};
+			const bool duplicate = std::ranges::any_of(images_out, [&](const BoundImageSpec& prev) {
+				return prev.image_id == binding.image_id && prev.range == range;
+			});
 			images_out.push_back({.image_id        = binding.image_id,
 			                      .image_serial    = image->serial,
 			                      .image_version   = texture_cache.ImageVersion(binding.image_id),
@@ -1960,11 +1958,11 @@ bool RenderExecutor::CaptureStageResources(const PreparedBindings& bindings, std
 			                      .data_size       = desc.info.data.size,
 			                      .image_view      = binding.image_view,
 			                      .expected_layout = expected_layout,
-			                      .range           = {view.base_level, view.level_count, view.base_layer,
-			                                          view.layer_count},
+			                      .range           = range,
 			                      .storage         = storage,
 			                      .has_color_meta  = color_meta,
 			                      .is_depth        = is_depth,
+			                      .duplicate       = duplicate,
 			                      .overwrite_root  = overwrite_root,
 			                      .has_overwrite   = has_overwrite,
 			                      .overwrite       = overwrite,
@@ -2432,7 +2430,8 @@ void RenderExecutor::CommitThinDraw(
 		                  std::span {bound.target_layouts.data(), bound.target_count},
 		                  std::span {bound.target_access.data(), bound.target_count});
 	}
-	EmitBoundImagesAndBarriers(buffer, bound.images, bound.touched_tick);
+	EmitBoundImagesAndBarriers(buffer, bound.images, bound.touched_tick,
+	                           vk::PipelineStageFlagBits2::eAllGraphics);
 	if (bound.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, bound.layout);
 	}

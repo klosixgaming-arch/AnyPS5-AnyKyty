@@ -361,6 +361,7 @@ private:
 		uint64_t                count   = 0;
 		uint32_t                arms    = 0;
 		uint32_t                written = 0;
+		bool                    active  = false;
 		uint32_t                filled  = 0;
 		uint32_t                checked = 0;
 		uint32_t                overflow_epoch = 0;
@@ -628,6 +629,8 @@ private:
 	RenderContext&                                                      m_context;
 	std::mutex                                                          m_mutex;
 	std::vector<std::unique_ptr<Memory>>                                m_memories;
+	std::unordered_map<uint64_t, Memory*>                               m_memory_by_base;
+	Memory*                                                             m_last_memory = nullptr;
 	std::unordered_map<ShapeKey, std::unique_ptr<Shape>, ShapeKeyHash> m_shapes;
 	std::vector<Shape*>                                                 m_shape_ids;
 	std::unordered_map<uint32_t, std::unique_ptr<Shape>>               m_list_shapes;

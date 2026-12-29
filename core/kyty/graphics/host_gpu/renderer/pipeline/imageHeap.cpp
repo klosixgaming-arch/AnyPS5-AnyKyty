@@ -504,6 +504,7 @@ void ImageHeap::BeginDraw() {
 	m_draw_stamp_valid = false;
 	if (!m_repends.empty()) FlushRepends();
 	m_have_fallback = false;
+	for (auto* view: m_active) view->active = false;
 	m_active.clear();
 	for (auto* list: m_active_lists) {
 		list->stream_slices.clear();
@@ -529,41 +530,50 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	if (mirror == nullptr || !mirror->InOneWindow(request.base, request.size)) {
 		return Declined(Decline::Window, request.base, request.size);
 	}
-	auto memory = std::ranges::find_if(
-	    m_memories, [&](const auto& candidate) { return candidate->base == request.base; });
-	if (memory != m_memories.end() && (*memory)->size != size && (*memory)->draw == m_draw) {
-		return Declined(Decline::Resized, request.base, size, (*memory)->size);
+	Memory* mem = nullptr;
+	if (m_last_memory != nullptr && m_last_memory->base == request.base) {
+		mem = m_last_memory;
+	} else if (const auto found = m_memory_by_base.find(request.base); found != m_memory_by_base.end()) {
+		mem           = found->second;
+		m_last_memory = mem;
 	}
-	if (memory == m_memories.end() || (*memory)->size != size) {
+	if (mem != nullptr && mem->size != size && mem->draw == m_draw) {
+		return Declined(Decline::Resized, request.base, size, mem->size);
+	}
+	if (mem == nullptr || mem->size != size) {
 		if (!m_context.IsMapped(request.base, size)) return Declined(Decline::Unmapped, request.base, size);
-		if (memory == m_memories.end()) {
-			memory = std::ranges::find_if(m_memories, [&](const auto& candidate) {
+		if (mem == nullptr) {
+			const auto idle_it = std::ranges::find_if(m_memories, [&](const auto& candidate) {
 				return candidate->size == size && candidate->idle != 0u &&
 				       candidate->draw <= m_suspend_draw;
 			});
+			if (idle_it != m_memories.end()) {
+				mem = idle_it->get();
+			}
 		}
-		if (memory == m_memories.end()) {
+		if (mem == nullptr) {
 			std::scoped_lock lock {m_mutex};
-			memory = m_memories.insert(m_memories.end(), std::make_unique<Memory>());
+			m_memories.push_back(std::make_unique<Memory>());
+			mem = m_memories.back().get();
 		}
-		Resize(**memory, request.base, size);
+		Resize(*mem, request.base, size);
 		WatchTables();
 	}
-	(*memory)->draw    = m_draw;
+	mem->draw          = m_draw;
 	const auto profile = request.table
 	                         ? Profile(TableProfile(*request.root), true, request.bounded, false)
 	                         : HeapProfile(*request.root, request.bounded, !request.fixed_kinds.empty());
-	const auto bytes   = (*memory)->size;
+	const auto bytes   = mem->size;
 	const auto probes  = Probes(size, request.first, request.step);
 	const auto limit   = request.count < probes ? request.count : UINT64_MAX;
 	const auto first   = limit == UINT64_MAX ? request.first % request.step : request.first;
 	auto&      shape   = FindShape(request.step, first, profile, request.fixed_kinds);
-	auto&      views   = (*memory)->views;
+	auto&      views   = mem->views;
 	auto       view    = std::ranges::find_if(views, [&](const auto& candidate) {
 		return &candidate->shape == &shape && candidate->limit == limit;
 	});
 	if (view == views.end()) {
-		auto created = std::make_unique<View>(View {.memory = **memory,
+		auto created = std::make_unique<View>(View {.memory = *mem,
 		                                            .shape  = shape,
 		                                            .limit  = limit,
 		                                            .count  = std::min(limit, Probes(bytes, first, request.step))});
@@ -641,7 +651,10 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		UseFallback(selected.memory);
 	}
 	selected.arms = static_cast<uint32_t>(shape.kind_keys.size());
-	if (std::ranges::find(m_active, &selected) == m_active.end()) m_active.push_back(&selected);
+	if (!selected.active) {
+		selected.active = true;
+		m_active.push_back(&selected);
+	}
 	result = {.slots      = selected.buffer->BufferDeviceAddress(),
 	          .slot_count = static_cast<uint32_t>(bytes / 4u),
 	          .kinds      = shape.kinds};
@@ -1927,10 +1940,20 @@ uint32_t ImageHeap::Allocate(uint32_t reserve) {
 
 void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	const bool shrinks = size < memory.size || base != memory.base;
+	if (memory.base != 0u && memory.base != base) {
+		m_memory_by_base.erase(memory.base);
+		if (m_last_memory == &memory) {
+			m_last_memory = nullptr;
+		}
+	}
 	{
 		std::scoped_lock lock {m_mutex};
 		memory.base = base;
 		memory.size = size;
+	}
+	if (base != 0u) {
+		m_memory_by_base[base] = &memory;
+		m_last_memory          = &memory;
 	}
 	memory.fresh   = true;
 	memory.cpu_all = false;
@@ -4969,7 +4992,10 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		m_active_lists.clear();
 	}
 	m_list_stream_has_active = false;
-	if (!m_active.empty()) m_active.clear();
+	if (!m_active.empty()) {
+		for (auto* view: m_active) view->active = false;
+		m_active.clear();
+	}
 	Retire();
 	auto& textures = m_context.GetTextureCache();
 	TakeChanges();
@@ -5521,11 +5547,18 @@ void ImageHeap::TakeGpuWrites() {
 }
 
 void ImageHeap::Drop(Memory& memory) {
+	if (memory.base != 0u) {
+		m_memory_by_base.erase(memory.base);
+	}
+	if (m_last_memory == &memory) {
+		m_last_memory = nullptr;
+	}
 	memory.owned_cached    = false;
 	memory.owned_reg_epoch = 0;
 	memory.owned_frame     = 0;
 	auto& scheduler = m_context.GetCommandScheduler();
 	for (auto& view: memory.views) {
+		view->active = false;
 		std::erase(m_active, view.get());
 		if (scheduler.Active()) {
 			scheduler.DeferOperation([buffer = std::move(view->buffer)] {});
