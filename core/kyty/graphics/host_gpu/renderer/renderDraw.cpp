@@ -2952,11 +2952,27 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 }
 
-static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        ucfg,
-                                                   const ShaderVertexInputInfo& vs,
-                                                   DrawOffsetSource             source,
-                                                   int32_t                      first_vertex,
-                                                   const DrawIndirectArgs&      indirect) {
+static bool LaterPatchStageReadsOffsets(const DrawRenderState& state, const DrawIndirectArgs& indirect) {
+	const auto reads = [](const ShaderVertexInputInfo& stage, const ShaderIndirectOffsets& offsets) {
+		const auto* module = stage.stage.module;
+		if (module == nullptr) return false;
+		const uint32_t base = module->info.user_data_base;
+		return std::ranges::any_of(module->info.info.user_data_registers, [&](uint32_t reg) {
+			return (offsets.vertex < HW::UserSgprInfo::SGPRS_MAX && reg == base + offsets.vertex) ||
+			       (offsets.instance < HW::UserSgprInfo::SGPRS_MAX && reg == base + offsets.instance);
+		});
+	};
+	return state.VertexStages().size() == 3 &&
+	       (reads(state.vertex_info[1], indirect.offsets) ||
+	        reads(state.vertex_info[2], indirect.evaluation_offsets));
+}
+
+static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&   ucfg,
+                                                   const DrawRenderState&  state,
+                                                   DrawOffsetSource        source,
+                                                   int32_t                 first_vertex,
+                                                   const DrawIndirectArgs& indirect) {
+	const auto& vs = state.vertex_info[0];
 	if ((indirect.address != 0 || source == DrawOffsetSource::IndirectArgs) &&
 	    ucfg.GetIndexOffset() != 0) {
 		static std::once_flag warning_once;
@@ -2969,7 +2985,9 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 	if (indirect.address != 0) {
 		if (!vs.indirect_draw ||
 		    ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy ||
-		    vs.indirect_offsets != indirect.offsets) {
+		    vs.indirect_offsets != indirect.offsets || LaterPatchStageReadsOffsets(state, indirect) ||
+		    (indirect.count_address != 0 && vs.stage.module != nullptr &&
+		     vs.stage.module->info.stage == ShaderType::Mesh)) {
 			return std::nullopt;
 		}
 		return DrawEmitInfo {.indirect = indirect};
@@ -3107,7 +3125,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	}
 
 	LogDrawStateIfNeeded(buffer, draw, state, *m_draw_targets, args.index_type_and_size, args.index_addr);
-	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
+	const auto emit = ResolveDrawEmit(ucfg, state, args.offset_source,
 	                                  args.base_vertex, args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
@@ -3219,7 +3237,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	}
 
 	LogDrawStateIfNeeded(buffer, draw, state, *m_draw_targets, 0, nullptr);
-	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
+	const auto emit = ResolveDrawEmit(ucfg, state, args.offset_source,
 	                                  static_cast<int32_t>(args.first_vertex), args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});

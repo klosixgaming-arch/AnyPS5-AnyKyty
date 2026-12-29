@@ -1113,7 +1113,7 @@ void NormalizeModuleFields(ShaderType stage, uint32_t& push_data_cursor,
 			vertex->mesh.host_subgroup_size = 0;
 		}
 		std::ranges::fill(vertex->clip_space.half_extent, 0.0f);
-		if (stage == ShaderType::Vertex) vertex->indirect_draw = false;
+		if (stage == ShaderType::Vertex || stage == ShaderType::Local) vertex->indirect_draw = false;
 		vertex->stage = {};
 	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&input)) {
 		pixel->parameter_mode = ShaderPixelParameterKeyMode(*pixel);

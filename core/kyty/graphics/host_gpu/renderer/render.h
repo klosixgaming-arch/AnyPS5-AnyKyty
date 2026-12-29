@@ -105,6 +105,7 @@ struct DrawIndirectArgs {
 	uint32_t              count   = 0;
 	uint32_t              stride  = 0;
 	ShaderIndirectOffsets offsets;
+	ShaderIndirectOffsets evaluation_offsets;
 	uint64_t              count_address = 0;
 };
 

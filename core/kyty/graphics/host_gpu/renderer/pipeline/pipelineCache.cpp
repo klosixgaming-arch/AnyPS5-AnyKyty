@@ -3747,7 +3747,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		return false;
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
-	if (!tess_active && !mesh_active) {
+	if (!mesh_active) {
 		vertex_info[0].indirect_offsets = state.indirect_offsets;
 		vertex_info[0].indirect_draw    = state.indirect_draw;
 	}

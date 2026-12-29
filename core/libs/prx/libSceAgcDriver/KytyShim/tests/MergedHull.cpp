@@ -476,7 +476,7 @@ void RequireMergedForm() {
 	const auto vertex = Parse(local.spirv);
 	Require(vertex.execution_model == spv::ExecutionModelVertex &&
 	            Find(vertex, spv::StorageClassOutput, 0u, false).Is(0u, 2u) &&
-	            vertex.variables.size() == 3u,
+	            vertex.variables.size() == 5u,
 	        "the local stage of a merged hull program is not an empty program that passes the "
 	        "vertex and instance index" + vertex.Describe());
 
@@ -1178,7 +1178,9 @@ int DrawMergedHull() {
 		if (!filter.empty() && Common::ToLower(properties.deviceName.data()).find(filter) == std::string::npos)
 			continue;
 		matched = true;
+		vk::PhysicalDeviceVulkan11Features vulkan11;
 		vk::PhysicalDeviceVulkan13Features modern;
+		modern.pNext = &vulkan11;
 		vk::PhysicalDeviceFeatures2        features;
 		features.pNext = &modern;
 		candidate.getFeatures2(&features);
@@ -1187,7 +1189,7 @@ int DrawMergedHull() {
 			return static_cast<bool>(queue.queueFlags & vk::QueueFlagBits::eGraphics);
 		});
 		if (!features.features.tessellationShader || !modern.dynamicRendering ||
-		    graphics == families.end())
+		    !vulkan11.shaderDrawParameters || graphics == families.end())
 			continue;
 		const bool software = properties.deviceType == vk::PhysicalDeviceType::eCpu;
 		if (physical && !software) continue;
@@ -1207,8 +1209,11 @@ int DrawMergedHull() {
 	queue_info.queueFamilyIndex = family;
 	queue_info.queueCount       = 1;
 	queue_info.pQueuePriorities = &priority;
+	vk::PhysicalDeviceVulkan11Features vulkan11;
+	vulkan11.shaderDrawParameters = VK_TRUE;
 	vk::PhysicalDeviceVulkan13Features modern;
 	modern.dynamicRendering = VK_TRUE;
+	modern.pNext            = &vulkan11;
 	vk::PhysicalDeviceFeatures2 features;
 	features.features.tessellationShader = VK_TRUE;
 	features.pNext                       = &modern;

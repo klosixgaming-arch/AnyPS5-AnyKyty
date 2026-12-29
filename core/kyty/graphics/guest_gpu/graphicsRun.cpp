@@ -944,7 +944,9 @@ void GuestGpu::ExecutionThread() {
 	g_gpu_thread = false;
 }
 
-static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets);
+static bool IndirectDrawOffsets(IndirectDrawRegisters registers, bool patch,
+                                ShaderIndirectOffsets& offsets,
+                                ShaderIndirectOffsets* evaluation_offsets = nullptr);
 
 void GuestGpu::ResolveThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuResolve");
@@ -989,8 +991,10 @@ void GuestGpu::ResolveThread() {
 				const auto& ps      = shaders.GetPs();
 				int32_t     start   = -1;
 				if (operation->kind == GpuOperationKind::DrawIndirect) {
+					const bool patch =
+					    operation->state.user_config->GetPrimType() == Prospero::PrimitiveType::kPatch;
 					ShaderIndirectOffsets offsets;
-					if (IndirectDrawOffsets(operation->draw_indirect.registers, offsets) &&
+					if (IndirectDrawOffsets(operation->draw_indirect.registers, patch, offsets) &&
 					    (offsets.vertex != ShaderIndirectOffsets::None || offsets.instance != ShaderIndirectOffsets::None))
 						start = static_cast<int32_t>(uint32_t {offsets.instance} << 8u | offsets.vertex);
 				}
@@ -1022,8 +1026,10 @@ void GuestGpu::ResolveThread() {
 			                              *operation->state.shaders, {}, false, operation->state.context_id,
 			                              operation->state.user_config_id);
 		} else if (operation->kind == GpuOperationKind::DrawIndirect) {
+			const bool patch =
+			    operation->state.user_config->GetPrimType() == Prospero::PrimitiveType::kPatch;
 			ShaderIndirectOffsets offsets;
-			if (IndirectDrawOffsets(operation->draw_indirect.registers, offsets)) {
+			if (IndirectDrawOffsets(operation->draw_indirect.registers, patch, offsets)) {
 				operation->ahead_note = RenderExecutor::AheadNote::NotPrepared;
 				operation->resolved = executor.ResolveDrawAhead(
 				    *operation->state.context, *operation->state.user_config,
@@ -1161,8 +1167,10 @@ void GuestGpu::ScanAhead(uint32_t queue_id, std::span<const uint32_t> commands) 
 		}
 
 		void Draw(CommandProcessor& shadow, const IndirectDrawRegisters* indirect) override {
+			const bool patch =
+			    shadow.GetUcfg().GetPrimType() == Prospero::PrimitiveType::kPatch;
 			ShaderIndirectOffsets offsets;
-			if (indirect != nullptr && !IndirectDrawOffsets(*indirect, offsets)) {
+			if (indirect != nullptr && !IndirectDrawOffsets(*indirect, patch, offsets)) {
 				ahead.unindexed.fetch_add(1, std::memory_order_relaxed);
 				return;
 			}
@@ -4336,20 +4344,40 @@ void CommandProcessor::DrawIndexOffset(uint32_t index_offset, uint32_t index_cou
 	DrawIndex({.index_count = index_count, .index_addr = IndexAddress(index_offset)});
 }
 
-static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets) {
+static bool IndirectDrawOffsets(IndirectDrawRegisters registers, bool patch,
+                                ShaderIndirectOffsets& offsets,
+                                ShaderIndirectOffsets* evaluation_offsets) {
 	if (registers.index_offset != Pm4::SH_NOP || registers.draw_index != Pm4::SH_NOP) {
 		return false;
 	}
-	for (const auto [location, slot]: {std::pair {registers.vertex_offset, &offsets.vertex},
-	                                   std::pair {registers.instance_offset, &offsets.instance}}) {
-		if (location == Pm4::SH_NOP) {
-			continue;
-		}
-		const uint32_t index = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
+	const auto assign = [](uint32_t location, uint32_t base, uint8_t& slot) {
+		const uint32_t index = location - base;
 		if (index >= HW::UserSgprInfo::SGPRS_MAX) {
 			return false;
 		}
-		*slot = static_cast<uint8_t>(index);
+		slot = static_cast<uint8_t>(index);
+		return true;
+	};
+	ShaderIndirectOffsets unused_eval {};
+	auto&                 eval = evaluation_offsets != nullptr ? *evaluation_offsets : unused_eval;
+	for (const auto [location, slot, eval_slot]: {
+	         std::tuple {registers.vertex_offset, &offsets.vertex, &eval.vertex},
+	         std::tuple {registers.instance_offset, &offsets.instance, &eval.instance}}) {
+		if (location == Pm4::SH_NOP) {
+			continue;
+		}
+		if (patch) {
+			if (assign(location, Pm4::SPI_SHADER_USER_DATA_HS_0, *slot)) {
+				continue;
+			}
+			if (assign(location, Pm4::SPI_SHADER_USER_DATA_GS_0, *eval_slot)) {
+				continue;
+			}
+			return false;
+		}
+		if (!assign(location, Pm4::SPI_SHADER_USER_DATA_GS_0, *slot)) {
+			return false;
+		}
 	}
 	return true;
 }
@@ -4477,11 +4505,12 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
 	};
 	const auto count_address = reinterpret_cast<uint64_t>(indirect.count_addr);
 	uint32_t   first_cpu_draw = 0;
+	const bool patch = CurrentBuffer().GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch;
 	DrawIndirectArgs records {args_addr, indirect.max_count, indirect.stride};
 	records.count_address = count_address;
 	if ((count_address == 0 || (m_renderer.GetGraphics().indirect_draws_enabled &&
 	                            (count_address & 3u) == 0)) &&
-	    IndirectDrawOffsets(registers, records.offsets) &&
+	    IndirectDrawOffsets(registers, patch, records.offsets, &records.evaluation_offsets) &&
 	    (!indirect.indexed || indirect.index_buffer_size != 0)) {
 		m_gpu_indirect_instances = records;
 		if (indirect.run_offsets != nullptr) {
@@ -4492,7 +4521,7 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
 		m_has_indirect_instances      = true;
 
 		auto& executor = m_renderer.GetRenderExecutor();
-		if (indirect.indexed && count_address == 0 && indirect.max_count <= 64 &&
+		if (!patch && indirect.indexed && count_address == 0 && indirect.max_count <= 64 &&
 		    indirect.stride >= sizeof(vk::DrawIndexedIndirectCommand) && (indirect.stride & 3u) == 0 &&
 		    (indirect.index_type == 0 || indirect.index_type == 1) &&
 		    executor.TableXprTry(CurrentBuffer(), args_addr, indirect.max_count, indirect.stride,

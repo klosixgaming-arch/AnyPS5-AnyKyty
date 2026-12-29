@@ -147,7 +147,9 @@ std::array<uint32_t, ShaderDrawWords::Max> ShaderDrawWords::Of(const ShaderPixel
 			words[MappingWord(index)] |= uint32_t {mapping.packed} << MappingShift(index);
 		}
 	}
-	if (vertex != nullptr && vertex->logical_stage == ShaderType::Vertex && vertex->indirect_draw) {
+	if (vertex != nullptr &&
+	    (vertex->logical_stage == ShaderType::Vertex || vertex->logical_stage == ShaderType::Local) &&
+	    vertex->indirect_draw) {
 		words[Flags] |= Indirect;
 	}
 	return words;

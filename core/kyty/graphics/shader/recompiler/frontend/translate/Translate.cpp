@@ -1374,22 +1374,36 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                      instance_index(builtin(IR::StageInputKind::WorkgroupId, 1)));
 			}
 		} else if (options.stage == ShaderType::Local) {
+			const auto& offsets  = options.input_info.vertex->indirect_offsets;
+			const auto  flags    = IR::U32(entry_ir.Emit(IR::ValueOpcode::GetDrawWord,
+			                                             {IR::Value(ShaderDrawWords::Flags)}));
+			const auto  indirect = entry_ir.INotEqual(
+			    entry_ir.BitwiseAnd(flags, IR::U32(IR::Value(ShaderDrawWords::Indirect))), IR::U32(IR::Value(0u)));
+			const auto  draw_index = [&](uint8_t slot, IR::StageInputKind kind,
+			                             IR::StageInputKind base_kind) {
+				const auto base = builtin(base_kind);
+				if (slot < options.user_data_count) {
+					const auto reg = static_cast<IR::ScalarReg>(options.user_data_base + slot);
+					entry_ir.SetScalarReg(reg, entry_ir.Select(indirect, base, entry_ir.GetUserData(reg)));
+				}
+				return entry_ir.ISub(builtin(kind), entry_ir.Select(indirect, base, IR::U32(IR::Value(0u))));
+			};
+			const auto vertex_index =
+			    draw_index(offsets.vertex, IR::StageInputKind::VertexIndex, IR::StageInputKind::BaseVertex);
+			const auto instance_index =
+			    draw_index(offsets.instance, IR::StageInputKind::InstanceIndex, IR::StageInputKind::BaseInstance);
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3), active_lane_count());
-			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(2),
-			                      builtin(IR::StageInputKind::VertexIndex));
+			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(2), vertex_index);
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(3), IR::U32(IR::Value(0u)));
-			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
-			                      builtin(IR::StageInputKind::InstanceIndex));
+			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5), instance_index);
 #if defined(ANYPS5_KYTY)
 			if (options.input_info.vertex->tess.merged_hull == 1u) {
 				const auto kind =
 				    IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::LocalOutput));
 				entry_ir.Emit(IR::ValueOpcode::SetTessellationAttribute,
-				              {kind, IR::Value(0u), builtin(IR::StageInputKind::VertexIndex),
-				               IR::Value(true)});
+				              {kind, IR::Value(0u), vertex_index, IR::Value(true)});
 				entry_ir.Emit(IR::ValueOpcode::SetTessellationAttribute,
-				              {kind, IR::Value(4u), builtin(IR::StageInputKind::InstanceIndex),
-				               IR::Value(true)});
+				              {kind, IR::Value(4u), instance_index, IR::Value(true)});
 			}
 #endif
 		} else if (options.stage == ShaderType::TessellationControl) {
