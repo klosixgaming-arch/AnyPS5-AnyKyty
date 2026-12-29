@@ -757,6 +757,8 @@ private:
 	[[nodiscard]] bool    RetileStencilCopy(ImageId copy_id, ImageId association_id, ImageId depth_id,
 	                                        bool write_back);
 	[[nodiscard]] ImageId FindLiveStencilStorageCopy(ImageId association, const ImageDesc& desc);
+	[[nodiscard]] ImageId ReleaseStencil(ImageId association);
+	[[nodiscard]] ImageId ReleaseStencilLocked(ImageId association) KYTY_REQUIRES(m_lock);
 	void                  RefreshStencilCopy(ImageId copy_id) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] bool    WriteBackStencilCopy(ImageId copy_id);
 	void                  CopyColorToStencil(Image& color, Image& depth,

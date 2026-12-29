@@ -245,7 +245,7 @@ uint32_t MapExportComponents(EmitterState& state, uint32_t value, uint32_t vecto
 }
 
 uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint32_t attr,
-                            uint32_t chan, std::optional<uint32_t> half) {
+                            uint32_t chan, bool linear, std::optional<uint32_t> half) {
 	const auto select = [&](uint32_t value) {
 		if (!half) {
 			return value;
@@ -270,9 +270,8 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 	if (PixelParameterIsFlat(state, attr)) {
 		return select(LoadProvokingParameter(state, input, chan));
 	}
-	const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
-	                                  ? IR::StageInputKind::BaryCoordNoPerspective
-	                                  : IR::StageInputKind::BaryCoordSmooth;
+	const auto barycentric_kind = linear ? IR::StageInputKind::BaryCoordNoPerspective
+	                                     : IR::StageInputKind::BaryCoordSmooth;
 	const auto barycentric      = InputVariableForKind(state, barycentric_kind);
 	const auto base             = select(LoadVertexParameter(state, input, 0, chan));
 	auto       sum              = base;
@@ -290,7 +289,7 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 	return sum;
 }
 
-uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
+uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan, bool linear) {
 	const auto* input = InputBindingForParameter(state, attr);
 	if (input == nullptr || input->variable_id == 0) {
 		return ConstantU32(state, 0);
@@ -298,7 +297,7 @@ uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
 	if (state.program.stage == ShaderType::Vertex || state.program.stage == ShaderType::Local) {
 		return EmitVertexParameterComponentU32(state, *input, chan & 3u);
 	}
-	const auto value = EmitPixelAttribute(state, *input, attr, chan, std::nullopt);
+	const auto value = EmitPixelAttribute(state, *input, attr, chan, linear, std::nullopt);
 	const auto bits  = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
 	return bits;
@@ -312,7 +311,7 @@ uint32_t EmitInterpolationParameter(ValueEmitContext& ctx, uint32_t attr, uint32
 		return ConstantU32(state, 0);
 	}
 	if (!input->per_vertex) {
-		return EmitAttribute(ctx.state, attr, chan);
+		return EmitAttribute(ctx.state, attr, chan, input->no_perspective);
 	}
 	uint32_t value = mode == 2u && PixelParameterIsFlat(state, attr)
 	                     ? LoadProvokingParameter(state, *input, chan)
@@ -1191,7 +1190,8 @@ uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitGetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
-	return EmitAttribute(ctx.state, inst.Arg(0).U32(), inst.Arg(1).U32());
+	return EmitAttribute(ctx.state, inst.Arg(0).U32(), inst.Arg(1).U32(),
+	                     inst.Flags<IR::AttributeFlags>().linear);
 }
 
 uint32_t EmitGetAttributeF16(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -1201,7 +1201,8 @@ uint32_t EmitGetAttributeF16(ValueEmitContext& ctx, const IR::Inst& inst) {
 		return ConstantF32(ctx.state, 0);
 	}
 	return EmitPixelAttribute(ctx.state, *input, attr,
-	                          inst.Arg(1).U32(), inst.Arg(2).U32());
+	                          inst.Arg(1).U32(), inst.Flags<IR::AttributeFlags>().linear,
+	                          inst.Arg(2).U32());
 }
 
 uint32_t EmitGetInterpolationParameter(ValueEmitContext& ctx, const IR::Inst& inst) {

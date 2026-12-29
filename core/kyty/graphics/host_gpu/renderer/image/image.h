@@ -307,7 +307,9 @@ public:
 		return PreferredLayout(vk::ImageLayout::eTransferDstOptimal);
 	}
 	[[nodiscard]] vk::ImageLayout ReadLayout() const noexcept {
-		return info.IsDepth() ? PreferredLayout(vk::ImageLayout::eDepthStencilReadOnlyOptimal) : vk::ImageLayout::eGeneral;
+		return FullAspectMask(backing.format) == vk::ImageAspectFlagBits::eColor
+		           ? vk::ImageLayout::eGeneral
+		           : PreferredLayout(vk::ImageLayout::eDepthStencilReadOnlyOptimal);
 	}
 	static constexpr vk::AccessFlags2 ReaderAccess =
 	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eShaderRead |

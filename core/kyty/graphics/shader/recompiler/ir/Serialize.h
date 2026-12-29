@@ -200,7 +200,7 @@ void Io(Stream& io, Object& object) {
 	IoExtendedResources(io, runtime_descriptor, runtime_key);
 }
 KYTY_IO_FIELDS(SampledResourcePair, a, b, c)
-KYTY_IO_FIELDS(StageInput, a, b, c, d, e)
+KYTY_IO_FIELDS(StageInput, a, b, c, d, e, f)
 KYTY_IO_FIELDS(StageOutput, a, b, c, d)
 KYTY_IO_FIELDS(ShaderInfo::DmaWindow, a, b, c)
 KYTY_IO_FIELDS(ShaderInfo::DmaDescriptorTable, a, b, c)

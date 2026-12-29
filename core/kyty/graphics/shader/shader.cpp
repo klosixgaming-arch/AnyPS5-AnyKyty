@@ -675,6 +675,7 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 		EXIT("failed to prepare local shader program\n");
 	}
 #endif
+	input_info[0].pa_cl_vs_out_cntl   = 0;
 	input_info[0].logical_stage       = ShaderType::Local;
 	input_info[0].wave_size           = (stages & 0x00200000u) != 0 ? 32u : 64u;
 	input_info[1].logical_stage       = ShaderType::TessellationControl;
@@ -689,8 +690,8 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	    .input_control_points  = (sh.m_vgtLsHsConfig >> 8u) & 0x3fu,
 	    .output_control_points = (sh.m_vgtLsHsConfig >> 14u) & 0x3fu,
 	    .domain                = sh.m_vgtTfParam & 0x3u,
-	    .partitioning          = (sh.m_vgtTfParam >> 2u) & 0x3u,
-	    .output_topology       = (sh.m_vgtTfParam >> 5u) & 0x3u,
+	    .partitioning          = (sh.m_vgtTfParam >> 2u) & 0x7u,
+	    .output_topology       = (sh.m_vgtTfParam >> 5u) & 0x7u,
 #if defined(ANYPS5_KYTY)
 	    .merged_hull           = merged_hull ? 1u : 0u,
 #endif

@@ -3520,18 +3520,30 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				return;
 			}
 		}
+		if (desc.type == BindingType::VideoOut) {
+			return;
+		}
 		Common::DebugCounters::ScopedTimer timer(
 		    Common::DebugCounters::Counter::ColorMetadataReadbacks,
 		    Common::DebugCounters::Counter::ColorMetadataReadbackNs);
 		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
+	}
+	if (desc.type == BindingType::VideoOut) {
+		return;
 	}
 	std::vector<uint8_t> bytes;
 	const bool promoted_r8_dcc = promoted_r8 && desc.info.metadata.kind == ImageMetadataKind::Dcc;
 	const auto read_code = [&](uint32_t slice, vk::ClearValue& clear) -> uint8_t {
 		bool readable = true;
 		const auto code = ReadUniformColorClearCode(decode_desc, run(slice), mip_size, bytes, clear, readable);
-		if (!readable) {
-			EXIT("TextureCache: failed to read color metadata backing\n");
+		if (!readable) [[unlikely]] {
+			static std::atomic<uint32_t> reports {0};
+			if (reports.fetch_add(1, std::memory_order_relaxed) < 16) {
+				LOGF("TextureCache: color metadata at 0x%016" PRIx64 " size 0x%" PRIx64
+				     " is not mapped, skipping color clear\n",
+				     run(slice), mip_size);
+			}
+			return 0xff;
 		}
 		if (code != 0xff) {
 			normalize_promoted_r8_clear(code, clear.color);
@@ -4106,41 +4118,62 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		info.extent = depth.info.extent;
 		association = InsertImage(info);
 	}
-	auto& record = m_slot_images[association];
-	TouchImage(record);
-	if (record.depth_id != depth_id || record.stencil_subresources != depth.stencil_subresources) {
-		const bool adopted = taken_over && !record.depth_id;
+	auto* depth_ptr = &m_slot_images[depth_id];
+	auto* record    = &m_slot_images[association];
+	TouchImage(*record);
+	if (record->depth_id != depth_id || record->stencil_subresources != depth_ptr->stencil_subresources) {
+		const bool adopted = taken_over && !record->depth_id;
+		const auto layers  = depth_ptr->stencil_subresources;
+		if (depth_ptr->backing.samples == 1 && !depth_ptr->binding.is_target) {
+			const auto existing = depth_ptr->stencil_ids;
+			for (const auto other_id: existing) {
+				const auto* other = m_slot_images.try_get(other_id);
+				if (other == nullptr || other_id == association) {
+					continue;
+				}
+				const auto& held = other->stencil_subresources;
+				const bool  guest_overlaps =
+				    other->info.data.address < stencil.End() && stencil.address < other->info.data.End();
+				if (!guest_overlaps && held.base_layer < layers.base_layer + layers.layer_count &&
+				    layers.base_layer < held.base_layer + held.layer_count) {
+					(void)ReleaseStencilLocked(other_id);
+				}
+			}
+			depth_ptr = &m_slot_images[depth_id];
+			record    = &m_slot_images[association];
+		}
 		ReleaseStencilCopies(association);
 		ImageInfo plane {};
 		plane.data         = stencil;
 		plane.pixel_format = vk::Format::eS8Uint;
 		plane.guest_format = Prospero::BufferFormat::k8UInt;
-		plane.type         = depth.info.type;
-		plane.extent       = depth.info.extent;
-		plane.resources    = {depth.stencil_subresources.level_count,
-		                      depth.stencil_subresources.layer_count};
-		plane.tile_mode    = depth.info.tile_mode;
+		plane.type         = depth_ptr->info.type;
+		plane.extent       = depth_ptr->info.extent;
+		plane.resources    = {depth_ptr->stencil_subresources.level_count,
+		                      depth_ptr->stencil_subresources.layer_count};
+		plane.tile_mode    = depth_ptr->info.tile_mode;
 		plane.pitch =
-		    plane.IsTiled() ? TileGetRenderTargetPitch(plane.extent.width, 1) : depth.info.pitch;
+		    plane.IsTiled() ? TileGetRenderTargetPitch(plane.extent.width, 1) : depth_ptr->info.pitch;
 		plane.bytes_per_block = 1;
 		plane.UpdateSize();
-		const bool carried = adopted && CarryStencilContent(record, plane, depth);
-		if (record.depth_id != depth_id) {
-			if (record.depth_id) {
-				std::erase(m_slot_images[record.depth_id].stencil_ids, association);
+		const bool carried = adopted && CarryStencilContent(*record, plane, *depth_ptr);
+		if (record->depth_id != depth_id) {
+			if (record->depth_id) {
+				std::erase(m_slot_images[record->depth_id].stencil_ids, association);
 			}
-			depth.stencil_ids.push_back(association);
+			depth_ptr->stencil_ids.push_back(association);
 		}
-		record.HeapChanged();
-		record.info                 = plane;
-		record.depth_id             = depth_id;
-		record.stencil_subresources = depth.stencil_subresources;
-		record.StateChanged();
-		SyncGpuModifiedPages(record);
+		record->binding.needs_rebind |= record->binding.is_bound;
+		record->HeapChanged();
+		record->info                 = plane;
+		record->depth_id             = depth_id;
+		record->stencil_subresources = depth_ptr->stencil_subresources;
+		record->StateChanged();
+		SyncGpuModifiedPages(*record);
 		if (adopted && !carried) {
-			record.MarkCpuDirty();
+			record->MarkCpuDirty();
 			RefreshImage(association);
-			record.ClearGpuModified();
+			record->ClearGpuModified();
 		}
 	}
 
@@ -4155,7 +4188,8 @@ bool TextureCache::CarryStencilContent(Image& source, const ImageInfo& plane, Im
 	    source.info.bytes_per_block != 1 || vk::blockSize(source.info.pixel_format) != 1 ||
 	    source.info.resources.levels < range.level_count ||
 	    source.info.resources.layers < range.layer_count || depth.backing.image == nullptr ||
-	    depth.info.metadata.stencil_compressed || depth.info.samples != 1) {
+	    (depth.info.metadata.stencil_compressed && depth.HasPendingHtileClear()) ||
+	    depth.info.samples != 1) {
 		return false;
 	}
 	CopyColorToStencil(source, depth, range);
@@ -4410,10 +4444,10 @@ ImageId TextureCache::FindLiveStencilStorageCopy(ImageId association, const Imag
 	const auto& plane = m_slot_images[association];
 	const auto& depth = m_slot_images[plane.depth_id];
 	if (desc.heap || !depth.registered || depth.info.stencil != plane.info.data ||
-	    depth.info.metadata.stencil_compressed || depth.backing.samples != 1 ||
-	    desc.info.pixel_format != vk::Format::eR8Uint || desc.info.data != plane.info.data ||
-	    desc.info.type != plane.info.type || desc.info.extent != plane.info.extent ||
-	    desc.info.resources != plane.info.resources) {
+	    depth.backing.samples != 1 ||
+	    !ImageViewOps::FormatsCompatible(vk::Format::eR8Uint, desc.info.pixel_format) ||
+	    desc.info.data != plane.info.data || desc.info.type != plane.info.type ||
+	    desc.info.extent != plane.info.extent || desc.info.resources != plane.info.resources) {
 		return {};
 	}
 	if (desc.info.tile_mode == plane.info.tile_mode && desc.info.pitch == plane.info.pitch) {
@@ -4425,6 +4459,115 @@ ImageId TextureCache::FindLiveStencilStorageCopy(ImageId association, const Imag
 		return {};
 	}
 	return FindStencilCopy(association, desc.info, true);
+}
+
+ImageId TextureCache::ReleaseStencil(ImageId association) {
+	Common::ScopedLock lock {m_lock};
+	return ReleaseStencilLocked(association);
+}
+
+ImageId TextureCache::ReleaseStencilLocked(ImageId association) {
+	auto* plane = m_slot_images.try_get(association);
+	if (plane == nullptr || !plane->depth_id) {
+		return {};
+	}
+	const ImageId depth_id = plane->depth_id;
+	auto*         depth    = m_slot_images.try_get(depth_id);
+	if (depth == nullptr || !depth->registered || depth->backing.samples != 1 ||
+	    depth->backing.image == nullptr || depth->binding.is_target) {
+		return {};
+	}
+	const uint64_t plane_serial = plane->serial;
+	const uint64_t depth_serial = depth->serial;
+	const auto     range        = plane->stencil_subresources;
+	RefreshImage(association);
+	MaterializeHtileClear(depth_id, range.base_layer, range.layer_count);
+	plane = m_slot_images.try_get(association);
+	depth = m_slot_images.try_get(depth_id);
+	if (plane == nullptr || plane->serial != plane_serial || !plane->registered ||
+	    plane->depth_id != depth_id || depth == nullptr || depth->serial != depth_serial ||
+	    !depth->registered || depth->backing.image == nullptr || depth->backing.samples != 1 ||
+	    depth->binding.is_target) {
+		return {};
+	}
+	WriteBackStencilCopies(depth_id);
+	ReleaseStencilCopies(association);
+	plane = m_slot_images.try_get(association);
+	depth = m_slot_images.try_get(depth_id);
+	if (plane == nullptr || plane->serial != plane_serial || !plane->registered ||
+	    plane->depth_id != depth_id || depth == nullptr || depth->serial != depth_serial ||
+	    !depth->registered || depth->backing.image == nullptr || depth->backing.samples != 1) {
+		return {};
+	}
+	if (plane->backing.image != nullptr && !plane->info.IsDepth() &&
+	    plane->backing.format != vk::Format::eS8Uint &&
+	    vk::blockSize(plane->backing.format) == 1 && plane->backing.samples == 1 &&
+	    plane->backing.mip_levels == plane->info.resources.levels &&
+	    plane->backing.layers == plane->info.resources.layers) {
+		std::erase(depth->stencil_ids, association);
+		plane->depth_id             = {};
+		plane->info.pixel_format    = plane->backing.format;
+		plane->stencil_subresources = {0, plane->info.resources.levels, 0,
+		                               plane->info.resources.layers};
+		plane->HeapChanged();
+		plane->StateChanged();
+		const auto epoch = ++m_image_set_epoch;
+		m_image_set_changes[epoch % ImageSetChangeHistory] = {plane->info.data.address,
+		                                                      plane->info.data.size};
+		ForEachPage(plane->info.data.address, plane->info.data.size,
+		            [this, epoch](uint64_t page) { m_image_page_epochs[page] = epoch; });
+	} else {
+		auto info         = plane->info;
+		info.pixel_format = vk::Format::eR8Uint;
+		std::erase(depth->stencil_ids, association);
+		plane->depth_id = {};
+		FreeImage(association);
+		association = InsertImage(info);
+		plane       = &m_slot_images[association];
+		depth       = &m_slot_images[depth_id];
+	}
+	TrackImage(association);
+	const auto avail_depth_levels =
+	    range.base_level < depth->backing.mip_levels ? depth->backing.mip_levels - range.base_level : 0u;
+	const auto avail_depth_layers =
+	    range.base_layer < depth->backing.layers ? depth->backing.layers - range.base_layer : 0u;
+	const auto levels = std::min({plane->backing.mip_levels, range.level_count, avail_depth_levels});
+	const auto layers = std::min({plane->backing.layers, range.layer_count, avail_depth_layers});
+	if (levels != 0 && layers != 0 && depth->backing.samples == 1 && plane->backing.samples == 1) {
+		std::vector<vk::BufferImageCopy> stencil_copies;
+		std::vector<vk::BufferImageCopy> color_copies;
+		uint64_t                         size = 0;
+		for (uint32_t level = 0; level < levels; level++) {
+			const uint32_t     src_level = range.base_level + level;
+			const vk::Extent3D extent {
+			    std::min(std::max(depth->backing.extent.width >> src_level, 1u),
+			             std::max(plane->backing.extent.width >> level, 1u)),
+			    std::min(std::max(depth->backing.extent.height >> src_level, 1u),
+			             std::max(plane->backing.extent.height >> level, 1u)),
+			    1u};
+			vk::BufferImageCopy region {};
+			region.bufferOffset     = size;
+			region.imageSubresource = {vk::ImageAspectFlagBits::eStencil, src_level,
+			                           range.base_layer, layers};
+			region.imageExtent      = extent;
+			stencil_copies.push_back(region);
+			region.imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, layers};
+			color_copies.push_back(region);
+			size += Common::AlignUp(uint64_t {extent.width} * extent.height * layers, uint64_t {4});
+		}
+		const auto scratch = m_tiler.GetScratchBuffer(size);
+		for (auto& region: stencil_copies) {
+			region.bufferOffset += scratch.offset;
+		}
+		for (auto& region: color_copies) {
+			region.bufferOffset += scratch.offset;
+		}
+		depth->Download(stencil_copies, scratch.buffer, scratch.offset, size);
+		plane->Upload(color_copies, scratch.buffer, scratch.offset, size);
+	}
+	plane->RefreshComplete();
+	CommitGpuWrite(*plane);
+	return association;
 }
 
 bool TextureCache::RetileStencilCopy(ImageId copy_id, ImageId association_id, ImageId depth_id,

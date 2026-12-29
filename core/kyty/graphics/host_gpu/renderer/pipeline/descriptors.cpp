@@ -544,7 +544,7 @@ static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, 
 	return descriptor.fields[4] == field4_expected && descriptor.fields[5] == field5_expected;
 }
 
-bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
+static bool IsSupportedDepthTextureEncodingStrict(const ShaderTextureResource& descriptor, bool r128) {
 	if (!IsCanonicalTextureEncoding(descriptor, r128)) {
 		return false;
 	}
@@ -567,6 +567,28 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	       descriptor.TileMode() == Prospero::TileMode::kDepth;
 }
 
+bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
+	if (IsSupportedDepthTextureEncodingStrict(descriptor, r128)) {
+		return true;
+	}
+	if (r128 ||
+	    (descriptor.Type() != Prospero::ImageType::kColor1D &&
+	     descriptor.Type() != Prospero::ImageType::kColor2D) ||
+	    descriptor.BaseArray5() != 0 || (descriptor.fields[5] & (1u << 23u)) != 0) {
+		return false;
+	}
+	auto used      = descriptor;
+	used.fields[4] = 0;
+	used.fields[5] = (static_cast<uint32_t>(descriptor.PerfMod5()) << 20u) |
+	                 (uint32_t {descriptor.MipStatsCntEn()} << 25u) |
+	                 (static_cast<uint32_t>(descriptor.MaxMip()) << 4u);
+	if (!descriptor.MetaCompress()) {
+		used.fields[6] = 0;
+		used.fields[7] = 0;
+	}
+	return IsSupportedDepthTextureEncodingStrict(used, false);
+}
+
 struct SampledDepthBindingSupport {
 	bool resource_ok = false;
 	bool encoding_ok = false;
@@ -583,8 +605,8 @@ CheckSampledDepthBinding(const ShaderRecompiler::IR::ImageResource& resource,
 	    .resource_ok = IsSupportedSampledDepthResource(resource),
 	    .encoding_ok = descriptor.TileMode() != Prospero::TileMode::kDepth ||
 	                   IsSupportedDepthTextureEncoding(descriptor, resource.r128),
-	    .view_ok =
-	        IsSupportedSampledDepthView(image.info.pixel_format, view_format, descriptor.DstSelXYZW()),
+	    .view_ok = IsSupportedSampledDepthView(image.info.pixel_format, view_format,
+	                                           descriptor.DstSelXYZW(), resource.depth_compare),
 	};
 }
 
@@ -972,6 +994,12 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	if (resource.depth_compare) {
 		if (const auto* depth_format = FindGuestDepthFormatPolicy(format)) {
 			pixel_format = depth_format->depth_attachment_format;
+		} else {
+			switch (Prospero::NumBytesPerElement(format)) {
+				case 2: pixel_format = vk::Format::eD16Unorm; break;
+				case 4: pixel_format = vk::Format::eD32Sfloat; break;
+				default: break;
+			}
 		}
 	}
 	const auto view_format =
@@ -1037,6 +1065,11 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	} else {
 		desc.info.UpdateSize();
 	}
+	if (const auto host_levels = desc.info.HostLevels(); desc.info.resources.levels > host_levels) {
+		view_base                  = std::min(view_base, host_levels - 1u);
+		view_levels                = std::min(view_levels, host_levels - view_base);
+		desc.info.resources.levels = host_levels;
+	}
 	const auto alignment = desc.info.DataAlignment();
 	if (desc.info.data.size == 0 || alignment == 0 ||
 	    (address & (static_cast<uint64_t>(alignment) - 1u)) != 0) {
@@ -1066,6 +1099,28 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	desc.view_info.base_level = view_base;
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
 	desc.heap = resource.heap;
+	constexpr uint64_t HugeTextureBytes = 256ull * 1024 * 1024;
+	if (const auto layers = desc.info.resources.layers;
+	    desc.info.data.size > HugeTextureBytes && layers > 1 && desc.info.IsTiled() &&
+	    !desc.info.IsVolume() && desc.type == TextureCache::BindingType::Texture &&
+	    desc.view_info.type == vk::ImageViewType::e2D && desc.view_info.base_layer < layers &&
+	    desc.info.data.size % layers == 0 &&
+	    (!desc.info.HasMetadata() || desc.info.metadata.range.size % layers == 0)) [[unlikely]] {
+		const auto slice     = desc.info.data.size / layers;
+		const auto alignment = desc.info.DataAlignment();
+		if (alignment != 0 && (slice % alignment) == 0) {
+			const auto layer = std::exchange(desc.view_info.base_layer, 0u);
+			desc.info.data   = {desc.info.data.address + layer * slice, slice};
+			if (desc.info.HasMetadata()) {
+				auto&      metadata = desc.info.metadata.range;
+				const auto mslice   = metadata.size / layers;
+				metadata            = {metadata.address + layer * mslice, mslice};
+			}
+			desc.info.resources.layers = 1;
+			desc.info.data.size        = 0;
+			desc.info.UpdateSize();
+		}
+	}
 	const auto data_size = desc.info.data.size;
 	return {std::move(desc), shader_conversion, pixel_format, view_format, data_size};
 }
@@ -1358,10 +1413,21 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		                         descriptor.DstSelXYZW());
 	} else if (stencil_association) {
 		if (storage) {
-			EXIT("depth target cannot be bound as a storage image\n");
+			const ImageId detached =
+			    ImageViewOps::FormatsCompatible(vk::Format::eR8Uint, view_format)
+			        ? texture_cache.ReleaseStencil(id)
+			        : ImageId {};
+			if (!detached) {
+				EXIT("depth target cannot be bound as a storage image\n");
+			}
+			id    = detached;
+			image = &texture_cache.GetImage(id);
+			ValidateStorageColorView(image->info.pixel_format, view_format,
+			                         descriptor.DstSelXYZW());
+		} else {
+			id    = image->depth_id;
+			image = &texture_cache.GetImage(id);
 		}
-		id    = image->depth_id;
-		image = &texture_cache.GetImage(id);
 	} else if (image->info.IsDepth()) {
 		if (storage) {
 			EXIT("depth target cannot be bound as a storage image\n");

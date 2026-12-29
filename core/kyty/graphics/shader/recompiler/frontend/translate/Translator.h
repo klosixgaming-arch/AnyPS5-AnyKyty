@@ -34,9 +34,10 @@ inline constexpr LaneSpills NoLaneSpills {};
 class Translator {
 public:
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
-	           const LaneSpills& lane_spills, bool flush_f32_inputs, bool compute)
+	           const LaneSpills& lane_spills, bool flush_f32_inputs, bool compute,
+	           const ShaderPixelInputInfo* pixel = nullptr)
 	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
-	      flush_f32_inputs(flush_f32_inputs), compute(compute) {}
+	      flush_f32_inputs(flush_f32_inputs), compute(compute), pixel(pixel) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	std::optional<uint32_t> runtime_word;
@@ -282,6 +283,7 @@ private:
 	void V_READLANE_B32(const Decoder::Instruction& inst);
 	void V_WRITELANE_B32(const Decoder::Instruction& inst);
 	void V_PERMLANE16_B32(const Decoder::Instruction& inst, bool x16);
+	IR::AttributeFlags InterpolationMode(const Decoder::Instruction& inst);
 	void V_INTERP_P2_F32(const Decoder::Instruction& inst);
 	void V_INTERP_P2_F16(const Decoder::Instruction& inst);
 	void V_INTERP_MOV_F32(const Decoder::Instruction& inst);
@@ -299,9 +301,10 @@ private:
 	Decoder::Opcode   current_opcode       = Decoder::Opcode::UNKNOWN;
 	uint32_t          current_pc           = 0;
 	uint32_t          current_vector_limit = 1;
-	const LaneSpills& lane_spills;
-	bool              flush_f32_inputs;
-	bool              compute;
+	const LaneSpills&           lane_spills;
+	bool                        flush_f32_inputs;
+	bool                        compute;
+	const ShaderPixelInputInfo* pixel = nullptr;
 };
 
 }

@@ -240,6 +240,52 @@ void DefineTessellationExecutionModes(EmitterState& state) {
 	}
 }
 
+void EmitTessellationPrologue(EmitterState& state) {
+	if (state.program.stage != ShaderType::TessellationControl) {
+		return;
+	}
+	const auto factor_var =
+	    state.tess_variables.at(static_cast<uint32_t>(IR::TessellationAttribute::Factor));
+	if (factor_var == 0) {
+		return;
+	}
+	const auto& tess        = state.input_info.vertex->tess;
+	const auto  outer_count = tess.domain == 2u ? 4u : tess.domain == 1u ? 3u : 2u;
+	const auto  ptr_type    = TypePointer(state, spv::StorageClassOutput, TypeF32(state));
+	const auto  zero        = ConstantF32Value(state, 0.0f);
+	const auto  is_lane0 =
+	    Binary(state, spv::OpIEqual, TypeBool(state), EmitLaneId(state), ConstantU32(state, 0));
+	EmitIfCondition(state, is_lane0, [&] {
+		for (uint32_t i = 0; i < outer_count; i++) {
+			const auto pointer = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAccessChain, ptr_type, pointer, factor_var,
+			                          ConstantU32(state, i));
+			state.builder.AddFunction(spv::OpStore, pointer, zero);
+		}
+	});
+	bool has_barrier_before_factor = false;
+	for (const auto* block: state.program.blocks) {
+		bool saw_factor = false;
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == IR::ValueOpcode::Barrier) {
+				has_barrier_before_factor = true;
+				break;
+			}
+			if (inst.GetOpcode() == IR::ValueOpcode::SetTessellationAttribute &&
+			    inst.Arg(0).U32() == static_cast<uint32_t>(IR::TessellationAttribute::Factor)) {
+				saw_factor = true;
+				break;
+			}
+		}
+		if (has_barrier_before_factor || saw_factor) {
+			break;
+		}
+	}
+	if (tess.output_control_points > 1u && !has_barrier_before_factor) {
+		EmitBarrier(state);
+	}
+}
+
 uint32_t EmitGetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, 2), [&] {
 		const auto value = ctx.state.builder.AllocateId();
@@ -251,23 +297,69 @@ uint32_t EmitGetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& ins
 
 void EmitSetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 	EmitIfCondition(ctx.state, ctx.Arg(inst, 3), [&] {
-		auto value = ctx.Arg(inst, 2);
-		if (inst.Arg(0).U32() == static_cast<uint32_t>(IR::TessellationAttribute::Factor)) {
-			const auto floating = ctx.state.builder.AllocateId();
-			ctx.state.builder.AddFunction(spv::OpBitcast, TypeF32(ctx.state), floating, value);
+		auto&      state = ctx.state;
+		auto       value = ctx.Arg(inst, 2);
+		const auto kind  = static_cast<IR::TessellationAttribute>(inst.Arg(0).U32());
+		if (kind == IR::TessellationAttribute::Factor) {
+			const auto floating = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpBitcast, TypeF32(state), floating, value);
 			value = floating;
-			if (ctx.state.input_info.vertex->tess.partitioning == 1u) {
-				const auto positive = Binary(ctx.state, spv::OpFOrdGreaterThan, TypeBool(ctx.state),
-				                             value, ConstantF32Value(ctx.state, 0.0f));
+			if (state.input_info.vertex->tess.partitioning == 1u) {
+				const auto positive = Binary(state, spv::OpFOrdGreaterThan, TypeBool(state),
+				                             value, ConstantF32Value(state, 0.0f));
 				const auto clamped  = EmitGlsl<GLSLstd450NMax, IR::Type::F32>(
-				    ctx.state, value, ConstantF32Value(ctx.state, 1.0f));
-				const auto log = EmitGlsl<GLSLstd450Log2, IR::Type::F32>(ctx.state, clamped);
-				const auto up  = EmitGlsl<GLSLstd450Ceil, IR::Type::F32>(ctx.state, log);
-				const auto pow = EmitGlsl<GLSLstd450Exp2, IR::Type::F32>(ctx.state, up);
-				value          = Select(ctx.state, TypeF32(ctx.state), positive, pow, value);
+				    state, value, ConstantF32Value(state, 1.0f));
+				const auto log = EmitGlsl<GLSLstd450Log2, IR::Type::F32>(state, clamped);
+				const auto up  = EmitGlsl<GLSLstd450Ceil, IR::Type::F32>(state, log);
+				const auto pow = EmitGlsl<GLSLstd450Exp2, IR::Type::F32>(state, up);
+				value          = Select(state, TypeF32(state), positive, pow, value);
+			}
+			if (!inst.Arg(1).IsImmediate()) {
+				const auto& tess        = state.input_info.vertex->tess;
+				const auto  outer_count = tess.domain == 2u ? 4u : tess.domain == 1u ? 3u : 2u;
+				const auto  inner_count = tess.domain == 2u ? 2u : tess.domain == 1u ? 1u : 0u;
+				const auto  total_count = outer_count + inner_count;
+				const auto  variable    = state.tess_variables.at(static_cast<uint32_t>(kind));
+				EXIT_IF(variable == 0 || state.tess_inner_variable == 0);
+				const auto ptr_type = TypePointer(state, spv::StorageClassOutput, TypeF32(state));
+				const auto index    = EmitBinaryU32(state, spv::OpShiftRightLogical,
+				                                    ctx.Arg(inst, 1), ConstantU32(state, 2));
+				const auto is_outer = Binary(state, spv::OpULessThan, TypeBool(state), index,
+				                             ConstantU32(state, outer_count));
+				const auto then_label  = state.builder.AllocateId();
+				const auto else_label  = state.builder.AllocateId();
+				const auto merge_label = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpSelectionMerge, merge_label,
+				                          spv::SelectionControlMaskNone);
+				state.builder.AddFunction(spv::OpBranchConditional, is_outer, then_label,
+				                          else_label);
+				EmitLabel(state, then_label);
+				{
+					const auto pointer = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpAccessChain, ptr_type, pointer, variable,
+					                          index);
+					state.builder.AddFunction(spv::OpStore, pointer, value);
+				}
+				state.builder.AddFunction(spv::OpBranch, merge_label);
+				EmitLabel(state, else_label);
+				{
+					const auto in_bounds = Binary(state, spv::OpULessThan, TypeBool(state), index,
+					                              ConstantU32(state, total_count));
+					EmitIfCondition(state, in_bounds, [&] {
+						const auto inner_index = EmitBinaryU32(
+						    state, spv::OpISub, index, ConstantU32(state, outer_count));
+						const auto pointer = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpAccessChain, ptr_type, pointer,
+						                          state.tess_inner_variable, inner_index);
+						state.builder.AddFunction(spv::OpStore, pointer, value);
+					});
+				}
+				state.builder.AddFunction(spv::OpBranch, merge_label);
+				EmitLabel(state, merge_label);
+				return;
 			}
 		}
-		ctx.state.builder.AddFunction(spv::OpStore, TessellationPointer(ctx, inst), value);
+		state.builder.AddFunction(spv::OpStore, TessellationPointer(ctx, inst), value);
 	});
 }
 

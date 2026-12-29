@@ -164,6 +164,10 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
                                  bool from_color_clear,
                                  vk::ImageMemoryBarrier2& out_barrier,
                                  bool& emitted) {
+	if (backing.image == nullptr) {
+		emitted = false;
+		return true;
+	}
 	if (range && info.IsVolume()) {
 		range->base_layer  = 0;
 		range->layer_count = 1;
@@ -532,6 +536,9 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
                    uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
+	if (backing.image == nullptr) {
+		return;
+	}
 	++uploads;
 	m_scheduler.EndRendering();
 	const auto buf_stages       = Buffer::AccessStages(m_graphics);
@@ -579,6 +586,9 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer,
                      uint64_t offset, uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
+	if (backing.image == nullptr) {
+		return;
+	}
 	m_scheduler.EndRendering();
 	const auto buf_stages       = Buffer::AccessStages(m_graphics);
 	const auto buf_write_access = Buffer::WriteAccess(m_graphics);
@@ -705,6 +715,9 @@ void Image::PrepareTransfer(CommandRecorder command, Image& source, ImageSubreso
 
 void Image::CopyImage(Image& source) {
 	EXIT_IF(source.backing.samples != backing.samples);
+	if (backing.image == nullptr || source.backing.image == nullptr) {
+		return;
+	}
 	m_scheduler.EndRendering();
 	const uint32_t levels     = std::min(source.backing.mip_levels, backing.mip_levels);
 	uint32_t       base_depth = source.backing.extent.depth;
@@ -757,6 +770,9 @@ void Image::CopyImage(Image& source) {
 
 void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
                     const ImageSubresourceRange& destination_range) {
+	if (backing.image == nullptr || source.backing.image == nullptr) {
+		return;
+	}
 	EXIT_IF(backing.samples != 1 || source.backing.image_type != vk::ImageType::e2D ||
 	        backing.image_type != vk::ImageType::e2D || source_range.level_count != 1 ||
 	        destination_range.level_count != 1 ||
@@ -821,6 +837,9 @@ uint32_t Image::CopyRows(uint64_t row_size, uint32_t rows, uint64_t capacity) no
 
 void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tiler) {
 	EXIT_IF(buffer.Handle() == nullptr || source.backing.samples != 1 || backing.samples != 1);
+	if (backing.image == nullptr || source.backing.image == nullptr) {
+		return;
+	}
 	m_scheduler.EndRendering();
 	const uint32_t levels = std::min(source.backing.mip_levels, backing.mip_levels);
 	const auto     source_aspect =
@@ -923,6 +942,9 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
 	EXIT_IF(source.backing.samples != backing.samples || mip >= backing.mip_levels ||
 	        layer >= backing.layers);
+	if (backing.image == nullptr || source.backing.image == nullptr) {
+		return;
+	}
 	m_scheduler.EndRendering();
 	const auto width  = std::max(backing.extent.width >> mip, 1u);
 	const auto height = std::max(backing.extent.height >> mip, 1u);
@@ -988,6 +1010,9 @@ void Validate(const ImageInfo& info) {
 	    vulkan_sample_count(info.samples) == vk::SampleCountFlagBits {} ||
 	    info.bytes_per_block == 0 || (info.data.address != 0 && info.pitch == 0)) {
 		EXIT("invalid image geometry or format\n");
+	}
+	if (info.resources.levels > info.HostLevels()) {
+		EXIT("mip chain longer than a host image of its extent holds\n");
 	}
 
 	switch (info.type) {

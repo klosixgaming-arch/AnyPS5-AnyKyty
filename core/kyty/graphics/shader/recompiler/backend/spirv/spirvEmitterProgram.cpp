@@ -2191,6 +2191,7 @@ void EmitProgram(EmitterState& state) {
 		                          ConstantU32(state, 1));
 	}
 	InitializeRayQueryVariables(state);
+	EmitTessellationPrologue(state);
 	EmitTableMode(state);
 	EmitMemoryBindings(state);
 	if (regions.empty()) {

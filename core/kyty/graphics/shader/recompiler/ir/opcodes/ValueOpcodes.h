@@ -71,6 +71,12 @@ struct ExportFlags {
 static_assert(sizeof(ExportFlags) == sizeof(uint64_t));
 static_assert(std::is_trivially_copyable_v<ExportFlags>);
 
+struct AttributeFlags {
+	bool linear = false;
+};
+static_assert(sizeof(AttributeFlags) <= sizeof(uint64_t));
+static_assert(std::is_trivially_copyable_v<AttributeFlags>);
+
 [[nodiscard]] constexpr BufferAccess BufferAccessOf(ValueOpcode opcode) {
 	switch (opcode) {
 		case ValueOpcode::ReadConstBuffer:

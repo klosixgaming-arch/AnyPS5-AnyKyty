@@ -104,9 +104,10 @@ SelectSampledColorView(vk::Format image_format, vk::Format view_format, uint32_t
 
 [[nodiscard]] inline bool IsSupportedSampledDepthView(vk::Format image_format,
                                                       vk::Format view_format,
-                                                      uint32_t   swizzle) noexcept {
+                                                      uint32_t   swizzle,
+                                                      bool       depth_compare = false) noexcept {
 	return IsSupportedSampledDepthFormat(image_format, view_format) &&
-	       IsValidImageSwizzle(swizzle, 1);
+	       IsValidImageSwizzle(swizzle, depth_compare ? 4 : 1);
 }
 
 [[nodiscard]] inline bool

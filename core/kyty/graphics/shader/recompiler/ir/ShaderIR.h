@@ -472,7 +472,8 @@ struct StageInput {
 	uint32_t       location        = 0;
 	uint32_t       component_count = 1;
 	std::string    debug_name;
-	bool           per_vertex = false;
+	bool           per_vertex      = false;
+	bool           no_perspective  = false;
 
 	bool operator==(const StageInput& other) const = default;
 };
