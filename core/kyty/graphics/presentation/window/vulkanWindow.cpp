@@ -470,12 +470,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceAccelerationStructureFeaturesKHR,
 	                   vk::PhysicalDeviceRayQueryFeaturesKHR,
 	                   vk::PhysicalDeviceCooperativeMatrixFeaturesKHR,
-	                   vk::PhysicalDeviceShaderFloat8FeaturesEXT>
+	                   vk::PhysicalDeviceShaderFloat8FeaturesEXT,
+	                   vk::PhysicalDeviceDepthBiasControlFeaturesEXT>
 	    supported;
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, unified_layouts, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
-	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
+	       acceleration_structure, ray_query, cooperative_matrix, float8, depth_bias_control] = supported;
 	if (GpuBreadcrumbs::PerOperation()) {
 		graphics.checkpoints_enabled = add(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 		LOGF("Vulkan GPU checkpoints: VK_NV_device_diagnostic_checkpoints %s\n", graphics.checkpoints_enabled ? "true" : "false");
@@ -543,6 +544,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
+	}
+	if (!HasExtension(available_extensions, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDeviceDepthBiasControlFeaturesEXT>();
 	}
 	if (!add(VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
@@ -765,6 +769,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.provoking_vertex_last_enabled    = provoking_vertex.provokingVertexLast;
 	graphics.attachment_feedback_loop_enabled = feedback_layout.attachmentFeedbackLoopLayout &&
 	                                            feedback_dynamic.attachmentFeedbackLoopDynamicState;
+	graphics.depth_bias_control_enabled =
+	    depth_bias_control.depthBiasControl &&
+	    depth_bias_control.leastRepresentableValueForceUnormRepresentation &&
+	    depth_bias_control.depthBiasExact;
+	if (graphics.depth_bias_control_enabled) {
+		device_extensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
+	}
 	graphics.unified_image_layouts_enabled    = unified_layouts.unifiedImageLayouts;
 	if (graphics.unified_image_layouts_enabled) device_extensions.push_back(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
 	graphics.maintenance8_enabled             = maintenance8.maintenance8;
@@ -793,6 +804,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.shader_resource_min_lod_enabled ? "true" : "false");
 	LOGF("Vulkan depth feedback support: %s\n",
 	     graphics.attachment_feedback_loop_enabled ? "true" : "false");
+	LOGF("Vulkan depth bias control support: %s\n",
+	     graphics.depth_bias_control_enabled ? "true" : "false");
 	if (graphics.mesh_shader_enabled) {
 		LOGF("Vulkan MeshEXT: invocations=%u vertices=%u primitives=%u shared=%u\n",
 		     graphics.mesh_shader_properties.maxMeshWorkGroupInvocations,
@@ -972,6 +985,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    shader_clock, conditional_rendering, compute_derivatives,
 	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
 	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE}, cooperative_matrix, float8,
+	    depth_bias_control,
 	    vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {.extendedDynamicState = VK_TRUE}};
 	if (!workgroup_layout.workgroupMemoryExplicitLayout) {
 		create.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
@@ -988,6 +1002,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!graphics.attachment_feedback_loop_enabled) {
 		create.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
 		create.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
+	}
+	if (!graphics.depth_bias_control_enabled) {
+		create.unlink<vk::PhysicalDeviceDepthBiasControlFeaturesEXT>();
 	}
 	if (!graphics.provoking_vertex_last_enabled) {
 		create.unlink<vk::PhysicalDeviceProvokingVertexFeaturesEXT>();

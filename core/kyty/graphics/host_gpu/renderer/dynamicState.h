@@ -87,6 +87,7 @@ struct DynamicState {
 	float depth_bias_constant {};
 	float depth_bias_clamp {};
 	float depth_bias_slope {};
+	bool  depth_bias_unorm {};
 
 	bool       stencil_test_enabled {};
 	StencilOps stencil_front_ops {};
@@ -133,7 +134,8 @@ struct DynamicState {
 		SetDepthBoundsTestEnabled(values.depth_bounds_test_enabled);
 		SetDepthBounds(values.depth_bounds_min, values.depth_bounds_max);
 		SetDepthBiasEnabled(values.depth_bias_enabled);
-		SetDepthBias(values.depth_bias_constant, values.depth_bias_clamp, values.depth_bias_slope);
+		SetDepthBias(values.depth_bias_constant, values.depth_bias_clamp, values.depth_bias_slope,
+		             values.depth_bias_unorm);
 		SetStencilTestEnabled(values.stencil_test_enabled);
 		SetStencilOps(values.stencil_front_ops, values.stencil_back_ops);
 		SetStencilReferences(values.stencil_front_reference, values.stencil_back_reference);
@@ -247,12 +249,14 @@ struct DynamicState {
 		}
 	}
 
-	void SetDepthBias(const float constant, const float clamp, const float slope) {
+	void SetDepthBias(const float constant, const float clamp, const float slope,
+	                  const bool unorm = false) {
 		if (depth_bias_constant != constant || depth_bias_clamp != clamp ||
-		    depth_bias_slope != slope) {
+		    depth_bias_slope != slope || depth_bias_unorm != unorm) {
 			depth_bias_constant = constant;
 			depth_bias_clamp    = clamp;
 			depth_bias_slope    = slope;
+			depth_bias_unorm    = unorm;
 			dirty_mask |= DirtyDepthBias;
 		}
 	}

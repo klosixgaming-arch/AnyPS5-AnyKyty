@@ -9,6 +9,7 @@
 #include <spirv/unified1/spirv.hpp>
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -177,7 +178,8 @@ void TestPerVertexInterpolationUsesVertexDeltas() {
 	      "PerVertexKHR attribute interpolation did not emit FSub + Fma deltas");
 }
 
-std::string CompileTessIr(bool constant_address, uint32_t attr_offset) {
+std::string CompileTessIr(bool constant_address, uint32_t attr_offset, uint32_t stride = 64u,
+                          bool use_or = false) {
 	IR::Program program;
 	program.stage     = ShaderType::TessellationControl;
 	program.wave_size = 64u;
@@ -192,10 +194,15 @@ std::string CompileTessIr(bool constant_address, uint32_t attr_offset) {
 		auto& mul  = block.AppendNewInst(IR::ValueOpcode::IMul32, {IR::Value(&lane), IR::Value(16u)});
 		addr       = IR::Value(&block.AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&mul), IR::Value(attr_offset)}));
 	} else {
-		auto& lane   = block.AppendNewInst(IR::ValueOpcode::LaneId);
-		auto& scaled = block.AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&lane), IR::Value(6u)});
-		auto& sum    = block.AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&scaled), IR::Value(attr_offset)});
-		addr         = IR::Value(&sum);
+		auto& lane = block.AppendNewInst(IR::ValueOpcode::LaneId);
+		auto& scaled =
+		    std::has_single_bit(stride)
+		        ? block.AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32,
+		                              {IR::Value(&lane), IR::Value(static_cast<uint32_t>(std::countr_zero(stride)))})
+		        : block.AppendNewInst(IR::ValueOpcode::IMul32, {IR::Value(&lane), IR::Value(stride)});
+		auto& sum = block.AppendNewInst(use_or ? IR::ValueOpcode::BitwiseOr32 : IR::ValueOpcode::IAdd32,
+		                                {IR::Value(&scaled), IR::Value(attr_offset)});
+		addr      = IR::Value(&sum);
 	}
 	auto& loaded = block.AppendNewInst(
 	    IR::ValueOpcode::GetTessellationAttribute,
@@ -209,8 +216,8 @@ std::string CompileTessIr(bool constant_address, uint32_t attr_offset) {
 	tess.domain                = 1u;
 	tess.input_control_points  = 3u;
 	tess.output_control_points = 3u;
-	tess.ls_stride             = 64u;
-	tess.hs_stride             = 64u;
+	tess.ls_stride             = stride;
+	tess.hs_stride             = stride;
 	tess.patch_base            = 0x7fc0u;
 	tess.patch_size            = 16u;
 	ShaderVertexInputInfo vertex {};
@@ -233,14 +240,73 @@ void TestConstantTessellationIndices() {
 	for (uint32_t attr = 0u; attr < 4u; attr++) {
 		for (uint32_t comp = 0u; comp < 4u; comp++) {
 			const uint32_t offset   = attr * 16u + comp * 4u;
-			const auto     const_ir = CompileTessIr(true, offset);
-			Check(const_ir.find("OpUMod") == std::string::npos,
-			      "constant tessellation record offset emitted runtime OpUMod at offset " + std::to_string(offset));
+			const auto     const_ir = CompileTessIr(true, offset, 64u, true);
+			Check(const_ir.find("OpUMod") == std::string::npos &&
+			          const_ir.find("OpUDiv") == std::string::npos,
+			      "pow2 stride tessellation offset emitted runtime OpUMod/OpUDiv at offset " +
+			          std::to_string(offset));
 		}
 	}
-	const auto dyn_ir = CompileTessIr(false, 12u);
-	Check(dyn_ir.find("OpUMod") != std::string::npos,
-	      "varying tessellation record offset lost runtime OpUMod");
+	const auto non_pow2_const = CompileTessIr(true, 20u, 48u, false);
+	Check(non_pow2_const.find("OpUMod") == std::string::npos &&
+	          non_pow2_const.find("OpUDiv") == std::string::npos,
+	      "non-pow2 stride tessellation offset emitted runtime OpUMod/OpUDiv");
+	const auto dyn_pow2 = CompileTessIr(false, 12u, 64u);
+	Check(dyn_pow2.find("OpUMod") == std::string::npos &&
+	          dyn_pow2.find("OpUDiv") == std::string::npos &&
+	          dyn_pow2.find("OpBitwiseAnd") != std::string::npos,
+	      "pow2 varying tessellation offset should use BitwiseAnd/Shift instead of OpUMod/OpUDiv");
+	const auto dyn_non_pow2 = CompileTessIr(false, 12u, 48u);
+	Check(dyn_non_pow2.find("OpUMod") != std::string::npos &&
+	          dyn_non_pow2.find("OpUDiv") != std::string::npos,
+	      "non-pow2 varying tessellation offset lost runtime OpUMod/OpUDiv");
+
+	{
+		IR::Program program;
+		program.stage     = ShaderType::TessellationControl;
+		program.wave_size = 64u;
+		program.block_storage.push_back(std::make_unique<IR::Block>());
+		auto& block       = *program.block_storage.back();
+		program.blocks.push_back(&block);
+		block.terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+
+		block.AppendNewInst(
+		    IR::ValueOpcode::SetTessellationAttribute,
+		    {IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::ControlOutput)), IR::Value(0u),
+		     IR::Value(0x3f800000u), IR::Value(true)});
+		auto& lane      = block.AppendNewInst(IR::ValueOpcode::LaneId);
+		auto& off       = block.AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&lane), IR::Value(2u)});
+		auto& patch_off = block.AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&off), IR::Value(0x7fc0u)});
+		block.AppendNewInst(
+		    IR::ValueOpcode::SetTessellationAttribute,
+		    {IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::PatchOutput)), IR::Value(&patch_off),
+		     IR::Value(0x3f800000u), IR::Value(true)});
+
+		ShaderTessellationInputInfo tess {};
+		tess.domain                = 1u;
+		tess.input_control_points  = 3u;
+		tess.output_control_points = 3u;
+		tess.ls_stride             = 48u;
+		tess.hs_stride             = 48u;
+		tess.patch_base            = 0x7fc0u;
+		tess.patch_size            = 32u;
+		ShaderVertexInputInfo vertex {};
+		vertex.logical_stage = ShaderType::TessellationControl;
+		vertex.wave_size     = 64u;
+		vertex.tess          = tess;
+
+		program.srt_plan_complete          = true;
+		program.resource_tracking_complete = true;
+		IR::CollectShaderInfo(program, {.vertex = &vertex});
+		const Recompiler::Spirv::Profile profile {};
+		const auto spirv = Recompiler::Spirv::EmitProgram(program, {.vertex = &vertex}, 0u, profile);
+		std::string text;
+		ValidateAndDisassemble(spirv, "TessDynPatchAndInvocationId", text);
+		Check(text.find("BuiltIn InvocationId") != std::string::npos,
+		      "HS ControlOutput store missing BuiltIn InvocationId");
+		Check(text.find("Patch") != std::string::npos,
+		      "dynamic PatchOutput store missing Patch decoration");
+	}
 }
 
 size_t CountSubstring(const std::string& haystack, const char* needle) {

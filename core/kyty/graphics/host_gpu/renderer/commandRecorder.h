@@ -725,6 +725,26 @@ public:
 		}
 		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthBias(constant, clamp, slope); });
 	}
+	void setDepthBias2EXT(float constant, float clamp, float slope, bool force_unorm) const {
+		const auto emit = [=](vk::CommandBuffer c) {
+			const vk::DepthBiasRepresentationInfoEXT representation {
+			    .depthBiasRepresentation =
+			        force_unorm
+			            ? vk::DepthBiasRepresentationEXT::eLeastRepresentableValueForceUnorm
+			            : vk::DepthBiasRepresentationEXT::eLeastRepresentableValueFormat,
+			    .depthBiasExact = VK_TRUE};
+			const vk::DepthBiasInfoEXT bias {.pNext                   = &representation,
+			                                 .depthBiasConstantFactor = constant,
+			                                 .depthBiasClamp          = clamp,
+			                                 .depthBiasSlopeFactor    = slope};
+			c.setDepthBias2EXT(&bias);
+		};
+		if (m_stream == nullptr) {
+			emit(m_direct);
+			return;
+		}
+		m_stream->RecordState(emit);
+	}
 	void setCullMode(vk::CullModeFlags mode) const {
 		if (m_stream == nullptr) {
 			m_direct.setCullMode(mode);

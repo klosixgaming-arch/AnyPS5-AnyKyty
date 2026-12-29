@@ -83,16 +83,34 @@ static std::atomic<uint32_t> g_mrt_state_log_count    = 0;
 static std::atomic<uint32_t> g_framebuffer_skip_log_count = 0;
 
 static float ConvertPolygonOffsetConstantFactor(float guest_factor, const HW::PolyOffset& offset,
-                                                vk::Format host_depth_format) {
+                                                vk::Format host_depth_format, bool bias_control,
+                                                bool& unorm) {
+	const bool host_float = host_depth_format == vk::Format::eD32Sfloat ||
+	                        host_depth_format == vk::Format::eD32SfloatS8Uint;
+	unorm                 = false;
 	if (offset.db_is_float_fmt) {
-		return guest_factor;
+		return host_float ? std::ldexp(guest_factor, 23 + offset.neg_num_db_bits) : guest_factor;
 	}
 
 	int host_depth_bits = 0;
 	switch (host_depth_format) {
 		case vk::Format::eD16Unorm:
-		case vk::Format::eD16UnormS8Uint: host_depth_bits = 16; break;
-		case vk::Format::eD24UnormS8Uint: host_depth_bits = 24; break;
+		case vk::Format::eD16UnormS8Uint:
+			unorm           = bias_control;
+			host_depth_bits = 16;
+			break;
+		case vk::Format::eD24UnormS8Uint:
+			unorm           = bias_control;
+			host_depth_bits = 24;
+			break;
+		case vk::Format::eD32Sfloat:
+		case vk::Format::eD32SfloatS8Uint:
+			if (!bias_control) {
+				return guest_factor;
+			}
+			unorm           = true;
+			host_depth_bits = 24;
+			break;
 		default:
 			return guest_factor;
 	}
@@ -364,11 +382,13 @@ static void ApplyLiveDynamicStateValues(const CommandBuffer& buffer, DynamicStat
 		const bool  use_back    = mode.poly_offset_back_enable && !mode.cull_back;
 		const float guest_constant_factor =
 		    use_front ? poly_offset.front_offset : poly_offset.back_offset;
-		const float constant_factor = ConvertPolygonOffsetConstantFactor(
-		    guest_constant_factor, poly_offset, depth_format);
+		bool        unorm                 = false;
+		const float constant_factor       = ConvertPolygonOffsetConstantFactor(
+		    guest_constant_factor, poly_offset, depth_format,
+		    buffer.GetGraphics().depth_bias_control_enabled, unorm);
 		const float slope_factor =
 		    (use_front ? poly_offset.front_scale : poly_offset.back_scale) / 16.0f;
-		dynamic_state.SetDepthBias(constant_factor, poly_offset.clamp, slope_factor);
+		dynamic_state.SetDepthBias(constant_factor, poly_offset.clamp, slope_factor, unorm);
 	}
 	if (stencil_test_enable) {
 		RenderDepthInfo live_depth {};

@@ -109,6 +109,24 @@ void SkipsDisabledAndEmitsOnEnable() {
 	        "enabling both differing stencil faces emits enable plus front and back calls");
 	Require((state.dirty_mask & DynamicState::DirtyStencilState) == 0u,
 	        "enabling both differing stencil faces clears all stencil dirty bits");
+
+	graphics.depth_bias_control_enabled = true;
+	state.SetDepthBiasEnabled(true);
+	state.SetDepthBias(1.5f, 0.25f, 2.0f, false);
+	state.Commit(graphics, recorder);
+	const auto after_bias_float = stream.CommandCount();
+	state.SetDepthBias(1.5f, 0.25f, 2.0f, true);
+	Require((state.dirty_mask & DynamicState::DirtyDepthBias) != 0u,
+	        "switching depth bias unorm mode must mark depth bias dirty");
+	state.Commit(graphics, recorder);
+	Require(stream.CommandCount() == after_bias_float + 1u,
+	        "committing unorm depth bias emits depth bias command");
+	Require((state.dirty_mask & DynamicState::DirtyDepthBias) == 0u,
+	        "committing unorm depth bias clears dirty bit");
+
+	DynamicState copy;
+	copy.Assign(state);
+	Require(copy.depth_bias_unorm, "Assign must preserve depth_bias_unorm");
 }
 
 }

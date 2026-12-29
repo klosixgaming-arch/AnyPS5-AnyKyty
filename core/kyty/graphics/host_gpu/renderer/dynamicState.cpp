@@ -45,7 +45,12 @@ void DynamicState::CommitSlow(const GraphicContext& graphics, CommandRecorder cm
 		}
 		if (depth_bias_enabled && (mask & DirtyDepthBias)) {
 			mask &= ~DirtyDepthBias;
-			cmdbuf.setDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope);
+			if (depth_bias_unorm && graphics.depth_bias_control_enabled) {
+				cmdbuf.setDepthBias2EXT(depth_bias_constant, depth_bias_clamp, depth_bias_slope,
+				                        true);
+			} else {
+				cmdbuf.setDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope);
+			}
 		}
 	}
 	if ((mask & DirtyStencilGroup) != 0u) {

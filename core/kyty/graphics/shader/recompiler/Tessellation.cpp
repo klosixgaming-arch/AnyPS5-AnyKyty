@@ -31,7 +31,7 @@ namespace Libs::Graphics::ShaderRecompiler {
 namespace {
 
 struct TessellationAddress {
-	enum class Kind { Unknown, Affine, PackedControlPoint };
+	enum class Kind { Unknown, Affine, PackedControlPoint, OffchipBase };
 	Kind     kind        = Kind::Unknown;
 	uint32_t coefficient = 0;
 	uint32_t constant    = 0;
@@ -51,6 +51,9 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 	Registers  entry {}, registers;
 	entry[local ? 3u : 1u] =
 	    local ? Address {Kind::Affine, 1u, 0u} : Address {Kind::PackedControlPoint};
+	if (!local) {
+		entry[IR::NumVectorRegs + 2u] = {Kind::OffchipBase};
+	}
 	const auto constant = [](uint32_t value) { return Address {Kind::Affine, 0u, value}; };
 	const bool single = !local && control_points == 1u;
 	const auto patch  = single ? Address {Kind::Affine, 1u, 0u} : constant(0u);
@@ -68,7 +71,10 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 		} else if (uint32_t code = 0; CFG::ScalarOperandCode(operand, code) && code < scalars) {
 			value = registers[IR::NumVectorRegs + code];
 		}
-		if (value.kind == Kind::PackedControlPoint && operand.sdwa_sel == 0u) return patch;
+		if (value.kind == Kind::PackedControlPoint) {
+			if (operand.sdwa_sel == 0u) return patch;
+			if (operand.sdwa_sel == 1u) return point;
+		}
 		return operand.sdwa_sel == 6u ? value : Address {};
 	};
 	const auto affine = [](uint64_t coefficient, uint64_t offset) {
@@ -83,6 +89,12 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 		                    uint64_t {lhs.constant} + rhs.constant)
 		           : Address {};
 	};
+	const auto sub = [](Address lhs, Address rhs) {
+		return lhs.kind == Kind::Affine && rhs.kind == Kind::Affine && lhs.constant >= rhs.constant
+		           ? Address {Kind::Affine, lhs.coefficient - rhs.coefficient,
+		                      lhs.constant - rhs.constant}
+		           : Address {};
+	};
 	const auto multiply = [&](Address lhs, Address rhs) {
 		if ((lhs.kind == Kind::Affine && lhs.coefficient == 0u && lhs.constant == 0u) ||
 		    (rhs.kind == Kind::Affine && rhs.coefficient == 0u && rhs.constant == 0u))
@@ -93,11 +105,73 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 		                                      uint64_t {lhs.constant} * rhs.constant)
 		                             : Address {};
 	};
+	const auto shl = [&](Address lhs, Address shift) {
+		return shift.kind == Kind::Affine && shift.coefficient == 0u && shift.constant < 32u
+		           ? multiply(lhs, constant(1u << shift.constant))
+		           : Address {};
+	};
+	const uint64_t maximum = single ? 0xffu : (control_points > 0u ? control_points - 1u : 0u);
+	const auto     shr     = [&](Address lhs, Address shift) -> Address {
+		if (shift.kind != Kind::Affine || shift.coefficient != 0u || shift.constant >= 32u)
+			return {};
+		if (shift.constant == 0u) return lhs;
+		if (lhs.kind == Kind::PackedControlPoint) {
+			if (shift.constant == 8u) return point;
+			if (!single && shift.constant < 8u) return multiply(point, constant(256u >> shift.constant));
+			return {};
+		}
+		if (lhs.kind != Kind::Affine) return {};
+		if (lhs.coefficient == 0u) return constant(lhs.constant >> shift.constant);
+		const uint32_t mask = (1u << shift.constant) - 1u;
+		return (lhs.coefficient & mask) == 0u &&
+		               lhs.coefficient * maximum + lhs.constant <= UINT32_MAX
+		           ? affine(lhs.coefficient >> shift.constant, lhs.constant >> shift.constant)
+		           : Address {};
+	};
 	const auto low24 = [&](Address value) {
 		if (value.kind != Kind::Affine) return Address {};
 		if (value.coefficient == 0u) return constant(value.constant & 0xffffffu);
-		const uint64_t maximum = single ? 0xffu : control_points - 1u;
 		return value.coefficient * maximum + value.constant <= 0xffffffu ? value : Address {};
+	};
+	const auto low24_signed = [&](Address value) {
+		if (value.kind != Kind::Affine) return Address {};
+		if (value.coefficient == 0u) {
+			return value.constant <= 0x7fffffu ? value : Address {};
+		}
+		return value.coefficient * maximum + value.constant <= 0x7fffffu ? value : Address {};
+	};
+	const auto bitwise_and = [&](Address lhs, Address rhs) -> Address {
+		if (lhs.kind == Kind::PackedControlPoint || rhs.kind == Kind::PackedControlPoint) {
+			const auto mask     = lhs.kind == Kind::PackedControlPoint ? rhs : lhs;
+			const bool low_byte = mask.kind == Kind::Affine && mask.coefficient == 0u &&
+			                      (mask.constant & ~0xffu) == 0u;
+			if (mask == constant(0xffu)) return patch;
+			if (low_byte && !single) return constant(0u);
+			if (mask == constant(0x1f00u)) return multiply(point, constant(256u));
+			return {};
+		}
+		if (lhs.kind != Kind::Affine || rhs.kind != Kind::Affine) return {};
+		if (lhs.coefficient == 0u && rhs.coefficient == 0u)
+			return constant(lhs.constant & rhs.constant);
+		if (rhs.coefficient != 0u) std::swap(lhs, rhs);
+		if (rhs.coefficient == 0u && (rhs.constant & (rhs.constant + 1u)) == 0u &&
+		    uint64_t {lhs.coefficient} * maximum + lhs.constant <= rhs.constant) {
+			return lhs;
+		}
+		return {};
+	};
+	const auto bitwise_or = [&](Address lhs, Address rhs) -> Address {
+		if (lhs.kind != Kind::Affine || rhs.kind != Kind::Affine) return {};
+		if (lhs.coefficient == 0u && rhs.coefficient == 0u)
+			return constant(lhs.constant | rhs.constant);
+		if (rhs.coefficient != 0u) std::swap(lhs, rhs);
+		if (rhs.coefficient != 0u) return {};
+		if (rhs.constant == 0u) return lhs;
+		const uint32_t align = lhs.coefficient & (~lhs.coefficient + 1u);
+		if (lhs.constant < align && rhs.constant < align && (lhs.constant & rhs.constant) == 0u) {
+			return affine(lhs.coefficient, lhs.constant | rhs.constant);
+		}
+		return {};
 	};
 	std::unordered_map<uint32_t, Registers> joins, loops;
 	const auto merge = [](Registers& into, const Registers& from) {
@@ -134,7 +208,7 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 			                          inst.opcode == Opcode::BUFFER_STORE_DWORDX3 ||
 			                          inst.opcode == Opcode::BUFFER_STORE_DWORDX4;
 			const bool control_store = !local && buffer_store &&
-			                           inst.src2.kind == OperandKind::Sgpr && inst.src2.reg == 2u;
+			                           read(inst.src2).kind == Kind::OffchipBase;
 			if ((local && local_store) || control_store) {
 				const auto address = read(inst.src0);
 				if (address.kind != Kind::Affine) {
@@ -151,20 +225,26 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 					patch_end        = std::max(patch_end, begin + 4u * inst.data_dwords);
 				}
 			}
+			const auto scalar_src = inst.opcode == Opcode::S_MOV_B32 ? read(inst.src0) : Address {};
 			for (uint32_t code = 0; code < scalars; code++) {
 				auto& scalar = registers[IR::NumVectorRegs + code];
 				if (scalar != Address {} && CFG::MayWriteScalarRegister(inst, code, 64u))
 					scalar = {};
 			}
-			if (uint32_t code = 0; inst.opcode == Opcode::S_MOVK_I32 &&
-			                       CFG::ScalarOperandCode(inst.dst, code) && code < scalars)
-				registers[IR::NumVectorRegs + code] = constant(inst.src0.value);
+			if (uint32_t code = 0; CFG::ScalarOperandCode(inst.dst, code) && code < scalars) {
+				if (inst.opcode == Opcode::S_MOVK_I32) {
+					registers[IR::NumVectorRegs + code] = constant(inst.src0.value);
+				} else if (inst.opcode == Opcode::S_MOV_B32) {
+					registers[IR::NumVectorRegs + code] = scalar_src;
+				}
+			}
 			if (local_store || buffer_store || inst.dst.kind != OperandKind::Vgpr) continue;
 			const auto lhs   = read(inst.src0);
 			const auto rhs   = read(inst.src1);
 			const auto third = read(inst.src2);
 			Address    value;
 			switch (inst.opcode) {
+				case Opcode::V_MOV_B32: value = lhs; break;
 				case Opcode::V_BFE_U32:
 					if (lhs.kind == Kind::PackedControlPoint && rhs.kind == Kind::Affine &&
 					    rhs.coefficient == 0u && third.kind == Kind::Affine &&
@@ -173,37 +253,32 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 						if (rhs.constant == 0u && third.constant == 8u) value = patch;
 					}
 					break;
-				case Opcode::V_AND_B32: {
-					const auto mask = lhs.kind == Kind::PackedControlPoint ? rhs
-					                : rhs.kind == Kind::PackedControlPoint ? lhs
-					                                                       : Address {};
-					const bool low_byte = mask.kind == Kind::Affine && mask.coefficient == 0u &&
-					                      (mask.constant & ~0xffu) == 0u;
-					if (mask == constant(0xffu)) value = patch;
-					else if (low_byte && !single) value = constant(0u);
-					if (mask == constant(0x1f00u)) value = multiply(point, constant(256u));
-					break;
-				}
-				case Opcode::V_ADD_NC_U32: value = add(lhs, rhs); break;
+				case Opcode::V_AND_B32: value = bitwise_and(lhs, rhs); break;
+				case Opcode::V_OR_B32: value = bitwise_or(lhs, rhs); break;
+				case Opcode::V_AND_OR_B32: value = bitwise_or(bitwise_and(lhs, rhs), third); break;
+				case Opcode::V_LSHL_OR_B32: value = bitwise_or(shl(lhs, rhs), third); break;
+				case Opcode::V_ADD_NC_U32:
+				case Opcode::V_ADD_I32: value = add(lhs, rhs); break;
+				case Opcode::V_ADD3_U32: value = add(add(lhs, rhs), third); break;
 				case Opcode::V_MUL_LO_U32: value = multiply(lhs, rhs); break;
 				case Opcode::V_MUL_U32_U24: value = multiply(low24(lhs), low24(rhs)); break;
+				case Opcode::V_MUL_I32_I24:
+					value = multiply(low24_signed(lhs), low24_signed(rhs));
+					break;
 				case Opcode::V_MAD_U32_U24:
 					value = add(multiply(low24(lhs), low24(rhs)), third);
 					break;
-				case Opcode::V_LSHL_ADD_U32:
-					if (rhs.kind == Kind::Affine && rhs.coefficient == 0u && rhs.constant < 32u)
-						value = add(multiply(lhs, constant(1u << rhs.constant)), third);
+				case Opcode::V_MAD_I32_I24:
+					value = add(multiply(low24_signed(lhs), low24_signed(rhs)), third);
 					break;
-				case Opcode::V_LSHLREV_B32:
-					if (lhs.kind == Kind::Affine && lhs.coefficient == 0u && lhs.constant < 32u)
-						value = multiply(rhs, constant(1u << lhs.constant));
-					break;
-				case Opcode::V_SUB_NC_U32:
-					if (lhs.kind == Kind::Affine && rhs.kind == Kind::Affine &&
-					    lhs.constant >= rhs.constant)
-						value = {Kind::Affine, lhs.coefficient - rhs.coefficient,
-						         lhs.constant - rhs.constant};
-					break;
+				case Opcode::V_LSHL_ADD_U32: value = add(shl(lhs, rhs), third); break;
+				case Opcode::V_ADD_LSHL_U32: value = shl(add(lhs, rhs), third); break;
+				case Opcode::V_LSHL_B32: value = shl(lhs, rhs); break;
+				case Opcode::V_LSHLREV_B32: value = shl(rhs, lhs); break;
+				case Opcode::V_LSHR_B32: value = shr(lhs, rhs); break;
+				case Opcode::V_LSHRREV_B32: value = shr(rhs, lhs); break;
+				case Opcode::V_SUB_NC_U32: value = sub(lhs, rhs); break;
+				case Opcode::V_SUBREV_NC_U32: value = sub(rhs, lhs); break;
 				default: break;
 			}
 			if (inst.dst.sdwa_sel != 6u || inst.dst.op_sel || inst.dst.omod || inst.dst.clamp ||
@@ -257,7 +332,8 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 	const auto opcode = source->GetOpcode();
 	if (opcode != ValueOpcode::IAdd32 && opcode != ValueOpcode::ISub32 &&
 	    opcode != ValueOpcode::IMul32 && opcode != ValueOpcode::ShiftLeftLogical32 &&
-	    opcode != ValueOpcode::ShiftRightLogical32 && opcode != ValueOpcode::BitFieldUExtract)
+	    opcode != ValueOpcode::ShiftRightLogical32 && opcode != ValueOpcode::BitFieldUExtract &&
+	    opcode != ValueOpcode::BitwiseOr32)
 		return value;
 	std::array<Value, 3> args;
 	bool                 changed = false;
@@ -275,6 +351,26 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 	}
 	resolved.emplace(source, value);
 	return value;
+}
+
+uint32_t ConstantOffset(IR::Value value, uint32_t depth = 0u) {
+	if (depth >= 16u) return 0u;
+	value = value.Resolve();
+	if (value.IsImmediate()) return value.U32();
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr) return 0u;
+	switch (inst->GetOpcode()) {
+		case IR::ValueOpcode::IAdd32:
+			return ConstantOffset(inst->Arg(0), depth + 1u) +
+			       ConstantOffset(inst->Arg(1), depth + 1u);
+		case IR::ValueOpcode::ISub32:
+			return ConstantOffset(inst->Arg(0), depth + 1u) -
+			       ConstantOffset(inst->Arg(1), depth + 1u);
+		case IR::ValueOpcode::SelectU32:
+			return std::max(ConstantOffset(inst->Arg(1), depth + 1u),
+			                ConstantOffset(inst->Arg(2), depth + 1u));
+		default: return 0u;
+	}
 }
 
 #if defined(ANYPS5_KYTY)
@@ -1407,12 +1503,14 @@ bool LowerTessellationMemory(IR::Program& program, const CompileOptions& options
 						                      inst.Flags<MemoryFlags>().pc);
 					}
 #endif
-					if (address.IsImmediate() &&
-					    address.U32() >= tess.hs_stride * tess.output_control_points) {
-						const auto begin = address.U32() + memory.offset;
-						EXIT_NOT_IMPLEMENTED(begin < tess.patch_base ||
+					const uint64_t control_end =
+					    uint64_t {tess.hs_stride} * tess.output_control_points;
+					const uint64_t begin = ConstantOffset(address) + memory.offset;
+					if (begin >= control_end &&
+					    (address.IsImmediate() || static_cast<int32_t>(begin) >= 0)) {
+						EXIT_NOT_IMPLEMENTED(tess.patch_size == 0u || begin < tess.patch_base ||
 						                     begin + 4u * components >
-						                         tess.patch_base + tess.patch_size);
+						                         uint64_t {tess.patch_base} + tess.patch_size);
 						kind = output ? TessellationAttribute::PatchOutput
 						              : TessellationAttribute::PatchInput;
 #if defined(ANYPS5_KYTY)
