@@ -665,7 +665,12 @@ private:
 						break;
 					case spv::OpFunctionCall: f.callees.push_back(Operand(inst, 0)); break;
 					default:
-						if (inst.op >= spv::OpAtomicLoad && inst.op <= spv::OpAtomicXor &&
+						if (((inst.op >= spv::OpAtomicLoad && inst.op <= spv::OpAtomicXor) ||
+						     inst.op == spv::OpAtomicFlagTestAndSet ||
+						     inst.op == spv::OpAtomicFlagClear ||
+						     inst.op == spv::OpAtomicFMinEXT ||
+						     inst.op == spv::OpAtomicFMaxEXT ||
+						     inst.op == spv::OpAtomicFAddEXT) &&
 						    !IsFaultPointer(Operand(inst, 0))) {
 							f.writes = true;
 						}

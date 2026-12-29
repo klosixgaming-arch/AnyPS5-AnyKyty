@@ -191,6 +191,7 @@ bool IsDsWriteOpcode(Opcode opcode) {
 		case Opcode::DS_WRITE2_B64:
 		case Opcode::DS_WRITE2ST64_B64:
 		case Opcode::DS_WRITE_B32:
+		case Opcode::DS_WRITE_ADDTID_B32:
 		case Opcode::DS_WRITE_B64:
 		case Opcode::DS_WRITE_B96:
 		case Opcode::DS_WRITE_B128: return true;

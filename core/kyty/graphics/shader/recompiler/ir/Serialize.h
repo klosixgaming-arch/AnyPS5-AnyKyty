@@ -228,7 +228,11 @@ void Io(Stream& io, Object& object) {
 	       Y, Z, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, extra_sources, indexed_buffer_reads, reads_queue_id] = object;
 	IoAll(io, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z);
 	if constexpr (requires { io.shader_info_has_relative_vgprs; }) {
-		if (io.shader_info_has_relative_vgprs) IoAll(io, relative_vgprs);
+		if (io.shader_info_has_relative_vgprs) {
+			IoAll(io, relative_vgprs);
+		} else if constexpr (Reading<Stream>) {
+			relative_vgprs = {};
+		}
 	} else {
 		IoAll(io, relative_vgprs);
 	}

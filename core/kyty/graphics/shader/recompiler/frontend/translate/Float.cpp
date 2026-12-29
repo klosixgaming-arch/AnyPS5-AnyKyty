@@ -341,7 +341,7 @@ void Translator::FloatTernary(const Decoder::Instruction& inst, IR::ValueOpcode 
 }
 
 void Translator::V_FREXP_MANT_F32(const Decoder::Instruction& inst) {
-	const auto bits = ReadU32(inst.src0);
+	const auto bits = ir.BitCastU32(IR::F32(ReadOperand(inst.src0, IR::Type::F32)));
 	const auto exponent =
 	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract, {bits, IR::Value(23u), IR::Value(8u)}));
 	const auto mantissa = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x007fffffu)));
