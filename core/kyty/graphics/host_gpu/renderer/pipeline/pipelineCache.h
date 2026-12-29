@@ -1569,8 +1569,9 @@ private:
 	void StorePipeline(const GraphicsPipelineKey& key);
 	void StoreNativePipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages);
 	bool ResolveTessellationLayout(const HW::ShaderRegisters& sh, const ShaderParams& ls,
-	                               const ShaderParams& hs, uint64_t address, bool lookup_only,
-	                               ShaderTessellationInputInfo& tess) KYTY_REQUIRES(m_program_lock);
+	                               const ShaderParams& hs, uint64_t address, uint32_t wave_size,
+	                               bool lookup_only, ShaderTessellationInputInfo& tess)
+	    KYTY_REQUIRES(m_program_lock);
 	void StoreLayout(uint64_t key, const ShaderTessellationInputInfo& layout);
 	[[nodiscard]] ModuleMap MapModules() const KYTY_REQUIRES(m_program_lock);
 	bool CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,

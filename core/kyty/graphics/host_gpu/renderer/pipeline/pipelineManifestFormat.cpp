@@ -1541,7 +1541,7 @@ std::string PipelineLinkError(const ManifestPipeline&         pipeline,
 		return fmt::format("patches of {} points where its draws have {}", points, drawn);
 	}
 #if defined(ANYPS5_KYTY)
-	if (const uint32_t merged = s.merged_hull; merged != (tessellation ? vertex.tess.merged_hull : 0u)) {
+	if (const uint32_t merged = s.merged_hull; merged != (tessellation && vertex.tess.merged_hull == 1u ? 1u : 0u)) {
 		return fmt::format("a {} hull key where its stages are {}", merged != 0 ? "merged" : "split",
 		                   merged != 0 ? "split" : "merged");
 	}

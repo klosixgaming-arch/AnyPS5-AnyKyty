@@ -1381,7 +1381,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
 			                      builtin(IR::StageInputKind::InstanceIndex));
 #if defined(ANYPS5_KYTY)
-			if (options.input_info.vertex->tess.merged_hull != 0) {
+			if (options.input_info.vertex->tess.merged_hull == 1u) {
 				const auto kind =
 				    IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::LocalOutput));
 				entry_ir.Emit(IR::ValueOpcode::SetTessellationAttribute,
@@ -1410,7 +1410,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			    entry_ir.ShiftLeftLogical(builtin(IR::StageInputKind::InvocationId),
 			                              IR::U32(IR::Value(8u))));
 #if defined(ANYPS5_KYTY)
-			if (tess.merged_hull != 0) {
+			if (tess.merged_hull == 1u) {
 				const auto kind =
 				    IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::ControlInput));
 				const auto invocation = builtin(IR::StageInputKind::InvocationId);

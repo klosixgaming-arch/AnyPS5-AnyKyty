@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/WholeHull.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -1176,9 +1177,9 @@ void RequireMergedHullLimits(const ShaderTessellationInputInfo& info,
 #endif
 
 bool AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<const uint32_t> control,
-                                 ShaderTessellationInputInfo& info) {
+                                 ShaderTessellationInputInfo& info, uint32_t wave_size) {
 #if defined(ANYPS5_KYTY)
-	if (info.merged_hull != 0) {
+	if (info.merged_hull == 1u) {
 		RequireMergedHullControlPoints(info);
 		Decoder::Program merged;
 		Decoder::DecodeProgram(control, merged);
@@ -1190,6 +1191,22 @@ bool AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<cons
 		     info.hs_stride, info.patch_base, info.patch_size);
 		return true;
 	}
+	if (info.merged_hull == 2u || IsWholeHullProgram(local, ShaderType::Local)) {
+		info.merged_hull = 2u;
+		const bool same  = info.input_control_points == info.output_control_points;
+		const auto local_program = DecodeHullPart(local, ShaderType::Local, wave_size, same);
+		const auto control_program =
+		    DecodeHullPart(control, ShaderType::TessellationControl, wave_size, same);
+		ReflectTessellationLayout(local_program, true, info);
+		ReflectTessellationLayout(control_program, false, info);
+		LOGF("Split whole hull tessellation interface: input_cp=%u output_cp=%u ls_stride=%u "
+		     "hs_stride=%u patch_base=0x%x patch_size=%u\n",
+		     info.input_control_points, info.output_control_points, info.ls_stride,
+		     info.hs_stride, info.patch_base, info.patch_size);
+		return true;
+	}
+#else
+	(void)wave_size;
 #endif
 	const auto       local_program = Decoder::DecodeFrontProgram(local);
 	Decoder::Program control_program;
@@ -1219,7 +1236,7 @@ bool LowerTessellationMemory(IR::Program& program, const CompileOptions& options
 	};
 	const auto& tess = options.input_info.vertex->tess;
 #if defined(ANYPS5_KYTY)
-	const bool merged = options.stage == ShaderType::TessellationControl && tess.merged_hull != 0;
+	const bool merged = options.stage == ShaderType::TessellationControl && tess.merged_hull == 1u;
 	if (merged) {
 		RequireMergedHullControlPoints(tess);
 		RequireMergedHullBarriers(program);

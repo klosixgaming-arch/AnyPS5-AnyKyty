@@ -192,7 +192,7 @@ PipelineStaticParameters LibraryStaticParameters(const HW::Context& context, con
 	params.polygon_mode = ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back);
 	if (tessellation) {
 		params.patch_control_points = tess.input_control_points;
-		params.merged_hull          = tess.merged_hull;
+		params.merged_hull          = tess.merged_hull == 1u ? 1u : 0u;
 	} else if (rect_list) {
 		params.patch_control_points = 3;
 	}

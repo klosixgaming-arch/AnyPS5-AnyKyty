@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
+#include "graphics/shader/recompiler/WholeHull.h"
 #include "graphics/shader/shaderCompiler.h"
 
 #include <spirv-tools/libspirv.hpp>
@@ -78,6 +79,9 @@ struct Variant {
 	std::vector<uint32_t>   stores;
 	std::vector<uint32_t>   loop;
 	std::vector<uint32_t>   factor_prefix;
+	std::vector<uint32_t>   local_prefix;
+	std::vector<uint32_t>   local_after_addr;
+	uint32_t                local_write0_src = LocalWrites[1];
 };
 
 enum class QuadFactor {
@@ -158,9 +162,12 @@ std::vector<uint32_t> HullPart(const Variant& variant) {
 std::vector<uint32_t> LocalPart(const Variant& variant) {
 	std::vector<uint32_t> code;
 	Append(code, LocalBody);
+	Append(code, variant.local_prefix);
 	code.push_back(LocalAddress);
+	Append(code, variant.local_after_addr);
 	code.push_back(variant.local_write0);
-	Append(code, std::span(LocalWrites).subspan(1));
+	code.push_back(variant.local_write0_src);
+	Append(code, std::span(LocalWrites).subspan(2));
 	if (variant.local_barrier) code.push_back(Barrier);
 	if (!variant.implicit_handoff) code.push_back(WaitLds);
 	return code;
@@ -815,7 +822,106 @@ void RequireSplitForm() {
 	        "a split hull program got per-control-point shared records");
 }
 
+std::vector<uint32_t> UnsplittableMerged() {
+	return Merged({.factor_head  = {0x7e30030eu, FactorMoves[1], FactorMoves[2]},
+	               .local_prefix = {0x7e1c0304u}});
+}
+
+std::vector<uint32_t> CarryMerged() {
+	return Merged({.factor_head = {0x7e300309u, FactorMoves[1], FactorMoves[2]}});
+}
+
+void RequireWholeHullSplit() {
+	const auto code = Merged();
+	Require(Recompiler::IsWholeHullProgram(code, ShaderType::Local) &&
+	            Recompiler::IsWholeHullProgram(code, ShaderType::TessellationControl) &&
+	            !Recompiler::IsWholeHullProgram(SplitFront(), ShaderType::Local) &&
+	            !Recompiler::IsWholeHullProgram(SplitBack(), ShaderType::TessellationControl),
+	        "whole-hull program detection misclassified merged or split hull binaries");
+	Require(Recompiler::WholeHullSplitMask(code) == 0x0fu,
+	        "a plain whole-hull program was not splittable across wave32/wave64 and point counts");
+
+	const auto tess = Analyzed(code, code, 3u, 3u, false);
+	Require(tess.ls_stride == 32u && tess.hs_stride == 16u && tess.patch_base == 0x7ff0u &&
+	            tess.patch_size == 8u && tess.merged_hull == 2u,
+	        "the split whole-hull layout changed");
+	const auto local = Compile(ShaderType::Local, code, tess);
+	RequireValid(local.spirv, "the local stage of a split whole-hull program");
+	const auto vertex = Parse(local.spirv);
+	Require(Find(vertex, spv::StorageClassOutput, 0u, false).Is(0u, 4u),
+	        "the local stage of a split whole-hull program does not write its LDS as vertex "
+	        "outputs" +
+	            vertex.Describe());
+	const auto hull = Compile(ShaderType::TessellationControl, code, tess);
+	RequireValid(hull.spirv, "the control stage of a split whole-hull program");
+	const auto control = Parse(hull.spirv);
+	Require(Find(control, spv::StorageClassInput, 0u, false).Is(7u, 0u) &&
+	            Find(control, spv::StorageClassOutput, 1u, false).id == 0u &&
+	            Find(control, spv::StorageClassOutput, 1u, true).Is(0u, 2u),
+	        "the control stage of a split whole-hull program does not read LDS as vertex inputs" +
+	            control.Describe());
+	uint32_t lds = 0;
+	Require(SharedAccesses(hull.program, lds).empty() && lds == 0u,
+	        "a split whole-hull program left per-control-point shared records");
+
+	const auto more_inputs = Analyzed(code, code, 4u, 3u, false);
+	RequireValid(Compile(ShaderType::Local, code, more_inputs).spirv,
+	             "the local stage of a 4-to-3 split whole-hull program");
+	const auto more_hull = Compile(ShaderType::TessellationControl, code, more_inputs);
+	RequireValid(more_hull.spirv, "the control stage of a 4-to-3 split whole-hull program");
+	Require(Parse(more_hull.spirv).output_vertices == 3u,
+	        "a 4-to-3 split whole-hull program did not emit 3 output vertices");
+
+	const auto wqm_ls = Merged({.local_prefix = {0x7d820c80u, 0xbe960a6au, 0xbe981016u, 0x7e0e0218u}});
+	const auto wqm_merged_tess = Analyzed(wqm_ls, wqm_ls, 3u, 3u, true);
+	RequireRefusal(
+	    [&] { static_cast<void>(Compile(ShaderType::TessellationControl, wqm_ls, wqm_merged_tess)); },
+	    "uses a lane mask other than its own lane's bit",
+	    "a merged hull program with s_wqm_b64 in its local stage");
+	Require(Recompiler::WholeHullSplitMask(wqm_ls) == 0x0fu,
+	        "a whole-hull program with s_wqm_b64 in its local stage did not split");
+	const auto wqm_split_tess = Analyzed(wqm_ls, wqm_ls, 3u, 3u, false);
+	const auto wqm_local      = Compile(ShaderType::Local, wqm_ls, wqm_split_tess);
+	const auto wqm_hull       = Compile(ShaderType::TessellationControl, wqm_ls, wqm_split_tess);
+	RequireValid(wqm_local.spirv, "the local stage of a split whole-hull program with s_wqm_b64");
+	RequireValid(wqm_hull.spirv, "the control stage of a split whole-hull program with s_wqm_b64");
+	Require(!Has(Parse(wqm_hull.spirv), spv::CapabilityGroupNonUniform),
+	        "the control stage of a split whole-hull program kept the local stage's subgroup op");
+
+	const auto carry = CarryMerged();
+	Require(Recompiler::WholeHullSplitMask(carry) == 0x0au,
+	        "a whole-hull program carrying an LDS-stored LS register did not restrict splitting to "
+	        "matching input/output control point counts");
+	std::string refusal;
+	Require(!Recompiler::TryDecodeHullPart(carry, ShaderType::TessellationControl, 64u, false,
+	                                       &refusal)
+	             .has_value() &&
+	            refusal.find("reads v9") != std::string::npos,
+	        "carry splitting did not refuse when input and output control point counts differ");
+	const auto carry_tess = Analyzed(carry, carry, 3u, 3u, false);
+	RequireValid(Compile(ShaderType::Local, carry, carry_tess).spirv,
+	             "the local stage of a register-carry whole-hull program");
+	RequireValid(Compile(ShaderType::TessellationControl, carry, carry_tess).spirv,
+	             "the control stage of a register-carry whole-hull program");
+
+	const auto divergent_carry = Merged({.factor_head  = {0x7e300309u, FactorMoves[1], FactorMoves[2]},
+	                                     .local_prefix = {0x7d820c80u, 0xbe94246au}});
+	Require(Recompiler::WholeHullSplitMask(divergent_carry) == 0u,
+	        "register-carry splitting converted a DS_WRITE executed under divergent LS EXEC");
+
+	const auto overlap_carry = Merged({.factor_head      = {0x7e300309u, FactorMoves[1], FactorMoves[2]},
+	                                   .local_after_addr = {0x7e10030au},
+	                                   .local_write0_src = 0x00000808u});
+	Require(Recompiler::WholeHullSplitMask(overlap_carry) == 0u,
+	        "register-carry splitting converted a DS_WRITE whose address overlaps its data vector");
+
+	Require(Recompiler::WholeHullSplitMask(UnsplittableMerged()) == 0u,
+	        "an unsplittable whole-hull program reading an unstored LS VGPR reported splittable");
+}
+
 alignas(256) std::array<uint32_t, 128> g_merged {};
+alignas(256) std::array<uint32_t, 128> g_unsplittable {};
+alignas(256) std::array<uint32_t, 128> g_carry {};
 alignas(256) std::array<uint32_t, 64>  g_front {};
 alignas(256) std::array<uint32_t, 128> g_back {};
 alignas(256) std::array<uint32_t, 4>   g_domain {EndProgram};
@@ -834,8 +940,13 @@ uint64_t Register(std::span<uint32_t> storage, std::span<const uint32_t> code,
 void RequireDetection() {
 	ShaderInit();
 	ShaderUserData users {};
-	const auto merged_code = Merged();
+	const auto merged_code       = Merged();
+	const auto unsplittable_code = UnsplittableMerged();
+	const auto carry_code        = CarryMerged();
 	const auto merged = Register(g_merged, merged_code, Prospero::ShaderBinaryType::kHs, &users);
+	const auto unsplittable =
+	    Register(g_unsplittable, unsplittable_code, Prospero::ShaderBinaryType::kHs, &users);
+	const auto carry  = Register(g_carry, carry_code, Prospero::ShaderBinaryType::kHs, &users);
 	const auto front  = Register(g_front, SplitFront(), Prospero::ShaderBinaryType::kHsFront, &users);
 	const auto back   = Register(g_back, SplitBack(), Prospero::ShaderBinaryType::kHsBack, &users);
 	const auto domain = Register(g_domain, std::span(g_domain).first(1),
@@ -856,14 +967,45 @@ void RequireDetection() {
 	regs.hs_regs.rsrc2.user_sgpr  = 4u;
 	regs.hs_user_sgpr.value[2]    = 0x1234u;
 	std::array<ShaderVertexInputInfo, 3> info;
-	const auto params = PrepareTessellationPrograms(regs, context, info);
+	const auto split_whole = PrepareTessellationPrograms(regs, context, info);
+	Require(info[0].tess.merged_hull == 2u && info[1].tess.merged_hull == 2u &&
+	            info[2].tess.merged_hull == 2u && info[0].tess.input_control_points == 3u &&
+	            info[0].tess.output_control_points == 3u,
+	        "a splittable type 3 whole-hull program was not prepared in split form");
+	Require(split_whole[0].code.data() == g_merged.data() &&
+	            split_whole[1].code.data() == g_merged.data() &&
+	            split_whole[1].code.size() == merged_code.size() &&
+	            split_whole[0].hash == split_whole[1].hash,
+	        "the local and control stages of a split whole hull do not refer to the one program");
+	Require(split_whole[1].user_data_count == 12u && split_whole[1].user_data[10] == 0x1234u &&
+	            split_whole[1].user_data[0] == 0u && split_whole[1].user_data[1] == 0u &&
+	            split_whole[0].user_data_count == 4u && split_whole[0].user_data[2] == 0x1234u,
+	        "the stages of a split whole hull lost the hull user data layout");
+
+	regs.ls_regs.data_addr = carry;
+	info                   = {};
+	static_cast<void>(PrepareTessellationPrograms(regs, context, info));
+	Require(info[0].tess.merged_hull == 2u,
+	        "a register-carry whole-hull program did not split when input and output counts match");
+	context.SetLsHsConfig((ControlPoints << 8u) | (4u << 14u));
+	info = {};
+	static_cast<void>(PrepareTessellationPrograms(regs, context, info));
+	Require(info[0].tess.merged_hull == 1u,
+	        "a register-carry whole-hull program did not fall back to merged when counts differ");
+	context.SetLsHsConfig((ControlPoints << 8u) | (ControlPoints << 14u));
+
+	regs.ls_regs.data_addr = unsplittable;
+	info                   = {};
+	const auto params      = PrepareTessellationPrograms(regs, context, info);
 	Require(info[0].tess.merged_hull == 1u && info[1].tess.merged_hull == 1u &&
 	            info[2].tess.merged_hull == 1u && info[0].tess.input_control_points == 3u &&
 	            info[0].tess.output_control_points == 3u,
-	        "a registered type 3 program in the LS slot with no HS program was not prepared as "
-	        "a merged hull");
-	Require(params[0].code.data() == g_merged.data() && params[1].code.data() == g_merged.data() &&
-	            params[1].code.size() == merged_code.size() && params[0].hash == params[1].hash,
+	        "an unsplittable type 3 program in the LS slot with no HS program did not fall back "
+	        "to a merged hull");
+	Require(params[0].code.data() == g_unsplittable.data() &&
+	            params[1].code.data() == g_unsplittable.data() &&
+	            params[1].code.size() == unsplittable_code.size() &&
+	            params[0].hash == params[1].hash,
 	        "the local and control stages of a merged hull do not refer to the one program");
 	Require(params[1].user_data_count == 12u && params[1].user_data[10] == 0x1234u &&
 	            params[1].user_data[0] == 0u && params[1].user_data[1] == 0u &&
@@ -970,15 +1112,22 @@ int NoDevice(const char* why) {
 
 int DrawMergedHull() {
 	using Stages      = std::array<std::vector<uint32_t>, 4>;
-	const auto code   = Merged();
-	const auto tess   = Analyzed(code, code, 3u, 3u, true);
-	const auto front  = SplitFront();
-	const auto back   = SplitBack();
-	const auto halves = Analyzed(front, back, 3u, 3u, false);
+	const auto code       = Merged();
+	const auto tess       = Analyzed(code, code, 3u, 3u, true);
+	const auto whole_tess = Analyzed(code, code, 3u, 3u, false);
+	const auto front      = SplitFront();
+	const auto back       = SplitBack();
+	const auto halves     = Analyzed(front, back, 3u, 3u, false);
 	const Stages merged_stages {
 	    Compile(ShaderType::Local, code, tess).spirv,
 	    Compile(ShaderType::TessellationControl, code, tess).spirv,
 	    Compile(ShaderType::TessellationEvaluation, Domain, tess).spirv,
+	    {Fill.begin(), Fill.end()},
+	};
+	const Stages whole_split_stages {
+	    Compile(ShaderType::Local, code, whole_tess).spirv,
+	    Compile(ShaderType::TessellationControl, code, whole_tess).spirv,
+	    Compile(ShaderType::TessellationEvaluation, Domain, whole_tess).spirv,
 	    {Fill.begin(), Fill.end()},
 	};
 	const Stages split_stages {
@@ -1268,9 +1417,13 @@ int DrawMergedHull() {
 	return covered;
 	};
 	const auto merged_pixels = draw(merged_stages, PatchIndices, 3u, "merged");
+	std::array<uint8_t, PixelBytes> reference;
+	std::memcpy(reference.data(), bytes, reference.size());
+	const auto whole_split_pixels = draw(whole_split_stages, PatchIndices, 3u, "split whole");
+	Require(std::memcmp(reference.data(), bytes, reference.size()) == 0,
+	        "splitting a whole hull program changed the draw's pixels");
 	const auto split_pixels  = draw(split_stages, PatchIndices, 3u, "split");
 	draw(explicit_stages, WaveLocalPatchIndices, 4u, "four-point explicit handoff");
-	std::array<uint8_t, PixelBytes> reference;
 	std::memcpy(reference.data(), bytes, reference.size());
 	draw(implicit_stages, WaveLocalPatchIndices, 4u, "four-point implicit handoff");
 	Require(std::memcmp(reference.data(), bytes, reference.size()) == 0,
@@ -1287,8 +1440,9 @@ int DrawMergedHull() {
 	device.freeMemory(image_memory);
 	device.destroy();
 	instance.destroy();
-	std::printf("kyty_shim_merged_hull_draw: ok, merged %u and split %u of 4096 pixels on %s\n",
-	            merged_pixels, split_pixels, name.c_str());
+	std::printf("kyty_shim_merged_hull_draw: ok, merged %u, split-whole %u and split %u of 4096 "
+	            "pixels on %s\n",
+	            merged_pixels, whole_split_pixels, split_pixels, name.c_str());
 	return 0;
 }
 
@@ -1307,6 +1461,7 @@ int main(int argc, char** argv) {
 	RequireRingReadOrder();
 	RequireLimits();
 	RequireSplitForm();
+	RequireWholeHullSplit();
 	RequireDetection();
 	std::puts("kyty_shim_merged_hull: ok");
 	return 0;

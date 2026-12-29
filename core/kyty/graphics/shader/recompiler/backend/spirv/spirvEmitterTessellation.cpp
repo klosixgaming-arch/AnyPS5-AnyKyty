@@ -68,7 +68,7 @@ uint32_t TessellationStride(const ShaderTessellationInputInfo& tess,
 	using Attribute = IR::TessellationAttribute;
 	if (kind == Attribute::ControlShared) return tess.ls_stride;
 	if (kind != Attribute::LocalOutput && kind != Attribute::ControlInput) return tess.hs_stride;
-	return tess.merged_hull != 0 ? IR::MergedHullRecordBytes : tess.ls_stride;
+	return tess.merged_hull == 1u ? IR::MergedHullRecordBytes : tess.ls_stride;
 }
 #endif
 
@@ -195,7 +195,7 @@ void DefineTessellationInterfaces(EmitterState& state) {
 		} else {
 #if defined(ANYPS5_KYTY)
 			const auto control = (tess.hs_stride + 15u) / 16u;
-			const auto shared  = tess.merged_hull != 0 ? (tess.ls_stride + 15u) / 16u : 0u;
+			const auto shared  = tess.merged_hull == 1u ? (tess.ls_stride + 15u) / 16u : 0u;
 			state.builder.AddAnnotation(
 			    spv::OpDecorate, variable, spv::DecorationLocation,
 			    patch                              ? control + shared

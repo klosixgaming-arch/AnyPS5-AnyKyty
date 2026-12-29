@@ -1,4 +1,7 @@
 #include "graphics/shader/shader.h"
+#if defined(ANYPS5_KYTY)
+#include "graphics/shader/recompiler/WholeHull.h"
+#endif
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -44,6 +47,9 @@ struct ShaderMapData: ShaderMappedData {
 	ShaderVertexMetadata vertex;
 	const char*          vertex_error = nullptr;
 	uint32_t binary_size_bytes = 0;
+#if defined(ANYPS5_KYTY)
+	uint8_t whole_hull_split_mask = 0;
+#endif
 };
 
 struct ShaderMapEntry {
@@ -132,6 +138,12 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	mapped.code_size_bytes   = ShaderProgramSize(binary, data.code_size_bytes);
 	mapped.binary_size_bytes = data.code_size_bytes;
 	const auto hash = XXH3_64bits(binary, mapped.code_size_bytes);
+#if defined(ANYPS5_KYTY)
+	if (data.type == Prospero::ShaderBinaryType::kHs) {
+		mapped.whole_hull_split_mask = ShaderRecompiler::WholeHullSplitMask(
+		    std::span(binary, mapped.code_size_bytes / sizeof(uint32_t)));
+	}
+#endif
 	mapped.vertex_error =
 	    ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, mapped.vertex);
 	if (mapped.registration.has_vertex) {
@@ -425,7 +437,7 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	if (info.tess.input_control_points != 0) {
 		const auto& tess = info.tess;
 #if defined(ANYPS5_KYTY)
-		*out++ = tess.output_control_points | (tess.merged_hull << 31u);
+		*out++ = tess.output_control_points | ((tess.merged_hull & 3u) << 30u);
 #else
 		*out++ = tess.output_control_points;
 #endif
@@ -623,20 +635,27 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	const auto& sh        = context.GetShaderRegisters();
 	const auto [local, local_hash] = ShaderGetMappedData(regs.ls_regs.data_addr, "ShaderGetInputInfoLS():");
 #if defined(ANYPS5_KYTY)
-	const bool merged_hull = local.type == Prospero::ShaderBinaryType::kHs;
-	if (merged_hull && regs.hs_regs.data_addr != 0) {
+	const bool whole_hull = local.type == Prospero::ShaderBinaryType::kHs;
+	if (whole_hull && regs.hs_regs.data_addr != 0) {
 		EXIT("merged hull program 0x%016" PRIx64 " is bound with a hull program 0x%016" PRIx64 "\n",
 		     regs.ls_regs.data_addr, regs.hs_regs.data_addr);
 	}
-	const uint64_t control_addr = merged_hull ? regs.ls_regs.data_addr : regs.hs_regs.data_addr;
+	const uint64_t control_addr = whole_hull ? regs.ls_regs.data_addr : regs.hs_regs.data_addr;
 	const auto [control, control_hash] = ShaderGetMappedData(control_addr, "ShaderGetInputInfoHS():");
 	const auto [evaluation, evaluation_hash] = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoTES():");
-	EXIT_NOT_IMPLEMENTED((!merged_hull && (local.type != Prospero::ShaderBinaryType::kHsFront ||
-	                                       control.type != Prospero::ShaderBinaryType::kHsBack)) ||
+	EXIT_NOT_IMPLEMENTED((!whole_hull && (local.type != Prospero::ShaderBinaryType::kHsFront ||
+	                                      control.type != Prospero::ShaderBinaryType::kHsBack)) ||
 	                     evaluation.type != Prospero::ShaderBinaryType::kGs);
 	const auto stages = context.GetShaderStages();
 	EXIT_NOT_IMPLEMENTED((stages & 0x4u) == 0);
-	EXIT_IF(!merged_hull && regs.hs_regs.user_data_addr == 0);
+	EXIT_IF(!whole_hull && regs.hs_regs.user_data_addr == 0);
+	const uint32_t ls_hs_wave_size = (stages & 0x00200000u) != 0 ? 32u : 64u;
+	const uint32_t input_cp        = (sh.m_vgtLsHsConfig >> 8u) & 0x3fu;
+	const uint32_t output_cp       = (sh.m_vgtLsHsConfig >> 14u) & 0x3fu;
+	const uint8_t  split_bit       = static_cast<uint8_t>(
+	    1u << ((ls_hs_wave_size == 64u ? 2u : 0u) | (input_cp == output_cp ? 1u : 0u)));
+	const bool merged_hull =
+	    whole_hull && (local.vertex_error != nullptr || (local.whole_hull_split_mask & split_bit) == 0u);
 #else
 	const auto [control, control_hash] = ShaderGetMappedData(regs.hs_regs.data_addr, "ShaderGetInputInfoHS():");
 	const auto [evaluation, evaluation_hash] = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoTES():");
@@ -692,7 +711,7 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	    .partitioning          = (sh.m_vgtTfParam >> 2u) & 0x3u,
 	    .output_topology       = (sh.m_vgtTfParam >> 5u) & 0x3u,
 #if defined(ANYPS5_KYTY)
-	    .merged_hull           = merged_hull ? 1u : 0u,
+	    .merged_hull           = merged_hull ? 1u : (whole_hull ? 2u : 0u),
 #endif
 	};
 	EXIT_IF(tess.input_control_points == 0 || tess.input_control_points > 32 ||

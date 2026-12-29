@@ -3698,7 +3698,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		{
 			const ProgramLockGuard lock(m_program_lock);
 			if (!ResolveTessellationLayout(sh, vertex_params[0], vertex_params[1], vertex_regs.ls_regs.data_addr,
-			                               ahead != nullptr, tess)) {
+			                               vertex_info[0].wave_size, ahead != nullptr, tess)) {
 				if (ahead != nullptr) {
 					ahead->reads.Fail(AheadRefusal::Stage);
 					return false;
@@ -3709,7 +3709,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 			}
 		}
 #if defined(ANYPS5_KYTY)
-		if (tess.merged_hull != 0) {
+		if (tess.merged_hull == 1u) {
 			const auto& device = m_graphics.GetPhysicalDeviceProperties().limits;
 			const ShaderRecompiler::TessellationLimits limits {
 			    .per_vertex_input_components  = device.maxTessellationControlPerVertexInputComponents,
@@ -7369,7 +7369,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 	if (tessellation) {
 		static_params.patch_control_points = vs_input_info.tess.input_control_points;
 #if defined(ANYPS5_KYTY)
-		static_params.merged_hull = vs_input_info.tess.merged_hull;
+		static_params.merged_hull = vs_input_info.tess.merged_hull == 1u ? 1u : 0u;
 #endif
 	} else if (!mesh && static_params.topology == vk::PrimitiveTopology::ePatchList) {
 		static_params.patch_control_points = 3;
