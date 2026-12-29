@@ -235,11 +235,16 @@ struct PhysicalMemoryPool {
 
             const int64_t low = std::max(static_cast<int64_t>(cur), searchStart);
             const int64_t high = std::min(static_cast<int64_t>(runEnd), searchEnd);
-            const int64_t alignedStart = static_cast<int64_t>((static_cast<uint64_t>(low) + alignMask) & ~alignMask);
-            const uint64_t size = static_cast<uint64_t>(high) - static_cast<uint64_t>(alignedStart);
-            if (low < high && alignedStart < high && size > bestSize) {
-                bestStart = static_cast<uint64_t>(alignedStart);
-                bestSize = size;
+            if (low < high) {
+                const uint64_t uLow = static_cast<uint64_t>(low);
+                const uint64_t uHigh = static_cast<uint64_t>(high);
+                if (uLow <= std::numeric_limits<uint64_t>::max() - alignMask) {
+                    const uint64_t alignedStart = (uLow + alignMask) & ~alignMask;
+                    if (alignedStart < uHigh && uHigh - alignedStart > bestSize) {
+                        bestStart = alignedStart;
+                        bestSize = uHigh - alignedStart;
+                    }
+                }
             }
             cur = runEnd;
         }

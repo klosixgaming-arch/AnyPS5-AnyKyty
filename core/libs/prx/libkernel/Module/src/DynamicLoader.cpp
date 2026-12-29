@@ -678,6 +678,7 @@ int APS5_VABI dlclose_nid_postfix(void* handle) {
         for (const auto& [other, entry] : modules) {
             if (other != key && entry->native == module->native) lastReference = false;
         }
+        modules.erase(found);
     }
     if (module->owned && module->native && lastReference) {
         GuestAllocations::Mutation mutation;
@@ -691,13 +692,6 @@ int APS5_VABI dlclose_nid_postfix(void* handle) {
         mutation.UnregisterImage(reinterpret_cast<const void*>(map->l_addr));
 #endif
     }
-    {
-        std::lock_guard lock(modulesMutex);
-        auto found = modules.find(key);
-        if (found == modules.end()) { Error("dlclose: invalid module handle"); return -1; }
-        modules.erase(found);
-    }
-    // Unload outside the registry lock: module destructors may call loader APIs.
     module.reset();
     return 0;
 }

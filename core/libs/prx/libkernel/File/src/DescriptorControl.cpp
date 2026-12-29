@@ -576,9 +576,11 @@ int Fcntl(int fd, int command, std::intptr_t argument) {
             return Fail(GuestEopnotsupp);
         case DuplicateToCommand:
             return dup2_nid_postfix(fd, static_cast<int>(argument));
-        case DuplicateToCloseOnExec:
-            if (fd < 0 || !Classify(fd, "fcntl")) return Fail(GuestEbadf);
-            return DuplicateFrom(fd, 0);
+        case DuplicateToCloseOnExec: {
+            const int duplicated = dup2_nid_postfix(fd, static_cast<int>(argument));
+            if (duplicated >= 0) SetCloseOnExec(duplicated, true);
+            return duplicated;
+        }
         case GetDescriptorFlags: {
             if (!Classify(fd, "fcntl")) return Fail(GuestEbadf);
             std::lock_guard lock(g_mutex);

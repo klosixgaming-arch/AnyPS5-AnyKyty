@@ -1040,9 +1040,12 @@ int APS5_VABI sceKernelAddHRTimerEvent(KernelEqueue eq, int id, const KernelTime
     if (delay.tv_sec < 0 || delay.tv_nsec < 0 || delay.tv_nsec >= 1000000000LL) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
-    const uint64_t delayNs =
-        static_cast<uint64_t>(delay.tv_sec) * 1000000000ULL +
-        static_cast<uint64_t>(delay.tv_nsec);
+    const uint64_t secs = static_cast<uint64_t>(delay.tv_sec);
+    const uint64_t nsecs = static_cast<uint64_t>(delay.tv_nsec);
+    const uint64_t maxSecs = (std::numeric_limits<uint64_t>::max() - nsecs) / 1000000000ULL;
+    const uint64_t delayNs = secs > maxSecs
+        ? std::numeric_limits<uint64_t>::max()
+        : secs * 1000000000ULL + nsecs;
     const uint64_t nowNs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()

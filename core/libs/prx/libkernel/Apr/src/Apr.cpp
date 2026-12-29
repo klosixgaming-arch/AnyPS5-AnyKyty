@@ -2077,7 +2077,7 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
             if (!counter) static_cast<void>(_loadGuestAddress(command.address));
             const auto current = [&]() -> std::uint64_t {
                 if (counter) return _readCounter(command.counter, command.access);
-                return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(command.address)).load(std::memory_order_acquire);
+                return _loadGuestAddress(command.address);
             };
             const std::uint64_t reference = (command.reference & command.mask) << unused;
             while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) {

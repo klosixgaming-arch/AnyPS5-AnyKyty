@@ -261,8 +261,12 @@ int APS5_VABI scePthreadRwlockDestroy(PthreadRwlock* rwlock) {
         idle = lock->_writer.load(std::memory_order_acquire) == std::thread::id{} &&
             lock->_readers.load(std::memory_order_acquire) == 0 &&
             lock->_waitingWriters == 0;
+        if (!idle) {
+            slot.store(lock, std::memory_order_release);
+            return SCE_KERNEL_ERROR_EBUSY;
+        }
     }
-    if (idle) delete lock;
+    delete lock;
     return SCE_OK;
 }
 

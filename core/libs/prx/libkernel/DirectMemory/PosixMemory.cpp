@@ -356,7 +356,9 @@ int APS5_VABI munmap_nid_postfix(void* address, std::size_t length) {
     constexpr std::uintptr_t mask = PS5_PAGE_SIZE - 1;
     const auto first = reinterpret_cast<std::uintptr_t>(address);
     const auto start = first & ~mask;
-    const std::size_t rounded = (length + (first - start) + mask) & ~mask;
+    const std::size_t pageOffset = first - start;
+    if (length > std::numeric_limits<std::size_t>::max() - pageOffset - mask) return failed(GuestInvalid);
+    const std::size_t rounded = (length + pageOffset + mask) & ~mask;
     if (length != 0 && start >= GuestUserAddressStart && start + rounded >= start && start + rounded <= GuestUserAddressEnd)
         RequireMapperAccess(reinterpret_cast<void*>(start), rounded);
     try {
@@ -458,9 +460,11 @@ int APS5_VABI mincore_nid_postfix(const void* address, std::size_t length, char*
         return -1;
     };
     constexpr std::uintptr_t mask = PS5_PAGE_SIZE - 1;
-    const auto first = reinterpret_cast<std::uintptr_t>(address) & ~mask;
-    if (length > std::numeric_limits<std::uintptr_t>::max() - mask) return failed(GuestNoMemory);
-    const auto size = (length + mask) & ~mask;
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(address);
+    const auto first = rawAddress & ~mask;
+    const auto pageOffset = rawAddress - first;
+    if (length > std::numeric_limits<std::uintptr_t>::max() - pageOffset - mask) return failed(GuestNoMemory);
+    const auto size = length == 0 ? 0 : (length + pageOffset + mask) & ~mask;
     if (size > std::numeric_limits<std::uintptr_t>::max() - first) return failed(GuestNoMemory);
     const auto end = first + size;
     if (end > GuestUserAddressEnd || end < first) return failed(GuestNoMemory);

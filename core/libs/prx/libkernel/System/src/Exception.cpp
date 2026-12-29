@@ -1766,7 +1766,7 @@ bool IsGuestReturnSite(std::uintptr_t rip) {
 }
 
 bool GuestCode(std::uintptr_t rip) {
-    return GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(rip), 1) || IsGuestElfCode(rip, false);
+    return GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(rip), 1) || IsGuestElfCode(rip, true);
 }
 
 void ChainFault(int hostSignal, siginfo_t* info, void* context) {
