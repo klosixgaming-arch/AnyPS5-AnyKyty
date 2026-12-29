@@ -90,6 +90,10 @@ struct BufferCacheTestAccess {
 		return {span.begin, span.size};
 	}
 
+	static size_t PendingWritesSize(const BufferCache& cache) {
+		return cache.m_pending_writes.size();
+	}
+
 	static uint64_t ReadAheadCp(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t forward_limit) {
 		return cache.ReadAheadCpSize(vaddr, size, forward_limit);
 	}
@@ -2557,6 +2561,32 @@ extern "C" int RunKytyBufferCachePagesTest() {
 								} else if (!buffers.NoGpuBytesNow(ever_large_addr, ever_large_size)) {
 									err = "NoteEverGpuLines populated current GPU dirty lines for large range";
 								}
+							}
+						}
+						if (err == nullptr) {
+							const uint64_t page_c = page_b + 512u;
+							buffers.CommitWriteTicks();
+							(void)buffers.ObtainRange(page_b, 256, true);
+							(void)buffers.ObtainRange(page_c, 256, true);
+							const size_t after_first = BufferCacheTestAccess::PendingWritesSize(buffers);
+							for (int i = 0; i < 8; ++i) {
+								(void)buffers.ObtainRange(page_b, 256, true);
+								(void)buffers.ObtainRange(page_c, 256, true);
+							}
+							const size_t after_repeat = BufferCacheTestAccess::PendingWritesSize(buffers);
+							buffers.MarkColorMetadataChecked(page_b, 256, 0x5u);
+							const bool checked_before = buffers.IsColorMetadataChecked(page_b, 256, 0x5u);
+							(void)buffers.ObtainRange(page_b, 256, true);
+							const bool checked_after = buffers.IsColorMetadataChecked(page_b, 256, 0x5u);
+							buffers.CommitWriteTicks();
+							(void)buffers.ObtainRange(page_b, 256, true);
+							const size_t after_commit = BufferCacheTestAccess::PendingWritesSize(buffers);
+							if (after_first != 2u || after_repeat != 2u) {
+								err = "WrittenMemo failed to deduplicate alternating m_pending_writes within one tick";
+							} else if (!checked_before || checked_after) {
+								err = "WrittenMemo failed to invalidate newly marked color metadata check";
+							} else if (after_commit != 1u) {
+								err = "WrittenMemo failed to re-record pending write after CommitWriteTicks";
 							}
 						}
 						BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page_b, Page, page_b, page_b + Page);

@@ -363,6 +363,9 @@ public:
 	[[nodiscard]] uint64_t DccWatchClearEpoch() const noexcept {
 		return m_dcc_watch_clear_epoch.load(std::memory_order_acquire);
 	}
+	[[nodiscard]] uint64_t MetadataStateEpoch() const noexcept {
+		return m_metadata_state_epoch.load(std::memory_order_acquire);
+	}
 	void NoteMetadataWrite(uint64_t vaddr, uint64_t size) {
 		DisarmDccMetadataWatch(vaddr, size, true);
 		DropPendingMetaClears(vaddr, size);
@@ -868,6 +871,7 @@ private:
 	std::atomic<uint64_t>                             m_dcc_watch_end {0};
 	std::atomic<uint64_t>                             m_dcc_watch_count {0};
 	std::atomic<uint64_t>                             m_dcc_watch_clear_epoch {0};
+	std::atomic<uint64_t>                             m_metadata_state_epoch {1};
 	struct DccWatchDiagCounters {
 		std::atomic<uint64_t> ok {0};
 		std::atomic<uint64_t> fail_hot {0};

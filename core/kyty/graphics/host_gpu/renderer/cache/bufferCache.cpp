@@ -1515,7 +1515,9 @@ void BufferCache::NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end) {
 			++found->hits;
 		}
 		if (found->hits >= 4) {
-			m_hot_read_pages.insert(page);
+			if (m_hot_read_pages.insert(page).second) {
+				++m_hot_read_epoch;
+			}
 		}
 	}
 }
@@ -3393,6 +3395,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 	} else if (set[1].Covers(now)) {
 		hit = &set[1];
 	}
+	WrittenMemo* entry = hit;
 	if (pending_labels == 0 && caller_feedback == 0 && hit != nullptr && hit->gpu_modified_remove_epoch == remove_epoch) {
 		if (MirrorCheck()) CheckMirrorRange(vaddr, size);
 	} else {
@@ -3416,24 +3419,69 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 			WrittenMemo updated               = now;
 			updated.gpu_modified_remove_epoch = locked_remove_epoch;
 			if (hit != nullptr) {
-				*hit = updated;
+				entry = hit;
 			} else if (set[0].vaddr == vaddr && set[0].size == size) {
-				set[0] = updated;
+				entry = &set[0];
 			} else if (set[1].vaddr == vaddr && set[1].size == size) {
-				set[1] = updated;
+				entry = &set[1];
 			} else {
-				const uint8_t way         = m_written_memo_way[set_idx] & 1u;
+				const uint8_t way           = m_written_memo_way[set_idx] & 1u;
 				m_written_memo_way[set_idx] = static_cast<uint8_t>(way ^ 1u);
-				set[way]                  = updated;
+				entry                       = &set[way];
 			}
+			*entry = updated;
 		} else {
 			if (MirrorCheck()) CheckMirrorRange(vaddr, size);
 			hit->gpu_modified_remove_epoch = locked_remove_epoch;
 		}
 	}
-	ForgetColorMetadataChecks(vaddr, size);
-	NoteWrite(vaddr, size, writer);
+	FinishWrittenObtain(vaddr, size, writer, entry);
 	return {m_storage.get(), m_storage->Offset(vaddr)};
+}
+
+void BufferCache::FinishWrittenObtain(uint64_t vaddr, uint64_t size, HeapWriteSource writer, WrittenMemo* memo) {
+	const auto color_epoch = m_color_metadata_mark_epoch.load(std::memory_order_acquire);
+	if (memo == nullptr || memo->color_meta_epoch != color_epoch) {
+		ForgetCheckedColorMetadataOnly(vaddr, size);
+		if (memo != nullptr) memo->color_meta_epoch = color_epoch;
+	}
+	const auto tex_epoch = m_texture_cache.MetadataStateEpoch();
+	if (memo == nullptr || memo->texture_meta_epoch != tex_epoch) {
+		m_texture_cache.NoteMetadataWrite(vaddr, size);
+		if (memo != nullptr) memo->texture_meta_epoch = tex_epoch;
+	}
+	InvalidateAheadMirror(vaddr, size);
+	InvalidateGpuOrderedLabels(vaddr, size);
+	if (size != 0 && m_wait_label_count != 0) {
+		const uint64_t begin = vaddr >= 3u ? vaddr - 3u : 0u;
+		const uint64_t end   = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+		if (MayOverlapWaitLabels(begin, end) && EraseWaitLabelWords(begin, end)) {
+			RebuildWaitLabelFilter();
+		}
+	}
+	if (m_trace_writers && size != 0) {
+		std::lock_guard lock(m_readback_state_mutex);
+		auto& [shader, immediate] = *m_trace_writers;
+		const bool from_shader = writer == HeapWriteSource::Shader;
+		(from_shader ? immediate : shader).Subtract(vaddr, size);
+		(from_shader ? shader : immediate).Add(vaddr, size);
+	}
+	NoteHeapTransfer(vaddr, size, writer);
+	const auto tick = m_scheduler.CurrentTick();
+	if (memo == nullptr || memo->page_write_tick != tick) {
+		NotePageWriteTick(vaddr, size);
+		if (memo != nullptr) memo->page_write_tick = tick;
+	}
+	if (memo == nullptr || memo->pending_writes_epoch != m_pending_writes_epoch) {
+		if (m_pending_writes.empty() || m_pending_writes.back() != std::pair {vaddr, size}) {
+			m_pending_writes.emplace_back(vaddr, size);
+		}
+		if (memo != nullptr) memo->pending_writes_epoch = m_pending_writes_epoch;
+	}
+	if (!m_hot_read_pages.empty() && (memo == nullptr || memo->hot_read_epoch != m_hot_read_epoch)) {
+		NoteProactiveWrite(vaddr, size);
+		if (memo != nullptr) memo->hot_read_epoch = m_hot_read_epoch;
+	}
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t vaddr, uint64_t size, std::span<const GuestRange> writes) {
@@ -3469,6 +3517,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 		} else if (set[1].Covers(now)) {
 			hit = &set[1];
 		}
+		WrittenMemo* entry = hit;
 		if (pending_labels == 0 && caller_feedback == 0 && hit != nullptr &&
 		    hit->gpu_modified_remove_epoch == remove_epoch) {
 			if (MirrorCheck()) CheckMirrorRange(range.address, range.size);
@@ -3490,23 +3539,23 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 				WrittenMemo updated               = now;
 				updated.gpu_modified_remove_epoch = locked_remove_epoch;
 				if (hit != nullptr) {
-					*hit = updated;
+					entry = hit;
 				} else if (set[0].vaddr == range.address && set[0].size == range.size) {
-					set[0] = updated;
+					entry = &set[0];
 				} else if (set[1].vaddr == range.address && set[1].size == range.size) {
-					set[1] = updated;
+					entry = &set[1];
 				} else {
-					const uint8_t way         = m_written_memo_way[set_idx] & 1u;
+					const uint8_t way           = m_written_memo_way[set_idx] & 1u;
 					m_written_memo_way[set_idx] = static_cast<uint8_t>(way ^ 1u);
-					set[way]                  = updated;
+					entry                       = &set[way];
 				}
+				*entry = updated;
 			} else {
 				if (MirrorCheck()) CheckMirrorRange(range.address, range.size);
 				hit->gpu_modified_remove_epoch = locked_remove_epoch;
 			}
 		}
-		ForgetColorMetadataChecks(range.address, range.size);
-		NoteWrite(range.address, range.size, HeapWriteSource::Shader);
+		FinishWrittenObtain(range.address, range.size, HeapWriteSource::Shader, entry);
 	}
 	return {m_storage.get(), m_storage->Offset(vaddr)};
 }
@@ -4672,6 +4721,7 @@ void BufferCache::CommitWriteTicks() {
 		}
 	}
 	m_pending_writes.clear();
+	++m_pending_writes_epoch;
 	if (m_device_address_pending) {
 		m_device_address_pending = false;
 		m_device_address_tick    = tick;
@@ -4982,6 +5032,7 @@ void BufferCache::RecordProactiveFeedback() {
 	                                m_pending_proactive_pages.end());
 	std::vector<uint64_t> candidates;
 	candidates.swap(m_pending_proactive_pages);
+	++m_hot_read_epoch;
 	const auto mapping_epoch = m_resources->MappingEpoch();
 	std::vector<uint64_t> eligible;
 	eligible.reserve(candidates.size());
@@ -5468,30 +5519,62 @@ bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) {
 	std::lock_guard lock(m_color_metadata_mutex);
+	uint32_t        mask  = m_checked_color_metadata_mask.load(std::memory_order_relaxed);
+	bool            added = false;
 	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
 		if ((keys & (1u << slot)) != 0) {
 			m_checked_color_metadata[slot].Add(vaddr, size);
+			mask |= 1u << slot;
+			added = true;
 		}
+	}
+	if (added) {
+		m_checked_color_metadata_mask.store(mask, std::memory_order_release);
+		m_color_metadata_mark_epoch.fetch_add(1, std::memory_order_release);
 	}
 }
 
 bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const {
+	const uint32_t valid_keys = keys & ((1u << m_checked_color_metadata.size()) - 1u);
+	if (valid_keys == 0u) {
+		return true;
+	}
+	if ((m_checked_color_metadata_mask.load(std::memory_order_acquire) & valid_keys) != valid_keys) {
+		return false;
+	}
 	std::lock_guard lock(m_color_metadata_mutex);
 	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
-		if ((keys & (1u << slot)) != 0 && !m_checked_color_metadata[slot].Contains(vaddr, size)) {
+		if ((valid_keys & (1u << slot)) != 0 && !m_checked_color_metadata[slot].Contains(vaddr, size)) {
 			return false;
 		}
 	}
 	return true;
 }
 
-void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
-	{
-		std::lock_guard lock(m_color_metadata_mutex);
-		for (auto& checked: m_checked_color_metadata) {
-			checked.Subtract(vaddr, size);
+void BufferCache::ForgetCheckedColorMetadataOnly(uint64_t vaddr, uint64_t size) {
+	if (m_checked_color_metadata_mask.load(std::memory_order_acquire) == 0u) {
+		return;
+	}
+	std::lock_guard lock(m_color_metadata_mutex);
+	const uint32_t  mask = m_checked_color_metadata_mask.load(std::memory_order_relaxed);
+	if (mask == 0u) {
+		return;
+	}
+	uint32_t remaining = 0u;
+	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
+		if ((mask & (1u << slot)) == 0u) {
+			continue;
+		}
+		m_checked_color_metadata[slot].Subtract(vaddr, size);
+		if (!m_checked_color_metadata[slot].Empty()) {
+			remaining |= 1u << slot;
 		}
 	}
+	m_checked_color_metadata_mask.store(remaining, std::memory_order_release);
+}
+
+void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
+	ForgetCheckedColorMetadataOnly(vaddr, size);
 	m_texture_cache.NoteMetadataWrite(vaddr, size);
 }
 

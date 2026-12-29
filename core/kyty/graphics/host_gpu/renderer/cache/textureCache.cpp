@@ -1119,6 +1119,7 @@ bool TextureCache::ColorClearSettled(const ImageDesc& desc, const ColorClearView
 
 void TextureCache::NoteSettledMetadata(GuestRange range) {
 	m_settled.Note(range.address, range.size);
+	m_metadata_state_epoch.fetch_add(1, std::memory_order_release);
 }
 
 void TextureCache::ForgetSettledMetadata(uint64_t vaddr, uint64_t size, bool force) {
@@ -1246,6 +1247,7 @@ bool TextureCache::ArmDccMetadataWatch(GuestRange viewed, uint64_t expected_view
 	m_dcc_watch_begin.store(m_dcc_watched_pages.begin()->first, std::memory_order_release);
 	m_dcc_watch_end.store(m_dcc_watched_pages.rbegin()->first + TRACKER_PAGE_SIZE, std::memory_order_release);
 	m_dcc_watch_count.store(m_dcc_watched_pages.size(), std::memory_order_release);
+	m_metadata_state_epoch.fetch_add(1, std::memory_order_release);
 	for (const auto& [begin, span]: runs) {
 		m_page_manager.UpdatePageWatchers<true>(begin, span);
 	}
@@ -7317,6 +7319,7 @@ void TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value,
 		}
 	}
 	UpdatePendingMetaBoundsLocked();
+	m_metadata_state_epoch.fetch_add(1, std::memory_order_release);
 	if (!in_memory) {
 		HoldPendingMetaPagesLocked(address, size, true);
 	}

@@ -192,6 +192,29 @@ IR::ImageResource ResolutionProfile(const IR::ImageResource& root, bool skip_deg
 	return resolved;
 }
 
+void SubtractUnread(std::vector<std::pair<uint64_t, uint64_t>>& unread, uint64_t begin, uint64_t end) {
+	if (unread.empty() || begin >= end) return;
+	size_t out = 0;
+	const size_t initial = unread.size();
+	for (size_t i = 0; i < initial; ++i) {
+		const auto [r_begin, r_end] = unread[i];
+		if (r_end <= begin || r_begin >= end) {
+			unread[out++] = {r_begin, r_end};
+		} else if (r_begin < begin && r_end > end) {
+			unread[out++] = {r_begin, begin};
+			unread.emplace_back(end, r_end);
+		} else if (r_begin < begin) {
+			unread[out++] = {r_begin, begin};
+		} else if (r_end > end) {
+			unread[out++] = {end, r_end};
+		}
+	}
+	if (unread.size() > initial) {
+		for (size_t i = initial; i < unread.size(); ++i) unread[out++] = unread[i];
+	}
+	unread.resize(out);
+}
+
 template <typename Range>
 void MergeRanges(std::vector<Range>& ranges, std::vector<Range>& merged, uint64_t count) {
 	std::ranges::sort(ranges, {}, &Range::begin);
@@ -554,9 +577,47 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		TakeGpuWrites();
 	}
 	UpdateProbes(selected.memory);
-	if (selected.full || !selected.pending.empty()) {
+	if (selected.full) {
 		Upload(selected.memory.base, selected.memory.base + selected.memory.size);
 		UpdateProbes(selected.memory);
+	} else if (!selected.pending.empty()) {
+		MergeRanges(selected.pending, m_ranges, selected.count);
+		if (m_ranges.size() > MaxRangesPerView) {
+			m_ranges.front().end = m_ranges.back().end;
+			m_ranges.resize(1u);
+		}
+		const auto&    shape      = selected.shape;
+		const uint64_t desc_bytes = m_profiles[shape.profile].r128 ? 16u : 32u;
+		const uint64_t mem_base   = selected.memory.base;
+		const uint64_t mem_end    = mem_base + selected.memory.size;
+		uint64_t       cur_begin  = 0;
+		uint64_t       cur_end    = 0;
+		for (const auto& range: m_ranges) {
+			if (range.begin >= range.end) continue;
+			const uint64_t lo   = mem_base + shape.first + static_cast<uint64_t>(range.begin) * shape.step;
+			const uint64_t hi   = mem_base + shape.first + static_cast<uint64_t>(range.end - 1u) * shape.step + desc_bytes;
+			const uint64_t p_lo = std::max(mem_base, Common::AlignDown(lo, TRACKER_PAGE_SIZE));
+			const uint64_t p_hi = std::min(mem_end, Common::AlignUp(std::min(hi, mem_end), TRACKER_PAGE_SIZE));
+			if (p_lo >= p_hi) continue;
+			if (cur_end == 0) {
+				cur_begin = p_lo;
+				cur_end   = p_hi;
+			} else if (p_lo <= cur_end) {
+				cur_end = std::max(cur_end, p_hi);
+			} else {
+				Upload(cur_begin, cur_end);
+				cur_begin = p_lo;
+				cur_end   = p_hi;
+			}
+		}
+		if (cur_end != 0) {
+			Upload(cur_begin, cur_end);
+			UpdateProbes(selected.memory);
+			if (selected.full) {
+				Upload(mem_base, mem_end);
+				UpdateProbes(selected.memory);
+			}
+		}
 	}
 	if (selected.overflowed && selected.capacity &&
 	    (selected.overflow_epoch != m_capacity_epoch || selected.demand.required != 0u) &&
@@ -2240,7 +2301,11 @@ bool ImageHeap::Unchanged(const Memory& memory, uint64_t begin, uint64_t end) co
 
 void ImageHeap::Upload(uint64_t begin, uint64_t end) {
 	m_context.GetBufferCache().UploadHeapTable(begin, end - begin, [&](uint64_t address, std::span<const uint8_t> bytes) {
-		for (const auto& other: m_memories) ApplyBytes(*other, address, bytes, true);
+		const uint64_t stop = address + bytes.size();
+		for (const auto& other: m_memories) {
+			ApplyBytes(*other, address, bytes, true);
+			SubtractUnread(other->unread, address, stop);
+		}
 		m_unread.Subtract(address, bytes.size());
 	});
 }

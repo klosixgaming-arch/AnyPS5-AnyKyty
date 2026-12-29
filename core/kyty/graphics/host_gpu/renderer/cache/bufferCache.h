@@ -274,18 +274,26 @@ public:
 	}
 	void WatchHeapTables(std::span<const std::pair<uint64_t, uint64_t>> tables) {
 		m_heap_tables.Clear();
+		m_heap_tables_min = UINT64_MAX;
+		m_heap_tables_max = 0;
 		if (tables.empty()) m_heap_shader_writes.Clear();
 		for (const auto& [base, size]: tables) {
-			if (size != 0) m_heap_tables.Add(base, size);
+			if (size != 0) {
+				m_heap_tables.Add(base, size);
+				m_heap_tables_min = std::min(m_heap_tables_min, base);
+				const uint64_t end = size > UINT64_MAX - base ? UINT64_MAX : base + size;
+				m_heap_tables_max  = std::max(m_heap_tables_max, end);
+			}
 		}
 	}
 	void NoteHeapTransfer(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
-		if (!m_heap_tables.Empty() && size != 0) {
-			m_heap_tables.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
-				auto& ranges = writer == HeapWriteSource::Shader ? m_heap_shader_writes : m_heap_table_writes;
-				ranges.Add(begin, end - begin);
-			});
-		}
+		if (size == 0 || m_heap_tables_min >= m_heap_tables_max) return;
+		const uint64_t end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+		if (end <= m_heap_tables_min || vaddr >= m_heap_tables_max) return;
+		m_heap_tables.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end_range) {
+			auto& ranges = writer == HeapWriteSource::Shader ? m_heap_shader_writes : m_heap_table_writes;
+			ranges.Add(begin, end_range - begin);
+		});
 	}
 	void NoteHeapShaderWrites() {
 		m_heap_tables.ForEach([&](uint64_t begin, uint64_t end) { m_heap_shader_writes.Add(begin, end - begin); });
@@ -779,9 +787,14 @@ private:
 	[[nodiscard]] bool GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const noexcept;
 	mutable std::mutex                                m_color_metadata_mutex;
 	std::array<RangeSet, 16>                          m_checked_color_metadata;
+	std::atomic<uint32_t>                             m_checked_color_metadata_mask {0};
+	std::atomic<uint64_t>                             m_color_metadata_mark_epoch {1};
+	void                                              ForgetCheckedColorMetadataOnly(uint64_t vaddr, uint64_t size);
 	RangeSet                                          m_released_ranges;
 	bool                                              m_record_released = false;
 	RangeSet                                          m_heap_tables;
+	uint64_t                                          m_heap_tables_min = UINT64_MAX;
+	uint64_t                                          m_heap_tables_max = 0;
 	RangeSet                                          m_heap_table_writes;
 	RangeSet                                          m_heap_shader_writes;
 	std::vector<uint8_t>                              m_heap_bytes;
@@ -805,6 +818,8 @@ private:
 	uint64_t                                          m_readback_count = 0;
 	WriteTicks                                        m_write_ticks;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_pending_writes;
+	uint64_t                                          m_pending_writes_epoch = 1;
+	uint64_t                                          m_hot_read_epoch       = 1;
 	struct InFlightReadback {
 		uint64_t                    begin    = 0;
 		uint64_t                    end      = 0;
@@ -1019,12 +1034,18 @@ private:
 		uint64_t region_epoch              = 0;
 		uint64_t registration              = 0;
 		uint64_t gpu_modified_remove_epoch = 0;
+		uint64_t color_meta_epoch          = 0;
+		uint64_t texture_meta_epoch        = 0;
+		uint64_t pending_writes_epoch      = 0;
+		uint64_t page_write_tick           = UINT64_MAX;
+		uint64_t hot_read_epoch            = 0;
 		[[nodiscard]] bool Covers(const WrittenMemo& now) const noexcept {
 			return size != 0 && vaddr == now.vaddr && size == now.size && registration == now.registration &&
 			       ((cpu_epoch == now.cpu_epoch && gpu_epoch == now.gpu_epoch) ||
 			        (region_epoch != 0 && region_epoch == now.region_epoch));
 		}
 	};
+	void FinishWrittenObtain(uint64_t vaddr, uint64_t size, HeapWriteSource writer, WrittenMemo* memo);
 	static constexpr size_t                                                 WrittenMemoSlots = 1024;
 	std::unique_ptr<std::array<std::array<WrittenMemo, 2>, WrittenMemoSlots>> m_written_memo =
 	    std::make_unique<std::array<std::array<WrittenMemo, 2>, WrittenMemoSlots>>();
