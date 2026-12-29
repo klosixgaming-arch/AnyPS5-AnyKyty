@@ -2970,19 +2970,19 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 		}
 		return false;
 	}
-	std::vector<vk::BufferCopy> copies;
+	m_sync_copies.clear();
 	uint64_t                    total_size = 0;
 	const MemoryTracker::UploadScope upload_scope;
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
-		    copies.emplace_back(total_size, m_storage->Offset(address), bytes);
+		    m_sync_copies.emplace_back(total_size, m_storage->Offset(address), bytes);
 		    total_size += bytes;
 		    NoteUpload(address, bytes);
 	    },
 	    [&]() noexcept {
-		    UploadAndRecordCopies(copies, total_size);
-		    copies.clear();
+		    UploadAndRecordCopies(m_sync_copies, total_size);
+		    m_sync_copies.clear();
 		    total_size = 0;
 	    },
 	    m_device_sync_pass);
@@ -3344,6 +3344,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 	if (m_resources != nullptr && size != 0 && m_resources->HasReplayedWrites()) {
 		m_resources->ApplyReplayedWrites(vaddr, size);
 	}
+	bool cpu_known_clean = false;
 	if (!is_written && size <= CACHING_PAGESIZE && from == ObtainFrom::Any &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		const auto window = m_scheduler.Context().GetRenderExecutor().DrawWindow();
@@ -3368,6 +3369,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 				          .offset           = offset};
 				return {&m_stream_buffer, offset};
 			}
+		} else {
+			cpu_known_clean = true;
+		}
+	}
+	if (!is_written) {
+		if (Buffer* fast = TryFastMirrorRead(vaddr, size, is_texel_buffer, cpu_known_clean);
+		    fast != nullptr) {
+			return {fast, m_storage->Offset(vaddr)};
 		}
 	}
 	RequestRange(vaddr, size);

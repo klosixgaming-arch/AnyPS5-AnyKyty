@@ -1421,17 +1421,22 @@ const T* CommandProcessor::Snapshot(SnapshotRing<T>& ring, const T& live, bool& 
                                     uint64_t sequence, uint64_t* id) {
 	static_assert(std::is_trivially_copyable_v<T>);
 	if (dirty || ring.current == SnapshotRing<T>::Size) {
-		if (ring.slots == nullptr) {
-			ring.slots = std::make_unique<typename SnapshotRing<T>::Slot[]>(SnapshotRing<T>::Size);
-			ring.last_use = std::make_unique<uint64_t[]>(SnapshotRing<T>::Size);
+		if (ring.current != SnapshotRing<T>::Size &&
+		    std::memcmp(&ring.slots[ring.current].value, &live, sizeof(T)) == 0) {
+			dirty = false;
+		} else {
+			if (ring.slots == nullptr) {
+				ring.slots    = std::make_unique<typename SnapshotRing<T>::Slot[]>(SnapshotRing<T>::Size);
+				ring.last_use = std::make_unique<uint64_t[]>(SnapshotRing<T>::Size);
+			}
+			auto& slot = ring.slots[ring.next];
+			m_pipeline->WaitForExecution(ring.last_use[ring.next]);
+			slot.value   = live;
+			slot.id      = s_snapshot_ids.fetch_add(1, std::memory_order_relaxed) + 1;
+			ring.current = ring.next;
+			ring.next    = (ring.next + 1) % SnapshotRing<T>::Size;
+			dirty        = false;
 		}
-		auto& slot = ring.slots[ring.next];
-		m_pipeline->WaitForExecution(ring.last_use[ring.next]);
-		slot.value   = live;
-		slot.id      = s_snapshot_ids.fetch_add(1, std::memory_order_relaxed) + 1;
-		ring.current = ring.next;
-		ring.next    = (ring.next + 1) % SnapshotRing<T>::Size;
-		dirty        = false;
 	}
 	ring.last_use[ring.current] = sequence;
 	if (id != nullptr) {

@@ -1069,6 +1069,7 @@ private:
 	void CollectSpanRanges(uint64_t span, uint64_t bytes, std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 	std::vector<std::pair<uint64_t, uint64_t>> m_span_ranges;
 	std::vector<std::vector<vk::BufferCopy>>   m_span_copies;
+	std::vector<vk::BufferCopy>                m_sync_copies;
 	std::vector<uint64_t>                      m_span_sizes;
 	std::vector<std::pair<uint64_t, uint64_t>> m_sync_spans;
 	std::vector<std::pair<uint64_t, size_t>>                m_set_visits;
