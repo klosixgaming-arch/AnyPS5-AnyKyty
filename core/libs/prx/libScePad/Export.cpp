@@ -433,6 +433,8 @@ int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void
  }
  if (type == PAD_PORT_TYPE_SPECIAL) {
   if (userId <= 0) return PAD_ERROR_DEVICE_NO_HANDLE;
+  static std::mutex specialOpenMutex;
+  std::lock_guard lock(specialOpenMutex);
   if (SpecialHandleOf(userId) != PAD_ERROR_DEVICE_NO_HANDLE) return PAD_ERROR_ALREADY_OPENED;
   for (int slot = 0; slot < PAD_SPECIAL_HANDLE_COUNT; ++slot) {
    int free = 0;
@@ -481,12 +483,15 @@ int APS5_VABI scePadOutputReport(std::int32_t handle, std::uint8_t reportId, con
 int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (data == nullptr || num < 1 || num > 64) return PAD_ERROR_INVALID_ARG;
- if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ const bool isRemote = RemoteHandle(handle);
+ const bool isSpecial = SpecialHandle(handle);
+ const int port = PortOf(handle);
+ if (!isRemote && !isSpecial && (port < 0 || !KnownHandle(handle))) return PAD_ERROR_INVALID_HANDLE;
  std::array<PadData, 64> localData;
  int count = 1;
- if (RemoteHandle(handle)) std::memset(&localData[0], 0, sizeof(PadData));
- else if (SpecialHandle(handle)) WriteDefaultData(&localData[0]);
- else count = Pad::Read(localData.data(), num, PortOf(handle));
+ if (isRemote) std::memset(&localData[0], 0, sizeof(PadData));
+ else if (isSpecial) WriteDefaultData(&localData[0]);
+ else count = Pad::Read(localData.data(), num, port);
  if (count <= 0) return count;
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(data, localData.data(), static_cast<std::size_t>(count) * sizeof(PadData));
@@ -506,11 +511,14 @@ int APS5_VABI scePadReadState(int handle, PadData* data) {
  }
  errno = savedErrno;
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
- if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ const bool isRemote = RemoteHandle(handle);
+ const bool isSpecial = SpecialHandle(handle);
+ const int port = PortOf(handle);
+ if (!isRemote && !isSpecial && (port < 0 || !KnownHandle(handle))) return PAD_ERROR_INVALID_HANDLE;
 
- if (RemoteHandle(handle)) std::memset(&localData, 0, sizeof(localData));
- else if (SpecialHandle(handle)) WriteDefaultData(&localData);
- else Pad::ReadState(PortOf(handle), localData);
+ if (isRemote) std::memset(&localData, 0, sizeof(localData));
+ else if (isSpecial) WriteDefaultData(&localData);
+ else Pad::ReadState(port, localData);
  const int savedErrno2 = errno;
  if (!GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData))) {
   errno = savedErrno2;

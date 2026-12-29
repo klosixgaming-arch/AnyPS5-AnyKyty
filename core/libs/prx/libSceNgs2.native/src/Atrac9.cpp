@@ -402,9 +402,16 @@ static int ParseAtrac9Loop(const RiffChunks& chunks, Ngs2WaveformInfo& info) {
     if (chunks.samplerSize < 32) throw std::runtime_error("NGS2: a smpl chunk too short for its loop count is not implemented");
     if (ReadLe32(chunks.sampler + 28) == 0) return SCE_NGS2_OK;
     if (chunks.samplerSize < 52) throw std::runtime_error("NGS2: a smpl chunk too short for its first loop is not implemented");
-    if (ReadLe32(chunks.sampler + 44) < info.num_delay_samples) throw std::runtime_error("NGS2: an ATRAC9 loop starting inside the decoder delay is not implemented");
-    const std::uint32_t begin = ReadLe32(chunks.sampler + 44) - info.num_delay_samples;
-    const std::uint32_t end = ReadLe32(chunks.sampler + 48) - info.num_delay_samples + 1u;
+    const std::uint32_t rawBegin = ReadLe32(chunks.sampler + 44);
+    const std::uint32_t rawEnd = ReadLe32(chunks.sampler + 48);
+    if (rawBegin < info.num_delay_samples) throw std::runtime_error("NGS2: an ATRAC9 loop starting inside the decoder delay is not implemented");
+    const std::uint32_t begin = rawBegin - info.num_delay_samples;
+    if (rawEnd < info.num_delay_samples) {
+        info.loop_begin_position = begin;
+        info.loop_end_position = 0;
+        return SCE_NGS2_OK;
+    }
+    const std::uint32_t end = rawEnd - info.num_delay_samples + 1u;
     info.loop_begin_position = begin;
     info.loop_end_position = end;
     if (end <= begin) return SCE_NGS2_OK;

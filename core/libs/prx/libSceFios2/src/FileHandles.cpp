@@ -223,8 +223,13 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosFH* outFH, const char* pat
             return;
         }
         if (!Fios::CopyOut(outFH, &handle, sizeof(handle))) {
-            Fios::RemoveFile(handle);
-            sceKernelClose(descriptor);
+            if (const auto removed = Fios::RemoveFile(handle)) {
+                const std::lock_guard lock(removed->mutex);
+                if (removed->descriptor >= 0) {
+                    sceKernelClose(removed->descriptor);
+                    removed->descriptor = -1;
+                }
+            }
             completion.error = SCE_FIOS_ERROR_BAD_PTR;
         }
     }, policy);
@@ -234,6 +239,13 @@ SceFiosOp StartClose(const SceFiosOpAttr* attr, SceFiosFH handle, Fios::Executio
     Fios::OpInfo info;
     if (const auto file = Fios::FindFile(handle)) info.path = file->path;
     return Fios::Submit(attr, std::move(info), [handle](Fios::Completion& completion) {
+        if (const auto existing = Fios::FindFile(handle)) {
+            const std::lock_guard lock(existing->mutex);
+            if (!existing->archiveFile && existing->descriptor < 0) {
+                completion.error = SCE_FIOS_ERROR_BAD_FH;
+                return;
+            }
+        }
         const auto file = Fios::RemoveFile(handle);
         if (!file) {
             completion.error = SCE_FIOS_ERROR_BAD_FH;
@@ -244,8 +256,10 @@ SceFiosOp StartClose(const SceFiosOpAttr* attr, SceFiosFH handle, Fios::Executio
             file->archiveFile.reset();
             return;
         }
-        completion.error = Fios::FromKernelError(sceKernelClose(file->descriptor));
-        file->descriptor = -1;
+        if (file->descriptor >= 0) {
+            completion.error = Fios::FromKernelError(sceKernelClose(file->descriptor));
+            file->descriptor = -1;
+        }
     }, policy);
 }
 

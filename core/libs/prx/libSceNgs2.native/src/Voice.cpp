@@ -507,6 +507,9 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
     for (std::uint32_t i = 0; i < param.num_blocks; i++) {
         const auto& block = param.blocks[i];
         if (block.num_samples == 0 && block.data_size == 0) continue;
+        if (static_cast<std::uint64_t>(block.num_skip_samples) + block.num_samples > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::invalid_argument("NGS2: waveform block " + std::to_string(i) + " sample count overflows 32 bits");
+        }
         if (allowsSilence && block.data_size == 0) {
             if (shape.waveformType != SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) throw std::runtime_error("NGS2: a dataless waveform block under the silence flag is not implemented for this format");
             continue;
@@ -1128,6 +1131,9 @@ static void AddWaveformBlocks(Ngs2Voice& voice, const Ngs2SamplerVoiceWaveformBl
     for (std::uint32_t i = 0; i < param.num_blocks; i++) {
         const auto& block = param.blocks[i];
         if (block.num_samples == 0 && block.data_size == 0) continue;
+        if (static_cast<std::uint64_t>(block.num_skip_samples) + block.num_samples > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::invalid_argument("NGS2: waveform block " + std::to_string(i) + " sample count overflows 32 bits");
+        }
         if (allowsSilence && block.data_size == 0) {
             voice.blocks.push_back({nullptr, block});
             Ngs2SaveSamplerBlock(voice, voice.blocks.back());
