@@ -431,7 +431,14 @@ public:
         std::size_t count = 0;
         for (std::uint64_t index = newest; index > 0 && count < capacity && newest - index < FaultRing; --index) {
             const auto& entry = _faultRing[(index - 1) % FaultRing];
-            faults[count++] = {entry.page.load(std::memory_order_relaxed), entry.instruction.load(std::memory_order_relaxed), entry.thread.load(std::memory_order_relaxed), entry.write.load(std::memory_order_relaxed)};
+            if (entry.sequence.load(std::memory_order_acquire) != index) continue;
+            const ReadTrapFault snapshot{
+                entry.page.load(std::memory_order_relaxed),
+                entry.instruction.load(std::memory_order_relaxed),
+                entry.thread.load(std::memory_order_relaxed),
+                entry.write.load(std::memory_order_relaxed)};
+            if (entry.sequence.load(std::memory_order_acquire) != index) continue;
+            faults[count++] = snapshot;
         }
         return count;
     }
@@ -528,6 +535,7 @@ private:
     };
 
     struct FaultEntry {
+        std::atomic<std::uint64_t> sequence{0};
         std::atomic<std::uintptr_t> page{0};
         std::atomic<std::uintptr_t> instruction{0};
         std::atomic<int> thread{0};
@@ -537,13 +545,14 @@ private:
     static constexpr std::size_t FaultRing = 64;
 
     void noteFault(std::uintptr_t page, std::uintptr_t instruction, pid_t thread, bool write) {
-        const auto index = _faultIndex.load(std::memory_order_relaxed);
+        const auto index = _faultIndex.fetch_add(1, std::memory_order_acq_rel);
         auto& entry = _faultRing[index % FaultRing];
+        entry.sequence.store(0, std::memory_order_relaxed);
         entry.page.store(page, std::memory_order_relaxed);
         entry.instruction.store(instruction, std::memory_order_relaxed);
         entry.thread.store(thread, std::memory_order_relaxed);
         entry.write.store(write, std::memory_order_relaxed);
-        _faultIndex.fetch_add(1, std::memory_order_release);
+        entry.sequence.store(index + 1, std::memory_order_release);
     }
 
     struct Taken {

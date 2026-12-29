@@ -387,7 +387,7 @@ struct IsoWeek {
 };
 
 bool isoLeapYear(int year) {
-    return year % 4 == 0 && (year % 100 != 0 || year / 400 == 100 || year / 400 == -300);
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 100 || year % 400 == -300);
 }
 
 bool midweek(int weekday) {

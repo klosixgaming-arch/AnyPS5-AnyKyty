@@ -353,6 +353,7 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
             !UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(), inherited.size() * sizeof(HANDLE), nullptr, nullptr))
             throw std::system_error(GetLastError(), std::system_category(), "posix_spawn: selecting inherited handles");
         const std::unique_ptr<_PROC_THREAD_ATTRIBUTE_LIST, void (*)(_PROC_THREAD_ATTRIBUTE_LIST*)> cleanup(list, DeleteProcThreadAttributeList);
+        startup.lpAttributeList = list;
         return CreateProcessW(const_cast<wchar_t*>(target.c_str()), command.data(), nullptr, nullptr, TRUE,
             EXTENDED_STARTUPINFO_PRESENT | (environmentBlock.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT),
             environmentBlock.empty() ? nullptr : environmentBlock.data(), directory.c_str(), &startup.StartupInfo, &process);

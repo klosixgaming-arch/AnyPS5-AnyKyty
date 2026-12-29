@@ -402,6 +402,7 @@ std::size_t APS5_VABI mbrtoc16_nid_postfix(std::uint16_t* destination, const cha
             return static_cast<std::size_t>(-1);
         }
         if (value >= 0x10000) {
+            WriteShiftValue(state, value, "mbrtoc16: unwritable conversion state");
             Publish(state, LowSurrogatePending, destination, static_cast<std::uint16_t>(((value >> 10) + 0x3fc0) | 0xd800), "mbrtoc16: unwritable conversion state", "mbrtoc16: unwritable destination");
             return consumed;
         }

@@ -771,23 +771,26 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
             };
             std::u16string text;
             unsigned char state[16]{};
-            char pending[2]{};
+            char pending[4]{};
             std::size_t held = 0;
             for (unsigned long read = 0; read < wanted; ++read) {
                 const int next = source.Peek();
                 if (next == EOF || !accepts(next) || (held == 0 && text.size() == taken)) break;
                 pending[held] = static_cast<char>(next);
                 std::uint16_t unit = 0;
-                const std::size_t result = mbrtowc_nid_postfix(&unit, pending, held + 1, state);
+                const std::size_t result = mbrtowc_nid_postfix(&unit, &pending[held], 1, state);
                 if (result == static_cast<std::size_t>(-1)) {
-                    source.Skip();
-                    source.PutBack(static_cast<signed char>(pending[held]));
-                    if (held != 0) source.PutBack(static_cast<signed char>(pending[0]));
+                    for (std::size_t i = held; i > 0; --i) source.PutBack(static_cast<unsigned char>(pending[i - 1]));
                     if (target != nullptr) std::memcpy(target, text.data(), text.size() * sizeof(char16_t));
                     return finish(read == 0 && !converted ? EOF : assigned);
                 }
                 source.Skip();
                 if (result == static_cast<std::size_t>(-2)) {
+                    if (held + 1 >= sizeof(pending)) {
+                        for (std::size_t i = held + 1; i > 0; --i) source.PutBack(static_cast<unsigned char>(pending[i - 1]));
+                        if (target != nullptr) std::memcpy(target, text.data(), text.size() * sizeof(char16_t));
+                        return finish(read == 0 && !converted ? EOF : assigned);
+                    }
                     ++held;
                     continue;
                 }
