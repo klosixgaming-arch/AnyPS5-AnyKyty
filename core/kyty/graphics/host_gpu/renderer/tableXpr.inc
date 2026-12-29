@@ -2724,7 +2724,7 @@ void RenderExecutor::TablePrepareBda(const TablePair& pair, std::array<std::span
 }
 
 bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_buffer,
-                                  const NativeXprDrawState* draw_state) {
+                                  const NativeXprDrawState* draw_state, bool flush) {
 	auto& textures = m_context.GetTextureCache();
 	for (const auto& dep: set.images) {
 		auto* image = textures.m_slot_images.try_get(dep.id);
@@ -2762,8 +2762,9 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_b
 	}
 	for (const auto& dep: set.images)
 		if (!dep.target)
-			textures.m_slot_images[dep.id].Transit(dep.layout, dep.access, dep.whole ? std::nullopt : std::optional {dep.range},
-			                                       vk_buffer);
+			AppendImageTransit(textures.m_slot_images[dep.id], dep.layout, dep.access,
+			                   dep.whole ? std::nullopt : std::optional {dep.range}, vk_buffer);
+	if (flush) FlushImageTransits(vk_buffer);
 	return true;
 }
 
@@ -3257,12 +3258,14 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			    texture_cache.ColorClearEpoch() == settled_epoch_early) {
 				for (const auto& target: draw_state.targets) {
 					auto& image = texture_cache.GetImage(target.id);
-					image.Transit(target.layout, target.access, target.range, buffer.Handle());
+					AppendImageTransit(image, target.layout, target.access, target.range, buffer.Handle());
 				}
 			} else if (!own) {
-				if (!NativeXprEmitTargets(draw_state, buffer.Handle()))
+				if (!NativeXprEmitTargets(draw_state, buffer.Handle(), false)) {
+					FlushImageTransits(buffer.Handle());
 					return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
 					       TableResult::Native;
+				}
 			} else {
 				for (const auto& target: draw_state.targets) {
 					auto* image = texture_cache.m_slot_images.try_get(target.id);
@@ -3331,7 +3334,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 					       TableResult::Native;
 				for (const auto& target: draw_state.targets) {
 					auto& image = texture_cache.GetImage(target.id);
-					image.Transit(target.layout, target.access, target.range, buffer.Handle());
+					AppendImageTransit(image, target.layout, target.access, target.range, buffer.Handle());
 				}
 			}
 		}
@@ -3339,9 +3342,12 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		const bool due_transit = !own || set->transit_epoch != post_images_epoch || set->transit_state != &draw_state ||
 		                         read_after_write;
 		if (due_transit) {
-			if (!TableTransit(*set, buffer.Handle(), &draw_state))
+			if (!TableTransit(*set, buffer.Handle(), &draw_state, false)) {
+				FlushImageTransits(buffer.Handle());
 				return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
+			}
 		}
+		FlushImageTransits(buffer.Handle());
 	}
 	if (variant.colors != draw_state.rendering.num_color_attachments ||
 	    variant.has_depth != draw_state.rendering.depth_stencil_attachment.has_depth ||

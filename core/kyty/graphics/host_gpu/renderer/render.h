@@ -561,7 +561,10 @@ private:
 	bool              NativeXprSweepStates(NativeXprCache& cache, uint64_t frame);
 	void NativeXprCaptureState(const DrawRenderState& state, const RenderState& rendering, uint64_t state_key,
 	                           const DynamicState& dynamic_state);
-	bool NativeXprEmitTargets(const NativeXprDrawState& draw_state, CommandRecorder vk_buffer);
+	void AppendImageTransit(Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
+	                        std::optional<ImageSubresourceRange> range, CommandRecorder vk_buffer);
+	void FlushImageTransits(CommandRecorder vk_buffer);
+	bool NativeXprEmitTargets(const NativeXprDrawState& draw_state, CommandRecorder vk_buffer, bool flush = true);
 	bool NativeXprTargetsCurrent(const NativeXprDrawState& draw_state);
 	void NativeXprEmitDynamic(NativeXprCache& cache, const CommandBuffer& buffer, CommandRecorder vk_buffer,
 	                          const NativeXprDrawState& draw_state, bool same_command, bool query_bias);
@@ -1450,7 +1453,9 @@ private:
 	TableImageSet* TableResolveSet(CommandBuffer& buffer, TablePair& pair, const TableVariant* variant,
 	                               const NativeXprDrawState* draw_state, std::span<const uint32_t> words);
 	bool        TableValidateSet(TableImageSet& set);
-	bool        TableTransit(const TableImageSet& set, CommandRecorder vk_buffer, const NativeXprDrawState* draw_state);
+	bool        TableTransit(const TableImageSet& set, CommandRecorder vk_buffer, const NativeXprDrawState* draw_state,
+	                         bool flush = true);
+	Image::Barriers m_transit_barriers;
 	void        TablePrepareBda(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
 	bool        TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,
 	                        std::array<vk::DeviceAddress, 2>& blocks, vk::PipelineStageFlags* write_stages);

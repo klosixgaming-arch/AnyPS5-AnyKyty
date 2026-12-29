@@ -6022,6 +6022,114 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 	table_ranges.clear();
 	bool has_stream_upload = false;
 
+	auto&            pending         = m_commit_pending_barriers;
+	auto&            scratch         = m_commit_scratch_barriers;
+	auto&            uses_inline     = m_commit_image_uses;
+	auto&            uses_map        = m_commit_image_uses_map;
+	bool             uses_hashed     = false;
+	bool             counting_tables = false;
+	constexpr size_t InlineUseLimit  = 32;
+	pending.clear();
+	uses_inline.clear();
+	const auto flush_images = [&] {
+		if (!pending.empty()) {
+			vk::DependencyInfo dependency {};
+			dependency.setImageMemoryBarriers(pending);
+			vk_buffer.pipelineBarrier2(dependency);
+			pending.clear();
+			uses_inline.clear();
+			if (uses_hashed) {
+				uses_map.clear();
+				uses_hashed = false;
+			}
+		}
+	};
+	const auto prepare_image = [&](Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
+	                               std::optional<ImageSubresourceRange> range) {
+		constexpr auto stages = vk::PipelineStageFlagBits2::eAllGraphics |
+		                        vk::PipelineStageFlagBits2::eComputeShader;
+		scratch.clear();
+		const size_t added = image.AppendBarriers(scratch, layout, access, stages, range);
+		if (added == 0) return;
+		m_runtime_stats.image_barriers += added;
+		m_runtime_stats.table_barriers += counting_tables ? added : 0u;
+		const CommitImageUse use {image.backing.image, layout, access, range};
+		if (!uses_hashed) {
+			for (const auto& existing: uses_inline) {
+				if (existing.image == use.image) {
+					if (existing.SameUse(use)) return;
+					flush_images();
+					break;
+				}
+			}
+		} else if (const auto found = uses_map.find(use.image); found != uses_map.end()) {
+			if (found->second.SameUse(use)) return;
+			flush_images();
+		}
+		if (pending.empty()) {
+			buffer.EndRendering();
+		}
+		pending.insert(pending.end(), scratch.begin(), scratch.end());
+		if (!uses_hashed) {
+			if (uses_inline.size() < InlineUseLimit) {
+				uses_inline.push_back(use);
+			} else {
+				uses_map.clear();
+				for (const auto& existing: uses_inline) {
+					uses_map.emplace(existing.image, existing);
+				}
+				uses_inline.clear();
+				uses_map.emplace(use.image, use);
+				uses_hashed = true;
+			}
+		} else {
+			uses_map.emplace(use.image, use);
+		}
+	};
+	const auto transit = [&](TextureBinding& binding) {
+		if (!binding.image_id) return;
+		auto&                       image = m_context.GetTextureCache().GetImage(binding.image_id);
+		const auto&                 view  = binding.desc.view_info;
+		const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer,
+		                                   view.layer_count};
+		const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
+		if (image.binding.is_target) {
+			const auto layout = image.binding.attachment_layout;
+			EXIT_IF(layout == vk::ImageLayout::eUndefined);
+			if (image.info.IsDepth()) {
+				const auto host_view =
+				    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
+				EXIT_IF(storage || host_view == image.views.end());
+				const auto aspect = host_view->info.aspect;
+				if (aspect & ~DepthReadableAspects(layout)) {
+					EXIT("sampling a writable depth/stencil attachment aspect\n");
+				}
+			}
+			prepare_image(image, image.binding.attachment_host_layout,
+			              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
+			                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
+			                                              : vk::AccessFlags2 {}),
+			              {});
+		} else if (image.binding.force_general && !image.info.IsDepth()) {
+			const vk::AccessFlags2 storage_access = image.binding.shader_write
+			                                            ? vk::AccessFlagBits2::eShaderWrite
+			                                            : vk::AccessFlags2 {};
+			prepare_image(image, vk::ImageLayout::eGeneral,
+			              vk::AccessFlagBits2::eShaderRead | storage_access, {});
+		} else if (storage) {
+			prepare_image(image, vk::ImageLayout::eGeneral,
+			              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+			              range);
+		} else if (!image.Settled(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead)) {
+			const std::optional<ImageSubresourceRange> target_range =
+			    (counting_tables && image.backing.subresource_states.empty())
+			        ? std::nullopt
+			        : std::optional<ImageSubresourceRange> {range};
+			prepare_image(image, image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, target_range);
+		}
+		binding.layout = image.backing.state.layout;
+	};
+
 	for (auto* prepared: bindings) {
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
@@ -6049,113 +6157,6 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barrier));
 		}
 
-		auto& pending = m_commit_pending_barriers;
-		auto& scratch = m_commit_scratch_barriers;
-		auto& uses_inline = m_commit_image_uses;
-		auto& uses_map    = m_commit_image_uses_map;
-		pending.clear();
-		uses_inline.clear();
-		bool uses_hashed     = false;
-		bool counting_tables = false;
-		constexpr size_t InlineUseLimit = 32;
-		const auto flush_images = [&] {
-			if (!pending.empty()) {
-				vk::DependencyInfo dependency {};
-				dependency.setImageMemoryBarriers(pending);
-				vk_buffer.pipelineBarrier2(dependency);
-				pending.clear();
-				uses_inline.clear();
-				if (uses_hashed) {
-					uses_map.clear();
-					uses_hashed = false;
-				}
-			}
-		};
-		const auto prepare_image = [&](Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
-		                               std::optional<ImageSubresourceRange> range) {
-			constexpr auto stages = vk::PipelineStageFlagBits2::eAllGraphics |
-			                        vk::PipelineStageFlagBits2::eComputeShader;
-			scratch.clear();
-			const size_t added = image.AppendBarriers(scratch, layout, access, stages, range);
-			if (added == 0) return;
-			m_runtime_stats.image_barriers += added;
-			m_runtime_stats.table_barriers += counting_tables ? added : 0u;
-			const CommitImageUse use {image.backing.image, layout, access, range};
-			if (!uses_hashed) {
-				for (const auto& existing: uses_inline) {
-					if (existing.image == use.image) {
-						if (existing.SameUse(use)) return;
-						flush_images();
-						break;
-					}
-				}
-			} else if (const auto found = uses_map.find(use.image); found != uses_map.end()) {
-				if (found->second.SameUse(use)) return;
-				flush_images();
-			}
-			if (pending.empty()) {
-				buffer.EndRendering();
-			}
-			pending.insert(pending.end(), scratch.begin(), scratch.end());
-			if (!uses_hashed) {
-				if (uses_inline.size() < InlineUseLimit) {
-					uses_inline.push_back(use);
-				} else {
-					uses_map.clear();
-					for (const auto& existing: uses_inline) {
-						uses_map.emplace(existing.image, existing);
-					}
-					uses_inline.clear();
-					uses_map.emplace(use.image, use);
-					uses_hashed = true;
-				}
-			} else {
-				uses_map.emplace(use.image, use);
-			}
-		};
-		const auto transit = [&](TextureBinding& binding) {
-			if (!binding.image_id) return;
-			auto& image = m_context.GetTextureCache().GetImage(binding.image_id);
-			const auto&                 view = binding.desc.view_info;
-			const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer,
-			                                   view.layer_count};
-			const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
-			if (image.binding.is_target) {
-				const auto layout = image.binding.attachment_layout;
-				EXIT_IF(layout == vk::ImageLayout::eUndefined);
-				if (image.info.IsDepth()) {
-					const auto host_view =
-					    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
-					EXIT_IF(storage || host_view == image.views.end());
-					const auto aspect = host_view->info.aspect;
-					if (aspect & ~DepthReadableAspects(layout)) {
-						EXIT("sampling a writable depth/stencil attachment aspect\n");
-					}
-				}
-				prepare_image(image, image.binding.attachment_host_layout,
-				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
-				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
-				                                              : vk::AccessFlags2 {}),
-				              {});
-			} else if (image.binding.force_general && !image.info.IsDepth()) {
-				const vk::AccessFlags2 storage_access = image.binding.shader_write
-				                                            ? vk::AccessFlagBits2::eShaderWrite
-				                                            : vk::AccessFlags2 {};
-				prepare_image(image, vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | storage_access, {});
-			} else if (storage) {
-				prepare_image(image, vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-				              range);
-			} else if (!image.Settled(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead)) {
-				const std::optional<ImageSubresourceRange> target_range =
-				    (counting_tables && image.backing.subresource_states.empty())
-				        ? std::nullopt
-				        : std::optional<ImageSubresourceRange> {range};
-				prepare_image(image, image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, target_range);
-			}
-			binding.layout = image.backing.state.layout;
-		};
 		for (size_t i = 0; i < descriptors.images.size(); i++) {
 			if (i >= 64u || ((descriptors.template_images >> i) & 1u) == 0) {
 				transit(descriptors.images[i]);
@@ -6175,8 +6176,6 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			}
 		}
 		counting_tables = false;
-
-		flush_images();
 
 		const bool copy_tables = !target.push && table_state != nullptr &&
 		                         descriptors.tables_reused && table_state->slot_set_current;
@@ -6462,6 +6461,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			has_push_data = true;
 		}
 	}
+	flush_images();
 
 	if (m_commit_capture != nullptr && !m_descriptor_writes.empty()) {
 		m_commit_capture_failed = !m_commit_capture_ok || m_commit_capture_kinds.size() != m_descriptor_writes.size() ||

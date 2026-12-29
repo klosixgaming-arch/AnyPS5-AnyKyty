@@ -118,6 +118,10 @@ public:
 	size_t                 AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 	                                      vk::AccessFlags2 destination_access, vk::PipelineStageFlags2 destination_stage,
 	                                      std::optional<ImageSubresourceRange> range, bool from_color_clear = false);
+	size_t                 AppendTransitBarriers(Barriers& out, vk::ImageLayout destination_layout,
+	                                             vk::AccessFlags2 destination_access,
+	                                             std::optional<ImageSubresourceRange> range,
+	                                             bool from_color_clear = false);
 	[[nodiscard]] Barriers GetBarriers(vk::ImageLayout                      destination_layout,
 	                                   vk::AccessFlags2                     destination_access,
 	                                   vk::PipelineStageFlags2              destination_stage,

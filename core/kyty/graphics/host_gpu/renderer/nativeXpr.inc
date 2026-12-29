@@ -303,7 +303,27 @@ void RenderExecutor::NativeXprCaptureState(const DrawRenderState& state, const R
 	if (cache.emit.state == slot.get()) cache.emit.state = nullptr;
 }
 
-bool RenderExecutor::NativeXprEmitTargets(const NativeXprDrawState& draw_state, CommandRecorder vk_buffer) {
+void RenderExecutor::AppendImageTransit(Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
+                                        std::optional<ImageSubresourceRange> range, CommandRecorder vk_buffer) {
+	if (!m_transit_barriers.empty() &&
+	    std::ranges::any_of(m_transit_barriers,
+	                        [&](const auto& b) { return b.image == image.backing.image; })) {
+		FlushImageTransits(vk_buffer);
+	}
+	image.AppendTransitBarriers(m_transit_barriers, layout, access, range);
+}
+
+void RenderExecutor::FlushImageTransits(CommandRecorder vk_buffer) {
+	if (m_transit_barriers.empty()) return;
+	m_context.GetCommandScheduler().EndRendering();
+	vk::DependencyInfo dependency {};
+	dependency.setImageMemoryBarriers(m_transit_barriers);
+	vk_buffer.pipelineBarrier2(dependency);
+	m_transit_barriers.clear();
+}
+
+bool RenderExecutor::NativeXprEmitTargets(const NativeXprDrawState& draw_state, CommandRecorder vk_buffer,
+                                          bool flush) {
 	auto& textures = m_context.GetTextureCache();
 	for (const auto& target: draw_state.targets) {
 		auto* image = textures.m_slot_images.try_get(target.id);
@@ -321,8 +341,9 @@ bool RenderExecutor::NativeXprEmitTargets(const NativeXprDrawState& draw_state, 
 	}
 	for (const auto& target: draw_state.targets) {
 		auto& image = textures.GetImage(target.id);
-		image.Transit(target.layout, target.access, target.range, vk_buffer);
+		AppendImageTransit(image, target.layout, target.access, target.range, vk_buffer);
 	}
+	if (flush) FlushImageTransits(vk_buffer);
 	return true;
 }
 

@@ -1200,10 +1200,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.binding.attachment_host_layout = layout;
 		image.binding.attachment_access =
 		    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
-		image.Transit(layout, image.binding.attachment_access,
-		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
-		                                     view.layer_count},
-		              buffer.Handle());
+		AppendImageTransit(image, layout, image.binding.attachment_access,
+		                   ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
+		                                          view.layer_count},
+		                   buffer.Handle());
 		const auto extent       = ClampRenderAreaToImageView(target.Extent(), image.backing.extent,
 		                                                      view.base_level);
 		const auto accumulated  = IntersectRenderAreas({state.width, state.height}, extent);
@@ -1337,10 +1337,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.binding.attachment_host_layout = host_layout;
 		image.binding.attachment_access      = access;
 		const auto& view                = depth.desc.view_info;
-		image.Transit(host_layout, access,
-		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
-		                                     view.layer_count},
-		              buffer.Handle());
+		AppendImageTransit(image, host_layout, access,
+		                   ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
+		                                          view.layer_count},
+		                   buffer.Handle());
 		const auto view_extent = ClampRenderAreaToImageView(
 		    {depth.desc.info.extent.width, depth.desc.info.extent.height}, image.backing.extent,
 		    view.base_level);
@@ -1361,6 +1361,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		attachment.stencil_clear =
 		    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eStencil);
 	}
+	FlushImageTransits(buffer.Handle());
 	if (color_count == 0 && !depth.image_id) {
 		const auto& limits = buffer.GetGraphics().GetPhysicalDeviceProperties().limits;
 		state.width        = limits.maxFramebufferWidth;

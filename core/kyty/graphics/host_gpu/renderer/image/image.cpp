@@ -527,6 +527,13 @@ namespace {
 
 }
 
+size_t Image::AppendTransitBarriers(Barriers& out, vk::ImageLayout destination_layout,
+                                    vk::AccessFlags2 destination_access,
+                                    std::optional<ImageSubresourceRange> range, bool from_color_clear) {
+	return AppendBarriers(out, destination_layout, destination_access, AccessStages(destination_access), range,
+	                      from_color_clear);
+}
+
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                     std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer,
                     bool from_color_clear) {
