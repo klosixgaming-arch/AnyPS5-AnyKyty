@@ -23,6 +23,7 @@
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
 
@@ -91,7 +92,10 @@ int ValidateVideoOutOutputMode_nid_no_patch(uint64_t mode, const VideoOutOutputO
     }
     if (options != nullptr) {
         VideoOutOutputOptions localOptions{};
-        if (!GuestCopyIn_nid_no_patch(&localOptions, options, sizeof(localOptions))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&localOptions, options, sizeof(localOptions));
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(__func__);
         for (std::size_t index = 0; index < std::size(localOptions.internalData); ++index) {
             const std::uint32_t expected = index == 0 ? VIDEO_OUT_OUTPUT_OPTIONS_FIRST_WORD : 0;
             if (index != VIDEO_OUT_OUTPUT_OPTIONS_FREE_WORD && localOptions.internalData[index] != expected) return VIDEO_OUT_ERROR_INVALID_VALUE;
@@ -115,9 +119,10 @@ static int validateOutputConfig(int handle, uint64_t mode, const VideoOutOutputO
 static void validateOpenParam(const void* param) {
     if (param == nullptr) return;
     VideoOutOpenParam openParam{};
-    if (!GuestCopyIn_nid_no_patch(&openParam, param, offsetof(VideoOutOpenParam, affinity))) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    const int savedErrno = errno;
+    const bool copiedHeader = GuestCopyIn_nid_no_patch(&openParam, param, offsetof(VideoOutOpenParam, affinity));
+    errno = savedErrno;
+    if (!copiedHeader) GuestFault_nid_no_patch(__func__);
     if (openParam.firstWord != VIDEO_OUT_OPEN_PARAM_FIRST_WORD) {
         throw std::runtime_error(std::string(__func__) + ": unsupported first word");
     }
@@ -128,9 +133,10 @@ static void validateOpenParam(const void* param) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
     if (openParam.setAffinity == 1) {
-        if (!GuestCopyIn_nid_no_patch(&openParam.affinity, static_cast<const std::byte*>(param) + offsetof(VideoOutOpenParam, affinity), sizeof(openParam.affinity))) {
-            throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
-        }
+        const int affinityErrno = errno;
+        const bool copiedAffinity = GuestCopyIn_nid_no_patch(&openParam.affinity, static_cast<const std::byte*>(param) + offsetof(VideoOutOpenParam, affinity), sizeof(openParam.affinity));
+        errno = affinityErrno;
+        if (!copiedAffinity) GuestFault_nid_no_patch(__func__);
         if (openParam.affinity == 0 || (openParam.affinity & ~VIDEO_OUT_SERVICE_THREAD_AFFINITY_ALL) != 0) {
             throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
         }
@@ -162,7 +168,9 @@ int APS5_VABI sceVideoOutOpen(int userId, int busType, int index, const void* pa
 }
 
 int APS5_VABI sceVideoOutClose(int handle) try {
-    return VideoOutDriver::Get().Close(handle) ? 0 : VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (!VideoOutDriver::Get().Close(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (handle == VIDEO_OUT_HMD_HANDLE) AgcDriverHmdWaitUnused_nid_no_patch();
+    return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }

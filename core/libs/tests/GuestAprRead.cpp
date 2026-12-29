@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -296,11 +297,40 @@ void TestEof(const Fixture& fixture) {
 }
 
 #ifdef _WIN32
+bool IsDotOrDotDot(const wchar_t* name) {
+    return name[0] == L'.' && (name[1] == 0 || (name[1] == L'.' && name[2] == 0));
+}
+
+void RemoveExtendedTree(const std::filesystem::path& root) {
+    const auto ext = L"\\\\?\\" + root.wstring();
+    const DWORD attrs = GetFileAttributesW(ext.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        Require(DeleteFileW(ext.c_str()) != 0, "cannot delete leftover long path file");
+        return;
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        Require(RemoveDirectoryW(ext.c_str()) != 0, "cannot remove leftover directory link");
+        return;
+    }
+    WIN32_FIND_DATAW findData{};
+    const HANDLE find = FindFirstFileW((ext + L"\\*").c_str(), &findData);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (IsDotOrDotDot(findData.cFileName)) continue;
+            RemoveExtendedTree(root / findData.cFileName);
+        } while (FindNextFileW(find, &findData) != 0);
+        FindClose(find);
+    }
+    Require(RemoveDirectoryW(ext.c_str()) != 0, "cannot remove leftover long directory");
+}
+
 void TestLongEof() {
     constexpr std::size_t payloadBytes = 100;
     std::vector<std::filesystem::path> directories{std::filesystem::current_path() / "apr_long"};
     while (directories.back().native().size() < MAX_PATH + 16) directories.push_back(directories.back() / std::wstring(40, L'a'));
     const auto extended = [](const std::filesystem::path& path) { return L"\\\\?\\" + path.wstring(); };
+    RemoveExtendedTree(directories.front());
     for (const auto& directory : directories) Require(CreateDirectoryW(extended(directory).c_str(), nullptr) != 0, "cannot create the long directory");
     const auto file = directories.back() / L"payload.bin";
     const HANDLE handle = CreateFileW(extended(file).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -323,11 +353,15 @@ void TestLongEof() {
     } catch (const std::exception& caught) {
         error = caught.what();
     }
-    DeleteFileW(extended(file).c_str());
-    for (auto it = directories.rbegin(); it != directories.rend(); ++it) RemoveDirectoryW(extended(*it).c_str());
+    const bool deletedFile = DeleteFileW(extended(file).c_str()) != 0;
+    bool removedDirs = true;
+    for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
+        if (RemoveDirectoryW(extended(*it).c_str()) == 0) removedDirs = false;
+    }
     Require(wrote, "cannot write the long path file");
     Require(resolved, "cannot resolve the long path APR file");
     Require(error.empty(), "APR read of the long path file failed");
+    Require(deletedFile && removedDirs, "cannot clean up the long path APR fixture");
     Require(storage.front() == 0xCC && storage.back() == 0xCC, "APR wrote outside the requested range");
     for (std::size_t index = 0; index < 2 * payloadBytes; ++index) {
         const auto expected = index < payloadBytes ? FileByte(index) : std::uint8_t{0};
@@ -970,6 +1004,219 @@ void CheckRange(const std::uint8_t* data, std::uint64_t offset, std::size_t byte
     }
 }
 
+#ifdef _WIN32
+void WriteUncached(const char* path, const std::uint8_t* data, std::size_t bytes) {
+    const HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, nullptr);
+    Require(file != INVALID_HANDLE_VALUE, "cannot create the uncached APR file");
+    DWORD written = 0;
+    const bool complete = WriteFile(file, data, static_cast<DWORD>(bytes), &written, nullptr) != 0 && written == bytes;
+    CloseHandle(file);
+    Require(complete, "cannot write the uncached APR file");
+}
+
+void TestRemappedTarget() {
+    constexpr std::size_t BlockBytes = 2u << 20u;
+    constexpr std::size_t ReadBytes = 16u * BlockBytes;
+    constexpr std::size_t PageBytes = 0x4000;
+    constexpr std::size_t Rounds = 8;
+    const std::unique_ptr<std::uint8_t, void (*)(std::uint8_t*)> content(
+        static_cast<std::uint8_t*>(VirtualAlloc(nullptr, ReadBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)),
+        [](std::uint8_t* memory) { VirtualFree(memory, 0, MEM_RELEASE); });
+    Require(content != nullptr, "cannot allocate the content of the uncached APR file");
+    std::int64_t allocated = 0;
+    Require(sceKernelAllocateDirectMemory(0, 13824ll << 20, Rounds * ReadBytes, BlockBytes, 0, &allocated) == 0, "cannot allocate direct memory");
+    std::size_t wrongRounds = 0;
+    std::size_t wrongBytes = 0;
+    for (std::size_t round = 0; round < Rounds; ++round) {
+        for (std::size_t index = 0; index < ReadBytes; ++index) content.get()[index] = static_cast<std::uint8_t>(FileByte(index) + round);
+        const auto name = "apr_remapped_" + std::to_string(round) + ".bin";
+        WriteUncached(name.c_str(), content.get(), ReadBytes);
+        const char* path = name.c_str();
+        std::uint32_t id = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&path, 1, &id, &failed) == 0, "cannot resolve the uncached APR file");
+        const auto physical = allocated + static_cast<std::int64_t>(round * ReadBytes);
+        void* target = nullptr;
+        Require(sceKernelMapDirectMemory(&target, ReadBytes, 0x33, 0, physical, BlockBytes) == 0, "cannot map the read target");
+        Require(Fixture::ReadStatus(id, target, 1, 0) == 0, "cannot read the uncached APR file");
+        std::memset(target, 0xCC, ReadBytes);
+        std::atomic<bool> started{false};
+        std::atomic<bool> finished{false};
+        int status = -1;
+        std::thread reader([&] {
+            started.store(true, std::memory_order_release);
+            status = Fixture::ReadStatus(id, target, ReadBytes, 0);
+            finished.store(true, std::memory_order_release);
+        });
+        while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::microseconds(500 * round));
+        std::vector<void*> aliases;
+        int mapped = 0;
+        for (std::size_t block = 0; block < ReadBytes / BlockBytes && mapped == 0; ++block) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(50 * (round + 1));
+            while (!finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+            void* alias = nullptr;
+            const auto page = (block * 5 + round) % (ReadBytes / BlockBytes) * BlockBytes + BlockBytes / 2;
+            mapped = sceKernelMapDirectMemory(&alias, PageBytes, 0x33, 0, physical + static_cast<std::int64_t>(page), PageBytes);
+            if (mapped == 0) aliases.push_back(alias);
+        }
+        reader.join();
+        std::size_t wrong = 0;
+        for (std::size_t index = 0; index < ReadBytes; ++index) wrong += static_cast<const std::uint8_t*>(target)[index] != content.get()[index];
+        for (void* const alias : aliases) sceKernelMunmap(reinterpret_cast<std::uint64_t>(alias), PageBytes);
+        sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), ReadBytes);
+        std::error_code ignored;
+        std::filesystem::remove(name, ignored);
+        Require(mapped == 0 && status == 0, "a read or a second mapping of its target failed");
+        wrongRounds += wrong != 0;
+        wrongBytes += wrong;
+    }
+    sceKernelReleaseDirectMemory(allocated, Rounds * ReadBytes);
+    if (wrongRounds != 0) throw std::runtime_error("a second mapping of the target lost " + std::to_string(wrongBytes) + " bytes in " + std::to_string(wrongRounds) + " of " + std::to_string(Rounds) + " reads");
+}
+#endif
+
+void TestAliasedDirectBatch(const Fixture& fixture) {
+    constexpr std::size_t AliasBytes = 0x10000;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 13824ll << 20, AliasBytes, 0x4000, 0, &physical) == 0,
+            "cannot allocate direct memory for alias test");
+    void* aliasA = nullptr;
+    void* aliasB = nullptr;
+    const auto cleanup = [&] {
+        if (aliasB) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasB), AliasBytes);
+        if (aliasA) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasA), AliasBytes);
+        sceKernelReleaseDirectMemory(physical, AliasBytes);
+    };
+    try {
+        Require(sceKernelMapDirectMemory(&aliasA, AliasBytes, 0x33, 0, physical, 0x4000) == 0,
+                "cannot map first direct memory alias");
+        Require(sceKernelMapDirectMemory(&aliasB, AliasBytes, 0x33, 0, physical, 0x4000) == 0,
+                "cannot map second direct memory alias");
+        Require(aliasA != aliasB, "aliased direct memory mappings did not produce distinct virtual addresses");
+        auto* viewA = static_cast<std::uint8_t*>(aliasA);
+        auto* viewB = static_cast<std::uint8_t*>(aliasB);
+        for (std::size_t round = 0; round < 24; ++round) {
+            const std::uint64_t offsetA = ((round * 131071ull) % (FileBytes - AliasBytes));
+            const std::uint64_t offsetB = ((offsetA + 262147ull) % (FileBytes - AliasBytes));
+            std::memset(viewA, 0xCC, AliasBytes);
+            std::vector<std::uint8_t> commands;
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewA), AliasBytes, offsetA});
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewB), AliasBytes, offsetB});
+            const auto bytes = static_cast<std::uint32_t>(commands.size());
+            Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 2, bytes, commands.data()};
+            std::uint32_t id = 0;
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0,
+                    "aliased direct memory batch submit failed");
+            Require(sceKernelAprWaitCommandBuffer(id) == 0, "aliased direct memory batch wait failed");
+            for (std::size_t i = 0; i < AliasBytes; ++i) {
+                const auto expected = FileByte(offsetB + i);
+                Require(viewA[i] == expected && viewB[i] == expected,
+                        "aliased direct memory batch reads raced instead of executing in submission order");
+            }
+        }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
+void TestFlexibleBatch(const Fixture& fixture) {
+    constexpr std::size_t SliceBytes = 0x10000;
+    constexpr std::size_t SliceCount = 8;
+    constexpr std::size_t TotalBytes = SliceBytes * SliceCount;
+    void* flex = nullptr;
+    Require(sceKernelMapFlexibleMemory(&flex, TotalBytes, 0x33, 0) == 0 && flex != nullptr,
+            "cannot map flexible memory for APR batch test");
+    const auto cleanup = [&] {
+        if (flex) sceKernelReleaseFlexibleMemory(flex, TotalBytes);
+    };
+    try {
+        auto* base = static_cast<std::uint8_t*>(flex);
+        for (std::size_t round = 0; round < 4; ++round) {
+            std::memset(base, 0xCC, TotalBytes);
+            std::vector<std::uint8_t> commands;
+            std::array<std::uint64_t, SliceCount> offsets{};
+            for (std::size_t i = 0; i < SliceCount; ++i) {
+                offsets[i] = ((round * 131071ull + i * 262147ull) % (FileBytes - SliceBytes));
+                Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                    fixture.Id(), 0, reinterpret_cast<std::uint64_t>(base + i * SliceBytes), SliceBytes, offsets[i]});
+            }
+            const auto bytes = static_cast<std::uint32_t>(commands.size());
+            Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, static_cast<std::uint32_t>(SliceCount), bytes, commands.data()};
+            std::uint32_t id = 0;
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0,
+                    "flexible memory batch submit failed");
+            Require(sceKernelAprWaitCommandBuffer(id) == 0, "flexible memory batch wait failed");
+            for (std::size_t i = 0; i < SliceCount; ++i) {
+                const auto* slice = base + i * SliceBytes;
+                for (std::size_t b = 0; b < SliceBytes; ++b) {
+                    Require(slice[b] == FileByte(offsets[i] + b), "flexible memory batch read mismatch");
+                }
+            }
+        }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
+void TestAliasedSharedMemoryBatch(const Fixture& fixture) {
+    constexpr std::size_t AliasBytes = 0x10000;
+    int fdA = -1;
+    int fdB = -1;
+    void* aliasA = nullptr;
+    void* aliasB = nullptr;
+    const auto cleanup = [&] {
+        if (aliasB) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasB), AliasBytes);
+        if (aliasA) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasA), AliasBytes);
+        if (fdB >= 0) close_nid_postfix(fdB);
+        if (fdA >= 0) close_nid_postfix(fdA);
+    };
+    try {
+        Require(sceKernelJitCreateSharedMemory("apr_alias", AliasBytes, 0x3, &fdA) == 0 && fdA >= 0,
+                "cannot create shared memory for APR alias test");
+        Require(sceKernelJitCreateAliasOfSharedMemory(fdA, 0x3, &fdB) == 0 && fdB >= 0,
+                "cannot alias shared memory for APR alias test");
+        Require(sceKernelJitMapSharedMemory(fdA, 0x3, &aliasA) == 0 && aliasA != nullptr,
+                "cannot map first shared memory alias");
+        Require(sceKernelJitMapSharedMemory(fdB, 0x3, &aliasB) == 0 && aliasB != nullptr,
+                "cannot map second shared memory alias");
+        Require(aliasA != aliasB, "aliased shared memory mappings did not produce distinct virtual addresses");
+        auto* viewA = static_cast<std::uint8_t*>(aliasA);
+        auto* viewB = static_cast<std::uint8_t*>(aliasB);
+        for (std::size_t round = 0; round < 24; ++round) {
+            const std::uint64_t offsetA = ((round * 131071ull) % (FileBytes - AliasBytes));
+            const std::uint64_t offsetB = ((offsetA + 262147ull) % (FileBytes - AliasBytes));
+            std::memset(viewA, 0xCC, AliasBytes);
+            std::vector<std::uint8_t> commands;
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewA), AliasBytes, offsetA});
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewB), AliasBytes, offsetB});
+            const auto bytes = static_cast<std::uint32_t>(commands.size());
+            Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 2, bytes, commands.data()};
+            std::uint32_t id = 0;
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0,
+                    "aliased shared memory batch submit failed");
+            Require(sceKernelAprWaitCommandBuffer(id) == 0, "aliased shared memory batch wait failed");
+            for (std::size_t i = 0; i < AliasBytes; ++i) {
+                const auto expected = FileByte(offsetB + i);
+                Require(viewA[i] == expected && viewB[i] == expected,
+                        "aliased shared memory batch reads raced instead of executing in submission order");
+            }
+        }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
 void TestConcurrentBatch(const Fixture& fixture) {
     constexpr int Enoent = static_cast<int>(0x80020002);
     constexpr int Eio = static_cast<int>(0x80020005);
@@ -1015,7 +1262,9 @@ void TestConcurrentBatch(const Fixture& fixture) {
         Append(commands, Apr::CommandHeader{Apr::Opcode::PopMarker, sizeof(Apr::CommandHeader)});
 
         alignas(8) std::uint64_t barrierFlag = 0;
-        Append(commands, WriteValue(&barrierFlag, 0x123456789abcdef0ull));
+        constexpr std::uint64_t barrierMarker = 0x123456789abcdef0ull;
+        Append(commands, WriteValue(&barrierFlag, barrierMarker));
+        Append(commands, WriteValue(reinterpret_cast<std::uint64_t*>(slices[0].ptr), barrierMarker));
 
         for (std::size_t k = 0; k < 8; ++k) {
             std::uint8_t* dst = storage.Data() + (8u << 20u) + 64u + k * slotStride;
@@ -1032,8 +1281,15 @@ void TestConcurrentBatch(const Fixture& fixture) {
         std::uint32_t id = 0;
         Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "concurrent batch submit failed");
         Require(sceKernelAprWaitCommandBuffer(id) == 0, "concurrent batch returned nonzero status");
-        Require(LoadValue(&barrierFlag) == 0x123456789abcdef0ull, "concurrent batch barrier write did not run");
-        for (std::size_t i = 0; i < 20; ++i) CheckRange(slices[i].ptr, slices[i].offset, slices[i].size, FileBytes, "concurrent batch slice mismatch");
+        Require(LoadValue(&barrierFlag) == barrierMarker, "concurrent batch barrier write did not run");
+        Require(LoadValue(reinterpret_cast<std::uint64_t*>(slices[0].ptr)) == barrierMarker,
+                "completion store did not overwrite the read destination");
+        Require(slices[0].ptr[-1] == 0xA5 && slices[0].ptr[slices[0].size] == 0x5A, "slice 0 sentinel corrupted");
+        for (std::size_t j = 8; j < slices[0].size; ++j) {
+            const auto expected = slices[0].offset + j < FileBytes ? FileByte(slices[0].offset + j) : std::uint8_t{0};
+            Require(slices[0].ptr[j] == expected, "slice 0 tail mismatch");
+        }
+        for (std::size_t i = 1; i < 20; ++i) CheckRange(slices[i].ptr, slices[i].offset, slices[i].size, FileBytes, "concurrent batch slice mismatch");
         Require(gatherDst[-1] == 0xA5 && gatherDst[62768u] == 0x5A, "gather chain wrote out of bounds");
         for (std::size_t i = 20; i <= 22; ++i) {
             for (std::size_t j = 0; j < slices[i].size; ++j) Require(slices[i].ptr[j] == FileByte(slices[i].offset + j), "gather chain byte mismatch");
@@ -1151,6 +1407,128 @@ void TestConcurrentBatch(const Fixture& fixture) {
         throw;
     }
     std::filesystem::remove(swapPath, cleanupErr);
+
+    const char* replacePath = "apr_replace.bin";
+    const char* backupPath = "apr_replace.bak";
+    std::filesystem::remove(replacePath, cleanupErr);
+    std::filesystem::remove(backupPath, cleanupErr);
+    try {
+        {
+            std::ofstream out(replacePath, std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'A');
+            out.close();
+            Require(!out.fail(), "cannot create replace test file");
+        }
+        std::uint32_t replaceId = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&replacePath, 1, &replaceId, &failed) == 0 && failed == 0, "cannot resolve replace test file");
+        std::vector<std::uint8_t> buf(4096, 0);
+        Fixture::ReadFile(replaceId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'A'; }), "initial replace file read mismatch");
+        std::filesystem::rename(replacePath, backupPath);
+        {
+            std::ofstream out(replacePath, std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'B');
+            out.close();
+            Require(!out.fail(), "cannot recreate replaced test file");
+        }
+        std::fill(buf.begin(), buf.end(), 0xCC);
+        Fixture::ReadFile(replaceId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'B'; }), "replaced file still returned old linked content");
+    } catch (...) {
+        std::filesystem::remove(replacePath, cleanupErr);
+        std::filesystem::remove(backupPath, cleanupErr);
+        throw;
+    }
+    std::filesystem::remove(replacePath, cleanupErr);
+    std::filesystem::remove(backupPath, cleanupErr);
+
+    const std::filesystem::path dirA = "apr_dir_a";
+    const std::filesystem::path dirB = "apr_dir_b";
+    std::filesystem::remove_all(dirA, cleanupErr);
+    std::filesystem::remove_all(dirB, cleanupErr);
+    try {
+        std::filesystem::create_directories(dirA);
+        {
+            std::ofstream out(dirA / "item.bin", std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'D');
+            out.close();
+            Require(!out.fail(), "cannot create dir rename test file");
+        }
+        const std::string itemGuest = "apr_dir_a/item.bin";
+        const char* itemPtr = itemGuest.c_str();
+        std::uint32_t itemId = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&itemPtr, 1, &itemId, &failed) == 0 && failed == 0, "cannot resolve dir rename test file");
+        std::vector<std::uint8_t> buf(4096, 0);
+        Fixture::ReadFile(itemId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'D'; }), "dir rename file read mismatch");
+        Require(sceKernelRename("apr_dir_a", "apr_dir_b") == 0, "directory rename after APR read failed");
+        Require(std::filesystem::exists(dirB / "item.bin"), "renamed directory did not contain item.bin");
+    } catch (...) {
+        std::filesystem::remove_all(dirA, cleanupErr);
+        std::filesystem::remove_all(dirB, cleanupErr);
+        throw;
+    }
+    std::filesystem::remove_all(dirA, cleanupErr);
+    std::filesystem::remove_all(dirB, cleanupErr);
+
+    const std::filesystem::path appDir = std::filesystem::current_path() / "apr_app0_lru";
+    std::filesystem::remove_all(appDir, cleanupErr);
+    try {
+        std::filesystem::create_directories(appDir);
+        constexpr std::size_t fileCount = 70;
+        std::vector<std::string> guestPaths;
+        std::vector<const char*> pathPtrs;
+        std::vector<std::uint32_t> fileIds(fileCount, 0);
+        guestPaths.reserve(fileCount);
+        pathPtrs.reserve(fileCount);
+        for (std::size_t i = 0; i < fileCount; ++i) {
+            const std::string name = "f" + std::to_string(i) + ".bin";
+            std::ofstream out(appDir / name, std::ios::binary | std::ios::trunc);
+            out << std::string(512, static_cast<char>(0x30 + (i % 64)));
+            out.close();
+            Require(!out.fail(), "cannot create /app0 LRU test file");
+            guestPaths.push_back("/app0/" + name);
+            pathPtrs.push_back(guestPaths.back().c_str());
+        }
+        AddPathAlias_nid_no_patch("/app0", appDir.string().c_str());
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(pathPtrs.data(), static_cast<std::uint32_t>(fileCount), fileIds.data(), &failed) == 0 && failed == 0,
+                "cannot resolve /app0 LRU test files");
+        std::array<std::uint8_t, 512> one{};
+        for (std::size_t i = 0; i < fileCount; ++i) {
+            one.fill(0);
+            Fixture::ReadFile(fileIds[i], one.data(), one.size(), 0);
+            const auto expected = static_cast<std::uint8_t>(0x30 + (i % 64));
+            Require(std::all_of(one.begin(), one.end(), [expected](std::uint8_t b) { return b == expected; }),
+                    "/app0 LRU read content mismatch");
+        }
+        one.fill(0);
+        Fixture::ReadFile(fileIds[0], one.data(), one.size(), 0);
+        Require(std::all_of(one.begin(), one.end(), [](std::uint8_t b) { return b == 0x30; }),
+                "/app0 evicted entry re-read mismatch");
+        RemovePathAlias_nid_no_patch("/app0");
+        one.fill(0);
+        Fixture::ReadFile(fileIds[0], one.data(), one.size(), 0);
+        Require(std::all_of(one.begin(), one.end(), [](std::uint8_t b) { return b == 0x30; }),
+                "/app0 post-unbind read content mismatch");
+        const std::filesystem::path appDirRenamed = std::filesystem::current_path() / "apr_app0_lru_renamed";
+        std::filesystem::remove_all(appDirRenamed, cleanupErr);
+        std::filesystem::rename(appDir, appDirRenamed);
+        std::filesystem::remove_all(appDirRenamed);
+        Fixture::ReadFile(fixture.Id(), one.data(), 16, 0);
+    } catch (...) {
+        RemovePathAlias_nid_no_patch("/app0");
+        std::uint8_t dummy[16]{};
+        Fixture::ReadStatus(fixture.Id(), dummy, sizeof(dummy), 0);
+        std::filesystem::remove_all(appDir, cleanupErr);
+        std::filesystem::remove_all(std::filesystem::current_path() / "apr_app0_lru_renamed", cleanupErr);
+        throw;
+    }
+    TestAliasedDirectBatch(fixture);
+    TestFlexibleBatch(fixture);
+    TestAliasedSharedMemoryBatch(fixture);
 }
 
 std::uint64_t NextRng(std::uint64_t& state) {
@@ -1289,6 +1667,9 @@ int main(int argc, char** argv) {
             TestPriorities();
         } else if (mode == "order") {
             TestSubmitOrder();
+            TestAliasedDirectBatch(fixture);
+            TestFlexibleBatch(fixture);
+            TestAliasedSharedMemoryBatch(fixture);
         } else if (mode == "completion_store") {
             TestCompletionStore();
         } else if (mode == "concurrent") {
@@ -1308,6 +1689,8 @@ int main(int argc, char** argv) {
             TestGuardPage(fixture);
         } else if (mode == "armed") {
             TestArmedPage(fixture);
+        } else if (mode == "remapped") {
+            TestRemappedTarget();
         } else if (mode == "longeof") {
             TestLongEof();
 #endif

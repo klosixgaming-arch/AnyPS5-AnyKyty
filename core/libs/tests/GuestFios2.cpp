@@ -174,9 +174,9 @@ static void CheckCallbackThreading(const std::string& file) {
     const bool remainedSuspended = sceFiosIsSuspended();
     const bool unrequestedPending = !sceFiosOpIsDone(unrequested);
     if (!forcedResume) sceFiosResume();
-    REQUIRE(sceFiosOpSyncWait(unrequested) == 10);
+    REQUIRE(sceFiosOpSyncWait(unrequested) == SCE_FIOS_OK);
     REQUIRE(!forcedResume && remainedSuspended && unrequestedPending);
-    REQUIRE(result == 10 && ranOnWorker.load() && !ranOnCaller.load());
+    REQUIRE(result == SCE_FIOS_OK && ranOnWorker.load() && !ranOnCaller.load());
 }
 
 static void CheckInitialization() {
@@ -473,13 +473,13 @@ static void CheckOperationLifecycle(const std::string& file) {
     REQUIRE(sceFiosOpGetError(op) == SCE_FIOS_ERROR_BAD_OP);
     REQUIRE(sceFiosOpWait(op) == SCE_FIOS_ERROR_BAD_OP);
     REQUIRE(sceFiosOpSyncWait(op) == SCE_FIOS_ERROR_BAD_OP);
-    REQUIRE(sceFiosOpGetActualCount(op) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpGetActualCount(op) == 0);
     REQUIRE(sceFiosOpGetPath(op) == nullptr);
     sceFiosOpDelete(op);
 
     bool exists = false;
     const SceFiosOp existsOp = sceFiosExists(nullptr, file.c_str(), &exists);
-    REQUIRE(sceFiosOpSyncWait(existsOp) == 1);
+    REQUIRE(sceFiosOpSyncWait(existsOp) == SCE_FIOS_OK);
     REQUIRE(exists);
     const SceFiosOp missingOp = sceFiosExists(nullptr, "fios2_probe/none", &exists);
     REQUIRE(sceFiosOpSyncWait(missingOp) == 0);
@@ -488,7 +488,7 @@ static void CheckOperationLifecycle(const std::string& file) {
     const SceFiosOp directoryOp = sceFiosDirectoryExists(nullptr, "fios2_probe", &exists);
     REQUIRE(sceFiosOpWait(directoryOp) == SCE_FIOS_OK);
     REQUIRE(exists && sceFiosOpGetActualCount(directoryOp) == 1);
-    REQUIRE(sceFiosOpSyncWait(directoryOp) == 1);
+    REQUIRE(sceFiosOpSyncWait(directoryOp) == SCE_FIOS_OK);
     const SceFiosOp fileAsDirectoryOp = sceFiosDirectoryExists(nullptr, file.c_str(), &exists);
     REQUIRE(sceFiosOpWait(fileAsDirectoryOp) == SCE_FIOS_OK);
     REQUIRE(!exists && sceFiosOpSyncWait(fileAsDirectoryOp) == 0);
@@ -779,7 +779,7 @@ static void CheckOwnSyncWait(const std::string& file) {
         REQUIRE(ctx.cv.wait_for(lock, std::chrono::seconds(2), [&] { return ctx.done; }));
     }
     sceFiosOpWait(op);
-    REQUIRE(ctx.syncResult == 10);
+    REQUIRE(ctx.syncResult == SCE_FIOS_OK);
     REQUIRE(ctx.deleteEvents.load() == 1);
     REQUIRE(!sceFiosIsValidHandle(op));
 }
@@ -1073,7 +1073,7 @@ static void CheckInlineSelfDeleteAndSyncWait(const std::string& file) {
     REQUIRE(syncSize == 10);
     REQUIRE(syncCtx.completes.load() == 1);
     REQUIRE(syncCtx.deletes.load() == 1);
-    REQUIRE(syncCtx.callbackSyncResult == 10);
+    REQUIRE(syncCtx.callbackSyncResult == SCE_FIOS_OK);
     REQUIRE(syncCtx.observedOp > 0);
     REQUIRE(!sceFiosIsValidHandle(syncCtx.observedOp));
 }

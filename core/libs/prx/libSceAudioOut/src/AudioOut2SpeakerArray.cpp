@@ -43,30 +43,26 @@ struct AmbisonicsEncodeParam {
     std::int32_t order;
 };
 
-}
-
-static bool ReadGuest(void* local, const void* guest, std::size_t bytes) {
+bool ReadGuest(void* local, const void* guest, std::size_t bytes) {
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(local, guest, bytes);
     errno = savedErrno;
     return copied;
 }
 
-static bool WriteGuest(void* guest, const void* local, std::size_t bytes) {
+bool WriteGuest(void* guest, const void* local, std::size_t bytes) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(guest, local, bytes);
     errno = savedErrno;
     return copied;
 }
 
-namespace {
-
-SpeakerArray ReadArray(AudioOut2SpeakerArrayHandle handle) {
-    SpeakerArray local{};
-    if (handle == nullptr || !ReadGuest(&local, handle, sizeof(local)) || local.magic != SpeakerArrayMagic) {
+SpeakerArray LoadArray(AudioOut2SpeakerArrayHandle handle) {
+    SpeakerArray array{};
+    if (handle == nullptr || !ReadGuest(&array, handle, sizeof(array)) || array.magic != SpeakerArrayMagic) {
         throw std::invalid_argument("invalid speaker array handle");
     }
-    return local;
+    return array;
 }
 
 }
@@ -90,14 +86,19 @@ int APS5_VABI sceAudioOut2SpeakerArrayCreate(AudioOut2SpeakerArrayHandle* handle
 }
 
 int APS5_VABI sceAudioOut2SpeakerArrayDestroy(AudioOut2SpeakerArrayHandle handle) {
-    (void)ReadArray(handle);
+    std::uint32_t magic = 0;
+    if (handle == nullptr || !ReadGuest(&magic, handle, sizeof(magic)) || magic != SpeakerArrayMagic) {
+        throw std::invalid_argument("invalid speaker array handle");
+    }
     const std::uint32_t cleared = 0;
-    if (!WriteGuest(handle, &cleared, sizeof(cleared))) APS5_INVALID_ARG_EX;
+    if (!GuestWritable_nid_no_patch(handle, sizeof(cleared)) || !WriteGuest(handle, &cleared, sizeof(cleared))) {
+        throw std::invalid_argument("invalid speaker array handle");
+    }
     return 0;
 }
 
 int APS5_VABI sceAudioOut2GetSpeakerArrayAmbisonicsCoefficients(AudioOut2SpeakerArrayHandle handle, uint32_t ambisonics_channel, float* coefficients, uint32_t num_coefficients) {
-    const SpeakerArray array = ReadArray(handle);
+    const SpeakerArray array = LoadArray(handle);
     if (coefficients == nullptr || array.numSpeakers == 0 || array.numSpeakers > MaxSpeakers || num_coefficients != array.numSpeakers) APS5_INVALID_ARG_EX;
     const std::uint32_t acn = ambisonics_channel & ~AUDIO_OUT2_AMBISONICS_ACN_FLAG;
     if ((ambisonics_channel & AUDIO_OUT2_AMBISONICS_ACN_FLAG) == 0 || acn >= AUDIO_OUT2_AMBISONICS_ACN_CHANNELS) {
@@ -118,7 +119,7 @@ int APS5_VABI sceAudioOut2GetSpeakerArrayCoefficients(AudioOut2SpeakerArrayHandl
     (void)spread;
     (void)height_aware;
     (void)downmix_spread_radius;
-    const SpeakerArray array = ReadArray(handle);
+    const SpeakerArray array = LoadArray(handle);
     if (coefficients == nullptr || array.numSpeakers == 0 || array.numSpeakers > MaxSpeakers || num_coefficients != array.numSpeakers) APS5_INVALID_ARG_EX;
     std::array<float, MaxSpeakers> local{};
     if (array.numSpeakers > 0) local[0] = 1.0f;

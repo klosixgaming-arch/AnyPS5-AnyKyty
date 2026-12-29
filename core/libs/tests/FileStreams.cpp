@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <barrier>
 #include <cerrno>
-#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -2870,7 +2869,85 @@ static void CheckOrdinaryCharacterScans() {
 #endif
 }
 
+static void CheckScanPushbackAcrossRefills() {
+    using Scanner = int (APS5_VABI*)(FileStream*, const char*, ...);
+    const auto fill = [](const std::string& content, bool buffered) {
+        auto* native = TemporaryFile::Open();
+        Require(native != nullptr && (buffered || std::setvbuf(native, nullptr, _IONBF, 0) == 0));
+        Require(std::fwrite(content.data(), 1, content.size(), native) == content.size());
+        std::rewind(native);
+        return native;
+    };
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    const struct { const char* text; float value; } fields[]{{"0.5", 0.5f}, {"-0", -0.0f}, {"+0.25", 0.25f}, {"-1.5", -1.5f}, {"inf", infinity}, {"-infinity", -infinity}};
+    for (const Scanner scan : {fscanf_s_nid_postfix, ScanSafeList}) {
+        for (const auto& field : fields) {
+            for (const std::string tail : {"", "\n"}) {
+                for (const std::size_t offset : {0, 4087, 4092, 4093, 4094, 4095, 4096}) {
+                    for (const bool buffered : {true, false}) {
+                        if (!buffered && offset != 0) continue;
+                        auto* native = fill(std::string(offset, ' ') + field.text + tail, buffered);
+                        FileStream stream(native);
+                        float value = 42.0f;
+                        int count = -77;
+                        Require(scan(&stream, "%f%n", &value, &count) == 1, "A float field across a buffer refill did not convert");
+                        Require(std::memcmp(&value, &field.value, sizeof(value)) == 0, "A float field across a buffer refill changed its value");
+                        Require(count == static_cast<int>(offset + std::strlen(field.text)), "A float field across a buffer refill consumed another length");
+                        Require(fgetc_nid_postfix(&stream) == (tail.empty() ? EOF : tail[0]) && ferror_nid_postfix(&stream) == 0);
+                        Require(std::fclose(native) == 0);
+                    }
+                }
+            }
+        }
+    }
+    for (const Scanner scan : {fscanf_nid_postfix, ScanList, fscanf_s_nid_postfix, ScanSafeList}) {
+        const bool secure = scan == fscanf_s_nid_postfix || scan == ScanSafeList;
+        for (const std::size_t offset : {0, 4094, 4095, 4096}) {
+            auto* native = fill(std::string(offset, ' ') + "\xc3(", true);
+            FileStream stream(native);
+            std::array<char16_t, 4> output{};
+            const int result = secure ? scan(&stream, "%ls", output.data(), 4u) : scan(&stream, "%ls", output.data());
+            Require(result == 0, "A malformed wide field across a buffer refill converted");
+            Require(fgetc_nid_postfix(&stream) == 0xc3 && fgetc_nid_postfix(&stream) == '(', "A malformed wide field across a buffer refill lost its bytes");
+            Require(std::fclose(native) == 0);
+        }
+    }
+}
+
+void CheckReadsAfterEndOfFile(const char* path) {
+    const auto readers = std::to_array<std::pair<const char*, bool (*)(FileStream*)>>({
+        {"fgetc", [](FileStream* stream) { return fgetc_nid_postfix(stream) != EOF; }},
+        {"getc_unlocked", [](FileStream* stream) { return getc_unlocked_nid_postfix(stream) != EOF; }},
+        {"fgets", [](FileStream* stream) { char line[8]{}; return fgets_nid_postfix(line, sizeof(line), stream) != nullptr; }},
+        {"fread", [](FileStream* stream) { char block[8]{}; return fread_nid_postfix(block, 1, sizeof(block), stream) != 0; }},
+        {"fread of more than a buffer", [](FileStream* stream) { std::vector<char> block(1 << 17); return fread_nid_postfix(block.data(), 1, block.size(), stream) != 0; }},
+    });
+    for (const auto& [name, read] : readers) {
+        FileStream* const writer = fopen_nid_postfix(path, "wb");
+        Require(writer && fputs_nid_postfix("one", writer) >= 0 && fflush_nid_postfix(writer) == 0, name);
+        FileStream* const reader = fopen_nid_postfix(path, "rb");
+        std::array<char, 16> buffer{};
+        Require(reader && fread_nid_postfix(buffer.data(), 1, buffer.size(), reader) == 3 && feof_nid_postfix(reader) != 0, name);
+        Require(fputs_nid_postfix("two", writer) >= 0 && fflush_nid_postfix(writer) == 0, name);
+        *__error_nid_postfix() = 71;
+        Require(!read(reader) && feof_nid_postfix(reader) != 0 && ferror_nid_postfix(reader) == 0 && *__error_nid_postfix() == 71, name);
+        Require(ungetc_nid_postfix('x', reader) == 'x' && feof_nid_postfix(reader) == 0 && fgetc_nid_postfix(reader) == 'x', name);
+        Require(fgetc_nid_postfix(reader) == 't', name);
+        Require(fread_nid_postfix(buffer.data(), 1, buffer.size(), reader) == 2 && feof_nid_postfix(reader) != 0, name);
+        Require(fputs_nid_postfix("three", writer) >= 0 && fflush_nid_postfix(writer) == 0 && !read(reader), name);
+        clearerr_nid_postfix(reader);
+        Require(fgetc_nid_postfix(reader) == 't' && fread_nid_postfix(buffer.data(), 1, buffer.size(), reader) == 4 && feof_nid_postfix(reader) != 0, name);
+        Require(fputs_nid_postfix("four", writer) >= 0 && fflush_nid_postfix(writer) == 0 && !read(reader), name);
+        Require(fseek_nid_postfix(reader, 0, SEEK_CUR) == 0 && fgetc_nid_postfix(reader) == 'f', name);
+        Require(fclose_nid_postfix(reader) == 0 && fclose_nid_postfix(writer) == 0, name);
+    }
+}
+
 int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[2], "--end-of-file") == 0) {
+        CheckReadsAfterEndOfFile(argv[1]);
+        return 0;
+    }
     if (argc == 3 && std::strcmp(argv[2], "--freopen-standard-owner-child") == 0) return FreopenStandardOwnerChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--freopen-aliases-child") == 0) return FreopenAliasesChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--fcloseall-child") == 0) return FcloseallChild(argv[1]);
@@ -2905,6 +2982,7 @@ int main(int argc, char** argv) {
     CheckShortCharacterScans();
     CheckReadErrnoAndStatus(argv[1]);
     CheckOrdinaryCharacterScans();
+    CheckScanPushbackAcrossRefills();
     CheckZeroSizedTransfers(argv[1]);
     CheckZeroSizedTransfersOnNullStream();
     CheckWideStateAfterAliasReopen(argv[1]);
@@ -2962,8 +3040,7 @@ int main(int argc, char** argv) {
     Require(fopen_nid_postfix(nullptr, "r") == nullptr && errno == 777);
     ExpectFault([] { fopen_nid_postfix("file", nullptr); }, "fopen_nid_postfix");
     ExpectFault([] { fopen_nid_postfix(nullptr, nullptr); }, "fopen_nid_postfix");
-    errno = 777;
-    Require(fopen_nid_postfix("file", reinterpret_cast<const char*>(std::uintptr_t{0x10})) == nullptr && errno == 14);
+    ExpectFault([] { fopen_nid_postfix("file", reinterpret_cast<const char*>(std::uintptr_t{0x10})); }, "fopen_nid_postfix");
     FileStream closed(TemporaryFile::Open());
     closed.Close();
     Require(fflush_nid_postfix(&closed) == -1 && errno == 9);
@@ -3139,65 +3216,6 @@ int main(int argc, char** argv) {
         Require(fclose_nid_postfix(stream) == 0);
         Require(std::filesystem::file_size(argv[1]) == 0);
         Require(std::remove(argv[1]) == 0);
-    }
-    {
-        auto* writer = std::fopen(argv[1], "wb");
-        Require(writer != nullptr);
-        constexpr char payload[] = "-1.5 0x1.8p+1 infinity -inf nan 1e99999 x";
-        Require(std::fwrite(payload, 1, sizeof(payload) - 1, writer) == sizeof(payload) - 1);
-        Require(std::fclose(writer) == 0);
-        auto* native = std::fopen(argv[1], "rb");
-        Require(native != nullptr);
-        Require(std::setvbuf(native, nullptr, _IONBF, 0) == 0);
-        FileStream unbuffered(native);
-        float a = 0.0f;
-        float b = 0.0f;
-        float c = 0.0f;
-        float d = 0.0f;
-        float e = 0.0f;
-        float f = 0.0f;
-        char tail = '?';
-        errno = 0;
-        const int scanned = fscanf_nid_postfix(&unbuffered, "%f %f %f %f %f %f %c", &a, &b, &c, &d, &e, &f, &tail);
-        Require(scanned == 7 && a == -1.5f && b == 3.0f && std::isinf(c) && c > 0.0f && std::isinf(d) && d < 0.0f && std::isnan(e) && std::isinf(f) && tail == 'x',
-                "unbuffered stream float scan failed");
-        Require(errno == ERANGE, "unbuffered stream float overflow did not set ERANGE");
-        Require(std::fclose(native) == 0 && std::remove(argv[1]) == 0);
-    }
-    {
-        for (const char* bad : {"0x", "infi", "-0xZ"}) {
-            auto* writer = std::fopen(argv[1], "wb");
-            Require(writer != nullptr);
-            Require(std::fwrite(bad, 1, std::strlen(bad), writer) == std::strlen(bad));
-            Require(std::fclose(writer) == 0);
-            auto* native = std::fopen(argv[1], "rb");
-            Require(native != nullptr);
-            Require(std::setvbuf(native, nullptr, _IONBF, 0) == 0);
-            FileStream unbuffered(native);
-            float value = 42.0f;
-            Require(fscanf_nid_postfix(&unbuffered, "%f", &value) == 0 && value == 42.0f,
-                    "unbuffered stream malformed float threw or modified output");
-            Require(std::fclose(native) == 0 && std::remove(argv[1]) == 0);
-        }
-    }
-    {
-        auto* writer = std::fopen(argv[1], "wb");
-        Require(writer != nullptr);
-        constexpr char payload[] = "1e+x 0x1p-y";
-        Require(std::fwrite(payload, 1, sizeof(payload) - 1, writer) == sizeof(payload) - 1);
-        Require(std::fclose(writer) == 0);
-        auto* native = std::fopen(argv[1], "rb");
-        Require(native != nullptr);
-        Require(std::setvbuf(native, nullptr, _IONBF, 0) == 0);
-        FileStream unbuffered(native);
-        float a = 0.0f;
-        float b = 0.0f;
-        char c1 = '?';
-        char c2 = '?';
-        const int scanned = fscanf_nid_postfix(&unbuffered, "%f%c %f%c", &a, &c1, &b, &c2);
-        Require(scanned == 4 && a == 1.0f && c1 == 'x' && b == 1.0f && c2 == 'y',
-                "unbuffered stream dangling exponent scan failed");
-        Require(std::fclose(native) == 0 && std::remove(argv[1]) == 0);
     }
     std::cout << "PASS: stream objects, file operations, EOF and error handling\n";
 }

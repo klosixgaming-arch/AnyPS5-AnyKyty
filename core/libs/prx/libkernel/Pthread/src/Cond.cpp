@@ -206,6 +206,24 @@ int CondOperations::LoadAttribute(const PthreadCondattr* attr, PthreadCondattr& 
     return handle ? 0 : SCE_KERNEL_ERROR_EINVAL;
 }
 
+std::size_t CondOperations::WaiterCount(PthreadCond* cond) {
+    if (!cond) return 0;
+    std::shared_ptr<PthreadCondState> state;
+    {
+        std::lock_guard lock(InitializationMutex());
+        const auto current = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
+        if (!current || current == destroyedCond()) return 0;
+        state = current->_state;
+    }
+    if (!state) return 0;
+    std::lock_guard lock(state->waiterMutex);
+    std::size_t count = 0;
+    for (const PthreadCondWaiter* waiter = state->waiters; waiter != nullptr; waiter = waiter->next) {
+        ++count;
+    }
+    return count;
+}
+
 int CondOperations::SetName(PthreadCond* cond, const char* name) {
     if (!cond)
         throw std::invalid_argument("Condition variable pointer is null");

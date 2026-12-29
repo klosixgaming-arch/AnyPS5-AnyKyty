@@ -1075,7 +1075,10 @@ RelinkResult RelinkerPipeline::Relink() {
     }
     for (const auto& ref : dynamicRefs) {
         if (!ref.Library.empty()) continue;
-        if (auto declared = Domain::DeclaredImportModule(ref.Nid, importModules, ownModules); !declared.empty()) dynSection.UnmatchedImportModules.insert(std::move(declared));
+        if (auto declared = Domain::DeclaredImportModule(ref.Nid, importModules, ownModules); !declared.empty()) {
+            dynSection.UnmatchedImports.emplace(ref.RelocationAddress, declared);
+            dynSection.UnmatchedImportModules.insert(std::move(declared));
+        }
     }
 
     for (const auto& [off, name] : exportedSymbols) {
