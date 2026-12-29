@@ -253,11 +253,7 @@ std::string NamedHostName(const char* path, int& error) {
         if (ch == '\0') break;
         copied.push_back(ch);
     }
-    if (copied.size() == 1024) {
-        char ch = '\0';
-        if (!GuestCopyIn_nid_no_patch(&ch, path + 1024, 1)) { error = EFAULT; return {}; }
-        if (ch != '\0') { error = ENAMETOOLONG; return {}; }
-    }
+    if (copied.size() == 1024) { error = ENAMETOOLONG; return {}; }
     if (copied.empty() || copied[0] != '/') { error = EINVAL; return {}; }
     const auto digest = Nid::Sha1(std::vector<std::uint8_t>(copied.begin(), copied.end()));
     std::string hostName;

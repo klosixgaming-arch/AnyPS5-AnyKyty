@@ -251,19 +251,17 @@ int APS5_VABI scePthreadRwlockDestroy(PthreadRwlock* rwlock) {
     if (!usable) return SCE_KERNEL_ERROR_EFAULT;
     std::atomic_ref<PthreadRwlock> slot(*rwlock);
     PthreadRwlock lock = slot.load(std::memory_order_acquire);
-    do {
-        if (lock == nullptr) return SCE_OK;
-        if (lock == DestroyedRwlock) return SCE_KERNEL_ERROR_EINVAL;
-    } while (!slot.compare_exchange_weak(lock, DestroyedRwlock, std::memory_order_acq_rel, std::memory_order_acquire));
-    bool idle = false;
+    if (lock == nullptr) return SCE_OK;
+    if (lock == DestroyedRwlock) return SCE_KERNEL_ERROR_EINVAL;
     {
         std::lock_guard state(lock->_state);
-        idle = lock->_writer.load(std::memory_order_acquire) == std::thread::id{} &&
+        const bool idle = lock->_writer.load(std::memory_order_acquire) == std::thread::id{} &&
             lock->_readers.load(std::memory_order_acquire) == 0 &&
             lock->_waitingWriters == 0;
-        if (!idle) {
-            slot.store(lock, std::memory_order_release);
-            return SCE_KERNEL_ERROR_EBUSY;
+        if (!idle) return SCE_KERNEL_ERROR_EBUSY;
+        PthreadRwlock expected = lock;
+        if (!slot.compare_exchange_strong(expected, DestroyedRwlock, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return expected == nullptr ? SCE_OK : SCE_KERNEL_ERROR_EINVAL;
         }
     }
     delete lock;
