@@ -35,9 +35,9 @@ class Translator {
 public:
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
 	           const LaneSpills& lane_spills, bool flush_f32_inputs, bool compute,
-	           const ShaderPixelInputInfo* pixel = nullptr)
+	           const ShaderPixelInputInfo* pixel = nullptr, bool lane_lds = false)
 	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
-	      flush_f32_inputs(flush_f32_inputs), compute(compute), pixel(pixel) {}
+	      flush_f32_inputs(flush_f32_inputs), compute(compute), pixel(pixel), lane_lds(lane_lds) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	std::optional<uint32_t> runtime_word;
@@ -304,7 +304,8 @@ private:
 	const LaneSpills&           lane_spills;
 	bool                        flush_f32_inputs;
 	bool                        compute;
-	const ShaderPixelInputInfo* pixel = nullptr;
+	const ShaderPixelInputInfo* pixel    = nullptr;
+	bool                        lane_lds = false;
 };
 
 }

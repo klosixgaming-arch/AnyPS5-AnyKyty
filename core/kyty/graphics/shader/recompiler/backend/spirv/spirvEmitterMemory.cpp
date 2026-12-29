@@ -499,10 +499,50 @@ std::pair<uint32_t, uint32_t> LoadBdaCrossingDwords(ValueEmitContext& ctx, uint3
 	return {first, second};
 }
 
-uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t bits,
+bool IsAligned4(IR::Value value, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (value.IsImmediate()) return value.GetType() == IR::Type::U32 && (value.U32() & 3u) == 0u;
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || depth == 8u) return false;
+	const auto aligned = [&](size_t arg) { return IsAligned4(inst->Arg(arg), depth + 1u); };
+	switch (inst->GetOpcode()) {
+		case IR::ValueOpcode::BitwiseAnd32:
+		case IR::ValueOpcode::IMul32: return aligned(0) || aligned(1);
+		case IR::ValueOpcode::ShiftLeftLogical32: {
+			const auto shift = inst->Arg(1).Resolve();
+			return aligned(0) || (shift.IsImmediate() && shift.GetType() == IR::Type::U32 &&
+			                      shift.U32() >= 2u && shift.U32() < 32u);
+		}
+		case IR::ValueOpcode::IAdd32:
+		case IR::ValueOpcode::ISub32:
+		case IR::ValueOpcode::BitwiseOr32:
+		case IR::ValueOpcode::BitwiseXor32: return aligned(0) && aligned(1);
+		case IR::ValueOpcode::SelectU32: return aligned(1) && aligned(2);
+		default: return false;
+	}
+}
+
+bool IsGuestAddressAligned4(const IR::Inst& inst, const IR::MemoryInfo& mem) {
+	if (mem.kind == IR::ResourceKind::ScalarAddress) return true;
+	if ((mem.offset & 3u) != 0u || !IsAligned4(inst.Arg(1))) return false;
+	if (mem.address_is_full) return true;
+	const auto* handle = inst.Arg(0).Resolve().TryInstruction();
+	return handle != nullptr && handle->GetOpcode() == IR::ValueOpcode::GetAddressResource &&
+	       handle->NumArgs() == 2 && IsAligned4(handle->Arg(0));
+}
+
+uint32_t LoadBda(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t address, uint32_t active, uint32_t bits,
                  bool coherent = false) {
-	auto& state = ctx.state;
+	auto&       state = ctx.state;
+	const auto& mem   = ctx.Memory(inst);
 	return EmitValueOrZeroIfCondition(state, active, [&]() {
+		if (IsGuestAddressAligned4(inst, mem)) {
+			if (bits == 32u) return LoadBdaDword(ctx, address, coherent);
+			if (bits == 16u) {
+				return Binary(state, spv::OpBitwiseAnd, TypeU32(state), LoadBdaDword(ctx, address, coherent),
+				              ConstantU32(state, 0xffffu));
+			}
+		}
 		const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeU64(state), address,
 		                            ConstantU64(state, ~uint64_t {3}));
 		const auto low  = Unary(state, spv::OpUConvert, TypeU32(state), address);
@@ -2530,20 +2570,24 @@ uint32_t LoadIndirectFormattedComponent(ValueEmitContext& ctx, const IndirectBuf
 
 uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
                                const std::array<uint32_t, 8>& args, uint32_t components) {
-	auto& state = ctx.state;
-	const auto geometry = RuntimeFormatGeometry(state, buffer.format);
-	if (components == 1u) {
-		return LoadIndirectFormattedComponent(ctx, buffer, geometry, buffer.selector);
-	}
-	std::array<uint32_t, 4> values {};
-	for (uint32_t component = 0; component < components; component++) {
-		const auto selector =
-		    component == 0u ? buffer.selector
-		                    : EmitBitFieldUExtract(state, args[3], ConstantU32(state, component * 3u),
-		                                           ConstantU32(state, 3));
-		values[component] = LoadIndirectFormattedComponent(ctx, buffer, geometry, selector);
-	}
-	return ConstructU32Composite(state, components, values);
+	auto&      state = ctx.state;
+	const auto valid = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
+	return EmitValueOrDefaultIfCondition(state, valid, TypeU32Composite(state, components),
+	                                     ConstantU32CompositeZero(state, components), [&]() {
+		const auto geometry = RuntimeFormatGeometry(state, buffer.format);
+		if (components == 1u) {
+			return LoadIndirectFormattedComponent(ctx, buffer, geometry, buffer.selector);
+		}
+		std::array<uint32_t, 4> values {};
+		for (uint32_t component = 0; component < components; component++) {
+			const auto selector =
+			    component == 0u ? buffer.selector
+			                    : EmitBitFieldUExtract(state, args[3], ConstantU32(state, component * 3u),
+			                                           ConstantU32(state, 3));
+			values[component] = LoadIndirectFormattedComponent(ctx, buffer, geometry, selector);
+		}
+		return ConstructU32Composite(state, components, values);
+	});
 }
 
 uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
@@ -5710,7 +5754,7 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 				              ctx.HalfArg(inst, exec_index, 1u));
 			}
 		}
-		value = LoadBda(ctx, GuestAddress(ctx, inst, mem), exec, address_info.data_bits, mem.coherent);
+		value = LoadBda(ctx, inst, GuestAddress(ctx, inst, mem), exec, address_info.data_bits, mem.coherent);
 	}
 	else if (inst.GetType() == IR::Type::U8)
 		value = LoadSubword(ctx, inst, mem, 8);
