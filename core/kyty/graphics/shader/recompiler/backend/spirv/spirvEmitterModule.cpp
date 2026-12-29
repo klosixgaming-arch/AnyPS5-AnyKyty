@@ -411,6 +411,8 @@ void DefineDescriptors(EmitterState& state) {
 		    buffer.descriptor_index != UINT32_MAX && (constant || scalar) ? uniform_count++ : UINT32_MAX;
 	}
 	std::array<const IR::ImageResource*, IR::ImageBindingCount> image_types {};
+	std::array<bool, IR::ImageBindingCount>                     storage_read {};
+	std::array<bool, IR::ImageBindingCount>                     storage_written {};
 	for (auto& image: info.images) {
 		const auto kind = IR::DescriptorBindingForImage(image);
 		if (!kind.has_value() || image.mip_count == 0u ||
@@ -434,9 +436,12 @@ void DefineDescriptors(EmitterState& state) {
 			}
 			continue;
 		}
+		const auto img_idx = IR::ImageBindingIndex(*kind);
+		if (image.read || image.atomic) storage_read[img_idx] = true;
+		if (image.written || image.atomic) storage_written[img_idx] = true;
 		auto& count = counts[static_cast<size_t>(*kind)];
 		image.descriptor_index = count;
-		if (count == 0) image_types[IR::ImageBindingIndex(*kind)] = &image;
+		if (count == 0) image_types[img_idx] = &image;
 		count += image.mip_count;
 	}
 	std::array<bool, IR::ImageBindingCount> image_tables {};
@@ -631,14 +636,25 @@ void DefineDescriptors(EmitterState& state) {
 				}
 				break;
 			default: {
-				EXIT_IF(IR::ImageBindingResourceClass(kind) ==
-				        IR::ImageResourceClass::None);
-				auto& definition = state.images[IR::ImageBindingIndex(kind)];
-				DefineImageArray(state, definition, *image_types[IR::ImageBindingIndex(kind)],
+				const auto resource_class = IR::ImageBindingResourceClass(kind);
+				EXIT_IF(resource_class == IR::ImageResourceClass::None);
+				const auto img_idx = IR::ImageBindingIndex(kind);
+				auto&      definition = state.images[img_idx];
+				DefineImageArray(state, definition, *image_types[img_idx],
 				                 counts[index], 0u, IR::NativeBinding(state.program.stage, kind));
+				if (resource_class == IR::ImageResourceClass::Storage) {
+					if (!storage_read[img_idx]) {
+						state.builder.AddAnnotation(spv::OpDecorate, definition.variable,
+						                            spv::DecorationNonReadable);
+					}
+					if (!storage_written[img_idx]) {
+						state.builder.AddAnnotation(spv::OpDecorate, definition.variable,
+						                            spv::DecorationNonWritable);
+					}
+				}
 				state.builder.AddName(definition.variable,
 				                      ("image_" + std::to_string(static_cast<uint32_t>(kind))).c_str());
-				if (image_tables[IR::ImageBindingIndex(kind)]) {
+				if (image_tables[img_idx]) {
 					state.builder.RequireVersion(0x00010500u);
 					state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
 					state.builder.RequireCapability(spv::CapabilitySampledImageArrayDynamicIndexing);

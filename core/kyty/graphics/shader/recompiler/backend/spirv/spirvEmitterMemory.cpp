@@ -1263,7 +1263,9 @@ uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 	                                           {.bytes = 4u}, args);
 	const auto strategy = LoadGuardStrategy(ctx.state, resource);
 	if (strategy == GuardStrategy::Select) {
-		const auto safe = SpeculativeElementIndex(ctx.state, strategy, in_bounds, index);
+		const bool robust_ssbo = ctx.state.profile.robust_buffer_access && !resource.physical &&
+		                         resource.kind == IR::ResourceKind::Buffer;
+		const auto safe = robust_ssbo ? index : SpeculativeElementIndex(ctx.state, strategy, in_bounds, index);
 		return EmitGuardedValue(ctx.state, strategy, in_bounds, ValueShape {TypeU32(ctx.state), 1u},
 		                        ConstantU32(ctx.state, 0),
 		                        [&]() { return LoadWordInBounds(ctx, resource, safe); });
@@ -1319,8 +1321,10 @@ uint32_t LoadSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const 
 	const auto in_bounds = BufferIndexInBounds(ctx, inst, mem, resource,
 	                                           StorageBufferElementInBounds(ctx.state, mem, resource, index),
 	                                           {.bytes = bits / 8u});
-	const auto strategy  = LoadGuardStrategy(ctx.state, resource);
-	const auto safe      = SpeculativeElementIndex(ctx.state, strategy, in_bounds, index);
+	const auto strategy    = LoadGuardStrategy(ctx.state, resource);
+	const bool robust_ssbo = strategy == GuardStrategy::Select && ctx.state.profile.robust_buffer_access &&
+	                         !resource.physical && resource.kind == IR::ResourceKind::Buffer;
+	const auto safe        = robust_ssbo ? index : SpeculativeElementIndex(ctx.state, strategy, in_bounds, index);
 	return EmitGuardedValue(ctx.state, strategy, in_bounds, ValueShape {TypeU32(ctx.state), 1u},
 	                        ConstantU32(ctx.state, 0),
 	                        [&]() { return LoadSubwordInBounds(ctx, resource, address, safe, bits); });
@@ -1592,18 +1596,30 @@ void StoreLocalFlat(ValueEmitContext& ctx, const IR::Inst& inst) {
 	});
 }
 
-uint32_t LastLaneValueOfSharedAddress(EmitterState& state, uint32_t index, uint32_t data) {
-	const auto scope  = ConstantU32(state, spv::ScopeSubgroup);
-	const auto shared = state.builder.AllocateId();
+void EmitLdsStoreLastLane(EmitterState& state, uint32_t pointer, uint32_t index, uint32_t data,
+                          const MemoryResourceAccess& resource) {
+	const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
+	const auto shared      = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformAllEqual, TypeBool(state), shared, scope, index);
+	const auto shared_blk  = state.builder.AllocateId();
+	const auto general_blk = state.builder.AllocateId();
+	const auto merge_blk   = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, merge_blk, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, shared, shared_blk, general_blk);
+	EmitLabel(state, shared_blk);
 	const auto ballot = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4), ballot, scope,
 	                          ConstantBool(state, true));
 	const auto last = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformBallotFindMSB, TypeU32(state), last, scope, ballot);
-	const auto value = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), value, scope, data, last);
-	return Select(state, TypeU32(state), shared, value, data);
+	const auto is_last =
+	    Binary(state, spv::OpIEqual, TypeBool(state), EmitSubgroupLocalInvocationId(state), last);
+	EmitIfCondition(state, is_last, [&]() { EmitAccessStore(state, pointer, data, resource); });
+	state.builder.AddFunction(spv::OpBranch, merge_blk);
+	EmitLabel(state, general_blk);
+	EmitAccessStore(state, pointer, data, resource);
+	state.builder.AddFunction(spv::OpBranch, merge_blk);
+	EmitLabel(state, merge_blk);
 }
 
 void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
@@ -1615,10 +1631,12 @@ void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	    StorageBufferElementInBounds(ctx.state, mem, resource, index), {.bytes = 4u}, args);
 	const auto guard = active != 0u ? AndCondition(ctx.state, active, in_bounds) : in_bounds;
 	EmitIfCondition(ctx.state, guard, [&]() {
-		StoreWordInBounds(ctx, resource, index,
-		                  resource.kind == IR::ResourceKind::Lds && ctx.state.lds_last_lane_stores
-		                      ? LastLaneValueOfSharedAddress(ctx.state, index, data)
-		                      : data);
+		if (resource.kind == IR::ResourceKind::Lds && ctx.state.lds_last_lane_stores) {
+			EmitLdsStoreLastLane(ctx.state, EmitMemoryElementPointer(ctx.state, resource, index), index,
+			                     data, resource);
+		} else {
+			StoreWordInBounds(ctx, resource, index, data);
+		}
 	});
 }
 
@@ -1637,11 +1655,11 @@ void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) 
 		const auto pointer = EmitMemoryElementPointer(ctx.state, resource, safe_index);
 		const auto data = ctx.Arg(inst, inst.NumArgs() - 2);
 		EmitIfCondition(ctx.state, active, [&]() {
-			EmitAccessStore(ctx.state, pointer,
-			                ctx.state.lds_last_lane_stores
-			                    ? LastLaneValueOfSharedAddress(ctx.state, index, data)
-			                    : data,
-			                resource);
+			if (ctx.state.lds_last_lane_stores) {
+				EmitLdsStoreLastLane(ctx.state, pointer, index, data, resource);
+			} else {
+				EmitAccessStore(ctx.state, pointer, data, resource);
+			}
 		});
 		return;
 	}

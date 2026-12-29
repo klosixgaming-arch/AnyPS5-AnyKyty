@@ -1083,6 +1083,18 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state     = ctx.state;
 	const auto stage_bit = 1u << static_cast<uint32_t>(state.program.stage);
 	const bool has_ballot = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_ballot;
+	if (has_ballot && !QuadLanes(state) && ctx.other_half == nullptr &&
+	    state.program.stage != ShaderType::Pixel) {
+		const auto exec_arg = inst.Arg(1).Resolve();
+		if (exec_arg.IsImmediate() && exec_arg.U1()) {
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
+			const auto result = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformBroadcastFirst, TypeU32(state), result,
+			                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0));
+			return result;
+		}
+	}
 	if (has_ballot && !QuadLanes(state) && state.profile.subgroup_arithmetic &&
 	    state.program.stage != ShaderType::Pixel) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformArithmetic);
