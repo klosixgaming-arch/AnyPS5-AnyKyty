@@ -193,6 +193,7 @@ Args ParseArgs(int argc, char* argv[]) {
             args.toIntel = true;
         } else if (arg == "--frame-red-zone") {
             args.frameRedZone = true;
+            args.frameRedZoneExplicit = true;
         } else if (arg == "--no-frame-red-zone") {
             args.noFrameRedZone = true;
         } else if (arg == "--to-rosetta") {

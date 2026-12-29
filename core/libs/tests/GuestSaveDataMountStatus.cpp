@@ -1160,7 +1160,7 @@ void CheckCommitBackup() {
             SaveDataEvent event{};
             Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4, what + " posts a commit backup event for " + save);
             Check(event.error_code == error && event.user_id == 7, what + " reports the result and the user of " + save);
-            Check(std::strncmp(event.title_id.data, "PPSA00000", sizeof(event.title_id.data)) == 0 && event.dir_name.data == save, what + " names " + save);
+            Check(std::strncmp(event.title_id.data, "TESTAPP00", sizeof(event.title_id.data)) == 0 && event.dir_name.data == save, what + " names " + save);
         }
         noEvent(what);
     };

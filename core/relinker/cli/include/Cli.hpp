@@ -21,6 +21,7 @@ struct Args {
     bool toRosettaReportHostFeatures = false;
     bool toAvx = false;
     bool frameRedZone = false;
+    bool frameRedZoneExplicit = false;
     bool noFrameRedZone = false;
     bool writeRegistry = false;
     bool toWindows = false;

@@ -137,7 +137,7 @@ class SyncResolveRemovedTests(unittest.TestCase):
         write(self.root, "docs/dev/debt/libExample.md", "# libExample\n\n## Stubs\n\n- `Foo` (`Export.cpp:1`): existing\n")
         write(self.root, "docs/dev/debt/changes/deleted-frag.md", "# libExample\n\n## add Stubs\n\n- `Bar` (`Export.cpp:2`): upstream\n")
         write(self.root, "tools/debt_fold.py", (Path(TOOL).parent / "debt_fold.py").read_text(encoding="utf-8"))
-        write(self.root, "tools/check_conventions.py", "DEBT = 'docs/dev/debt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\n")
+        write(self.root, "tools/check_conventions.py", "DEBT = 'docs/dev/debt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\ndef is_debt_fragment(path): return path.startswith(DEBT_CHANGES) and path.endswith('.md') and '/' not in path[len(DEBT_CHANGES):]\n")
         commit(self.root, "frag-base")
         git(self.root, "checkout", "-q", "-b", "frag-theirs", "frag-base")
         write(self.root, "docs/dev/debt/changes/deleted-frag.md", "# libExample\n\n## add Stubs\n\n- `Bar` (`Export.cpp:2`): upstream modified\n")
@@ -162,7 +162,7 @@ class SyncResolveRemovedTests(unittest.TestCase):
         write(self.root, "docs/dev/debt/changes/a-conflict.md", "# libExample\n\n## add Stubs\n\n- `Bar` (`Export.cpp:2`): base\n")
         write(self.root, "docs/dev/debt/changes/a-ours-collide.md", "# libExample\n\n## change `Foo`\n\n- `Foo` (`Export.cpp:1`): ours\n")
         write(self.root, "tools/debt_fold.py", (Path(TOOL).parent / "debt_fold.py").read_text(encoding="utf-8"))
-        write(self.root, "tools/check_conventions.py", "DEBT = 'docs/dev/debt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\n")
+        write(self.root, "tools/check_conventions.py", "DEBT = 'docs/dev/debt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\ndef is_debt_fragment(path): return path.startswith(DEBT_CHANGES) and path.endswith('.md') and '/' not in path[len(DEBT_CHANGES):]\n")
         commit(self.root, "pconf-base")
         git(self.root, "checkout", "-q", "-b", "pconf-theirs", "pconf-base")
         write(self.root, "docs/dev/debt/changes/a-conflict.md", "# libExample\n\n## add Stubs\n\n- `Bar` (`Export.cpp:2`): theirs\n")
@@ -191,7 +191,7 @@ class SyncResolveRemovedTests(unittest.TestCase):
         write(self.root, "docs/dev/debt/libExample.md", "# libExample\n\n## Stubs\n\n- `Foo` (`Export.cpp:1`): existing\n")
         write(self.root, "docs/dev/debt/changes/old-frag.md", body)
         write(self.root, "tools/debt_fold.py", (Path(TOOL).parent / "debt_fold.py").read_text(encoding="utf-8"))
-        write(self.root, "tools/check_conventions.py", "DEBT = 'docs/dev/debt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\n")
+        write(self.root, "tools/check_conventions.py", "DEBT = 'docs/dev/debt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\ndef is_debt_fragment(path): return path.startswith(DEBT_CHANGES) and path.endswith('.md') and '/' not in path[len(DEBT_CHANGES):]\n")
         commit(self.root, "rndel-base")
         git(self.root, "checkout", "-q", "-b", "rndel-theirs", "rndel-base")
         git(self.root, "mv", "docs/dev/debt/changes/old-frag.md", "docs/dev/debt/changes/new-frag.md")
@@ -232,7 +232,7 @@ class SyncResolveRemovedTests(unittest.TestCase):
         git(self.root, "checkout", "-q", "-b", "tconf-base", "main~1")
         write(self.root, "docs/dev/debt/libExample.md", "# libExample\n\n## Stubs\n\n- `Foo` (`Export.cpp:1`): existing\n")
         write(self.root, "tools/debt_fold.py", (Path(TOOL).parent / "debt_fold.py").read_text(encoding="utf-8"))
-        conv_head = "DEBT = 'docs/dev/debt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\n"
+        conv_head = "DEBT = 'docs/dev/debt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\ndef is_debt_fragment(path): return path.startswith(DEBT_CHANGES) and path.endswith('.md') and '/' not in path[len(DEBT_CHANGES):]\n"
         write(self.root, "tools/check_conventions.py", conv_head + "BASE_FLAG = 0\n")
         commit(self.root, "tconf-base")
         git(self.root, "checkout", "-q", "-b", "tconf-theirs", "tconf-base")
@@ -256,7 +256,7 @@ class SyncResolveRemovedTests(unittest.TestCase):
         write(self.root, "docs/dev/debt/libExample.md", "# libExample\n\n## Stubs\n\n- `Foo` (`Export.cpp:1`): existing\n")
         write(self.root, "docs/dev/debt/changes/a-tech-debt.md", "# TechnicalDebt\n\n## change `TechFoo`\n\n- `TechFoo` (`Tech.cpp:1`): updated\n")
         write(self.root, "tools/debt_fold.py", (Path(TOOL).parent / "debt_fold.py").read_text(encoding="utf-8"))
-        write(self.root, "tools/check_conventions.py", "DEBT = 'docs/dev/TechnicalDebt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\n")
+        write(self.root, "tools/check_conventions.py", "DEBT = 'docs/dev/TechnicalDebt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\ndef is_debt_fragment(path): return path.startswith(DEBT_CHANGES) and path.endswith('.md') and '/' not in path[len(DEBT_CHANGES):]\n")
         commit(self.root, "tdebt-base")
         git(self.root, "checkout", "-q", "-b", "tdebt-theirs", "tdebt-base")
         write(self.root, "docs/dev/TechnicalDebt.md", "# Technical Debt\n\n## Stubs\n\n- `TechFoo` (`Tech.cpp:1`): theirs\n")
@@ -276,7 +276,7 @@ class SyncResolveRemovedTests(unittest.TestCase):
 
     def test_prune_fragments_preserves_combined_tools_and_debt_conflicts(self):
         git(self.root, "checkout", "-q", "-b", "combo-base", "main~1")
-        conv_head = "DEBT = 'docs/dev/TechnicalDebt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\n"
+        conv_head = "DEBT = 'docs/dev/TechnicalDebt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\ndef is_debt_fragment(path): return path.startswith(DEBT_CHANGES) and path.endswith('.md') and '/' not in path[len(DEBT_CHANGES):]\n"
         write(self.root, "tools/debt_fold.py", (Path(TOOL).parent / "debt_fold.py").read_text(encoding="utf-8"))
         write(self.root, "tools/check_conventions.py", conv_head + "BASE_FLAG = 0\n")
         write(self.root, "docs/dev/TechnicalDebt.md", "# Technical Debt\n\n## Stubs\n\n- `TechFoo` (`Tech.cpp:1`): base\n")

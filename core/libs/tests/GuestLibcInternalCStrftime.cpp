@@ -11,7 +11,7 @@
 namespace {
 
 static_assert(std::is_same_v<decltype(&_CStrftime_nid_postfix),
-                             size_t (APS5_VABI*)(char*, size_t, const char*, const GuestTm*)>);
+                             size_t (APS5_VABI*)(char*, size_t, const char*, const GuestTm*, const GuestLocale::TimeInfo*)>);
 
 void Require(bool condition, int line) {
     if (!condition) {
@@ -44,14 +44,33 @@ GuestTm MakeTime() {
     return time;
 }
 
+GuestLocale::TimeInfo MakeTimeInfo() {
+    GuestLocale::TimeInfo info{};
+    info.amPm = "|AM|PM";
+    info.abbreviatedDays = "|Sun|Sunday|Mon|Monday|Tue|Tuesday|Wed|Wednesday|Thu|Thursday|Fri|Friday|Sat|Saturday";
+    info.fullDays = info.abbreviatedDays;
+    info.abbreviatedMonths = "|Jan|January|Feb|February|Mar|March|Apr|April|May|May|Jun|June|Jul|July|Aug|August|Sep|September|Oct|October|Nov|November|Dec|December";
+    info.fullMonths = info.abbreviatedMonths;
+    info.dateTimeFormat = "|%a %b %e %H:%M:%S %Y";
+    info.dateFormat = "|%m/%d/%y";
+    info.timeFormat = "|%H:%M:%S";
+    info.timeFormatAmPm = "|%I:%M:%S %p";
+    info.eraDateTimeFormat = info.dateTimeFormat;
+    info.eraDateFormat = info.dateFormat;
+    info.eraTimeFormat = info.timeFormat;
+    info.eraTimeFormatAmPm = info.timeFormatAmPm;
+    return info;
+}
+
 void TestFormats() {
     const GuestTm time = MakeTime();
+    const GuestLocale::TimeInfo info = MakeTimeInfo();
     char buffer[64];
     char expected[64];
     std::memset(buffer, '#', sizeof(buffer));
     std::memset(expected, '#', sizeof(expected));
 
-    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y-%m-%d", &time);
+    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y-%m-%d", &time, &info);
     const size_t expectedLength = strftime_nid_postfix(expected, sizeof(expected), "%Y-%m-%d", &time);
     REQUIRE(length == 10);
     REQUIRE(length == expectedLength);
@@ -60,7 +79,7 @@ void TestFormats() {
 
     std::memset(buffer, '#', sizeof(buffer));
     std::memset(expected, '#', sizeof(expected));
-    const size_t clockLength = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%H:%M:%S", &time);
+    const size_t clockLength = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%H:%M:%S", &time, &info);
     const size_t clockExpected = strftime_nid_postfix(expected, sizeof(expected), "%H:%M:%S", &time);
     REQUIRE(clockLength == 8);
     REQUIRE(clockLength == clockExpected);
@@ -70,28 +89,34 @@ void TestFormats() {
 
 void TestShortBuffer() {
     const GuestTm time = MakeTime();
+    const GuestLocale::TimeInfo info = MakeTimeInfo();
     char buffer[8];
     std::memset(buffer, '#', sizeof(buffer));
-    REQUIRE(_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y-%m-%d", &time) == 0);
+    REQUIRE(_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y-%m-%d", &time, &info) == 0);
 }
 
 void TestZeroCount() {
     const GuestTm time = MakeTime();
-    REQUIRE(_CStrftime_nid_postfix(nullptr, 0, "%Y", &time) == 0);
+    const GuestLocale::TimeInfo info = MakeTimeInfo();
+    REQUIRE(_CStrftime_nid_postfix(nullptr, 0, "%Y", &time, &info) == 0);
 }
 
 void TestNullTime() {
+    const GuestLocale::TimeInfo info = MakeTimeInfo();
     char buffer[32];
-    REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y", nullptr); }));
+    REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y", nullptr, &info); }));
+    const GuestTm time = MakeTime();
+    REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y", &time, nullptr); }));
 }
 
 void TestMatchesLibcNullFormat() {
     const GuestTm time = MakeTime();
+    const GuestLocale::TimeInfo info = MakeTimeInfo();
     char buffer[128];
     char expected[128];
     std::memset(buffer, '#', sizeof(buffer));
     std::memset(expected, '#', sizeof(expected));
-    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), nullptr, &time);
+    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), nullptr, &time, &info);
     const size_t expectedLength = strftime_nid_postfix(expected, sizeof(expected), nullptr, &time);
     REQUIRE(length == expectedLength);
     REQUIRE(length != 0);
