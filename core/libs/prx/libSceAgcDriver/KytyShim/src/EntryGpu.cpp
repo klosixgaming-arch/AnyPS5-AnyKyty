@@ -294,9 +294,9 @@ bool StopGpu() {
     auto& s = state();
     CancelCompileWaits();
     JoinPrestart(false);
+    s.stopped.store(true, std::memory_order_release);
     std::unique_lock gate(s.gate, std::defer_lock);
     const bool exclusive = gate.try_lock_for(StopGateTimeout);
-    s.stopped.store(true, std::memory_order_release);
     std::lock_guard start(s.startMutex);
     auto* renderer = s.renderer.load(std::memory_order_acquire);
     if (renderer == nullptr) return true;

@@ -495,10 +495,21 @@ extern "C" std::uint32_t AgcDriverReserveEopFlipAt_nid_postfix(const AgcDriver::
 extern "C" void AgcDriverRegisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
     if (output == nullptr) throw std::runtime_error("KytyShim: null video output");
     auto* holder = new OutputHolder{output};
+    {
+        std::lock_guard lock(g_outputs_mutex);
+        g_outputs[handle] = holder;
+    }
     const auto status = Api().register_video_output(handle, reinterpret_cast<KytyDllVideoOutput*>(holder));
-    if (status != KYTY_DLL_OK) DllFailed(status);
-    std::lock_guard lock(g_outputs_mutex);
-    g_outputs[handle] = holder;
+    if (status != KYTY_DLL_OK) {
+        {
+            std::lock_guard lock(g_outputs_mutex);
+            if (const auto found = g_outputs.find(handle); found != g_outputs.end() && found->second == holder) {
+                g_outputs.erase(found);
+            }
+        }
+        delete holder;
+        DllFailed(status);
+    }
 }
 
 extern "C" void AgcDriverUnregisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output) {

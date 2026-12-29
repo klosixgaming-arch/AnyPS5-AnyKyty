@@ -788,6 +788,15 @@ extern "C" void AgcDriverAttachWindow_nid_postfix(const AgcDriver::PresentationW
         state.attaching = true;
         host = state.window.get();
     }
+    struct AttachingReset {
+        decltype(state) target;
+        bool active = true;
+        ~AttachingReset() {
+            if (!active) return;
+            std::lock_guard lock(target.mutex);
+            target.attaching = false;
+        }
+    } attachingReset{state};
     host->window = static_cast<SDL_Window*>(window.context);
     host->host_context = window.context;
     host->RecreateSurface();
@@ -801,6 +810,7 @@ extern "C" void AgcDriverAttachWindow_nid_postfix(const AgcDriver::PresentationW
         std::lock_guard lock(state.mutex);
         state.windowHandle = window.context;
         state.attaching = false;
+        attachingReset.active = false;
     }
     KytyShim::Present::recentFlip = window.recentFlip;
     if (window.idle != nullptr) *window.idle = &KytyShim::Present::RepeatWhenIdle;
@@ -933,10 +943,22 @@ std::shared_ptr<PreparedFrames> PrepareGuestFrames(Libs::Graphics::RenderContext
         };
         const auto semaphore = scheduler.GetMasterSemaphore().Handle();
         const vk::SemaphoreWaitInfo info{.semaphoreCount = 1, .pSemaphores = &semaphore, .pValues = &wait.tick};
+        const auto releaseOverlay = [&] {
+            auto* f = overlayGuard.frame;
+            overlayGuard.Release();
+            if (f == nullptr) return;
+            if (scheduler.IsFree(prepared->tick)) presenter.Discard(*f);
+            else scheduler.DeferHostOperation([&presenter, f] { presenter.Discard(*f); });
+        };
         while (!complete(&wait)) {
+            if (renderer.GetGpu().IsStopping() || LibcShutdownToken_nid_postfix().stop_requested()) {
+                releaseOverlay();
+                throw ProcessShutdown{};
+            }
             const auto result = scheduler.Graphics().device.waitSemaphores(&info, 10'000'000);
             if (result == vk::Result::eSuccess) break;
             if (result != vk::Result::eTimeout) {
+                releaseOverlay();
                 Libs::Graphics::GpuBreadcrumbs::ReportDeviceLost(scheduler.Graphics(), result, "vkWaitSemaphores", "overlay", wait.tick);
                 Libs::Graphics::RequireVulkanSuccess(result, "wait for prepared overlay");
             }
