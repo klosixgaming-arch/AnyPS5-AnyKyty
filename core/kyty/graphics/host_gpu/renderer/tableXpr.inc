@@ -3123,7 +3123,11 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		~TableTargetGuard() {
 			for (uint32_t i = 0; i < count; ++i) {
 				if (auto* image = cache.m_slot_images.try_get(ids[i]); image != nullptr) {
-					image->binding.is_target = false;
+					if (image->heap_refs.load(std::memory_order_relaxed) != 0u) {
+						image->binding.is_target = false;
+					} else {
+						image->binding.is_target.ClearQuietly();
+					}
 				}
 			}
 		}

@@ -97,7 +97,7 @@ public:
 	}
 
 private:
-	static constexpr size_t DirectCopyThreshold = 256;
+	static constexpr size_t DirectCopyThreshold = 4096;
 	static constexpr size_t RingChunkSize = size_t {128} << 10u;
 	static constexpr size_t RingChunks    = 64;
 

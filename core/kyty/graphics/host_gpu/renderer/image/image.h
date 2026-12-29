@@ -75,6 +75,7 @@ struct ImageBinding {
 			value |= next;
 			return *this;
 		}
+		void ClearQuietly() noexcept { value = false; }
 		[[nodiscard]] constexpr operator bool() const noexcept { return value; }
 	};
 	static inline std::atomic<uint64_t> release_epoch {1};
