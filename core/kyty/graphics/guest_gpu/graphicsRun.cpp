@@ -4367,7 +4367,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	auto operation          = MakeOperation(GpuOperationKind::DrawIndirect);
 	if (run_offsets != nullptr && max_count_or_count != 0) {
 		auto storage = std::make_shared<std::vector<uint32_t>>(
-		    run_offsets, run_offsets + static_cast<size_t>(max_count_or_count) * 5u);
+		    run_offsets, run_offsets + static_cast<size_t>(max_count_or_count) * 5u - 1u);
 		run_offsets                     = storage->data();
 		operation.run_offsets_storage   = std::move(storage);
 	}

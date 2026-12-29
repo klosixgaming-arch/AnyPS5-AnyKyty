@@ -5175,13 +5175,15 @@ void BufferCache::InvalidateAheadMirror(uint64_t vaddr, uint64_t size) noexcept 
 		return;
 	}
 	const auto first = Common::AlignDown(vaddr, MirrorLineSize);
-	const auto last  = size > UINT64_MAX - vaddr ? UINT64_MAX : Common::AlignUp(vaddr + size, MirrorLineSize);
+	const auto end   = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	const auto last  = end > UINT64_MAX - (MirrorLineSize - 1u) ? UINT64_MAX : Common::AlignUp(end, MirrorLineSize);
 	if (last <= first) return;
 	if (!GuestGpu::IsGpuThread()) {
-		const uint64_t line_count = (last - first) / MirrorLineSize;
+		const uint64_t span       = last - first;
+		const uint64_t line_count = span / MirrorLineSize + (span % MirrorLineSize != 0u ? 1u : 0u);
 		if (line_count <= AheadMirrorSlots) {
-			for (uint64_t line = first; line < last; line += MirrorLineSize) {
-				InvalidateAheadMirrorLine(line);
+			for (uint64_t i = 0; i < line_count; ++i) {
+				InvalidateAheadMirrorLine(first + i * MirrorLineSize);
 			}
 			return;
 		}
