@@ -120,6 +120,9 @@ size_t CommandScheduler::CommandPool::Acquire(uint64_t busy_until) {
 
 	auto found = search(m_hint, m_ticks.size());
 	if (!found) {
+		found = search(0, m_hint);
+	}
+	if (!found) {
 		m_master.Refresh();
 		gpu_tick = m_master.KnownGpuTick();
 		found    = search(m_hint, m_ticks.size());

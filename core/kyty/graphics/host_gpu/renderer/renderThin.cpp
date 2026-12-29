@@ -1609,7 +1609,9 @@ bool RenderExecutor::ValidateBoundStageResources(
 	if (!ValidateBoundImages(images, image_set_epoch, false)) {
 		return false;
 	}
-	auto&      buffer_cache       = m_context.GetBufferCache();
+	const uint64_t set_epoch_before = m_context.GetTextureCache().ImageSetEpoch();
+	bool           called_obtain_range = false;
+	auto&          buffer_cache        = m_context.GetBufferCache();
 	const auto max_range          = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
 	const auto sync_buffer_view_gen = [&] {
 		const auto cur_frame        = m_context.FrameNumber();
@@ -1669,6 +1671,7 @@ bool RenderExecutor::ValidateBoundStageResources(
 						}
 					}
 				}
+				called_obtain_range = true;
 				const auto [obtained, offset] = buffer_cache.ObtainRange(
 				    buf.address, buf.size, buf.written, buf.formatted, ObtainFrom::Any, HeapWriteSource::Shader);
 				const auto aligned_offset = Common::AlignDown(offset, buf.alignment);
@@ -1701,7 +1704,9 @@ bool RenderExecutor::ValidateBoundStageResources(
 			}
 		}
 	}
-	return ValidateBoundImages(images, image_set_epoch, true, overwrite_dispatch);
+	const bool recheck_metadata =
+	    called_obtain_range || m_context.GetTextureCache().ImageSetEpoch() != set_epoch_before;
+	return ValidateBoundImages(images, image_set_epoch, true, overwrite_dispatch, nullptr, recheck_metadata);
 }
 
 void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vector<BoundImageSpec>& images,
@@ -1741,8 +1746,7 @@ void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vect
 				                                : (vk::PipelineStageFlagBits2::eAllGraphics |
 				                                   vk::PipelineStageFlagBits2::eComputeShader);
 				const uint32_t ver_before = texture_cache.ImageVersion(img.image_id);
-				auto barriers = image->GetBarriers(img.expected_layout, access, transit_stages, img.range);
-				pending_barriers.insert(pending_barriers.end(), barriers.begin(), barriers.end());
+				(void)image->AppendBarriers(pending_barriers, img.expected_layout, access, transit_stages, img.range);
 				if (!img.storage) {
 					const uint32_t ver_after = texture_cache.ImageVersion(img.image_id);
 					if (ver_after != ver_before) {
