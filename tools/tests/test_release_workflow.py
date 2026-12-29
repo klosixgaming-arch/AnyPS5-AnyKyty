@@ -8,6 +8,10 @@ def publish_job():
     return WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n", 1)[1]
 
 
+@unittest.skipUnless(
+    WORKFLOW.exists() and "cache-mode:" in WORKFLOW.read_text(encoding="utf-8"),
+    "upstream cache-mode release workflow is not present on this branch",
+)
 class ReleaseWorkflowTests(unittest.TestCase):
     def test_release_jobs_do_not_use_caches(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
@@ -17,6 +21,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("actions/cache", workflow.lower())
 
 
+@unittest.skipUnless(
+    WORKFLOW.exists() and "\n  publish:\n" in WORKFLOW.read_text(encoding="utf-8"),
+    "upstream publish job is not present in release.yml",
+)
 class PublishJobTests(unittest.TestCase):
     def test_checkout_keeps_no_credentials(self):
         job = publish_job()

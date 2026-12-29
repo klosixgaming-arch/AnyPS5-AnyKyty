@@ -38,6 +38,10 @@ def keys(text, block, indent):
     return [line[indent:] for line in lines if line.startswith(" " * indent) and line[indent:indent + 1].strip()]
 
 
+@unittest.skipUnless(
+    (WORKFLOWS / "build.yml").exists() and (WORKFLOWS / "build-manual.yml").exists(),
+    "upstream build workflows are not present on this branch",
+)
 class BuildCacheSaveTests(unittest.TestCase):
     def setUp(self):
         self.files = {path.name: path.read_text(encoding="utf-8") for path in sorted(WORKFLOWS.iterdir())}

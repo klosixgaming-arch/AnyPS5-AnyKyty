@@ -137,6 +137,7 @@ int APS5_VABI pthread_mutex_timedlock_nid_postfix(PthreadMutex* mutex, const Ker
     if (scePthreadMutexTrylock(mutex) == 0) return 0;
     std::uint64_t deadlineNanos = 0;
     if (!PosixThread::AbsoluteDeadlineNanos(GUEST_REALTIME_CLOCK, abstime, &deadlineNanos)) return POSIX_EINVAL;
+    const TimedWait::CivilClockWait civil(!KernelClockStandsStillInPauses(GUEST_REALTIME_CLOCK));
     return PosixThread::ToErrno(MutexOperations::LockUntil(mutex, deadlineNanos, __func__));
 }
 

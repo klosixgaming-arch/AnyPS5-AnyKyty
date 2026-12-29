@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <new>
 #include <string>
 #include <utility>
 #include "NpUniversalDataSystem.hpp"
@@ -11,10 +10,6 @@
 #include "prx/libc/include/General.hpp"
 
 namespace Uds {
-
-namespace {
-thread_local int eventPropertyMutexDepth = 0;
-}
 
 Owned<NpUniversalDataSystemEventPropertyArray>& PublicEventPropertyArrays() {
     static Owned<NpUniversalDataSystemEventPropertyArray> registry;
@@ -28,22 +23,26 @@ EventPropertyMutex& PublicEventPropertyMutex() {
 
 void EventPropertyMutex::lock() {
     mutex.lock();
-    ++eventPropertyMutexDepth;
+    if (depth == 0) owner.store(std::this_thread::get_id(), std::memory_order_release);
+    ++depth;
 }
 
 void EventPropertyMutex::unlock() {
-    --eventPropertyMutexDepth;
+    --depth;
+    if (depth == 0) owner.store(std::thread::id{}, std::memory_order_release);
     mutex.unlock();
 }
 
 bool EventPropertyMutex::try_lock() {
     if (!mutex.try_lock()) return false;
-    ++eventPropertyMutexDepth;
+    if (depth == 0) owner.store(std::this_thread::get_id(), std::memory_order_release);
+    ++depth;
     return true;
 }
 
 std::thread::id EventPropertyMutex::Owner() const {
-    return eventPropertyMutexDepth > 0 ? std::this_thread::get_id() : std::thread::id{};
+    const auto current = std::this_thread::get_id();
+    return owner.load(std::memory_order_acquire) == current ? current : std::thread::id{};
 }
 
 std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot() {
@@ -147,9 +146,8 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetString(
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
-    std::string text;
-    if (const int error = Uds::CopyText(value, text, SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE); error != 0) return error;
-    array->Add(std::move(text));
+    if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
+    array->Add(std::string(value));
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -230,15 +228,12 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetBinary(
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
-    Uds::Binary bytes;
-    if (value_size > bytes.max_size()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_OUT_OF_MEMORY;
-    try {
-        bytes.resize(value_size);
-    } catch (const std::bad_alloc&) {
-        return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_OUT_OF_MEMORY;
+    Uds::Binary copied;
+    if (value_size != 0) {
+        copied.resize(value_size);
+        if (!GuestCopyIn_nid_no_patch(copied.data(), value, value_size)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
     }
-    if (!GuestCopyIn_nid_no_patch(bytes.data(), value, value_size)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
-    array->Add(std::move(bytes));
+    array->Add(std::move(copied));
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
