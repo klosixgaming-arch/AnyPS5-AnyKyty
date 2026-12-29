@@ -259,6 +259,8 @@ SceFiosOp StartClose(const SceFiosOpAttr* attr, SceFiosFH handle, Fios::Executio
         if (file->descriptor >= 0) {
             completion.error = Fios::FromKernelError(sceKernelClose(file->descriptor));
             file->descriptor = -1;
+        } else {
+            completion.error = SCE_FIOS_ERROR_BAD_FH;
         }
     }, policy);
 }

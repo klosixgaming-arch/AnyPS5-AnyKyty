@@ -7,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <chrono>
+#include <mutex>
 #include <thread>
 
 #include "SceTypes.hpp"

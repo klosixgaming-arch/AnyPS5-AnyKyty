@@ -411,11 +411,12 @@ static int ParseAtrac9Loop(const RiffChunks& chunks, Ngs2WaveformInfo& info) {
         info.loop_end_position = 0;
         return SCE_NGS2_OK;
     }
-    const std::uint32_t end = rawEnd - info.num_delay_samples + 1u;
+    const std::uint64_t end64 = static_cast<std::uint64_t>(rawEnd - info.num_delay_samples) + 1u;
     info.loop_begin_position = begin;
+    if (end64 > info.num_samples) throw std::runtime_error("NGS2: a waveform loop ending past the last sample is not implemented");
+    const std::uint32_t end = static_cast<std::uint32_t>(end64);
     info.loop_end_position = end;
     if (end <= begin) return SCE_NGS2_OK;
-    if (end > info.num_samples) throw std::runtime_error("NGS2: a waveform loop ending past the last sample is not implemented");
     info.num_blocks = 0;
     if (begin != 0) AddAtrac9Block(info, 0, begin, 0);
     AddAtrac9Block(info, begin, end - begin, UINT32_MAX);
