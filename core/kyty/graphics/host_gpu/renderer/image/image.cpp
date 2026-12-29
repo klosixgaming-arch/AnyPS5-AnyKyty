@@ -210,7 +210,7 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
 	}
 	const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
 	if (state.layout == destination_layout && state.access_mask == destination_access &&
-	    !repeated_write) {
+	    (state.pl_stage & destination_stage) == destination_stage && !repeated_write) {
 		emitted = false;
 		return true;
 	}
@@ -337,8 +337,8 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 		if (!has_subresource_states) {
 			const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
 			if (!repeated_write && state.layout == destination_layout &&
-			    ((shared_read && state.access_mask && !(state.access_mask & ~ReaderAccess) &&
-			      (state.pl_stage & destination_stage) == destination_stage) ||
+			    (state.pl_stage & destination_stage) == destination_stage &&
+			    ((shared_read && state.access_mask && !(state.access_mask & ~ReaderAccess)) ||
 			     state.access_mask == destination_access)) {
 				return 0;
 			}
@@ -373,7 +373,9 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 					continue;
 				}
 				if (subresource_state.layout != destination_layout ||
-				    subresource_state.access_mask != destination_access || repeated_write) {
+				    subresource_state.access_mask != destination_access ||
+				    (subresource_state.pl_stage & destination_stage) != destination_stage ||
+				    repeated_write) {
 					vk::ImageMemoryBarrier2 barrier {};
 					barrier.srcStageMask                    = subresource_state.pl_stage;
 					barrier.srcAccessMask                   = subresource_state.access_mask;
@@ -434,7 +436,7 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 			return 0;
 		}
 		if (state.layout == destination_layout && state.access_mask == destination_access &&
-		    !repeated_write) {
+		    (state.pl_stage & destination_stage) == destination_stage && !repeated_write) {
 			return 0;
 		}
 		if (AttachmentKeepsShaderRead(state.layout, state.access_mask, destination_layout,

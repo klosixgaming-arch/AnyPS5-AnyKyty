@@ -1833,15 +1833,14 @@ bool RayTracing::RecordBuildBatch(CommandRecorder& command, bool urgent_only, bo
 		                   scratch_base + scratch_offset, slot.capacity0, slot.capacity1, fast ? 1u : 0u});
 		scratch_offset += (slot.build_scratch + Alignment - 1) & ~(Alignment - 1);
 	}
-	const auto* copy  = command.CopyArray(records.data(), records.size());
-	const auto  count = static_cast<uint32_t>(records.size());
 	const auto  timed_batch = readback.timed && readback.timed_batches < MaxBuildBatches
 	                              ? PhaseStamps + 2 * readback.timed_batches++
 	                              : 0u;
 	if (timed_batch != 0) {
 		StampPhase(command, timed_batch);
 	}
-	command.Custom([copy, count](vk::CommandBuffer c) {
+	command.CustomWithArray(records.data(), records.size(), [](vk::CommandBuffer c, const BuildRecord* copy, size_t total) {
+		const auto count = static_cast<uint32_t>(total);
 		std::vector<vk::AccelerationStructureGeometryKHR>              geometries(count * 2);
 		std::vector<vk::AccelerationStructureBuildGeometryInfoKHR>     infos(count);
 		std::vector<vk::AccelerationStructureBuildRangeInfoKHR>        ranges(count * 2);
@@ -1883,16 +1882,18 @@ bool RayTracing::RecordBuildBatch(CommandRecorder& command, bool urgent_only, bo
 			}
 		}
 		if (!compact_handles.empty()) {
-			const auto  pool        = m_compact_queries;
-			const auto  query_first = readback.build_slot * MaxCompactQueriesPerReadback + compact_base;
-			const auto  compact_count  = static_cast<uint32_t>(compact_handles.size());
-			const auto* copied_handles = command.CopyArray(compact_handles.data(), compact_handles.size());
-			command.Custom([pool, query_first, compact_count, copied_handles](vk::CommandBuffer c) {
-				c.resetQueryPool(pool, query_first, compact_count);
-				c.writeAccelerationStructuresPropertiesKHR(
-				    compact_count, copied_handles, vk::QueryType::eAccelerationStructureCompactedSizeKHR, pool,
-				    query_first);
-			});
+			const auto pool        = m_compact_queries;
+			const auto query_first = readback.build_slot * MaxCompactQueriesPerReadback + compact_base;
+			command.CustomWithArray(
+			    compact_handles.data(), compact_handles.size(),
+			    [pool, query_first](vk::CommandBuffer c, const vk::AccelerationStructureKHR* copied_handles,
+			                        size_t total) {
+				    const auto compact_count = static_cast<uint32_t>(total);
+				    c.resetQueryPool(pool, query_first, compact_count);
+				    c.writeAccelerationStructuresPropertiesKHR(
+				        compact_count, copied_handles, vk::QueryType::eAccelerationStructureCompactedSizeKHR, pool,
+				        query_first);
+			    });
 		}
 	}
 	if (timed_batch != 0) {
@@ -2213,17 +2214,17 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 		             uint64_t {index} * SlotStride + offsetof(SlotInfo, as_address), &address, sizeof(address));
 	}
 	if (!compactions.empty()) {
-		const auto* copies        = cmd.CopyArray(compactions.data(), compactions.size());
-		const auto  compact_count = static_cast<uint32_t>(compactions.size());
-		cmd.Custom([copies, compact_count](vk::CommandBuffer c) {
-			for (uint32_t i = 0; i < compact_count; i++) {
-				vk::CopyAccelerationStructureInfoKHR copy_info {};
-				copy_info.src  = copies[i].src;
-				copy_info.dst  = copies[i].dst;
-				copy_info.mode = vk::CopyAccelerationStructureModeKHR::eCompact;
-				c.copyAccelerationStructureKHR(&copy_info);
-			}
-		});
+		cmd.CustomWithArray(compactions.data(), compactions.size(),
+		                    [](vk::CommandBuffer c, const CompactCopy* copies, size_t total) {
+			                    const auto compact_count = static_cast<uint32_t>(total);
+			                    for (uint32_t i = 0; i < compact_count; i++) {
+				                    vk::CopyAccelerationStructureInfoKHR copy_info {};
+				                    copy_info.src  = copies[i].src;
+				                    copy_info.dst  = copies[i].dst;
+				                    copy_info.mode = vk::CopyAccelerationStructureModeKHR::eCompact;
+				                    c.copyAccelerationStructureKHR(&copy_info);
+			                    }
+		                    });
 	}
 	if (!retired_compactions.empty()) {
 		Common::LockGuard lock(m_mutex);

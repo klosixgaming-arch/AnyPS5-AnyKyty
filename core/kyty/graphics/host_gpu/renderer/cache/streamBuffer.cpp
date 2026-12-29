@@ -587,6 +587,17 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 		return {Mapped().data() + m_offset, m_offset};
 	}
 
+	if (wrap && m_invalidation_mark.has_value()) {
+		auto prev_cursor = m_wait_cursor;
+		auto prev_bound  = m_wait_bound;
+		if (!WaitPendingOperations(m_previous_watches, m_invalidation_mark, Size(),
+		                           allow_wait, prev_cursor, prev_bound)) {
+			return {nullptr, 0};
+		}
+		m_wait_cursor = prev_cursor;
+		m_wait_bound  = prev_bound;
+	}
+
 	auto wait_cursor = wrap ? size_t {0} : m_wait_cursor;
 	auto wait_bound  = wrap ? uint64_t {0} : m_wait_bound;
 	auto invalidation_mark =

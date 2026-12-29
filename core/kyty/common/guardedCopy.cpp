@@ -81,6 +81,7 @@ bool ResumeGuardedCopy(void* context) noexcept {
 
 #else
 
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -100,6 +101,9 @@ uint64_t GuardedCopy(void* destination, const void* source, uint64_t size) noexc
 	while (copied < size) {
 		const auto done = ::pread(mem, dst + copied, static_cast<size_t>(size - copied),
 		                          static_cast<off_t>(reinterpret_cast<uintptr_t>(src + copied)));
+		if (done < 0 && errno == EINTR) {
+			continue;
+		}
 		if (done <= 0) {
 			break;
 		}

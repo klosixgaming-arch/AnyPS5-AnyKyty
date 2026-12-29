@@ -793,15 +793,23 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_color_transform);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
 	                             static_cast<uint32_t>(writes.size()), writes.data());
-	Conversion push {};
-	push.src_base        = input_binding.base;
-	push.dst_base        = output_binding.base;
-	push.width           = pixels;
-	push.color_transform = static_cast<uint32_t>(transform);
-	push.to_host         = to_host;
-	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
-	                      &push);
-	command.dispatch((pixels + 63u) / 64u, 1, 1);
+	const auto&    limits     = m_graphics.GetPhysicalDeviceProperties().limits;
+	const uint32_t max_groups = std::max<uint32_t>(1u, limits.maxComputeWorkGroupCount[0]);
+	const uint64_t max_pixels = static_cast<uint64_t>(max_groups) * 64u;
+	uint64_t       done       = 0;
+	while (done < pixels) {
+		const auto chunk = static_cast<uint32_t>(std::min<uint64_t>(pixels - done, max_pixels));
+		Conversion push {};
+		push.src_base        = input_binding.base + static_cast<uint32_t>(done * element_bytes);
+		push.dst_base        = output_binding.base + static_cast<uint32_t>(done * element_bytes);
+		push.width           = chunk;
+		push.color_transform = static_cast<uint32_t>(transform);
+		push.to_host         = to_host;
+		command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
+		                      &push);
+		command.dispatch((chunk + 63u) / 64u, 1, 1);
+		done += chunk;
+	}
 	barriers[1].srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 	barriers[1].srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
 	barriers[1].dstStageMask  = buf_stages;

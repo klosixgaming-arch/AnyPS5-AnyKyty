@@ -107,6 +107,31 @@ public:
 		RecordState(std::forward<F>(function));
 	}
 
+	template <typename T, typename F>
+	void RecordWithArray(const T* source, size_t count, F&& function) {
+		static_assert(std::is_trivially_copyable_v<T>);
+		static_assert(alignof(T) <= Alignment);
+		FlushPendingBarrier();
+		if (count == 0 || source == nullptr) {
+			RecordState([fn = std::forward<F>(function)](vk::CommandBuffer c) { fn(c, nullptr, 0); });
+			return;
+		}
+		auto make_wrapper = [&](const T* copied) {
+			return [fn = std::forward<F>(function), copied, count](vk::CommandBuffer c) {
+				fn(c, copied, count);
+			};
+		};
+		using Wrapper = decltype(make_wrapper(static_cast<const T*>(nullptr)));
+		static_assert(std::is_trivially_copyable_v<Wrapper> &&
+		              std::is_trivially_destructible_v<Wrapper>);
+		static_assert(alignof(Wrapper) <= Alignment);
+		const size_t array_bytes  = RoundUp(sizeof(T) * count);
+		const size_t record_bytes = RoundUp(sizeof(Entry) + sizeof(Wrapper));
+		Reserve(array_bytes + record_bytes);
+		const auto* copied = CopyUnchecked(source, count);
+		RecordStateUnchecked(make_wrapper(copied));
+	}
+
 	template <typename F>
 	void RecordStateUnchecked(F&& function) {
 		using Callable = std::decay_t<F>;
@@ -638,6 +663,14 @@ public:
 			return;
 		}
 		m_stream->Record(std::forward<F>(function));
+	}
+	template <typename T, typename F>
+	void CustomWithArray(const T* source, size_t count, F&& function) const {
+		if (m_stream == nullptr) {
+			function(m_direct, source, count);
+			return;
+		}
+		m_stream->RecordWithArray(source, count, std::forward<F>(function));
 	}
 	template <typename T>
 	[[nodiscard]] const T* CopyArray(const T* source, size_t count) const {

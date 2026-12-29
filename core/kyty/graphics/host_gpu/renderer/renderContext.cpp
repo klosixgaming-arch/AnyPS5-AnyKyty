@@ -1826,8 +1826,14 @@ bool RenderContext::AddBufferTable(const ShaderBufferResource& table) {
 	}
 	auto cached = std::ranges::find_if(m_buffer_tables, [&](const auto& known) { return known->address == address; });
 	if (cached == m_buffer_tables.end()) {
-		if (m_buffer_tables.size() >= MaxTables) {
-			m_buffer_tables.erase(m_buffer_tables.begin());
+		while (m_buffer_tables.size() >= MaxTables) {
+			const auto evict = std::ranges::find_if(m_buffer_tables, [&](const auto& known) {
+				return std::ranges::find(m_dma_sets, known.get()) == m_dma_sets.end();
+			});
+			if (evict == m_buffer_tables.end()) {
+				break;
+			}
+			m_buffer_tables.erase(evict);
 		}
 		m_buffer_tables.push_back(std::make_unique<BufferTable>());
 		cached            = std::prev(m_buffer_tables.end());
