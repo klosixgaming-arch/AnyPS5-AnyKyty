@@ -1736,8 +1736,12 @@ void RenderExecutor::EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vect
 				if (already_queued) {
 					flush_barriers();
 				}
+				const auto transit_stages = img.storage
+				                                ? stages
+				                                : (vk::PipelineStageFlagBits2::eAllGraphics |
+				                                   vk::PipelineStageFlagBits2::eComputeShader);
 				const uint32_t ver_before = texture_cache.ImageVersion(img.image_id);
-				auto barriers = image->GetBarriers(img.expected_layout, access, stages, img.range);
+				auto barriers = image->GetBarriers(img.expected_layout, access, transit_stages, img.range);
 				pending_barriers.insert(pending_barriers.end(), barriers.begin(), barriers.end());
 				if (!img.storage) {
 					const uint32_t ver_after = texture_cache.ImageVersion(img.image_id);

@@ -1940,20 +1940,20 @@ uint32_t ImageHeap::Allocate(uint32_t reserve) {
 
 void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	const bool shrinks = size < memory.size || base != memory.base;
-	if (memory.base != 0u && memory.base != base) {
-		m_memory_by_base.erase(memory.base);
-		if (m_last_memory == &memory) {
-			m_last_memory = nullptr;
-		}
-	}
 	{
 		std::scoped_lock lock {m_mutex};
+		if (memory.base != 0u && memory.base != base) {
+			m_memory_by_base.erase(memory.base);
+			if (m_last_memory == &memory) {
+				m_last_memory = nullptr;
+			}
+		}
 		memory.base = base;
 		memory.size = size;
-	}
-	if (base != 0u) {
-		m_memory_by_base[base] = &memory;
-		m_last_memory          = &memory;
+		if (base != 0u) {
+			m_memory_by_base[base] = &memory;
+			m_last_memory          = &memory;
+		}
 	}
 	memory.fresh   = true;
 	memory.cpu_all = false;
