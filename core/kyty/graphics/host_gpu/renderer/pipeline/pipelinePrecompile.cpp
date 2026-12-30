@@ -478,7 +478,7 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		e.finished         = backlog.pipelines_done;
 		e.shaders          = backlog.modules;
 		e.shaders_finished = backlog.modules_done;
-		e.running          = backlog.running;
+		e.running          = backlog.running_work;
 		e.modules_found     = backlog.modules_found;
 		e.modules_built     = backlog.modules_built;
 		e.pipelines_created = backlog.pipelines_created;

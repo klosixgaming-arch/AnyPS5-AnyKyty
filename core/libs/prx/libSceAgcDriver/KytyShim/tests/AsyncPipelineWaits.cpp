@@ -152,11 +152,21 @@ struct PipelineCacheTestAccess {
 		}
 		return held;
 	}
+	static bool WarmWholeGraphicsCache(PipelineCache& cache, const GraphicsPipelineKey& key,
+	                                   const std::array<const ShaderModule*, 4>& stages) {
+		return cache.WarmWholeGraphicsCacheForTest(key, stages);
+	}
+	static uint32_t RestoredStageLibraries(const PipelineCache& cache) {
+		return cache.RestoredStageLibrariesForTest();
+	}
+	static uint32_t StageLibrariesDone(const PipelineCache& cache) {
+		return cache.StageLibrariesDoneForTest();
+	}
 	static void QueueStartupCompute(PipelineCache& cache, const ShaderModule& module, bool from_store = false) {
 		cache.m_restore_jobs.push_back({.compute = true, .module = &module, .from_store = from_store});
 	}
 	static void QueueStartupStageLibrary(PipelineCache& cache, const GraphicsPipelineKey& key,
-	                                     const std::array<const ShaderModule*, 4>& stages, bool from_store = true) {
+	                                     const std::array<const ShaderModule*, 4>& stages, bool from_store = false) {
 		cache.m_restore_jobs.push_back({.key = key, .stages = stages, .library = true, .from_store = from_store});
 	}
 	static bool StageLibraryOnDisk(const PipelineCache& cache, const GraphicsPipelineKey& key,
@@ -338,7 +348,9 @@ struct PipelineCacheTestAccess {
 		std::lock_guard lock(cache.m_async_mutex);
 		return cache.WantManifestGraphics(key);
 	}
-	static PipelineCache::ManifestBacklog Backlog(const PipelineCache& cache) { return cache.GetManifestBacklog(); }
+	static PipelineCache::ManifestBacklog Backlog(const PipelineCache& cache, bool detailed = false) {
+		return cache.GetManifestBacklog(detailed);
+	}
 	static void OpenUseOrderFile(PipelineCache& cache, const std::filesystem::path& path, bool read_only = false) {
 		cache.OpenUseOrder(path, read_only);
 	}
@@ -2157,6 +2169,9 @@ void UnbinariedStoreRestoreDeferred(GraphicContext& graphics) {
 			std::this_thread::sleep_for(1ms);
 		}
 		Require(settled, std::string("startup restore jobs did not settle (") + mode + ")");
+		const auto det = Access::Backlog(cache, true);
+		Check(det.pipelines_done == det.pipelines_total,
+		      std::string("unbinaried store restore backlog total mismatched done (") + mode + ")");
 		Access::CloseManifest(cache);
 		const auto state = Access::RetainedOf(cache, target.module.id, empty_key);
 		std::printf("%s: unbinaried store restore (%s): kept=%d released=%d\n", Name, mode, state.compute_kept ? 1 : 0,
@@ -2317,6 +2332,290 @@ void UnbinariedStoreRestoreDeferred(GraphicContext& graphics) {
 		Check(Access::AsyncDemandClearedBySteal(cache, steal_mod.module, steal_mod.input),
 		      "TakeQueuedAsyncPipeline steal leaked m_compute_non_store_demand");
 		Access::CloseManifest(cache);
+	}
+}
+
+void BacklogProgressStaysMonotonicAcrossComputeAndStageLibraryRestores(GraphicContext& graphics) {
+	const Module          compute_a(graphics, SizedComputeShader(950), 0xa630001u);
+	const Module          compute_b(graphics, SizedComputeShader(951), 0xa630002u);
+	const GraphicsModules draw(graphics);
+	NoImageHeap           heap;
+	PipelineCache         cache(graphics, &heap, {}, true, 1, 1);
+	Access::QueueStartupCompute(cache, compute_a.module);
+	Access::QueueStartupCompute(cache, compute_b.module);
+	const bool stage_lib_enabled = graphics.pipeline_library_enabled;
+	if (stage_lib_enabled) {
+		std::array<const ShaderModule*, 4> frag_only {nullptr, nullptr, nullptr, draw.stages[3]};
+		GraphicsPipelineKey                key = draw.key;
+		key.stage_ids                          = {};
+		key.stage_ids[3]                       = draw.stages[3]->id;
+		key.static_params.patch_control_points = 0;
+		Access::QueueStartupStageLibrary(cache, key, frag_only);
+	}
+	Access::StartStartupJobs(cache);
+	const auto deadline    = std::chrono::steady_clock::now() + Woken;
+	uint64_t   prev_done   = 0;
+	uint64_t   prev_total  = 0;
+	bool       saw_shrink  = false;
+	bool       saw_drop    = false;
+	bool       det_invalid = false;
+	bool       idle        = false;
+	for (;;) {
+		const auto b     = Access::Backlog(cache, false);
+		const auto det   = Access::Backlog(cache, true);
+		const auto done  = b.pipelines_done + b.modules_done;
+		const auto total = done + b.pipelines + b.running_work + b.modules;
+		if (det.pipelines_total < det.pipelines_done) det_invalid = true;
+		if (prev_total != 0 && total < prev_total) saw_shrink = true;
+		if (done < prev_done) saw_drop = true;
+		prev_done  = std::max(prev_done, done);
+		prev_total = std::max(prev_total, total);
+		if (b.pipelines == 0 && b.modules == 0 && b.running == 0) {
+			idle = true;
+			break;
+		}
+		if (std::chrono::steady_clock::now() >= deadline) break;
+		std::this_thread::sleep_for(1ms);
+	}
+	const auto final_b   = Access::Backlog(cache, false);
+	const auto final_det = Access::Backlog(cache, true);
+	Access::CloseManifest(cache);
+	const uint64_t expected_done = stage_lib_enabled ? 3u : 2u;
+	Check(idle, "manifest backlog did not reach idle before timeout");
+	Check(!det_invalid, "detailed backlog pipelines_total dropped below pipelines_done during restore");
+	Check(!saw_shrink, "backlog total shrank while compute or stage-library restore jobs finished");
+	Check(!saw_drop, "backlog done went backwards during restore");
+	Check(final_b.pipelines_done >= expected_done,
+	      "non-detailed backlog did not count completed compute and stage-library restores");
+	Check(final_det.pipelines_total == final_det.pipelines_done,
+	      "detailed backlog pipelines_total did not match pipelines_done at idle");
+	std::printf("%s: backlog monotonic check done=%llu total=%llu detailed_done=%llu detailed_total=%llu shrink=%d\n",
+	            Name, static_cast<unsigned long long>(final_b.pipelines_done),
+	            static_cast<unsigned long long>(prev_total),
+	            static_cast<unsigned long long>(final_det.pipelines_done),
+	            static_cast<unsigned long long>(final_det.pipelines_total), saw_shrink ? 1 : 0);
+
+	{
+		const uint32_t bg_slots =
+		    ManifestAdmission::PlayingDriverJobsLimit() - ManifestAdmission::PromotedDriverJobs;
+		const uint32_t workers = std::max<uint32_t>(4u, bg_slots + 1u);
+		PipelineCache  deferred_cache(graphics, &heap, {}, true, workers, workers);
+		std::stop_source give_up;
+		auto holding = std::async(std::launch::async, [&] {
+			return Access::HoldBackgroundSlots(deferred_cache, bg_slots, give_up.get_token());
+		});
+		if (holding.wait_for(Woken) != std::future_status::ready) give_up.request_stop();
+		auto held = holding.get();
+		Require(held != nullptr, "could not hold background driver slots for deferred backlog test");
+
+		std::vector<std::unique_ptr<Module>> deferred_mods;
+		for (uint32_t i = 0; i < bg_slots + 2u; ++i) {
+			deferred_mods.push_back(std::make_unique<Module>(graphics, SizedComputeShader(952 + i), 0xa630011u + i));
+		}
+		deferred_mods[bg_slots]->module.spirv_words      = 10000u;
+		deferred_mods[bg_slots + 1u]->module.spirv_words = 10000u;
+		for (const auto& mod: deferred_mods) {
+			Access::QueueStartupCompute(deferred_cache, mod->module);
+		}
+		Access::StartStartupJobs(deferred_cache);
+
+		uint32_t rel_done = 0, rel_total = 0;
+		bool     rel_paused = false;
+		Check(WaitForGuestRelease(deferred_cache, rel_done, rel_total, rel_paused),
+		      "deferred backlog test waited for startup jobs before releasing guest");
+
+		const auto pending_until = std::chrono::steady_clock::now() + Woken;
+		for (;;) {
+			const bool all_pending = std::ranges::all_of(
+			    deferred_mods, [&](const auto& mod) { return Access::ComputePending(deferred_cache, mod->module.id); });
+			const auto b = Access::Backlog(deferred_cache, false);
+			if (all_pending && b.deferred_running == bg_slots && b.deferred_waiting >= 2u) break;
+			if (std::chrono::steady_clock::now() >= pending_until) break;
+			std::this_thread::sleep_for(1ms);
+		}
+		const auto before_steal = Access::Backlog(deferred_cache, false);
+		Check(before_steal.deferred_running == bg_slots,
+		      "deferred compute restores did not fill background compile_queue slots under held admission");
+		Check(before_steal.deferred_waiting >= 2u,
+		      "deferred compute restore was not waiting in compile_queue under held background slots");
+		Check(Access::ComputePending(deferred_cache, deferred_mods.back()->module.id),
+		      "deferred compute restore was not pending under held background slots");
+		Check(deferred_cache.GetComputePipeline(deferred_mods.back()->input) != nullptr,
+		      "foreground GetComputePipeline failed to steal deferred compute restore");
+		held.reset();
+
+		const auto d_deadline = std::chrono::steady_clock::now() + Woken;
+		uint64_t   d_prev_done = 0;
+		uint64_t   d_prev_total = 0;
+		bool       d_saw_shrink = false;
+		bool       d_saw_drop = false;
+		bool       d_det_invalid = false;
+		bool       d_idle = false;
+		for (;;) {
+			const auto b     = Access::Backlog(deferred_cache, false);
+			const auto det   = Access::Backlog(deferred_cache, true);
+			const auto done  = b.pipelines_done + b.modules_done;
+			const auto total = done + b.pipelines + b.running_work + b.modules;
+			if (det.pipelines_total < det.pipelines_done) d_det_invalid = true;
+			if (d_prev_total != 0 && total < d_prev_total) d_saw_shrink = true;
+			if (done < d_prev_done) d_saw_drop = true;
+			d_prev_done  = std::max(d_prev_done, done);
+			d_prev_total = std::max(d_prev_total, total);
+			if (b.pipelines == 0 && b.modules == 0 && b.running == 0) {
+				d_idle = true;
+				break;
+			}
+			if (std::chrono::steady_clock::now() >= d_deadline) break;
+			std::this_thread::sleep_for(1ms);
+		}
+		const auto d_final_b   = Access::Backlog(deferred_cache, false);
+		const auto d_final_det = Access::Backlog(deferred_cache, true);
+		Access::CloseManifest(deferred_cache);
+		Check(d_idle, "deferred backlog test did not reach idle before timeout");
+		Check(!d_det_invalid, "deferred detailed backlog pipelines_total dropped below pipelines_done");
+		Check(!d_saw_shrink, "deferred backlog total shrank across defer and foreground steal");
+		Check(!d_saw_drop, "deferred backlog done went backwards across defer and foreground steal");
+		Check(d_final_b.pipelines_done >= deferred_mods.size(),
+		      "deferred non-detailed backlog did not count stolen and drained compute restores");
+		Check(d_final_det.pipelines_total == d_final_det.pipelines_done,
+		      "deferred detailed backlog pipelines_total did not match pipelines_done at idle");
+	}
+	{
+		PipelineCache mod_only_cache(graphics, &heap, {}, false, 2, 2);
+		const Module mod_only(graphics, SizedComputeShader(955), 0xa630021u);
+		Access::QueueStartupCompute(mod_only_cache, mod_only.module);
+		Access::StartStartupJobs(mod_only_cache);
+		const auto m_deadline = std::chrono::steady_clock::now() + Woken;
+		bool       m_idle     = false;
+		while (std::chrono::steady_clock::now() < m_deadline) {
+			const auto b = Access::Backlog(mod_only_cache, false);
+			if (b.pipelines == 0 && b.modules == 0 && b.running == 0) {
+				m_idle = true;
+				break;
+			}
+			std::this_thread::sleep_for(1ms);
+		}
+		const auto m_det = Access::Backlog(mod_only_cache, true);
+		Access::CloseManifest(mod_only_cache);
+		Check(m_idle, "modules-only compute backlog test did not reach idle");
+		Check(m_det.pipelines_done == 0u && m_det.pipelines_total == 0u,
+		      "modules-only mode inflated compute pipelines_done or pipelines_total");
+	}
+	if (graphics.pipeline_library_enabled) {
+		struct Restore {
+			const PFN_vkCreateGraphicsPipelines create = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
+			~Restore() { VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = create; }
+		} restore;
+		g_startup_gate.Reset();
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = StartupGatedCreateGraphicsPipelines;
+		PipelineCache   lib_defer_cache(graphics, &heap, {}, true, 4, 4);
+		GraphicsModules draw(graphics);
+		(void)Access::PrepareRecordedPipeline(lib_defer_cache, draw.key, draw.stages, false);
+		const bool      warmed = Access::WarmWholeGraphicsCache(lib_defer_cache, draw.key, draw.stages);
+		std::printf("deferred PrepareManifestLibraries warm hit=%d lookup=%d\n", warmed ? 1 : 0,
+		            graphics.pipeline_cache_lookup_enabled ? 1 : 0);
+		if (graphics.pipeline_cache_lookup_enabled) {
+			Check(warmed, "WarmWholeGraphicsCache did not produce a CachedLibraries hit");
+		}
+		std::stop_source give_up;
+		auto holding = std::async(std::launch::async, [&] {
+			return Access::HoldBackgroundSlots(
+			    lib_defer_cache, ManifestAdmission::PlayingDriverJobsLimit() - ManifestAdmission::PromotedDriverJobs,
+			    give_up.get_token());
+		});
+		if (holding.wait_for(Woken) != std::future_status::ready) give_up.request_stop();
+		auto held = holding.get();
+		Require(held != nullptr, "could not hold background slots for deferred PrepareManifestLibraries test");
+		Access::QueueStartupGraphics(lib_defer_cache, draw.key, draw.stages);
+		Access::StartStartupJobs(lib_defer_cache);
+		uint32_t rel_done = 0, rel_total = 0;
+		bool     rel_paused = false;
+		Check(WaitForGuestRelease(lib_defer_cache, rel_done, rel_total, rel_paused),
+		      "deferred PrepareManifestLibraries test waited before guest release");
+		uint32_t deferred_follow_up = 0u;
+		if (warmed) {
+			const auto defer_deadline = std::chrono::steady_clock::now() + Woken;
+			while (std::chrono::steady_clock::now() < defer_deadline) {
+				deferred_follow_up = Access::RestoredStageLibraries(lib_defer_cache);
+				if (deferred_follow_up >= 1u) break;
+				std::this_thread::sleep_for(1ms);
+			}
+			const auto defer_det = Access::Backlog(lib_defer_cache, true);
+			Check(deferred_follow_up >= 1u,
+			      "deferred PrepareManifestLibraries did not defer follow-up while background slots were held");
+			Check(defer_det.startup_deferred >= 1u,
+			      "deferred PrepareManifestLibraries startup_deferred stayed zero");
+		}
+		held.reset();
+		const auto l_deadline = std::chrono::steady_clock::now() + Woken;
+		uint64_t   l_prev_done = 0;
+		uint64_t   l_prev_total = 0;
+		bool       l_saw_shrink = false;
+		bool       l_saw_drop = false;
+		bool       l_idle = false;
+		for (;;) {
+			const auto b     = Access::Backlog(lib_defer_cache, false);
+			const auto done  = b.pipelines_done + b.modules_done;
+			const auto total = done + b.pipelines + b.running_work + b.modules;
+			if (l_prev_total != 0 && total < l_prev_total) l_saw_shrink = true;
+			if (done < l_prev_done) l_saw_drop = true;
+			l_prev_done  = std::max(l_prev_done, done);
+			l_prev_total = std::max(l_prev_total, total);
+			if (b.pipelines == 0 && b.modules == 0 && b.running == 0) {
+				l_idle = true;
+				break;
+			}
+			if (std::chrono::steady_clock::now() >= l_deadline) break;
+			std::this_thread::sleep_for(1ms);
+		}
+		const auto l_det      = Access::Backlog(lib_defer_cache, true);
+		const auto libs_done  = Access::StageLibrariesDone(lib_defer_cache);
+		Access::CloseManifest(lib_defer_cache);
+		Check(l_idle, "deferred PrepareManifestLibraries test did not reach idle");
+		Check(!l_saw_shrink, "deferred PrepareManifestLibraries total shrank across graphics defer");
+		Check(!l_saw_drop, "deferred PrepareManifestLibraries done moved backwards");
+		if (warmed) {
+			Check(libs_done >= 1u,
+			      "deferred PrepareManifestLibraries did not complete resumed follow-up");
+		}
+		std::printf("deferred PrepareManifestLibraries follow_up=%u libs_done=%u\n", deferred_follow_up, libs_done);
+		Check(l_det.pipelines_total == l_det.pipelines_done,
+		      "deferred PrepareManifestLibraries detailed total mismatched done at idle");
+	}
+	{
+		PipelineCache   dup_cache(graphics, &heap, {}, true, 4, 4);
+		GraphicsModules draw(graphics);
+		Access::QueueStartupGraphics(dup_cache, draw.key, draw.stages);
+		Access::QueueStartupGraphics(dup_cache, draw.key, draw.stages);
+		Access::StartStartupJobs(dup_cache);
+		const auto d_deadline = std::chrono::steady_clock::now() + Woken;
+		uint64_t   d_prev_done  = 0;
+		uint64_t   d_prev_total = 0;
+		bool       d_saw_shrink = false;
+		bool       d_saw_drop   = false;
+		bool       d_idle       = false;
+		for (;;) {
+			const auto b     = Access::Backlog(dup_cache, false);
+			const auto done  = b.pipelines_done + b.modules_done;
+			const auto total = done + b.pipelines + b.running_work + b.modules;
+			if (d_prev_total != 0 && total < d_prev_total) d_saw_shrink = true;
+			if (done < d_prev_done) d_saw_drop = true;
+			d_prev_done  = std::max(d_prev_done, done);
+			d_prev_total = std::max(d_prev_total, total);
+			if (b.pipelines == 0 && b.modules == 0 && b.running == 0) {
+				d_idle = true;
+				break;
+			}
+			if (std::chrono::steady_clock::now() >= d_deadline) break;
+			std::this_thread::sleep_for(1ms);
+		}
+		const auto d_det = Access::Backlog(dup_cache, true);
+		Access::CloseManifest(dup_cache);
+		Check(d_idle, "duplicate graphics key backlog test did not reach idle");
+		Check(!d_saw_shrink, "duplicate graphics key backlog total shrank");
+		Check(!d_saw_drop, "duplicate graphics key backlog done moved backwards");
+		Check(d_det.pipelines_total >= 2u && d_det.pipelines_total == d_det.pipelines_done,
+		      "duplicate graphics key detailed total mismatched done at idle");
 	}
 }
 
@@ -3682,6 +3981,7 @@ int Run(GraphicContext& graphics) {
 	ReleaseSavedDropsStageLibrariesImmediately(graphics);
 	OpenUseOrderReadOnlyPreservesFile(graphics);
 	UnbinariedStoreRestoreDeferred(graphics);
+	BacklogProgressStaysMonotonicAcrossComputeAndStageLibraryRestores(graphics);
 	SpilledModulesComeBack(graphics);
 	RebuildGraphicsApplicationCache(graphics);
 	{
