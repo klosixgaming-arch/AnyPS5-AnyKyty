@@ -1304,7 +1304,11 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 				std::atomic_ref<uint64_t>(set.resolution_epoch).store(resolution, std::memory_order_relaxed);
 			else
 				set.ResolutionEpoch(Role()) = resolution;
-			if (own) set.has_unsettled_dcc.store(false, std::memory_order_relaxed);
+			if (own) {
+				set.has_unsettled_dcc.store(false, std::memory_order_relaxed);
+				set.touched_tick  = gc_tick;
+				set.touched_frame = textures.CurrentFrame();
+			}
 			return true;
 		}
 	}
