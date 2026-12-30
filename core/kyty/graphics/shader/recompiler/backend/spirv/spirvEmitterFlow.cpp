@@ -93,7 +93,10 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 				                              ConstantU32(state, static_cast<uint32_t>(std::countr_zero(divisor))))
 				              : EmitBinaryU32(state, spv::OpUDiv, flat, ConstantU32(state, divisor));
 			}
-			if (component == 2u) {
+			const uint64_t total_threads = uint64_t {std::max(cs->threads_num[0], 1u)} *
+			                               std::max(cs->threads_num[1], 1u) *
+			                               std::max(cs->threads_num[2], 1u);
+			if (component == 2u && total_threads % 64u == 0u) {
 				local = divided;
 			} else if (std::has_single_bit(size)) {
 				local = EmitBinaryU32(state, spv::OpBitwiseAnd, divided, ConstantU32(state, size - 1u));

@@ -244,7 +244,9 @@ private:
 			    (w[inst.first + 2] == spv::DecorationCoherent || w[inst.first + 2] == spv::DecorationVolatile)) {
 				m_coherent[w[inst.first]] = 1;
 			}
-			if ((inst.op == spv::OpAccessChain || inst.op == spv::OpInBoundsAccessChain) && inst.result < bound) {
+			if ((inst.op == spv::OpAccessChain || inst.op == spv::OpInBoundsAccessChain ||
+			     inst.op == spv::OpPtrAccessChain) &&
+			    inst.result < bound) {
 				const auto base = w[inst.first];
 				m_base[inst.result] = base < bound && m_base[base] != 0 ? m_base[base] : base;
 			}
@@ -308,7 +310,7 @@ private:
 	bool RemovableIfUnused(const Inst& inst) {
 		if (inst.result == 0) return false;
 		if (IsLanePure(inst.op) || inst.op == spv::OpPhi || inst.op == spv::OpAccessChain ||
-		    inst.op == spv::OpInBoundsAccessChain) {
+		    inst.op == spv::OpInBoundsAccessChain || inst.op == spv::OpPtrAccessChain) {
 			return true;
 		}
 		if (inst.op == spv::OpLoad) {
@@ -634,8 +636,7 @@ private:
 			case spv::OpDot:
 			case spv::OpVectorTimesScalar:
 			case spv::OpAny:
-			case spv::OpAll:
-			case spv::OpSampledImage: return true;
+			case spv::OpAll: return true;
 			default: return false;
 		}
 	}

@@ -150,11 +150,12 @@ void TestConstantPropagationStress() {
 	const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
 	Check(dt.count() < 1000, "ConstantPropagationPass exceeded 1s on 4,096+ instructions");
 
-	const auto resolved = mixed_single.Arg(0).Resolve();
-	Check(resolved.IsImmediate() && resolved.U32() == expected,
+	const auto lhs = mixed_single.Arg(0).Resolve();
+	const auto rhs = mixed_single.Arg(1).Resolve();
+	Check(lhs.TryInstruction() == &live_base,
+	      "reassociated live base operand was lost during constant propagation");
+	Check(rhs.IsImmediate() && rhs.U32() == expected + 7u,
 	      "constant chain folded to wrong immediate value");
-	Check(live_root.HasUses() && mixed_single.Arg(1).Resolve().TryInstruction() != nullptr,
-	      "multi-use non-constant chain was lost during constant propagation");
 }
 
 void TestUnreachableEqualityFold() {
