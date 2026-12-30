@@ -867,8 +867,12 @@ bool ReadsLanesAfterWqm(const IR::Program& program) {
 }
 
 void DefineInputs(EmitterState& state) {
+	const auto stage_bit    = 1u << static_cast<uint32_t>(state.program.stage);
+	const bool has_wqm_quad = (state.profile.subgroup_stages & stage_bit) != 0 &&
+	                          state.profile.subgroup_ballot && state.profile.subgroup_shuffle &&
+	                          state.profile.subgroup_quad;
 	state.quad_lanes = state.program.stage == ShaderType::Pixel && state.lane_count == 1u &&
-	                   ReadsLanesAfterWqm(state.program);
+	                   (ReadsLanesAfterWqm(state.program) || (state.program.wqm_quad_lanes && has_wqm_quad));
 	state.inputs.reserve(state.program.info.inputs.size());
 	for (const auto& input: state.program.info.inputs) {
 		state.inputs.push_back({input});
