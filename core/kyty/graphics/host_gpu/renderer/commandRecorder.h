@@ -326,9 +326,35 @@ public:
 			vk::DescriptorSet  set    = nullptr;
 		};
 
-		std::array<Slot, 2> slots {};
+		struct VertexSlot {
+			vk::Buffer     buffer     = nullptr;
+			vk::DeviceSize offset     = 0;
+			vk::DeviceSize size       = 0;
+			vk::DeviceSize stride     = 0;
+			bool           has_size   = false;
+			bool           has_stride = false;
+			bool           bound      = false;
+		};
 
-		void Reset() noexcept { slots = {}; }
+		static constexpr uint32_t MaxVertexSlots = 32u;
+
+		std::array<Slot, 2>                    slots {};
+		std::array<vk::Pipeline, 2>            pipelines {};
+		vk::Buffer                             index_buffer = nullptr;
+		vk::DeviceSize                         index_offset = 0;
+		vk::IndexType                          index_type   = vk::IndexType::eUint16;
+		bool                                   index_bound  = false;
+		std::array<VertexSlot, MaxVertexSlots> vertex_slots {};
+
+		void Reset() noexcept {
+			slots        = {};
+			pipelines    = {};
+			index_buffer = nullptr;
+			index_offset = 0;
+			index_type   = vk::IndexType::eUint16;
+			index_bound  = false;
+			vertex_slots = {};
+		}
 
 		[[nodiscard]] static int SlotIndex(vk::PipelineBindPoint bind_point) noexcept {
 			if (bind_point == vk::PipelineBindPoint::eGraphics) return 0;
@@ -371,6 +397,15 @@ public:
 	[[nodiscard]] static uint64_t RecordedWorkOps() noexcept;
 
 	void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
+		if (m_image_heap_bind != nullptr) {
+			const int slot = ImageHeapBindState::SlotIndex(bind_point);
+			if (slot >= 0) {
+				if (m_image_heap_bind->pipelines[slot] == pipeline) {
+					return;
+				}
+				m_image_heap_bind->pipelines[slot] = pipeline;
+			}
+		}
 		if (m_stream == nullptr) {
 			m_direct.bindPipeline(bind_point, pipeline);
 			return;
@@ -606,6 +641,16 @@ public:
 	                        const vk::DeviceSize* offsets, const vk::DeviceSize* sizes,
 	                        const vk::DeviceSize* strides) const;
 	void bindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const {
+		if (m_image_heap_bind != nullptr) {
+			if (m_image_heap_bind->index_bound && m_image_heap_bind->index_buffer == buffer &&
+			    m_image_heap_bind->index_offset == offset && m_image_heap_bind->index_type == type) {
+				return;
+			}
+			m_image_heap_bind->index_bound  = true;
+			m_image_heap_bind->index_buffer = buffer;
+			m_image_heap_bind->index_offset = offset;
+			m_image_heap_bind->index_type   = type;
+		}
 		if (m_stream == nullptr) {
 			m_direct.bindIndexBuffer(buffer, offset, type);
 			return;
@@ -658,6 +703,9 @@ public:
 	}
 	template <typename F>
 	void Custom(F&& function) const {
+		if (m_image_heap_bind != nullptr) {
+			m_image_heap_bind->Reset();
+		}
 		if (m_stream == nullptr) {
 			function(m_direct);
 			return;
@@ -666,6 +714,9 @@ public:
 	}
 	template <typename T, typename F>
 	void CustomWithArray(const T* source, size_t count, F&& function) const {
+		if (m_image_heap_bind != nullptr) {
+			m_image_heap_bind->Reset();
+		}
 		if (m_stream == nullptr) {
 			function(m_direct, source, count);
 			return;

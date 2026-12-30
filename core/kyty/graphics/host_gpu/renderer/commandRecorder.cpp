@@ -920,6 +920,38 @@ void CommandRecorder::bindVertexBuffers2(uint32_t first, uint32_t count,
                                          const vk::Buffer* buffers, const vk::DeviceSize* offsets,
                                          const vk::DeviceSize* sizes,
                                          const vk::DeviceSize* strides) const {
+	if (m_image_heap_bind != nullptr && first <= ImageHeapBindState::MaxVertexSlots &&
+	    count <= ImageHeapBindState::MaxVertexSlots - first) {
+		const bool has_size   = sizes != nullptr;
+		const bool has_stride = strides != nullptr;
+		bool       all_match  = true;
+		for (uint32_t i = 0; i < count; ++i) {
+			const auto& slot = m_image_heap_bind->vertex_slots[first + i];
+			const auto  sz   = has_size ? sizes[i] : vk::DeviceSize {0};
+			const auto  st   = has_stride ? strides[i] : vk::DeviceSize {0};
+			if (!slot.bound || slot.buffer != buffers[i] || slot.offset != offsets[i] ||
+			    slot.has_size != has_size || slot.size != sz ||
+			    slot.has_stride != has_stride || slot.stride != st) {
+				all_match = false;
+				break;
+			}
+		}
+		if (all_match) {
+			return;
+		}
+		for (uint32_t i = 0; i < count; ++i) {
+			auto& slot      = m_image_heap_bind->vertex_slots[first + i];
+			slot.bound      = true;
+			slot.buffer     = buffers[i];
+			slot.offset     = offsets[i];
+			slot.has_size   = has_size;
+			slot.size       = has_size ? sizes[i] : vk::DeviceSize {0};
+			slot.has_stride = has_stride;
+			slot.stride     = has_stride ? strides[i] : vk::DeviceSize {0};
+		}
+	} else if (m_image_heap_bind != nullptr) {
+		m_image_heap_bind->vertex_slots = {};
+	}
 	if (m_stream == nullptr) {
 		m_direct.bindVertexBuffers2(first, count, buffers, offsets, sizes, strides);
 		return;
