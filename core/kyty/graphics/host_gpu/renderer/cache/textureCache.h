@@ -793,6 +793,9 @@ private:
 	                                          uint64_t buffer_offset);
 	void               ArmLazyReadback(Image& image);
 	void               DisarmLazyReadback(Image& image);
+	void               DeferDisarmLazyReadback(ImageId id, const Image& image) KYTY_REQUIRES(m_lock);
+	[[nodiscard]] bool HasDeferredLazyDisarm(ImageId id, uint64_t serial) const noexcept KYTY_REQUIRES(m_lock);
+	void               DrainDeferredLazyDisarms() KYTY_REQUIRES(m_lock);
 	void               FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images, bool mark_consumer);
 	[[nodiscard]] static bool ReadbackArmedIn(const Image& image, uint64_t address,
 	                                          uint64_t size) noexcept;
@@ -836,6 +839,12 @@ private:
 	std::vector<CompletionWrite>                      m_completion_writes KYTY_GUARDED_BY(m_write_back_mutex);
 	std::unordered_set<uint64_t>                      m_readback_consumers;
 	std::atomic<uint32_t>                             m_lazy_images {0};
+	struct DeferredLazyDisarm {
+		ImageId  id {};
+		uint64_t serial = 0;
+		uint64_t tick   = 0;
+	};
+	std::vector<DeferredLazyDisarm>                   m_deferred_lazy_disarms KYTY_GUARDED_BY(m_lock);
 	struct DiscardedTarget {
 		uint64_t begin = 0;
 		uint64_t end   = 0;

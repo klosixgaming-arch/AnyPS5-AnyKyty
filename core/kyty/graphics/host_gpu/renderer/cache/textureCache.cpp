@@ -1937,6 +1937,46 @@ void TextureCache::DisarmLazyReadback(Image& image) {
 	m_lazy_readback_pages.AddRange(begin, end - begin, -1);
 }
 
+void TextureCache::DeferDisarmLazyReadback(ImageId id, const Image& image) {
+	if (image.readback_begin == 0) {
+		return;
+	}
+	for (auto& entry: m_deferred_lazy_disarms) {
+		if (entry.id == id && entry.serial == image.serial) {
+			entry.tick = m_gc_tick;
+			return;
+		}
+	}
+	m_deferred_lazy_disarms.push_back({id, image.serial, m_gc_tick});
+}
+
+bool TextureCache::HasDeferredLazyDisarm(ImageId id, uint64_t serial) const noexcept {
+	for (const auto& entry: m_deferred_lazy_disarms) {
+		if (entry.id == id && entry.serial == serial) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void TextureCache::DrainDeferredLazyDisarms() {
+	if (m_deferred_lazy_disarms.empty()) {
+		return;
+	}
+	std::erase_if(m_deferred_lazy_disarms, [&](const DeferredLazyDisarm& entry) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		auto* image = m_slot_images.try_get(entry.id);
+		if (image == nullptr || image->serial != entry.serial || image->readback_begin == 0 ||
+		    image->IsGpuModified()) {
+			return true;
+		}
+		if (m_gc_tick <= entry.tick + 2u) {
+			return false;
+		}
+		DisarmLazyReadback(*image);
+		return true;
+	});
+}
+
 bool TextureCache::ReadbackArmedIn(const Image& image, uint64_t address, uint64_t size) noexcept {
 	return image.readback_begin != 0 && image.readback_begin < address + size &&
 	       address < image.readback_end;
@@ -1989,7 +2029,7 @@ void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>>
 			if (image == nullptr || image->serial != serial || image->readback_begin == 0) {
 				continue;
 			}
-			if (mark_consumer) {
+			if (mark_consumer && image->IsGpuModified()) {
 				m_readback_consumers.insert(ReadbackConsumerKey(image->info));
 			}
 			if (image->IsGpuModified() && DownloadImageMemory(id)) {
@@ -6685,16 +6725,16 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
 	}
 	Common::ScopedLock lock {m_lock};
 	if (write == BufferWrite::Binding) {
-		ForEachImageWithAddress(address, [&](ImageId, Image& image) {
+		ForEachImageWithAddress(address, [&](ImageId id, Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 			++image.cpu_invalidations;
 			image.ClearGpuModified();
 			SyncGpuModifiedPages(image);
-			DisarmLazyReadback(image);
+			DeferDisarmLazyReadback(id, image);
 			image.MarkBufferModified();
 		});
 		return;
 	}
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const auto& data = image.info.data;
 		const auto  action = ClassifyGpuBufferImageInvalidation(
 		    write, data.address, data.size, address, size, static_cast<bool>(image.depth_id),
@@ -6705,7 +6745,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
 		++image.cpu_invalidations;
 		image.ClearGpuModified();
 		SyncGpuModifiedPages(image);
-		DisarmLazyReadback(image);
+		DeferDisarmLazyReadback(id, image);
 		if (action == GpuBufferImageAction::Invalidate) {
 			image.MarkBufferModified();
 		}
@@ -6793,7 +6833,7 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 	Common::SmallVector<ImageId, 8> targets;
 	Common::SmallVector<ImageId, 8> evict_aliases;
 	bool                            partial_overlap = false;
-	ForEachImageInRegion(destination, size, [&](ImageId id, Image& image) {
+	ForEachImageInRegion(destination, size, [&](ImageId id, Image& image) KYTY_REQUIRES(m_lock) {
 		if (!image.registered) {
 			return false;
 		}
@@ -6829,7 +6869,9 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 		    id != source_id && !image.depth_id && !image.binding.is_target && !image.binding.is_bound &&
 		    !image.binding.shader_write && image.table_pins == 0 && !image.usage.video_out &&
 		    !image.HasPendingHtileClear() && image.stencil_ids.empty() &&
-		    (fully_covered || (!image.IsGpuModified() && !has_pending_meta && image.readback_begin == 0));
+		    (fully_covered ||
+		     (!image.IsGpuModified() && !has_pending_meta &&
+		      (image.readback_begin == 0 || HasDeferredLazyDisarm(id, image.serial))));
 		if (!evictable) {
 			partial_overlap = true;
 			return true;
@@ -7548,7 +7590,8 @@ bool TextureCache::HasGpuWrittenImages(uint64_t address, uint64_t size) {
 	Common::ScopedLock lock {m_lock};
 	bool             written = false;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) KYTY_REQUIRES(m_lock) {
-		written = image.IsGpuModified() || image.readback_begin != 0 ||
+		written = image.IsGpuModified() ||
+		          (image.readback_begin != 0 && !HasDeferredLazyDisarm(id, image.serial)) ||
 		          m_download_images.contains(id);
 		return written;
 	});
@@ -7565,13 +7608,15 @@ bool TextureCache::HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size) 
 		const bool aliases_written_depth =
 		    image.depth_id &&
 		    (m_slot_images[image.depth_id].IsGpuModified() ||
-		     m_slot_images[image.depth_id].readback_begin != 0 ||
+		     (m_slot_images[image.depth_id].readback_begin != 0 &&
+		      !HasDeferredLazyDisarm(image.depth_id, m_slot_images[image.depth_id].serial)) ||
 		     m_download_images.contains(image.depth_id));
 		active = !image.IsDefinitelyCpuDirty() || image.IsPartiallyCpuDirty() ||
 		         image.IsGpuModified() || image.IsBufferModified() ||
 		         image.binding.is_bound || image.binding.is_target ||
 		         image.binding.shader_write || image.HasPendingHtileClear() ||
-		         aliases_written_depth || image.readback_begin != 0 ||
+		         aliases_written_depth ||
+		         (image.readback_begin != 0 && !HasDeferredLazyDisarm(id, image.serial)) ||
 		         m_download_images.contains(id);
 		return active;
 	});
@@ -7748,6 +7793,7 @@ void TextureCache::RunGarbageCollector() {
 void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 	Common::ScopedLock lock {m_lock};
 	const uint64_t tick = m_gc_tick++;
+	DrainDeferredLazyDisarms();
 	m_gc_history.FinishPass(tick, now);
 	m_tiler.TrimScratch();
 #if defined(ANYPS5_KYTY)
