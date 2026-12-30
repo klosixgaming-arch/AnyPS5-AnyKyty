@@ -1163,10 +1163,12 @@ uint32_t EmitImageResult(ValueEmitContext& ctx, const IR::Inst& inst, const Emit
 	const auto* handle = inst.Arg(1).ResolveInstruction();
 	const auto  skip   = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state),
 	                            ctx.Def(handle->Arg(0)), ConstantU32(state, 0x80000000u));
+	const bool  queries_lod =
+	    state.mip_stats_variable != 0 && state.mip_stats_records && HasFlag(mem, Decoder::ImageSampleFlagDerivative);
 	const bool  implicit_lod =
 	    state.program.stage == ShaderType::Pixel && inst.GetOpcode() == IR::ValueOpcode::ImageSampleRaw &&
 	    !HasFlag(mem, Decoder::ImageSampleFlagLevelZero) && !HasFlag(mem, Decoder::ImageSampleFlagLod) &&
-	    !HasFlag(mem, Decoder::ImageSampleFlagDerivative);
+	    (!HasFlag(mem, Decoder::ImageSampleFlagDerivative) || queries_lod);
 	if (!implicit_lod) {
 		return EmitValueIfElse(
 		    state, skip, TypeU32Vector(state, 4),

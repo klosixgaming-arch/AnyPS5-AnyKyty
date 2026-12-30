@@ -542,7 +542,10 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::Buffers: {
 				const std::array used {info.buffer_u8, info.buffer_u16, true, info.buffer_int64_atomics};
 				constexpr std::array names {"buffers_u8", "buffers_u16", "buffers", "buffers_u64"};
-				const bool read_only = std::ranges::none_of(info.buffers, &IR::BufferResource::written);
+				const bool read_only = !info.coherent_buffers && !state.program.has_address_writes &&
+				                       std::ranges::none_of(info.buffers, [](const auto& b) {
+					                       return b.written || b.atomic;
+				                       });
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {
 					if (!used[alias]) continue;
 					auto& buffer = state.storage_buffers[alias];
