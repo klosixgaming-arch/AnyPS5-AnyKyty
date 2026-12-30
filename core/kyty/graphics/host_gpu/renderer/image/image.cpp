@@ -251,7 +251,7 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
 	out_barrier.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
 	const bool from_shader_read =
 	    out_barrier.oldLayout == ReadLayout() &&
-	    (out_barrier.oldLayout != out_barrier.newLayout ||
+	    (out_barrier.oldLayout != out_barrier.newLayout || !out_barrier.dstAccessMask ||
 	     static_cast<bool>(out_barrier.dstAccessMask & ~ReaderAccess)) &&
 	    (m_graphics.unified_image_layouts_enabled
 	         ? static_cast<bool>(out_barrier.srcAccessMask & vk::AccessFlagBits2::eShaderRead)
@@ -472,7 +472,7 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 	const auto added = std::span {out}.subspan(start);
 	if (std::ranges::any_of(added, [&](const vk::ImageMemoryBarrier2& barrier) {
 		    return barrier.oldLayout == ReadLayout() &&
-		           (barrier.oldLayout != barrier.newLayout ||
+		           (barrier.oldLayout != barrier.newLayout || !barrier.dstAccessMask ||
 		            static_cast<bool>(barrier.dstAccessMask & ~ReaderAccess)) &&
 		           (m_graphics.unified_image_layouts_enabled
 		                ? static_cast<bool>(barrier.srcAccessMask & vk::AccessFlagBits2::eShaderRead)

@@ -4733,20 +4733,22 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 					ahead.reads.Fail(refusal);
 					return nullptr;
 				}
-				generic   = cached->generic_module;
-				program   = cached->generic_program;
-				call_plan = std::move(cached->generic_plan);
+				generic                 = cached->generic_module;
+				program                 = cached->generic_program;
+				call_plan               = std::move(cached->generic_plan);
+				cached->generic_program = nullptr;
 			} else {
 				if (cached->refusal != AheadRefusal::None) {
 					ahead.reads.Fail(cached->refusal);
 					return nullptr;
 				}
-				program        = cached->program;
-				exact_heap_mod = cached->exact_heap_module;
-				has_calls      = cached->has_calls;
-				call_snapshot  = std::move(cached->call_snapshot);
-				call_snapshots = std::move(cached->call_snapshots);
-				call_plan      = std::move(cached->call_plan);
+				program         = cached->program;
+				exact_heap_mod  = cached->exact_heap_module;
+				has_calls       = cached->has_calls;
+				call_snapshot   = std::move(cached->call_snapshot);
+				call_snapshots  = std::move(cached->call_snapshots);
+				call_plan       = std::move(cached->call_plan);
+				cached->program = nullptr;
 			}
 		} else {
 			const ProgramLockMaybe lock(m_program_lock, unlocked);
@@ -5175,7 +5177,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 				if (const auto* exact = try_resolve_stage(key, allow_queue && queue_exact, false, cached)) {
 					return exact;
 				}
-				if (exact_heap) {
+				if (exact_heap || !has_generic) {
 					return nullptr;
 				}
 				if (has_generic) {
