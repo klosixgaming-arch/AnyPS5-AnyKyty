@@ -975,7 +975,7 @@ void DefineInputs(EmitterState& state) {
 			                            builtin);
 		}
 	}
-	if (state.program.info.subgroup_local_invocation_id || state.quad_lanes) {
+	if (state.program.info.subgroup_local_invocation_id || state.quad_lanes || state.lds_last_lane_stores) {
 		const auto variable = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassInput,
 		                                              "gl_SubgroupInvocationID");
 		state.subgroup_local_invocation_id_variable = variable;
@@ -1243,7 +1243,6 @@ void DefineModule(EmitterState& state) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformVote);
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
-		state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
 	}
 	const bool fragment_barycentric =
 	    state.program.stage == ShaderType::Pixel &&
