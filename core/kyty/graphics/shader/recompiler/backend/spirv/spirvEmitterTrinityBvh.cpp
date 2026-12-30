@@ -57,6 +57,31 @@ struct Bvh8Emitter {
 		return {Extract(f, value, 0), Extract(f, value, 1), Extract(f, value, 2)};
 	}
 	uint32_t Word(uint32_t block, uint32_t index) { return BvhNodeWord(s, block, index); }
+	uint32_t QuadBlockPointerType() {
+		const auto array = s.builder.DecoratedType(
+		    spv::OpTypeRuntimeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 16u}}}, v4);
+		const auto block = s.builder.DecoratedType(
+		    spv::OpTypeStruct,
+		    {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
+		     {spv::OpDecorate, {spv::DecorationBlock}}},
+		    array);
+		return TypePointer(s, spv::StorageClassPhysicalStorageBuffer, block);
+	}
+	std::array<uint32_t, 16> LoadBlock(uint32_t address) {
+		const auto block    = Unary(s, spv::OpConvertUToPtr, QuadBlockPointerType(), address);
+		const auto ptr_type = TypePointer(s, spv::StorageClassPhysicalStorageBuffer, v4);
+		std::array<uint32_t, 16> words {};
+		for (uint32_t q = 0; q < 4; ++q) {
+			const auto ptr = s.builder.AllocateId();
+			s.builder.AddFunction(spv::OpAccessChain, ptr_type, ptr, block, C(0), C(q));
+			const auto vec = s.builder.AllocateId();
+			s.builder.AddFunction(spv::OpLoad, v4, vec, ptr, spv::MemoryAccessAlignedMask, 16u);
+			for (uint32_t lane = 0; lane < 4; ++lane) {
+				words[q * 4 + lane] = Extract(u, vec, lane);
+			}
+		}
+		return words;
+	}
 	uint32_t Call(uint32_t type, uint32_t function, std::span<const uint32_t> args) {
 		const auto id = s.builder.AllocateId();
 		std::vector<uint32_t> call {spv::OpFunctionCall, type, id, function};
@@ -97,9 +122,10 @@ struct Bvh8Emitter {
 	void DefineTriangle() {
 		const auto a = Begin(triangle_function, "trinity_triangle", v4,
 		    std::array{w, u, u, u, v3, v3});
-		const auto block = BvhNode(s, a[0]), slot = a[1], flags = a[2], descriptor = a[3];
+		const auto words = LoadBlock(a[0]);
+		const auto slot = a[1], flags = a[2], descriptor = a[3];
 		const auto origin = Unpack3(a[4]), direction = Unpack3(a[5]);
-		const auto flag_word = Word(block, C(15));
+		const auto flag_word = words[15];
 		const auto remap = Binary(s, spv::OpShiftRightLogical, u, flag_word, Shl(slot, 3));
 		const auto bary = Bit(descriptor, 24);
 		const auto pointer_flags = Both(bary, Bit(descriptor, 23));
@@ -108,11 +134,12 @@ struct Bvh8Emitter {
 		const auto raw = EmitValueOrDefaultIfCondition(s, Not(procedural), v4,
 		    Make4(C(0), C(0x3f800000), C(0x3f800000), C(0x3f800000)), [&] {
 			std::array<Vec3, 3> positions;
-			const std::array starts {Binary(s, spv::OpIMul, u, slot, C(3)),
-			    Choose(Eq(slot, C(0)), C(3), C(9)), C(6)};
-			for (uint32_t vertex = 0; vertex < 3; ++vertex)
-				for (uint32_t axis = 0; axis < 3; ++axis)
-					positions[vertex][axis] = Float(Word(block, Add(starts[vertex], C(axis))));
+			const auto is_slot0 = Eq(slot, C(0));
+			for (uint32_t axis = 0; axis < 3; ++axis) {
+				positions[0][axis] = Float(Choose(is_slot0, words[axis], words[3u + axis]));
+				positions[1][axis] = Float(Choose(is_slot0, words[3u + axis], words[9u + axis]));
+				positions[2][axis] = Float(words[6u + axis]);
+			}
 			return EmitBvhTriangle(s, positions, origin, direction, remap, Add(flag_word, slot), bary);
 		});
 		std::array<uint32_t, 4> result;
@@ -140,29 +167,30 @@ struct Bvh8Emitter {
 		End(Make(v4, result));
 	}
 
-	uint32_t Instance(uint32_t block, uint32_t flags, uint32_t mask, Vec3 org, Vec3 dir) {
-		const auto lo = Word(block, C(12)), hi = Word(block, C(13));
+	uint32_t Instance(uint32_t address, uint32_t flags, uint32_t mask, Vec3 org, Vec3 dir) {
+		const auto words = LoadBlock(address);
+		const auto lo = words[12], hi = words[13];
 		const auto inst_flags = Shr(hi, 22);
 		auto merged = Or(And(Or(flags, inst_flags), C(0x3f0)), And(inst_flags, C(4)));
 		merged = Or(merged, And(Binary(s, spv::OpBitwiseXor, u, flags, inst_flags), C(8)));
 		merged = Or(merged, Choose(Either(Bit(flags, 0), Both(Bit(inst_flags, 0), Not(Bit(flags, 1)))), C(1), C(0)));
 		merged = Or(merged, Choose(Either(Bit(flags, 1), Both(Bit(inst_flags, 1), Not(Bit(flags, 0)))), C(2), C(0)));
-		const auto user = Word(block, C(15));
+		const auto user = words[15];
 		std::array<uint32_t, 10> dst;
 		dst.fill(C(~0u));
 		dst[2] = lo;
 		dst[3] = Or(And(hi, C(0x3fffff)), Shl(merged, 22));
 		dst[6] = And(user, C(0xffffff));
-		dst[7] = Choose(Eq(And(mask, Shr(user, 24)), C(0)), C(~0u), Word(block, C(14)));
+		dst[7] = Choose(Eq(And(mask, Shr(user, 24)), C(0)), C(~0u), words[14]);
 		Vec3 transformed_org, transformed_dir;
 		for (uint32_t axis = 0; axis < 3; ++axis) {
 			Vec3 row;
-			for (uint32_t i = 0; i < 3; ++i) row[i] = Float(Word(block, C(axis * 4 + i)));
+			for (uint32_t i = 0; i < 3; ++i) row[i] = Float(words[axis * 4 + i]);
 			const auto dot = [&](const Vec3& value) {
 				return Fop(spv::OpFAdd, Fop(spv::OpFAdd, Fop(spv::OpFMul, row[0], value[0]),
 				    Fop(spv::OpFMul, row[1], value[1])), Fop(spv::OpFMul, row[2], value[2]));
 			};
-			transformed_org[axis] = Fop(spv::OpFAdd, dot(org), Float(Word(block, C(axis * 4 + 3))));
+			transformed_org[axis] = Fop(spv::OpFAdd, dot(org), Float(words[axis * 4 + 3]));
 			transformed_dir[axis] = dot(dir);
 		}
 		return Result(dst, transformed_org, transformed_dir, C(1));
@@ -196,14 +224,18 @@ void Bvh8Emitter::DefineBoxes() {
 	const auto result_type = s.builder.Type(spv::OpTypeStruct, v4, v4);
 	const auto a = Begin(boxes_function, "trinity_box_slot", result_type,
 	    std::array{w, w, b, b, u, u, f, v3, v3});
-	const auto first = BvhNode(s, a[0]), full = a[2], compressed = a[3];
+	const auto first_words = LoadBlock(a[0]);
+	const auto full = a[2], compressed = a[3];
 	const auto flags = a[4], descriptor = a[5], extent = a[6];
 	const auto org = Unpack3(a[7]), inverse = Unpack3(a[8]);
 	const auto zero = ConstantF32Value(s, 0.0f), infinity = ConstantF32(s, 0x7f800000);
+	const auto first_word = [&](uint32_t idx) {
+		return EmitIndexSwitch(s, idx, 16, u, [&](uint32_t k) { return first_words[k]; });
+	};
 	const auto packed = [&](uint32_t offset, uint32_t width) {
 		const auto word = Shr(offset, 5);
 		const auto next = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, Add(word, C(1)), C(15));
-		const auto pair = PackU64(s, Word(first, word), Word(first, next));
+		const auto pair = PackU64(s, first_word(word), first_word(next));
 		const auto bits = Binary(s, spv::OpShiftRightLogical, w, pair, And(offset, C(31)));
 		return And(Unary(s, spv::OpUConvert, u, bits), C((1u << width) - 1));
 	};
@@ -213,7 +245,7 @@ void Bvh8Emitter::DefineBoxes() {
 	const auto cont = s.builder.AllocateId(), merge = s.builder.AllocateId();
 	const auto initial_nodes = Make4(C(~0u), C(~0u), C(~0u), C(~0u));
 	const auto initial_keys = Make4(C(0x7f800000), C(0x7f800000), C(0x7f800000), C(0x7f800000));
-	const auto base = And(Word(first, C(0)), C(0x1fffffff));
+	const auto base = And(first_words[0], C(0x1fffffff));
 	s.builder.AddFunction(spv::OpBranch, header);
 	EmitLabel(s, header);
 	const auto child = s.builder.AllocateId(), prefix = s.builder.AllocateId();
@@ -228,7 +260,8 @@ void Bvh8Emitter::DefineBoxes() {
 	EmitLabel(s, body);
 	const auto child3 = Binary(s, spv::OpIMul, u, child, C(3));
 	const auto kind = packed(Add(C(29), child3), 3);
-	const auto direct_node = Word(first, child);
+	const auto direct_node =
+	    EmitIndexSwitch(s, child, 4, u, [&](uint32_t k) { return first_words[k]; });
 	const auto node = Choose(compressed, Or(Shl(prefix, 3), kind), direct_node);
 	const auto child_flags = Choose(compressed,
 	    And(packed(Add(C(41), Shl(child, 2)), 4), Choose(Eq(child, C(3)), C(7), C(15))), C(0));
@@ -239,8 +272,8 @@ void Bvh8Emitter::DefineBoxes() {
 	const auto box = EmitIndexSwitch(s, format, 3, bounds_type, [&](uint32_t encoding) {
 		std::array<uint32_t, 6> bounds;
 		if (encoding == 0) {
-			const auto yz = Word(first, C(2));
-			const std::array exponents {Shr(Word(first, C(1)), 24), And(yz, C(255)), And(Shr(yz, 8), C(255))};
+			const auto yz = first_words[2];
+			const std::array exponents {Shr(first_words[1], 24), And(yz, C(255)), And(Shr(yz, 8), C(255))};
 			const auto stride = Binary(s, spv::OpIMul, u, child, C(108));
 			for (uint32_t component = 0; component < 6; ++component) {
 				const auto offset = Add(C(80 + component * 18), stride);
@@ -256,7 +289,7 @@ void Bvh8Emitter::DefineBoxes() {
 		} else {
 			for (uint32_t pair = 0; pair < 3; ++pair) {
 				const auto word = Add(C(4 + pair), child3);
-				const auto value = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(s, Word(first, word));
+				const auto value = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(s, first_word(word));
 				bounds[pair * 2] = Extract(f, value, 0);
 				bounds[pair * 2 + 1] = Extract(f, value, 1);
 			}
@@ -373,7 +406,7 @@ void Bvh8Emitter::DefineIntersect() {
 	}
 	const auto default_result = Result(invalid, org, dir, C(0));
 	const auto value = EmitValueOrDefaultIfCondition(s, Both(instance, available), result_type, default_result, [&] {
-		return Instance(block, flags, mask, org, dir);
+		return Instance(first, flags, mask, org, dir);
 	});
 	const auto result = EmitValueOrDefaultIfCondition(s, Both(Not(instance), valid), result_type, value, [&] {
 		const auto second_address = Binary(s, spv::OpIAdd, w, address, fetch_size);
