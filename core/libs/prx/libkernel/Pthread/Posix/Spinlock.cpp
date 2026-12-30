@@ -69,6 +69,10 @@ int APS5_VABI pthread_spin_lock_nid_postfix(PthreadSpinlockPrivate** lock) {
             if (--count <= 0) {
                 count = SPIN_COUNT;
                 std::this_thread::yield();
+            } else {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
             }
         }
     }

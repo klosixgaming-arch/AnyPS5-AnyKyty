@@ -129,6 +129,13 @@ ThreadInstances& Instances() {
 extern "C" void* APS5_VABI __emutls_get_address_nid_postfix(GuestEmutlsControl* control) {
     if (control == nullptr) throw std::invalid_argument("__emutls_get_address: null control");
     const int savedErrno = errno;
+    std::uintptr_t fastIndex = 0;
+    if (GuestCopyIn_nid_no_patch(&fastIndex, &control->index, sizeof(fastIndex)) && fastIndex != 0) {
+        if (void* found = Instances().Find(fastIndex)) {
+            errno = savedErrno;
+            return found;
+        }
+    }
     GuestEmutlsControl guest{};
     std::uintptr_t index;
     {

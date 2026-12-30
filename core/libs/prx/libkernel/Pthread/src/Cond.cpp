@@ -9,12 +9,14 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -23,9 +25,17 @@ namespace {
 
 constexpr int sceTimedOut = static_cast<int>(0x8002003cu);
 constexpr std::size_t MaxObjectNameBytes = 32;
-std::mutex& InitializationMutex() {
-    static std::mutex mutex;
-    return mutex;
+constexpr std::size_t CondMutexStripes = 64;
+
+struct alignas(64) CondMutexStripe {
+    std::shared_mutex mutex;
+};
+
+std::shared_mutex& InitializationMutex(const PthreadCond* cond) {
+    static std::array<CondMutexStripe, CondMutexStripes> stripes;
+    const auto bits = reinterpret_cast<std::uintptr_t>(cond);
+    const auto index = ((bits >> 3u) ^ (bits >> 9u)) & (CondMutexStripes - 1u);
+    return stripes[index].mutex;
 }
 
 PthreadCond destroyedCond() {
@@ -55,7 +65,20 @@ PthreadCond resolveLocked(PthreadCond* cond) {
 }
 
 std::shared_ptr<PthreadCondState> resolveCond(PthreadCond* cond, int* clockId = nullptr) {
-    std::lock_guard lock(InitializationMutex());
+    if (!cond)
+        throw std::invalid_argument("Condition variable pointer is null");
+    auto& stripe = InitializationMutex(cond);
+    {
+        std::shared_lock lock(stripe);
+        const auto current = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
+        if (current == destroyedCond())
+            return nullptr;
+        if (current != nullptr) {
+            if (clockId) *clockId = current->_clockid;
+            return current->_state;
+        }
+    }
+    std::unique_lock lock(stripe);
     const auto current = resolveLocked(cond);
     if (!current)
         return nullptr;
@@ -210,7 +233,7 @@ std::size_t CondOperations::WaiterCount(PthreadCond* cond) {
     if (!cond) return 0;
     std::shared_ptr<PthreadCondState> state;
     {
-        std::lock_guard lock(InitializationMutex());
+        std::shared_lock lock(InitializationMutex(cond));
         const auto current = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
         if (!current || current == destroyedCond()) return 0;
         state = current->_state;
@@ -230,7 +253,7 @@ int CondOperations::SetName(PthreadCond* cond, const char* name) {
     PthreadCond probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, cond, sizeof(probe)))
         return SCE_KERNEL_ERROR_EFAULT;
-    std::lock_guard lock(InitializationMutex());
+    std::unique_lock lock(InitializationMutex(cond));
     PthreadCond current = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
     if (current == destroyedCond())
         return SCE_KERNEL_ERROR_EINVAL;
@@ -290,7 +313,7 @@ int APS5_VABI scePthreadCondInit(PthreadCond* cond, const PthreadCondattr* attr,
     if (attribute)
         replacement->_clockid = attribute->_clockid;
     PthreadCond handle = replacement.get();
-    std::lock_guard lock(InitializationMutex());
+    std::unique_lock lock(InitializationMutex(cond));
     if (!GuestCopyOut_nid_no_patch(cond, &handle, sizeof(handle)))
         return SCE_KERNEL_ERROR_EFAULT;
     replacement.release();
@@ -302,7 +325,7 @@ int APS5_VABI scePthreadCondDestroy(PthreadCond* cond) {
     PthreadCond probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, cond, sizeof(probe)))
         return SCE_KERNEL_ERROR_EFAULT;
-    std::lock_guard lock(InitializationMutex());
+    std::unique_lock lock(InitializationMutex(cond));
     if (*cond == destroyedCond())
         return SCE_KERNEL_ERROR_EINVAL;
     if (*cond == nullptr)
