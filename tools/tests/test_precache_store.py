@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import ctypes.util
 import errno
+import gc
 import io
 import os
 import shlex
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import warnings
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "precache"))
 
@@ -934,6 +936,76 @@ class ShaderStoreTieBreakerAndDropIndexTest(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("1 modules", out)
             self.assertEqual(hashed_path.read_bytes(), header)
+
+    def test_init_merges_sibling_shader_order_and_prepare_copies_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = os.path.join(folder, "store")
+            inv_a = Path(folder) / "inv_a"
+            inv_b = Path(folder) / "inv_b"
+            inv_a.mkdir()
+            inv_b.mkdir()
+            code_a = inv_a / f"{STEM}.code"
+            code_store(code_a, [0x1111, 0x2222])
+            (inv_a / "shader-order.txt").write_text(
+                "# kyty shader order v1\n"
+                "0000000000001111 1 5 10\n"
+                "0000000000002222 1 2 10\n",
+                encoding="utf-8",
+            )
+            order_b = inv_b / "extra.order"
+            order_b.write_text(
+                "# kyty shader order v1\n"
+                "0000000000001111 0 0 1\n",
+                encoding="utf-8",
+            )
+            kpm = inv_a / "a.kpm"
+            manifest(kpm, [module(1, 0x1111), module(2, 0x2222)], [])
+            code, _, err = run("--root", root, "--stem", STEM, "init", "--code", code_a, "--kpm", kpm, "--order", order_b)
+            self.assertEqual(code, 0, err)
+            shared_order = Path(root) / "shared" / f"{STEM}.order"
+            self.assertEqual(shared_order.read_text(encoding="utf-8").splitlines(), [
+                "# kyty shader order v1",
+                "0000000000001111 0 0 1",
+                "0000000000002222 1 2 10",
+            ])
+            cache = Path(folder) / "work" / "_PipelineCache"
+            code, _, err = run("--root", root, "--stem", STEM, "prepare", cache, "--stamp", STAMP)
+            self.assertEqual(code, 0, err)
+            self.assertEqual((cache / f"{STEM}.order").read_text(encoding="utf-8"),
+                             shared_order.read_text(encoding="utf-8"))
+
+    def test_order_validation_and_normalized_sibling_dedupe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = os.path.join(folder, "store")
+            inv = Path(folder) / "inv"
+            inv.mkdir()
+            code_a = inv / f"{STEM}.code"
+            code_store(code_a, [0x1111])
+            sibling = inv / "shader-order.txt"
+            sibling.write_text("# kyty shader order v1\n0000000000001111 1 0 1\n", encoding="utf-8")
+            kpm = inv / "a.kpm"
+            manifest(kpm, [module(1, 0x1111)], [])
+            non_norm = os.path.join(str(inv), ".", "shader-order.txt")
+            code, _, err = run("--root", root, "--stem", STEM, "init", "--code", code_a, "--kpm", kpm, "--order", non_norm)
+            self.assertEqual(code, 0, err)
+
+            bad_utf8 = inv / "bad-utf8.order"
+            bad_utf8.write_bytes(b"# kyty shader order v1\n\xff\xfe\n")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                with self.assertRaises(SystemExit) as ctx:
+                    cache_store.read_shader_order(bad_utf8)
+                gc.collect()
+            self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
+            bad_utf8.unlink()
+            self.assertIn("UTF-8", str(ctx.exception))
+
+            for line in ("0000000000000001 1 4294967296 1\n", "0000000000000001 1 0 4294967296\n"):
+                bad = inv / "bad.order"
+                bad.write_text("# kyty shader order v1\n" + line, encoding="utf-8")
+                with self.assertRaises(SystemExit) as ctx:
+                    cache_store.read_shader_order(bad)
+                self.assertIn("out-of-range", str(ctx.exception))
 
 
 if __name__ == "__main__":

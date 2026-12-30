@@ -349,11 +349,12 @@ bool HasComputeProbeInputs(const std::filesystem::path& manifest_dir = {}) {
 	const auto stem      = g_title + "_" + g_version;
 	const auto manifest  = scan_dir / (stem + ".shared.kpm");
 	const auto code      = directory / (stem + ".code");
-	const auto use_file  = scan_dir / (stem + ".use");
+	const auto use_file   = scan_dir / (stem + ".use");
+	const auto order_file = scan_dir / (stem + ".order");
 	std::error_code error;
 	for (std::filesystem::directory_iterator it(scan_dir, error), end; !error && it != end; it.increment(error)) {
 		const auto& path = it->path();
-		if (path != manifest && path != (scan_dir / (stem + ".code")) && path != use_file &&
+		if (path != manifest && path != (scan_dir / (stem + ".code")) && path != use_file && path != order_file &&
 		    !IsShaderStoreFile(path.filename().string(), g_title)) {
 			return false;
 		}
@@ -566,21 +567,26 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 	const auto creation_path = output / "creation-records.bin";
 	const auto shipped_path = output / "shipped.kpm";
 	const auto report_path = output / "report.json";
+	const auto order_path = output / "shader-order.txt";
 	std::ofstream code_store(code_path, std::ios::binary);
 	std::ofstream creation_records(creation_path, std::ios::binary);
 	std::ofstream shipped_recipes(shipped_path, std::ios::binary);
 	std::ofstream report(report_path);
-	const bool written = code_store && creation_records && shipped_recipes && report &&
-	                     WriteShaderInventory(root, images, code_store, creation_records, shipped_recipes, report, threads);
+	std::ofstream shader_order(order_path, std::ios::binary);
+	const bool written = code_store && creation_records && shipped_recipes && report && shader_order &&
+	                     WriteShaderInventory(root, images, code_store, creation_records, shipped_recipes, report,
+	                                          threads, &shader_order);
 	code_store.close();
 	creation_records.close();
 	shipped_recipes.close();
 	report.close();
-	if (written && code_store && creation_records && shipped_recipes && report) return 0;
+	shader_order.close();
+	if (written && code_store && creation_records && shipped_recipes && report && shader_order) return 0;
 	std::filesystem::remove(code_path, error);
 	std::filesystem::remove(creation_path, error);
 	std::filesystem::remove(shipped_path, error);
 	std::filesystem::remove(report_path, error);
+	std::filesystem::remove(order_path, error);
 	std::filesystem::remove(output, error);
 	std::fprintf(stderr, "kyty_precache: failed to write shader inventory\n");
 	return 74;
@@ -643,7 +649,8 @@ static int PrecacheMain(int argc, char** argv) {
 	if (argc < 4) {
 		std::fprintf(stderr, "usage: kyty_precache <work directory> <title id> <version> [seconds=3600] "
 		                     "[--modules-only] [--exclude-device signature] [--expected-device signature] "
-		                     "[--compute-binaries] [--binary-index] [--compute-key-probe] [--prune-binaries] "
+		                     "[--compute-binaries] [--compute-binaries-best-effort] [--binary-index] "
+		                     "[--compute-key-probe] [--prune-binaries] "
 		                     "[--manifest-dir dir] [--workers N] [--driver-jobs N]\n");
 		return 64;
 	}
@@ -652,6 +659,7 @@ static int PrecacheMain(int argc, char** argv) {
 	const char* manifest_dir = nullptr;
 	bool modules_only = false;
 	bool compute_binaries = false;
+	bool compute_binaries_best_effort = false;
 	bool binary_index = false;
 	bool compute_key_probe = false;
 	bool prune_binaries = false;
@@ -666,6 +674,8 @@ static int PrecacheMain(int argc, char** argv) {
 			modules_only = true;
 		} else if (option == "--compute-binaries") {
 			compute_binaries = true;
+		} else if (option == "--compute-binaries-best-effort") {
+			compute_binaries_best_effort = true;
 		} else if (option == "--binary-index") {
 			binary_index = true;
 		} else if (option == "--compute-key-probe") {
@@ -707,8 +717,10 @@ static int PrecacheMain(int argc, char** argv) {
 			return 64;
 		}
 	}
-	if (limit <= 0 || (modules_only && (compute_binaries || binary_index)) ||
-	    (compute_key_probe && (modules_only || compute_binaries || binary_index))) return 64;
+	if (limit <= 0 || (modules_only && (compute_binaries || compute_binaries_best_effort || binary_index)) ||
+	    (compute_key_probe && (modules_only || compute_binaries || compute_binaries_best_effort || binary_index))) {
+		return 64;
+	}
 	std::filesystem::path resolved_manifest_dir;
 	if (manifest_dir != nullptr) {
 		std::error_code dir_ec;
@@ -839,7 +851,7 @@ static int PrecacheMain(int argc, char** argv) {
 	auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
 	g_create_compute_pipelines = dispatcher.vkCreateComputePipelines;
 	dispatcher.vkCreateComputePipelines = CreateComputePipelines;
-	if ((binary_index || compute_binaries || compute_key_probe) &&
+	if ((binary_index || compute_binaries || compute_binaries_best_effort || compute_key_probe) &&
 	    graphics.compute_pipeline_binaries && dispatcher.vkGetPipelineKeyKHR) {
 		g_get_pipeline_key = dispatcher.vkGetPipelineKeyKHR;
 		dispatcher.vkGetPipelineKeyKHR = RecordPipelineKey;
@@ -852,7 +864,8 @@ static int PrecacheMain(int argc, char** argv) {
 	NoImageHeap heap;
 	bool drained = false;
 	bool completed = false;
-	bool binaries_complete = !compute_binaries && !compute_key_probe;
+	bool binaries_verified = !compute_binaries && !compute_binaries_best_effort && !compute_key_probe;
+	bool binaries_ok       = !compute_binaries && !compute_key_probe;
 	const auto started_writing = std::filesystem::file_time_type::clock::now();
 	const auto start = std::chrono::steady_clock::now();
 	{
@@ -895,10 +908,29 @@ static int PrecacheMain(int argc, char** argv) {
 			}
 		}
 		PipelineCacheTestAccess::Progress(cache);
-		if (compute_binaries && drained && g_signal.load(std::memory_order_relaxed) == 0) {
-			binaries_complete = EnsureComputeBinaries(graphics, cache, workers, device_key, false);
+		const bool want_binaries = compute_binaries || compute_binaries_best_effort;
+		if (want_binaries && drained && g_signal.load(std::memory_order_relaxed) == 0) {
+			if (compute_binaries_best_effort && !compute_binaries &&
+			    (graphics.precache_rebuild_vulkan || !PipelineBinariesUsable(graphics))) {
+				std::fprintf(stderr,
+				             "kyty_precache: skipping best-effort compute pipeline binaries "
+				             "(unavailable or rebuilding Vulkan cache)\n");
+				binaries_ok = true;
+			} else if (compute_binaries_best_effort && !compute_binaries) {
+				binaries_verified = EnsureComputeBinaries(graphics, cache, workers, device_key, false);
+				if (!binaries_verified) {
+					std::fprintf(stderr,
+					             "kyty_precache: warning: best-effort compute pipeline binaries incomplete; "
+					             "continuing without failing the pass\n");
+				}
+				binaries_ok = true;
+			} else {
+				binaries_verified = EnsureComputeBinaries(graphics, cache, workers, device_key, false);
+				binaries_ok       = binaries_verified;
+			}
 		} else if (compute_key_probe && completed && g_get_pipeline_key && g_signal.load(std::memory_order_relaxed) == 0) {
-			binaries_complete = EnsureComputeBinaries(graphics, cache, workers, device_key, true);
+			binaries_verified = EnsureComputeBinaries(graphics, cache, workers, device_key, true);
+			binaries_ok       = binaries_verified;
 		}
 		if (!compute_key_probe) {
 			cache.Save();
@@ -911,19 +943,19 @@ static int PrecacheMain(int argc, char** argv) {
 	graphics.device.destroy();
 	graphics.instance.destroy();
 	const int stopped = g_signal.load(std::memory_order_relaxed);
-	const bool index_complete = stopped == 0 && completed && binaries_complete && device_key != 0 &&
+	const bool index_complete = stopped == 0 && completed && binaries_verified && device_key != 0 &&
 	                            g_get_pipeline_key && !g_binary_key_failed && !g_binary_keys.empty();
 	if (prune_binaries && (!index_complete ||
 	                       !PrunePipelineBinaries(graphics.compute_pipeline_binary_directory, device_key,
 	                                              started_writing))) {
 		std::fprintf(stderr, "kyty_precache: could not prune pipeline binaries from a complete replay\n");
-		binaries_complete = false;
+		binaries_ok = false;
 	}
 	if (compute_key_probe && (g_create_time.calls != 0 || g_lookup_time.calls != 0)) {
 		std::fprintf(stderr, "kyty_precache: unexpected pipeline creation during key probe\n");
-		binaries_complete = false;
+		binaries_ok = false;
 	}
-	if ((binary_index || compute_key_probe) && index_complete && binaries_complete) {
+	if ((binary_index || compute_key_probe) && index_complete && binaries_ok) {
 		std::fprintf(stderr, "kyty_precache: compute binary index %016llx %zu\n",
 		             static_cast<unsigned long long>(device_key), g_binary_keys.size());
 		for (const auto key: g_binary_keys) {
@@ -936,7 +968,7 @@ static int PrecacheMain(int argc, char** argv) {
 	std::fprintf(stderr, "kyty_precache: compute_driver_peak=%u\n", g_jobs_peak);
 	std::fprintf(stderr, "kyty_precache: done\n");
 	std::fflush(stderr);
-	std::_Exit(stopped ? 128 + stopped : drained && binaries_complete && completed ? 0 : 124);
+	std::_Exit(stopped ? 128 + stopped : drained && binaries_ok && completed ? 0 : 124);
 }
 
 #ifdef _WIN32

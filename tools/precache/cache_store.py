@@ -56,6 +56,7 @@ else:
 
 MAGIC = 0x3145444F4359544B
 HEADER = "# kyty pipeline manifest v1"
+ORDER_HEADER = "# kyty shader order v1"
 COMPUTE_BINARY = re.compile(r"[0-9a-f]{16}-[0-9a-f]{16}\.bin")
 COMPUTE_RECORD = re.compile(r"[0-9a-f]{16}-[0-9a-f]{16}\.rec")
 COMPUTE_INLINE_MAGIC = b"KYTYCB1\0"
@@ -155,6 +156,10 @@ class Store:
     @property
     def kpm(self):
         return os.path.join(self.shared, self.stem + ".shared.kpm")
+
+    @property
+    def order(self):
+        return os.path.join(self.shared, self.stem + ".order")
 
     @property
     def compute_link(self):
@@ -596,6 +601,75 @@ def cmd_binary_dir(args):
     print(store.binary_dir(resolve_stamp(args), requested_profile()))
 
 
+def read_shader_order(path):
+    entries = {}
+    try:
+        with open(path, encoding="utf-8") as stream:
+            lines = stream.readlines()
+    except UnicodeDecodeError as error:
+        raise SystemExit(f"invalid UTF-8 in shader order file {path}: {error}") from error
+    if not lines:
+        raise SystemExit(f"unsupported shader order file {path}: expected {ORDER_HEADER!r}")
+    header = lines[0].strip()
+    if header != ORDER_HEADER:
+        raise SystemExit(f"unsupported shader order file {path}: expected {ORDER_HEADER!r}")
+    for raw in lines[1:]:
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 4 or not re.fullmatch(r"[0-9a-fA-F]{16}", parts[0]):
+            raise SystemExit(f"invalid shader order line in {path}: {line!r}")
+        digest = parts[0].lower()
+        try:
+            tier, entry_idx, entry_count = int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError as error:
+            raise SystemExit(f"invalid integer in shader order line in {path}: {line!r}") from error
+        if (tier < 0 or tier > 255 or entry_idx < 0 or entry_idx > 0xFFFFFFFF or
+                entry_count < 0 or entry_count > 0xFFFFFFFF):
+            raise SystemExit(f"out-of-range shader order entry in {path}: {line!r}")
+        record = (tier, entry_idx, entry_count)
+        previous = entries.get(digest)
+        if previous is None or (tier, entry_idx) < (previous[0], previous[1]):
+            entries[digest] = record
+    return entries
+
+
+def merge_shader_order(store, order_paths):
+    if not order_paths:
+        return
+    with store.locked():
+        merged = read_shader_order(store.order) if os.path.isfile(store.order) else {}
+        for path in order_paths:
+            for digest, record in read_shader_order(path).items():
+                previous = merged.get(digest)
+                if previous is None or (record[0], record[1]) < (previous[0], previous[1]):
+                    merged[digest] = record
+        os.makedirs(store.shared, exist_ok=True)
+        rows = sorted(merged.items(), key=lambda item: (item[1][0], item[1][1], item[0]))
+        tmp_name = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(dir=store.shared, prefix=".order-")
+            try:
+                set_mode(fd, 0o644)
+                stream = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream as out:
+                out.write(ORDER_HEADER + "\n")
+                for digest, (tier, entry_idx, entry_count) in rows:
+                    out.write(f"{digest} {tier} {entry_idx} {entry_count}\n")
+            os.replace(tmp_name, store.order)
+            tmp_name = None
+        finally:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+
 def cmd_init(args):
     store = Store(args.root, args.stem, args.title)
     if not store.stem:
@@ -605,7 +679,19 @@ def cmd_init(args):
                 store.use_stem(name)
                 break
     store.detect_stem(store.shared)
+    order_paths = list(args.order or [])
+    seen_order = {os.path.normcase(os.path.normpath(os.path.abspath(p))) for p in order_paths}
+    for code_path in args.code:
+        sibling = os.path.join(os.path.dirname(os.path.abspath(code_path)), "shader-order.txt")
+        key = os.path.normcase(os.path.normpath(os.path.abspath(sibling)))
+        if os.path.isfile(sibling) and key not in seen_order:
+            seen_order.add(key)
+            order_paths.append(sibling)
+    for order_path in order_paths:
+        read_shader_order(order_path)
     merge_into_shared(store, args.code, args.kpm)
+    if order_paths:
+        merge_shader_order(store, order_paths)
 
 
 def cmd_merge(args):
@@ -727,6 +813,17 @@ def cmd_prepare(args):
         code = os.path.join(args.cache, store.stem + ".code")
         if not os.path.exists(code):
             copy_file(store.code, code)
+        if os.path.isfile(store.order):
+            order_dest = os.path.join(args.cache, store.stem + ".order")
+            with open(store.order, "rb") as src_stream:
+                src_bytes = src_stream.read()
+            if os.path.isfile(order_dest):
+                with open(order_dest, "rb") as dst_stream:
+                    dst_bytes = dst_stream.read()
+            else:
+                dst_bytes = None
+            if dst_bytes != src_bytes:
+                copy_file(store.order, order_dest)
         os.makedirs(store.shared, exist_ok=True)
         if not os.path.exists(store.kpm):
             write_kpm(store.kpm, {}, [], {})
@@ -1234,6 +1331,7 @@ def main(argv=None):
     p = add("init", cmd_init)
     p.add_argument("--code", action="append", default=[])
     p.add_argument("--kpm", action="append", default=[])
+    p.add_argument("--order", action="append", default=[])
     p = add("merge", cmd_merge, cache=True, stamped=True)
     p.add_argument("--recover", action="store_true", help="after a crash: ignore a manifest line the game did not finish writing and keep only complete store growth")
     p = add("checkpoint", cmd_checkpoint, cache=True, stamped=True)

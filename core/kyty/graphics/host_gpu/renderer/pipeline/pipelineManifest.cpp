@@ -3408,7 +3408,7 @@ bool ForEachUnrealShader(std::span<const uint8_t> archive, Found&& found) {
 		const auto stored = entry.Get<uint32_t>();
 		const auto size   = entry.Get<uint32_t>();
 		if (offset <= code.size() && stored <= code.size() - offset) {
-			found(code.subspan(offset, stored), size);
+			found(code.subspan(offset, stored), size, i, shaders);
 		} else {
 			complete = false;
 		}
@@ -3799,7 +3799,7 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 			if (is_manifest) assets(name, {});
 			return;
 		}
-		is_archive ? archive(payload) : assets(name, payload);
+		is_archive ? archive(name, payload) : assets(name, payload);
 	};
 	const auto scan_deferred_uexps = [&]() {
 		if (saw_shader_archive || large_uexps.empty()) {
@@ -4485,8 +4485,17 @@ bool ForEachIoStoreShaderGroup(std::span<const uint8_t> toc, Read&& read, Decomp
 			groups.emplace(id(chunk), chunk);
 		}
 	}
-	std::vector<uint8_t> library, group, shaders;
+	struct ShaderLibraryInfo {
+		std::vector<uint8_t>   library;
+		size_t                 ids     = 0;
+		size_t                 entries = 0;
+		uint32_t               count   = 0;
+	};
+	std::vector<ShaderLibraryInfo> libs;
+	uint32_t                    total_groups = 0;
+	std::vector<uint8_t>        group, shaders;
 	for (uint32_t chunk = 0; chunk < chunks; chunk++) {
+		std::vector<uint8_t> library;
 		if (static_cast<uint8_t>(id(chunk)[11]) != LibraryChunk || !read_chunk(chunk, library)) {
 			continue;
 		}
@@ -4510,25 +4519,34 @@ bool ForEachIoStoreShaderGroup(std::span<const uint8_t> toc, Read&& read, Decomp
 		if (!reader.ok || id_count != group_count) {
 			continue;
 		}
-		for (uint32_t i = 0; i < group_count; i++) {
+		if (group_count > UINT32_MAX - total_groups) {
+			continue;
+		}
+		total_groups += group_count;
+		libs.push_back({std::move(library), ids, entries, group_count});
+	}
+	uint32_t global_group_idx = 0;
+	for (const auto& lib: libs) {
+		for (uint32_t i = 0; i < lib.count; i++) {
+			const uint32_t group_idx = global_group_idx++;
 			const auto chunk_of = groups.find(
-			    std::string_view(reinterpret_cast<const char*>(library.data() + ids + i * 12), 12));
+			    std::string_view(reinterpret_cast<const char*>(lib.library.data() + lib.ids + i * 12), 12));
 			uint32_t size   = 0;
 			uint32_t length = 0;
-			std::memcpy(&size, library.data() + entries + i * 16 + 8, 4);
-			std::memcpy(&length, library.data() + entries + i * 16 + 12, 4);
+			std::memcpy(&size, lib.library.data() + lib.entries + i * 16 + 8, 4);
+			std::memcpy(&length, lib.library.data() + lib.entries + i * 16 + 12, 4);
 			if (chunk_of == groups.end() || size > MaxChunk ||
 			    !read_chunk(chunk_of->second, group) || group.size() != length) {
 				continue;
 			}
 			if (length == size) {
-				found(std::span<const uint8_t>(group));
+				found(std::span<const uint8_t>(group), group_idx, total_groups);
 				continue;
 			}
 			shaders.resize(size);
 			if (decompress(std::string_view(), std::span<const uint8_t>(group),
 			               std::span<uint8_t>(shaders))) {
-				found(std::span<const uint8_t>(shaders));
+				found(std::span<const uint8_t>(shaders), group_idx, total_groups);
 			}
 		}
 	}
@@ -4837,12 +4855,18 @@ struct InventorySink {
 	std::unordered_set<uint64_t> record_hashes;
 	std::vector<Program>         programs;
 	std::vector<Record>          records;
+	std::unordered_map<uint64_t, AutoPrecookArchiveOrder> program_orders;
+	AutoPrecookArchiveOrder                               current_order {};
 	std::vector<uint8_t>         compressed;
 	bool                         failed = false;
 
 	uint32_t operator()(std::span<const uint8_t> chunk) {
 		const auto found = FindShaderPrograms(chunk, [&](std::span<const uint8_t> program) {
 			const auto hash = XXH3_64bits(program.data(), program.size());
+			if (current_order.tier < 255u) {
+				auto [it, inserted] = program_orders.try_emplace(hash, current_order);
+				if (!inserted && BetterArchiveOrder(current_order, it->second)) it->second = current_order;
+			}
 			if (!program_hashes.insert(hash).second) return;
 			compressed.resize(ZSTD_compressBound(program.size()));
 			const auto size = ZSTD_compress(compressed.data(), compressed.size(), program.data(), program.size(), 3);
@@ -4995,7 +5019,7 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
                                 std::vector<std::filesystem::path>* deferred = nullptr,
                                 bool follow_symlinks = false,
                                 std::vector<std::filesystem::path>* deferred_paks = nullptr,
-                                const std::function<void(uint8_t)>& on_archive_tier = {}) {
+                                const std::function<void(const AutoPrecookArchiveOrder&)>& on_order = {}) {
 	constexpr uint32_t SampleFiles = 32;
 	constexpr uint64_t SampleBytes = 256ull << 20u;
 	constexpr uint32_t Piece   = 64u << 20u;
@@ -5051,12 +5075,14 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 		return run;
 	};
 	std::vector<uint8_t> shader;
-	const auto           search_archive = [&](std::span<const uint8_t> archive) {
-		return ForEachUnrealShader(archive, [&](std::span<const uint8_t> stored, uint32_t size) {
+	const auto           search_archive = [&](std::span<const uint8_t> archive, uint8_t archive_tier) {
+		const bool ok = ForEachUnrealShader(
+		    archive, [&](std::span<const uint8_t> stored, uint32_t size, uint32_t entry_idx, uint32_t entry_count) {
 			if (size == 0) {
 				stats.unresolved_container_blocks++;
 				return;
 			}
+			if (on_order) on_order({archive_tier, entry_idx, entry_count});
 			if (stored.size() == size) {
 				search(stored);
 				return;
@@ -5072,6 +5098,8 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 				stats.unresolved_container_blocks++;
 			}
 		});
+		if (on_order) on_order({});
+		return ok;
 	};
 	const auto read_file = [&](Common::File& file, uint64_t offset, uint64_t size, std::vector<uint8_t>& out) {
 		uint32_t done = 0;
@@ -5120,8 +5148,10 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 		std::vector<uint8_t> archive;
 		if (extension == ".pak") {
 			files++;
-			const auto archive_entry = [&](std::span<const uint8_t> contents) {
-				if (!search_archive(contents)) stats.unresolved_container_blocks++;
+			const uint8_t pak_tier = UnrealArchivePriorityTier(Common::PathToString(path));
+			uint32_t      inline_asset_idx = 0;
+			const auto archive_entry = [&](std::string_view name, std::span<const uint8_t> contents) {
+				if (!search_archive(contents, UnrealArchivePriorityTier(name, pak_tier))) stats.unresolved_container_blocks++;
 			};
 			return ForEachUnrealEntry(file.Size(), read, archive_entry, [&](std::string_view name, std::span<const uint8_t> asset) {
 				if (exhaustive && name.ends_with(".kpm")) {
@@ -5129,6 +5159,14 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 				} else if (exhaustive && name.ends_with(".upipelinecache")) {
 					stats.foreign_pipeline_caches++;
 				} else {
+					struct OrderGuard {
+						const std::function<void(const AutoPrecookArchiveOrder&)>& fn;
+						~OrderGuard() {
+							if (fn) fn({});
+						}
+					} order_guard {on_order};
+					const uint32_t asset_idx = inline_asset_idx < UINT32_MAX - 1u ? inline_asset_idx++ : UINT32_MAX - 1u;
+					if (on_order) on_order({pak_tier, asset_idx, 0u});
 					search(asset);
 					FindCompressedShaders(asset, archive, [&](std::span<const uint8_t> shader) { search(shader); });
 				}
@@ -5138,7 +5176,7 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 			return false;
 		}
 		files++;
-		return search_archive(archive);
+		return search_archive(archive, UnrealArchivePriorityTier(Common::PathToString(path)));
 	};
 	const auto search_unity = [&](const std::filesystem::path& path) {
 		Common::File file;
@@ -5174,6 +5212,12 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 	std::vector<QueuedIoStore>                 iostore_queued;
 	std::vector<uint8_t>            toc;
 	const auto                      search_iostore = [&](const std::filesystem::path& toc_path) {
+		struct OrderGuard {
+			const std::function<void(const AutoPrecookArchiveOrder&)>& fn;
+			~OrderGuard() {
+				if (fn) fn({});
+			}
+		} order_guard {on_order};
 		Common::File toc_file;
 		if (!toc_file.Open(toc_path, Common::File::Mode::Read) ||
 		    !read_file(toc_file, 0, toc_file.Size(), toc)) {
@@ -5226,8 +5270,14 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 			if (!decoded) stats.unresolved_container_blocks++;
 			return decoded;
 		};
-		return ForEachIoStoreShaderGroup(toc, read, decompress,
-		                                 [&](std::span<const uint8_t> group) { search(group); });
+		const uint8_t toc_tier = UnrealIoStorePriorityTier(Common::PathToString(toc_path));
+		const bool    ok       = ForEachIoStoreShaderGroup(
+		    toc, read, decompress,
+		    [&](std::span<const uint8_t> group, uint32_t group_idx, uint32_t group_count) {
+			    if (on_order) on_order({toc_tier, group_idx, group_count});
+			    search(group);
+		    });
+		return ok;
 	};
 	constexpr uint32_t FrostbiteQuiet   = 256;
 	const auto         search_frostbite = [&] {
@@ -5395,8 +5445,8 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 			if (extension == ".ucas" || extension == ".utoc") {
 				const auto toc_path = iostore_toc(path);
 				const auto toc_key  = Common::PathToString(toc_path);
-				if (!on_archive_tier && iostore_read.contains(toc_key)) continue;
-				if (on_archive_tier) {
+				if (!on_order && iostore_read.contains(toc_key)) continue;
+				if (on_order) {
 					auto [it, inserted] = iostore_queued_idx.try_emplace(toc_key, iostore_queued.size());
 					if (inserted) {
 						iostore_queued.push_back({toc_path, {path}});
@@ -5485,15 +5535,17 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 	}
 	if (!iostore_queued.empty() && !stop.stop_requested() && !nothing_missing()) {
 		std::ranges::stable_sort(iostore_queued, [](const QueuedIoStore& a, const QueuedIoStore& b) {
-			return UnrealArchivePriorityTier(Common::PathToString(a.toc_path)) <
-			       UnrealArchivePriorityTier(Common::PathToString(b.toc_path));
+			return UnrealIoStorePriorityTier(Common::PathToString(a.toc_path)) <
+			       UnrealIoStorePriorityTier(Common::PathToString(b.toc_path));
 		});
 		for (const auto& item: iostore_queued) {
 			if (stop.stop_requested()) break;
-			if (on_archive_tier) on_archive_tier(UnrealArchivePriorityTier(Common::PathToString(item.toc_path)));
+			const uint8_t tier = UnrealIoStorePriorityTier(Common::PathToString(item.toc_path));
+			if (on_order) on_order({tier, UINT32_MAX, 0u});
 			if (!search_iostore(item.toc_path)) {
 				stats.unresolved_containers++;
 				if (exhaustive) {
+					if (on_order) on_order({tier, UINT32_MAX, 0u});
 					for (const auto& orig: item.files) {
 						if (stop.stop_requested()) break;
 						scan_file(orig, false);
@@ -5501,7 +5553,7 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 				}
 			}
 		}
-		if (on_archive_tier) on_archive_tier(255u);
+		if (on_order) on_order({});
 	}
 	return stats;
 }
@@ -5511,17 +5563,24 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std::filesystem::path> images,
                           std::ostream& code_store,
                           std::ostream& creation_records, std::ostream& shipped_recipes, std::ostream& report,
-                          uint32_t threads) {
+                          uint32_t threads, std::ostream* shader_order) {
 	const auto start = std::chrono::steady_clock::now();
 	code_store.write(reinterpret_cast<const char*>(&CodeStoreMagic), sizeof(CodeStoreMagic));
-	std::unordered_set<uint64_t> programs;
-	std::unordered_set<uint64_t> records;
+	std::unordered_set<uint64_t>                          programs;
+	std::unordered_set<uint64_t>                          records;
+	std::vector<uint64_t>                                 program_sequence;
+	std::unordered_map<uint64_t, AutoPrecookArchiveOrder> merged_orders;
 	const auto merge = [&](const InventorySink& sink) {
 		if (sink.failed) {
 			code_store.setstate(std::ios::failbit);
 		}
+		for (const auto& [hash, order]: sink.program_orders) {
+			auto [it, inserted] = merged_orders.try_emplace(hash, order);
+			if (!inserted && BetterArchiveOrder(order, it->second)) it->second = order;
+		}
 		for (const auto& program: sink.programs) {
 			if (!programs.insert(program.hash).second) continue;
+			program_sequence.push_back(program.hash);
 			const CodeRecord record {program.hash, program.words, static_cast<uint32_t>(program.packed.size())};
 			code_store.write(reinterpret_cast<const char*>(&record), sizeof(record));
 			code_store.write(reinterpret_cast<const char*>(program.packed.data()), static_cast<std::streamsize>(program.packed.size()));
@@ -5562,7 +5621,9 @@ bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std
 	const auto found_count = [&] { return main_sink.programs.size(); };
 	const auto should_stop = [&] { return !code_store || !creation_records || main_sink.failed; };
 	std::vector<std::filesystem::path> raw;
-	auto stats = ScanShaderFiles(root, {}, search, should_stop, found_count, found_count, recipe, true, images, &raw);
+	auto stats = ScanShaderFiles(root, {}, search, should_stop, found_count, found_count, recipe, true, images, &raw,
+	                             false, nullptr,
+	                             [&](const AutoPrecookArchiveOrder& order) { main_sink.current_order = order; });
 	merge(main_sink);
 	std::sort(raw.begin() + static_cast<std::ptrdiff_t>(std::min(raw.size(), images.size())), raw.end());
 	const auto scanned = ScanRawFiles(raw, threads, merge);
@@ -5570,6 +5631,32 @@ bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std
 	stats.files += scanned.files;
 	stats.raw_files += scanned.raw_files;
 	stats.read_failures += scanned.read_failures;
+	if (shader_order != nullptr) {
+		uint32_t non_archive_count = 0u;
+		for (const uint64_t hash: program_sequence) {
+			if (!merged_orders.contains(hash)) ++non_archive_count;
+		}
+		uint32_t seq = 0u;
+		std::vector<std::pair<AutoPrecookArchiveOrder, uint64_t>> ordered;
+		ordered.reserve(program_sequence.size());
+		for (const uint64_t hash: program_sequence) {
+			const auto it = merged_orders.find(hash);
+			if (it != merged_orders.end()) {
+				ordered.emplace_back(it->second, hash);
+			} else {
+				ordered.emplace_back(AutoPrecookArchiveOrder {255u, seq++, non_archive_count}, hash);
+			}
+		}
+		std::ranges::sort(ordered, [](const auto& a, const auto& b) {
+			if (a.first.tier != b.first.tier) return a.first.tier < b.first.tier;
+			if (a.first.entry_idx != b.first.entry_idx) return a.first.entry_idx < b.first.entry_idx;
+			return a.second < b.second;
+		});
+		(*shader_order) << "# kyty shader order v1\n";
+		for (const auto& [order, hash]: ordered) {
+			(*shader_order) << fmt::format("{:016x} {} {} {}\n", hash, order.tier, order.entry_idx, order.entry_count);
+		}
+	}
 	std::fprintf(stderr, "kyty_precache: inventory: %.1f s, %.2f GB read\n",
 	             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
 	             static_cast<double>(stats.bytes) / 1e9);
@@ -5583,7 +5670,8 @@ bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std
 	                      stats.skipped_entries, stats.unresolved_containers, stats.unresolved_container_blocks,
 	                      stats.raw_files, stats.foreign_pipeline_caches, packaged_manifests, invalid_manifests,
 	                      skipped_records);
-	return code_store && creation_records && shipped_recipes && report;
+	return code_store && creation_records && shipped_recipes && report &&
+	       (shader_order == nullptr || static_cast<bool>(*shader_order));
 }
 
 bool PipelineCache::ScanGameFiles(const std::stop_token&                                          stop,
@@ -5738,7 +5826,8 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 	std::unordered_set<uint64_t>                        seen_programs;
 	std::unordered_set<uint64_t>                        recipe_hashes;
 	std::unordered_map<uint64_t, std::vector<uint32_t>> recipe_code;
-	std::unordered_map<uint64_t, uint8_t>               code_archive_tiers;
+	std::unordered_map<uint64_t, AutoPrecookArchiveOrder> code_archive_orders;
+	AutoPrecookArchiveOrder                               main_order {};
 	std::vector<std::vector<uint32_t>>                  leaf_functions;
 	size_t                                              leaf_bytes = 0;
 	constexpr size_t                                    MaxLeafFunctions = 2048;
@@ -5764,24 +5853,32 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 	};
 	const auto merge_findings = [&](std::vector<ExtractedComputeRecipe>&                       local_recipes,
 	                                std::vector<std::pair<uint64_t, std::vector<uint32_t>>>& local_programs,
-	                                uint8_t                                                  archive_tier = 255u) {
+	                                const std::unordered_map<uint64_t, AutoPrecookArchiveOrder>* local_orders = nullptr,
+	                                uint8_t default_tier = 255u) {
 		if (local_recipes.empty() && local_programs.empty()) return;
 		std::scoped_lock lock(merge_mutex);
+		const auto record_order = [&](uint64_t hash) {
+			AutoPrecookArchiveOrder candidate {};
+			if (local_orders != nullptr) {
+				const auto order_it = local_orders->find(hash);
+				if (order_it != local_orders->end()) candidate = order_it->second;
+			}
+			if (candidate.tier >= 255u && default_tier < 255u) {
+				candidate = {default_tier, UINT32_MAX, 0u};
+			}
+			if (candidate.tier >= 255u) return;
+			auto [it, inserted] = code_archive_orders.try_emplace(hash, candidate);
+			if (!inserted && BetterArchiveOrder(candidate, it->second)) it->second = candidate;
+		};
 		for (const auto& recipe: local_recipes) {
 			recipe_hashes.insert(recipe.code_hash);
-			if (archive_tier < 255u) {
-				auto [it, inserted] = code_archive_tiers.try_emplace(recipe.code_hash, archive_tier);
-				if (!inserted && archive_tier < it->second) it->second = archive_tier;
-			}
+			record_order(recipe.code_hash);
 			if (seen_recipe_keys.insert(recipe_key(recipe)).second) {
 				unique_recipes.push_back(recipe);
 			}
 		}
 		for (auto& [hash, words]: local_programs) {
-			if (archive_tier < 255u) {
-				auto [it, inserted] = code_archive_tiers.try_emplace(hash, archive_tier);
-				if (!inserted && archive_tier < it->second) it->second = archive_tier;
-			}
+			record_order(hash);
 			const bool is_new    = seen_programs.insert(hash).second;
 			const bool need_code = recipe_hashes.contains(hash) && !recipe_code.contains(hash);
 			if (!is_new && !need_code) continue;
@@ -5803,17 +5900,28 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 	};
 	std::vector<ExtractedComputeRecipe>                       main_recipes;
 	std::vector<std::pair<uint64_t, std::vector<uint32_t>>>   main_programs;
-	uint8_t                                                   active_archive_tier = 255u;
+	std::unordered_map<uint64_t, AutoPrecookArchiveOrder>     main_orders;
 	const auto search = [&](std::span<const uint8_t> chunk) {
 		touch_progress();
+		main_orders.clear();
 		ExtractComputeRecipesFromBytes(chunk, main_recipes);
 		const uint32_t found = FindShaderPrograms(chunk, [&](std::span<const uint8_t> program) {
 			const auto hash = XXH3_64bits(program.data(), program.size());
+			if (main_order.tier < 255u) {
+				auto [it, inserted] = main_orders.try_emplace(hash, main_order);
+				if (!inserted && BetterArchiveOrder(main_order, it->second)) it->second = main_order;
+			}
 			std::vector<uint32_t> words(program.size() / sizeof(uint32_t));
 			std::memcpy(words.data(), program.data(), program.size());
 			main_programs.emplace_back(hash, std::move(words));
 		});
-		merge_findings(main_recipes, main_programs, active_archive_tier);
+		if (main_order.tier < 255u) {
+			for (const auto& recipe: main_recipes) {
+				auto [it, inserted] = main_orders.try_emplace(recipe.code_hash, main_order);
+				if (!inserted && BetterArchiveOrder(main_order, it->second)) it->second = main_order;
+			}
+		}
+		merge_findings(main_recipes, main_programs, main_orders.empty() ? nullptr : &main_orders);
 		return found;
 	};
 	const auto on_packaged = [&](std::span<const uint8_t> bytes) {
@@ -5844,7 +5952,8 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		                             return seen_programs.size();
 	                             },
 	                             [&] { return seen_programs.size(); }, on_packaged, true, {}, &raw_files, true,
-	                             &pak_files, [&](uint8_t tier) { active_archive_tier = tier; });
+	                             &pak_files,
+	                             [&](const AutoPrecookArchiveOrder& order) { main_order = order; });
 	if (stop.stop_requested()) return false;
 
 	const auto scan_unreal_archive_parallel = [&](std::span<const uint8_t> archive_bytes,
@@ -5852,14 +5961,18 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		struct ShaderSlice {
 			std::span<const uint8_t> stored;
 			uint32_t                 uncompressed = 0;
+			uint32_t                 entry_idx    = 0;
+			uint32_t                 entry_count  = 0;
 		};
 		std::vector<ShaderSlice> slices;
-		const bool ok = ForEachUnrealShader(archive_bytes, [&](std::span<const uint8_t> stored, uint32_t size) {
+		const bool ok = ForEachUnrealShader(
+		    archive_bytes,
+		    [&](std::span<const uint8_t> stored, uint32_t size, uint32_t entry_idx, uint32_t entry_count) {
 			if (size == 0 || (stored.size() != size && size > (16u << 20u))) {
 				++stats.unresolved_container_blocks;
 				return;
 			}
-			slices.push_back({stored, size});
+			slices.push_back({stored, size, entry_idx, entry_count});
 		});
 		if (!ok || slices.empty()) {
 			return ok;
@@ -5871,7 +5984,13 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 			std::vector<uint8_t>                                    unpacked;
 			std::vector<ExtractedComputeRecipe>                     local_recipes;
 			std::vector<std::pair<uint64_t, std::vector<uint32_t>>> local_programs;
+			std::unordered_map<uint64_t, AutoPrecookArchiveOrder>   local_orders;
 			std::unordered_set<uint64_t>                            local_seen;
+			const auto record_local = [&](uint64_t hash, const AutoPrecookArchiveOrder& order) {
+				if (order.tier >= 255u) return;
+				auto [it, inserted] = local_orders.try_emplace(hash, order);
+				if (!inserted && BetterArchiveOrder(order, it->second)) it->second = order;
+			};
 			for (size_t i = next_slice.fetch_add(1, std::memory_order_relaxed);
 			     i < slices.size() && !stop.stop_requested();
 			     i = next_slice.fetch_add(1, std::memory_order_relaxed)) {
@@ -5888,20 +6007,27 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 					}
 					payload = unpacked;
 				}
+				const AutoPrecookArchiveOrder slice_order {archive_tier, slice.entry_idx, slice.entry_count};
+				const size_t                  recipe_start = local_recipes.size();
 				ExtractComputeRecipesFromBytes(payload, local_recipes);
+				for (size_t r = recipe_start; r < local_recipes.size(); ++r) {
+					record_local(local_recipes[r].code_hash, slice_order);
+				}
 				FindShaderPrograms(payload, [&](std::span<const uint8_t> program) {
 					const auto hash = XXH3_64bits(program.data(), program.size());
+					record_local(hash, slice_order);
 					if (!local_seen.insert(hash).second) return;
 					std::vector<uint32_t> words(program.size() / sizeof(uint32_t));
 					std::memcpy(words.data(), program.data(), program.size());
 					local_programs.emplace_back(hash, std::move(words));
 				});
 				if (local_programs.size() >= 256u || local_recipes.size() >= 256u) {
-					merge_findings(local_recipes, local_programs, archive_tier);
+					merge_findings(local_recipes, local_programs, &local_orders);
+					local_orders.clear();
 				}
 			}
 			if (!local_recipes.empty() || !local_programs.empty()) {
-				merge_findings(local_recipes, local_programs, archive_tier);
+				merge_findings(local_recipes, local_programs, &local_orders);
 			}
 		};
 		if (workers == 1) {
@@ -6059,11 +6185,11 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 					scan_buf(payload);
 					FindCompressedShaders(payload, local_lz4, [&](std::span<const uint8_t> shader) { scan_buf(shader); });
 					if (local_programs.size() >= 256u || local_recipes.size() >= 256u) {
-						merge_findings(local_recipes, local_programs, pak_tier);
+						merge_findings(local_recipes, local_programs, nullptr, pak_tier);
 					}
 				}
 				if (!local_recipes.empty() || !local_programs.empty()) {
-					merge_findings(local_recipes, local_programs, pak_tier);
+					merge_findings(local_recipes, local_programs, nullptr, pak_tier);
 				}
 			};
 			if (workers == 1) {
@@ -6389,13 +6515,13 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		}
 	}
 
-	if (!code_archive_tiers.empty()) {
-		const auto archive_tier_of = [&](const ManifestModule& mod) {
-			const auto it = code_archive_tiers.find(mod.code_hash);
-			return it != code_archive_tiers.end() ? it->second : uint8_t {255u};
+	if (!code_archive_orders.empty()) {
+		const auto archive_order_of = [&](const ManifestModule& mod) {
+			const auto it = code_archive_orders.find(mod.code_hash);
+			return it != code_archive_orders.end() ? it->second : AutoPrecookArchiveOrder {};
 		};
 		std::ranges::stable_sort(compute_modules, [&](const ManifestModule& lhs, const ManifestModule& rhs) {
-			return archive_tier_of(lhs) < archive_tier_of(rhs);
+			return BetterArchiveOrder(archive_order_of(lhs), archive_order_of(rhs));
 		});
 	}
 
@@ -6457,21 +6583,21 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		}
 	}
 	if (!combined.modules.empty() || !combined.pipelines.empty() || !combined.tessellation_layouts.empty()) {
-		if (!code_archive_tiers.empty()) {
+		if (!code_archive_orders.empty()) {
 			std::scoped_lock lock(state.archive_tiers_mutex);
-			for (const auto& [hash, tier]: code_archive_tiers) {
-				if (tier >= 255u) continue;
-				auto [it, inserted] = state.archive_tiers.try_emplace(hash, tier);
-				if (!inserted && tier < it->second) it->second = tier;
+			for (const auto& [hash, order]: code_archive_orders) {
+				if (order.tier >= 255u) continue;
+				auto [it, inserted] = state.archive_tiers.try_emplace(hash, order.tier);
+				if (!inserted && order.tier < it->second) it->second = order.tier;
 			}
 			for (const auto& mod: combined.modules) {
 				uint8_t tier = 255u;
-				if (const auto it = code_archive_tiers.find(mod.code_hash); it != code_archive_tiers.end()) {
-					tier = std::min(tier, it->second);
+				if (const auto it = code_archive_orders.find(mod.code_hash); it != code_archive_orders.end()) {
+					tier = std::min(tier, it->second.tier);
 				}
 				if (mod.back_hash != 0u) {
-					if (const auto it = code_archive_tiers.find(mod.back_hash); it != code_archive_tiers.end()) {
-						tier = std::min(tier, it->second);
+					if (const auto it = code_archive_orders.find(mod.back_hash); it != code_archive_orders.end()) {
+						tier = std::min(tier, it->second.tier);
 					}
 				}
 				if (tier >= 255u) continue;

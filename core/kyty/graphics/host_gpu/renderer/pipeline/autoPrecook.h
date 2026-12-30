@@ -53,7 +53,19 @@ bool WriteAutoPrecookReceipt(const std::filesystem::path& path, const AutoPrecoo
 
 [[nodiscard]] AutoPrecookFileTier ClassifyAutoPrecookRawFile(const std::filesystem::path& path, uint64_t file_size);
 
+struct AutoPrecookArchiveOrder {
+	uint8_t  tier        = 255u;
+	uint32_t entry_idx   = UINT32_MAX;
+	uint32_t entry_count = 0u;
+};
+
+[[nodiscard]] inline bool BetterArchiveOrder(const AutoPrecookArchiveOrder& candidate,
+                                             const AutoPrecookArchiveOrder& current) {
+	return candidate.tier != current.tier ? candidate.tier < current.tier : candidate.entry_idx < current.entry_idx;
+}
+
 [[nodiscard]] uint8_t UnrealArchivePriorityTier(std::string_view entry_name, uint8_t container_tier = 255u);
+[[nodiscard]] uint8_t UnrealIoStorePriorityTier(std::string_view entry_name);
 
 [[nodiscard]] inline uint32_t ResolveProgramUseRank(bool has_listed_rank, uint32_t listed_rank, bool is_mapped,
                                                     uint8_t archive_tier, uint32_t mapped_rank,

@@ -202,7 +202,11 @@ systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0 -- \
   - `--from-kpm <manifest>` cooks only modules whose code hashes appear in that session manifest (useful after a driver or stamp update).
   - `--select <hashes>` cooks only modules listed in a 16-hex hash file.
   - `--max-words <N>` and `--size-order` skip oversized modules or cook smaller shaders first.
+  - `--archive-order` orders modules by archive priority tier and `entry_idx` using `shader-order.txt` / `<STEM>.order` (written automatically by `inventory` and propagated by `cache_store.py init`/`prepare`).
+  - `--ready-to-play` selects the archive-order fast-start subset (100% of Tier 0 graphics and compute with no word-size cap, 100% of Tier 1 compute when count is at most `--cs-small-full-limit` default `1500` or else the first `--cs-prefix-pct` default `35` percent plus all Tier 1 compute shaders at or below `--cs-small-max-words` default `1200` words, and the first `--gfx-prefix-pct` default `35` percent of Tier 1 graphics; excludes Tier 2+ and preserves the unfiltered manifest and existing .use order on non-tiered archives) and enables best-effort compute binaries (`--compute-binaries-best-effort`) for compute/all stages unless `--no-compute-binaries` is passed (pass `--compute-binaries` to require them).
+  - `--order-file <path>`, `--tier0-cs-max-words <N>`, `--cs-prefix-pct <PCT>`, `--gfx-prefix-pct <PCT>`, `--cs-small-full-limit <N>`, `--cs-small-max-words <N>`, and `--max-tier <N>` override the metadata path and subset limits.
   - `--budget <seconds>` stops cleanly after the given time budget and saves progress for resumption.
+  - Example ready-to-play pass: `python3 tools/precache/precache --binary $BUILD/precache-tool/kyty_precache driver $WORK --ready-to-play`
   - Example fast graphics-only pass: `python3 tools/precache/precache --binary $BUILD/precache-tool/kyty_precache driver $WORK --stage graphics`
   - Example session re-cook: `python3 tools/precache/precache --binary $BUILD/precache-tool/kyty_precache driver $WORK --from-kpm $GAME/_PipelineCache/${STEM}.kpm --compute-binaries`
   - Example resumable size-tiered pass: `python3 tools/precache/precache --binary $BUILD/precache-tool/kyty_precache driver $WORK --max-words 1600 --size-order --budget 3600 --compute-binaries`

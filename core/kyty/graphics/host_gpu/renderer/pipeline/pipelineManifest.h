@@ -80,7 +80,7 @@ struct PipelineManifest {
 bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std::filesystem::path> images,
                           std::ostream& code_store,
                           std::ostream& creation_records, std::ostream& shipped_recipes, std::ostream& report,
-                          uint32_t threads = 0);
+                          uint32_t threads = 0, std::ostream* shader_order = nullptr);
 
 [[nodiscard]] std::optional<ShaderRecompiler::ShaderSource> PrepareManifestShader(
     const ManifestModule& record, std::span<const uint32_t> code,

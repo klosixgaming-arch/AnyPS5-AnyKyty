@@ -321,26 +321,13 @@ AutoPrecookFileTier ClassifyAutoPrecookRawFile(const std::filesystem::path& path
 	return AutoPrecookFileTier::StridedProbe;
 }
 
-uint8_t UnrealArchivePriorityTier(std::string_view entry_name, uint8_t container_tier) {
-	const auto slash = entry_name.find_last_of("/\\");
-	const auto name  = slash == std::string_view::npos ? entry_name : entry_name.substr(slash + 1u);
-	std::string lower;
-	lower.reserve(name.size());
-	for (unsigned char c: name) {
-		lower.push_back(static_cast<char>(std::tolower(c)));
-	}
-	if (!lower.ends_with(".ushaderbytecode") && !lower.ends_with(".pak") &&
-	    !lower.ends_with(".utoc") && !lower.ends_with(".ucas")) {
-		return 255u;
-	}
-	if (lower.find("shaderarchive-global") != std::string::npos || lower.starts_with("global-") ||
-	    lower.starts_with("global_") || lower == "global.pak" || lower == "global.utoc" || lower == "global.ucas") {
-		return 0u;
-	}
+namespace {
+
+uint8_t UnrealChunkPriorityTier(std::string_view lower, uint8_t container_tier = 255u) {
 	size_t search_from = 0;
 	while (true) {
 		const auto chunk_pos = lower.find("chunk", search_from);
-		if (chunk_pos == std::string::npos) {
+		if (chunk_pos == std::string_view::npos) {
 			return container_tier < 255u ? container_tier : 1u;
 		}
 		size_t digits_at = chunk_pos + 5u;
@@ -358,6 +345,44 @@ uint8_t UnrealArchivePriorityTier(std::string_view entry_name, uint8_t container
 		}
 		return static_cast<uint8_t>(1u + chunk_index);
 	}
+}
+
+std::string LowerBasename(std::string_view entry_name) {
+	const auto slash = entry_name.find_last_of("/\\");
+	const auto name  = slash == std::string_view::npos ? entry_name : entry_name.substr(slash + 1u);
+	std::string lower;
+	lower.reserve(name.size());
+	for (unsigned char c: name) {
+		lower.push_back(static_cast<char>(std::tolower(c)));
+	}
+	return lower;
+}
+
+}
+
+uint8_t UnrealArchivePriorityTier(std::string_view entry_name, uint8_t container_tier) {
+	const std::string lower = LowerBasename(entry_name);
+	if (!lower.ends_with(".ushaderbytecode") && !lower.ends_with(".pak") &&
+	    !lower.ends_with(".utoc") && !lower.ends_with(".ucas")) {
+		return 255u;
+	}
+	if (lower.find("shaderarchive-global") != std::string::npos || lower.starts_with("global-") ||
+	    lower.starts_with("global_") || lower == "global.pak" || lower == "global.utoc" || lower == "global.ucas") {
+		return 0u;
+	}
+	return UnrealChunkPriorityTier(lower, container_tier);
+}
+
+uint8_t UnrealIoStorePriorityTier(std::string_view entry_name) {
+	const std::string lower = LowerBasename(entry_name);
+	if (!lower.ends_with(".utoc") && !lower.ends_with(".ucas")) {
+		return 255u;
+	}
+	if (lower == "global.utoc" || lower == "global.ucas" || lower.starts_with("global-") ||
+	    lower.starts_with("global_") || lower.find("shaderarchive-global") != std::string::npos) {
+		return 0u;
+	}
+	return UnrealChunkPriorityTier(lower);
 }
 
 std::filesystem::path StaleComputePath(const std::filesystem::path& cache_dir, const std::string& stem) {
