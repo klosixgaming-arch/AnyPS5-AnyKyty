@@ -6051,8 +6051,6 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 		scratch.clear();
 		const size_t added = image.AppendBarriers(scratch, layout, access, stages, range);
 		if (added == 0) return;
-		m_runtime_stats.image_barriers += added;
-		m_runtime_stats.table_barriers += counting_tables ? added : 0u;
 		const CommitImageUse use {image.backing.image, layout, access, range};
 		if (!uses_hashed) {
 			for (const auto& existing: uses_inline) {
@@ -6066,6 +6064,8 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			if (found->second.SameUse(use)) return;
 			flush_images();
 		}
+		m_runtime_stats.image_barriers += added;
+		m_runtime_stats.table_barriers += counting_tables ? added : 0u;
 		if (pending.empty()) {
 			buffer.EndRendering();
 		}

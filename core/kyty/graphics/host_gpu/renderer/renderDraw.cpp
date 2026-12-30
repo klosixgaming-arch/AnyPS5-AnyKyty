@@ -1167,6 +1167,14 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	std::array<vk::ImageView, RENDER_COLOR_ATTACHMENTS_MAX> color_views {};
 	vk::ImageView                                           depth_view = nullptr;
 	ImageId                                                 stencil_id {};
+	struct PendingTargetTransit {
+		ImageId               image_id {};
+		vk::ImageLayout       layout = vk::ImageLayout::eUndefined;
+		vk::AccessFlags2      access {};
+		ImageSubresourceRange range {};
+	};
+	std::array<PendingTargetTransit, RENDER_COLOR_ATTACHMENTS_MAX + 1> pending_transits {};
+	size_t                                                             pending_transit_count = 0;
 	RenderState state {};
 	state.width                 = std::numeric_limits<uint32_t>::max();
 	state.height                = std::numeric_limits<uint32_t>::max();
@@ -1200,10 +1208,11 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.binding.attachment_host_layout = layout;
 		image.binding.attachment_access =
 		    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
-		AppendImageTransit(image, layout, image.binding.attachment_access,
-		                   ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
-		                                          view.layer_count},
-		                   buffer.Handle());
+		pending_transits[pending_transit_count++] = {
+		    target.image_id,
+		    layout,
+		    image.binding.attachment_access,
+		    ImageSubresourceRange {view.base_level, view.level_count, view.base_layer, view.layer_count}};
 		const auto extent       = ClampRenderAreaToImageView(target.Extent(), image.backing.extent,
 		                                                      view.base_level);
 		const auto accumulated  = IntersectRenderAreas({state.width, state.height}, extent);
@@ -1337,10 +1346,11 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.binding.attachment_host_layout = host_layout;
 		image.binding.attachment_access      = access;
 		const auto& view                = depth.desc.view_info;
-		AppendImageTransit(image, host_layout, access,
-		                   ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
-		                                          view.layer_count},
-		                   buffer.Handle());
+		pending_transits[pending_transit_count++] = {
+		    depth.image_id,
+		    host_layout,
+		    access,
+		    ImageSubresourceRange {view.base_level, view.level_count, view.base_layer, view.layer_count}};
 		const auto view_extent = ClampRenderAreaToImageView(
 		    {depth.desc.info.extent.width, depth.desc.info.extent.height}, image.backing.extent,
 		    view.base_level);
@@ -1360,6 +1370,11 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		attachment.has_stencil    = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eStencil);
 		attachment.stencil_clear =
 		    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eStencil);
+	}
+	for (size_t i = 0; i < pending_transit_count; ++i) {
+		const auto& transit = pending_transits[i];
+		AppendImageTransit(cache.GetImage(transit.image_id), transit.layout, transit.access,
+		                   transit.range, buffer.Handle());
 	}
 	FlushImageTransits(buffer.Handle());
 	if (color_count == 0 && !depth.image_id) {
