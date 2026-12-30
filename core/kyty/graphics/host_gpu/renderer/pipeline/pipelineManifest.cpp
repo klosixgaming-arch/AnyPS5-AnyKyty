@@ -3326,6 +3326,173 @@ bool ForEachUnrealShader(std::span<const uint8_t> archive, Found&& found) {
 	return complete;
 }
 
+template <typename Visit>
+bool VisitUnrealFrozenIndex(std::span<const uint8_t> data, Visit&& visit) {
+	constexpr size_t EntryStride = 80;
+	constexpr size_t DirStride   = 80;
+	constexpr size_t FileStride  = 32;
+	constexpr size_t MaxString   = 1u << 16u;
+	if (data.size() < 0x58u) {
+		return false;
+	}
+	const auto read_u32 = [&](size_t at, uint32_t& out) -> bool {
+		if (at > data.size() || data.size() - at < sizeof(uint32_t)) return false;
+		std::memcpy(&out, data.data() + at, sizeof(out));
+		return true;
+	};
+	const auto read_i32 = [&](size_t at, int32_t& out) -> bool {
+		if (at > data.size() || data.size() - at < sizeof(int32_t)) return false;
+		std::memcpy(&out, data.data() + at, sizeof(out));
+		return true;
+	};
+	const auto read_i64 = [&](size_t at, int64_t& out) -> bool {
+		if (at > data.size() || data.size() - at < sizeof(int64_t)) return false;
+		std::memcpy(&out, data.data() + at, sizeof(out));
+		return true;
+	};
+	const auto read_relptr = [&](size_t field_pos, std::optional<size_t>& target) -> bool {
+		int64_t raw = 0;
+		if (!read_i64(field_pos, raw)) return false;
+		if ((raw & 1) == 0) {
+			target = std::nullopt;
+			return raw == 0;
+		}
+		const int64_t delta = raw >> 1;
+		if (delta < 0) {
+			const uint64_t back = static_cast<uint64_t>(-(delta + 1)) + 1u;
+			if (back > field_pos) return false;
+			target = field_pos - static_cast<size_t>(back);
+		} else {
+			const uint64_t fwd = static_cast<uint64_t>(delta);
+			if (fwd > data.size() - field_pos) return false;
+			target = field_pos + static_cast<size_t>(fwd);
+		}
+		return true;
+	};
+	const auto read_bit_allocated = [&](size_t array_pos, uint32_t index, bool& allocated) -> bool {
+		std::optional<size_t> bits_ptr;
+		int32_t               num_bits = 0;
+		if (!read_relptr(array_pos, bits_ptr) || !read_i32(array_pos + 8u, num_bits) || num_bits < 0) {
+			return false;
+		}
+		if (!bits_ptr.has_value() || static_cast<uint32_t>(num_bits) == 0u) {
+			allocated = true;
+			return true;
+		}
+		if (index >= static_cast<uint32_t>(num_bits)) {
+			allocated = false;
+			return true;
+		}
+		uint32_t word = 0;
+		if (!read_u32(*bits_ptr + size_t {index >> 5u} * sizeof(uint32_t), word)) {
+			return false;
+		}
+		allocated = ((word >> (index & 31u)) & 1u) != 0u;
+		return true;
+	};
+	const auto read_utf16_string = [&](size_t field_pos, std::string& out) -> bool {
+		out.clear();
+		std::optional<size_t> str_ptr;
+		int32_t               num = 0;
+		if (!read_relptr(field_pos, str_ptr) || !read_i32(field_pos + 8u, num) || num < 0) {
+			return false;
+		}
+		if (!str_ptr.has_value() || num <= 1) {
+			return true;
+		}
+		const size_t chars = static_cast<size_t>(num - 1);
+		if (chars > MaxString || chars > (data.size() - *str_ptr) / 2u) {
+			return false;
+		}
+		out.reserve(chars);
+		for (size_t i = 0; i < chars; ++i) {
+			uint16_t unit = 0;
+			std::memcpy(&unit, data.data() + *str_ptr + i * 2u, sizeof(unit));
+			if (unit == 0u) break;
+			if (unit < 0x80u) {
+				out.push_back(static_cast<char>(unit));
+			} else if (unit < 0x800u) {
+				out.push_back(static_cast<char>(0xC0u | (unit >> 6u)));
+				out.push_back(static_cast<char>(0x80u | (unit & 0x3Fu)));
+			} else {
+				out.push_back(static_cast<char>(0xE0u | (unit >> 12u)));
+				out.push_back(static_cast<char>(0x80u | ((unit >> 6u) & 0x3Fu)));
+				out.push_back(static_cast<char>(0x80u | (unit & 0x3Fu)));
+			}
+		}
+		return true;
+	};
+
+	std::string mount_point;
+	if (!read_utf16_string(0x00u, mount_point)) {
+		return false;
+	}
+	std::optional<size_t> ent_ptr;
+	int32_t               ent_num = 0;
+	if (!read_relptr(0x10u, ent_ptr) || !read_i32(0x18u, ent_num) || ent_num < 0) {
+		return false;
+	}
+	if (ent_num > 0 && (!ent_ptr.has_value() || static_cast<size_t>(ent_num) > (data.size() - *ent_ptr) / EntryStride)) {
+		return false;
+	}
+	std::optional<size_t> dir_ptr;
+	int32_t               dir_num = 0;
+	if (!read_relptr(0x20u, dir_ptr) || !read_i32(0x28u, dir_num) || dir_num < 0) {
+		return false;
+	}
+	if (dir_num > 0 && (!dir_ptr.has_value() || static_cast<size_t>(dir_num) > (data.size() - *dir_ptr) / DirStride)) {
+		return false;
+	}
+	std::string dir_name;
+	std::string file_name;
+	for (uint32_t d = 0; d < static_cast<uint32_t>(dir_num); ++d) {
+		bool dir_allocated = false;
+		if (!read_bit_allocated(0x30u, d, dir_allocated)) return false;
+		if (!dir_allocated) continue;
+		const size_t dir_pos = *dir_ptr + size_t {d} * DirStride;
+		if (!read_utf16_string(dir_pos, dir_name)) return false;
+		std::optional<size_t> file_ptr;
+		int32_t               file_num = 0;
+		if (!read_relptr(dir_pos + 0x10u, file_ptr) || !read_i32(dir_pos + 0x18u, file_num) || file_num < 0) {
+			return false;
+		}
+		if (file_num == 0 || !file_ptr.has_value()) continue;
+		if (static_cast<size_t>(file_num) > (data.size() - *file_ptr) / FileStride) return false;
+		for (uint32_t f = 0; f < static_cast<uint32_t>(file_num); ++f) {
+			bool file_allocated = false;
+			if (!read_bit_allocated(dir_pos + 0x20u, f, file_allocated)) return false;
+			if (!file_allocated) continue;
+			const size_t file_pos    = *file_ptr + size_t {f} * FileStride;
+			int32_t      entry_index = -1;
+			if (!read_utf16_string(file_pos, file_name) || !read_i32(file_pos + 0x10u, entry_index)) {
+				return false;
+			}
+			if (entry_index < 0 || entry_index >= ent_num) continue;
+			const size_t entry_pos = *ent_ptr + static_cast<size_t>(entry_index) * EntryStride;
+			int64_t      offset    = 0;
+			int64_t      stored    = 0;
+			int64_t      length    = 0;
+			int32_t      blocks    = 0;
+			uint32_t     method    = 0;
+			if (!read_i64(entry_pos + 0x00u, offset) || !read_i64(entry_pos + 0x08u, stored) ||
+			    !read_i64(entry_pos + 0x10u, length) || !read_i32(entry_pos + 0x38u, blocks) ||
+			    !read_u32(entry_pos + 0x44u, method)) {
+				return false;
+			}
+			const uint8_t flags = data[entry_pos + 0x48u];
+			if (offset < 0 || stored < 0 || length < 0 || blocks < 0) continue;
+			if ((flags & 0x03u) != 0u) continue;
+			std::string full_name;
+			full_name.reserve(dir_name.size() + file_name.size());
+			full_name.append(dir_name);
+			full_name.append(file_name);
+			visit(std::move(full_name), static_cast<uint64_t>(offset), static_cast<uint64_t>(length),
+			      static_cast<uint64_t>(stored), method, static_cast<uint64_t>(blocks));
+		}
+	}
+	return true;
+}
+
 template <typename Read, typename Archive, typename Assets>
 bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& assets, bool inventory) {
 	constexpr uint32_t   Magic    = 0x5A6F12E1u;
@@ -3349,6 +3516,7 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 	const auto index_offset = footer.Get<uint64_t>();
 	const auto index_size   = footer.Get<uint64_t>();
 	footer.Skip(20);
+	const bool frozen_index = version == 9 && footer.Get<uint8_t>() != 0;
 	std::array<bool, 6> zlib {false, version < 8};
 	for (size_t method = 1; version >= 8 && method < zlib.size() && footer.Skip(0) &&
 	                        footer.data.size() - footer.at >= 32;
@@ -3357,8 +3525,9 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 		zlib[method]     = std::string_view(name, strnlen(name, 32)) == "Zlib";
 		footer.Skip(32);
 	}
-	const bool legacy = version >= 3 && version <= 7;
-	if (magic == 0 || (version >= 4 && data[magic - 1] != 0) || (!legacy && version != 10 && version != 11) ||
+	const bool legacy = (version >= 3 && version <= 8) || (version == 9 && !frozen_index);
+	const bool frozen = version == 9 && frozen_index;
+	if (!footer.ok || (version >= 4 && data[magic - 1] != 0) || (!legacy && !frozen && version != 10 && version != 11) ||
 	    index_offset > size || index_size > size - index_offset || index_size > (256u << 20u) ||
 	    !read(index_offset, index_size, data)) {
 		return false;
@@ -3418,6 +3587,14 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 		assets(name, (is_manifest && filled != length) ? std::span<const uint8_t> {}
 		                                            : std::span<const uint8_t>(inflated).first(filled));
 	};
+	if (frozen) {
+		return VisitUnrealFrozenIndex(data, [&](std::string name, uint64_t offset, uint64_t length, uint64_t stored,
+		                                        uint32_t method, uint64_t blocks) {
+			if (method < zlib.size()) {
+				visit(std::move(name), offset, length, stored, method, blocks);
+			}
+		});
+	}
 	SpanReader index {data};
 	index.String();
 	if (legacy) {
@@ -3434,9 +3611,9 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 				blocks = index.Get<uint32_t>();
 				index.Skip(16 * blocks);
 			}
-			const bool encrypted = index.Get<uint8_t>() != 0;
+			const auto flags = index.Get<uint8_t>();
 			index.Skip(4);
-			if (index.ok && !encrypted && method < zlib.size()) {
+			if (index.ok && (flags & 0x03u) == 0u && method < zlib.size()) {
 				visit(std::move(name), offset, length, stored, method, blocks);
 			}
 		}
@@ -3532,6 +3709,7 @@ bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
 	const auto index_offset = footer.Get<uint64_t>();
 	const auto index_size   = footer.Get<uint64_t>();
 	footer.Skip(20);
+	const bool frozen_index = version == 9 && footer.Get<uint8_t>() != 0;
 	std::array<bool, 6> zlib {false, version < 8};
 	for (size_t method = 1; version >= 8 && method < zlib.size() && footer.Skip(0) &&
 	                        footer.data.size() - footer.at >= 32;
@@ -3540,8 +3718,9 @@ bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
 		zlib[method]     = std::string_view(name, strnlen(name, 32)) == "Zlib";
 		footer.Skip(32);
 	}
-	const bool legacy = version >= 3 && version <= 7;
-	if ((version >= 4 && data[magic - 1] != 0) || (!legacy && version != 10 && version != 11) ||
+	const bool legacy = (version >= 3 && version <= 8) || (version == 9 && !frozen_index);
+	const bool frozen = version == 9 && frozen_index;
+	if (!footer.ok || (version >= 4 && data[magic - 1] != 0) || (!legacy && !frozen && version != 10 && version != 11) ||
 	    index_offset > size || index_size > size - index_offset || index_size > (256u << 20u) ||
 	    !read(index_offset, index_size, data)) {
 		return false;
@@ -3586,9 +3765,18 @@ bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
 		                       .is_manifest = is_manifest,
 		                       .is_asset    = is_asset});
 	};
-	SpanReader index {data};
-	index.String();
-	if (legacy) {
+	if (frozen) {
+		if (!VisitUnrealFrozenIndex(data, [&](std::string name, uint64_t offset, uint64_t length, uint64_t stored,
+		                                      uint32_t method, uint64_t blocks) {
+			    if (method < zlib.size()) {
+				    add_entry(std::move(name), offset, length, stored, method, blocks);
+			    }
+		    })) {
+			return false;
+		}
+	} else if (legacy) {
+		SpanReader index {data};
+		index.String();
 		const auto entries = index.Get<uint32_t>();
 		for (uint32_t entry = 0; entry < entries && index.ok; entry++) {
 			auto       name   = index.String();
@@ -3602,14 +3790,16 @@ bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
 				blocks = index.Get<uint32_t>();
 				index.Skip(16 * blocks);
 			}
-			const bool encrypted = index.Get<uint8_t>() != 0;
+			const auto flags = index.Get<uint8_t>();
 			index.Skip(4);
-			if (index.ok && !encrypted && method < zlib.size()) {
+			if (index.ok && (flags & 0x03u) == 0u && method < zlib.size()) {
 				add_entry(std::move(name), offset, length, stored, method, blocks);
 			}
 		}
 		if (!index.ok) return false;
 	} else {
+		SpanReader index {data};
+		index.String();
 		index.Skip(4 + 8);
 		if (index.Get<uint32_t>() != 0) {
 			index.Skip(8 + 8 + 20);

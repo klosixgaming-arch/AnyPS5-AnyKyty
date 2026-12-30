@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -627,6 +628,240 @@ void TestStoreWriterCheckpoint(const fs::path& dir) {
 	Check(fs::exists(idx_path), "final index exists after Finish");
 }
 
+void AppendBytes(std::vector<uint8_t>& out, const void* src, size_t len) {
+	const auto* bytes = static_cast<const uint8_t*>(src);
+	out.insert(out.end(), bytes, bytes + len);
+}
+
+template <typename T>
+void AppendPod(std::vector<uint8_t>& out, const T& val) {
+	AppendBytes(out, &val, sizeof(T));
+}
+
+void AppendPakString(std::vector<uint8_t>& out, std::string_view s) {
+	const int32_t len = static_cast<int32_t>(s.size() + 1u);
+	AppendPod(out, len);
+	AppendBytes(out, s.data(), s.size());
+	out.push_back(0);
+}
+
+void AppendInlinePakEntry(std::vector<uint8_t>& pak, std::span<const uint8_t> payload, uint8_t flags = 0u) {
+	AppendPod<uint64_t>(pak, 0u);
+	AppendPod<uint64_t>(pak, payload.size());
+	AppendPod<uint64_t>(pak, payload.size());
+	AppendPod<uint32_t>(pak, 0u);
+	pak.insert(pak.end(), 20u, 0u);
+	AppendPod<uint8_t>(pak, flags);
+	AppendPod<uint32_t>(pak, 0u);
+	AppendBytes(pak, payload.data(), payload.size());
+}
+
+void AppendPakFooter(std::vector<uint8_t>& pak, uint32_t version, uint64_t index_offset, uint64_t index_size,
+                     bool has_frozen_byte, uint8_t frozen_index) {
+	pak.insert(pak.end(), 16u, 0u);
+	AppendPod<uint8_t>(pak, 0u);
+	AppendPod<uint32_t>(pak, 0x5A6F12E1u);
+	AppendPod<uint32_t>(pak, version);
+	AppendPod<uint64_t>(pak, index_offset);
+	AppendPod<uint64_t>(pak, index_size);
+	pak.insert(pak.end(), 20u, 0u);
+	if (has_frozen_byte) {
+		AppendPod<uint8_t>(pak, frozen_index);
+	}
+	std::array<uint8_t, 160> methods {};
+	std::memcpy(methods.data(), "Zlib", 4);
+	AppendBytes(pak, methods.data(), methods.size());
+}
+
+void WriteLegacyPakFile(const fs::path& path, uint32_t version, bool has_frozen_byte,
+                        std::string_view entry_name, std::span<const uint8_t> payload) {
+	std::vector<uint8_t> pak;
+	const uint64_t       entry_offset = pak.size();
+	AppendInlinePakEntry(pak, payload);
+	const uint64_t       index_offset = pak.size();
+	std::vector<uint8_t> index;
+	AppendPakString(index, "../../../");
+	AppendPod<uint32_t>(index, 1u);
+	AppendPakString(index, entry_name);
+	AppendPod<uint64_t>(index, entry_offset);
+	AppendPod<uint64_t>(index, payload.size());
+	AppendPod<uint64_t>(index, payload.size());
+	AppendPod<uint32_t>(index, 0u);
+	index.insert(index.end(), 20u, 0u);
+	AppendPod<uint8_t>(index, 0u);
+	AppendPod<uint32_t>(index, 0u);
+	AppendBytes(pak, index.data(), index.size());
+	AppendPakFooter(pak, version, index_offset, index.size(), has_frozen_byte, 0u);
+	std::ofstream out(path, std::ios::binary);
+	out.write(reinterpret_cast<const char*>(pak.data()), static_cast<std::streamsize>(pak.size()));
+}
+
+void WriteFrozenV9PakFile(const fs::path& path, std::span<const uint8_t> valid_payload,
+                          std::span<const uint8_t> skipped_payload, bool corrupt_ptr) {
+	std::vector<uint8_t> pak;
+	const uint64_t       off_valid = pak.size();
+	AppendInlinePakEntry(pak, valid_payload, 0u);
+	const uint64_t off_enc = pak.size();
+	AppendInlinePakEntry(pak, skipped_payload, 1u);
+	const uint64_t off_del = pak.size();
+	AppendInlinePakEntry(pak, skipped_payload, 2u);
+	const uint64_t off_unalloc = pak.size();
+	AppendInlinePakEntry(pak, skipped_payload, 0u);
+
+	std::vector<uint8_t> idx(0x60u, 0u);
+	const auto           patch_relptr = [&](size_t field_pos, size_t target_pos) {
+		const int64_t delta = static_cast<int64_t>(target_pos) - static_cast<int64_t>(field_pos);
+		const int64_t raw   = (delta << 1) | 1;
+		WriteI64(idx, field_pos, raw);
+	};
+	const auto append_utf16 = [&](size_t field_pos, std::string_view s) {
+		const size_t at = idx.size();
+		for (char ch: s) {
+			const uint16_t u = static_cast<uint8_t>(ch);
+			AppendPod(idx, u);
+		}
+		AppendPod<uint16_t>(idx, 0u);
+		patch_relptr(field_pos, at);
+		const int32_t count = static_cast<int32_t>(s.size() + 1u);
+		WriteU32(idx, field_pos + 8u, static_cast<uint32_t>(count));
+		WriteU32(idx, field_pos + 12u, static_cast<uint32_t>(count));
+	};
+
+	append_utf16(0x00u, "../../../");
+	while ((idx.size() & 7u) != 0u) idx.push_back(0u);
+	const size_t ent_pos = idx.size();
+	idx.resize(ent_pos + 4u * 80u, 0u);
+	patch_relptr(0x10u, ent_pos);
+	WriteU32(idx, 0x18u, 4u);
+	WriteU32(idx, 0x1Cu, 4u);
+
+	struct FrozenSpec {
+		uint64_t off;
+		uint64_t sz;
+		uint8_t  flags;
+	};
+	const std::array<FrozenSpec, 4> specs {{
+	    {off_valid, valid_payload.size(), 0u},
+	    {off_enc, skipped_payload.size(), 1u},
+	    {off_del, skipped_payload.size(), 2u},
+	    {off_unalloc, skipped_payload.size(), 0u},
+	}};
+	for (size_t i = 0; i < specs.size(); ++i) {
+		const size_t ep = ent_pos + i * 80u;
+		WriteI64(idx, ep + 0x00u, static_cast<int64_t>(specs[i].off));
+		WriteI64(idx, ep + 0x08u, static_cast<int64_t>(specs[i].sz));
+		WriteI64(idx, ep + 0x10u, static_cast<int64_t>(specs[i].sz));
+		idx[ep + 0x48u] = specs[i].flags;
+	}
+
+	const size_t dir_pos = idx.size();
+	idx.resize(dir_pos + 2u * 80u, 0u);
+	patch_relptr(0x20u, dir_pos);
+	WriteU32(idx, 0x28u, 2u);
+	WriteU32(idx, 0x2Cu, 2u);
+
+	const size_t dir_bits_pos = idx.size();
+	AppendPod<uint32_t>(idx, 0x00000001u);
+	patch_relptr(0x30u, dir_bits_pos);
+	WriteU32(idx, 0x38u, 2u);
+	WriteU32(idx, 0x3Cu, 32u);
+
+	append_utf16(dir_pos, "Engine/");
+	while ((idx.size() & 7u) != 0u) idx.push_back(0u);
+	const size_t files_pos = idx.size();
+	idx.resize(files_pos + 4u * 32u, 0u);
+	patch_relptr(dir_pos + 0x10u, files_pos);
+	WriteU32(idx, dir_pos + 0x18u, 4u);
+	WriteU32(idx, dir_pos + 0x1Cu, 4u);
+
+	const size_t file_bits_pos = idx.size();
+	AppendPod<uint32_t>(idx, 0x00000007u);
+	patch_relptr(dir_pos + 0x20u, file_bits_pos);
+	WriteU32(idx, dir_pos + 0x28u, 4u);
+	WriteU32(idx, dir_pos + 0x2Cu, 32u);
+
+	const std::array<const char*, 4> names {
+	    "GlobalShaderCache-SF_PS5.bin",
+	    "Encrypted.bin",
+	    "Deleted.bin",
+	    "Unallocated.bin",
+	};
+	for (size_t i = 0; i < names.size(); ++i) {
+		const size_t fp_pos = files_pos + i * 32u;
+		append_utf16(fp_pos, names[i]);
+		WriteU32(idx, fp_pos + 0x10u, static_cast<uint32_t>(i));
+	}
+	if (corrupt_ptr) {
+		WriteI64(idx, 0x20u, (int64_t {1} << 40) | 1);
+	}
+
+	const uint64_t index_offset = pak.size();
+	AppendBytes(pak, idx.data(), idx.size());
+	AppendPakFooter(pak, 9u, index_offset, idx.size(), true, 1u);
+	std::ofstream out(path, std::ios::binary);
+	out.write(reinterpret_cast<const char*>(pak.data()), static_cast<std::streamsize>(pak.size()));
+}
+
+void TestUnrealPakV8AndV9(const fs::path& dir) {
+	const auto valid_rec = MakeSyntheticCreationRecord(0, 64, 1, 1, 0x00010000u, 0x0000008eu, 0u, 0u, 0u);
+	const auto other_rec = MakeSyntheticCreationRecord(0, 32, 2, 1, 0x00020000u, 0x0000008eu, 0u, 0u, 0u);
+
+	const auto run_inventory = [](const fs::path& root) {
+		std::ostringstream code;
+		std::ostringstream records;
+		std::ostringstream recipes;
+		std::ostringstream report;
+		const bool         ok = WriteShaderInventory(root, {}, code, records, recipes, report, 1u);
+		Check(ok, "WriteShaderInventory succeeds");
+		return std::tuple {code.str(), records.str(), report.str()};
+	};
+
+	const fs::path dir_v8 = dir / "pak_v8";
+	fs::create_directories(dir_v8);
+	WriteLegacyPakFile(dir_v8 / "test-ps5.pak", 8u, false, "Engine/GlobalShaderCache-SF_PS5.bin", valid_rec);
+	{
+		const auto [code, records, report] = run_inventory(dir_v8);
+		Check(!code.empty() && !records.empty(), "PAK v8 extracts shader code and creation header");
+		Check(report.find("\"unresolved_containers\":0") != std::string::npos, "PAK v8 has zero unresolved containers");
+		Check(report.find("\"shader_programs\":1") != std::string::npos, "PAK v8 extracts one shader program");
+		Check(report.find("\"creation_records\":1") != std::string::npos, "PAK v8 extracts one creation record");
+	}
+
+	const fs::path dir_v9_leg = dir / "pak_v9_legacy";
+	fs::create_directories(dir_v9_leg);
+	WriteLegacyPakFile(dir_v9_leg / "test-ps5.pak", 9u, true, "Engine/GlobalShaderCache-SF_PS5.bin", valid_rec);
+	{
+		const auto [code, records, report] = run_inventory(dir_v9_leg);
+		Check(!code.empty() && !records.empty(), "PAK v9 bFrozenIndex=0 extracts shader code and creation header");
+		Check(report.find("\"unresolved_containers\":0") != std::string::npos,
+		      "PAK v9 bFrozenIndex=0 has zero unresolved containers");
+		Check(report.find("\"shader_programs\":1") != std::string::npos,
+		      "PAK v9 bFrozenIndex=0 extracts one shader program");
+	}
+
+	const fs::path dir_v9_frozen = dir / "pak_v9_frozen";
+	fs::create_directories(dir_v9_frozen);
+	WriteFrozenV9PakFile(dir_v9_frozen / "test-ps5.pak", valid_rec, other_rec, false);
+	{
+		const auto [code, records, report] = run_inventory(dir_v9_frozen);
+		Check(!code.empty() && !records.empty(), "PAK v9 bFrozenIndex=1 extracts valid shader");
+		Check(report.find("\"unresolved_containers\":0") != std::string::npos,
+		      "PAK v9 bFrozenIndex=1 has zero unresolved containers");
+		Check(report.find("\"shader_programs\":1") != std::string::npos &&
+		          report.find("\"creation_records\":1") != std::string::npos,
+		      "PAK v9 bFrozenIndex=1 skips encrypted, deleted, and unallocated entries");
+	}
+
+	const fs::path dir_v9_corrupt = dir / "pak_v9_corrupt";
+	fs::create_directories(dir_v9_corrupt);
+	WriteFrozenV9PakFile(dir_v9_corrupt / "test-ps5.pak", valid_rec, other_rec, true);
+	{
+		const auto [code, records, report] = run_inventory(dir_v9_corrupt);
+		Check(report.find("\"unresolved_containers\":1") != std::string::npos,
+		      "corrupt PAK v9 frozen index is rejected safely without crashing");
+	}
+}
+
 }
 
 extern "C" int RunKytyAutoPrecookTest() {
@@ -642,6 +877,7 @@ extern "C" int RunKytyAutoPrecookTest() {
 	TestSpecializationAdaptation();
 	TestStoreSelectionAndPruning(temp);
 	TestStoreWriterCheckpoint(temp);
+	TestUnrealPakV8AndV9(temp);
 
 	fs::remove_all(temp, ec);
 	Config::Shutdown();
