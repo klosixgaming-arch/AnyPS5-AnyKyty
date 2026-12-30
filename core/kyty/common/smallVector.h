@@ -28,9 +28,17 @@ public:
 	}
 
 	[[nodiscard]] const T&       front() const noexcept { return m_data[0]; }
+	[[nodiscard]] T&             back() noexcept { return m_data[m_size - 1]; }
+	[[nodiscard]] const T&       back() const noexcept { return m_data[m_size - 1]; }
 	[[nodiscard]] const_iterator begin() const noexcept { return m_data; }
 	[[nodiscard]] const_iterator end() const noexcept { return m_data + m_size; }
 	[[nodiscard]] size_type      size() const noexcept { return m_size; }
+	[[nodiscard]] bool           empty() const noexcept { return m_size == 0; }
+
+	template <typename... Args>
+	void emplace_back(Args&&... args) {
+		push_back(T {std::forward<Args>(args)...});
+	}
 
 	void push_back(const T& v) {
 		if (m_size == m_capacity) [[unlikely]] {

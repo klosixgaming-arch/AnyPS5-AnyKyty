@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMORYTRACKER_H_
 
 #include "common/assert.h"
+#include "common/smallVector.h"
 #include "graphics/host_gpu/commandBlocks.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -457,12 +458,17 @@ public:
 		return result;
 	}
 
+	struct SmallRange {
+		uint64_t first  = 0;
+		uint64_t second = 0;
+	};
+
 	template <typename Func>
 	void ForEachCpuDirtySpan(uint64_t vaddr, uint64_t size, uint64_t max_gap, Func&& func) {
 		TrackerTrace::Call trace(TrackerTrace::Op::ForEachCpuDirtySpan, vaddr, size, max_gap);
 		ValidateRange(vaddr, size);
-		const auto                                  end = vaddr + size;
-		std::vector<std::pair<uint64_t, uint64_t>> spans;
+		const auto                         end = vaddr + size;
+		Common::SmallVector<SmallRange, 16> spans;
 		const auto add = [&](uint64_t begin, uint64_t finish) {
 			begin  = std::max(begin, vaddr);
 			finish = std::min(finish, end);
@@ -532,7 +538,7 @@ public:
 	template <typename Func>
 	void ConsumeCpuWrites(CpuWriteConsumer consumer, uint64_t vaddr, uint64_t size, Func&& func) {
 		TrackerTrace::Call trace(TrackerTrace::Op::ConsumeCpuWrites, static_cast<uint32_t>(consumer), vaddr, size);
-		std::vector<std::pair<uint64_t, uint64_t>> runs;
+		Common::SmallVector<SmallRange, 16> runs;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			if (!manager->HasCpuWrittenOrDirty(consumer)) return;
 			Common::ScopedLock lock(manager->lock);
@@ -577,7 +583,7 @@ public:
 
 	template <typename Func>
 	void MarkRegionAsCpuModifiedUnlessGpuDirty(uint64_t vaddr, uint64_t size, Func&& gpu_dirty) {
-		std::vector<std::pair<uint64_t, uint64_t>> runs;
+		Common::SmallVector<SmallRange, 16> runs;
 		auto unprotect = std::exchange(ScratchRanges(), {});
 		unprotect.clear();
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
@@ -609,7 +615,7 @@ public:
 	template <typename Func>
 	void MarkRegionAsGpuModifiedUnlessCpuDirty(uint64_t vaddr, uint64_t size, Func&& func) {
 		TrackerTrace::Call trace(TrackerTrace::Op::MarkRegionAsGpuModifiedUnlessCpuDirty, vaddr, size);
-		std::vector<std::pair<uint64_t, uint64_t>> runs;
+		Common::SmallVector<SmallRange, 16> runs;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			Common::ScopedLock lock(manager->lock);
 			manager->MarkGpuDirtyUnlessCpuDirty(

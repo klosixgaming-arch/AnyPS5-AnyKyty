@@ -305,6 +305,7 @@ private:
 	void               Free(Slot slot);
 	void               Post(Command&& command);
 	[[nodiscard]] bool AllSet(const std::atomic<uint64_t>* bits, uint32_t shift, uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] bool AnySet(const std::atomic<uint64_t>* bits, uint32_t shift, uint64_t vaddr, uint64_t size) const noexcept;
 	void               AppendChosenRuns(std::span<const uint64_t> chosen, Runs& victims) const;
 	void               Disown(uint64_t begin, uint64_t end) noexcept;
 	template <typename Func>
@@ -324,14 +325,40 @@ private:
 				if (run == UINT64_MAX) run = word * 64 + low;
 				continue;
 			}
-			for (uint64_t bit = low; bit <= high; bit++) {
-				const bool set = (bits >> bit & 1u) != 0;
-				if (set && run == UINT64_MAX) {
-					run = word * 64 + bit;
-				} else if (!set && run != UINT64_MAX) {
-					func(std::max(begin, m_base + (run << shift)), m_base + ((word * 64 + bit) << shift));
+			if (bits == 0) {
+				if (run != UINT64_MAX) {
+					func(std::max(begin, m_base + (run << shift)), m_base + ((word * 64 + low) << shift));
 					run = UINT64_MAX;
 				}
+				continue;
+			}
+			uint64_t rem = bits;
+			if (run != UINT64_MAX) {
+				if (((rem >> low) & 1u) == 0u) {
+					func(std::max(begin, m_base + (run << shift)), m_base + ((word * 64 + low) << shift));
+					run = UINT64_MAX;
+				} else {
+					const auto len = static_cast<uint64_t>(std::countr_one(rem >> low));
+					if (low + len <= high) {
+						func(std::max(begin, m_base + (run << shift)),
+						     m_base + ((word * 64 + low + len) << shift));
+						run = UINT64_MAX;
+						rem &= ~((uint64_t {1} << (low + len)) - 1);
+					} else {
+						continue;
+					}
+				}
+			}
+			while (rem != 0) {
+				const auto start = static_cast<uint64_t>(std::countr_zero(rem));
+				const auto len   = static_cast<uint64_t>(std::countr_one(rem >> start));
+				if (start + len - 1 == high) {
+					run = word * 64 + start;
+					break;
+				}
+				func(std::max(begin, m_base + ((word * 64 + start) << shift)),
+				     m_base + ((word * 64 + start + len) << shift));
+				rem &= ~((uint64_t {1} << (start + len)) - 1);
 			}
 		}
 		if (run != UINT64_MAX) func(std::max(begin, m_base + (run << shift)), end);

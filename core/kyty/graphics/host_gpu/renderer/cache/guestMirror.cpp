@@ -684,6 +684,21 @@ bool GuestMirror::AllSet(const std::atomic<uint64_t>* bits, uint32_t shift, uint
 	return true;
 }
 
+bool GuestMirror::AnySet(const std::atomic<uint64_t>* bits, uint32_t shift, uint64_t vaddr, uint64_t size) const noexcept {
+	if (m_size == 0 || size == 0 || vaddr >= m_base + m_guest_span || vaddr + size <= m_base) return false;
+	const uint64_t begin = std::max(vaddr, m_base);
+	const uint64_t end   = std::min(vaddr + size, m_base + m_guest_span);
+	const uint64_t first = (begin - m_base) >> shift;
+	const uint64_t last  = (end - m_base - 1) >> shift;
+	for (uint64_t word = first / 64; word <= last / 64; word++) {
+		const auto low  = word == first / 64 ? first % 64 : 0;
+		const auto high = word == last / 64 ? last % 64 : 63;
+		const auto mask = (high == 63 ? ~uint64_t {0} : (uint64_t {2} << high) - 1) & ~((uint64_t {1} << low) - 1);
+		if ((bits[word].load(std::memory_order_acquire) & mask) != 0) return true;
+	}
+	return false;
+}
+
 bool GuestMirror::Requested(uint64_t vaddr, uint64_t size) const noexcept {
 	return AllSet(m_bound.get(), m_block_bits, vaddr, size);
 }
@@ -697,9 +712,7 @@ bool GuestMirror::Owned(uint64_t vaddr, uint64_t size) const noexcept {
 }
 
 bool GuestMirror::AnyOwned(uint64_t vaddr, uint64_t size) const noexcept {
-	bool any = false;
-	ForEachOwned(vaddr, size, [&any](uint64_t, uint64_t) { any = true; });
-	return any;
+	return AnySet(m_owned.get(), PageBits, vaddr, size);
 }
 
 void GuestMirror::Own(uint64_t vaddr, uint64_t size, Runs* fresh) {
@@ -742,9 +755,7 @@ void GuestMirror::Disown(uint64_t begin, uint64_t end) noexcept {
 }
 
 bool GuestMirror::AnyRequested(uint64_t vaddr, uint64_t size) const noexcept {
-	bool any = false;
-	ForEachRequested(vaddr, size, [&any](uint64_t, uint64_t) { any = true; });
-	return any;
+	return AnySet(m_bound.get(), m_block_bits, vaddr, size);
 }
 
 void GuestMirror::Use(uint64_t vaddr, uint64_t size) noexcept {

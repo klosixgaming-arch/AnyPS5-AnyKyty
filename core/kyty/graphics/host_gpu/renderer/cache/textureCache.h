@@ -269,13 +269,20 @@ public:
         return ImageEpochInRegion(address, size) > epoch;
 	}
 	[[nodiscard]] bool RegistrationsOverlapSince(uint64_t address, uint64_t size, uint64_t epoch, bool& known) {
-		known  = ForEachImageSetChangeSince(epoch, [](uint64_t, uint64_t) {});
-		if (!known) return true;
-		bool overlap = false;
-		(void)ForEachImageSetChangeSince(epoch, [&](uint64_t begin, uint64_t length) {
-			overlap = overlap || (begin < address + size && address < begin + length);
-		});
-		return overlap;
+		Common::ScopedLock lock {m_lock};
+		if (m_image_set_epoch - epoch > ImageSetChangeHistory) {
+			known = false;
+			return true;
+		}
+		known = true;
+		const auto end = address + size;
+		for (auto change = epoch + 1; change <= m_image_set_epoch; ++change) {
+			const auto& [begin, length] = m_image_set_changes[change % ImageSetChangeHistory];
+			if (begin < end && address < begin + length) {
+				return true;
+			}
+		}
+		return false;
 	}
 	enum class ColorClearViewError : uint8_t {
 		None,
