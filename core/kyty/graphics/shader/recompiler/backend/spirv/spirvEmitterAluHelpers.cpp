@@ -467,10 +467,9 @@ uint32_t EmitFPMedTri32(ValueEmitContext& ctx, IR::Value a_val, IR::Value b_val,
 	const auto b     = ctx.Def(b_val);
 	const auto c     = ctx.Def(c_val);
 	if (state.profile.relaxed_float) {
-		const auto ab = EmitMinMaxF32Value(state, a, b, true, true);
-		const auto bc = EmitMinMaxF32Value(state, b, c, true, true);
-		const auto ac = EmitMinMaxF32Value(state, a, c, true, true);
-		return EmitMinMaxF32Value(state, EmitMinMaxF32Value(state, ab, bc, false, true), ac, false, true);
+		const auto lo = EmitMinMaxF32Value(state, a, b, false, true);
+		const auto hi = EmitMinMaxF32Value(state, a, b, true, true);
+		return EmitGlsl<GLSLstd450NClamp, IR::Type::F32>(state, c, lo, hi);
 	}
 	if (state.profile.float_min_max != FloatMinMax::Cascade) {
 		const std::array<IR::Value, 3> vals {a_val, b_val, c_val};

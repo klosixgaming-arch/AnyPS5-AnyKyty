@@ -82,16 +82,37 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 		for (uint32_t axis = 0; axis < component; axis++) {
 			divisor *= std::max(cs->threads_num[axis], 1u);
 		}
-		const auto size    = std::max(cs->threads_num[component], 1u);
-		const auto divided = EmitBinaryU32(state, spv::OpUDiv, EmitLocalInvocationIndex(state),
-		                                   ConstantU32(state, divisor));
-		const auto local   = EmitBinaryU32(state, spv::OpUMod, divided, ConstantU32(state, size));
+		const auto size = std::max(cs->threads_num[component], 1u);
+		uint32_t   local = ConstantU32(state, 0);
+		if (size > 1u) {
+			const auto flat    = EmitLocalInvocationIndex(state);
+			uint32_t   divided = flat;
+			if (divisor > 1u) {
+				divided = std::has_single_bit(divisor)
+				              ? EmitBinaryU32(state, spv::OpShiftRightLogical, flat,
+				                              ConstantU32(state, static_cast<uint32_t>(std::countr_zero(divisor))))
+				              : EmitBinaryU32(state, spv::OpUDiv, flat, ConstantU32(state, divisor));
+			}
+			if (component == 2u) {
+				local = divided;
+			} else if (std::has_single_bit(size)) {
+				local = EmitBinaryU32(state, spv::OpBitwiseAnd, divided, ConstantU32(state, size - 1u));
+			} else {
+				local = EmitBinaryU32(state, spv::OpUMod, divided, ConstantU32(state, size));
+			}
+		}
 		if (kind == IR::StageInputKind::LocalInvocationId) {
 			return local;
 		}
 		const auto group = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, component);
-		return EmitAddU32(state, local,
-		                  EmitBinaryU32(state, spv::OpIMul, group, ConstantU32(state, size)));
+		if (size == 1u) {
+			return group;
+		}
+		const auto base = std::has_single_bit(size)
+		                      ? EmitBinaryU32(state, spv::OpShiftLeftLogical, group,
+		                                      ConstantU32(state, static_cast<uint32_t>(std::countr_zero(size))))
+		                      : EmitBinaryU32(state, spv::OpIMul, group, ConstantU32(state, size));
+		return EmitAddU32(state, local, base);
 	}
 	const bool centroid = kind == IR::StageInputKind::BaryCoordSmoothCentroid;
 	const bool sample = kind == IR::StageInputKind::BaryCoordSmoothSample;

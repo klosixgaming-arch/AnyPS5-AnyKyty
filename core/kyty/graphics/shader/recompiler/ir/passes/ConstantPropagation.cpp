@@ -325,8 +325,8 @@ bool FoldSelect(Inst& inst, bool* operands_changed = nullptr) {
 	return false;
 }
 
-template <typename T, ValueOpcode AddOp, ValueOpcode SubOp>
-bool CancelAddSubConst(Inst& inst) {
+template <typename T, ValueOpcode AddOp, ValueOpcode SubOp, typename SetArg>
+bool CancelAddSubConst(Inst& inst, SetArg&& set_arg) {
 	for (uint32_t arm = 0; arm < 2u; ++arm) {
 		T c2 {};
 		if (!ReadImmediate(Arg(inst, arm), c2)) continue;
@@ -335,15 +335,26 @@ bool CancelAddSubConst(Inst& inst) {
 		if (src->GetOpcode() == AddOp) {
 			for (uint32_t inner = 0; inner < 2u; ++inner) {
 				T c1 {};
-				if (ReadImmediate(Arg(*src, inner), c1) && static_cast<T>(c1 + c2) == T {0}) {
+				if (!ReadImmediate(Arg(*src, inner), c1)) continue;
+				const T combined = static_cast<T>(c1 + c2);
+				if (combined == T {0}) {
 					Replace(inst, Arg(*src, inner ^ 1u));
-					return true;
+				} else {
+					set_arg(0, Arg(*src, inner ^ 1u));
+					set_arg(1, Value(combined));
 				}
+				return true;
 			}
 		} else if (src->GetOpcode() == SubOp) {
 			T c1 {};
-			if (ReadImmediate(Arg(*src, 1), c1) && c1 == c2) {
-				Replace(inst, Arg(*src, 0));
+			if (ReadImmediate(Arg(*src, 1), c1)) {
+				const T combined = static_cast<T>(c2 - c1);
+				if (combined == T {0}) {
+					Replace(inst, Arg(*src, 0));
+				} else {
+					set_arg(0, Arg(*src, 0));
+					set_arg(1, Value(combined));
+				}
 				return true;
 			}
 		}
@@ -351,8 +362,8 @@ bool CancelAddSubConst(Inst& inst) {
 	return false;
 }
 
-template <typename T, ValueOpcode AddOp, ValueOpcode SubOp>
-bool CancelSubConst(Inst& inst) {
+template <typename T, ValueOpcode AddOp, ValueOpcode SubOp, typename SetArg>
+bool CancelSubConst(Inst& inst, SetArg&& set_arg) {
 	const auto lhs = Arg(inst, 0);
 	const auto rhs = Arg(inst, 1);
 	if (lhs == rhs) {
@@ -375,15 +386,26 @@ bool CancelSubConst(Inst& inst) {
 			if (src->GetOpcode() == AddOp) {
 				for (uint32_t inner = 0; inner < 2u; ++inner) {
 					T c1 {};
-					if (ReadImmediate(Arg(*src, inner), c1) && c1 == c2) {
+					if (!ReadImmediate(Arg(*src, inner), c1)) continue;
+					const T combined = static_cast<T>(c2 - c1);
+					if (combined == T {0}) {
 						Replace(inst, Arg(*src, inner ^ 1u));
-						return true;
+					} else {
+						set_arg(0, Arg(*src, inner ^ 1u));
+						set_arg(1, Value(combined));
 					}
+					return true;
 				}
 			} else if (src->GetOpcode() == SubOp) {
 				T c1 {};
-				if (ReadImmediate(Arg(*src, 1), c1) && static_cast<T>(c1 + c2) == T {0}) {
-					Replace(inst, Arg(*src, 0));
+				if (ReadImmediate(Arg(*src, 1), c1)) {
+					const T combined = static_cast<T>(c1 + c2);
+					if (combined == T {0}) {
+						Replace(inst, Arg(*src, 0));
+					} else {
+						set_arg(0, Arg(*src, 0));
+						set_arg(1, Value(combined));
+					}
 					return true;
 				}
 			}
@@ -974,8 +996,8 @@ uint32_t KnownZeroU32(Value value, uint32_t depth, uint32_t& budget) {
 			}
 			const uint32_t high_zero = ~((uint32_t {1} << count.U32()) - 1u);
 			const auto     offset    = Arg(*inst, 1);
-			if (IsImmediate(offset, Type::U32) && offset.U32() == 0u) {
-				return high_zero | operand(0);
+			if (IsImmediate(offset, Type::U32) && offset.U32() < 32u) {
+				return high_zero | (operand(0) >> offset.U32());
 			}
 			return high_zero;
 		}
@@ -1290,13 +1312,13 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 		case ValueOpcode::IAdd32:
 			if (!FoldBinary(inst, [](uint32_t a, uint32_t b) { return a + b; }) &&
 			    !ReplaceBinaryIdentity(inst, Type::U32, 0u)) {
-				CancelAddSubConst<uint32_t, ValueOpcode::IAdd32, ValueOpcode::ISub32>(inst);
+				CancelAddSubConst<uint32_t, ValueOpcode::IAdd32, ValueOpcode::ISub32>(inst, set_arg);
 			}
 			return;
 		case ValueOpcode::IAdd64:
 			if (!FoldBinary(inst, [](uint64_t a, uint64_t b) { return a + b; }) &&
 			    !ReplaceBinaryIdentity(inst, Type::U64, 0u)) {
-				CancelAddSubConst<uint64_t, ValueOpcode::IAdd64, ValueOpcode::ISub64>(inst);
+				CancelAddSubConst<uint64_t, ValueOpcode::IAdd64, ValueOpcode::ISub64>(inst, set_arg);
 			}
 			return;
 		case ValueOpcode::ISub32: {
@@ -1308,7 +1330,7 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				Replace(inst, Arg(inst, 0));
 				return;
 			}
-			CancelSubConst<uint32_t, ValueOpcode::IAdd32, ValueOpcode::ISub32>(inst);
+			CancelSubConst<uint32_t, ValueOpcode::IAdd32, ValueOpcode::ISub32>(inst, set_arg);
 			return;
 		}
 		case ValueOpcode::ISub64: {
@@ -1320,7 +1342,7 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				Replace(inst, Arg(inst, 0));
 				return;
 			}
-			CancelSubConst<uint64_t, ValueOpcode::IAdd64, ValueOpcode::ISub64>(inst);
+			CancelSubConst<uint64_t, ValueOpcode::IAdd64, ValueOpcode::ISub64>(inst, set_arg);
 			return;
 		}
 		case ValueOpcode::IMul32:
@@ -1342,6 +1364,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 						return;
 					}
 				}
+				ReassociateBitwiseConst<uint32_t, ValueOpcode::IMul32>(
+				    inst, [](uint32_t a, uint32_t b) { return a * b; }, set_arg);
 			}
 			return;
 		case ValueOpcode::WqmU64: {

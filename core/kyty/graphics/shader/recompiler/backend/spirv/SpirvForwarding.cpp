@@ -278,8 +278,21 @@ private:
 			case spv::OpFunctionCall:
 			case spv::OpAccessChain:
 			case spv::OpInBoundsAccessChain:
+			case spv::OpPtrAccessChain:
+			case spv::OpConvertUToPtr:
+			case spv::OpConvertPtrToU:
+			case spv::OpCopyObject:
+			case spv::OpDot:
+			case spv::OpVectorTimesScalar:
+			case spv::OpAny:
+			case spv::OpAll:
+			case spv::OpSampledImage:
+			case spv::OpImage:
+			case spv::OpImageTexelPointer:
 			case spv::OpBranch:
 			case spv::OpReturnValue: return {0, n, true};
+			case spv::OpVectorShuffle:
+			case spv::OpCompositeInsert: return {0, std::min<uint32_t>(n, 2), true};
 			case spv::OpBranchConditional: return {0, std::min<uint32_t>(n, 3), true};
 			case spv::OpLoad:
 				return {0, std::min<uint32_t>(n, 1),
@@ -611,12 +624,18 @@ private:
 		switch (op) {
 			case spv::OpAccessChain:
 			case spv::OpInBoundsAccessChain:
+			case spv::OpPtrAccessChain:
 			case spv::OpCopyObject:
 			case spv::OpConvertPtrToU:
 			case spv::OpConvertUToPtr:
 			case spv::OpQuantizeToF16:
 			case spv::OpVectorShuffle:
-			case spv::OpCompositeInsert: return true;
+			case spv::OpCompositeInsert:
+			case spv::OpDot:
+			case spv::OpVectorTimesScalar:
+			case spv::OpAny:
+			case spv::OpAll:
+			case spv::OpSampledImage: return true;
 			default: return false;
 		}
 	}
