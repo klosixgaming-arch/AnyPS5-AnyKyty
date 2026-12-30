@@ -696,9 +696,13 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
 	}
-	if (IR::ForwardGuardedSelects(ir.blocks) != 0) {
-		IR::EliminateDeadCode(ir.blocks);
-	}
+	const auto stage_bit = 1u << static_cast<uint32_t>(ir.stage);
+	const bool allow_wqm_quad = options.profile != nullptr &&
+	                            (options.profile->subgroup_stages & stage_bit) != 0 &&
+	                            options.profile->subgroup_ballot &&
+	                            options.profile->subgroup_shuffle &&
+	                            options.profile->subgroup_quad;
+	(void)IR::ForwardGuardedSelects(ir, allow_wqm_quad);
 
 	std::vector<IR::Block*> bounded_walks;
 	if (!options.rt_emulation) {
