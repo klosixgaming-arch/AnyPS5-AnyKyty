@@ -67,17 +67,25 @@ struct Bvh8Emitter {
 		    array);
 		return TypePointer(s, spv::StorageClassPhysicalStorageBuffer, block);
 	}
-	std::array<uint32_t, 16> LoadBlock(uint32_t address) {
+	std::array<uint32_t, 4> LoadQuads(uint32_t address) {
 		const auto block    = Unary(s, spv::OpConvertUToPtr, QuadBlockPointerType(), address);
 		const auto ptr_type = TypePointer(s, spv::StorageClassPhysicalStorageBuffer, v4);
-		std::array<uint32_t, 16> words {};
+		std::array<uint32_t, 4> quads {};
 		for (uint32_t q = 0; q < 4; ++q) {
 			const auto ptr = s.builder.AllocateId();
 			s.builder.AddFunction(spv::OpAccessChain, ptr_type, ptr, block, C(0), C(q));
 			const auto vec = s.builder.AllocateId();
 			s.builder.AddFunction(spv::OpLoad, v4, vec, ptr, spv::MemoryAccessAlignedMask, 16u);
+			quads[q] = vec;
+		}
+		return quads;
+	}
+	std::array<uint32_t, 16> LoadBlock(uint32_t address) {
+		const auto               quads = LoadQuads(address);
+		std::array<uint32_t, 16> words {};
+		for (uint32_t q = 0; q < 4; ++q) {
 			for (uint32_t lane = 0; lane < 4; ++lane) {
-				words[q * 4 + lane] = Extract(u, vec, lane);
+				words[q * 4 + lane] = Extract(u, quads[q], lane);
 			}
 		}
 		return words;
@@ -224,13 +232,21 @@ void Bvh8Emitter::DefineBoxes() {
 	const auto result_type = s.builder.Type(spv::OpTypeStruct, v4, v4);
 	const auto a = Begin(boxes_function, "trinity_box_slot", result_type,
 	    std::array{w, w, b, b, u, u, f, v3, v3});
-	const auto first_words = LoadBlock(a[0]);
+	const auto first_quads = LoadQuads(a[0]);
 	const auto full = a[2], compressed = a[3];
 	const auto flags = a[4], descriptor = a[5], extent = a[6];
 	const auto org = Unpack3(a[7]), inverse = Unpack3(a[8]);
 	const auto zero = ConstantF32Value(s, 0.0f), infinity = ConstantF32(s, 0x7f800000);
 	const auto first_word = [&](uint32_t idx) {
-		return EmitIndexSwitch(s, idx, 16, u, [&](uint32_t k) { return first_words[k]; });
+		const auto quad_idx = Shr(idx, 2);
+		const auto lane_idx = And(idx, C(3));
+		const auto odd      = Ne(And(quad_idx, C(1)), C(0));
+		const auto q01      = Select(s, v4, odd, first_quads[1], first_quads[0]);
+		const auto q23      = Select(s, v4, odd, first_quads[3], first_quads[2]);
+		const auto q        = Select(s, v4, Binary(s, spv::OpULessThan, b, quad_idx, C(2)), q01, q23);
+		const auto val      = s.builder.AllocateId();
+		s.builder.AddFunction(spv::OpVectorExtractDynamic, u, val, q, lane_idx);
+		return val;
 	};
 	const auto packed = [&](uint32_t offset, uint32_t width) {
 		const auto word = Shr(offset, 5);
@@ -245,7 +261,7 @@ void Bvh8Emitter::DefineBoxes() {
 	const auto cont = s.builder.AllocateId(), merge = s.builder.AllocateId();
 	const auto initial_nodes = Make4(C(~0u), C(~0u), C(~0u), C(~0u));
 	const auto initial_keys = Make4(C(0x7f800000), C(0x7f800000), C(0x7f800000), C(0x7f800000));
-	const auto base = And(first_words[0], C(0x1fffffff));
+	const auto base = And(Extract(u, first_quads[0], 0), C(0x1fffffff));
 	s.builder.AddFunction(spv::OpBranch, header);
 	EmitLabel(s, header);
 	const auto child = s.builder.AllocateId(), prefix = s.builder.AllocateId();
@@ -260,8 +276,8 @@ void Bvh8Emitter::DefineBoxes() {
 	EmitLabel(s, body);
 	const auto child3 = Binary(s, spv::OpIMul, u, child, C(3));
 	const auto kind = packed(Add(C(29), child3), 3);
-	const auto direct_node =
-	    EmitIndexSwitch(s, child, 4, u, [&](uint32_t k) { return first_words[k]; });
+	const auto direct_node = s.builder.AllocateId();
+	s.builder.AddFunction(spv::OpVectorExtractDynamic, u, direct_node, first_quads[0], child);
 	const auto node = Choose(compressed, Or(Shl(prefix, 3), kind), direct_node);
 	const auto child_flags = Choose(compressed,
 	    And(packed(Add(C(41), Shl(child, 2)), 4), Choose(Eq(child, C(3)), C(7), C(15))), C(0));
@@ -272,8 +288,9 @@ void Bvh8Emitter::DefineBoxes() {
 	const auto box = EmitIndexSwitch(s, format, 3, bounds_type, [&](uint32_t encoding) {
 		std::array<uint32_t, 6> bounds;
 		if (encoding == 0) {
-			const auto yz = first_words[2];
-			const std::array exponents {Shr(first_words[1], 24), And(yz, C(255)), And(Shr(yz, 8), C(255))};
+			const auto yz = Extract(u, first_quads[0], 2);
+			const std::array exponents {Shr(Extract(u, first_quads[0], 1), 24), And(yz, C(255)),
+			                            And(Shr(yz, 8), C(255))};
 			const auto stride = Binary(s, spv::OpIMul, u, child, C(108));
 			for (uint32_t component = 0; component < 6; ++component) {
 				const auto offset = Add(C(80 + component * 18), stride);

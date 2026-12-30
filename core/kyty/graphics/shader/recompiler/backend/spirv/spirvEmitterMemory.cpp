@@ -3484,15 +3484,38 @@ void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t component
 	    !mem.IsCoherentBufferPairStore(inst.GetOpcode());
 	if (direct_raw) {
 		EmitBufferAccess(ctx, inst, mem, 0u, [&](const auto& selected, const auto& resource) {
+			const auto packed         = StorageBufferPackedStride(state, selected);
+			const bool static_swizzle = (packed & IR::BufferStrideMask) != 0u && (packed & (1u << 14u)) != 0u;
+			const bool runtime_addr   = (packed & IR::RuntimeBufferAddressing) != 0u;
 			if (components > 1u && resource.object_pointer != 0u && !selected.idxen &&
 			    !selected.typed && !selected.formatted && selected.kind == IR::ResourceKind::Buffer &&
-			    !resource.physical && resource.element_bits == 32u) {
-				const auto base_mem   = RebaseRawComponent(selected, 0u);
-				const auto base_index = DwordIndex(ctx, inst, base_mem, resource.byte_offset);
+			    !resource.physical && resource.element_bits == 32u && !static_swizzle && !runtime_addr &&
+			    selected.offset <= UINT32_MAX - (components - 1u) * 4u) {
+				const auto base_mem = RebaseRawComponent(selected, 0u);
+				const auto raw_base = BufferByteAddress(ctx, inst, base_mem);
+				const auto raw_last = Binary(state, spv::OpIAdd, TypeU32(state), raw_base,
+				                             ConstantU32(state, (components - 1u) * 4u));
+				auto       no_wrap  = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), raw_last, raw_base);
+				auto       base_byte = raw_base;
+				const auto prefix =
+				    resource.byte_offset != 0u
+				        ? resource.byte_offset
+				        : (state.program.table_mode
+				               ? ConstantU32(state, 0u)
+				               : state.memory_byte_offsets[state.program.info.buffers.at(base_mem.resource).descriptor_index]);
+				if (prefix != ConstantU32(state, 0u)) {
+					base_byte            = Binary(state, spv::OpIAdd, TypeU32(state), raw_base, prefix);
+					const auto last_byte = Binary(state, spv::OpIAdd, TypeU32(state), raw_last, prefix);
+					no_wrap              = AndCondition(
+                        state, no_wrap,
+                        AndCondition(state,
+                                     Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), base_byte, raw_base),
+                                     Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), last_byte, raw_last)));
+				}
+				const auto base_index =
+				    Binary(state, spv::OpShiftRightLogical, TypeU32(state), base_byte, ConstantU32(state, 2u));
 				const auto last_index =
 				    Binary(state, spv::OpIAdd, TypeU32(state), base_index, ConstantU32(state, components - 1u));
-				const auto no_wrap =
-				    Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), last_index, base_index);
 				const auto last_in_bounds = BufferIndexInBounds(
 				    ctx, inst, base_mem, resource,
 				    StorageBufferElementInBounds(state, base_mem, resource, last_index),
