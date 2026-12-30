@@ -364,6 +364,22 @@ void TestReceiptAndNeeded(const fs::path& dir) {
 	      "listed use-order rank wins over MappedRank and archive tier");
 	Check(PipelineCache::ArchiveRankBase + 3u > PipelineCache::MappedRank,
 	      "unmapped archive tier rank remains above MappedRank promotion threshold");
+	Check(UnrealIoStorePriorityTier("paks/global.utoc") == 0u,
+	      "IoStore global.utoc gets priority tier 0");
+	Check(UnrealIoStorePriorityTier("paks/pakchunk0-ps5.utoc") == 1u,
+	      "IoStore pakchunk0-ps5.utoc gets priority tier 1");
+	Check(UnrealIoStorePriorityTier("paks/pakchunk2-ps5.ucas") == 3u,
+	      "IoStore pakchunk2-ps5.ucas gets priority tier 3");
+	Check(UnrealIoStorePriorityTier("paks/pakchunk0-ps5.pak") == 255u,
+	      "non-IoStore file gets IoStore priority tier 255");
+	Check(BetterArchiveOrder({0u, 50u, 100u}, {1u, 0u, 100u}),
+	      "tier 0 beats tier 1 even with higher entry index");
+	Check(BetterArchiveOrder({1u, 0u, 100u}, {1u, 10u, 100u}),
+	      "earlier entry index beats later entry index within same tier");
+	Check(BetterArchiveOrder({1u, 99u, 100u}, {2u, 0u, 100u}),
+	      "tier 1 beats tier 2");
+	Check(BetterArchiveOrder({2u, 0u, 100u}, {255u, 0u, 100u}),
+	      "archived entry beats non-archive tier 255");
 
 	const fs::path stale_path = StaleComputePath(cache_dir, stem);
 	const std::unordered_set<uint64_t> stale_ids {0x1111111111111111ull, 0xabcdef0123456789ull};

@@ -314,6 +314,128 @@ def program_recipes(binary, wrapper, work, assets, shader):
         assert lines[-1] == '1 modules, recipe status {0: 1}', lines
     finally:
         shutil.rmtree(root, ignore_errors=True)
+    shader_order_metadata(binary, wrapper, work)
+
+
+def create_multi_archive(shaders):
+    def lz4_literal(blob):
+        extra = len(blob) - 15
+        return b'\xf0' + b'\xff' * (extra // 255) + bytes([extra % 255]) + blob
+    packed = [lz4_literal(s) for s in shaders]
+    body = bytearray()
+    entries = bytearray()
+    for raw, comp in zip(shaders, packed):
+        entries += struct.pack('<QIIB', len(body), len(comp), len(raw), 0)
+        body += comp
+    return (struct.pack('<5I', 2, 0, 0, 0, len(shaders)) + bytes(entries)
+            + struct.pack('<2I', 0, 0) + bytes(body))
+
+
+def shader_order_metadata(binary, wrapper, work):
+    assets = work / 'order-assets'
+    assets.mkdir()
+    s0 = create_compute_shader(code=(0xBF810000, 10, 0, 0))
+    s1 = create_compute_shader(code=(0xBF810000, 11, 0, 0))
+    (assets / 'ShaderArchive-Game_Chunk0-SF_PS5.ushaderbytecode').write_bytes(create_multi_archive([s0, s1]))
+    (assets / 'ShaderArchive-Global-SF_PS5.ushaderbytecode').write_bytes(create_archive(s1))
+    out = work / 'order-inventory'
+    subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', assets, out], check=True)
+    order_lines = (out / 'shader-order.txt').read_text(encoding='utf-8').splitlines()
+    assert order_lines[0] == '# kyty shader order v1', order_lines
+    rows = [line.split() for line in order_lines[1:]]
+    assert len(rows) == 2, rows
+    assert int(rows[0][1]) == 0 and int(rows[0][2]) == 0 and int(rows[0][3]) == 1, rows
+    assert int(rows[1][1]) == 1 and int(rows[1][2]) == 0 and int(rows[1][3]) == 2, rows
+
+    global_only = work / 'order-global-only'
+    global_only.mkdir()
+    (global_only / 'ShaderArchive-Global-SF_PS5.ushaderbytecode').write_bytes(create_archive(s1))
+    global_out = work / 'order-global-inventory'
+    subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', global_only, global_out], check=True)
+    g_rows = [line.split() for line in (global_out / 'shader-order.txt').read_text(encoding='utf-8').splitlines()[1:]]
+    assert len(g_rows) == 1 and g_rows[0][0] == rows[0][0], (g_rows, rows)
+    assert rows[0][0] != rows[1][0], rows
+
+    pak_assets = work / 'order-pak-assets'
+    pak_assets.mkdir()
+    (pak_assets / 'pakchunk0-PS5.pak').write_bytes(
+        create_pak('ShaderArchive-Game_Chunk0-SF_PS5.ushaderbytecode', create_archive(s0)))
+    pak_out = work / 'order-pak-inventory'
+    subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', pak_assets, pak_out], check=True)
+    p_rows = [line.split() for line in (pak_out / 'shader-order.txt').read_text(encoding='utf-8').splitlines()[1:]]
+    assert len(p_rows) == 1 and p_rows[0][0] == rows[1][0] and int(p_rows[0][1]) == 1, (p_rows, rows)
+
+    def make_iostore_lib(group_id, payload_len):
+        return (
+            struct.pack('<III', 1, 0, 0)
+            + struct.pack('<I', 1) + group_id
+            + struct.pack('<II', 0, 0)
+            + struct.pack('<I', 1) + struct.pack('<IIII', 0, 0, payload_len, payload_len)
+            + struct.pack('<I', 0)
+        )
+
+    def create_iostore_pair(toc_path, ucas_path, payloads):
+        block_size = 4096
+        chunks = []
+        for idx, payload in enumerate(payloads):
+            grp_id = struct.pack('<11sB', f'grp{idx:08d}'.encode('ascii'), 9)
+            lib_id = struct.pack('<11sB', f'lib{idx:08d}'.encode('ascii'), 8)
+            chunks.append((lib_id, make_iostore_lib(grp_id, len(payload))))
+            chunks.append((grp_id, payload))
+        ids = bytearray()
+        spans = bytearray()
+        blocks = bytearray()
+        ucas = bytearray()
+        for idx, (cid, data) in enumerate(chunks):
+            offset = idx * block_size
+            ids += cid
+            spans += offset.to_bytes(5, 'big') + len(data).to_bytes(5, 'big')
+            blocks += offset.to_bytes(5, 'little') + len(data).to_bytes(3, 'little') + len(data).to_bytes(3, 'little') + b'\x00'
+            ucas += data + b'\x00' * (block_size - len(data))
+        header = bytearray(144)
+        header[0:16] = b'-==--==--==--==-'
+        header[16] = 3
+        struct.pack_into('<7I', header, 20, 144, len(chunks), len(chunks), 12, 0, 0, block_size)
+        struct.pack_into('<I', header, 52, 1)
+        toc_path.write_bytes(bytes(header) + bytes(ids) + bytes(spans) + bytes(blocks))
+        ucas_path.write_bytes(bytes(ucas))
+
+    io_assets = work / 'order-iostore-assets'
+    io_assets.mkdir()
+    create_iostore_pair(io_assets / 'pakchunk2-ps5.utoc', io_assets / 'pakchunk2-ps5.ucas', [s0, s1])
+    io_out = work / 'order-iostore-inventory'
+    subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', io_assets, io_out], check=True)
+    io_rows = [line.split() for line in (io_out / 'shader-order.txt').read_text(encoding='utf-8').splitlines()[1:]]
+    assert len(io_rows) == 2, io_rows
+    assert [r[0] for r in io_rows] == [rows[1][0], rows[0][0]], (io_rows, rows)
+    assert int(io_rows[0][1]) == 3 and int(io_rows[0][2]) == 0 and int(io_rows[0][3]) == 2, io_rows
+    assert int(io_rows[1][1]) == 3 and int(io_rows[1][2]) == 1 and int(io_rows[1][3]) == 2, io_rows
+    assert b'\r' not in (io_out / 'shader-order.txt').read_bytes()
+
+    def create_multi_pak(items):
+        stored = bytearray()
+        index_entries = bytearray()
+        for name, payload in items:
+            raw_name = name.encode() + b'\0'
+            entry_header = struct.pack('<3QI', len(stored), len(payload), len(payload), 0) + bytes(20) + struct.pack('<BI', 0, 0)
+            stored += entry_header + payload
+            index_entries += struct.pack('<I', len(raw_name)) + raw_name + entry_header
+        index = struct.pack('<I', 1) + b'\0' + struct.pack('<I', len(items)) + bytes(index_entries)
+        trailer = struct.pack('<2I2Q', 0x5A6F12E1, 3, len(stored), len(index)) + bytes(20)
+        return bytes(stored) + index + trailer
+
+    inline_assets = work / 'order-inline-pak-assets'
+    inline_assets.mkdir()
+    (inline_assets / 'pakchunk0-PS5.pak').write_bytes(create_multi_pak([('a.uexp', s0), ('b.uexp', s1)]))
+    inline_out = work / 'order-inline-pak-inventory'
+    subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', inline_assets, inline_out], check=True)
+    inline_bytes = (inline_out / 'shader-order.txt').read_bytes()
+    assert b'\r' not in inline_bytes
+    inline_rows = [line.split() for line in inline_bytes.decode('utf-8').splitlines()[1:]]
+    assert len(inline_rows) == 2, inline_rows
+    assert [int(r[1]) for r in inline_rows] == [1, 1], inline_rows
+    assert [int(r[2]) for r in inline_rows] == [0, 1], inline_rows
+    assert [int(r[3]) for r in inline_rows] == [0, 0], inline_rows
 
 
 if __name__ == '__main__':

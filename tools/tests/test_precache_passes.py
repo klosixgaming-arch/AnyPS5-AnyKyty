@@ -283,15 +283,56 @@ class PrecachePassesTest(unittest.TestCase):
             make_code_store(store, self.words.items())
             manifest = root / 'a.kpm'
             manifest.write_text('\n'.join(self.manifest_lines) + '\n', encoding='utf-8')
-            for flag in (['--max-words', '0'], ['--budget', '0'], ['--workers', '0'], ['--driver-jobs', '0']):
+            for flag in (['--max-words', '0'], ['--budget', '0'], ['--workers', '0'], ['--driver-jobs', '0'],
+                         ['--cs-small-full-limit', '-1'], ['--cs-small-max-words', '0'],
+                         ['--tier0-cs-max-words', '0'], ['--cs-prefix-pct', '-1'], ['--cs-prefix-pct', '101'],
+                         ['--gfx-prefix-pct', '-1'], ['--gfx-prefix-pct', '101'], ['--max-tier', '-1'],
+                         ['--size-order', '--archive-order']):
                 res = subprocess.run([sys.executable, str(PRECACHE), 'driver', str(root), *flag],
                                      capture_output=True, text=True)
                 self.assertEqual(res.returncode, 2, flag)
+            missing_order = root / 'missing.order'
+            work = root / 'work'
+            cache = work / '_PipelineCache'
+            cache.mkdir(parents=True)
+            stem = 'PPSA00001_01.000.000'
+            make_code_store(cache / f'{stem}.code', self.words.items())
+            (cache / f'{stem}.shared.kpm').write_text('\n'.join(self.manifest_lines) + '\n', encoding='utf-8')
+            fake_bin, _ = make_fake_binary(root)
+            res = subprocess.run([
+                sys.executable, str(PRECACHE), '--binary', str(fake_bin), 'driver', str(work),
+                '--order-file', str(missing_order),
+            ], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2)
+            res = subprocess.run([
+                sys.executable, str(PRECACHE), 'filter', str(store), str(manifest),
+                '--output', str(root / 'out.kpm'), '--order-file', str(missing_order),
+            ], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2)
+            res = subprocess.run([
+                sys.executable, str(PRECACHE), 'filter', str(store), str(manifest),
+                '--output', str(root / 'out.kpm'), '--archive-order',
+            ], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2)
             res = subprocess.run([
                 sys.executable, str(PRECACHE), 'filter', str(store), str(manifest),
                 '--output', str(root / 'out.kpm'), '--select', str(bad_sel),
             ], capture_output=True, text=True)
             self.assertEqual(res.returncode, 2)
+
+            split_order = {
+                'aaaaaaaaaaaaaaaa': (0, 0, 1),
+                self.h_vs: (2, 0, 1),
+            }
+            split_lines = [
+                '# kyty pipeline manifest v1',
+                f'M 000000000001 vs code={self.h_vs}',
+            ]
+            split_text, split_stats, _ = self.mod['filter_manifest'](
+                split_lines, word_counts=self.words, order_map=split_order, ready_to_play=True,
+            )
+            self.assertEqual(split_stats['modules_out'], 0)
+            self.assertNotIn(self.h_vs, split_text)
 
     def test_filter_subcommand_writes_manifest_and_use_order(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -648,6 +689,307 @@ class PrecachePassesTest(unittest.TestCase):
             self.assertEqual(m_stats['pipelines_in'], 1)
             self.assertEqual(m_stats['pipelines_out'], 0)
             self.assertNotIn('P c0=R8Unorm', filtered['empty_refs.kpm'])
+
+    def _make_rtp_fixture(self, root):
+        words = {
+            '00000000000000a1': 256,
+            '00000000000000a2': 4096,
+            '00000000000000b1': 300,
+            '00000000000000c1': 500,
+            '00000000000000c2': 500,
+            '00000000000000c3': 500,
+            '00000000000000c4': 500,
+            '00000000000000d1': 400,
+            '00000000000000d2': 400,
+            '00000000000000d3': 400,
+            '00000000000000d4': 400,
+            '00000000000000e1': 100,
+        }
+        manifest_lines = [
+            '# kyty pipeline manifest v1',
+            'M 000000000001 cs code=00000000000000a1 t=64,1,1',
+            'M 000000000002 cs code=00000000000000a2 t=64,1,1',
+            'M 000000000003 vs code=00000000000000b1',
+            'M 000000000004 cs code=00000000000000c1 t=64,1,1',
+            'M 000000000005 cs code=00000000000000c2 t=64,1,1',
+            'M 000000000006 cs code=00000000000000c3 t=64,1,1',
+            'M 000000000007 cs code=00000000000000c4 t=64,1,1',
+            'M 000000000008 ps code=00000000000000d1',
+            'M 000000000009 ps code=00000000000000d2',
+            'M 000000000010 ps code=00000000000000d3',
+            'M 000000000011 ps code=00000000000000d4',
+            'M 000000000012 cs code=00000000000000e1 t=64,1,1',
+        ]
+        order_text = '\n'.join([
+            '# kyty shader order v1',
+            '00000000000000a1 0 0 2',
+            '00000000000000a2 0 1 2',
+            '00000000000000b1 0 0 1',
+            '00000000000000c1 1 0 4',
+            '00000000000000c2 1 1 4',
+            '00000000000000c3 1 2 4',
+            '00000000000000c4 1 3 4',
+            '00000000000000d1 1 0 4',
+            '00000000000000d2 1 1 4',
+            '00000000000000d3 1 2 4',
+            '00000000000000d4 1 3 4',
+            '00000000000000e1 2 0 1',
+        ]) + '\n'
+        order_path = root / 'PPSA00001_01.000.000.order'
+        order_path.write_text(order_text, encoding='utf-8')
+        return words, manifest_lines, order_path
+
+    def test_archive_order_ranks_by_tier_and_entry_idx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            words, manifest_lines, order_path = self._make_rtp_fixture(root)
+            order_map = self.mod['read_shader_order'](order_path)
+            text, stats, ordered = self.mod['filter_manifest'](
+                manifest_lines, word_counts=words, order_map=order_map, archive_order=True)
+            self.assertEqual(stats['modules_out'], 12)
+            self.assertEqual(ordered[:4], [
+                '00000000000000b1',
+                '00000000000000a1',
+                '00000000000000a2',
+                '00000000000000d1',
+            ])
+            self.assertEqual(ordered[-1], '00000000000000e1')
+            self.assertIn('00000000000000e1', text)
+
+    def test_ready_to_play_tiered_unreal_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            words, manifest_lines, order_path = self._make_rtp_fixture(root)
+            order_map = self.mod['read_shader_order'](order_path)
+            text, stats, ordered = self.mod['filter_manifest'](
+                manifest_lines, word_counts=words, order_map=order_map, ready_to_play=True)
+            self.assertEqual(stats['modules_out'], 9)
+            self.assertIn('00000000000000a1', ordered)
+            self.assertIn('00000000000000a2', ordered)
+            self.assertIn('00000000000000b1', ordered)
+            self.assertIn('00000000000000c1', ordered)
+            self.assertIn('00000000000000c2', ordered)
+            self.assertIn('00000000000000c3', ordered)
+            self.assertIn('00000000000000c4', ordered)
+            self.assertIn('00000000000000d1', ordered)
+            self.assertIn('00000000000000d2', ordered)
+            self.assertNotIn('00000000000000d3', text)
+            self.assertNotIn('00000000000000d4', text)
+            self.assertNotIn('00000000000000e1', text)
+
+    def test_ready_to_play_large_tier1_cs_keeps_prefix_plus_small_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            words, manifest_lines, order_path = self._make_rtp_fixture(root)
+            words['00000000000000c1'] = 2400
+            words['00000000000000c2'] = 2400
+            words['00000000000000c3'] = 2400
+            words['00000000000000c4'] = 1200
+            order_map = self.mod['read_shader_order'](order_path)
+            text, stats, ordered = self.mod['filter_manifest'](
+                manifest_lines, word_counts=words, order_map=order_map, ready_to_play=True,
+                cs_small_full_limit=2)
+            self.assertIn('00000000000000a2', ordered)
+            self.assertIn('00000000000000c1', ordered)
+            self.assertIn('00000000000000c2', ordered)
+            self.assertNotIn('00000000000000c3', text)
+            self.assertIn('00000000000000c4', ordered)
+            self.assertIn('00000000000000d1', ordered)
+            self.assertIn('00000000000000d2', ordered)
+            self.assertNotIn('00000000000000d3', text)
+            self.assertNotIn('00000000000000e1', text)
+
+    def test_ready_to_play_non_tiered_fallback(self):
+        words = {f'{i:016x}': 2000 for i in range(1, 1511)}
+        manifest_lines = ['# kyty pipeline manifest v1']
+        for i in range(1, 1506):
+            manifest_lines.append(f'M {i:012x} cs code={i:016x} t=64,1,1')
+        for i in range(1506, 1511):
+            manifest_lines.append(f'M {i:012x} ps code={i:016x}')
+        order_map = {f'{i:016x}': (255, i - 1, 1510) for i in range(1, 1511)}
+        text, stats, ordered = self.mod['filter_manifest'](
+            manifest_lines, word_counts=words, order_map=order_map, ready_to_play=True)
+        self.assertEqual(stats['modules_out'], 1510)
+        self.assertEqual(ordered, [])
+        self.assertIn('code=00000000000005e2', text)
+        self.assertIn('code=00000000000005e6', text)
+        with self.assertRaises(ValueError):
+            self.mod['filter_manifest'](manifest_lines, word_counts=words, order_map=None, max_tier=1)
+        text_fallback, stats_fb, _ = self.mod['filter_manifest'](
+            manifest_lines, word_counts=words, order_map=None, ready_to_play=True)
+        self.assertEqual(stats_fb['modules_out'], 1510)
+        self.assertIn('code=00000000000005e6', text_fallback)
+
+    def test_driver_ready_to_play_auto_detects_order_and_compute_binaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / 'work'
+            cache = work / '_PipelineCache'
+            cache.mkdir(parents=True)
+            stem = 'PPSA00001_01.000.000'
+            words, manifest_lines, src_order = self._make_rtp_fixture(root)
+            make_code_store(cache / f'{stem}.code', words.items())
+            shared = cache / f'{stem}.shared.kpm'
+            original_text = '\n'.join(manifest_lines) + '\n'
+            shared.write_text(original_text, encoding='utf-8')
+            (cache / f'{stem}.order').write_text(src_order.read_text(encoding='utf-8'), encoding='utf-8')
+            fake_bin, record = make_fake_binary(root)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('KYTY_PRECACHE_')}
+            env['FAKE_RC'] = '0'
+            res = subprocess.run([
+                sys.executable, str(PRECACHE), '--binary', str(fake_bin), 'driver', str(work),
+                '--ready-to-play',
+            ], capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(shared.read_text(encoding='utf-8'), original_text)
+            info = json.loads(record.read_text(encoding='utf-8'))
+            self.assertIn('--compute-binaries-best-effort', info['argv'])
+            self.assertNotIn('--compute-binaries', info['argv'])
+            self.assertIn('00000000000000a2', info['manifest'])
+            self.assertIn('00000000000000c1', info['manifest'])
+            self.assertIn('00000000000000c4', info['manifest'])
+            self.assertNotIn('00000000000000d3', info['manifest'])
+            self.assertNotIn('00000000000000e1', info['manifest'])
+            self.assertIsNotNone(info['use'])
+            self.assertIn('00000000000000a1', info['use'])
+
+    def test_driver_ready_to_play_split_compute_and_graphics_manifests_via_manifest_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / 'work'
+            cache = work / '_PipelineCache'
+            cache.mkdir(parents=True)
+            stem = 'PPSA00001_01.000.000'
+            words, manifest_lines, src_order = self._make_rtp_fixture(root)
+            make_code_store(cache / f'{stem}.code', words.items())
+            header = manifest_lines[0]
+            cs_lines = [header, *(l for l in manifest_lines[1:] if ' cs ' in l)]
+            gfx_lines = [header, *(l for l in manifest_lines[1:] if ' cs ' not in l)]
+            comp = cache / f'{stem}.compute.kpm'
+            gfx = cache / f'{stem}.graphics.kpm'
+            comp_orig = '\n'.join(cs_lines) + '\n'
+            gfx_orig = '\n'.join(gfx_lines) + '\n'
+            comp.write_text(comp_orig, encoding='utf-8')
+            gfx.write_text(gfx_orig, encoding='utf-8')
+            (cache / f'{stem}.order').write_text(src_order.read_text(encoding='utf-8'), encoding='utf-8')
+            fake_bin, record = make_fake_binary(root)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('KYTY_PRECACHE_')}
+            env['FAKE_RC'] = '0'
+            res = subprocess.run([
+                sys.executable, str(PRECACHE), '--binary', str(fake_bin), 'driver', str(work),
+                '--ready-to-play',
+            ], capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(comp.read_text(encoding='utf-8'), comp_orig)
+            self.assertEqual(gfx.read_text(encoding='utf-8'), gfx_orig)
+            info = json.loads(record.read_text(encoding='utf-8'))
+            self.assertIn('--manifest-dir', info['argv'])
+            self.assertIn('--compute-binaries-best-effort', info['argv'])
+            self.assertNotIn('--compute-binaries', info['argv'])
+            self.assertEqual(sorted(info['manifests'].keys()), [f'{stem}.compute.kpm', f'{stem}.graphics.kpm'])
+            self.assertIn('00000000000000a1', info['manifests'][f'{stem}.compute.kpm'])
+            self.assertIn('00000000000000a2', info['manifests'][f'{stem}.compute.kpm'])
+            self.assertIn('00000000000000c1', info['manifests'][f'{stem}.compute.kpm'])
+            self.assertIn('00000000000000c4', info['manifests'][f'{stem}.compute.kpm'])
+            self.assertIn('00000000000000b1', info['manifests'][f'{stem}.graphics.kpm'])
+            self.assertIn('00000000000000d1', info['manifests'][f'{stem}.graphics.kpm'])
+            self.assertNotIn('00000000000000d3', info['manifests'][f'{stem}.graphics.kpm'])
+
+    def test_driver_ready_to_play_split_manifests_large_tier1_cs_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / 'work'
+            cache = work / '_PipelineCache'
+            cache.mkdir(parents=True)
+            stem = 'PPSA00001_01.000.000'
+            words, manifest_lines, src_order = self._make_rtp_fixture(root)
+            words['00000000000000c1'] = 2400
+            words['00000000000000c2'] = 2400
+            words['00000000000000c3'] = 2400
+            words['00000000000000c4'] = 1200
+            make_code_store(cache / f'{stem}.code', words.items())
+            header = manifest_lines[0]
+            cs_lines = [header, *(l for l in manifest_lines[1:] if ' cs ' in l)]
+            gfx_lines = [header, *(l for l in manifest_lines[1:] if ' cs ' not in l)]
+            (cache / f'{stem}.compute.kpm').write_text('\n'.join(cs_lines) + '\n', encoding='utf-8')
+            (cache / f'{stem}.graphics.kpm').write_text('\n'.join(gfx_lines) + '\n', encoding='utf-8')
+            (cache / f'{stem}.order').write_text(src_order.read_text(encoding='utf-8'), encoding='utf-8')
+            fake_bin, record = make_fake_binary(root)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('KYTY_PRECACHE_')}
+            env['FAKE_RC'] = '0'
+            res = subprocess.run([
+                sys.executable, str(PRECACHE), '--binary', str(fake_bin), 'driver', str(work),
+                '--ready-to-play', '--cs-small-full-limit', '2',
+            ], capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            info = json.loads(record.read_text(encoding='utf-8'))
+            cs_out = info['manifests'][f'{stem}.compute.kpm']
+            gfx_out = info['manifests'][f'{stem}.graphics.kpm']
+            self.assertIn('00000000000000a2', cs_out)
+            self.assertIn('00000000000000c1', cs_out)
+            self.assertIn('00000000000000c2', cs_out)
+            self.assertNotIn('00000000000000c3', cs_out)
+            self.assertIn('00000000000000c4', cs_out)
+            self.assertIn('00000000000000b1', gfx_out)
+            self.assertIn('00000000000000d1', gfx_out)
+            self.assertIn('00000000000000d2', gfx_out)
+            self.assertNotIn('00000000000000d3', gfx_out)
+
+    def test_ready_to_play_compute_binaries_opt_out_and_standalone_cs_small_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / 'work'
+            cache = work / '_PipelineCache'
+            cache.mkdir(parents=True)
+            stem = 'PPSA00001_01.000.000'
+            words, manifest_lines, src_order = self._make_rtp_fixture(root)
+            make_code_store(cache / f'{stem}.code', words.items())
+            (cache / f'{stem}.shared.kpm').write_text('\n'.join(manifest_lines) + '\n', encoding='utf-8')
+            (cache / f'{stem}.order').write_text(src_order.read_text(encoding='utf-8'), encoding='utf-8')
+            fake_bin, record = make_fake_binary(root)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('KYTY_PRECACHE_')}
+            env['FAKE_RC'] = '0'
+
+            res_no = subprocess.run([
+                sys.executable, str(PRECACHE), '--binary', str(fake_bin), 'driver', str(work),
+                '--ready-to-play', '--no-compute-binaries',
+            ], capture_output=True, text=True, env=env)
+            self.assertEqual(res_no.returncode, 0, res_no.stderr)
+            argv_no = json.loads(record.read_text(encoding='utf-8'))['argv']
+            self.assertNotIn('--compute-binaries', argv_no)
+            self.assertNotIn('--compute-binaries-best-effort', argv_no)
+
+            res_req = subprocess.run([
+                sys.executable, str(PRECACHE), '--binary', str(fake_bin), 'driver', str(work),
+                '--ready-to-play', '--compute-binaries',
+            ], capture_output=True, text=True, env=env)
+            self.assertEqual(res_req.returncode, 0, res_req.stderr)
+            argv_req = json.loads(record.read_text(encoding='utf-8'))['argv']
+            self.assertIn('--compute-binaries', argv_req)
+            self.assertNotIn('--compute-binaries-best-effort', argv_req)
+
+            for bad_flag in (('--cs-small-max-words', '1200'), ('--cs-small-full-limit', '100')):
+                res_bad = subprocess.run([
+                    sys.executable, str(PRECACHE), '--binary', str(fake_bin), 'driver', str(work),
+                    *bad_flag,
+                ], capture_output=True, text=True, env=env)
+                self.assertEqual(res_bad.returncode, 2, res_bad.stderr)
+                self.assertIn('require --ready-to-play or --cs-prefix-pct', res_bad.stderr)
+
+            bad_utf8 = root / 'bad-utf8.order'
+            bad_utf8.write_bytes(b'# kyty shader order v1\n\xff\xfe\n')
+            with self.assertRaises(ValueError):
+                self.mod['read_shader_order'](bad_utf8)
+
+            overflow_idx = root / 'overflow-idx.order'
+            overflow_idx.write_text('# kyty shader order v1\n0000000000000001 1 4294967296 10\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                self.mod['read_shader_order'](overflow_idx)
+
+            overflow_cnt = root / 'overflow-cnt.order'
+            overflow_cnt.write_text('# kyty shader order v1\n0000000000000001 1 0 4294967296\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                self.mod['read_shader_order'](overflow_cnt)
 
 
 if __name__ == '__main__':
