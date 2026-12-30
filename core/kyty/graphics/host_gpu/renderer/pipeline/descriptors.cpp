@@ -5150,41 +5150,42 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 					}
 					m_compute_buffer_view_registration = cache.RegistrationEpoch();
 				}
-				auto* const    current_mirror_buf = cache.MirrorBuffer();
-				const uint64_t insert_global_cpu  = use_ro_cache ? RegionManager::GlobalCpuModificationEpoch() : 0u;
-				const uint64_t insert_cpu_epoch   = use_ro_cache ? cache.CpuModificationEpoch(lookup_addr, lookup_size) : 0u;
+				auto* const current_mirror_buf = cache.MirrorBuffer();
 				if (use_ro_cache && mirror != nullptr && current_mirror_buf != nullptr &&
 				    prepared.buffers[index].buffer == current_mirror_buf->Handle() &&
-				    prepared.buffers[index].buffer != stream_handle && insert_cpu_epoch != 0u &&
-				    !cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
-					auto&   set = m_compute_buffer_views[compute_set];
-					uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
-					if (set[0].generation == m_compute_buffer_view_gen &&
-					    set[0].address == source.address && set[0].size == source.size &&
-					    set[0].reach_address == reach_addr && set[0].reach_size == reach_size &&
-					    set[0].flags == flags) {
-						way = 0u;
-					} else if (set[1].generation == m_compute_buffer_view_gen &&
-					           set[1].address == source.address && set[1].size == source.size &&
-					           set[1].reach_address == reach_addr && set[1].reach_size == reach_size &&
-					           set[1].flags == flags) {
-						way = 1u;
-					} else {
-						m_compute_buffer_view_way[compute_set] = static_cast<uint8_t>(way ^ 1u);
+				    prepared.buffers[index].buffer != stream_handle) {
+					const uint64_t insert_global_cpu = RegionManager::GlobalCpuModificationEpoch();
+					const uint64_t insert_cpu_epoch  = cache.CpuModificationEpoch(lookup_addr, lookup_size);
+					if (insert_cpu_epoch != 0u && !cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
+						auto&   set = m_compute_buffer_views[compute_set];
+						uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
+						if (set[0].generation == m_compute_buffer_view_gen &&
+						    set[0].address == source.address && set[0].size == source.size &&
+						    set[0].reach_address == reach_addr && set[0].reach_size == reach_size &&
+						    set[0].flags == flags) {
+							way = 0u;
+						} else if (set[1].generation == m_compute_buffer_view_gen &&
+						           set[1].address == source.address && set[1].size == source.size &&
+						           set[1].reach_address == reach_addr && set[1].reach_size == reach_size &&
+						           set[1].flags == flags) {
+							way = 1u;
+						} else {
+							m_compute_buffer_view_way[compute_set] = static_cast<uint8_t>(way ^ 1u);
+						}
+						set[way] = {
+						    .address          = source.address,
+						    .size             = source.size,
+						    .reach_address    = reach_addr,
+						    .reach_size       = reach_size,
+						    .gpu_epoch        = cache.GpuWriteGeneration(),
+						    .cpu_epoch        = insert_cpu_epoch,
+						    .global_cpu_epoch = insert_global_cpu,
+						    .generation       = m_compute_buffer_view_gen,
+						    .flags            = flags,
+						    .offset           = buffer_offset,
+						    .view             = prepared.buffers[index],
+						};
 					}
-					set[way] = {
-					    .address          = source.address,
-					    .size             = source.size,
-					    .reach_address    = reach_addr,
-					    .reach_size       = reach_size,
-					    .gpu_epoch        = cache.GpuWriteGeneration(),
-					    .cpu_epoch        = insert_cpu_epoch,
-					    .global_cpu_epoch = insert_global_cpu,
-					    .generation       = m_compute_buffer_view_gen,
-					    .flags            = flags,
-					    .offset           = buffer_offset,
-					    .view             = prepared.buffers[index],
-					};
 				}
 				if (share && !reach && m_draw_buffer_view_count < m_draw_buffer_views.size()) {
 					m_draw_buffer_views[m_draw_buffer_view_count++] = {source.address, source.size, flags, buffer_offset,
@@ -6505,51 +6506,63 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					}
 				}
 				if (!has_stream_upload) {
-					snapshot_ok = true;
-					m_table_non_table_bytes.clear();
-					const auto append_u32 = [&](uint32_t v) {
-						const auto at = m_table_non_table_bytes.size();
-						m_table_non_table_bytes.resize(at + sizeof(v));
-						std::memcpy(m_table_non_table_bytes.data() + at, &v, sizeof(v));
-					};
-					const auto append_u64 = [&](uint64_t v) {
-						const auto at = m_table_non_table_bytes.size();
-						m_table_non_table_bytes.resize(at + sizeof(v));
-						std::memcpy(m_table_non_table_bytes.data() + at, &v, sizeof(v));
-					};
+					snapshot_ok        = true;
+					size_t total_bytes = 0;
 					for (const auto& w: m_descriptor_writes) {
 						if (w.pNext != nullptr) {
 							snapshot_ok = false;
 							break;
 						}
-						append_u32(w.dstBinding);
-						append_u32(w.dstArrayElement);
-						append_u32(w.descriptorCount);
-						append_u32(static_cast<uint32_t>(w.descriptorType));
+						total_bytes += 5u * sizeof(uint32_t);
 						if (w.pBufferInfo != nullptr) {
-							append_u32(1u);
-							for (uint32_t i = 0; i < w.descriptorCount; ++i) {
-								append_u64(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(w.pBufferInfo[i].buffer)));
-								append_u64(uint64_t {w.pBufferInfo[i].offset});
-								append_u64(uint64_t {w.pBufferInfo[i].range});
-							}
+							total_bytes += size_t {w.descriptorCount} * 3u * sizeof(uint64_t);
 						} else if (w.pImageInfo != nullptr) {
-							append_u32(2u);
-							for (uint32_t i = 0; i < w.descriptorCount; ++i) {
-								append_u64(reinterpret_cast<uint64_t>(static_cast<VkSampler>(w.pImageInfo[i].sampler)));
-								append_u64(
-								    reinterpret_cast<uint64_t>(static_cast<VkImageView>(w.pImageInfo[i].imageView)));
-								append_u32(static_cast<uint32_t>(w.pImageInfo[i].imageLayout));
-							}
+							total_bytes += size_t {w.descriptorCount} * (2u * sizeof(uint64_t) + sizeof(uint32_t));
 						} else if (w.pTexelBufferView != nullptr) {
-							append_u32(3u);
-							for (uint32_t i = 0; i < w.descriptorCount; ++i) {
-								append_u64(
-								    reinterpret_cast<uint64_t>(static_cast<VkBufferView>(w.pTexelBufferView[i])));
-							}
+							total_bytes += size_t {w.descriptorCount} * sizeof(uint64_t);
 						} else {
 							snapshot_ok = false;
 							break;
+						}
+					}
+					if (snapshot_ok) {
+						m_table_non_table_bytes.resize(total_bytes);
+						uint8_t*   cursor     = m_table_non_table_bytes.data();
+						const auto append_u32 = [&](uint32_t v) {
+							std::memcpy(cursor, &v, sizeof(v));
+							cursor += sizeof(v);
+						};
+						const auto append_u64 = [&](uint64_t v) {
+							std::memcpy(cursor, &v, sizeof(v));
+							cursor += sizeof(v);
+						};
+						for (const auto& w: m_descriptor_writes) {
+							append_u32(w.dstBinding);
+							append_u32(w.dstArrayElement);
+							append_u32(w.descriptorCount);
+							append_u32(static_cast<uint32_t>(w.descriptorType));
+							if (w.pBufferInfo != nullptr) {
+								append_u32(1u);
+								for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+									append_u64(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(w.pBufferInfo[i].buffer)));
+									append_u64(uint64_t {w.pBufferInfo[i].offset});
+									append_u64(uint64_t {w.pBufferInfo[i].range});
+								}
+							} else if (w.pImageInfo != nullptr) {
+								append_u32(2u);
+								for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+									append_u64(reinterpret_cast<uint64_t>(static_cast<VkSampler>(w.pImageInfo[i].sampler)));
+									append_u64(
+									    reinterpret_cast<uint64_t>(static_cast<VkImageView>(w.pImageInfo[i].imageView)));
+									append_u32(static_cast<uint32_t>(w.pImageInfo[i].imageLayout));
+								}
+							} else {
+								append_u32(3u);
+								for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+									append_u64(
+									    reinterpret_cast<uint64_t>(static_cast<VkBufferView>(w.pTexelBufferView[i])));
+								}
+							}
 						}
 					}
 					if (snapshot_ok) {
