@@ -696,6 +696,98 @@ void WriteLegacyPakFile(const fs::path& path, uint32_t version, bool has_frozen_
 	out.write(reinterpret_cast<const char*>(pak.data()), static_cast<std::streamsize>(pak.size()));
 }
 
+std::vector<uint8_t> MakeSyntheticUassetHeader(std::string_view export_class) {
+	std::vector<uint8_t> buf;
+	AppendPod<uint32_t>(buf, 0x9E2A83C1u);
+	AppendPod<int32_t>(buf, -7);
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 0);
+	const size_t total_hdr_pos = buf.size();
+	AppendPod<int32_t>(buf, 0);
+	AppendPakString(buf, "None");
+	AppendPod<uint32_t>(buf, 0xA0002000u);
+	AppendPod<int32_t>(buf, 3);
+	const size_t name_off_pos = buf.size();
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 1);
+	const size_t exp_off_pos = buf.size();
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 1);
+	const size_t imp_off_pos = buf.size();
+	AppendPod<int32_t>(buf, 0);
+	if (buf.size() < 96u) {
+		buf.resize(96u, 0u);
+	}
+	const int32_t name_off = static_cast<int32_t>(buf.size());
+	WriteU32(buf, name_off_pos, static_cast<uint32_t>(name_off));
+	for (std::string_view nm: {std::string_view {"/Script/Engine"}, std::string_view {"Class"}, export_class}) {
+		AppendPakString(buf, nm);
+		AppendPod<uint32_t>(buf, 0u);
+	}
+	const int32_t imp_off = static_cast<int32_t>(buf.size());
+	WriteU32(buf, imp_off_pos, static_cast<uint32_t>(imp_off));
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 1);
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 0);
+	AppendPod<int32_t>(buf, 2);
+	AppendPod<int32_t>(buf, 0);
+	const int32_t exp_off = static_cast<int32_t>(buf.size());
+	WriteU32(buf, exp_off_pos, static_cast<uint32_t>(exp_off));
+	AppendPod<int32_t>(buf, -1);
+	buf.resize(buf.size() + 32u, 0u);
+	WriteU32(buf, total_hdr_pos, static_cast<uint32_t>(buf.size()));
+	return buf;
+}
+
+void WriteLegacyMultiEntryPak(const fs::path& path,
+                              std::span<const std::pair<std::string, std::vector<uint8_t>>> entries) {
+	std::vector<uint8_t> pak;
+	std::vector<uint64_t> offsets;
+	offsets.reserve(entries.size());
+	for (const auto& [name, payload]: entries) {
+		(void)name;
+		offsets.push_back(pak.size());
+		AppendPod<uint64_t>(pak, 0u);
+		AppendPod<uint64_t>(pak, payload.size());
+		AppendPod<uint64_t>(pak, payload.size());
+		AppendPod<uint32_t>(pak, 0u);
+		pak.insert(pak.end(), 20u, 0u);
+		AppendPod<uint8_t>(pak, 0u);
+		AppendPod<uint32_t>(pak, 0u);
+		AppendBytes(pak, payload.data(), payload.size());
+	}
+	const uint64_t       index_offset = pak.size();
+	std::vector<uint8_t> index;
+	AppendPakString(index, "../../../");
+	AppendPod<uint32_t>(index, static_cast<uint32_t>(entries.size()));
+	for (size_t i = 0; i < entries.size(); ++i) {
+		AppendPakString(index, entries[i].first);
+		AppendPod<uint64_t>(index, offsets[i]);
+		AppendPod<uint64_t>(index, entries[i].second.size());
+		AppendPod<uint64_t>(index, entries[i].second.size());
+		AppendPod<uint32_t>(index, 0u);
+		index.insert(index.end(), 20u, 0u);
+		AppendPod<uint8_t>(index, 0u);
+		AppendPod<uint32_t>(index, 0u);
+	}
+	AppendBytes(pak, index.data(), index.size());
+	pak.insert(pak.end(), 16u, 0u);
+	AppendPod<uint8_t>(pak, 0u);
+	AppendPod<uint32_t>(pak, 0x5A6F12E1u);
+	AppendPod<uint32_t>(pak, 7u);
+	AppendPod<uint64_t>(pak, index_offset);
+	AppendPod<uint64_t>(pak, index.size());
+	pak.insert(pak.end(), 20u, 0u);
+	std::ofstream out(path, std::ios::binary);
+	out.write(reinterpret_cast<const char*>(pak.data()), static_cast<std::streamsize>(pak.size()));
+}
+
 void WriteFrozenV9PakFile(const fs::path& path, std::span<const uint8_t> valid_payload,
                           std::span<const uint8_t> skipped_payload, bool corrupt_ptr) {
 	std::vector<uint8_t> pak;
@@ -862,6 +954,36 @@ void TestUnrealPakV8AndV9(const fs::path& dir) {
 	}
 }
 
+void TestUnrealLargeInlineUexp(const fs::path& dir) {
+	constexpr size_t LargeSize = (1u << 20u) + 4096u;
+	auto make_large_blob = [&](uint32_t gx, uint32_t rsrc1) {
+		auto rec = MakeSyntheticCreationRecord(0, gx, 1, 1, rsrc1, 0x0000008eu, 0u, 0u, 0u);
+		std::vector<uint8_t> blob(LargeSize, 0u);
+		std::memcpy(blob.data() + 128u, rec.data(), rec.size());
+		return blob;
+	};
+	const std::vector<std::pair<std::string, std::vector<uint8_t>>> entries {
+	    {"Game/Levels/Map01.umap", {0x01, 0x02, 0x03, 0x04}},
+	    {"Game/Levels/Map01.uexp", make_large_blob(64, 0x00010000u)},
+	    {"Game/Materials/Master.uasset", MakeSyntheticUassetHeader("Material")},
+	    {"Game/Materials/Master.uexp", make_large_blob(32, 0x00020000u)},
+	    {"Game/Textures/BigTex.uasset", MakeSyntheticUassetHeader("Texture2D")},
+	    {"Game/Textures/BigTex.uexp", make_large_blob(16, 0x00030000u)},
+	};
+	const fs::path root = dir / "pak_large_uexp";
+	fs::create_directories(root);
+	WriteLegacyMultiEntryPak(root / "test-ps5.pak", entries);
+	std::ostringstream code;
+	std::ostringstream records;
+	std::ostringstream recipes;
+	std::ostringstream report;
+	Check(WriteShaderInventory(root, {}, code, records, recipes, report, 1u), "WriteShaderInventory succeeds");
+	const std::string rep = report.str();
+	Check(rep.find("\"unresolved_containers\":0") != std::string::npos, "large uexp pak has zero unresolved containers");
+	Check(rep.find("\"creation_records\":2") != std::string::npos,
+	      "large sibling-umap and Material uexp scanned while large Texture2D uexp skipped");
+}
+
 }
 
 extern "C" int RunKytyAutoPrecookTest() {
@@ -878,6 +1000,7 @@ extern "C" int RunKytyAutoPrecookTest() {
 	TestStoreSelectionAndPruning(temp);
 	TestStoreWriterCheckpoint(temp);
 	TestUnrealPakV8AndV9(temp);
+	TestUnrealLargeInlineUexp(temp);
 
 	fs::remove_all(temp, ec);
 	Config::Shutdown();

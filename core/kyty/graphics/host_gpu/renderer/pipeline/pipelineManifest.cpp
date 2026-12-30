@@ -3493,10 +3493,92 @@ bool VisitUnrealFrozenIndex(std::span<const uint8_t> data, Visit&& visit) {
 	return true;
 }
 
+bool HasUnrealShaderAssetExport(std::span<const uint8_t> data) {
+	constexpr uint32_t PackageTag = 0x9E2A83C1u;
+	if (data.size() < 96u) {
+		return false;
+	}
+	SpanReader reader {data};
+	if (reader.Get<uint32_t>() != PackageTag) {
+		return false;
+	}
+	const auto legacy_ver = reader.Get<int32_t>();
+	if (legacy_ver > -6 || legacy_ver < -8) {
+		return false;
+	}
+	reader.Skip(4);
+	const auto ue4_ver = reader.Get<int32_t>();
+	reader.Skip(4);
+	const auto custom_count = reader.Get<int32_t>();
+	if (!reader.ok || custom_count < 0 || custom_count > 4096 || !reader.Skip(static_cast<size_t>(custom_count) * 20u)) {
+		return false;
+	}
+	reader.Skip(4);
+	reader.String();
+	const auto package_flags = reader.Get<uint32_t>();
+	const auto name_count    = reader.Get<int32_t>();
+	const auto name_offset   = reader.Get<int32_t>();
+	if (!reader.ok) {
+		return false;
+	}
+	if ((package_flags & 0x80000000u) == 0u && (ue4_ver == 0 || ue4_ver >= 516)) {
+		reader.String();
+	}
+	if (ue4_ver == 0 || ue4_ver >= 459) {
+		reader.Skip(8);
+	}
+	const auto export_count  = reader.Get<int32_t>();
+	const auto export_offset = reader.Get<int32_t>();
+	const auto import_count  = reader.Get<int32_t>();
+	const auto import_offset = reader.Get<int32_t>();
+	if (!reader.ok || name_count <= 0 || name_count > 131072 || name_offset <= 0 ||
+	    static_cast<size_t>(name_offset) >= data.size() || import_count <= 0 || import_count > 131072 ||
+	    import_offset <= 0 || static_cast<size_t>(import_offset) >= data.size() || export_count <= 0 ||
+	    export_offset <= 0 || static_cast<size_t>(export_offset) + sizeof(int32_t) > data.size()) {
+		return false;
+	}
+	SpanReader name_reader {data, static_cast<size_t>(name_offset)};
+	std::vector<std::string> names;
+	names.reserve(static_cast<size_t>(name_count));
+	const bool has_name_hashes = ue4_ver == 0 || ue4_ver >= 504;
+	for (int32_t i = 0; i < name_count && name_reader.ok; ++i) {
+		names.push_back(name_reader.String());
+		if (has_name_hashes) {
+			name_reader.Skip(4);
+		}
+	}
+	if (!name_reader.ok || names.size() != static_cast<size_t>(name_count)) {
+		return false;
+	}
+	int32_t class_index = 0;
+	std::memcpy(&class_index, data.data() + static_cast<size_t>(export_offset), sizeof(class_index));
+	if (class_index >= 0) {
+		return false;
+	}
+	const uint64_t imp_idx = static_cast<uint64_t>(-static_cast<int64_t>(class_index) - 1);
+	if (imp_idx >= static_cast<uint64_t>(import_count)) {
+		return false;
+	}
+	const size_t imp_pos = static_cast<size_t>(import_offset) + static_cast<size_t>(imp_idx) * 28u;
+	if (imp_pos + 28u > data.size()) {
+		return false;
+	}
+	int32_t obj_name_idx = -1;
+	std::memcpy(&obj_name_idx, data.data() + imp_pos + 20u, sizeof(obj_name_idx));
+	if (obj_name_idx < 0 || static_cast<size_t>(obj_name_idx) >= names.size()) {
+		return false;
+	}
+	const std::string_view cls = names[static_cast<size_t>(obj_name_idx)];
+	return cls == "Material" || cls == "MaterialInstanceConstant" || cls == "MaterialInstance" ||
+	       cls == "MaterialFunction" || cls == "LandscapeMaterialInstanceConstant" || cls == "NiagaraSystem" ||
+	       cls == "NiagaraScript" || cls == "NiagaraEmitter" || cls == "World";
+}
+
 template <typename Read, typename Archive, typename Assets>
 bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& assets, bool inventory) {
-	constexpr uint32_t   Magic    = 0x5A6F12E1u;
-	constexpr uint64_t   MaxAsset = 1u << 20u;
+	constexpr uint32_t   Magic           = 0x5A6F12E1u;
+	constexpr uint64_t   MaxAsset        = 1u << 20u;
+	constexpr uint64_t   MaxMaterialUexp = 32u << 20u;
 	std::vector<uint8_t> data;
 	const auto           tail = std::min<uint64_t>(size, 1024);
 	if (!read(size - tail, tail, data)) {
@@ -3534,37 +3616,32 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 	}
 	std::vector<uint8_t> entry_data;
 	std::vector<uint8_t> inflated;
-	const auto visit = [&](std::string name, uint64_t offset, uint64_t length, uint64_t stored, uint32_t method,
-	                       uint64_t blocks) {
-		std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		const bool is_archive = name.ends_with(".ushaderbytecode");
-		const bool is_manifest = inventory && name.ends_with(".kpm");
-		if (inventory && name.ends_with(".upipelinecache")) {
-			assets(name, {});
-			return;
-		}
-		const bool is_global  = name.ends_with(".bin");
-		const bool is_map     = name.ends_with(".umap");
-		const bool is_asset   = is_map || name.ends_with(".uexp") || name.ends_with(".uasset");
-		const uint64_t header = 8 + 8 + 8 + 4 + 20 + (method != 0 ? 4 + 16 * blocks : 0) + 1 + 4;
-		const bool     stored_archive = is_archive && method == 0;
-		const bool     readable_asset = (is_manifest || is_global || (is_asset && (method != 0 || is_map || length <= MaxAsset))) &&
-		                            (method == 0 || (method < zlib.size() && zlib[method]));
-		const uint64_t limit = is_manifest ? 64u << 20u : 256u << 20u;
-		if ((!stored_archive && !readable_asset) || offset > size || stored > size - offset ||
-		    header > size - offset - stored || length > limit || !read(offset, header + stored, entry_data)) {
-			if (is_manifest) assets(name, {});
-			return;
+	struct DeferredUexp {
+		std::string name;
+		uint64_t    offset = 0;
+		uint64_t    length = 0;
+		uint64_t    stored = 0;
+		uint32_t    method = 0;
+		uint64_t    blocks = 0;
+		uint64_t    header = 0;
+	};
+	bool                                          saw_shader_archive = false;
+	std::unordered_set<std::string>               umap_stems;
+	std::unordered_map<std::string, DeferredUexp> uasset_entries;
+	std::vector<DeferredUexp>                     large_uexps;
+	const auto read_entry_payload = [&](uint64_t offset, uint64_t length, uint64_t stored, uint32_t method,
+	                                    uint64_t blocks, uint64_t header, std::span<const uint8_t>& out,
+	                                    bool require_full) -> bool {
+		if (!read(offset, header + stored, entry_data)) {
+			return false;
 		}
 		SpanReader copy {entry_data, 8};
 		if (copy.Get<uint64_t>() != stored || copy.Get<uint64_t>() != length) {
-			if (is_manifest) assets(name, {});
-			return;
+			return false;
 		}
 		if (method == 0) {
-			const auto stored_data = std::span<const uint8_t>(entry_data).subspan(header);
-			is_archive ? archive(stored_data) : assets(name, stored_data);
-			return;
+			out = std::span<const uint8_t>(entry_data).subspan(header);
+			return true;
 		}
 		copy.Skip(4 + 20 + 4);
 		inflated.resize(length);
@@ -3576,24 +3653,103 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 			if (start < header || end < start || end > entry_data.size() || end - start > INT32_MAX) {
 				break;
 			}
-			const auto out = stbi_zlib_decode_buffer(
+			const auto decoded = stbi_zlib_decode_buffer(
 			    reinterpret_cast<char*>(inflated.data() + filled), static_cast<int>(length - filled),
 			    reinterpret_cast<const char*>(entry_data.data() + start), static_cast<int>(end - start));
-			if (out <= 0) {
+			if (decoded <= 0) {
 				break;
 			}
-			filled += static_cast<uint64_t>(out);
+			filled += static_cast<uint64_t>(decoded);
 		}
-		assets(name, (is_manifest && filled != length) ? std::span<const uint8_t> {}
-		                                            : std::span<const uint8_t>(inflated).first(filled));
+		if (require_full && filled != length) {
+			return false;
+		}
+		out = std::span<const uint8_t>(inflated).first(filled);
+		return true;
+	};
+	const auto visit = [&](std::string name, uint64_t offset, uint64_t length, uint64_t stored, uint32_t method,
+	                       uint64_t blocks) {
+		std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		const bool is_archive  = name.ends_with(".ushaderbytecode");
+		const bool is_manifest = inventory && name.ends_with(".kpm");
+		if (inventory && name.ends_with(".upipelinecache")) {
+			assets(name, {});
+			return;
+		}
+		const bool     is_global      = name.ends_with(".bin");
+		const bool     is_map         = name.ends_with(".umap");
+		const bool     is_uexp        = name.ends_with(".uexp");
+		const bool     is_uasset      = name.ends_with(".uasset");
+		const bool     is_asset       = is_map || is_uexp || is_uasset;
+		const uint64_t header         = 8 + 8 + 8 + 4 + 20 + (method != 0 ? 4 + 16 * blocks : 0) + 1 + 4;
+		const bool     stored_archive = is_archive && method == 0;
+		const bool     supported_comp = method == 0 || (method < zlib.size() && zlib[method]);
+		const uint64_t limit          = is_manifest ? 64u << 20u : 256u << 20u;
+		if (stored_archive && length > 0 && offset <= size && stored <= size - offset &&
+		    header <= size - offset - stored && length <= limit) {
+			saw_shader_archive = true;
+		}
+		if (is_map) {
+			umap_stems.insert(name.substr(0, name.size() - 5u));
+		} else if (is_uasset && supported_comp && length <= MaxAsset && offset <= size && stored <= size - offset &&
+		           header <= size - offset - stored) {
+			uasset_entries.emplace(name.substr(0, name.size() - 7u),
+			                       DeferredUexp {{}, offset, length, stored, method, blocks, header});
+		} else if (is_uexp && method == 0 && length > MaxAsset && length <= limit && offset <= size &&
+		           stored <= size - offset && header <= size - offset - stored) {
+			large_uexps.push_back({std::move(name), offset, length, stored, method, blocks, header});
+			return;
+		}
+		const bool readable_asset = (is_manifest || is_global || (is_asset && (method != 0 || is_map || length <= MaxAsset))) &&
+		                            supported_comp;
+		std::span<const uint8_t> payload;
+		if ((!stored_archive && !readable_asset) || offset > size || stored > size - offset ||
+		    header > size - offset - stored || length > limit ||
+		    !read_entry_payload(offset, length, stored, method, blocks, header, payload, is_manifest)) {
+			if (is_manifest) assets(name, {});
+			return;
+		}
+		is_archive ? archive(payload) : assets(name, payload);
+	};
+	const auto scan_deferred_uexps = [&]() {
+		if (saw_shader_archive || large_uexps.empty()) {
+			return;
+		}
+		for (const auto& cand: large_uexps) {
+			const std::string stem = cand.name.substr(0, cand.name.size() - 5u);
+			bool              keep = umap_stems.contains(stem);
+			if (!keep && cand.length <= MaxMaterialUexp) {
+				if (const auto it = uasset_entries.find(stem); it != uasset_entries.end()) {
+					std::span<const uint8_t> uasset_payload;
+					const auto&              ua = it->second;
+					if (read_entry_payload(ua.offset, ua.length, ua.stored, ua.method, ua.blocks, ua.header,
+					                       uasset_payload, true) &&
+					    HasUnrealShaderAssetExport(uasset_payload)) {
+						keep = true;
+					}
+				}
+			}
+			if (!keep) {
+				continue;
+			}
+			std::span<const uint8_t> payload;
+			if (read_entry_payload(cand.offset, cand.length, cand.stored, cand.method, cand.blocks, cand.header,
+			                       payload, false)) {
+				assets(cand.name, payload);
+			}
+		}
 	};
 	if (frozen) {
-		return VisitUnrealFrozenIndex(data, [&](std::string name, uint64_t offset, uint64_t length, uint64_t stored,
-		                                        uint32_t method, uint64_t blocks) {
+		const bool ok = VisitUnrealFrozenIndex(data, [&](std::string name, uint64_t offset, uint64_t length,
+		                                                 uint64_t stored, uint32_t method, uint64_t blocks) {
 			if (method < zlib.size()) {
 				visit(std::move(name), offset, length, stored, method, blocks);
 			}
 		});
+		if (ok) {
+			scan_deferred_uexps();
+		}
+		return ok;
 	}
 	SpanReader index {data};
 	index.String();
@@ -3616,6 +3772,9 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 			if (index.ok && (flags & 0x03u) == 0u && method < zlib.size()) {
 				visit(std::move(name), offset, length, stored, method, blocks);
 			}
+		}
+		if (index.ok) {
+			scan_deferred_uexps();
 		}
 		return index.ok;
 	}
@@ -3640,11 +3799,11 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 	SpanReader names {directory};
 	const auto folders = names.Get<uint32_t>();
 	for (uint32_t folder = 0; folder < folders && names.ok; folder++) {
-		names.String();
-		const auto files = names.Get<uint32_t>();
+		const auto folder_name = names.String();
+		const auto files       = names.Get<uint32_t>();
 		for (uint32_t file = 0; file < files && names.ok; file++) {
-			auto       name  = names.String();
-			const auto entry = names.Get<int32_t>();
+			auto       file_name = names.String();
+			const auto entry     = names.Get<int32_t>();
 			if (entry < 0) {
 				continue;
 			}
@@ -3658,9 +3817,16 @@ bool ForEachUnrealEntry(uint64_t size, Read&& read, Archive&& archive, Assets&& 
 				stored = (flags & (1u << 29u)) != 0 ? reader.Get<uint32_t>() : reader.Get<uint64_t>();
 			}
 			if (reader.ok && (flags & (1u << 22u)) == 0) {
-				visit(std::move(name), offset, length, stored, method, (flags >> 6u) & 0xffffu);
+				std::string full_name;
+				full_name.reserve(folder_name.size() + file_name.size());
+				full_name.append(folder_name);
+				full_name.append(file_name);
+				visit(std::move(full_name), offset, length, stored, method, (flags >> 6u) & 0xffffu);
 			}
 		}
+	}
+	if (names.ok) {
+		scan_deferred_uexps();
 	}
 	return names.ok;
 }
@@ -3687,9 +3853,50 @@ struct UnrealPakToc {
 };
 
 template <typename Read>
+bool ReadUnrealPakEntryBytes(const UnrealPakToc& toc, const UnrealPakEntry& entry, Read&& read,
+                             std::vector<uint8_t>& entry_data, std::vector<uint8_t>& inflated,
+                             std::span<const uint8_t>& out) {
+	if (!read(entry.offset, entry.header + entry.stored, entry_data)) {
+		return false;
+	}
+	SpanReader copy {entry_data, 8};
+	if (copy.Get<uint64_t>() != entry.stored || copy.Get<uint64_t>() != entry.length) {
+		return false;
+	}
+	if (entry.method == 0) {
+		out = std::span<const uint8_t>(entry_data).subspan(entry.header);
+		return true;
+	}
+	copy.Skip(4 + 20 + 4);
+	inflated.resize(entry.length);
+	const uint64_t base   = toc.version < 5 ? entry.offset : 0;
+	uint64_t       filled = 0;
+	for (uint64_t block = 0; block < entry.blocks && copy.ok; block++) {
+		const auto start = copy.Get<uint64_t>() - base;
+		const auto end   = copy.Get<uint64_t>() - base;
+		if (start < entry.header || end < start || end > entry_data.size() || end - start > INT32_MAX) {
+			break;
+		}
+		const auto decoded = stbi_zlib_decode_buffer(
+		    reinterpret_cast<char*>(inflated.data() + filled), static_cast<int>(entry.length - filled),
+		    reinterpret_cast<const char*>(entry_data.data() + start), static_cast<int>(end - start));
+		if (decoded <= 0) {
+			break;
+		}
+		filled += static_cast<uint64_t>(decoded);
+	}
+	if (entry.is_manifest && filled != entry.length) {
+		return false;
+	}
+	out = std::span<const uint8_t>(inflated).first(filled);
+	return true;
+}
+
+template <typename Read>
 bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
-	constexpr uint32_t   Magic    = 0x5A6F12E1u;
-	constexpr uint64_t   MaxAsset = 1u << 20u;
+	constexpr uint32_t   Magic           = 0x5A6F12E1u;
+	constexpr uint64_t   MaxAsset        = 1u << 20u;
+	constexpr uint64_t   MaxMaterialUexp = 32u << 20u;
 	std::vector<uint8_t> data;
 	const auto           tail = std::min<uint64_t>(size, 1024);
 	if (!read(size - tail, tail, data)) {
@@ -3729,6 +3936,9 @@ bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
 	toc.zlib               = zlib;
 	toc.has_shader_archive = false;
 	toc.entries.clear();
+	std::unordered_set<std::string>                 umap_stems;
+	std::unordered_map<std::string, UnrealPakEntry> uasset_entries;
+	std::vector<UnrealPakEntry>                     large_uexps;
 	const auto add_entry = [&](std::string name, uint64_t offset, uint64_t length, uint64_t stored, uint32_t method,
 	                           uint64_t blocks) {
 		std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -3740,13 +3950,40 @@ bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
 		}
 		const bool     is_global      = name.ends_with(".bin");
 		const bool     is_map         = name.ends_with(".umap");
-		const bool     is_asset       = is_map || name.ends_with(".uexp") || name.ends_with(".uasset");
+		const bool     is_uexp        = name.ends_with(".uexp");
+		const bool     is_uasset      = name.ends_with(".uasset");
+		const bool     is_asset       = is_map || is_uexp || is_uasset;
 		const uint64_t header         = 8 + 8 + 8 + 4 + 20 + (method != 0 ? 4 + 16 * blocks : 0) + 1 + 4;
 		const bool     stored_archive = is_archive && method == 0 && length > 0;
-		const bool     readable_asset =
-		    (is_manifest || is_global || (is_asset && (method != 0 || is_map || length <= MaxAsset))) &&
-		    (method == 0 || (method < zlib.size() && zlib[method]));
+		const bool     supported_comp = method == 0 || (method < zlib.size() && zlib[method]);
 		const uint64_t limit = is_manifest ? (64u << 20u) : (stored_archive ? (512u << 20u) : (256u << 20u));
+		if (is_map) {
+			umap_stems.insert(name.substr(0, name.size() - 5u));
+		} else if (is_uasset && supported_comp && length <= MaxAsset && offset <= size && stored <= size - offset &&
+		           header <= size - offset - stored) {
+			uasset_entries.emplace(name.substr(0, name.size() - 7u),
+			                       UnrealPakEntry {.offset   = offset,
+			                                       .length   = length,
+			                                       .stored   = stored,
+			                                       .method   = method,
+			                                       .blocks   = blocks,
+			                                       .header   = header,
+			                                       .is_asset = true});
+		} else if (is_uexp && method == 0 && length > MaxAsset && length <= limit && offset <= size &&
+		           stored <= size - offset && header <= size - offset - stored) {
+			large_uexps.push_back({.name     = std::move(name),
+			                       .offset   = offset,
+			                       .length   = length,
+			                       .stored   = stored,
+			                       .method   = method,
+			                       .blocks   = blocks,
+			                       .header   = header,
+			                       .is_asset = true});
+			return;
+		}
+		const bool readable_asset =
+		    (is_manifest || is_global || (is_asset && (method != 0 || is_map || length <= MaxAsset))) &&
+		    supported_comp;
 		if ((!stored_archive && !readable_asset) || offset > size || stored > size - offset ||
 		    header > size - offset - stored || length > limit) {
 			return;
@@ -3821,11 +4058,11 @@ bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
 		SpanReader names {directory};
 		const auto folders = names.Get<uint32_t>();
 		for (uint32_t folder = 0; folder < folders && names.ok; folder++) {
-			names.String();
-			const auto files = names.Get<uint32_t>();
+			const auto folder_name = names.String();
+			const auto files       = names.Get<uint32_t>();
 			for (uint32_t file = 0; file < files && names.ok; file++) {
-				auto       name  = names.String();
-				const auto entry = names.Get<int32_t>();
+				auto       file_name = names.String();
+				const auto entry     = names.Get<int32_t>();
 				if (entry < 0) continue;
 				SpanReader     reader {encoded, static_cast<size_t>(entry)};
 				const auto     flags  = reader.Get<uint32_t>();
@@ -3837,7 +4074,11 @@ bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
 					stored = (flags & (1u << 29u)) != 0 ? reader.Get<uint32_t>() : reader.Get<uint64_t>();
 				}
 				if (reader.ok && (flags & (1u << 22u)) == 0) {
-					add_entry(std::move(name), offset, length, stored, method, (flags >> 6u) & 0xffffu);
+					std::string full_name;
+					full_name.reserve(folder_name.size() + file_name.size());
+					full_name.append(folder_name);
+					full_name.append(file_name);
+					add_entry(std::move(full_name), offset, length, stored, method, (flags >> 6u) & 0xffffu);
 				}
 			}
 		}
@@ -3845,47 +4086,27 @@ bool ParseUnrealPakToc(uint64_t size, Read&& read, UnrealPakToc& toc) {
 	}
 	if (toc.has_shader_archive) {
 		std::erase_if(toc.entries, [](const UnrealPakEntry& e) { return e.is_asset; });
-	}
-	return true;
-}
-
-template <typename Read>
-bool ReadUnrealPakEntryBytes(const UnrealPakToc& toc, const UnrealPakEntry& entry, Read&& read,
-                             std::vector<uint8_t>& entry_data, std::vector<uint8_t>& inflated,
-                             std::span<const uint8_t>& out) {
-	if (!read(entry.offset, entry.header + entry.stored, entry_data)) {
-		return false;
-	}
-	SpanReader copy {entry_data, 8};
-	if (copy.Get<uint64_t>() != entry.stored || copy.Get<uint64_t>() != entry.length) {
-		return false;
-	}
-	if (entry.method == 0) {
-		out = std::span<const uint8_t>(entry_data).subspan(entry.header);
-		return true;
-	}
-	copy.Skip(4 + 20 + 4);
-	inflated.resize(entry.length);
-	const uint64_t base   = toc.version < 5 ? entry.offset : 0;
-	uint64_t       filled = 0;
-	for (uint64_t block = 0; block < entry.blocks && copy.ok; block++) {
-		const auto start = copy.Get<uint64_t>() - base;
-		const auto end   = copy.Get<uint64_t>() - base;
-		if (start < entry.header || end < start || end > entry_data.size() || end - start > INT32_MAX) {
-			break;
+	} else if (!large_uexps.empty()) {
+		std::vector<uint8_t> uasset_data;
+		std::vector<uint8_t> uasset_inflated;
+		for (auto& cand: large_uexps) {
+			const std::string stem = cand.name.substr(0, cand.name.size() - 5u);
+			bool              keep = umap_stems.contains(stem);
+			if (!keep && cand.length <= MaxMaterialUexp) {
+				if (const auto it = uasset_entries.find(stem); it != uasset_entries.end()) {
+					std::span<const uint8_t> uasset_payload;
+					if (ReadUnrealPakEntryBytes(toc, it->second, read, uasset_data, uasset_inflated,
+					                            uasset_payload) &&
+					    HasUnrealShaderAssetExport(uasset_payload)) {
+						keep = true;
+					}
+				}
+			}
+			if (keep) {
+				toc.entries.push_back(std::move(cand));
+			}
 		}
-		const auto decoded = stbi_zlib_decode_buffer(
-		    reinterpret_cast<char*>(inflated.data() + filled), static_cast<int>(entry.length - filled),
-		    reinterpret_cast<const char*>(entry_data.data() + start), static_cast<int>(end - start));
-		if (decoded <= 0) {
-			break;
-		}
-		filled += static_cast<uint64_t>(decoded);
 	}
-	if (entry.is_manifest && filled != entry.length) {
-		return false;
-	}
-	out = std::span<const uint8_t>(inflated).first(filled);
 	return true;
 }
 
