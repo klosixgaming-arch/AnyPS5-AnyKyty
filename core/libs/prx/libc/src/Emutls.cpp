@@ -1,7 +1,10 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstddef>
@@ -12,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <stdexcept>
 #ifdef _WIN32
 #include <malloc.h>
@@ -91,8 +95,21 @@ public:
     }
 };
 
-std::mutex controlMutex;
-std::uintptr_t nextIndex = 0;
+constexpr std::size_t ControlMutexStripes = 64;
+
+struct alignas(64) ControlMutexStripe {
+    PrimedSharedMutex mutex;
+};
+
+PrimedSharedMutex& ControlMutex(const GuestEmutlsControl* control) {
+    static std::array<ControlMutexStripe, ControlMutexStripes> stripes;
+    const auto bits = reinterpret_cast<std::uintptr_t>(control);
+    const auto index = ((bits >> 5u) ^ (bits >> 11u)) & (ControlMutexStripes - 1u);
+    return stripes[index].mutex;
+}
+
+std::mutex nextIndexMutex;
+std::atomic<std::uintptr_t> nextIndex{0};
 #ifdef _WIN32
 DWORD InstancesSlot() {
     static const DWORD slot = TlsAlloc();
@@ -129,36 +146,42 @@ ThreadInstances& Instances() {
 extern "C" void* APS5_VABI __emutls_get_address_nid_postfix(GuestEmutlsControl* control) {
     if (control == nullptr) throw std::invalid_argument("__emutls_get_address: null control");
     const int savedErrno = errno;
-    std::uintptr_t fastIndex = 0;
-    if (GuestCopyIn_nid_no_patch(&fastIndex, &control->index, sizeof(fastIndex)) && fastIndex != 0) {
-        if (void* found = Instances().Find(fastIndex)) {
-            errno = savedErrno;
-            return found;
-        }
-    }
+    auto& stripe = ControlMutex(control);
     GuestEmutlsControl guest{};
-    std::uintptr_t index;
+    std::uintptr_t index = 0;
+    std::uintptr_t alignment = 0;
     {
-        std::lock_guard lock(controlMutex);
+        std::shared_lock lock(stripe);
         if (!GuestCopyIn_nid_no_patch(&guest, control, sizeof(guest)))
             throw std::invalid_argument("__emutls_get_address: unreadable control");
-        const auto alignment = std::max(guest.alignment, static_cast<std::uintptr_t>(sizeof(void*)));
+        alignment = std::max(guest.alignment, static_cast<std::uintptr_t>(sizeof(void*)));
         if (!std::has_single_bit(alignment))
             throw std::invalid_argument("__emutls_get_address: invalid alignment");
         index = guest.index;
-        if (index == 0) {
-            if (nextIndex == std::numeric_limits<std::uintptr_t>::max())
-                throw std::overflow_error("__emutls_get_address: index overflow");
-            index = nextIndex + 1;
-            if (!GuestCopyOut_nid_no_patch(&control->index, &index, sizeof(index)))
-                throw std::invalid_argument("__emutls_get_address: unwritable index");
-            nextIndex = index;
-        } else {
-            nextIndex = std::max(nextIndex, index);
+    }
+    if (index == 0 || index > nextIndex.load(std::memory_order_acquire)) {
+        std::unique_lock lock(stripe);
+        if (!GuestCopyIn_nid_no_patch(&guest, control, sizeof(guest)))
+            throw std::invalid_argument("__emutls_get_address: unreadable control");
+        alignment = std::max(guest.alignment, static_cast<std::uintptr_t>(sizeof(void*)));
+        if (!std::has_single_bit(alignment))
+            throw std::invalid_argument("__emutls_get_address: invalid alignment");
+        index = guest.index;
+        if (index == 0 || index > nextIndex.load(std::memory_order_relaxed)) {
+            std::lock_guard indexLock(nextIndexMutex);
+            const auto currentNext = nextIndex.load(std::memory_order_relaxed);
+            if (index == 0) {
+                if (currentNext == std::numeric_limits<std::uintptr_t>::max())
+                    throw std::overflow_error("__emutls_get_address: index overflow");
+                index = currentNext + 1;
+                if (!GuestCopyOut_nid_no_patch(&control->index, &index, sizeof(index)))
+                    throw std::invalid_argument("__emutls_get_address: unwritable index");
+                nextIndex.store(index, std::memory_order_release);
+            } else if (index > currentNext) {
+                nextIndex.store(index, std::memory_order_release);
+            }
         }
     }
-
-    const auto alignment = std::max(guest.alignment, static_cast<std::uintptr_t>(sizeof(void*)));
 
     auto& instances = Instances();
     if (void* found = instances.Find(index)) {

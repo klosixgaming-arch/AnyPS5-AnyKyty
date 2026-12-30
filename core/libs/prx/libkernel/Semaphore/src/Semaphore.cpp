@@ -3,6 +3,7 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -38,7 +39,7 @@ static bool TraceRing() {
  return mode != 0;
 }
 
-static std::shared_mutex liveSemasMutex;
+static PrimedSharedMutex liveSemasMutex;
 static std::unordered_map<KernelSema, std::shared_ptr<KernelSemaPrivate>> liveSemas;
 static std::uintptr_t lastSemaHandle = 0;
 

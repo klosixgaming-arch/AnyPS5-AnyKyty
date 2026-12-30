@@ -7,6 +7,7 @@
 #include "prx/libkernel/Pthread/Posix/Common.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <array>
@@ -28,10 +29,10 @@ constexpr std::size_t MaxObjectNameBytes = 32;
 constexpr std::size_t CondMutexStripes = 64;
 
 struct alignas(64) CondMutexStripe {
-    std::shared_mutex mutex;
+    PrimedSharedMutex mutex;
 };
 
-std::shared_mutex& InitializationMutex(const PthreadCond* cond) {
+PrimedSharedMutex& InitializationMutex(const PthreadCond* cond) {
     static std::array<CondMutexStripe, CondMutexStripes> stripes;
     const auto bits = reinterpret_cast<std::uintptr_t>(cond);
     const auto index = ((bits >> 3u) ^ (bits >> 9u)) & (CondMutexStripes - 1u);
