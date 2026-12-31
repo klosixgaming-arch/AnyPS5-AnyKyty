@@ -2592,7 +2592,7 @@ extern "C" int RunKytyBufferCachePagesTest() {
 						if (err == nullptr) {
 							const uint64_t known_addr = page_b + 1024u;
 							uint32_t       read_word  = 0;
-							buffers.FillBuffer(known_addr, 64u, 0x12345678u, true);
+							buffers.FillBuffer(known_addr, 64u, 0x12345678u, false, true);
 							buffers.CommitWriteTicks();
 							if (!buffers.TryReadMirroredGpuWrites(known_addr, &read_word, sizeof(read_word)) ||
 							    read_word != 0x12345678u) {
@@ -2606,7 +2606,7 @@ extern "C" int RunKytyBufferCachePagesTest() {
 								}
 							}
 							if (err == nullptr) {
-								buffers.FillBuffer(known_addr, 64u, 0x87654321u, true);
+								buffers.FillBuffer(known_addr, 64u, 0x87654321u, false, true);
 								buffers.CommitWriteTicks();
 								read_word = 0;
 								if (!buffers.TryReadMirroredGpuWrites(known_addr, &read_word, sizeof(read_word)) ||
@@ -2620,7 +2620,7 @@ extern "C" int RunKytyBufferCachePagesTest() {
 								}
 							}
 							if (err == nullptr) {
-								buffers.FillBuffer(known_addr, 64u, 0xaabbccddu, true);
+								buffers.FillBuffer(known_addr, 64u, 0xaabbccddu, false, true);
 								buffers.CommitWriteTicks();
 								buffers.NoteDeviceAddressUse(BdaWriteTracking::ExplicitRanges);
 								buffers.CommitWriteTicks();
