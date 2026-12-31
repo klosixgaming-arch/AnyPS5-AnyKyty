@@ -2589,6 +2589,46 @@ extern "C" int RunKytyBufferCachePagesTest() {
 								err = "WrittenMemo failed to re-record pending write after CommitWriteTicks";
 							}
 						}
+						if (err == nullptr) {
+							const uint64_t known_addr = page_b + 1024u;
+							uint32_t       read_word  = 0;
+							buffers.FillBuffer(known_addr, 64u, 0x12345678u, true);
+							buffers.CommitWriteTicks();
+							if (!buffers.TryReadMirroredGpuWrites(known_addr, &read_word, sizeof(read_word)) ||
+							    read_word != 0x12345678u) {
+								err = "TryReadMirroredGpuWrites failed to serve known GPU fill";
+							}
+							if (err == nullptr) {
+								buffers.NoteGpuWrites(known_addr, 64u, HeapWriteSource::Shader);
+								buffers.CommitWriteTicks();
+								if (buffers.TryReadMirroredGpuWrites(known_addr, &read_word, sizeof(read_word))) {
+									err = "NoteGpuWrites failed to invalidate known GPU write shadow entry";
+								}
+							}
+							if (err == nullptr) {
+								buffers.FillBuffer(known_addr, 64u, 0x87654321u, true);
+								buffers.CommitWriteTicks();
+								read_word = 0;
+								if (!buffers.TryReadMirroredGpuWrites(known_addr, &read_word, sizeof(read_word)) ||
+								    read_word != 0x87654321u) {
+									err = "TryReadMirroredGpuWrites failed after re-filling known GPU range";
+								} else {
+									buffers.InvalidateUnlessGpuModified(known_addr, 64u);
+									if (buffers.TryReadMirroredGpuWrites(known_addr, &read_word, sizeof(read_word))) {
+										err = "InvalidateUnlessGpuModified failed to invalidate known GPU write";
+									}
+								}
+							}
+							if (err == nullptr) {
+								buffers.FillBuffer(known_addr, 64u, 0xaabbccddu, true);
+								buffers.CommitWriteTicks();
+								buffers.NoteDeviceAddressUse(BdaWriteTracking::ExplicitRanges);
+								buffers.CommitWriteTicks();
+								if (buffers.TryReadMirroredGpuWrites(known_addr, &read_word, sizeof(read_word))) {
+									err = "NoteDeviceAddressUse failed to clear known GPU writes";
+								}
+							}
+						}
 						BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page_b, Page, page_b, page_b + Page);
 					}
 				}

@@ -749,7 +749,7 @@ BufferCache::~BufferCache() {
 
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool guest_fault) {
 	m_texture_cache.NoteMetadataWrite(vaddr, size);
-	if (m_known_gpu_write_count.load(std::memory_order_relaxed) != 0) InvalidateKnownGpuWrites(vaddr, size);
+	if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) InvalidateKnownGpuWrites(vaddr, size);
 	for (;;) {
 		bool gpu_modified = false;
 		m_memory_tracker.InvalidateRegion(vaddr, size, [&gpu_modified] { gpu_modified = true; });
@@ -765,7 +765,7 @@ void BufferCache::InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size) {
 		EXIT("BufferCache: invalid memory-invalidation range\n");
 	}
 	m_texture_cache.NoteMetadataWrite(vaddr, size);
-	if (m_known_gpu_write_count.load(std::memory_order_relaxed) != 0) InvalidateKnownGpuWrites(vaddr, size);
+	if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) InvalidateKnownGpuWrites(vaddr, size);
 	bool requested = false;
 	m_memory_tracker.InvalidateRegion(vaddr, size, [&] {
 		if (std::exchange(requested, true)) return;
@@ -824,6 +824,9 @@ void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noe
 		if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) {
 			InvalidateCopyFeedback(vaddr, size);
 		}
+		if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
+			InvalidateKnownGpuWrites(vaddr, size);
+		}
 		m_texture_cache.NoteMetadataWrite(vaddr, size);
 		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(vaddr, size);
 	}
@@ -834,6 +837,9 @@ void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size,
 	if (GuestRange {vaddr, size}.Valid()) {
 		if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) {
 			InvalidateCopyFeedback(vaddr, size);
+		}
+		if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
+			InvalidateKnownGpuWrites(vaddr, size);
 		}
 		m_texture_cache.NoteMetadataWrite(vaddr, size);
 		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(
@@ -3463,7 +3469,7 @@ void BufferCache::FinishWrittenObtain(uint64_t vaddr, uint64_t size, HeapWriteSo
 	}
 	InvalidateAheadMirror(vaddr, size);
 	InvalidateGpuOrderedLabels(vaddr, size);
-	if (size != 0 && m_known_gpu_write_count.load(std::memory_order_relaxed) != 0) {
+	if (size != 0 && m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
 		InvalidateKnownGpuWrites(vaddr, size);
 	}
 	if (size != 0 && m_wait_label_count != 0) {
@@ -3827,15 +3833,17 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		std::array<uint8_t, KnownGpuWriteMaxBytes> known_copy {};
 		bool have_known = false;
 		if (const void* backing = Libs::LibKernel::Memory::FindBackingPointer(src_vaddr, size)) {
+			const void* copy_source = backing;
 			if (dst_memory && size <= KnownGpuWriteMaxBytes) {
 				std::memcpy(known_copy.data(), backing, size);
-				have_known = true;
+				copy_source = known_copy.data();
+				have_known  = true;
 			}
 			if (auto* copies = m_scheduler.HostCopies();
 			    copies != nullptr && m_stream_buffer.IsCoherent() && GuestGpu::IsGpuThread()) {
-				copies->CopyInline(mapped, backing, size);
+				copies->CopyInline(mapped, copy_source, size);
 			} else {
-				std::memcpy(mapped, backing, size);
+				std::memcpy(mapped, copy_source, size);
 			}
 		} else if (!LibKernel::Memory::TryReadBacking(src_vaddr, mapped, size) &&
 		           !LibKernel::Memory::CopySparseMemory(src_vaddr, mapped, size)) {
@@ -4828,7 +4836,8 @@ bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t 
 				return false;
 			}
 		}
-		if (m_known_gpu_write_count.load(std::memory_order_relaxed) != 0) {
+		if (size <= KnownGpuWriteMaxBytes && size <= UINT64_MAX - vaddr &&
+		    m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
 			const uint64_t end = vaddr + size;
 			std::lock_guard known_lock(m_known_gpu_writes_mutex);
 			for (const auto& entry: m_known_gpu_writes) {
@@ -6660,6 +6669,9 @@ void BufferCache::ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept 
 
 void BufferCache::UnmarkGpuModified(uint64_t vaddr, uint64_t size) {
 	InvalidateAheadMirror(vaddr, size);
+	if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
+		InvalidateKnownGpuWrites(vaddr, size);
+	}
 	m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, size);
 	ForgetCurrentGpuLines(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
 	                      Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - Common::AlignDown(vaddr, TRACKER_PAGE_SIZE));
@@ -6667,6 +6679,9 @@ void BufferCache::UnmarkGpuModified(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::HandOverGpuToCpu(uint64_t cpu_vaddr, uint64_t cpu_size, uint64_t gpu_begin, uint64_t gpu_end) {
 	InvalidateAheadMirror(gpu_begin, gpu_end - gpu_begin);
+	if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
+		InvalidateKnownGpuWrites(gpu_begin, gpu_end - gpu_begin);
+	}
 	m_memory_tracker.HandOverGpuToCpu(gpu_begin, gpu_end - gpu_begin, cpu_vaddr, cpu_size);
 	ForgetCurrentGpuLines(Common::AlignDown(gpu_begin, TRACKER_PAGE_SIZE),
 	                      Common::AlignUp(gpu_end, TRACKER_PAGE_SIZE) - Common::AlignDown(gpu_begin, TRACKER_PAGE_SIZE));
@@ -6878,7 +6893,7 @@ void BufferCache::RecordKnownGpuFill(uint64_t address, uint64_t size, uint32_t v
 }
 
 void BufferCache::InvalidateKnownGpuWrites(uint64_t address, uint64_t size) noexcept {
-	if (size == 0 || m_known_gpu_write_count.load(std::memory_order_relaxed) == 0) {
+	if (size == 0 || m_known_gpu_write_count.load(std::memory_order_acquire) == 0) {
 		return;
 	}
 	const uint64_t end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
@@ -6908,7 +6923,7 @@ void BufferCache::NoteGpuModifiedChange(uint64_t vaddr, uint64_t size, bool dirt
 	}
 	InvalidateAheadMirror(vaddr, size);
 	InvalidatePendingGpuLabelsLocked(vaddr, size);
-	if (m_known_gpu_write_count.load(std::memory_order_relaxed) != 0) {
+	if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
 		InvalidateKnownGpuWrites(vaddr, size);
 	}
 	if (!dirty && m_trace_writers) {

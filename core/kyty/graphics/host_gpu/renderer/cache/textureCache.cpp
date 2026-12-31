@@ -6349,6 +6349,9 @@ bool BufferCache::SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size) {
 		}
 		ForgetColorMetadataChecks(image.info.data.address, copy_size);
 		InvalidateCopyFeedback(image.info.data.address, copy_size);
+		if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
+			InvalidateKnownGpuWrites(image.info.data.address, copy_size);
+		}
 		m_texture_cache.MaterializeHtileClear(selected);
 		m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	}
