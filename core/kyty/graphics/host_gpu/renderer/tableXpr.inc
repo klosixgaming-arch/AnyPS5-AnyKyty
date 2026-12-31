@@ -439,24 +439,21 @@ struct RenderExecutor::TableXpr {
 		uint64_t begin = 0;
 		uint64_t end   = 0;
 		uint64_t gen   = 0;
-		uint32_t slot  = 0;
 	};
-	static constexpr size_t                        PassSyncedEntries     = 64;
-	static constexpr size_t                        PassSyncedSeenEntries = 256;
-	std::array<PassSyncedRange, PassSyncedEntries> pass_synced {};
+	static constexpr size_t                           PassSyncedMaxEntries  = 4096;
+	static constexpr size_t                           PassSyncedSeenEntries = 1024;
+	std::vector<PassSyncedRange>                      pass_synced;
 	std::array<PassSyncedSeen, PassSyncedSeenEntries> pass_synced_seen {};
-	size_t                                         pass_synced_next         = 0;
-	uint64_t                                       pass_synced_epoch        = UINT64_MAX;
-	uint64_t                                       pass_synced_registration = UINT64_MAX;
-	uint64_t                                       pass_synced_gpu_gen      = UINT64_MAX;
-	uint64_t                                       pass_synced_mapping      = UINT64_MAX;
-	Buffer*                                        pass_synced_owner        = nullptr;
-	uint64_t                                       pass_synced_gen          = 1;
-	uint64_t                                       pass_synced_min          = UINT64_MAX;
-	uint64_t                                       pass_synced_max          = 0;
-	size_t                                         pass_synced_count        = 0;
+	uint64_t                                          pass_synced_epoch        = UINT64_MAX;
+	uint64_t                                          pass_synced_registration = UINT64_MAX;
+	uint64_t                                          pass_synced_gpu_gen      = UINT64_MAX;
+	uint64_t                                          pass_synced_mapping      = UINT64_MAX;
+	Buffer*                                           pass_synced_owner        = nullptr;
+	uint64_t                                          pass_synced_gen          = 1;
+	uint64_t                                          pass_synced_min          = UINT64_MAX;
+	uint64_t                                          pass_synced_max          = 0;
 	static size_t PassSyncedHash(uint64_t begin, uint64_t end) noexcept {
-		return static_cast<size_t>(((begin * 0x9e3779b97f4a7c15ull) ^ (end * 0xc2b2ae3d27d4eb4full)) >> 56u);
+		return static_cast<size_t>(((begin * 0x9e3779b97f4a7c15ull) ^ (end * 0xc2b2ae3d27d4eb4full)) >> 54u);
 	}
 	struct PendingPassRange {
 		uint64_t begin = 0;
@@ -467,7 +464,7 @@ struct RenderExecutor::TableXpr {
 	[[nodiscard]] Buffer* FindPassSynced(uint64_t address, uint64_t size, uint64_t pass_epoch, uint64_t registration,
 	                                     uint64_t gpu_gen, uint64_t mapping_epoch,
 	                                     const Buffer* cur_mirror) noexcept {
-		if (pass_synced_count == 0 || cur_mirror == nullptr || pass_synced_owner != cur_mirror ||
+		if (pass_synced.empty() || cur_mirror == nullptr || pass_synced_owner != cur_mirror ||
 		    pass_synced_epoch != pass_epoch || pass_synced_registration != registration ||
 		    pass_synced_gpu_gen != gpu_gen || pass_synced_mapping != mapping_epoch || size == 0) {
 			return nullptr;
@@ -477,24 +474,19 @@ struct RenderExecutor::TableXpr {
 			return nullptr;
 		}
 		auto& seen = pass_synced_seen[PassSyncedHash(address, end)];
-		if (seen.gen == pass_synced_gen && seen.begin == address && seen.end == end &&
-		    seen.slot < pass_synced_count) {
-			const auto& entry = pass_synced[seen.slot];
-			if (address >= entry.begin && end <= entry.end) {
-				return pass_synced_owner;
-			}
+		if (seen.gen == pass_synced_gen && seen.begin == address && seen.end == end) {
+			return pass_synced_owner;
 		}
-		for (size_t i = 0; i < pass_synced_count; ++i) {
-			const auto& entry = pass_synced[i];
-			if (address >= entry.begin && end <= entry.end) {
-				seen = {address, end, pass_synced_gen, static_cast<uint32_t>(i)};
-				return pass_synced_owner;
-			}
+		const auto it = std::upper_bound(pass_synced.begin(), pass_synced.end(), address,
+		                                 [](uint64_t addr, const PassSyncedRange& r) { return addr < r.begin; });
+		if (it != pass_synced.begin() && end <= (it - 1)->end) {
+			seen = {address, end, pass_synced_gen};
+			return pass_synced_owner;
 		}
 		return nullptr;
 	}
 	void RecordPassSynced(uint64_t begin, uint64_t end, uint64_t pass_epoch, uint64_t registration, uint64_t gpu_gen,
-	                      uint64_t mapping_epoch, Buffer* owner) noexcept {
+	                      uint64_t mapping_epoch, Buffer* owner) {
 		if (owner == nullptr || end <= begin) return;
 		if (pass_synced_owner != owner || pass_synced_epoch != pass_epoch ||
 		    pass_synced_registration != registration || pass_synced_gpu_gen != gpu_gen ||
@@ -504,8 +496,7 @@ struct RenderExecutor::TableXpr {
 			pass_synced_gpu_gen      = gpu_gen;
 			pass_synced_mapping      = mapping_epoch;
 			pass_synced_owner        = owner;
-			pass_synced_count        = 0;
-			pass_synced_next         = 0;
+			pass_synced.clear();
 			pass_synced_min          = UINT64_MAX;
 			pass_synced_max          = 0;
 			if (++pass_synced_gen == 0u) {
@@ -513,30 +504,37 @@ struct RenderExecutor::TableXpr {
 				pass_synced_gen = 1u;
 			}
 		}
+		auto& seen = pass_synced_seen[PassSyncedHash(begin, end)];
+		if (seen.gen == pass_synced_gen && seen.begin == begin && seen.end == end) {
+			return;
+		}
+		const auto it = std::lower_bound(pass_synced.begin(), pass_synced.end(), begin,
+		                                 [](const PassSyncedRange& r, uint64_t addr) { return r.end < addr; });
+		if (it != pass_synced.end() && it->begin <= begin && it->end >= end) {
+			seen = {begin, end, pass_synced_gen};
+			return;
+		}
+		if (it != pass_synced.end() && it->begin <= end) {
+			it->begin          = std::min(it->begin, begin);
+			uint64_t merged_end = std::max(it->end, end);
+			auto     next       = it + 1;
+			while (next != pass_synced.end() && next->begin <= merged_end) {
+				merged_end = std::max(merged_end, next->end);
+				++next;
+			}
+			it->end = merged_end;
+			if (next != it + 1) {
+				pass_synced.erase(it + 1, next);
+			}
+		} else {
+			if (pass_synced.size() >= PassSyncedMaxEntries) {
+				return;
+			}
+			pass_synced.insert(it, {begin, end});
+		}
 		pass_synced_min = std::min(pass_synced_min, begin);
 		pass_synced_max = std::max(pass_synced_max, end);
-		auto& seen = pass_synced_seen[PassSyncedHash(begin, end)];
-		if (seen.gen == pass_synced_gen && seen.begin == begin && seen.end == end &&
-		    seen.slot < pass_synced_count) {
-			const auto& entry = pass_synced[seen.slot];
-			if (begin >= entry.begin && end <= entry.end) {
-				return;
-			}
-		}
-		for (size_t i = 0; i < pass_synced_count; ++i) {
-			auto& entry = pass_synced[i];
-			if (begin <= entry.end && end >= entry.begin) {
-				entry.begin = std::min(entry.begin, begin);
-				entry.end   = std::max(entry.end, end);
-				seen        = {begin, end, pass_synced_gen, static_cast<uint32_t>(i)};
-				return;
-			}
-		}
-		const size_t slot   = pass_synced_next;
-		pass_synced[slot]   = {begin, end};
-		seen                = {begin, end, pass_synced_gen, static_cast<uint32_t>(slot)};
-		pass_synced_next    = (pass_synced_next + 1u) % PassSyncedEntries;
-		if (pass_synced_count < PassSyncedEntries) ++pass_synced_count;
+		seen            = {begin, end, pass_synced_gen};
 	}
 	std::array<std::vector<uint32_t>, 2> blocks;
 	std::array<std::vector<uint32_t>, 2> evals;
