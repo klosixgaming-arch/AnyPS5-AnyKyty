@@ -72,9 +72,41 @@ struct HostWrite {
 	std::atomic<uint64_t>     first {0}, last {0};
 	static constexpr uint64_t Busy = 1ull << 63u, WriteBack = 1ull << 63u;
 };
-constexpr uint64_t                  WriteEntries = 4096;
+constexpr uint64_t                  WriteEntries    = 4096;
+constexpr uint64_t                  WriteBlockShift = 4u;
+constexpr uint64_t                  WriteBlockSize  = uint64_t {1} << WriteBlockShift;
+constexpr uint64_t                  WriteBlocks     = WriteEntries >> WriteBlockShift;
 std::array<HostWrite, WriteEntries> g_writes;
 constexpr auto&                     g_write_clock = g_any_writer.write_clock;
+
+constexpr uint64_t WritePageBit(uint64_t page) noexcept {
+	return uint64_t {1} << ((page * 0x9e3779b97f4a7c15ull) >> 58u);
+}
+
+struct CachedHostWrite {
+	uint64_t clock = 0;
+	uint64_t first = 0;
+	uint64_t last  = 0;
+};
+
+struct WriteBlockSummary {
+	uint64_t first_clock = 0;
+	uint64_t min_first   = UINT64_MAX;
+	uint64_t max_last    = 0;
+	uint64_t bloom       = 0;
+	bool     valid       = false;
+};
+
+struct ThreadWriteCache {
+	uint64_t                                   synced = 0;
+	std::array<CachedHostWrite, WriteEntries>  entries {};
+	std::array<WriteBlockSummary, WriteBlocks> blocks {};
+};
+
+ThreadWriteCache& GetThreadWriteCache() {
+	thread_local std::unique_ptr<ThreadWriteCache> cache = std::make_unique<ThreadWriteCache>();
+	return *cache;
+}
 
 constexpr size_t                                 DirectoryEntries = 65536;
 std::array<std::atomic<View*>, DirectoryEntries> g_directory {};
@@ -628,16 +660,79 @@ bool WrittenSince(const Ticket& ticket, bool& write_back) {
 	const auto now = g_write_clock.load(std::memory_order_acquire);
 	if (now == ticket.written) return false;
 	if (now - ticket.written >= WriteEntries) return true;
-	const auto* pages = Pages(ticket);
-	for (auto clock = ticket.written + 1; clock <= now; ++clock) {
-		const auto& entry = g_writes[clock % WriteEntries];
-		if (entry.clock.load(std::memory_order_acquire) != clock) return true;
-		const auto first = entry.first.load(std::memory_order_relaxed);
-		const auto last  = entry.last.load(std::memory_order_relaxed);
-		std::atomic_thread_fence(std::memory_order_acquire);
-		if (entry.clock.load(std::memory_order_relaxed) != clock) return true;
+	auto&      cache = GetThreadWriteCache();
+	if (now > cache.synced) {
+		const uint64_t start = cache.synced + 1u;
+		const uint64_t floor = now >= WriteEntries ? now - WriteEntries + 1u : uint64_t {1};
+		uint64_t       c     = std::max(start, floor);
+		if (c > start) {
+			cache.synced = c - 1u;
+		}
+		for (; c <= now; ++c) {
+			const auto& entry = g_writes[c % WriteEntries];
+			const auto  seen  = entry.clock.load(std::memory_order_acquire);
+			if (seen != c) {
+				if ((seen & HostWrite::Busy) != 0u || seen < c) {
+					break;
+				}
+				cache.entries[c % WriteEntries] = {0u, 0u, 0u};
+				cache.blocks[(c >> WriteBlockShift) & (WriteBlocks - 1u)].valid = false;
+				cache.synced = c;
+				continue;
+			}
+			const auto first = entry.first.load(std::memory_order_relaxed);
+			const auto last  = entry.last.load(std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			const auto recheck = entry.clock.load(std::memory_order_relaxed);
+			if (recheck != c) {
+				if ((recheck & HostWrite::Busy) != 0u || recheck < c) {
+					break;
+				}
+				cache.entries[c % WriteEntries] = {0u, 0u, 0u};
+				cache.blocks[(c >> WriteBlockShift) & (WriteBlocks - 1u)].valid = false;
+				cache.synced = c;
+				continue;
+			}
+			cache.entries[c % WriteEntries] = {c, first, last};
+			cache.synced = c;
+			if ((c & (WriteBlockSize - 1u)) == WriteBlockSize - 1u) {
+				const uint64_t block_first = c - (WriteBlockSize - 1u);
+				auto&          block       = cache.blocks[(block_first >> WriteBlockShift) & (WriteBlocks - 1u)];
+				uint64_t       min_first   = UINT64_MAX;
+				uint64_t       max_last    = 0u;
+				uint64_t       bloom       = 0u;
+				bool           ok          = block_first != 0u;
+				if (ok) {
+					for (uint64_t k = block_first; k <= c; ++k) {
+						const auto& ce = cache.entries[k % WriteEntries];
+						if (ce.clock != k) {
+							ok = false;
+							break;
+						}
+						const uint64_t lp = ce.last & ~HostWrite::WriteBack;
+						min_first         = std::min(min_first, ce.first);
+						max_last          = std::max(max_last, lp);
+						if (bloom != ~uint64_t {0}) {
+							if (lp - ce.first < 16u) {
+								for (uint64_t p = ce.first; p <= lp; ++p) {
+									bloom |= WritePageBit(p);
+								}
+							} else {
+								bloom = ~uint64_t {0};
+							}
+						}
+					}
+				}
+				block = {block_first, min_first, max_last, bloom, ok};
+			}
+		}
+	}
+	const auto* pages            = Pages(ticket);
+	uint64_t    ticket_bloom     = 0u;
+	bool        has_ticket_bloom = false;
+	const auto  check_entry      = [&](uint64_t first, uint64_t last) noexcept {
 		const auto last_page = last & ~HostWrite::WriteBack;
-		if (last_page < ticket.first_page || first > ticket.last_page) continue;
+		if (last_page < ticket.first_page || first > ticket.last_page) return false;
 		for (uint32_t i = 0; i < ticket.pages; ++i) {
 			const auto page = PageAt(pages, i);
 			if (page > last_page) break;
@@ -646,6 +741,46 @@ bool WrittenSince(const Ticket& ticket, bool& write_back) {
 				return true;
 			}
 		}
+		return false;
+	};
+	for (auto clock = ticket.written + 1; clock <= now;) {
+		if (clock <= cache.synced) {
+			if ((clock & (WriteBlockSize - 1u)) == 0u && clock + WriteBlockSize - 1u <= cache.synced &&
+			    clock + WriteBlockSize - 1u <= now) {
+				const auto& block = cache.blocks[(clock >> WriteBlockShift) & (WriteBlocks - 1u)];
+				if (block.valid && block.first_clock == clock) {
+					if (block.max_last < ticket.first_page || block.min_first > ticket.last_page) {
+						clock += WriteBlockSize;
+						continue;
+					}
+					if (block.bloom != ~uint64_t {0}) {
+						if (!has_ticket_bloom) {
+							for (uint32_t i = 0; i < ticket.pages; ++i) {
+								ticket_bloom |= WritePageBit(PageAt(pages, i));
+							}
+							has_ticket_bloom = true;
+						}
+						if ((block.bloom & ticket_bloom) == 0u) {
+							clock += WriteBlockSize;
+							continue;
+						}
+					}
+				}
+			}
+			const auto& ce = cache.entries[clock % WriteEntries];
+			if (ce.clock != clock) return true;
+			if (check_entry(ce.first, ce.last)) return true;
+			++clock;
+			continue;
+		}
+		const auto& entry = g_writes[clock % WriteEntries];
+		if (entry.clock.load(std::memory_order_acquire) != clock) return true;
+		const auto first = entry.first.load(std::memory_order_relaxed);
+		const auto last  = entry.last.load(std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (entry.clock.load(std::memory_order_relaxed) != clock) return true;
+		if (check_entry(first, last)) return true;
+		++clock;
 	}
 	return false;
 }
