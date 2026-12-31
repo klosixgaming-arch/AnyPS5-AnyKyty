@@ -569,17 +569,24 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	const auto first   = limit == UINT64_MAX ? request.first % request.step : request.first;
 	auto&      shape   = FindShape(request.step, first, profile, request.fixed_kinds);
 	auto&      views   = mem->views;
-	auto       view    = std::ranges::find_if(views, [&](const auto& candidate) {
-		return &candidate->shape == &shape && candidate->limit == limit;
-	});
-	if (view == views.end()) {
-		auto created = std::make_unique<View>(View {.memory = *mem,
-		                                            .shape  = shape,
-		                                            .limit  = limit,
-		                                            .count  = std::min(limit, Probes(bytes, first, request.step))});
-		view         = views.insert(views.end(), std::move(created));
+	View*      view_ptr = nullptr;
+	if (mem->last_view != nullptr && &mem->last_view->shape == &shape && mem->last_view->limit == limit) {
+		view_ptr = mem->last_view;
+	} else {
+		auto view = std::ranges::find_if(views, [&](const auto& candidate) {
+			return &candidate->shape == &shape && candidate->limit == limit;
+		});
+		if (view == views.end()) {
+			auto created = std::make_unique<View>(View {.memory = *mem,
+			                                            .shape  = shape,
+			                                            .limit  = limit,
+			                                            .count  = std::min(limit, Probes(bytes, first, request.step))});
+			view         = views.insert(views.end(), std::move(created));
+		}
+		view_ptr       = view->get();
+		mem->last_view = view_ptr;
 	}
-	auto& selected = **view;
+	auto& selected = *view_ptr;
 	SyncMemory(selected.memory);
 	if (m_admission_draw != m_draw) {
 		AdvanceSweep();
@@ -707,9 +714,15 @@ uint32_t ImageHeap::KeyProfileFor(uint32_t profile, const Slots::KeyWordArray& w
 }
 
 uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table, bool bounded, bool fixed) {
+	if (m_last_profile < m_profiles.size() && m_table_profiles[m_last_profile] == table &&
+	    m_bounded_profiles[m_last_profile] == bounded && m_fixed_profiles[m_last_profile] == fixed &&
+	    m_profiles[m_last_profile] == root) {
+		return m_last_profile;
+	}
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) {
 		if (m_table_profiles[profile] == table && m_bounded_profiles[profile] == bounded &&
 		    m_fixed_profiles[profile] == fixed && m_profiles[profile] == root) {
+			m_last_profile = profile;
 			return profile;
 		}
 	}
@@ -757,6 +770,10 @@ uint32_t ImageHeap::HeapProfile(const IR::ImageResource& root, bool bounded, boo
 }
 
 ImageHeap::Shape& ImageHeap::FindShape(uint64_t step, uint64_t first, uint32_t profile, std::span<const uint32_t> fixed) {
+	if (fixed.empty() && m_last_shape != nullptr && m_last_shape_step == step &&
+	    m_last_shape_first == first && m_last_shape_profile == profile) {
+		return *m_last_shape;
+	}
 	ShapeKey key {.step = step, .first = first, .profile = profile};
 	if (fixed.size() <= ShapeKey::InlineFixed) {
 		key.inline_count = static_cast<uint32_t>(fixed.size());
@@ -776,6 +793,12 @@ ImageHeap::Shape& ImageHeap::FindShape(uint64_t step, uint64_t first, uint32_t p
 			shape->fixed = true;
 		}
 		m_shape_ids.push_back(shape.get());
+	}
+	if (fixed.empty()) {
+		m_last_shape_step    = step;
+		m_last_shape_first   = first;
+		m_last_shape_profile = profile;
+		m_last_shape         = shape.get();
 	}
 	return *shape;
 }
@@ -1965,9 +1988,11 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	++memory.gpu_bytes_version;
 	memory.words.assign(size / 4u, 0u);
 	memory.fallback_draw   = 0;
-	memory.owned_cached    = false;
-	memory.owned_reg_epoch = 0;
-	memory.owned_frame     = 0;
+	memory.owned_cached            = false;
+	memory.owned_reg_epoch         = 0;
+	memory.synced_global_cpu_epoch = UINT64_MAX;
+	memory.owned_frame             = 0;
+	memory.last_view               = nullptr;
 	auto& scheduler = m_context.GetCommandScheduler();
 	for (auto& view: memory.views) {
 		view->count = std::min(view->limit, Probes(size, view->shape.first, view->shape.step));
@@ -2271,7 +2296,14 @@ void ImageHeap::SyncMemory(Memory& memory) {
 		memory.owned_reg_epoch = cache.RegistrationEpoch();
 		memory.owned_frame     = m_frame;
 	}
-	m_context.CollectHotPageWrites(memory.base, memory.size);
+	const bool has_hot = m_context.GetTextureCache().HasHotPages();
+	if (has_hot) {
+		m_context.CollectHotPageWrites(memory.base, memory.size);
+	}
+	const uint64_t global_cpu = RegionManager::GlobalCpuModificationEpoch();
+	if (!has_hot && !memory.fresh && memory.unread.empty() && memory.synced_global_cpu_epoch == global_cpu) {
+		return;
+	}
 	m_unread.Clear();
 	cache.ConsumeCpuWrites(CpuWriteConsumer::ImageHeapTables, memory.base, memory.size,
 	                       [&](uint64_t run, uint64_t bytes) {
@@ -2293,7 +2325,10 @@ void ImageHeap::SyncMemory(Memory& memory) {
 	for (const auto& [begin, end]: memory.unread) m_unread.Add(begin, end - begin);
 	memory.unread.clear();
 	if (memory.fresh) m_unread.Add(memory.base, memory.size);
-	if (m_unread.Empty()) return;
+	if (m_unread.Empty()) {
+		if (!has_hot) memory.synced_global_cpu_epoch = global_cpu;
+		return;
+	}
 	m_runs.clear();
 	m_unread.ForEach([&](uint64_t begin, uint64_t end) { m_runs.emplace_back(begin, end); });
 	for (const auto& [begin, end]: m_runs) {
@@ -2305,10 +2340,16 @@ void ImageHeap::SyncMemory(Memory& memory) {
 			Upload(begin, end);
 		}
 	}
-	if (m_unread.Empty()) return;
+	if (m_unread.Empty()) {
+		if (!has_hot && memory.unread.empty()) memory.synced_global_cpu_epoch = global_cpu;
+		return;
+	}
 	m_runs.clear();
 	m_unread.ForEach([&](uint64_t begin, uint64_t end) { m_runs.emplace_back(begin, end); });
 	for (const auto& [begin, end]: m_runs) ReadStable(memory, begin, end);
+	if (!has_hot && memory.unread.empty() && !memory.fresh) {
+		memory.synced_global_cpu_epoch = global_cpu;
+	}
 }
 
 bool ImageHeap::Unchanged(const Memory& memory, uint64_t begin, uint64_t end) const {
@@ -5553,9 +5594,11 @@ void ImageHeap::Drop(Memory& memory) {
 	if (m_last_memory == &memory) {
 		m_last_memory = nullptr;
 	}
-	memory.owned_cached    = false;
-	memory.owned_reg_epoch = 0;
-	memory.owned_frame     = 0;
+	memory.owned_cached            = false;
+	memory.owned_reg_epoch         = 0;
+	memory.synced_global_cpu_epoch = UINT64_MAX;
+	memory.owned_frame             = 0;
+	memory.last_view               = nullptr;
 	auto& scheduler = m_context.GetCommandScheduler();
 	for (auto& view: memory.views) {
 		view->active = false;
