@@ -285,7 +285,8 @@ private:
 	void               WriteEntriesBatch(std::span<const Imported> batch);
 	void               PublishArrivals();
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
-	void               Retire(Imported& import, uint64_t tick);
+	void               Retire(Imported& import, uint64_t tick, std::vector<Imported>* pending_destroy = nullptr);
+	void               EnqueueDestroy(std::span<Imported> imports, uint64_t bytes);
 	void               StopReaper();
 	void               DrainReaper();
 	void               ReaperLoop();

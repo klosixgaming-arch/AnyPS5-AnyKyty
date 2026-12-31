@@ -2529,8 +2529,15 @@ void GuestHostView::CompactWindowsShareable(std::span<const Imported> added) {
 		std::ranges::sort(rewritten, {}, &Imported::guest);
 		WriteEntriesBatch(rewritten);
 		m_generation.fetch_add(1, std::memory_order_release);
-		const auto tick = m_scheduler.CurrentTick();
-		for (auto& old_alloc: old_allocs) Retire(old_alloc, tick);
+		const auto            tick = m_scheduler.CurrentTick();
+		std::vector<Imported> pending_destroy;
+		pending_destroy.reserve(old_allocs.size());
+		for (auto& old_alloc: old_allocs) Retire(old_alloc, tick, &pending_destroy);
+		if (!pending_destroy.empty()) {
+			uint64_t destroy_bytes = 0;
+			for (const auto& import: pending_destroy) destroy_bytes += import.bytes;
+			EnqueueDestroy(pending_destroy, destroy_bytes);
+		}
 	}
 }
 
@@ -2539,7 +2546,7 @@ void GuestHostView::PublishArrivals() {
 	    m_closed.load(std::memory_order_acquire)) {
 		return;
 	}
-	std::lock_guard            publish_lock(m_publish_mutex);
+	std::unique_lock           publish_lock(m_publish_mutex);
 	if (m_closed.load(std::memory_order_acquire)) return;
 	std::vector<Imported>      arrivals;
 	std::vector<PendingImport> pending;
@@ -2594,13 +2601,27 @@ void GuestHostView::PublishArrivals() {
 	if (!taken.empty()) {
 		m_generation.fetch_add(1, std::memory_order_release);
 		CompactWindowsShareable(taken);
+		publish_lock.unlock();
+		TrimRetired();
 	}
 }
 
-void GuestHostView::Retire(Imported& import, uint64_t tick) {
+void GuestHostView::Retire(Imported& import, uint64_t tick, std::vector<Imported>* pending_destroy) {
 	Seal(import);
 	if (!m_reached.load(std::memory_order_acquire)) {
-		Destroy(import);
+		if (WindowsViewImports() && import.alias == nullptr) {
+			Destroy(import);
+			return;
+		}
+		if (ReleaseOwnership(import)) {
+			if (pending_destroy != nullptr) {
+				pending_destroy->push_back(import);
+			} else {
+				const uint64_t bytes = import.bytes;
+				EnqueueDestroy(std::span<Imported>(&import, 1), bytes);
+			}
+			import = {};
+		}
 		return;
 	}
 	{
@@ -2667,6 +2688,28 @@ void GuestHostView::StopReaper() {
 	for (auto& import: leftover) DestroyResources(import);
 }
 
+void GuestHostView::EnqueueDestroy(std::span<Imported> imports, uint64_t bytes) {
+	if (imports.empty()) return;
+	bool inline_destroy = false;
+	{
+		std::lock_guard lock(m_destroy_mutex);
+		if (m_reaper_stop || m_closed.load(std::memory_order_acquire)) {
+			inline_destroy = true;
+		} else {
+			m_destroy_queue.insert(m_destroy_queue.end(), imports.begin(), imports.end());
+			m_destroy_pending_bytes.fetch_add(bytes, std::memory_order_release);
+			if (!m_reaper.joinable()) {
+				m_reaper = std::thread([this] { ReaperLoop(); });
+			}
+		}
+	}
+	if (inline_destroy) {
+		for (auto& import: imports) DestroyResources(import);
+	} else {
+		m_destroy_cv.notify_one();
+	}
+}
+
 void GuestHostView::Reap() {
 	if (m_retiring.load(std::memory_order_acquire) == 0) return;
 	std::lock_guard publish_lock(m_publish_mutex);
@@ -2691,25 +2734,7 @@ void GuestHostView::Reap() {
 			to_destroy.push_back(import);
 		}
 	}
-	if (to_destroy.empty()) return;
-	bool inline_destroy = false;
-	{
-		std::lock_guard lock(m_destroy_mutex);
-		if (m_reaper_stop || m_closed.load(std::memory_order_acquire)) {
-			inline_destroy = true;
-		} else {
-			m_destroy_queue.insert(m_destroy_queue.end(), to_destroy.begin(), to_destroy.end());
-			m_destroy_pending_bytes.fetch_add(destroy_bytes, std::memory_order_release);
-			if (!m_reaper.joinable()) {
-				m_reaper = std::thread([this] { ReaperLoop(); });
-			}
-		}
-	}
-	if (inline_destroy) {
-		for (auto& import: to_destroy) DestroyResources(import);
-	} else {
-		m_destroy_cv.notify_one();
-	}
+	EnqueueDestroy(to_destroy, destroy_bytes);
 }
 
 bool GuestHostView::WaitTick(uint64_t tick) {
@@ -2867,17 +2892,24 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	}
 	const auto            tick = m_scheduler.CurrentTick();
 	std::vector<Imported> reimported;
+	std::vector<Imported> pending_destroy;
+	pending_destroy.reserve(fallback_doomed.size());
 	for (auto& import: fallback_doomed) {
 		auto* const host  = import.host;
 		const auto  guest = import.guest;
 		const auto  bytes = import.bytes;
 		auto backing = import.backing;
-		Retire(import, tick);
+		Retire(import, tick, &pending_destroy);
 		if (guest < begin) ImportRun(host, guest, begin - guest, reimported, backing);
 		if (guest + bytes > end) {
 			if (backing.owner != 0) backing.offset += end - guest;
 			ImportRun(host + (end - guest), end, guest + bytes - end, reimported, backing);
 		}
+	}
+	if (!pending_destroy.empty()) {
+		uint64_t destroy_bytes = 0;
+		for (const auto& import: pending_destroy) destroy_bytes += import.bytes;
+		EnqueueDestroy(pending_destroy, destroy_bytes);
 	}
 	{
 		std::lock_guard lock(m_mutex);
