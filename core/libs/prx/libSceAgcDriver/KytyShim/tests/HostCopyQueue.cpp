@@ -179,21 +179,21 @@ void CopyInlineDirectAndQueuedBoundaries() {
 	Require(gate_job == 1u, "inline gate job count");
 	Require(gate.entered.try_acquire_for(std::chrono::seconds(2)), "inline gate entered");
 
-	std::array<uint8_t, 4096> small_src {};
-	std::array<uint8_t, 4096> small_dst {};
+	std::array<uint8_t, 16384> small_src {};
+	std::array<uint8_t, 16384> small_dst {};
 	for (size_t i = 0; i < small_src.size(); ++i) {
 		small_src[i] = static_cast<uint8_t>(i ^ 0xa5u);
 	}
 	queue.CopyInline(small_dst.data(), nullptr, 0);
 	queue.CopyInline(small_dst.data(), small_src.data(), 64);
 	Require(std::memcmp(small_dst.data(), small_src.data(), 64) == 0, "64-byte CopyInline must complete directly");
-	queue.CopyInline(small_dst.data(), small_src.data(), 4096);
-	Require(std::memcmp(small_dst.data(), small_src.data(), 4096) == 0, "4096-byte CopyInline must complete directly");
+	queue.CopyInline(small_dst.data(), small_src.data(), 16384);
+	Require(std::memcmp(small_dst.data(), small_src.data(), 16384) == 0, "16384-byte CopyInline must complete directly");
 	Require(queue.Flush() == gate_job, "direct CopyInline must not enqueue a worker batch");
 
-	std::array<uint8_t, 4097> queued_src {};
-	std::array<uint8_t, 4097> queued_expected {};
-	std::array<uint8_t, 4097> queued_dst {};
+	std::array<uint8_t, 16385> queued_src {};
+	std::array<uint8_t, 16385> queued_expected {};
+	std::array<uint8_t, 16385> queued_dst {};
 	for (size_t i = 0; i < queued_src.size(); ++i) {
 		queued_src[i]      = static_cast<uint8_t>((i * 7u + 3u) & 0xffu);
 		queued_expected[i] = queued_src[i];
@@ -201,7 +201,7 @@ void CopyInlineDirectAndQueuedBoundaries() {
 	queue.CopyInline(queued_dst.data(), queued_src.data(), queued_src.size());
 	queued_src.fill(0x00u);
 	const uint64_t queued_job = queue.Flush();
-	Require(queued_job == gate_job + 1u, "4097-byte CopyInline must enqueue a worker batch");
+	Require(queued_job == gate_job + 1u, "16385-byte CopyInline must enqueue a worker batch");
 
 	constexpr size_t     large_size = (size_t {128} << 10u) + 64u;
 	std::vector<uint8_t> large_src(large_size, 0x3cu);
@@ -214,7 +214,7 @@ void CopyInlineDirectAndQueuedBoundaries() {
 	gate.Unlock();
 	queue.WaitFor(queued_job);
 	Require(std::memcmp(queued_dst.data(), queued_expected.data(), queued_expected.size()) == 0,
-	        "4097-byte CopyInline must preserve source snapshot across queued flush");
+	        "16385-byte CopyInline must preserve source snapshot across queued flush");
 }
 
 }
