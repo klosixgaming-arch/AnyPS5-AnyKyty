@@ -237,6 +237,8 @@ GuestHostView::TeardownStats GuestHostView::Teardown() {
 		m_arrived.store(false, std::memory_order_release);
 		m_publishing.store(false, std::memory_order_release);
 		m_holes.clear();
+		m_deferred_hole_count = 0;
+		m_host_hole_count     = 0;
 		m_has_holes.store(false, std::memory_order_release);
 		m_has_refreshable_holes.store(false, std::memory_order_release);
 		doomed.reserve(doomed.size() + m_imports.size());
@@ -321,20 +323,20 @@ void GuestHostView::HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair
 	}
 }
 
+void GuestHostView::NoteHoleAddedLocked(const Hole& hole) noexcept {
+	if (hole.deferred) m_deferred_hole_count++;
+	if (hole.host != nullptr) m_host_hole_count++;
+}
+
+void GuestHostView::NoteHoleRemovedLocked(const Hole& hole) noexcept {
+	if (hole.deferred && m_deferred_hole_count > 0) m_deferred_hole_count--;
+	if (hole.host != nullptr && m_host_hole_count > 0) m_host_hole_count--;
+}
+
 void GuestHostView::UpdateHoleFlagsLocked() {
 	m_has_holes.store(!m_holes.empty(), std::memory_order_release);
-	bool refreshable = false;
-	bool deferred    = false;
-	for (const auto& entry: m_holes) {
-		if (entry.second.deferred) {
-			deferred    = true;
-			refreshable = true;
-			break;
-		}
-		if (entry.second.host != nullptr) refreshable = true;
-	}
-	m_has_deferred_holes = deferred;
-	m_has_refreshable_holes.store(refreshable, std::memory_order_release);
+	m_has_deferred_holes = m_deferred_hole_count != 0;
+	m_has_refreshable_holes.store(m_deferred_hole_count != 0 || m_host_hole_count != 0, std::memory_order_release);
 }
 
 void GuestHostView::RecordHoleDeltaLocked(uint64_t guest, const Hole& hole, bool added) {
@@ -371,6 +373,7 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 		auto next  = m_holes.lower_bound(guest);
 		if (next != m_holes.end() && next->first == guest) {
 			RecordHoleDeltaLocked(next->first, next->second, false);
+			NoteHoleRemovedLocked(next->second);
 			next = m_holes.erase(next);
 		}
 		if (next != m_holes.begin()) {
@@ -383,6 +386,7 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 				hole.host = before->second.host;
 				guest     = before->first;
 				RecordHoleDeltaLocked(before->first, before->second, false);
+				NoteHoleRemovedLocked(before->second);
 				m_holes.erase(before);
 			}
 		}
@@ -394,10 +398,12 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 				stamp(hole, next->second);
 				hole.end = next->second.end;
 				RecordHoleDeltaLocked(next->first, next->second, false);
+				NoteHoleRemovedLocked(next->second);
 				m_holes.erase(next);
 			}
 		}
 		RecordHoleDeltaLocked(guest, hole, true);
+		NoteHoleAddedLocked(hole);
 		m_holes.emplace(guest, hole);
 	}
 	UpdateHoleFlagsLocked();
@@ -408,10 +414,12 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 }
 
 void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end, bool update_flags) {
+	if (m_holes.empty()) return;
 	auto at = m_holes.upper_bound(begin);
 	if (at != m_holes.begin() && std::prev(at)->second.end > begin) --at;
+	const bool changed = at != m_holes.end() && at->first < end;
+	if (!changed) return;
 	std::vector<std::pair<uint64_t, Hole>> kept;
-	const bool                             changed = at != m_holes.end() && at->first < end;
 	while (at != m_holes.end() && at->first < end) {
 		const auto guest = at->first;
 		const auto hole  = at->second;
@@ -434,17 +442,17 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end, bool update_fl
 			                              .deferred      = hole.deferred});
 		}
 		RecordHoleDeltaLocked(guest, hole, false);
+		NoteHoleRemovedLocked(hole);
 		at = m_holes.erase(at);
 	}
 	for (const auto& [guest, hole]: kept) {
 		RecordHoleDeltaLocked(guest, hole, true);
+		NoteHoleAddedLocked(hole);
 		m_holes.emplace(guest, hole);
 	}
 	if (update_flags) UpdateHoleFlagsLocked();
-	if (changed) {
-		m_holes_version++;
-		m_generation.fetch_add(1, std::memory_order_release);
-	}
+	m_holes_version++;
+	m_generation.fetch_add(1, std::memory_order_release);
 }
 
 void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
