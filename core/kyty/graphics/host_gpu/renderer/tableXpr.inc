@@ -2361,7 +2361,11 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 										    backing_src != nullptr ? static_cast<const void*>(backing_src)
 										                           : static_cast<const void*>(fallback_bytes.data());
 										if (host_copies != nullptr) {
-											host_copies->CopyInline(mapped, src_ptr, size);
+											if (backing_src != nullptr && size >= 512u && !buffer_cache.StreamInPlace()) {
+												host_copies->Copy(mapped, backing_src, size);
+											} else {
+												host_copies->CopyInline(mapped, src_ptr, size);
+											}
 										} else {
 											std::memcpy(mapped, src_ptr, size);
 										}
