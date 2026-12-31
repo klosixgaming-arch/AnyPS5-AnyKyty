@@ -441,7 +441,7 @@ struct RenderExecutor::TableXpr {
 		uint64_t gen   = 0;
 	};
 	static constexpr size_t                           PassSyncedMaxEntries  = 4096;
-	static constexpr size_t                           PassSyncedSeenEntries = 1024;
+	static constexpr size_t                           PassSyncedSeenEntries = 4096;
 	std::vector<PassSyncedRange>                      pass_synced;
 	std::array<PassSyncedSeen, PassSyncedSeenEntries> pass_synced_seen {};
 	uint64_t                                          pass_synced_epoch        = UINT64_MAX;
@@ -453,7 +453,13 @@ struct RenderExecutor::TableXpr {
 	uint64_t                                          pass_synced_min          = UINT64_MAX;
 	uint64_t                                          pass_synced_max          = 0;
 	static size_t PassSyncedHash(uint64_t begin, uint64_t end) noexcept {
-		return static_cast<size_t>(((begin * 0x9e3779b97f4a7c15ull) ^ (end * 0xc2b2ae3d27d4eb4full)) >> 54u);
+		return static_cast<size_t>(((begin * 0x9e3779b97f4a7c15ull) ^ (end * 0xc2b2ae3d27d4eb4full)) >> 52u);
+	}
+	[[nodiscard]] bool PassSyncedFull(uint64_t pass_epoch, uint64_t registration, uint64_t gpu_gen,
+	                                  uint64_t mapping_epoch, const Buffer* cur_mirror) const noexcept {
+		return pass_synced.size() >= PassSyncedMaxEntries && pass_synced_owner == cur_mirror &&
+		       pass_synced_epoch == pass_epoch && pass_synced_registration == registration &&
+		       pass_synced_gpu_gen == gpu_gen && pass_synced_mapping == mapping_epoch;
 	}
 	struct PendingPassRange {
 		uint64_t begin = 0;
@@ -506,6 +512,9 @@ struct RenderExecutor::TableXpr {
 		}
 		auto& seen = pass_synced_seen[PassSyncedHash(begin, end)];
 		if (seen.gen == pass_synced_gen && seen.begin == begin && seen.end == end) {
+			return;
+		}
+		if (pass_synced.size() >= PassSyncedMaxEntries) {
 			return;
 		}
 		const auto it = std::lower_bound(pass_synced.begin(), pass_synced.end(), begin,
@@ -2088,6 +2097,13 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		uint64_t tick   = 0;
 	};
 	Common::SmallVector<ActiveRingRef, 16> ring_refs;
+	uint64_t                               ring_refs_min_lap  = UINT64_MAX;
+	uint64_t                               ring_refs_min_tick = UINT64_MAX;
+	const auto push_ring_ref = [&](uint64_t lap, uint64_t offset, uint64_t size, uint64_t tick) {
+		ring_refs_min_lap  = std::min(ring_refs_min_lap, lap);
+		ring_refs_min_tick = std::min(ring_refs_min_tick, tick);
+		ring_refs.push_back({lap, offset, size, tick});
+	};
 	const auto ring_ref_intact = [](const ActiveRingRef& ref, uint64_t cur_lap, uint64_t cur_offset) noexcept {
 		return ref.lap == cur_lap || (ref.lap + 1u == cur_lap && ref.offset >= cur_offset);
 	};
@@ -2095,6 +2111,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		if (ring_refs.size() == 0 || alloc_bytes == 0u) return false;
 		const uint64_t cur_lap  = upload.Lap();
 		const bool     wraps    = upload.WouldWrap(alloc_bytes, 16);
+		if (!wraps && ring_refs_min_lap >= cur_lap) return false;
 		const uint64_t next_lap = wraps ? cur_lap + 1u : cur_lap;
 		const uint64_t next_end =
 		    wraps ? align_upload_bytes(alloc_bytes)
@@ -2230,7 +2247,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					if (entry_tick_delta != cur_tick_delta) {
 						upload.ExtendWatch(upload.Lap(), held.device - null_device, held.size, table.ring_tick);
 					}
-					ring_refs.push_back({upload.Lap(), held.device - null_device, held.size, table.ring_tick});
+					push_ring_ref(upload.Lap(), held.device - null_device, held.size, table.ring_tick);
 					held.registration = TableXpr::PackRingRegistration(
 					    table.ring_epoch, cur_gpu_gen - table.ring_gpu_gen_base, cur_tick_delta,
 					    (held.registration & TableXpr::ClampedMark) != 0u);
@@ -2283,6 +2300,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				}
 				if (current && !bypassed_pass_sync && pass_sync_track && held.size > BufferCache::CACHING_PAGESIZE) {
 					if (cur_mirror != nullptr &&
+					    !table.PassSyncedFull(pass_epoch, registration, cur_gpu_gen, mapping_epoch, cur_mirror) &&
 					    table.FindPassSynced(held.Address(), held.size, pass_epoch, registration,
 					                         cur_gpu_gen, mapping_epoch,
 					                         cur_mirror) == nullptr) {
@@ -2346,7 +2364,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								}
 								shared->gpu_gen = cur_gpu_gen;
 								device = shared->device;
-								ring_refs.push_back({lap, shared->device - null_device, size, tick});
+								push_ring_ref(lap, shared->device - null_device, size, tick);
 								LiveCounters::Add(LiveCounters::TableRingShared);
 								LiveCounters::Add(LiveCounters::TableRingSharedBytes, size);
 							} else if (!would_clobber_ring_refs(size)) {
@@ -2375,7 +2393,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 										if (spec != nullptr) spec->NoteCleanRead(address, size);
 										device = upload.BufferDeviceAddress() + offset;
 										stage_unique_ring[st] = true;
-										ring_refs.push_back({table.ring_lap, offset, size, table.ring_tick});
+										push_ring_ref(table.ring_lap, offset, size, table.ring_tick);
 										LiveCounters::Add(LiveCounters::TableRingCopies);
 										LiveCounters::Add(LiveCounters::TableRingBytes, size);
 										if (shared != nullptr && cpu != 0)
@@ -2419,7 +2437,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						    !read_state.cpu_dirty && spec == nullptr ? mirror_cpu_epoch(address, size) : 0u;
 						if (Buffer* const fast_owner =
 						        !read_state.cpu_dirty && spec == nullptr
-						            ? buffer_cache.TryFastMirrorRead(address, size, formatted, false)
+						            ? buffer_cache.TryFastMirrorRead(address, size, formatted, true)
 						            : nullptr;
 						    fast_owner != nullptr) {
 							fresh.cpu_epoch        = fast_cpu_epoch;
@@ -2616,7 +2634,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					cached.tick = cur_tick;
 				}
 				blocks[s] = cached.device;
-				ring_refs.push_back({cur_lap, cached.device - null_device, bytes, cur_tick});
+				push_ring_ref(cur_lap, cached.device - null_device, bytes, cur_tick);
 				continue;
 			}
 		}
@@ -2652,7 +2670,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		const auto post_lap  = upload.Lap();
 		blocks[0]            = upload.BufferDeviceAddress() + offset;
 		blocks[1]            = upload.BufferDeviceAddress() + offset + off1;
-		ring_refs.push_back({post_lap, offset, total, post_tick});
+		push_ring_ref(post_lap, offset, total, post_tick);
 		if (dedup && (!stage_unique_ring[0] || !stage_unique_ring[1])) {
 			store_cached(0u, post_tick, post_lap);
 			store_cached(1u, post_tick, post_lap);
@@ -2679,20 +2697,22 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			const auto post_tick = m_context.GetCommandScheduler().CurrentTick();
 			const auto post_lap  = upload.Lap();
 			blocks[s]            = upload.BufferDeviceAddress() + *copied;
-			ring_refs.push_back({post_lap, *copied, bytes, post_tick});
+			push_ring_ref(post_lap, *copied, bytes, post_tick);
 			store_cached(s, post_tick, post_lap);
 		}
 	}
 	if (ring_refs.size() != 0) {
 		const auto final_lap    = upload.Lap();
-		const auto final_offset = upload.Offset();
 		const auto final_tick   = m_context.GetCommandScheduler().CurrentTick();
-		for (const auto& ref: ring_refs) {
-			if (!ring_ref_intact(ref, final_lap, final_offset)) {
-				return Spec::Refuse("table: ring copy overwritten"), false;
-			}
-			if (ref.tick != final_tick) {
-				upload.ExtendWatch(ref.lap, ref.offset, ref.size, final_tick);
+		if (ring_refs_min_lap < final_lap || ring_refs_min_tick < final_tick) {
+			const auto final_offset = upload.Offset();
+			for (const auto& ref: ring_refs) {
+				if (!ring_ref_intact(ref, final_lap, final_offset)) {
+					return Spec::Refuse("table: ring copy overwritten"), false;
+				}
+				if (ref.tick != final_tick) {
+					upload.ExtendWatch(ref.lap, ref.offset, ref.size, final_tick);
+				}
 			}
 		}
 	}
