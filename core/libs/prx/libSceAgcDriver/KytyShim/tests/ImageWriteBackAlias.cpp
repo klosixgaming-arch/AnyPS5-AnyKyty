@@ -1931,6 +1931,73 @@ const char* CheckTiledImageLazyReadback(GraphicContext& graphics) {
 			}
 		}
 
+		if (failure == nullptr) {
+			bool deferred_ok       = false;
+			bool rearmed_ok        = false;
+			bool kept_after_gc     = false;
+			bool drained_after_gc  = false;
+			bool flushed_ok        = false;
+			bool rearmed_post_flush = false;
+			gpu.SendCommandSync([&] {
+				textures.InvalidateMemoryFromGPU(addr1, desc.info.data.size, TextureCache::BufferWrite::Exact);
+				const auto id = textures.FindImage(desc);
+				deferred_ok = id && textures.GetImage(id).readback_begin != 0u &&
+				              textures.GetImage(id).readback_disarm_pending &&
+				              !textures.HasGpuWrittenImages(addr1, desc.info.data.size);
+				if (deferred_ok) {
+					(void)textures.FindRenderTarget(id, desc);
+					rearmed_ok = textures.GetImage(id).readback_begin != 0u &&
+					             !textures.GetImage(id).readback_disarm_pending &&
+					             textures.HasGpuWrittenImages(addr1, desc.info.data.size);
+				}
+				if (rearmed_ok) {
+					for (int i = 0; i < 4; ++i) {
+						textures.RunGarbageCollector();
+					}
+					kept_after_gc = textures.GetImage(id).readback_begin != 0u &&
+					                !textures.GetImage(id).readback_disarm_pending &&
+					                textures.HasGpuWrittenImages(addr1, desc.info.data.size);
+				}
+				if (kept_after_gc) {
+					textures.InvalidateMemoryFromGPU(addr1, desc.info.data.size, TextureCache::BufferWrite::Exact);
+					for (int i = 0; i < 3; ++i) {
+						textures.RunGarbageCollector();
+					}
+					drained_after_gc = textures.GetImage(id).readback_begin == 0u &&
+					                   !textures.GetImage(id).readback_disarm_pending &&
+					                   !textures.MayHoldLazyReadbackPages(addr1, desc.info.data.size);
+				}
+				if (drained_after_gc) {
+					const auto id_again = textures.FindImage(desc);
+					(void)textures.FindRenderTarget(id_again, desc);
+					textures.InvalidateMemoryFromGPU(addr1, desc.info.data.size, TextureCache::BufferWrite::Exact);
+				}
+			});
+			if (!deferred_ok) {
+				failure = "InvalidateMemoryFromGPU did not defer lazy readback disarm";
+			} else if (!rearmed_ok) {
+				failure = "rewriting tiled image did not cancel pending deferred lazy disarm";
+			} else if (!kept_after_gc) {
+				failure = "GC disarmed a tiled image whose deferred disarm had been cancelled";
+			} else if (!drained_after_gc) {
+				failure = "GC did not drain expired deferred lazy disarm";
+			} else {
+				textures.FlushLazyReadback(addr1, 1u, true);
+				flushed_ok = !textures.MayHoldLazyReadbackPages(addr1, desc.info.data.size);
+				gpu.SendCommandSync([&] {
+					const auto id = textures.FindImage(desc);
+					(void)textures.FindRenderTarget(id, desc);
+					rearmed_post_flush = id && textures.GetImage(id).readback_begin != 0u &&
+					                     textures.MayHoldLazyReadbackPages(addr1, desc.info.data.size);
+				});
+				if (!flushed_ok) {
+					failure = "FlushLazyReadback did not disarm pending deferred lazy disarm";
+				} else if (!rearmed_post_flush) {
+					failure = "FlushLazyReadback on deferred-disarm image promoted it to eager download";
+				}
+			}
+		}
+
 		gpu.SendCommandSync([&] {
 			scheduler.Finish();
 			renderer.UnmapMemory(mapped, MapBytes);

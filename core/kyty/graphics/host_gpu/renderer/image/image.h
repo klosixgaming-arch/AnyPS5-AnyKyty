@@ -224,6 +224,7 @@ public:
 	void               MarkGpuModified() noexcept {
 		m_gpu_overwritten_by_cpu = false;
 		m_dcc_clear_only         = false;
+		readback_disarm_pending  = false;
 		if (!m_gpu_modified) {
 			m_gpu_modified = true;
 			StateChanged();
@@ -498,9 +499,15 @@ public:
 	std::atomic<bool>     pending_htile_clear {false};
 	std::atomic<uint32_t> heap_refs {0};
 	std::atomic<uint64_t> lru_tick {0};
-	uint32_t              table_pins         = 0;
-	uint64_t         readback_begin     = 0;
-	uint64_t         readback_end       = 0;
+	uint32_t              table_pins              = 0;
+	uint64_t         readback_begin          = 0;
+	uint64_t         readback_end            = 0;
+	uint64_t         readback_disarm_tick    = 0;
+	bool             readback_disarm_pending = false;
+	bool             readback_disarm_queued  = false;
+	[[nodiscard]] bool HasActiveLazyReadback() const noexcept {
+		return readback_begin != 0 && !readback_disarm_pending;
+	}
 #if defined(ANYPS5_KYTY)
 	std::array<uint64_t, 4> target_frames {};
 #endif

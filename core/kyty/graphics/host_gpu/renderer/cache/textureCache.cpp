@@ -1912,6 +1912,7 @@ uint64_t TextureCache::ReadbackConsumerKey(const ImageInfo& info) noexcept {
 }
 
 void TextureCache::ArmLazyReadback(Image& image) {
+	image.readback_disarm_pending = false;
 	if (image.readback_begin != 0) {
 		return;
 	}
@@ -1925,6 +1926,7 @@ void TextureCache::ArmLazyReadback(Image& image) {
 }
 
 void TextureCache::DisarmLazyReadback(Image& image) {
+	image.readback_disarm_pending = false;
 	if (image.readback_begin == 0) {
 		return;
 	}
@@ -1937,26 +1939,16 @@ void TextureCache::DisarmLazyReadback(Image& image) {
 	m_lazy_readback_pages.AddRange(begin, end - begin, -1);
 }
 
-void TextureCache::DeferDisarmLazyReadback(ImageId id, const Image& image) {
+void TextureCache::DeferDisarmLazyReadback(ImageId id, Image& image) {
 	if (image.readback_begin == 0) {
 		return;
 	}
-	for (auto& entry: m_deferred_lazy_disarms) {
-		if (entry.id == id && entry.serial == image.serial) {
-			entry.tick = m_gc_tick;
-			return;
-		}
+	image.readback_disarm_pending = true;
+	image.readback_disarm_tick    = m_gc_tick;
+	if (!image.readback_disarm_queued) {
+		image.readback_disarm_queued = true;
+		m_deferred_lazy_disarms.push_back({id, image.serial});
 	}
-	m_deferred_lazy_disarms.push_back({id, image.serial, m_gc_tick});
-}
-
-bool TextureCache::HasDeferredLazyDisarm(ImageId id, uint64_t serial) const noexcept {
-	for (const auto& entry: m_deferred_lazy_disarms) {
-		if (entry.id == id && entry.serial == serial) {
-			return true;
-		}
-	}
-	return false;
 }
 
 void TextureCache::DrainDeferredLazyDisarms() {
@@ -1965,13 +1957,18 @@ void TextureCache::DrainDeferredLazyDisarms() {
 	}
 	std::erase_if(m_deferred_lazy_disarms, [&](const DeferredLazyDisarm& entry) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		auto* image = m_slot_images.try_get(entry.id);
-		if (image == nullptr || image->serial != entry.serial || image->readback_begin == 0 ||
-		    image->IsGpuModified()) {
+		if (image == nullptr || image->serial != entry.serial) {
 			return true;
 		}
-		if (m_gc_tick <= entry.tick + 2u) {
+		if (!image->readback_disarm_pending || image->readback_begin == 0 || image->IsGpuModified()) {
+			image->readback_disarm_pending = false;
+			image->readback_disarm_queued  = false;
+			return true;
+		}
+		if (m_gc_tick - image->readback_disarm_tick <= 2u) {
 			return false;
 		}
+		image->readback_disarm_queued = false;
 		DisarmLazyReadback(*image);
 		return true;
 	});
@@ -6870,8 +6867,7 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 		    !image.binding.shader_write && image.table_pins == 0 && !image.usage.video_out &&
 		    !image.HasPendingHtileClear() && image.stencil_ids.empty() &&
 		    (fully_covered ||
-		     (!image.IsGpuModified() && !has_pending_meta &&
-		      (image.readback_begin == 0 || HasDeferredLazyDisarm(id, image.serial))));
+		     (!image.IsGpuModified() && !has_pending_meta && !image.HasActiveLazyReadback()));
 		if (!evictable) {
 			partial_overlap = true;
 			return true;
@@ -7590,8 +7586,7 @@ bool TextureCache::HasGpuWrittenImages(uint64_t address, uint64_t size) {
 	Common::ScopedLock lock {m_lock};
 	bool             written = false;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) KYTY_REQUIRES(m_lock) {
-		written = image.IsGpuModified() ||
-		          (image.readback_begin != 0 && !HasDeferredLazyDisarm(id, image.serial)) ||
+		written = image.IsGpuModified() || image.HasActiveLazyReadback() ||
 		          m_download_images.contains(id);
 		return written;
 	});
@@ -7608,15 +7603,13 @@ bool TextureCache::HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size) 
 		const bool aliases_written_depth =
 		    image.depth_id &&
 		    (m_slot_images[image.depth_id].IsGpuModified() ||
-		     (m_slot_images[image.depth_id].readback_begin != 0 &&
-		      !HasDeferredLazyDisarm(image.depth_id, m_slot_images[image.depth_id].serial)) ||
+		     m_slot_images[image.depth_id].HasActiveLazyReadback() ||
 		     m_download_images.contains(image.depth_id));
 		active = !image.IsDefinitelyCpuDirty() || image.IsPartiallyCpuDirty() ||
 		         image.IsGpuModified() || image.IsBufferModified() ||
 		         image.binding.is_bound || image.binding.is_target ||
 		         image.binding.shader_write || image.HasPendingHtileClear() ||
-		         aliases_written_depth ||
-		         (image.readback_begin != 0 && !HasDeferredLazyDisarm(id, image.serial)) ||
+		         aliases_written_depth || image.HasActiveLazyReadback() ||
 		         m_download_images.contains(id);
 		return active;
 	});
@@ -7956,7 +7949,7 @@ uint64_t TextureCache::RetireColdTexturesUnderPressure() {
 		const auto* image = m_slot_images.try_get(id);
 		if (image == nullptr || !m_graphics.ImageCountsAgainstLocalBudget(image->backing) ||
 		    !CanRetireCleanTexture(*image) ||
-		    image->readback_begin != 0 || m_download_images.contains(id)) return false;
+		    image->HasActiveLazyReadback() || m_download_images.contains(id)) return false;
 		const auto size = image->backing.charge.bytes;
 		if (size == 0 || size > BatchBytes - bytes) return false;
 		retired[count++] = id;
