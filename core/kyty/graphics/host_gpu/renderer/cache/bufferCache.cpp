@@ -3291,9 +3291,11 @@ void BufferCache::NoteStreamCopy(uint64_t vaddr, uint64_t size, uint64_t offset)
 
 StreamBuffer& BufferCache::GetTableUploadBuffer() {
 	if (!m_table_upload) {
-		const uint64_t table_upload_bytes = m_graphics.IsLowVramDiscreteGpu() ? 8 * MiB : 32 * MiB;
-		m_table_upload = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream,
-		                                                table_upload_bytes, MemoryTelemetry::Kind::Upload);
+		const bool     low_vram           = m_graphics.IsLowVramDiscreteGpu();
+		const uint64_t table_upload_bytes = low_vram ? 8 * MiB : 32 * MiB;
+		m_table_upload                    = std::make_unique<StreamBuffer>(
+		    m_graphics, m_scheduler, low_vram ? MemoryUsage::Upload : MemoryUsage::Stream,
+		    table_upload_bytes, MemoryTelemetry::Kind::Upload);
 	}
 	return *m_table_upload;
 }
