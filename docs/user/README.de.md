@@ -28,7 +28,32 @@ Der [Shader-Recompiler](../../core/kyty/graphics/shader/recompiler/ShaderRecompi
 
 ## Kompatibilität
 
-Status und Testberichte einzelner Spiele finden sich in den Diskussionen unter [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), ein Thread pro Titel.
+Status und Testberichte einzelner Spiele finden sich in den Diskussionen unter [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), ein Thread pro Titel. Siehe auch [anyps5.gg](https://anyps5.gg).
+
+## Tests ausführen
+
+Die [Relinker-Tests](../dev/BUILD.md#relinker-only) brauchen weder Submodule noch eine GPU.
+Führe im Stammverzeichnis des Repositorys aus:
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+Zur vollständigen Testsuite siehe [Build and test](../../CONTRIBUTING.md#build-and-test).
+
+## AnyPS5 Diagnostics
+
+Mit Python ab 3.10 lassen sich Laufberichte und Leistungsdaten lokal auswerten. Führe diesen Befehl im Stammverzeichnis des Repositorys aus. Dafür musst du weder AnyPS5 bauen noch ein Spiel starten.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+Das Beispiel zeigt einen Abbruch vor dem ersten Bild. Starte `python tools/diagnostics.py gui` und wähle **Open file**. Nur die grafische Oberfläche benötigt Tkinter und einen Bildschirm.
+
+[Anleitung, Automatisierungsbeispiele und Aufzeichnung](../dev/TRACING.md#anyps5-diagnostics)
 
 ## Eingabezuordnung
 

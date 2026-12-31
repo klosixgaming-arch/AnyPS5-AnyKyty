@@ -494,6 +494,7 @@ int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handl
         if (output == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
         auto request = output->TryReserve(AgcDriver::FlipInfo{static_cast<std::uint32_t>(handle), index, static_cast<std::uint32_t>(flip_mode), flip_arg});
         if (request == nullptr) return VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
+        request->Submitted();
         KytyShim::Present::PendingFlip pending{std::move(request), static_cast<std::uint32_t>(handle), index, std::nullopt, nullptr};
         KytyShim::Present::PrepareSource(pending, State().presenter, buffer);
         auto& state = KytyShim::Present::State();

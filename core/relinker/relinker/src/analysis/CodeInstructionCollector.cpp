@@ -429,7 +429,7 @@ private:
     std::size_t count = 0;
 };
 
-void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRootsSet, std::vector<Domain::VirtualAddress>* entryRootsVec, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries, std::vector<Domain::CodeRange>* tailRanges, std::vector<Domain::VirtualAddress>* instructionListOut, const CodeInstructionCollector::InstructionVisitor* visitor) {
+void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::vector<Domain::VirtualAddress>* entryRootsVec, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries, std::vector<Domain::CodeRange>* tailRanges, std::vector<Domain::VirtualAddress>* instructionListOut, const CodeInstructionCollector::InstructionVisitor* visitor) {
     std::uint64_t lastProgress = 0;
     const auto report = [&](std::uint64_t completed) {
         if (completed <= lastProgress) return;
@@ -936,6 +936,8 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         }
     }
     if (rootBits.Empty() && tailRoots.empty()) throw Domain::RelinkerException("Code analysis: no code entry points");
+    for (const auto& header : headers)
+        if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0) range(header.Offset, header.FileSize);
     SegmentAddressSet instructionStarts(headers);
     const Codegen::X64InstructionDecoder decoder;
     const auto pointerTransfer = [&](std::uint64_t address, const Codegen::DecodedInstructionInfo& info) -> std::optional<std::uint64_t> {
@@ -1287,6 +1289,7 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
             entries.clear();
             rootBits.AppendRange(header.MappedAddress, header.MappedAddress + header.FileSize, entries);
             if (entries.empty()) continue;
+            std::sort(entries.begin(), entries.end());
             const std::span<const std::uint8_t> text(bytes.data() + header.Offset, header.FileSize);
             auto& reached = sectionReachable[i];
             if (reached.empty()) reached.resize(header.FileSize);
@@ -1446,14 +1449,6 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
         text << "Took " << std::dec << dataTargets.size() << " pointer target(s) outside the unwind functions as data, the first at 0x" << std::hex << *dataTargets.begin() << '\n';
         message(text.str());
     }
-    if (entryRootsSet != nullptr) {
-        entryRootsSet->clear();
-        rootBits.AppendAllToSet(*entryRootsSet);
-        entryRootsSet->insert(dataTargets.begin(), dataTargets.end());
-        entryRootsSet->insert(tailRoots.begin(), tailRoots.end());
-        entryRootsSet->insert(tailReferences.begin(), tailReferences.end());
-        entryRootsSet->insert(tailAnchors.begin(), tailAnchors.end());
-    }
     if (tailRanges != nullptr) {
         tailRanges->clear();
         instructionStarts.ForEachSorted([&](const std::uint64_t address) {
@@ -1496,14 +1491,14 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
 
 }
 
-std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries, std::vector<Domain::CodeRange>* tailRanges) const {
+std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::vector<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries, std::vector<Domain::CodeRange>* tailRanges) const {
     std::vector<Domain::VirtualAddress> instructionList;
-    CollectImpl(bytes, headers, progress, entryRoots, nullptr, message, functionSymbolRoots, tailEntries, tailRanges, &instructionList, nullptr);
+    CollectImpl(bytes, headers, progress, entryRoots, message, functionSymbolRoots, tailEntries, tailRanges, &instructionList, nullptr);
     return instructionList;
 }
 
 void CodeInstructionCollector::CollectEach(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const InstructionVisitor& visitor, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::vector<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries, std::vector<Domain::CodeRange>* tailRanges) const {
-    CollectImpl(bytes, headers, progress, nullptr, entryRoots, message, functionSymbolRoots, tailEntries, tailRanges, nullptr, &visitor);
+    CollectImpl(bytes, headers, progress, entryRoots, message, functionSymbolRoots, tailEntries, tailRanges, nullptr, &visitor);
 }
 
 }

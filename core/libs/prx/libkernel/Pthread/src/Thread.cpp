@@ -1967,6 +1967,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
             std::lock_guard lock(thread->cancelLock);
             if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) return SCE_OK;
             thread->cancelWait->NotifyAll();
+            if (thread == CurrentGuestState().current) return SCE_OK;
         }
         scePthreadYield();
     }
@@ -1980,7 +1981,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
             else thread->cancelWait->NotifyAll();
         }
         TimedWait::DeliverDeferred();
-        if (done) return SCE_OK;
+        if (done || thread == CurrentGuestState().current) return SCE_OK;
         scePthreadYield();
     }
 #endif

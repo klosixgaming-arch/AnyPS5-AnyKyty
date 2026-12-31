@@ -1379,6 +1379,18 @@ void* GuestArenaMapAliasForImport_nid_no_patch(std::uintptr_t address, std::size
     return WindowsMappings::Get().MapAlias(address, bytes, boundsRefused);
 }
 
+bool GuestArenaAliasable_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().Aliasable(address, bytes);
+}
+
+void GuestArenaKeepTracking_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    WindowsMappings::Get().KeepTracking(address, bytes);
+}
+
+bool GuestArenaMappedOnce_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().MappedOnce(address, bytes);
+}
+
 void GuestArenaUnmapAlias_nid_postfix(void* alias) {
     WindowsMappings::Get().UnmapAlias(alias);
 }
@@ -1778,8 +1790,8 @@ void GuestArenaCloseHostWrite_nid_no_patch(void* pointer, std::size_t bytes, std
 }
 
 #ifdef _WIN32
-bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
-    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes, bool fence) {
+    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes, fence);
 }
 
 void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
@@ -1788,6 +1800,10 @@ void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t by
 
 bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t bytes) {
     return WindowsMappings::Get().HostStoresOverlap(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+
+std::uint64_t GuestArenaHostStoresEnded_nid_no_patch() {
+    return WindowsMappings::Get().HostStoresEnded();
 }
 #endif
 

@@ -179,7 +179,7 @@ int main() {
     constexpr int unknownMode = static_cast<int>(0x8029001e);
     VideoOutOutputOptions options{};
     Require(sceVideoOutInitializeOutputOptions(&options) == 0, "output options initialization failed");
-    for (int refresh : {-1, 0, 30, 59, 60, 118, 119, 120, 144, 240}) {
+    for (int refresh : {-1, 0, 30, 59, 60, 100, 118, 119, 120, 144, 240}) {
         Require(ValidateVideoOutOutputMode_nid_no_patch(15, &options, refresh) == (refresh < 119 ? unsupported : 0), "mode 15 did not follow the display refresh threshold");
         Require(ValidateVideoOutOutputMode_nid_no_patch(15, nullptr, refresh) == (refresh < 119 ? unsupported : 0), "mode 15 without options did not follow the display refresh threshold");
         Require(ValidateVideoOutOutputMode_nid_no_patch(1, &options, refresh) == 0, "default mode depended on the display refresh rate");

@@ -203,6 +203,20 @@ public:
     }
 };
 
+class ReachedFlipsWait final : public AgcDriver::IRenderingWait {
+    std::shared_ptr<VideoOutConfig> _config;
+    std::uint32_t _index;
+public:
+    ReachedFlipsWait(std::shared_ptr<VideoOutConfig> config, std::uint32_t index) : _config(std::move(config)), _index(index) {}
+    void Wait() override {
+        std::unique_lock lock(_config->mutex);
+        const auto& reuse = _config->bufferReuse[_index];
+        const auto flips = reuse.Reached();
+        _config->vblankCond.wait(lock, _config->shutdownToken, [&] { return _config->failure || _config->Closed() || reuse.AreComplete(flips); });
+        _config->CheckAlive();
+    }
+};
+
 class VideoOutput final : public AgcDriver::IVideoOutput {
 public:
     VideoOutput(std::shared_ptr<VideoOutConfig> config, std::shared_ptr<FlipQueue> requests) : cfg(std::move(config)), queue(std::move(requests)) {}
@@ -212,6 +226,10 @@ public:
         checkConfig(*cfg);
         require(index < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffers[index].Occupied(), "wait buffer is not registered");
         return std::make_shared<RenderingWait>(cfg, index, cfg->bufferReuse[index].Capture());
+    }
+
+    std::shared_ptr<AgcDriver::IRenderingWait> CaptureReachedFlipsWait(std::uint32_t index) override {
+        return ReachedFlipsWait_nid_no_patch(cfg, index);
     }
 
     void WaitForFlipRoom() override {
@@ -255,7 +273,7 @@ public:
         request->flipRate = cfg->flipRate;
         if (info.index >= 0) {
             if (limited) require(cfg->buffers[info.index].Occupied(), "EOP flip buffer is not registered");
-            request->reuseTicket = cfg->bufferReuse[info.index].Reserve();
+            else request->ReserveReuseLocked();
         }
         ++queue->reservations;
         ++cfg->flipStatus.flipPendingNum;
@@ -302,17 +320,39 @@ FlipRequest::~FlipRequest() {
     }
 }
 
+void FlipRequest::Submitted() {
+    std::lock_guard lock(cfg->mutex);
+    if (!terminal) ReserveReuseLocked();
+}
+
+void FlipRequest::ReserveReuseLocked() {
+    if (index >= 0 && reuseTicket == 0) reuseTicket = cfg->bufferReuse[index].Reserve();
+}
+
+void FlipRequest::CompleteReuseLocked() noexcept {
+    if (reuseTicket != 0) cfg->bufferReuse[index].Complete(reuseTicket);
+}
+
 bool FlipRequest::ReleaseLocked() noexcept {
     if (!reserved || terminal) return false;
     --cfg->flipStatus.flipPendingNum;
     --queue->reservations;
     if (index >= 0) {
         --cfg->bufferPending[index];
-        cfg->bufferReuse[index].Complete(reuseTicket);
+        CompleteReuseLocked();
     }
     terminal = true;
     cfg->vblankCond.notify_all();
     return true;
+}
+
+std::shared_ptr<AgcDriver::IRenderingWait> ReachedFlipsWait_nid_no_patch(std::shared_ptr<VideoOutConfig> cfg, std::uint32_t index) {
+    {
+        std::lock_guard lock(cfg->mutex);
+        checkConfig(*cfg);
+        require(index < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffersEverRegistered.test(index), "wait buffer was never registered");
+    }
+    return std::make_shared<ReachedFlipsWait>(std::move(cfg), index);
 }
 
 void FlipRequest::Cancel() noexcept {
@@ -324,6 +364,14 @@ void FlipRequest::Cancel() noexcept {
     if (released) {
         std::lock_guard queueLock(queue->mutex);
         queue->changed.NotifyAll();
+    }
+}
+
+void FlipRequest::GpuReached() {
+    std::lock_guard lock(cfg->mutex);
+    if (reserved && !terminal && index >= 0) {
+        ReserveReuseLocked();
+        cfg->bufferReuse[index].Reach(reuseTicket);
     }
 }
 
@@ -346,6 +394,10 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
         resolveFlipBuffer(*this, *cfg);
         readiness.Mark("locks_validate");
         queuedAt = AgcDriver::FrameTiming::Clock::now();
+        if (index >= 0) {
+            ReserveReuseLocked();
+            cfg->bufferReuse[index].Reach(reuseTicket);
+        }
         queue->requests.push_back(shared_from_this());
         readyClockNanos = KernelGuestClockNanos_nid_no_patch();
         ready = true;
@@ -730,7 +782,7 @@ void VideoOutDriver::triggerEvents(VideoOutConfig& cfg, int eventKind, void* tri
 }
 
 bool VideoOutDriver::SupportsHighFrameRate() {
-    return GetDisplayRefreshRate() >= 119;
+    return GetDisplayRefreshRate() >= VIDEO_OUT_HIGH_FRAME_RATE_DISPLAY_HZ;
 }
 
 int VideoOutDriver::GetDisplayRefreshRate() {
@@ -931,7 +983,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
     --req.queue->reservations;
     if (req.index >= 0) {
         --req.cfg->bufferPending[req.index];
-        req.cfg->bufferReuse[req.index].Complete(req.reuseTicket);
+        req.CompleteReuseLocked();
     }
     req.terminal = true;
     req.cfg->vblankCond.notify_all();
@@ -1040,6 +1092,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                     SDL_SetWindowTitle(window.Handle(), caption.c_str());
                 }
 #endif
+                if (window.Handle() != nullptr) keyboardInput->UpdateCapture();
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
                     const std::unique_ptr<char, decltype(&SDL_free)> extendedText(event.type == SDL_TEXTEDITING_EXT ? event.editExt.text : nullptr, SDL_free);

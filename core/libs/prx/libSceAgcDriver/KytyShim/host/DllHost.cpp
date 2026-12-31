@@ -308,6 +308,7 @@ KytyDllHost MakeHost() {
         return Guard([&] {
             auto& ours = *reinterpret_cast<OutputHolder*>(output)->output;
             auto reserved = tryOnly ? ours.TryReserve(ToOurs(*info)) : ours.Reserve(ToOurs(*info));
+            if (tryOnly && reserved) reserved->Submitted();
             *request = reserved ? reinterpret_cast<KytyDllFlipRequest*>(new RequestHolder(std::move(reserved))) : nullptr;
         });
     };
