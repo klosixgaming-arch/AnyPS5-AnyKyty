@@ -40,11 +40,11 @@ public:
 		return false;
 	}
 
-	void Note(uint64_t address, uint64_t size) {
-		if (size == 0) return;
+	bool Note(uint64_t address, uint64_t size, std::atomic<uint64_t>* state_epoch = nullptr) {
+		if (size == 0) return false;
 		const uint64_t begin = address;
 		const uint64_t end   = size > UINT64_MAX - address ? UINT64_MAX : address + size;
-		if (end <= begin) return;
+		if (end <= begin) return false;
 
 		std::scoped_lock lock {m_lock};
 		auto             it           = m_ranges.upper_bound(begin);
@@ -52,7 +52,7 @@ public:
 		uint64_t         merged_end   = end;
 		if (it != m_ranges.begin()) {
 			const auto prev = std::prev(it);
-			if (prev->second >= end) return;
+			if (prev->second >= end) return false;
 			if (prev->second >= begin) {
 				merged_begin = prev->first;
 				merged_end   = std::max(prev->second, end);
@@ -89,6 +89,10 @@ public:
 		}
 		m_begin.store(m_ranges.begin()->first, std::memory_order_release);
 		m_end.store(m_ranges.rbegin()->second, std::memory_order_release);
+		if (state_epoch != nullptr) {
+			state_epoch->fetch_add(1, std::memory_order_release);
+		}
+		return true;
 	}
 
 	bool Forget(uint64_t vaddr, uint64_t size, bool force = false) {

@@ -1118,8 +1118,7 @@ bool TextureCache::ColorClearSettled(const ImageDesc& desc, const ColorClearView
 }
 
 void TextureCache::NoteSettledMetadata(GuestRange range) {
-	m_settled.Note(range.address, range.size);
-	m_metadata_state_epoch.fetch_add(1, std::memory_order_release);
+	(void)m_settled.Note(range.address, range.size, &m_metadata_state_epoch);
 }
 
 void TextureCache::ForgetSettledMetadata(uint64_t vaddr, uint64_t size, bool force) {
