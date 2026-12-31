@@ -3828,7 +3828,10 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	bool                         src_is_stream = false;
 	if (can_stream_src) {
 		dst_pair = dst_memory ? ObtainRange(dst_vaddr, size, true, true) : std::pair {&m_gds_buffer, dst_vaddr};
-		const auto [mapped, offset] = m_stream_buffer.Map(size, 16);
+		if (m_upload_batching && !m_upload_batch_counts.empty()) {
+			RecordUploadBatch();
+		}
+		const auto [mapped, offset] = m_staging_buffer.Map(size, 16);
 		EXIT_IF(mapped == nullptr);
 		std::array<uint8_t, KnownGpuWriteMaxBytes> known_copy {};
 		bool have_known = false;
@@ -3839,23 +3842,18 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 				copy_source = known_copy.data();
 				have_known  = true;
 			}
-			if (auto* copies = m_scheduler.HostCopies();
-			    copies != nullptr && m_stream_buffer.IsCoherent() && GuestGpu::IsGpuThread()) {
-				copies->CopyInline(mapped, copy_source, size);
-			} else {
-				std::memcpy(mapped, copy_source, size);
-			}
+			std::memcpy(mapped, copy_source, size);
 		} else if (!LibKernel::Memory::TryReadBacking(src_vaddr, mapped, size) &&
 		           !LibKernel::Memory::CopySparseMemory(src_vaddr, mapped, size)) {
 			EXIT("BufferCache: failed to read sparse guest buffer memory at 0x%" PRIx64
 			     " size 0x%" PRIx64 "\n",
 			     src_vaddr, size);
 		}
-		m_stream_buffer.Commit();
+		m_staging_buffer.Commit();
 		if (have_known) {
 			RecordKnownGpuWrite(dst_vaddr, known_copy.data(), size);
 		}
-		src_pair      = {&m_stream_buffer, offset};
+		src_pair      = {&m_staging_buffer, offset};
 		src_is_stream = true;
 	} else {
 		if (src_memory) {
