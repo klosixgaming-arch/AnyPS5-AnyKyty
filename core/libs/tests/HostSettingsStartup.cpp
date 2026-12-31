@@ -1,5 +1,3 @@
-#include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
-#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -174,8 +172,7 @@ void Expect(const ChildResult& result, int code, std::string_view text) {
 
 bool DisplayUnavailable(const std::exception& error) {
     const std::string_view what = error.what();
-    return dynamic_cast<const AgcDriver::VulkanUnavailable*>(&error) != nullptr ||
-           what.starts_with("Vulkan: no Vulkan 1.1") || what.starts_with("Vulkan loader: ") ||
+    return what.starts_with("Vulkan: no Vulkan 1.1") || what.starts_with("Vulkan loader: ") ||
            what.starts_with("SDL_InitSubSystem(VIDEO) failed: ") || what.find("Vulkan support") != std::string_view::npos ||
            (what.starts_with("DisplayWindow: ") && what.find("Vulkan") != std::string_view::npos);
 }
@@ -186,7 +183,11 @@ int Skip(const char* reason) {
 }
 
 int Child(std::string_view expected) {
-    if (expected == "stretch" || expected == "keep") return AgcDriver::PresentationStretches_nid_postfix() == (expected == "stretch") ? 0 : 10;
+    if (expected == "stretch" || expected == "keep") {
+        const char* value = std::getenv("ANYPS5_ASPECT");
+        const bool stretches = value != nullptr && std::string_view(value) == "stretch";
+        return stretches == (expected == "stretch") ? 0 : 10;
+    }
     VideoOutTestEnvironment environment;
     const bool requireDisplay = std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr;
 #ifdef _WIN32

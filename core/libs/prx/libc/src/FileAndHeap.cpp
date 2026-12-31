@@ -1413,28 +1413,41 @@ static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, FileSt
 #ifdef _WIN32
 static std::optional<std::int64_t> RegularFileSize(std::FILE* native);
 
-static bool ResolveReadTrapsForHostTransfer(const void* pointer, std::size_t bytes) {
+static bool ResolveReadTrapsForHostTransfer(const void* pointer, std::size_t bytes, bool* guarded = nullptr) {
     constexpr std::uintptr_t PageBytes = 0x1000;
     const auto start = reinterpret_cast<std::uintptr_t>(pointer);
     const auto last = start + bytes;
     bool resolved = false;
+    bool needsHostBuffer = false;
     for (auto page = start & ~(PageBytes - 1); page < last; page += PageBytes) {
         if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(page), 1)) continue;
         if (!GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(page, false) &&
-            !GuestArena::GuestArenaHandleRead_nid_postfix(page)) return false;
+            !GuestArena::GuestArenaHandleRead_nid_postfix(page)) {
+            const auto probeAt = std::max(page, start);
+            unsigned char probe = 0;
+            if (!GuestArena::GuestArenaCopyOwned_nid_no_patch(probeAt, &probe, 1)) return false;
+            if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(page), 1)) needsHostBuffer = true;
+            resolved = true;
+            continue;
+        }
         if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(page), 1)) return false;
         resolved = true;
     }
+    if (guarded != nullptr) *guarded = needsHostBuffer;
     return resolved;
 }
 
-static bool ReadableForHostTransfer(const void* pointer, std::size_t bytes) {
+static bool ReadableForHostTransfer(const void* pointer, std::size_t bytes, bool* guarded = nullptr) {
+    if (guarded != nullptr) *guarded = false;
     const int savedErrno = errno;
     auto replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
     for (;;) {
         if (GuestReadable_nid_no_patch(pointer, bytes)) { errno = savedErrno; return true; }
-        if (ResolveReadTrapsForHostTransfer(pointer, bytes) && GuestReadable_nid_no_patch(pointer, bytes)) {
+        bool needsHostBuffer = false;
+        if (ResolveReadTrapsForHostTransfer(pointer, bytes, &needsHostBuffer) &&
+            (needsHostBuffer || GuestReadable_nid_no_patch(pointer, bytes))) {
+            if (guarded != nullptr) *guarded = needsHostBuffer;
             errno = savedErrno;
             return true;
         }
@@ -1442,6 +1455,35 @@ static bool ReadableForHostTransfer(const void* pointer, std::size_t bytes) {
         replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
         GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
     }
+}
+
+static std::size_t WriteThroughHostBuffer(const char* buffer, std::size_t bytes, FileStream* stream, std::FILE* native, int previousError) {
+    std::vector<char> scratch;
+    try {
+        scratch.resize(std::min<std::size_t>(bytes, 0x10000));
+    } catch (const std::bad_alloc&) {
+        errno = ENOMEM;
+        return 0;
+    }
+    std::size_t total = 0;
+    while (total < bytes) {
+        const auto chunk = std::min(scratch.size(), bytes - total);
+        bool copied = false;
+        GuestArena::RetryWhileReplaced([&] {
+            copied = GuestCopyIn_nid_no_patch(scratch.data(), buffer + total, chunk);
+            return !copied;
+        });
+        if (!copied) {
+            errno = previousError;
+            GuestFault_nid_no_patch("fwrite_nid_postfix");
+        }
+        const auto written = TransferStream(stream, native, chunk, [&](std::size_t done) {
+            return std::fwrite(scratch.data() + done, 1, chunk - done, native);
+        });
+        total += written;
+        if (written < chunk) break;
+    }
+    return total;
 }
 
 static bool WritableForHostTransfer(void* pointer, std::size_t bytes) {
@@ -1579,11 +1621,6 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     if (!buffer) GuestFault_nid_no_patch("fread_nid_postfix");
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fread: buffer address overflow");
-#ifdef _WIN32
-    const bool wholeWritable = WritableForHostTransfer(buffer, bytes);
-#else
-    const bool wholeWritable = true;
-#endif
     if (stream->IsRandomDevice()) {
         const GuestArena::HostWrite destination(buffer, bytes);
 #ifdef _WIN32
@@ -1596,13 +1633,24 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         return count;
     }
     const int previousError = errno;
+    std::optional<GuestArena::HostWrite> destination;
+#ifdef _WIN32
+    destination.emplace(buffer, bytes);
+    const bool wholeWritable = destination->Open() && WritableForHostTransfer(buffer, bytes);
+    if (!wholeWritable) destination.reset();
+#else
+    const bool wholeWritable = true;
+#endif
     std::size_t deliverable = bytes;
 #ifdef _WIN32
     bool textModeStream = false;
     int postReadError = 0;
-    if (!wholeWritable && !WritableForHostTransfer(buffer, 1)) {
-        errno = previousError;
-        GuestFault_nid_no_patch("fread_nid_postfix");
+    if (!wholeWritable) {
+        const GuestArena::HostWrite first(buffer, 1);
+        if (!first.Open() || !WritableForHostTransfer(buffer, 1)) {
+            errno = previousError;
+            GuestFault_nid_no_patch("fread_nid_postfix");
+        }
     }
     if (!wholeWritable) {
         const auto fileSize = RegularFileSize(handle);
@@ -1633,9 +1681,12 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
             const auto remaining = buffered + static_cast<std::size_t>(fromDisk);
             deliverable = std::min(bytes, remaining);
         }
-        if (deliverable != 0 && !WritableForHostTransfer(buffer, deliverable)) {
-            errno = previousError;
-            GuestFault_nid_no_patch("fread_nid_postfix");
+        if (deliverable != 0) {
+            const GuestArena::HostWrite range(buffer, deliverable);
+            if (!range.Open() || !WritableForHostTransfer(buffer, deliverable)) {
+                errno = previousError;
+                GuestFault_nid_no_patch("fread_nid_postfix");
+            }
         }
     }
 #endif
@@ -1649,8 +1700,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
             return 0;
         }
     }
-    std::optional<GuestArena::HostWrite> destination;
-    if (wholeWritable) {
+    if (wholeWritable && !destination) {
         destination.emplace(buffer, bytes);
         if (!destination->Open()) {
             errno = previousError;
@@ -1716,7 +1766,8 @@ size_t APS5_VABI fwrite_nid_no_patch(const void* buffer, size_t size, size_t cou
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fwrite: buffer address overflow");
 #ifdef _WIN32
-    if (!ReadableForHostTransfer(buffer, bytes)) GuestFault_nid_no_patch("fwrite_nid_postfix");
+    bool guardedSource = false;
+    if (!ReadableForHostTransfer(buffer, bytes, &guardedSource)) GuestFault_nid_no_patch("fwrite_nid_postfix");
 #else
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buffer, bytes);
 #endif
@@ -1724,9 +1775,11 @@ size_t APS5_VABI fwrite_nid_no_patch(const void* buffer, size_t size, size_t cou
     const int previousError = errno;
     errno = 0;
 #ifdef _WIN32
-    const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
-        return std::fwrite(static_cast<const char*>(buffer) + done, 1, bytes - done, handle);
-    }) / size;
+    const auto result = guardedSource
+        ? WriteThroughHostBuffer(static_cast<const char*>(buffer), bytes, stream, handle, previousError) / size
+        : TransferStream(stream, handle, bytes, [&](std::size_t done) {
+            return std::fwrite(static_cast<const char*>(buffer) + done, 1, bytes - done, handle);
+        }) / size;
 #else
     const auto result = std::fwrite(buffer, size, count, handle);
 #endif

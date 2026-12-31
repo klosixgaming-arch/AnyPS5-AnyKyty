@@ -228,7 +228,7 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_video_out_ps4_initial_status_tests)
     add_test(NAME guest_video_out_ps4_initial_status COMMAND guest_video_out_ps4_initial_status_tests)
     add_test(NAME guest_video_out_ps4_vr_options COMMAND guest_video_out_ps4_initial_status_tests vr-options)
-    set_tests_properties(guest_video_out_ps4_initial_status guest_video_out_ps4_vr_options PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
+    set_tests_properties(guest_video_out_ps4_initial_status guest_video_out_ps4_vr_options PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
     if(WIN32)
         set_tests_properties(guest_video_out_ps4_initial_status guest_video_out_ps4_vr_options PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

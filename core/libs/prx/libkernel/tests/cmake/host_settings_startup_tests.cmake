@@ -1,5 +1,5 @@
 add_test_executable(host_settings_startup_tests ${LIBS_INCLUDE_DIR}/tests/HostSettingsStartup.cpp)
-target_include_directories(host_settings_startup_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_include_directories(host_settings_startup_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
 target_link_libraries(host_settings_startup_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
 if(WIN32)
     target_link_libraries(host_settings_startup_tests PRIVATE SDL2-static)

@@ -422,17 +422,18 @@ public:
 };
 
 class StreamSource {
+    FileStream* const stream;
     std::FILE* const file;
     std::ptrdiff_t consumed = 0;
 
 public:
     static constexpr bool Contiguous = false;
 
-    explicit StreamSource(std::FILE* native) : file(native) {}
+    StreamSource(FileStream* guest, std::FILE* native) : stream(guest), file(native) {}
 
     int Peek() const {
         const int next = ReadHost([this] { return std::fgetc(file); });
-        if (next != EOF) std::ungetc(next, file);
+        if (next != EOF) stream->PushBack(next);
         return next;
     }
 
@@ -443,7 +444,7 @@ public:
 
     void PutBack(int byte) {
         if (byte == EOF) return;
-        if (std::ungetc(byte, file) == EOF) throw std::runtime_error("wide scan character pushback failed");
+        if (stream->PushBack(byte) == EOF) throw std::runtime_error("wide scan character pushback failed");
         --consumed;
     }
 
@@ -458,11 +459,11 @@ public:
             return ReadHost([this] { return std::fgetc(file); });
         };
         const auto putBackOne = [&](int byte) {
-            if (byte != EOF) std::ungetc(byte, file);
+            if (byte != EOF) stream->PushBack(byte);
         };
         const auto putBackToken = [&]() {
             for (std::size_t index = token.size(); index > 0; --index) {
-                if (std::ungetc(static_cast<unsigned char>(token[index - 1]), file) == EOF) break;
+                if (stream->PushBack(static_cast<unsigned char>(token[index - 1])) == EOF) break;
             }
         };
         const auto lower = [](int byte) { return byte == EOF ? EOF : std::tolower(byte); };
@@ -984,7 +985,7 @@ int ScanGuestStream(FileStream* stream, const char* format, NextPointer nextPoin
     auto* native = GetNativeStream(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToReading()) return EOF;
-    const int result = ScanSource(StreamSource(native), format, secure, nextPointer, nextCapacity);
+    const int result = ScanSource(StreamSource(stream, native), format, secure, nextPointer, nextCapacity);
     stream->SyncStatus();
     stream->KeepDirectoryReadError(result == -1);
     return result;
@@ -1127,13 +1128,13 @@ int APS5_VABI fscanf_nid_postfix(FileStream* stream, const char* format, ...) {
 #ifdef _WIN32
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(native), format, false, [&] { return __builtin_va_arg(args, void*); }, [] { return 0u; })
+    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(stream, native), format, false, [&] { return __builtin_va_arg(args, void*); }, [] { return 0u; })
                                                 : ReadHost([&] { return LibcDetail::ScanFileWindows_nid_no_patch(native, format, args); });
     __builtin_sysv_va_end(args);
 #else
     std::va_list args;
     va_start(args, format);
-    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(native), format, false, [&] { return va_arg(args, void*); }, [] { return 0u; })
+    const int result = HasGuestWideScan(format) ? ScanSource(StreamSource(stream, native), format, false, [&] { return va_arg(args, void*); }, [] { return 0u; })
                                                 : ReadHost([&] { return HostVfscanf(native, format, args); });
     va_end(args);
 #endif
@@ -1548,7 +1549,7 @@ int APS5_VABI vfscanf_nid_postfix(FileStream* stream, const char* format, VaList
     int result = 0;
     if (HasGuestWideScan(format)) {
         LibcDetail::FormatArguments arguments(args);
-        result = ScanSource(StreamSource(native), format, false, [&] { return arguments.Next<void*>(); }, [] { return 0u; });
+        result = ScanSource(StreamSource(stream, native), format, false, [&] { return arguments.Next<void*>(); }, [] { return 0u; });
     } else {
 #ifdef _WIN32
         result = ReadHost([&] { return LibcDetail::ScanFileWindows_nid_no_patch(native, format, args); });

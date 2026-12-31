@@ -336,15 +336,6 @@ public:
         if (!std::is_sorted(out.begin(), out.end())) std::sort(out.begin(), out.end());
     }
 
-    void AppendAllToSet(std::set<std::uint64_t>& out) const {
-        for (const auto& segment : segments) {
-            for (std::size_t index = 0; index < segment.Bits.size(); ++index) {
-                for (auto word = segment.Bits[index]; word != 0; word &= word - 1)
-                    out.insert(segment.Begin + index * 64 + static_cast<std::uint64_t>(std::countr_zero(word)));
-            }
-        }
-    }
-
     std::vector<const Segment*> SortedSegments() const {
         std::vector<const Segment*> order;
         order.reserve(segments.size());
@@ -1289,7 +1280,6 @@ void CollectImpl(const std::vector<std::uint8_t>& bytes, const std::vector<Domai
             entries.clear();
             rootBits.AppendRange(header.MappedAddress, header.MappedAddress + header.FileSize, entries);
             if (entries.empty()) continue;
-            std::sort(entries.begin(), entries.end());
             const std::span<const std::uint8_t> text(bytes.data() + header.Offset, header.FileSize);
             auto& reached = sectionReachable[i];
             if (reached.empty()) reached.resize(header.FileSize);

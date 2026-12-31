@@ -3,6 +3,7 @@
 
 #ifdef _WIN32
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include <windows.h>
 #include "prx/libc/include/WindowsPageTrack.hpp"
 #include "prx/libc/include/GuestPageTrack.hpp"
@@ -188,7 +189,6 @@ public:
 
     bool Protect(std::uintptr_t address, std::size_t bytes, DWORD protection, bool requireCommitted) {
         settleTraps(address, bytes);
-        ReleaseReads(address, bytes);
         SiteLock lock(mutex, MappingLockCaller::SetProtection);
         const auto end = address + bytes;
         waitForFences(lock, address, end);
@@ -252,7 +252,7 @@ public:
             const auto found = views.find(base);
             if (found == views.end()) return false;
             const auto& view = found->second;
-            if (view.resident || view.page == nullptr || view.viewBytes != pageBytes || !writable(view.protection) || view.hostWrites != 0 || view.page->pins != 0 || view.page->aliases.size() != 1) return false;
+            if (view.resident || view.page == nullptr || view.viewBytes != pageBytes || !writable(view.protection) || view.hostWrites != 0 || view.page->pins != 0 || view.page->fences != 0 || view.page->aliases.size() != 1) return false;
         }
         for (auto base = first; base < end; base += pageBytes) {
             auto& view = views.find(base)->second;
@@ -825,12 +825,13 @@ public:
             activePointerImports.fetch_sub(1, std::memory_order_release);
             return false;
         }
-        openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans), fence});
-        if (!fence) return true;
+        bool pushed = false;
         try {
-            fencePages(address, end);
+            openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans), fence});
+            pushed = true;
+            if (fence) fencePages(address, end);
         } catch (...) {
-            openPointerImports.pop_back();
+            if (pushed) openPointerImports.pop_back();
             activePointerImports.fetch_sub(1, std::memory_order_release);
             pointerImportsDone.notify_all();
             throw;
@@ -1792,13 +1793,14 @@ private:
 
     class WaitingHostStoreEntry {
     public:
-        WaitingHostStoreEntry(std::vector<WaitingHostStore>& waiting, WaitingHostStore store) : waiting(waiting), store(store) {
+        WaitingHostStoreEntry(std::vector<WaitingHostStore>& waiting, std::atomic<std::uint64_t>& ended, WaitingHostStore store) : waiting(waiting), ended(ended), store(store) {
             waiting.push_back(store);
         }
 
         ~WaitingHostStoreEntry() {
             const auto found = std::find_if(waiting.begin(), waiting.end(), [&](const WaitingHostStore& entry) { return entry.thread == store.thread && entry.address == store.address && entry.end == store.end; });
             if (found != waiting.end()) waiting.erase(found);
+            ended.fetch_add(1, std::memory_order_release);
         }
 
         WaitingHostStoreEntry(const WaitingHostStoreEntry&) = delete;
@@ -1806,6 +1808,7 @@ private:
 
     private:
         std::vector<WaitingHostStore>& waiting;
+        std::atomic<std::uint64_t>& ended;
         WaitingHostStore store;
     };
 
@@ -1814,7 +1817,7 @@ private:
         if (openPointerImports.empty()) return;
         const auto thread = GetCurrentThreadId();
         if (!waitsForPointerImport(address, end, thread)) return;
-        const WaitingHostStoreEntry entry(waitingHostStores, {thread, address, end});
+        const WaitingHostStoreEntry entry(waitingHostStores, hostStoresEnded, {thread, address, end});
         const auto started = std::chrono::steady_clock::now();
         auto report = started + std::chrono::seconds(2);
         while (waitsForPointerImport(address, end, thread)) {
@@ -3656,9 +3659,10 @@ private:
                     if (cleared) self.trappedViews.fetch_sub(1, std::memory_order_release);
                 }
             } release{*this, it->first, view, cleared};
-            const auto armed = static_cast<std::uint8_t>(mask & view.armed);
-            const auto opened = static_cast<std::uint8_t>(mask & ~view.armed);
-            if (armed != 0) protectSubpages(it->first, armed, view.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY, "release a read trap on armed shared memory", view.viewBytes);
+            const bool fenced = view.page != nullptr && view.page->fences != 0 && view.page->pins == 0 && writable(view.protection);
+            const auto readOnly = static_cast<std::uint8_t>(fenced ? mask : (mask & view.armed));
+            const auto opened = static_cast<std::uint8_t>(mask & ~readOnly);
+            if (readOnly != 0) protectSubpages(it->first, readOnly, view.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY, "release a read trap on protected shared memory", view.viewBytes);
             if (opened != 0) protectSubpages(it->first, opened, view.protection, "release a read trap on shared guest memory", view.viewBytes);
         }
     }
@@ -3705,7 +3709,8 @@ private:
         if ((view.trapped & bit) == 0) return;
         memory->BaseAddress = reinterpret_cast<void*>(address & ~(subpageBytes - 1));
         memory->RegionSize = subpageBytes;
-        memory->Protect = (view.armed & bit) == 0 ? view.protection : view.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
+        const bool fenced = view.page != nullptr && view.page->fences != 0 && view.page->pins == 0 && writable(view.protection);
+        memory->Protect = (!fenced && (view.armed & bit) == 0) ? view.protection : view.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
     }
 
     bool sameSection(HANDLE first, HANDLE second) const {
@@ -3799,6 +3804,7 @@ private:
     }
 
     void reset(std::uintptr_t address, std::size_t bytes) {
+        mutex.Replace();
         disown(address, address + bytes);
         track.Forget(address, address + bytes);
         forgetOwnedPending(address, address + bytes);
@@ -4055,12 +4061,16 @@ private:
     public:
         static constexpr std::size_t Grounded = SIZE_MAX;
 
+        SiteMutex() {
+            static_cast<void>(RoleSlot::Get());
+        }
+
         static void SetRole(MappingLockRole value) {
-            role = static_cast<std::uint8_t>(value);
+            RoleSlot::Set(static_cast<std::uint8_t>(value));
         }
 
         static std::uint8_t Role() {
-            return role;
+            return RoleSlot::Get();
         }
 
         void lock() {
@@ -4134,7 +4144,7 @@ private:
                 add(counts.waits, 1);
                 add(counts.waitNs, waited);
                 add(counts.behindNs[behind], waited);
-                const auto self = static_cast<std::size_t>(role);
+                const auto self = static_cast<std::size_t>(Role());
                 const auto by = static_cast<std::size_t>(caller);
                 add(roles[self].waits, 1);
                 add(roles[self].waitNs, waited);
@@ -4152,7 +4162,7 @@ private:
             for (std::size_t slot = 0; slot < flights.size(); ++slot) {
                 if (flights[slot].second != 0) continue;
                 flights[slot] = {first & ~(flightBlockBytes - 1), ((end - 1) | (flightBlockBytes - 1)) + 1};
-                flightRoles[slot] = role;
+                flightRoles[slot] = Role();
                 if (++aloft > 1) add(overlapped, 1);
                 add(flown, 1);
                 settle();
@@ -4234,11 +4244,12 @@ private:
         }
 
         void entered(LockSite site, MappingLockCaller caller) {
+            const auto currentRole = Role();
             add(sites[static_cast<std::size_t>(site)].acquisitions, 1);
-            add(roles[role].acquisitions, 1);
+            add(roles[currentRole].acquisitions, 1);
             add(callers[static_cast<std::size_t>(caller)].acquisitions, 1);
             holder.store(static_cast<std::uint8_t>(site), std::memory_order_relaxed);
-            holderRole.store(role, std::memory_order_relaxed);
+            holderRole.store(currentRole, std::memory_order_relaxed);
             holderCaller.store(static_cast<std::uint8_t>(caller), std::memory_order_relaxed);
         }
 
@@ -4272,7 +4283,8 @@ private:
         std::array<Site, MappingLockSites> sites{};
         std::array<RoleShare, MappingLockRoles> roles{};
         std::array<CallerShare, MappingLockCallers> callers{};
-        static inline thread_local std::uint8_t role = 0;
+        struct RoleTag;
+        using RoleSlot = HostThreadSlot<std::uint8_t, RoleTag>;
     };
 
     class SiteLock {

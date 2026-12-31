@@ -305,6 +305,96 @@ static void CheckCappedShortReadEof(const std::string& base) {
     run(true);
     std::filesystem::remove(path);
 }
+
+#if defined(ANYPS5_KYTY)
+static std::uintptr_t g_gpuPreparedPage = 0;
+static std::uintptr_t g_gpuFaultPage = 0;
+static std::atomic<int> g_gpuPrepareCalls{0};
+static std::atomic<int> g_gpuFaultCalls{0};
+
+static bool PrepareGpuReadDestination(std::uintptr_t address, std::size_t bytes) {
+    if (g_gpuPreparedPage == 0 || bytes == 0) return false;
+    const auto end = address + bytes;
+    if (address >= g_gpuPreparedPage + TransferPage || end <= g_gpuPreparedPage) return false;
+    DWORD previous = 0;
+    if (VirtualProtect(reinterpret_cast<void*>(g_gpuPreparedPage), TransferPage, PAGE_READWRITE, &previous) == 0) return false;
+    g_gpuPrepareCalls.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+static bool HandleGpuStreamReadFault(void* exceptionPointers) {
+    auto* info = static_cast<EXCEPTION_POINTERS*>(exceptionPointers);
+    if (info == nullptr || info->ExceptionRecord == nullptr) return false;
+    const auto code = info->ExceptionRecord->ExceptionCode;
+    if ((code != EXCEPTION_ACCESS_VIOLATION && code != STATUS_GUARD_PAGE_VIOLATION) || info->ExceptionRecord->NumberParameters < 2) return false;
+    const auto address = static_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
+    if (g_gpuFaultPage == 0 || address < g_gpuFaultPage || address >= g_gpuFaultPage + TransferPage) return false;
+    if (code == EXCEPTION_ACCESS_VIOLATION) {
+        DWORD previous = 0;
+        if (VirtualProtect(reinterpret_cast<void*>(g_gpuFaultPage), TransferPage, PAGE_READONLY, &previous) == 0) return false;
+    }
+    g_gpuFaultCalls.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+static void CheckGpuProtectedStreamTransfer(const std::string& base) {
+    if (!GuestArena::GuestArenaAvailable_nid_postfix()) return;
+    const std::string path = base + ".gpu-stream-transfer";
+    auto* page = static_cast<char*>(GuestArena::GuestArenaAllocate_nid_postfix(0x10000, 0x10000));
+    Require(page != nullptr, "gpu stream arena allocation");
+    GuestArena::GuestArenaCommit_nid_postfix(page, 0x10000, PAGE_READWRITE, 0x10000);
+    struct ReleaseArena {
+        char* base;
+        ~ReleaseArena() {
+            GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(nullptr);
+            GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(nullptr);
+            g_gpuPreparedPage = 0;
+            g_gpuFaultPage = 0;
+            GuestArena::GuestArenaReset_nid_postfix(base, 0x10000);
+            GuestArena::GuestArenaRelease_nid_postfix(base, 0x10000);
+        }
+    } cleanup{page};
+    constexpr char seed[] = "kyty gpu stream transfer";
+    std::memcpy(page, seed, sizeof(seed));
+    DWORD previous = 0;
+    Require(VirtualProtect(page, TransferPage, PAGE_NOACCESS, &previous) != 0, "gpu stream noaccess");
+    g_gpuFaultPage = reinterpret_cast<std::uintptr_t>(page);
+    g_gpuFaultCalls.store(0, std::memory_order_relaxed);
+    GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(&HandleGpuStreamReadFault);
+    {
+        auto* writer = fopen_nid_postfix(path.c_str(), "wb");
+        Require(writer != nullptr, "gpu stream open wb");
+        Require(fwrite_nid_postfix(page, 1, sizeof(seed), writer) == sizeof(seed), "gpu stream fwrite noaccess");
+        Require(fclose_nid_postfix(writer) == 0, "gpu stream close wb");
+    }
+    Require(g_gpuFaultCalls.load(std::memory_order_relaxed) >= 1, "gpu stream noaccess fault count");
+    Require(VirtualProtect(page, TransferPage, PAGE_READWRITE | PAGE_GUARD, &previous) != 0, "gpu stream guard");
+    g_gpuFaultCalls.store(0, std::memory_order_relaxed);
+    {
+        auto* writer = fopen_nid_postfix(path.c_str(), "wb");
+        Require(writer != nullptr, "gpu stream open guard wb");
+        Require(fwrite_nid_postfix(page, 1, sizeof(seed), writer) == sizeof(seed), "gpu stream fwrite guard");
+        Require(fclose_nid_postfix(writer) == 0, "gpu stream close guard wb");
+    }
+    Require(g_gpuFaultCalls.load(std::memory_order_relaxed) >= 1, "gpu stream guard fault count");
+    GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(nullptr);
+    g_gpuFaultPage = 0;
+    std::memset(page, 0, sizeof(seed));
+    Require(VirtualProtect(page, TransferPage, PAGE_READONLY, &previous) != 0, "gpu stream readonly");
+    g_gpuPreparedPage = reinterpret_cast<std::uintptr_t>(page);
+    g_gpuPrepareCalls.store(0, std::memory_order_relaxed);
+    GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(&PrepareGpuReadDestination);
+    {
+        auto* reader = fopen_nid_postfix(path.c_str(), "rb");
+        Require(reader != nullptr, "gpu stream open rb");
+        Require(fread_nid_postfix(page, 1, sizeof(seed), reader) == sizeof(seed), "gpu stream fread readonly");
+        Require(fclose_nid_postfix(reader) == 0, "gpu stream close rb");
+    }
+    Require(g_gpuPrepareCalls.load(std::memory_order_relaxed) >= 1, "gpu stream prepare count");
+    Require(std::memcmp(page, seed, sizeof(seed)) == 0, "gpu stream fread content");
+    std::filesystem::remove(path);
+}
+#endif
 #endif
 
 static void CheckWriteFlushErrno(const std::string& base) {
@@ -3245,6 +3335,9 @@ int main(int argc, char** argv) {
     CheckEmptyFileEof(argv[1]);
     CheckBufferedTruncation(argv[1]);
     CheckCappedShortReadEof(argv[1]);
+#if defined(ANYPS5_KYTY)
+    CheckGpuProtectedStreamTransfer(argv[1]);
+#endif
 #endif
     Require(_Stdout_nid_postfix.GetHandle() == stdout);
     Require(_Stderr_nid_postfix.GetHandle() == stderr);
