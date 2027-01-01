@@ -357,7 +357,7 @@ struct VramBudgetTestAccess {
 		info.data.address += info.data.size;
 		const auto recent = CreateImage(cache, info);
 
-		SetReportedMemory(graphics, 6 * GiB, 4 * GiB);
+		SetReportedMemory(graphics, 6 * GiB, 4500 * (1ull << 20));
 		executor.BeginGuestOperation(0, false, true, false);
 		const bool retained_below_pressure = IsImageRegistered(cache, cold);
 		cache.m_next_pressure_retirement = {};
@@ -1083,7 +1083,11 @@ bool CheckLocalMemoryTarget() {
 	       GraphicContext::TextureSpillThreshold(6 * GiB) == 3 * GiB &&
 	       GraphicContext::TextureSpillThreshold(10 * GiB) == 5 * GiB &&
 	       GraphicContext::TextureSpillThreshold(12 * GiB) == 9 * GiB &&
-	       GraphicContext::TextureSpillThreshold(28 * GiB) == 21 * GiB;
+	       GraphicContext::TextureSpillThreshold(28 * GiB) == 21 * GiB &&
+	       TextureCache::PressureHeadroom(0) == 0 &&
+	       TextureCache::PressureHeadroom(6 * GiB) == (6 * GiB) / 5u &&
+	       TextureCache::PressureHeadroom(8 * GiB) == (8 * GiB) / 5u &&
+	       TextureCache::PressureHeadroom(12 * GiB) == 1792 * MiB;
 }
 
 PFN_vkGetPhysicalDeviceMemoryProperties2 g_spill_test_properties = nullptr;

@@ -7955,9 +7955,9 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 		}
 		used = local.usage;
 		m_collecting = m_collecting ? used > m_stop_gc_memory : used >= m_pressure_gc_memory;
-		constexpr uint64_t PressureHeadroom = 1792ull << 20u;
-		const uint64_t     headroom         = local.budget - std::min(local.budget, local.usage);
-		const bool         low_headroom     = headroom < PressureHeadroom;
+		const uint64_t pressure_headroom = PressureHeadroom(local.budget);
+		const uint64_t headroom          = local.budget - std::min(local.budget, local.usage);
+		const bool     low_headroom      = headroom < pressure_headroom;
 		m_critical_pressure                 = m_critical_pressure ? (used > m_pressure_gc_memory || low_headroom)
 		                                                          : (used >= m_critical_gc_memory || low_headroom);
 	} else {
@@ -8057,13 +8057,14 @@ bool TextureCache::CanRetireCleanTexture(const Image& image) {
 }
 
 uint64_t TextureCache::RetireColdTexturesUnderPressure() {
-	constexpr uint64_t PressureHeadroom = 1792ull << 20u;
-	constexpr uint64_t BatchBytes       = 128ull << 20u;
+	constexpr uint64_t BatchBytes = 128ull << 20u;
 	const auto now = std::chrono::steady_clock::now();
 	if (now < m_next_pressure_retirement) return 0;
 	m_next_pressure_retirement = now + std::chrono::milliseconds(250);
 	const auto local = m_graphics.GetLocalMemoryUsage();
-	if (local.budget == 0 || local.budget - std::min(local.budget, local.usage) >= PressureHeadroom) return 0;
+	if (local.budget == 0 || local.budget - std::min(local.budget, local.usage) >= PressureHeadroom(local.budget)) {
+		return 0;
+	}
 
 	Common::ScopedLock lock {m_lock};
 	if (m_gc_tick == 0) return 0;
