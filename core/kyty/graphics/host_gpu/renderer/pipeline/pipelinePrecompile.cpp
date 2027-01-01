@@ -546,7 +546,6 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 				if (m_libraries != nullptr) {
 					saved_release.libraries += m_libraries->ReleaseUnused(Clock::duration::zero(), false);
 				}
-#if defined(__GLIBC__)
 				const auto trim_start = Clock::now();
 				const auto trim       = Common::TrimUnusedHeap();
 				saved_release.trim_time += Clock::now() - trim_start;
@@ -555,7 +554,6 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 					saved_release.returned += trim->rss_before - std::min(trim->rss_before, trim->rss_after);
 					saved_release.rss = trim->rss_after;
 				}
-#endif
 				if (Clock::now() - saved_release.logged >= std::chrono::minutes(1)) {
 					if (saved_release.libraries != 0 || saved_release.trims != 0 ||
 					    (m_spill != nullptr && m_spill->Bytes() != 0)) {
@@ -604,16 +602,15 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 						next_heap_check = Clock::now() + std::chrono::seconds(30);
 					}
 				}
-#if defined(__GLIBC__)
 				const auto trim_start = Clock::now();
 				if (const auto trim = Common::TrimUnusedHeap()) {
 					if (host_pressure) {
+						const auto available = Common::ReadSystemMemory();
 						PrecompileLog("[kyty-heap-trim] available={} malloc_free={} rss_before={} rss_after={} elapsed_ms={}",
-						              memory->available, trim->free_bytes, trim->rss_before, trim->rss_after,
+						              available ? available->available : 0u, trim->free_bytes, trim->rss_before, trim->rss_after,
 						              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - trim_start).count());
 					}
 				}
-#endif
 				LibKernel::Memory::TrimViewPages();
 			}
 		}

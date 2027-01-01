@@ -256,6 +256,19 @@ if(NOT ANYPS5_KYTY_DLL)
                 COMMAND "${CMAKE_COMMAND}" "-DDEST_DIR=$<TARGET_FILE_DIR:kyty_precache>"
                 -P "${CMAKE_SOURCE_DIR}/cmake/CopyRuntimeFiles.cmake" ${precacheRuntime}
                 VERBATIM)
+        if(TARGET mimalloc)
+            add_dependencies(kyty_precache mimalloc pe_import_first)
+            target_link_libraries(kyty_precache PRIVATE mimalloc)
+            if(MINGW)
+                target_link_options(kyty_precache PRIVATE -Wl,-u,mi_version)
+            endif()
+            add_custom_command(TARGET kyty_precache POST_BUILD
+                    COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:mimalloc>" "$<TARGET_FILE_DIR:kyty_precache>/mimalloc.dll"
+                    COMMAND "$<TARGET_FILE:pe_import_first>" "$<TARGET_FILE_DIR:kyty_precache>/mimalloc.dll" mimalloc-redirect.dll
+                    COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE_DIR:mimalloc>/mimalloc-redirect.dll" "$<TARGET_FILE_DIR:kyty_precache>/mimalloc-redirect.dll"
+                    COMMAND "$<TARGET_FILE:pe_import_first>" "$<TARGET_FILE:kyty_precache>" mimalloc.dll
+                    VERBATIM)
+        endif()
     endif()
     target_sources(libSceAgcDriver PRIVATE KytyShim/tools/ComputePipelineReplayDriver.cpp)
     target_include_directories(libSceAgcDriver SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
