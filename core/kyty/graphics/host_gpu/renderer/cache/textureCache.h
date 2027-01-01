@@ -419,6 +419,10 @@ public:
 	void EvictUnread(ImageId id, uint64_t serial);
 	void RunGarbageCollector();
 	[[nodiscard]] uint64_t RetireColdTexturesUnderPressure();
+	[[nodiscard]] static constexpr uint64_t PressureHeadroom(uint64_t budget) noexcept {
+		constexpr uint64_t MaxHeadroom = 1792ull << 20u;
+		return std::min<uint64_t>(MaxHeadroom, budget / 5u);
+	}
 
 private:
 	struct ColorClearKey {
