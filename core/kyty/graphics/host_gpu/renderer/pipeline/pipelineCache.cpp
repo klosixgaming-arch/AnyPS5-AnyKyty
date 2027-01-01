@@ -6369,6 +6369,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 		if (!cache_hit) {
 			const auto ticket = AdmitWorker(stop, words, true, job.awaited);
 			if (!ticket) return;
+			const Common::ScopedBackgroundCompile spin_gate {!job.awaited};
 			if (job.compute) {
 				NoteDriverCacheWritten(false);
 				NotePipelineBinarySaved(false);

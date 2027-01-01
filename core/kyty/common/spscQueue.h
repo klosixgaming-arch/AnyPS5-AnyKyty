@@ -40,7 +40,32 @@ inline std::chrono::nanoseconds SpinBudget() noexcept {
 	return budget;
 }
 
+inline std::atomic<uint32_t>& BackgroundCompileCounter() noexcept {
+	static std::atomic<uint32_t> active {0};
+	return active;
+}
+
+inline bool BackgroundCompilesActive() noexcept {
+	return BackgroundCompileCounter().load(std::memory_order_relaxed) != 0;
+}
+
+class ScopedBackgroundCompile {
+public:
+	explicit ScopedBackgroundCompile(bool active = true) noexcept: m_active(active) {
+		if (m_active) BackgroundCompileCounter().fetch_add(1, std::memory_order_relaxed);
+	}
+	~ScopedBackgroundCompile() noexcept {
+		if (m_active) BackgroundCompileCounter().fetch_sub(1, std::memory_order_relaxed);
+	}
+	ScopedBackgroundCompile(const ScopedBackgroundCompile&)            = delete;
+	ScopedBackgroundCompile& operator=(const ScopedBackgroundCompile&) = delete;
+
+private:
+	bool m_active = false;
+};
+
 inline std::chrono::nanoseconds HelperSpinBudget() noexcept {
+	if (BackgroundCompilesActive()) return std::chrono::nanoseconds {0};
 	return std::min(SpinBudget(), std::chrono::nanoseconds(50'000));
 }
 

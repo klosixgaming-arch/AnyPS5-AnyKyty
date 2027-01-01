@@ -5,6 +5,7 @@
 #include "common/cacheTopology.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/spscQueue.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
@@ -1011,6 +1012,7 @@ void PipelineLibraries::OptimizedWorker(const std::stop_token& stop) {
 		}
 		const auto ticket = m_cache.AdmitOptimization(stop, words);
 		if (!ticket) return;
+		const Common::ScopedBackgroundCompile spin_gate;
 		PipelineCache::Pipeline layout;
 		layout.native_bindings = job.native;
 		layout.pipeline_layout = job.layout;

@@ -16,6 +16,7 @@
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/profiler.h"
+#include "common/spscQueue.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #if defined(ANYPS5_KYTY)
@@ -7307,6 +7308,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 #else
 		background = background || lower;
 #endif
+		const Common::ScopedBackgroundCompile spin_gate {background};
 		t_manifest_deferred  = false;
 		t_manifest_compiling = deferred.has_value();
 		ManifestWorkResult work_result {};
