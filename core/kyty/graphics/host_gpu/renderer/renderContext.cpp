@@ -1012,63 +1012,84 @@ bool RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+	const std::pair<uint64_t, uint64_t> single {vaddr, size};
+	UnmapMemoryRanges(std::span {&single, 1});
+}
+
+void RenderContext::UnmapMemoryRanges(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	if (ranges.empty()) return;
 	std::shared_lock teardown(m_teardown_mutex);
 	if (m_memory_closed.load(std::memory_order_acquire)) return;
 	if (CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
-		     vaddr, size);
+		     ranges.front().first, ranges.front().second);
 	}
-	const auto unmap = [this, vaddr, size] {
-		DropReplayedWrites(vaddr, size);
-		m_page_manager.ForgetHotPages(vaddr, size);
+	const auto unmap = [this, ranges] {
+		for (const auto& [vaddr, size]: ranges) {
+			DropReplayedWrites(vaddr, size);
+			m_page_manager.ForgetHotPages(vaddr, size);
+		}
 		if (m_command_scheduler.Active()) {
 			m_command_scheduler.PopPendingOperations();
 		}
-		const bool drain = m_command_scheduler.Active() &&
-		                   (m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
-		                    m_texture_cache.HasGpuWrittenImages(vaddr, size) ||
-		                    m_command_scheduler.HasPendingGuestOperations(vaddr, size));
+		bool drain = false;
+		if (m_command_scheduler.Active()) {
+			for (const auto& [vaddr, size]: ranges) {
+				if (m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+				    m_texture_cache.HasGpuWrittenImages(vaddr, size) ||
+				    m_command_scheduler.HasPendingGuestOperations(vaddr, size)) {
+					drain = true;
+					break;
+				}
+			}
+		}
 		if (drain) {
 			KYTY_FRAME_STAGE(Unmap);
 			const auto tick = m_command_scheduler.CurrentTick();
 			m_command_scheduler.Finish();
 			m_command_scheduler.WaitPriorityOperations(tick);
 		}
-		m_buffer_cache.ForgetCommandBuffers(vaddr, size);
-		m_buffer_cache.InvalidateMemory(vaddr, size);
-		m_buffer_cache.ForgetGuestMemory(vaddr, size);
-		m_texture_cache.UnmapMemory(vaddr, size);
-		m_image_heap.UnmapMemory(vaddr, size);
-		m_strict_watch.UnmapMemory(vaddr, size);
-		m_uniform_backing.UnmapMemory(vaddr, size);
-		m_occlusion_queries.OnUnmap(vaddr, size);
-		if (size != 0 && vaddr <= UINT64_MAX - size) {
-			m_guest_bvh_memory.erase(m_guest_bvh_memory.lower_bound(vaddr), m_guest_bvh_memory.lower_bound(vaddr + size));
-			std::erase_if(m_hle_tlases, [&](const HleTlas& tlas) { return tlas.header >= vaddr && tlas.header - vaddr < size; });
+		for (const auto& [vaddr, size]: ranges) {
+			m_buffer_cache.ForgetCommandBuffers(vaddr, size);
+			m_buffer_cache.InvalidateMemory(vaddr, size);
+			m_buffer_cache.ForgetGuestMemory(vaddr, size);
+			m_texture_cache.UnmapMemory(vaddr, size);
+			m_image_heap.UnmapMemory(vaddr, size);
+			m_strict_watch.UnmapMemory(vaddr, size);
+			m_uniform_backing.UnmapMemory(vaddr, size);
+			m_occlusion_queries.OnUnmap(vaddr, size);
+			if (size != 0 && vaddr <= UINT64_MAX - size) {
+				m_guest_bvh_memory.erase(m_guest_bvh_memory.lower_bound(vaddr), m_guest_bvh_memory.lower_bound(vaddr + size));
+				std::erase_if(m_hle_tlases, [&](const HleTlas& tlas) { return tlas.header >= vaddr && tlas.header - vaddr < size; });
+			}
 		}
 		auto& mirror = *m_buffer_cache.GetGuestMirror();
 		std::vector<uint64_t> empty;
 		{
 			std::lock_guard lock(m_mapped_ranges_mutex);
-			m_mapped_ranges.Subtract(vaddr, size);
-			m_mapped_ranges_version++;
-			m_mapping_epoch.store(m_mapped_ranges_version, std::memory_order_release);
-			if (m_unmap_log.size() >= 4096) {
-				m_unmap_log_floor = m_unmap_log.front().version;
-				m_unmap_log.pop_front();
-			}
-			m_unmap_log.push_back({m_mapped_ranges_version, vaddr, size});
-			if (mirror.Holds(vaddr, size)) {
-				const auto first = vaddr - ((vaddr - mirror.Base()) & (GuestMirror::WindowSize - 1));
-				for (auto window = first; window < vaddr + size; window += GuestMirror::WindowSize) {
-					if (mirror.Offset(window) != UINT64_MAX && !m_mapped_ranges.Intersects(window, GuestMirror::WindowSize)) {
-						empty.push_back(window);
+			for (const auto& [vaddr, size]: ranges) {
+				m_mapped_ranges.Subtract(vaddr, size);
+				m_mapped_ranges_version++;
+				m_mapping_epoch.store(m_mapped_ranges_version, std::memory_order_release);
+				if (m_unmap_log.size() >= 4096) {
+					m_unmap_log_floor = m_unmap_log.front().version;
+					m_unmap_log.pop_front();
+				}
+				m_unmap_log.push_back({m_mapped_ranges_version, vaddr, size});
+				if (mirror.Holds(vaddr, size)) {
+					const auto first = vaddr - ((vaddr - mirror.Base()) & (GuestMirror::WindowSize - 1));
+					for (auto window = first; window < vaddr + size; window += GuestMirror::WindowSize) {
+						if (mirror.Offset(window) != UINT64_MAX && !m_mapped_ranges.Intersects(window, GuestMirror::WindowSize)) {
+							empty.push_back(window);
+						}
 					}
 				}
 			}
 		}
 		if (!empty.empty()) {
+			std::sort(empty.begin(), empty.end());
+			empty.erase(std::unique(empty.begin(), empty.end()), empty.end());
 			m_buffer_cache.ReleaseWindowBlocks(empty);
 			std::lock_guard lock(m_mapped_ranges_mutex);
 			for (const auto window: empty) {

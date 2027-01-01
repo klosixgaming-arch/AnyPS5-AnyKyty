@@ -4223,6 +4223,26 @@ void UnmapDirectMemoryRange(int64_t start, size_t len) {
 }
 
 #if defined(ANYPS5_KYTY)
+void NotifyBatchGpuUnmapBegin(const std::pair<std::uintptr_t, std::size_t>* ranges, std::size_t count) {
+    if (ranges == nullptr || count == 0) return;
+    const auto observer = View().observer.load(std::memory_order_acquire);
+    if (observer == nullptr) return;
+    bool any = false;
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto [address, bytes] = ranges[index];
+        if (bytes == 0 || !InGuestFile(address, bytes)) continue;
+        observer(address, bytes, DirectMemoryViewBatchUnmapAdd);
+        any = true;
+    }
+    if (any) observer(1, 0, DirectMemoryViewBatchUnmapFlush);
+}
+
+void NotifyBatchGpuUnmapEnd() {
+    if (const auto observer = View().observer.load(std::memory_order_acquire)) {
+        observer(0, 0, DirectMemoryViewBatchUnmapFlush);
+    }
+}
+
 bool DirectMemoryEnableView_nid_no_patch(DirectMemoryViewObserver observer, std::uint8_t** view, std::size_t* guestBytes, std::size_t* viewBytes) {
     auto& guestView = View();
     std::lock_guard lock(g_directLock);

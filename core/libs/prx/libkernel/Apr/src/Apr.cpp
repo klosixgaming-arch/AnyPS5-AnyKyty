@@ -2024,10 +2024,43 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
             _flushReads(pendingReads, status);
             _ammMap(_read<Apr::AmmMapCommand>(buffer, origin, cursor), header.opcode == Apr::Opcode::AmmMapDirect);
             break;
-        case Apr::Opcode::AmmUnmap:
+        case Apr::Opcode::AmmUnmap: {
             _flushReads(pendingReads, status);
+            std::vector<Apr::AmmUnmapCommand> batch;
+            std::vector<std::pair<std::uintptr_t, std::size_t>> ranges;
+            std::uint32_t nextCursor = cursor;
+            while (nextCursor + sizeof(Apr::CommandHeader) <= buffer.offset) {
+                Apr::CommandHeader nextHeader{};
+                std::memcpy(&nextHeader, buffer.base + nextCursor, sizeof(nextHeader));
+                if (nextHeader.opcode != Apr::Opcode::AmmUnmap || nextHeader.bytes < sizeof(Apr::AmmUnmapCommand) || nextHeader.bytes > buffer.offset - nextCursor) break;
+                const auto cmd = _read<Apr::AmmUnmapCommand>(buffer, origin, nextCursor);
+                batch.push_back(cmd);
+                if (cmd.size != 0 && ((cmd.address | cmd.size) & (PS5_PAGE_SIZE - 1)) == 0) {
+                    ranges.emplace_back(static_cast<std::uintptr_t>(cmd.address), static_cast<std::size_t>(cmd.size));
+                }
+                nextCursor += nextHeader.bytes;
+            }
+            if (batch.size() > 1) {
+                std::uint64_t ammBase = 0;
+                {
+                    auto& state = _amm();
+                    std::lock_guard lock(state.lock);
+                    ammBase = _ammBase(state);
+                }
+                std::vector<std::pair<std::uintptr_t, std::size_t>> validRanges;
+                validRanges.reserve(ranges.size());
+                for (const auto& [addr, sz] : ranges) {
+                    if (addr < ammBase || sz > AmmReservedBytes || addr - ammBase > AmmReservedBytes - sz) break;
+                    validRanges.emplace_back(addr, sz);
+                }
+                BatchGpuUnmapScope batchScope(validRanges.data(), validRanges.size());
+                for (const auto& cmd : batch) _ammUnmap(cmd);
+                cursor = nextCursor;
+                continue;
+            }
             _ammUnmap(_read<Apr::AmmUnmapCommand>(buffer, origin, cursor));
             break;
+        }
         case Apr::Opcode::AmmRemap:
         case Apr::Opcode::AmmMultiMap:
             _flushReads(pendingReads, status);

@@ -30,6 +30,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -729,6 +730,47 @@ std::recursive_mutex& HookMutex() {
 
 Shim::RangeHook g_map_hook = nullptr;
 Shim::RangeHook g_unmap_hook = nullptr;
+Shim::BatchRangeHook g_unmap_batch_hook = nullptr;
+std::atomic<uint64_t> g_gpu_map_epoch{0};
+
+struct BatchUnmapState {
+	std::thread::id id;
+	uint64_t map_epoch = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> pending;
+	std::vector<std::pair<uint64_t, uint64_t>> pre_unmapped;
+};
+
+std::vector<BatchUnmapState>& BatchUnmapStates() {
+	static auto* states = new std::vector<BatchUnmapState>;
+	return *states;
+}
+
+BatchUnmapState* FindBatchUnmapState(std::thread::id id, bool create) {
+	auto& states = BatchUnmapStates();
+	for (auto& state : states) {
+		if (state.id == id) return &state;
+	}
+	if (!create) return nullptr;
+	states.push_back(BatchUnmapState{id, 0, {}, {}});
+	return &states.back();
+}
+
+void EraseBatchUnmapState(std::thread::id id) {
+	auto& states = BatchUnmapStates();
+	std::erase_if(states, [id](const BatchUnmapState& state) { return state.id == id; });
+}
+
+bool RangePreUnmapped(const BatchUnmapState* state, uint64_t address, uint64_t bytes) {
+	if (state == nullptr || state->pre_unmapped.empty() ||
+	    state->map_epoch != g_gpu_map_epoch.load(std::memory_order_acquire)) {
+		return false;
+	}
+	const uint64_t end = address + bytes;
+	for (const auto& [begin, size] : state->pre_unmapped) {
+		if (address >= begin && end <= begin + size) return true;
+	}
+	return false;
+}
 
 struct DirectMapping {
 	uint64_t vaddr = 0;
@@ -1139,6 +1181,48 @@ int GuestProtectionBits(Common::VirtualMemory::Mode mode) {
 }
 
 void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offset) {
+	if (offset == DirectMemoryViewBatchUnmapAdd) {
+		if (((address | bytes) & PageMask) != 0) {
+			Shim::Fail("KytyShim memory: libkernel reported a batch unmap 0x%016" PRIx64 "+0x%zx that is not 16 KiB aligned\n", static_cast<uint64_t>(address), bytes);
+		}
+		GuestDeliveryLock lock(HookMutex());
+		if (bytes != 0) {
+			auto* state = FindBatchUnmapState(std::this_thread::get_id(), true);
+			state->pending.emplace_back(static_cast<uint64_t>(address), static_cast<uint64_t>(bytes));
+		}
+		return;
+	}
+	if (offset == DirectMemoryViewBatchUnmapFlush) {
+		GuestDeliveryLock lock(HookMutex());
+		const auto self = std::this_thread::get_id();
+		if (address == 0) {
+			EraseBatchUnmapState(self);
+			return;
+		}
+		auto* state = FindBatchUnmapState(self, false);
+		if (state == nullptr) return;
+		auto& pages = Pages();
+		std::vector<std::pair<uint64_t, uint64_t>> mapped;
+		mapped.reserve(state->pending.size());
+		for (const auto& [start, len] : state->pending) {
+			if (len != 0 && pages.AnyMapped(start, len)) {
+				mapped.emplace_back(start, len);
+			}
+		}
+		state->pending.clear();
+		if (!mapped.empty()) {
+			if (g_unmap_batch_hook != nullptr) {
+				g_unmap_batch_hook(mapped.data(), mapped.size());
+			} else if (g_unmap_hook != nullptr) {
+				for (const auto& [start, len] : mapped) g_unmap_hook(start, len);
+			}
+			state->map_epoch = g_gpu_map_epoch.load(std::memory_order_acquire);
+			state->pre_unmapped = std::move(mapped);
+		} else {
+			state->pre_unmapped.clear();
+		}
+		return;
+	}
 	if (((address | bytes) & PageMask) != 0) {
 		Shim::Fail("KytyShim memory: libkernel reported a view change 0x%016" PRIx64 "+0x%zx that is not 16 KiB aligned\n", static_cast<uint64_t>(address), bytes);
 	}
@@ -1147,7 +1231,8 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 	ForgetProbes(address, bytes);
 	if (offset == DirectMemoryViewReplacing) {
 		if (pages.AnyMapped(address, bytes)) {
-			if (g_unmap_hook != nullptr) g_unmap_hook(address, bytes);
+			const auto* batch_state = FindBatchUnmapState(std::this_thread::get_id(), false);
+			if (g_unmap_hook != nullptr && !RangePreUnmapped(batch_state, address, bytes)) g_unmap_hook(address, bytes);
 			std::vector<std::pair<uint64_t, uint64_t>> peers;
 			bool                                       released_guest = false;
 			{
@@ -1174,7 +1259,8 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 	}
 	if (offset == DirectMemoryViewUnmapped) {
 		const bool mapped = pages.AnyMapped(address, bytes);
-		if (mapped && g_unmap_hook != nullptr) g_unmap_hook(address, bytes);
+		const auto* batch_state = FindBatchUnmapState(std::this_thread::get_id(), false);
+		if (mapped && g_unmap_hook != nullptr && !RangePreUnmapped(batch_state, address, bytes)) g_unmap_hook(address, bytes);
 		std::vector<std::pair<uint64_t, uint64_t>> peers;
 		bool                                       released_guest = false;
 		{
@@ -1231,6 +1317,7 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 	}
 	BumpBackingEpoch(address, bytes);
 	BumpBackingPeers(peers);
+	g_gpu_map_epoch.fetch_add(1, std::memory_order_release);
 	if (g_map_hook != nullptr) g_map_hook(address, bytes);
 }
 
@@ -1418,7 +1505,7 @@ static bool AdmitMapping(std::uintptr_t address, std::size_t bytes) {
 	return g_admit == nullptr || g_admit(address, bytes);
 }
 
-bool SetGpuRangeHooks(RangeHook map, RangeHook unmap, MapAdmission admit, RangeHook cancel) {
+bool SetGpuRangeHooks(RangeHook map, RangeHook unmap, MapAdmission admit, RangeHook cancel, BatchRangeHook unmap_batch) {
 	GuestDeliveryLock lock(HookMutex());
 	if (map != nullptr && admit != nullptr) {
 		uint64_t refused = UINT64_MAX;
@@ -1438,6 +1525,7 @@ bool SetGpuRangeHooks(RangeHook map, RangeHook unmap, MapAdmission admit, RangeH
 	DirectMemorySetMapAdmission_nid_no_patch(admit != nullptr ? &AdmitMapping : nullptr);
 	g_map_hook = map;
 	g_unmap_hook = unmap;
+	g_unmap_batch_hook = unmap_batch;
 	if (map != nullptr) Pages().ForEachMappedRun([&](uint64_t start, uint64_t size) { map(start, size); });
 	return true;
 }

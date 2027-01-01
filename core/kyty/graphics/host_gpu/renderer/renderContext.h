@@ -185,6 +185,7 @@ public:
 	void               CancelMemoryAdmission(uint64_t address, uint64_t size);
 	bool               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+	void               UnmapMemoryRanges(std::span<const std::pair<uint64_t, uint64_t>> ranges);
 	void               CacheDmaBases(const ShaderStageRuntime& runtime);
 	void               CacheIndexedBufferReads(const ShaderStageRuntime& runtime);
 	bool               CacheSelfSizedBuffers(const ShaderStageRuntime& runtime);

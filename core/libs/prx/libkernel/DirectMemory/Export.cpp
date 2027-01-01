@@ -960,7 +960,7 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
  constexpr int OpTypeProtect = 4;
  int processed = 0;
  int result = 0;
- for (; processed < num_entries; ++processed) {
+ for (; processed < num_entries; ) {
   KernelBatchMapEntry entry;
   {
    const int savedErrno = errno;
@@ -978,6 +978,50 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
   if ((entry.operation == OpMapDirect || entry.operation == OpMapFlexible) && UndefinedProtection(static_cast<uint8_t>(entry.protection))) {
    result = SCE_KERNEL_ERROR_EINVAL;
    break;
+  }
+  if (entry.operation == OpUnmap && processed + 1 < num_entries) {
+   constexpr uint64_t mask = PS5_PAGE_SIZE - 1;
+   std::vector<KernelBatchMapEntry> unmapEntries;
+   std::vector<std::pair<std::uintptr_t, std::size_t>> unmapRanges;
+   auto tryAddUnmap = [&](const KernelBatchMapEntry& item) {
+    if (item.operation != OpUnmap || item.length == 0) return false;
+    uint64_t vaddr = reinterpret_cast<uint64_t>(item.start);
+    size_t len = item.length;
+    const auto offset = vaddr & mask;
+    vaddr -= offset;
+    len = (len + offset + mask) & ~mask;
+    const auto end = vaddr + len;
+    if (end < vaddr || vaddr < PS5_PAGE_SIZE || end > 0x800000000000) return false;
+    unmapEntries.push_back(item);
+    if (len != 0) unmapRanges.emplace_back(static_cast<std::uintptr_t>(vaddr), len);
+    return true;
+   };
+   if (tryAddUnmap(entry)) {
+    for (int peek = processed + 1; peek < num_entries; ++peek) {
+     KernelBatchMapEntry next;
+     const int savedErrno = errno;
+     const bool read = GuestCopyIn_nid_no_patch(&next, entries + peek, sizeof(next));
+     errno = savedErrno;
+     if (!read || !tryAddUnmap(next)) break;
+    }
+    if (unmapEntries.size() > 1) {
+     BatchGpuUnmapScope batchScope(unmapRanges.data(), unmapRanges.size());
+     for (std::size_t index = 0; index < unmapEntries.size(); ++index) {
+      result = sceKernelMunmap(reinterpret_cast<uint64_t>(unmapEntries[index].start), unmapEntries[index].length);
+      if (result != 0) break;
+      const int savedErrno = errno;
+      const bool copied = GuestCopyOut_nid_no_patch(&entries[processed].start, &unmapEntries[index].start, sizeof(unmapEntries[index].start));
+      errno = savedErrno;
+      if (!copied) {
+       result = SCE_KERNEL_ERROR_EFAULT;
+       break;
+      }
+      ++processed;
+     }
+     if (result != 0) break;
+     continue;
+    }
+   }
   }
   switch (entry.operation) {
   case OpMapDirect:
@@ -1009,6 +1053,7 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
    result = SCE_KERNEL_ERROR_EFAULT;
    break;
   }
+  ++processed;
  }
  if (num_entries_out != nullptr) {
   const int savedErrno = errno;

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <map>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "prx/libkernel/KernelErrors.hpp"
@@ -117,6 +118,34 @@ inline constexpr std::uint64_t DirectMemoryViewUnmapped = ~std::uint64_t{0};
 inline constexpr std::uint64_t DirectMemoryViewPrivate = ~std::uint64_t{0} - 1;
 inline constexpr std::uint64_t DirectMemoryViewReplacing = ~std::uint64_t{0} - 2;
 inline constexpr std::uint64_t DirectMemoryViewZero = ~std::uint64_t{0} - 3;
+inline constexpr std::uint64_t DirectMemoryViewBatchUnmapAdd = ~std::uint64_t{0} - 4;
+inline constexpr std::uint64_t DirectMemoryViewBatchUnmapFlush = ~std::uint64_t{0} - 5;
+
+void NotifyBatchGpuUnmapBegin(const std::pair<std::uintptr_t, std::size_t>* ranges, std::size_t count);
+void NotifyBatchGpuUnmapEnd();
+#endif
+
+class BatchGpuUnmapScope {
+public:
+    BatchGpuUnmapScope(const std::pair<std::uintptr_t, std::size_t>* ranges, std::size_t count) : active(count > 1) {
+#if defined(ANYPS5_KYTY)
+        if (active) NotifyBatchGpuUnmapBegin(ranges, count);
+#else
+        (void)ranges;
+#endif
+    }
+    ~BatchGpuUnmapScope() {
+#if defined(ANYPS5_KYTY)
+        if (active) NotifyBatchGpuUnmapEnd();
+#endif
+    }
+    BatchGpuUnmapScope(const BatchGpuUnmapScope&) = delete;
+    BatchGpuUnmapScope& operator=(const BatchGpuUnmapScope&) = delete;
+private:
+    bool active = false;
+};
+
+#if defined(ANYPS5_KYTY)
 
 extern "C" {
 using DirectMemoryMapAdmission = bool (*)(std::uintptr_t address, std::size_t bytes);
