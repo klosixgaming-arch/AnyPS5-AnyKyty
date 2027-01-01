@@ -361,6 +361,7 @@ void PadInput::closeController(int slot) {
     slots[slot].state = {};
     slots[slot].outputState = {};
     slots[slot].outputPending = false;
+    slots[slot].rumbleLive = false;
     if (slot > 0) {
         PadSetPortConnected_nid_postfix(slot, false);
         UserServiceSetUserConnected_nid_postfix(slot, false);
@@ -445,11 +446,14 @@ void PadInput::applyOutput() {
             if (effectPending || ((rumbling || (triggerRumble && !isPs5)) && now >= slots[slot].nextRumbleRefresh)) slots[slot].outputPending = true;
             else continue;
         }
+        const bool wasRumbleLive = slots[slot].rumbleLive;
         if (!suppressed) {
             slots[slot].outputPending = false;
             slots[slot].nextRumbleRefresh = now + std::chrono::milliseconds(700);
-            SDL_GameControllerRumble(controller, motors.low, motors.high, motors.durationMs);
-            slots[slot].rumbleLive = rumbling || triggerRumble;
+            if (rumbling || wasRumbleLive) {
+                SDL_GameControllerRumble(controller, motors.low, motors.high, motors.durationMs);
+            }
+            slots[slot].rumbleLive = rumbling || (triggerRumble && !isPs5);
         }
         if (slot == 0 && haptics != nullptr) {
             if (hapticsRumbled && !rumbling) hapticsReconfigureAt = (now + DualSenseHaptics::RumbleSettle).time_since_epoch().count();
@@ -460,7 +464,7 @@ void PadInput::applyOutput() {
                 if (slots[slot].triggerEffect.NeedsSend(effect)) {
                     slots[slot].triggerEffect.Result(effect, SDL_GameControllerSendEffect(controller, effect.data(), static_cast<int>(effect.size())) == 0);
                 }
-            } else if (!suppressed && SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE) {
+            } else if (!suppressed && (triggerRumble || wasRumbleLive) && SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE) {
                 SDL_GameControllerRumbleTriggers(controller, triggers.low, triggers.high, triggers.durationMs);
             }
         }

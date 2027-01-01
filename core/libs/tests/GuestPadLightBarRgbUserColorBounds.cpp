@@ -110,13 +110,17 @@ void TestStandardHandleLightBarRgbAndRestore() {
     CheckColor(out0, false, 0, 0, 0);
 
     Require(scePadResetLightBar(handle0) == PAD_OK, "repeated scePadResetLightBar failed");
-    out0 = FetchOutput(0, seen0);
+    Require(!PadFetchOutputForPort_nid_postfix(0, &seen0, &out0), "repeated reset should not bump output sequence");
+    out0 = ReadOutput(0);
     CheckColor(out0, false, 0, 0, 0);
 
     const PadLightBarParam amber{255, 191, 0};
     Require(scePadSetLightBar(handle0, &amber) == PAD_OK, "restore light bar after reset failed");
     out0 = FetchOutput(0, seen0);
     CheckColor(out0, true, 255, 191, 0);
+
+    Require(scePadSetLightBar(handle0, &amber) == PAD_OK, "repeated identical scePadSetLightBar failed");
+    Require(!PadFetchOutputForPort_nid_postfix(0, &seen0, &out0), "identical light bar color should not bump output sequence");
 
     Require(scePadResetLightBarAll() == PAD_OK, "scePadResetLightBarAll failed");
     out0 = FetchOutput(0, seen0);
@@ -199,7 +203,8 @@ void TestMultiControllerPortIsolation() {
     Require(scePadResetLightBarAll() == PAD_OK, "reset all ports failed");
     out0 = FetchOutput(0, seen0);
     CheckColor(out0, false, 0, 0, 0);
-    out1 = FetchOutput(1, seen1);
+    Require(!PadFetchOutputForPort_nid_postfix(1, &seen1, &out1), "already-reset port 1 should not bump output sequence");
+    out1 = ReadOutput(1);
     CheckColor(out1, false, 0, 0, 0);
     out2 = FetchOutput(2, seen2);
     CheckColor(out2, false, 0, 0, 0);
