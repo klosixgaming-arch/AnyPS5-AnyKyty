@@ -3449,7 +3449,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 	                       .cpu_epoch                 = RegionManager::CpuDirtyEpoch(),
 	                       .gpu_epoch                 = RegionManager::GpuCleanEpoch(),
 	                       .region_epoch              = RangeWrittenModificationEpoch(vaddr, size),
-	                       .registration              = RegistrationEpoch(),
+	                       .registration              = RangeRegistrationEpoch(vaddr, size),
 	                       .gpu_modified_remove_epoch = remove_epoch};
 	const auto set_idx = ((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots;
 	auto&      set     = (*m_written_memo)[set_idx];
@@ -3481,6 +3481,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		if (need_sync) {
 			(void)SynchronizeRange(vaddr, size, true, is_texel_buffer);
 			WrittenMemo updated               = now;
+			updated.registration              = RangeRegistrationEpoch(vaddr, size);
 			updated.gpu_modified_remove_epoch = locked_remove_epoch;
 			if (hit != nullptr) {
 				entry = hit;
@@ -3574,7 +3575,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 		                       .cpu_epoch                 = RegionManager::CpuDirtyEpoch(),
 		                       .gpu_epoch                 = RegionManager::GpuCleanEpoch(),
 		                       .region_epoch              = RangeWrittenModificationEpoch(range.address, range.size),
-		                       .registration              = RegistrationEpoch(),
+		                       .registration              = RangeRegistrationEpoch(range.address, range.size),
 		                       .gpu_modified_remove_epoch = remove_epoch};
 		const auto   set_idx = ((range.address ^ (range.size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots;
 		auto&        set     = (*m_written_memo)[set_idx];
@@ -3604,6 +3605,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 			if (need_sync) {
 				(void)SynchronizeRange(range.address, range.size, true, false);
 				WrittenMemo updated               = now;
+				updated.registration              = RangeRegistrationEpoch(range.address, range.size);
 				updated.gpu_modified_remove_epoch = locked_remove_epoch;
 				if (hit != nullptr) {
 					entry = hit;
