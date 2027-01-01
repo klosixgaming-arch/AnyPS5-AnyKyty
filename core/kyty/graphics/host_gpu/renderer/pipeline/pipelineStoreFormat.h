@@ -12,7 +12,7 @@ struct ShaderProgramKey;
 
 namespace Libs::Graphics::ShaderStoreFormat {
 
-inline constexpr uint32_t ShaderStoreFormatVersion = 2;
+inline constexpr uint32_t ShaderStoreFormatVersion = 3;
 
 enum class Record : uint8_t { Module, GraphicsPipeline, TessellationLayout, TableModule, NativeGraphicsPipeline };
 

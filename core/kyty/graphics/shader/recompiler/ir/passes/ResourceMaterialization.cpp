@@ -2020,9 +2020,9 @@ static bool MemoryImageCandidates(const ResourcePlan& program, const ImageResour
 
 static auto CandidateOrder(const ResourceSpecialization::Image& image) {
 	return std::tuple(image.numeric_class, image.dimension, image.mip_count, image.conversion_format, image.shader_swizzle,
-	                  image.srgb_decode, image.cube, image.skip_degamma, image.fmask, image.heap, image.indirect_mapping_offset,
-	                  image.indirect_search_iterations, image.table, image.table_capacity, image.table_mapping_offset,
-	                  image.table_entry_mask);
+	                  image.srgb_decode, image.cube, image.skip_degamma, image.fmask, image.heap, image.bc5_storage_write,
+	                  image.indirect_mapping_offset, image.indirect_search_iterations, image.table, image.table_capacity,
+	                  image.table_mapping_offset, image.table_entry_mask);
 }
 
 static bool DenseCandidates(const std::vector<ResourceSpecialization::Image>& images, uint32_t root,
@@ -2042,6 +2042,7 @@ static void TakeCandidateClass(ResourceSpecialization::Image& root, const Resour
 	root.conversion_format = kind.conversion_format;
 	root.shader_swizzle    = kind.shader_swizzle;
 	root.cube              = kind.cube;
+	root.bc5_storage_write = kind.bc5_storage_write;
 }
 
 static void ReadTableMappingsAtRunTime(ResourceSpecialization& shape, ResourceSnapshot* snapshot) {
@@ -2360,6 +2361,12 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 		const auto raw_sint_format = RawSignedStorageFormat(base, format);
 		const bool raw_sint_storage = raw_sint_format != Prospero::BufferFormat::kInvalid;
+		const bool bc5_storage =
+		    storage && Bc5StorageWriteSupported(base, format) &&
+		    (image.dimension == Decoder::ImageDimension::Dim2D ||
+		     image.dimension == Decoder::ImageDimension::Dim2DArray) &&
+		    !image.cube;
+		image.bc5_storage_write = bc5_storage;
 		if (raw_sint_storage && raw_sint_format != Prospero::BufferFormat::k32UInt)
 			image.conversion_format = format;
 		if (storage && image.conversion_format == Prospero::BufferFormat::kInvalid) {
@@ -2376,9 +2383,12 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    !ValidatePackedUnormSampling(program, snapshot, i)) return false;
 		}
 		if (storage) {
-			if (!base.atomic &&
-			    ((!raw_sint_storage && image.numeric_class == Prospero::TextureNumericClass::Sint) ||
-			     image.numeric_class == Prospero::TextureNumericClass::Unsupported)) {
+			if (bc5_storage) {
+				image.numeric_class  = Prospero::TextureNumericClass::Uint;
+				image.shader_swizzle = ShaderImageIdentitySwizzle;
+			} else if (!base.atomic &&
+			           ((!raw_sint_storage && image.numeric_class == Prospero::TextureNumericClass::Sint) ||
+			            image.numeric_class == Prospero::TextureNumericClass::Unsupported)) {
 				return unsupported_format(ImageUse::Storage);
 			}
 			if (raw_sint_storage || base.atomic) {
@@ -2479,6 +2489,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 					image.conversion_format = image_class.conversion_format;
 					image.shader_swizzle    = image_class.shader_swizzle;
 					image.cube              = image_class.cube;
+					image.bc5_storage_write = image_class.bc5_storage_write;
 				};
 				if (NullImageDescriptor(snapshot.images[candidate])) {
 					null_candidate();
@@ -2500,6 +2511,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 					null_candidate();
 				} else if (other_coordinates ||
 				           image.conversion_format != image_class.conversion_format ||
+				           image.bc5_storage_write != image_class.bc5_storage_write ||
 				           (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
 					return SpecializationFail(
 					    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
@@ -5915,6 +5927,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 		    .table_mapping_offset = image.table_mapping_offset,
 		    .table_entry_mask = image.table_entry_mask,
 		    .cube = image.cube,
+		    .bc5_storage_write = image.bc5_storage_write,
 		};
 		const auto* source = Source(program, image.source);
 		if (source == nullptr) {
@@ -6643,6 +6656,7 @@ void PadComputeSelections(const ResourcePlan& plan, ResourceSpecialization& spec
 
 static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& value, uint32_t& swizzle) {
 	const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
+	if (IsBc5StorageWriteFormat(format)) return UINT32_MAX;
 	if (image.atomic && format != Prospero::BufferFormat::k32UInt && format != Prospero::BufferFormat::k32SInt) return UINT32_MAX;
 	const auto raw_sint   = RawSignedStorageFormat(image, format);
 	auto       conversion = ImageConversionFormat(format);
@@ -6892,6 +6906,7 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
 		    .conversion_format = image.conversion_format,
 		    .shader_swizzle    = image.shader_swizzle,
 		    .cube              = image.cube,
+		    .bc5_storage_write = image.bc5_storage_write,
 		};
 		if (!ValidImageDescriptor(snapshot.images[i], image.r128)) snapshot.images[i].dwords.fill(0);
 	}
@@ -7184,6 +7199,7 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
 		image.cube                       = source.cube;
 		image.skip_degamma               = source.skip_degamma;
 		image.heap                       = source.heap;
+		image.bc5_storage_write          = source.bc5_storage_write;
 		image.indirect_resources.clear();
 	}
 	for (uint32_t index = 0; index < images.size(); index++) {

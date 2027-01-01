@@ -289,6 +289,7 @@ struct ImageResource {
 	uint32_t                      table_mapping_offset = 0;
 	uint32_t                      table_entry_mask     = 0;
 	uint32_t                      table_descriptor_base = UINT32_MAX;
+	bool                          bc5_storage_write    = false;
 
 	bool operator==(const ImageResource& other) const = default;
 };
@@ -304,6 +305,17 @@ RawSignedStorageFormat(const ImageResource& image, Prospero::BufferFormat format
 	if (format == Prospero::BufferFormat::k16_16SInt && !image.read && !image.atomic)
 		return Prospero::BufferFormat::k16_16UInt;
 	return Prospero::BufferFormat::kInvalid;
+}
+
+[[nodiscard]] constexpr bool IsBc5StorageWriteFormat(Prospero::BufferFormat format) {
+	return format == Prospero::BufferFormat::kBc5UNorm ||
+	       format == Prospero::BufferFormat::kBc5SNorm;
+}
+
+[[nodiscard]] constexpr bool Bc5StorageWriteSupported(const ImageResource& image,
+                                                      Prospero::BufferFormat format) {
+	return image.resource_class == ImageResourceClass::Storage && image.written && !image.read &&
+	       !image.atomic && IsBc5StorageWriteFormat(format);
 }
 
 [[nodiscard]] constexpr bool NarrowImageAtomic(const ImageResource& image) {

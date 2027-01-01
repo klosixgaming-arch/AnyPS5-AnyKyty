@@ -188,10 +188,10 @@ void IoExtendedResources(Stream& io, Fields&... fields) {
 template <class Stream, Is<ImageResource> Object>
 void Io(Stream& io, Object& object) {
 	auto& [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, paired_view, u, v,
-	       w, x, y, z, A, B, C, D, E, F] = object;
+	       w, x, y, z, A, B, C, D, E, F, G] = object;
 	IoAll(io, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s);
 	IoExtendedResources(io, paired_view);
-	IoAll(io, u, v, w, x, y, z, A, B, C, D, E, F);
+	IoAll(io, u, v, w, x, y, z, A, B, C, D, E, F, G);
 }
 template <class Stream, Is<SamplerResource> Object>
 void Io(Stream& io, Object& object) {
@@ -274,7 +274,7 @@ KYTY_IO_FIELDS(UniformFill, a, b, c, d, e, f, g, h, i, j)
 KYTY_IO_FIELDS(UniformFillPlan, a, b, c, d, e, f)
 KYTY_IO_FIELDS(ImageOverwritePlan, a, b, c, d, e, f)
 KYTY_IO_FIELDS(ResourceSpecialization::Buffer, a, b, c, d, e, f, g, h)
-KYTY_IO_FIELDS(ResourceSpecialization::Image, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q)
+KYTY_IO_FIELDS(ResourceSpecialization::Image, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r)
 KYTY_IO_FIELDS(ResourceSpecialization::Sampler, a, b, c)
 KYTY_IO_FIELDS(ResourceSpecialization, a, b, c)
 template <class Stream, Is<Bindings> Object>
