@@ -7752,6 +7752,69 @@ void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
 }
 
+BufferCache::LdsAllocation BufferCache::TakeLdsPlace(uint64_t size, bool async_compute) {
+	const auto     max_storage = uint64_t {m_graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange};
+	const auto     alignment   = std::max<uint64_t>(m_graphics.StorageMinAlignment(), 256u);
+	const uint64_t request     = std::max<uint64_t>(size, sizeof(uint32_t));
+	const uint64_t aligned     = Common::AlignUp(request, alignment);
+	EXIT_IF(aligned == 0 || aligned > max_storage);
+	auto&              ring        = async_compute ? m_async_lds_ring : m_lds_ring;
+	constexpr uint64_t InitialSize = 16 * MiB;
+	const uint64_t     cap_limit   = std::min<uint64_t>(
+	    max_storage, m_graphics.IsLowVramDiscreteGpu() ? 32 * MiB : 64 * MiB);
+	if (ring.buffer == nullptr || ring.buffer->Size() < aligned) {
+		uint64_t next_size = ring.buffer != nullptr ? ring.buffer->Size() * 2 : InitialSize;
+		next_size          = std::min<uint64_t>(next_size, cap_limit);
+		next_size          = std::max<uint64_t>(next_size, Common::AlignUp(aligned, 4 * MiB));
+		next_size          = std::min<uint64_t>(next_size, max_storage);
+		EXIT_IF(next_size < aligned);
+		if (ring.buffer != nullptr) {
+			m_scheduler.DeferOperation([old = std::move(ring.buffer)] {});
+		}
+		constexpr auto usage = vk::BufferUsageFlagBits::eStorageBuffer |
+		                       vk::BufferUsageFlagBits::eTransferSrc |
+		                       vk::BufferUsageFlagBits::eTransferDst;
+		ring.buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, usage,
+		                                       next_size);
+		ring.offset    = aligned;
+		ring.used_full = false;
+		return {ring.buffer->Handle(), 0, request, false};
+	}
+	if (ring.used_full || ring.offset > ring.buffer->Size() - aligned) {
+		ring.offset    = aligned;
+		ring.used_full = false;
+		return {ring.buffer->Handle(), 0, request, true};
+	}
+	const uint64_t place = ring.offset;
+	ring.offset += aligned;
+	return {ring.buffer->Handle(), place, request, false};
+}
+
+BufferCache::LdsAllocation BufferCache::TakeIndirectLds(uint64_t group_bytes, bool async_compute) {
+	const auto max_storage = uint64_t {m_graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange};
+	EXIT_IF(group_bytes == 0 || group_bytes > max_storage);
+	auto&              ring         = async_compute ? m_async_lds_ring : m_lds_ring;
+	constexpr uint64_t IndirectBase = 32 * MiB;
+	const uint64_t     desired      = std::min<uint64_t>(max_storage, std::max<uint64_t>(IndirectBase, group_bytes));
+	if (ring.buffer == nullptr || ring.buffer->Size() < desired) {
+		if (ring.buffer != nullptr) {
+			m_scheduler.DeferOperation([old = std::move(ring.buffer)] {});
+		}
+		constexpr auto usage = vk::BufferUsageFlagBits::eStorageBuffer |
+		                       vk::BufferUsageFlagBits::eTransferSrc |
+		                       vk::BufferUsageFlagBits::eTransferDst;
+		ring.buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, usage,
+		                                       desired);
+		ring.offset    = 0;
+		ring.used_full = true;
+		return {ring.buffer->Handle(), 0, std::min<uint64_t>(ring.buffer->Size(), max_storage), false};
+	}
+	const bool wrapped = ring.offset != 0 || ring.used_full;
+	ring.offset        = 0;
+	ring.used_full     = true;
+	return {ring.buffer->Handle(), 0, std::min<uint64_t>(ring.buffer->Size(), max_storage), wrapped};
+}
+
 bool BufferCache::ProcessUseBuffer(bool before_eviction) {
 	return m_fault_manager.ProcessUseBuffer([this](std::span<const uint64_t> pages) {
 		for (const auto page: pages) {
