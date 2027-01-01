@@ -306,7 +306,7 @@ public:
 	[[nodiscard]] bool ColorClearSettled(const ImageDesc&      desc,
 	                                     const ColorClearView* precomputed_view = nullptr);
 	[[nodiscard]] bool ColorClearMemoHolds(GuestRange range, uint64_t& memo, uint64_t epoch) const {
-		if (memo == epoch) return true;
+		if (memo != 0u && memo == epoch) return true;
 		return m_settled.UnchangedSince(memo, range.address, range.size);
 	}
 	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc, uint64_t& memo,

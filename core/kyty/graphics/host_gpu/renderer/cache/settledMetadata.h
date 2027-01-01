@@ -144,10 +144,11 @@ public:
 		if (memo > cur || cur - memo > ForgetHistory) {
 			return false;
 		}
-		const uint64_t end = address + size;
+		const uint64_t end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 		for (uint64_t e = memo + 1u; e <= cur; ++e) {
 			const auto [addr, sz] = m_forget_history[e % ForgetHistory];
-			if (sz == 0u || (addr < end && address < addr + sz)) {
+			const uint64_t f_end  = sz > UINT64_MAX - addr ? UINT64_MAX : addr + sz;
+			if (sz == 0u || (addr < end && address < f_end)) {
 				return false;
 			}
 		}

@@ -184,6 +184,46 @@ void NoteReturnValueAndLockedStateEpoch() {
 	      "concurrent Note returning false observed unincremented state_epoch");
 }
 
+void UnchangedSinceAdvancesAndClampsOverflow() {
+	SettledMetadataTracker tracker(8);
+	tracker.Note(0xc0000000ull, 0x4000);
+	tracker.Note(0xc0010000ull, 0x4000);
+	uint64_t zero_memo = 0u;
+	Check(!tracker.UnchangedSince(zero_memo, 0xc0000000ull, 0x4000), "memo == 0 returned true");
+	uint64_t memo = tracker.Epoch();
+	Check(!tracker.UnchangedSince(memo, 0xc0000000ull, 0u), "size == 0 returned true");
+	Check(tracker.UnchangedSince(memo, 0xc0000000ull, 0x4000), "unchanged at current epoch returned false");
+
+	Check(tracker.Forget(0xc0010000ull, 0x4000), "disjoint forget failed");
+	const auto after_disjoint = tracker.Epoch();
+	Check(tracker.UnchangedSince(memo, 0xc0000000ull, 0x4000), "disjoint forget invalidated memo");
+	Check(memo == after_disjoint, "UnchangedSince did not advance memo");
+
+	Check(tracker.Forget(0xc0002000ull, 0x1000), "overlapping forget failed");
+	Check(!tracker.UnchangedSince(memo, 0xc0000000ull, 0x4000), "overlapping forget did not fail UnchangedSince");
+	Check(memo == after_disjoint, "failing UnchangedSince mutated memo");
+
+	tracker.Note(0xffffffffffff0000ull, 0x8000);
+	uint64_t high_memo = tracker.Epoch();
+	Check(tracker.Forget(0xffffffffffff0000ull, UINT64_MAX), "overflowing Forget returned false");
+	Check(!tracker.UnchangedSince(high_memo, 0xffffffffffff0000ull, 0x8000),
+	      "UnchangedSince missed overflowing Forget range");
+
+	tracker.Note(0xd0000000ull, 0x4000);
+	uint64_t query_memo = tracker.Epoch();
+	Check(tracker.Forget(0xd0000000ull, 0x1000), "query overflow test forget failed");
+	Check(!tracker.UnchangedSince(query_memo, 0xcfff0000ull, UINT64_MAX),
+	      "UnchangedSince wrapped query address + size");
+
+	const auto pre_overflow = tracker.Epoch();
+	uint64_t   ov_memo      = pre_overflow;
+	for (uint32_t i = 0; i < 8; ++i) {
+		tracker.Note(0xe0000000ull + uint64_t {i} * 0x20000u, 0x1000);
+	}
+	Check(!tracker.UnchangedSince(ov_memo, 0xd0000000ull, 0x4000),
+	      "Note overflow sentinel did not reject UnchangedSince");
+}
+
 }
 
 int main() {
@@ -193,6 +233,7 @@ int main() {
 	OverflowClearsAndBumpsEpoch();
 	ForgetHistoryTracksRangesAndOverflow();
 	NoteReturnValueAndLockedStateEpoch();
+	UnchangedSinceAdvancesAndClampsOverflow();
 	if (g_failures != 0) {
 		return 1;
 	}

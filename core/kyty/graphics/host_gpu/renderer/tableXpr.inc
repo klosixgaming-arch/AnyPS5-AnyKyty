@@ -1315,19 +1315,20 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		auto* image = textures.m_slot_images.try_get(dep.id);
 		if (image == nullptr || image->serial != dep.serial) return false;
 		const bool is_depth = dep.desc.info.IsDepth() || image->info.IsDepth();
-		const bool meta_ok  = dep.target ||
-		                     (is_depth
-		                          ? !image->is_depth_copy && !image->is_stencil_copy &&
-		                                !image->HasPendingHtileClear() &&
-		                                (dep.desc.info.metadata.kind != ImageMetadataKind::Htile ||
-		                                 !textures.IsMetaCleared(dep.desc.info.metadata.range.address,
-		                                                         dep.desc.view_info.base_layer,
-		                                                         dep.desc.view_info.layer_count))
-		                          : (dep.desc.info.metadata.kind != ImageMetadataKind::Dcc &&
-		                             dep.desc.info.metadata.kind != ImageMetadataKind::Cmask) ||
-		                                textures.ColorClearMemoHolds(dep.desc.info.metadata.range, dep.clear_memo,
-		                                                             textures.ColorClearEpoch()));
-		const bool held = !full && dep.proven && meta_ok && TableValidity(*image) == dep.validity &&
+		const bool meta_ok  = !full &&
+		                     (dep.target ||
+		                      (is_depth
+		                           ? !image->is_depth_copy && !image->is_stencil_copy &&
+		                                 !image->HasPendingHtileClear() &&
+		                                 (dep.desc.info.metadata.kind != ImageMetadataKind::Htile ||
+		                                  !textures.IsMetaCleared(dep.desc.info.metadata.range.address,
+		                                                          dep.desc.view_info.base_layer,
+		                                                          dep.desc.view_info.layer_count))
+		                           : (dep.desc.info.metadata.kind != ImageMetadataKind::Dcc &&
+		                              dep.desc.info.metadata.kind != ImageMetadataKind::Cmask) ||
+		                                 textures.ColorClearMemoHolds(dep.desc.info.metadata.range, dep.clear_memo,
+		                                                              textures.ColorClearEpoch())));
+		const bool held = dep.proven && meta_ok && TableValidity(*image) == dep.validity &&
 		                  (!moved || !textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
 		                                                          set.resolution_epoch));
 		if (held) {
