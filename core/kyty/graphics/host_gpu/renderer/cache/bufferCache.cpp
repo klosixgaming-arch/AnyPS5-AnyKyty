@@ -3718,18 +3718,25 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 			m_scheduler.WaitPriorityOperations(tick);
 		}
 		m_texture_cache.ProtectPendingImageWriteBacks(vaddr, size);
-		InvalidateMemory(vaddr, size);
-		m_texture_cache.InvalidateMemory(vaddr, size);
 		if (m_resources != nullptr && size >= UniformBackingCache::MinSize) {
 			m_scheduler.Context().CollectHotPageWrites(vaddr, size);
 			if (m_resources->GetUniformBacking().Matches(vaddr, size, value,
 			                                             LibKernel::Memory::BackingEpoch(),
 			                                             LibKernel::Memory::ProtectionEpoch(),
 			                                             m_resources->MappingEpoch())) {
+				m_texture_cache.NoteMetadataWrite(vaddr, size);
+				if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
+					InvalidateKnownGpuWrites(vaddr, size);
+				}
+				if (m_texture_cache.IsRegionGpuModified(vaddr, size, true)) {
+					m_texture_cache.InvalidateMemory(vaddr, size);
+				}
 				m_texture_cache.NoteMetaFill(vaddr, size, value, true);
 				return;
 			}
 		}
+		InvalidateMemory(vaddr, size);
+		m_texture_cache.InvalidateMemory(vaddr, size);
 		DrainHostCopies();
 		uint64_t backing_epoch    = 0;
 		uint64_t protection_epoch = 0;
@@ -3814,18 +3821,23 @@ void BufferCache::FillClearedImage(uint64_t vaddr, uint64_t size, uint32_t value
 		m_scheduler.WaitPriorityOperations(tick);
 	}
 	m_texture_cache.ProtectPendingImageWriteBacks(vaddr, size);
-	InvalidateMemory(vaddr, size);
-	ForgetColorMetadataChecks(vaddr, size);
 	if (m_resources != nullptr && size >= UniformBackingCache::MinSize) {
 		m_scheduler.Context().CollectHotPageWrites(vaddr, size);
 		if (m_resources->GetUniformBacking().Matches(vaddr, size, value,
 		                                             LibKernel::Memory::BackingEpoch(),
 		                                             LibKernel::Memory::ProtectionEpoch(),
 		                                             m_resources->MappingEpoch())) {
+			m_texture_cache.NoteMetadataWrite(vaddr, size);
+			if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
+				InvalidateKnownGpuWrites(vaddr, size);
+			}
+			ForgetColorMetadataChecks(vaddr, size);
 			m_texture_cache.NoteMetaFill(vaddr, size, value, true);
 			return;
 		}
 	}
+	InvalidateMemory(vaddr, size);
+	ForgetColorMetadataChecks(vaddr, size);
 	DrainHostCopies();
 	uint64_t backing_epoch    = 0;
 	uint64_t protection_epoch = 0;
