@@ -612,7 +612,7 @@ def prepare(args, binary):
 def excluded_device(policy_path, cache, manifest_dir=None, scan_manifests=True, scan_stores=True):
     policy = json.loads(policy_path.read_text())
     key = policy['device']
-    if policy.get('version') != 1 or not re.fullmatch(r'KytyPC2:(?:[0-9a-f]{8}:){3}[0-9a-f]{32}', key):
+    if policy.get('version') != 1 or not re.fullmatch(r'KytyPC2:(?:[0-9a-f]{8}:){3}[0-9a-f]{32}(?::sets3)?', key):
         raise ValueError('invalid driver exclusion policy')
     denied = set(policy['programs'])
     if not all(re.fullmatch('[0-9a-f]{16}', h) for h in denied):

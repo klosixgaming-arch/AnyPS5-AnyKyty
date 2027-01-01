@@ -467,6 +467,24 @@ class StampStoreTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(), SIGNATURE[len(b"KytyPC2:"):].decode().strip())
 
+    def test_checkpoint_and_signature_accept_sets3_driver_cache(self):
+        sets3_sig = SIGNATURE[:-1] + b":sets3\n"
+        self.write_store(self.cache)
+        self.write_bin(self.cache, 128, signature=sets3_sig)
+        code, out, _ = run("--root", self.root, "signature", self.cache)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), sets3_sig[len(b"KytyPC2:"):].decode().strip())
+        run("--root", self.root, "checkpoint", self.cache, "--stamp", STAMP)
+        kept = self.root / "by-stamp" / STAMP / (TITLE + ".bin")
+        self.assertTrue(kept.is_file())
+        self.assertEqual(kept.stat().st_size, len(sets3_sig) + 128)
+        self.write_bin(self.cache, 512, signature=SIGNATURE)
+        run("--root", self.root, "checkpoint", self.cache, "--stamp", STAMP)
+        self.assertEqual(kept.stat().st_size, len(sets3_sig) + 128)
+        self.write_bin(self.cache, 512, signature=sets3_sig)
+        run("--root", self.root, "checkpoint", self.cache, "--stamp", STAMP)
+        self.assertEqual(kept.stat().st_size, len(sets3_sig) + 512)
+
     def test_signature_without_a_driver_cache_is_an_error(self):
         code, _, _ = run("--root", self.root, "signature", self.cache)
         self.assertIn("no driver cache", code)

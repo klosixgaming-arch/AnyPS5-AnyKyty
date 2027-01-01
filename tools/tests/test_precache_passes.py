@@ -573,6 +573,23 @@ class PrecachePassesTest(unittest.TestCase):
             info_cs = json.loads(record.read_text(encoding='utf-8'))
             self.assertIn('--exclude-device', info_cs['argv'])
 
+            policy_sets3 = root / 'driver-deny-sets3.json'
+            sets3_device = 'KytyPC2:00001002:000073bf:00000001:0123456789abcdef0123456789abcdef:sets3'
+            policy_sets3.write_text(json.dumps({
+                'version': 1,
+                'device': sets3_device,
+                'shader_header': '00' * 26,
+                'programs': [self.h_cs_big],
+            }), encoding='utf-8')
+            res_sets3 = subprocess.run([
+                sys.executable, str(PRECACHE), '--binary', str(fake_bin), 'driver', str(work),
+                '--stage', 'compute', '--denylist', str(policy_sets3),
+            ], capture_output=True, text=True)
+            self.assertEqual(res_sets3.returncode, 0, res_sets3.stderr)
+            info_sets3 = json.loads(record.read_text(encoding='utf-8'))
+            self.assertIn('--exclude-device', info_sets3['argv'])
+            self.assertIn(sets3_device, info_sets3['argv'])
+
     def test_filter_manifests_non_hex_ids_and_per_file_pipeline_refs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

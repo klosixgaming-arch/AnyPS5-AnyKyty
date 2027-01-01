@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/presentation/precompileNotice.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -328,6 +329,7 @@ void ReportProgress(unsigned second, const Backlog& backlog, const Common::HostS
 	    stats.logical_cores, stats.system_cpu_percent.value_or(0), stats.process_cpu_percent.value_or(0),
 	    stats.system_memory_total.value_or(0), stats.system_free.value_or(0), stats.process_memory.value_or(0));
 	std::fputs(row.c_str(), stderr);
+	std::fflush(stderr);
 }
 
 bool IsShaderStoreFile(const std::string& name, const std::string& title) {
@@ -802,30 +804,44 @@ static int PrecacheMain(int argc, char** argv) {
 	if (graphics.precache_rebuild_vulkan) {
 		std::fputs("kyty_precache: populating the explicit Vulkan cache through pipeline creation\n", stderr);
 	}
-	const auto& properties = graphics.GetPhysicalDeviceProperties();
-	const auto signature = DeviceSignature(properties);
-	const auto driver_id = static_cast<uint32_t>(graphics.driver_id);
-	const auto device_key = ComputeBinaryDeviceKeyHash(graphics);
+	const auto& properties     = graphics.GetPhysicalDeviceProperties();
+	const auto  base_signature = DeviceSignature(properties);
+	const auto  signature      = SplitDescriptorSets(graphics) ? base_signature + ":sets3" : base_signature;
+	const auto  driver_id      = static_cast<uint32_t>(graphics.driver_id);
+	const auto  device_key     = ComputeBinaryDeviceKeyHash(graphics);
 	std::fprintf(stderr, "kyty_precache: device key %016llx, signature %s, driver id %u\n",
 	             static_cast<unsigned long long>(device_key), signature.c_str(), driver_id);
-	if (expected_device && signature != expected_device) {
-		std::fprintf(stderr, "kyty_precache: device signature %s differs from the game's %s\n", signature.c_str(), expected_device);
-		std::fflush(stderr);
-		std::_Exit(12);
+	if (expected_device) {
+		const std::string_view expected(expected_device);
+		const bool             has_suffix = expected.ends_with(":sets3");
+		if (has_suffix ? signature != expected : base_signature != expected) {
+			std::fprintf(stderr, "kyty_precache: device signature %s differs from the game's %s\n", signature.c_str(),
+			             expected_device);
+			std::fflush(stderr);
+			std::_Exit(12);
+		}
 	}
-	if (excluded_device && "KytyPC2:" + signature == excluded_device) {
+	if (excluded_device &&
+	    ("KytyPC2:" + signature == excluded_device || "KytyPC2:" + base_signature == excluded_device)) {
 		std::fprintf(stderr, "kyty_precache: batch contains quarantined compute programs for this device\n");
 		return 77;
 	}
 	KytyShim::ReportNativeRayTracing(graphics);
 	if (compute_key_probe) static_cast<void>(ProbeFloatMinMax(graphics));
 	constexpr unsigned DefaultDriverJobs = 4;
+#ifdef _WIN32
+	constexpr int MaxLegacyDriverJobs = 12;
+#else
+	constexpr int MaxLegacyDriverJobs = 6;
+#endif
 	const unsigned cpus = UsableCpus();
 	const auto threads = std::min(cpus, std::max(1u, std::thread::hardware_concurrency() / 2));
 	const bool amd_proprietary = graphics.driver_id == vk::DriverId::eAmdProprietary;
 	const unsigned env_workers = EnvCount("KYTY_PRECACHE_WORKERS", 0);
 	const auto* legacy_jobs = std::getenv("KYTY_PRECACHE_DRIVER_JOBS");
-	const unsigned env_jobs = legacy_jobs ? static_cast<unsigned>(std::clamp(std::atoi(legacy_jobs), 1, 6)) : 0;
+	const unsigned env_jobs = legacy_jobs
+	                              ? static_cast<unsigned>(std::clamp(std::atoi(legacy_jobs), 1, MaxLegacyDriverJobs))
+	                              : 0;
 	const unsigned requested_driver_jobs = cli_driver_jobs != 0 ? cli_driver_jobs : env_jobs;
 	const unsigned default_other_workers = std::min(threads, DefaultDriverJobs + 2u);
 	const unsigned workers =

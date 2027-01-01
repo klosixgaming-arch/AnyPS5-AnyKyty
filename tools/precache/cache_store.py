@@ -565,7 +565,7 @@ def complete_shader_store(path):
 def driver_signature(path):
     with open(path, "rb") as cache:
         signature = cache.readline(128)
-    if (re.fullmatch(rb"KytyPC2:(?:[0-9a-f]{8}:){3}[0-9a-f]{32}\n", signature)
+    if (re.fullmatch(rb"KytyPC2:(?:[0-9a-f]{8}:){3}[0-9a-f]{32}(?::sets3)?\n", signature)
             and os.path.getsize(path) > len(signature) + 8):
         return signature
     return None
