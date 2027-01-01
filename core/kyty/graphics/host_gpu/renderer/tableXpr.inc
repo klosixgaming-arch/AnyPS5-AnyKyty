@@ -2437,7 +2437,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						    !read_state.cpu_dirty && spec == nullptr ? mirror_cpu_epoch(address, size) : 0u;
 						if (Buffer* const fast_owner =
 						        !read_state.cpu_dirty && spec == nullptr
-						            ? buffer_cache.TryFastMirrorRead(address, size, formatted, true)
+						            ? buffer_cache.TryFastMirrorRead(address, size, formatted, false)
 						            : nullptr;
 						    fast_owner != nullptr) {
 							fresh.cpu_epoch        = fast_cpu_epoch;
