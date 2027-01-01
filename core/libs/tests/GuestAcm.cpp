@@ -262,6 +262,62 @@ constexpr int BadPointer = static_cast<int>(0x81940006);
 constexpr int BatchFull = static_cast<int>(0x81940009);
 constexpr int BadAlignment = static_cast<int>(0x8194000A);
 
+static void TestConvReverbExecution() {
+    std::uint32_t context = 0;
+    Require(sceAcmContextCreate(&context) == 0);
+    constexpr std::uint32_t blockSize = 128;
+    constexpr std::uint32_t points = 2 * blockSize;
+    alignas(128) std::byte commands[4096]{};
+    alignas(128) float inputPcm[blockSize]{};
+    alignas(128) float irTime0[blockSize]{};
+    alignas(128) float irTime1[blockSize]{};
+    alignas(128) float historyBuf[2 * points]{};
+    alignas(128) float irSpectrum[2 * points]{};
+    alignas(128) float workspace[blockSize]{};
+    alignas(128) float output[blockSize]{};
+    irTime0[127] = 0.5f;
+    irTime1[0] = 0.25f;
+    const void* irInputs[] = {irTime0, irTime1};
+    void* irOutputs[] = {irSpectrum, irSpectrum + points};
+    AcmBatchInfo prep{commands, 0, sizeof(commands)};
+    Require(sceAcm_FFT(&prep, static_cast<std::int32_t>(points), 2, 0, irInputs, 0, irOutputs, 1) == 0);
+    std::uint32_t id = 0;
+    Require(sceAcmBatchStartBuffer(context, commands, prep.offset, nullptr, &id) == 0);
+    Require(sceAcmBatchWait(context, id, 0) == 0);
+
+    AcmReverbBuffer historyBlock{historyBuf, nullptr};
+    const AcmReverbBuffer* historyChannels[1]{&historyBlock};
+    const void* inputChannels[1]{inputPcm};
+    AcmReverbInput reverbInput{blockSize, 2, 1, 0, 0, 0, historyChannels, inputChannels, 0};
+    AcmReverbBuffer filterBlock{irSpectrum, nullptr};
+    const AcmReverbBuffer* filterChannels[1]{&filterBlock};
+    AcmReverbFilter filter{blockSize, 2, 1, 0, nullptr, filterChannels};
+    void* workspaceChannels[1]{workspace};
+    void* outputChannels[1]{output};
+    AcmReverbOutput reverbOutput{blockSize, 1, outputChannels, workspaceChannels, 1.0f, 1.0f, nullptr};
+    const AcmReverbFilter* filters[1]{&filter};
+    const AcmReverbOutput* outputs[1]{&reverbOutput};
+    const float gains[1]{2.0f};
+
+    inputPcm[1] = 1.0f;
+    AcmBatchInfo batch{commands, 0, sizeof(commands)};
+    Require(sceAcm_ConvReverb_SharedInput(&batch, 1, &reverbInput, 1, filters, gains, outputs) == 0);
+    Require(sceAcmBatchStartBuffer(context, commands, batch.offset, nullptr, &id) == 0);
+    Require(sceAcmBatchWait(context, id, 0) == 0);
+    for (std::uint32_t i = 0; i < blockSize; ++i) Require(std::abs(output[i]) <= 1e-5f);
+    Require(std::abs(workspace[0] - 0.5f) <= 1e-5f);
+
+    inputPcm[1] = 0.0f;
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcm_ConvReverb_SharedInput(&batch, 1, &reverbInput, 1, filters, gains, outputs) == 0);
+    Require(sceAcmBatchStartBuffer(context, commands, batch.offset, nullptr, &id) == 0);
+    Require(sceAcmBatchWait(context, id, 0) == 0);
+    Require(std::abs(output[0] - 1.0f) <= 1e-5f);
+    Require(std::abs(output[1] - 0.5f) <= 1e-5f);
+    Require(std::abs(output[2]) <= 1e-5f);
+    Require(sceAcmContextDestroy(context) == 0);
+}
+
 static void TestAudio3dChainEncoders() {
     const auto qword = [](const std::byte* base, std::size_t pos) {
         std::uint64_t val = 0;
@@ -1685,6 +1741,7 @@ int main() {
     Require(sceAcmBatchStartBuffers(context1, 0, noInfosAfter, nullptr, &batch1) == BadContext);
     Require(sceAcmBatchWait(context1, batch1, 0) == BadContext);
 
+    TestConvReverbExecution();
     Require(sceAcmContextDestroy(context2) == 0);
     Require(sceAcmContextDestroy(context2) == BadContext);
 

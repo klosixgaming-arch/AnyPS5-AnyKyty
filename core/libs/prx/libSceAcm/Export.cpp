@@ -17,6 +17,7 @@
 #include <numbers>
 #include <numeric>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -176,8 +177,31 @@ struct TransformJob {
     std::vector<std::array<Span, 4>> transforms;
 };
 
+struct ReverbTarget {
+    std::uint64_t irAddress = 0;
+    std::uint32_t irLength = 0;
+    std::uint64_t workspaceAddress = 0;
+    std::uint64_t outputAddress = 0;
+    float gain = 1.0f;
+    std::uint32_t irFormat = 0;
+};
+
+struct ReverbPacket {
+    std::uint32_t blockSize = 0;
+    std::uint32_t points = 0;
+    std::uint64_t inputAddress = 0;
+    std::uint32_t inputStartOffset = 0;
+    std::uint32_t inputTotalBytes = 0;
+    std::uint32_t inputFormat = 0;
+    std::vector<ReverbTarget> targets;
+};
+
+struct ReverbJob {
+    std::vector<ReverbPacket> packets;
+};
+
 struct ParsedBatch {
-    std::vector<TransformJob> transforms;
+    std::vector<std::variant<TransformJob, ReverbJob>> jobs;
 };
 
 struct CommandReader {
@@ -301,7 +325,86 @@ BatchResult ParseTransformJob(CommandReader& reader, std::uint64_t header, Parse
         const std::uint32_t pairing = (job.pairedInput ? 2u : 0u) | (pairedOutput ? 4u : 0u);
         if (header != (TransformHeader(job.inverse, pairing, real, job.inputFormat, job.outputFormat, job.sizeIndex, job.transforms.size()) | (std::uint64_t{7 + job.sizeIndex} << 8))) return BatchResult::Unsupported;
     }
-    batch.transforms.push_back(std::move(job));
+    batch.jobs.emplace_back(std::move(job));
+    return BatchResult::Done;
+}
+
+BatchResult ParseReverbJob(CommandReader& reader, std::uint64_t header, ParsedBatch& batch) {
+    const std::uint32_t sizeIndex = static_cast<std::uint32_t>((header >> 8) & 0xFF) - 0x0B;
+    const std::uint32_t blockSize = 128u << sizeIndex;
+    const std::uint32_t points = 2u * blockSize;
+    ReverbJob job;
+    std::uint64_t next = 0;
+    while (reader.More()) {
+        if (!reader.Peek(next)) return reader.status;
+        if (next != 0x028000000000000DULL) break;
+        std::array<std::uint64_t, 5> words{};
+        for (auto& w : words) {
+            if (!reader.Next(w)) return reader.status;
+        }
+        if ((words[2] != 0x1000AULL && words[2] != 0x1030AULL) || words[3] != 0x10AULL || words[4] != 0x20AULL) {
+            return BatchResult::Unsupported;
+        }
+        if (words[1] == 0) return BatchResult::BadPointer;
+        std::array<std::byte, ReverbDescriptorSize> descriptor{};
+        if (!loadGuest(descriptor, reinterpret_cast<const void*>(words[1]))) return BatchResult::BadPointer;
+        const auto getU32 = [&descriptor](std::size_t pos) {
+            std::uint32_t v = 0;
+            std::memcpy(&v, descriptor.data() + pos, sizeof(v));
+            return v;
+        };
+        const auto getU64 = [&descriptor](std::size_t pos) {
+            std::uint64_t v = 0;
+            std::memcpy(&v, descriptor.data() + pos, sizeof(v));
+            return v;
+        };
+        const auto getF32 = [&descriptor](std::size_t pos) {
+            float v = 0.0f;
+            std::memcpy(&v, descriptor.data() + pos, sizeof(v));
+            return v;
+        };
+        const std::uint32_t descPoints = getU32(0x174);
+        const std::uint32_t wideMask = getU32(0x178);
+        const std::uint32_t slotCount = getU32(0x17C);
+        if (descPoints != points || slotCount < 2 || slotCount > 9) return BatchResult::Unsupported;
+        if (getU64(0x80) != 0 || getU64(0x100) != 0) return BatchResult::Unsupported;
+        ReverbPacket packet{};
+        packet.blockSize = blockSize;
+        packet.points = points;
+        packet.inputAddress = getU64(0);
+        packet.inputStartOffset = getU32(0xC8);
+        packet.inputTotalBytes = getU32(0x148);
+        packet.inputFormat = (wideMask & 1u) != 0 ? 0u : 1u;
+        const std::uint64_t inputSlotBytes = static_cast<std::uint64_t>(points) * ScalarBytes(packet.inputFormat);
+        if (packet.inputAddress == 0 || packet.inputTotalBytes == 0 || inputSlotBytes == 0 ||
+            packet.inputTotalBytes % inputSlotBytes != 0 || packet.inputStartOffset >= packet.inputTotalBytes ||
+            packet.inputStartOffset % inputSlotBytes != 0) {
+            return BatchResult::Unsupported;
+        }
+        const std::uint32_t targetCount = slotCount - 1;
+        packet.targets.reserve(targetCount);
+        for (std::uint32_t pos = 0; pos < targetCount; ++pos) {
+            const std::uint32_t slot = pos + 1;
+            if (getU64(0x80 + 8 * slot) != 0 || getU64(0x100 + 8 * slot) != 0) return BatchResult::Unsupported;
+            ReverbTarget target{};
+            target.irAddress = getU64(8 * slot);
+            target.irLength = getU32(0x48 + 4 * slot);
+            target.workspaceAddress = getU64(0x180 + 8 * pos);
+            target.outputAddress = getU64(0x200 + 8 * pos);
+            target.gain = getF32(0x1C0 + 4 * pos);
+            target.irFormat = ((wideMask >> slot) & 1u) != 0 ? 0u : 1u;
+            if (target.irAddress == 0 || target.workspaceAddress == 0 || target.outputAddress == 0 || target.irLength == 0) {
+                return BatchResult::Unsupported;
+            }
+            if ((target.irAddress | target.workspaceAddress | target.outputAddress) & 127) {
+                return BatchResult::Unsupported;
+            }
+            packet.targets.push_back(target);
+        }
+        job.packets.push_back(std::move(packet));
+    }
+    if (job.packets.empty()) return BatchResult::Unsupported;
+    batch.jobs.emplace_back(std::move(job));
     return BatchResult::Done;
 }
 
@@ -315,8 +418,15 @@ BatchResult ParseCommands(const AcmBatchInfo& info, ParsedBatch& batch) {
         if (!reader.Next(word)) return reader.status;
         const auto kind = (word >> 8) & 0xFF;
         if ((word & 0xFF) == 0x10 && (word >> 8) < 4) continue;
-        if ((word & 0xFF) != 0 || kind < 7 || kind > 10) return BatchResult::Unsupported;
-        const auto result = ParseTransformJob(reader, word, batch);
+        if ((word & 0xFF) != 0) return BatchResult::Unsupported;
+        BatchResult result = BatchResult::Unsupported;
+        if (kind >= 7 && kind <= 10) {
+            result = ParseTransformJob(reader, word, batch);
+        } else if (kind >= 0x0B && kind <= 0x0E) {
+            result = ParseReverbJob(reader, word, batch);
+        } else {
+            return BatchResult::Unsupported;
+        }
         if (result != BatchResult::Done) return result;
     }
     return BatchResult::Done;
@@ -391,8 +501,7 @@ const std::array<std::complex<double>, MaxPoints / 2>& Twiddles() {
     return table;
 }
 
-void Fft(std::vector<std::complex<double>>& data, bool inverse) {
-    const std::size_t count = data.size();
+void ComplexFft(std::complex<double>* data, std::size_t count, bool inverse) {
     const auto& twiddles = Twiddles();
     for (std::size_t index = 1, swapped = 0; index < count; ++index) {
         std::size_t bit = count >> 1;
@@ -414,15 +523,68 @@ void Fft(std::vector<std::complex<double>>& data, bool inverse) {
     }
 }
 
+void RealForwardFft(double* values, std::size_t points) {
+    const std::size_t half = points / 2;
+    std::array<std::complex<double>, MaxPoints / 2> buf{};
+    for (std::size_t k = 0; k < half; ++k) {
+        buf[k] = {values[2 * k], values[2 * k + 1]};
+    }
+    ComplexFft(buf.data(), half, false);
+    const auto& twiddles = Twiddles();
+    const std::size_t stride = MaxPoints / points;
+    values[0] = buf[0].real() + buf[0].imag();
+    values[1] = buf[0].real() - buf[0].imag();
+    const std::size_t quarter = half / 2;
+    for (std::size_t k = 1; k < quarter; ++k) {
+        const auto zk = buf[k];
+        const auto zmkConj = std::conj(buf[half - k]);
+        const auto even = 0.5 * (zk + zmkConj);
+        const std::complex<double> odd{0.5 * (zk.imag() + buf[half - k].imag()), -0.5 * (zk.real() - buf[half - k].real())};
+        const auto tw = twiddles[k * stride] * odd;
+        const auto xk = even + tw;
+        const auto xmk = std::conj(even - tw);
+        values[2 * k] = xk.real();
+        values[2 * k + 1] = xk.imag();
+        values[2 * (half - k)] = xmk.real();
+        values[2 * (half - k) + 1] = xmk.imag();
+    }
+    values[2 * quarter] = buf[quarter].real();
+    values[2 * quarter + 1] = -buf[quarter].imag();
+}
+
+void RealInverseFft(double* values, std::size_t points) {
+    const std::size_t half = points / 2;
+    std::array<std::complex<double>, MaxPoints / 2> buf{};
+    const auto& twiddles = Twiddles();
+    const std::size_t stride = MaxPoints / points;
+    buf[0] = {0.5 * (values[0] + values[1]), 0.5 * (values[0] - values[1])};
+    const std::size_t quarter = half / 2;
+    for (std::size_t k = 1; k < quarter; ++k) {
+        const std::complex<double> xk{values[2 * k], values[2 * k + 1]};
+        const std::complex<double> xmkConj{values[2 * (half - k)], -values[2 * (half - k) + 1]};
+        const auto even = 0.5 * (xk + xmkConj);
+        const auto odd = 0.5 * std::conj(twiddles[k * stride]) * (xk - xmkConj);
+        const std::complex<double> iOdd{-odd.imag(), odd.real()};
+        buf[k] = even + iOdd;
+        buf[half - k] = std::conj(even - iOdd);
+    }
+    buf[quarter] = {values[2 * quarter], -values[2 * quarter + 1]};
+    ComplexFft(buf.data(), half, true);
+    const double invScale = 1.0 / static_cast<double>(half);
+    for (std::size_t k = 0; k < half; ++k) {
+        values[2 * k] = buf[k].real() * invScale;
+        values[2 * k + 1] = buf[k].imag() * invScale;
+    }
+}
+
 BatchResult ExecuteTransformJob(const TransformJob& job) {
     const std::uint32_t points = job.points;
     const auto inputSize = ScalarBytes(job.inputFormat);
     const auto outputSize = ScalarBytes(job.outputFormat);
-    std::vector<std::byte> raw(points * 4);
-    std::vector<double> values(points);
-    std::vector<std::complex<double>> data(points);
+    std::array<std::byte, MaxPoints * 4> raw{};
+    std::array<double, MaxPoints> values{};
     for (const auto& spans : job.transforms) {
-        std::fill(raw.begin(), raw.end(), std::byte{0});
+        std::fill_n(raw.data(), points * 4, std::byte{0});
         std::uint64_t filled = 0;
         for (std::size_t slot = 0; slot < 2; ++slot) {
             const auto& span = spans[slot];
@@ -431,28 +593,14 @@ BatchResult ExecuteTransformJob(const TransformJob& job) {
             }
             filled += span.bytes;
         }
-        std::fill(values.begin(), values.end(), 0.0);
+        std::fill_n(values.data(), points, 0.0);
         for (std::uint64_t index = 0; index < filled / inputSize; ++index) {
             values[index] = LoadScalar(raw.data() + index * inputSize, job.inputFormat);
         }
         if (job.inverse) {
-            data[0] = values[0];
-            data[points / 2] = values[1];
-            for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
-                data[bin] = {values[2 * bin], values[2 * bin + 1]};
-                data[points - bin] = std::conj(data[bin]);
-            }
-            Fft(data, true);
-            for (std::uint32_t index = 0; index < points; ++index) values[index] = data[index].real() / points;
+            RealInverseFft(values.data(), points);
         } else {
-            for (std::uint32_t index = 0; index < points; ++index) data[index] = values[index];
-            Fft(data, false);
-            values[0] = data[0].real();
-            values[1] = data[points / 2].real();
-            for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
-                values[2 * bin] = data[bin].real();
-                values[2 * bin + 1] = data[bin].imag();
-            }
+            RealForwardFft(values.data(), points);
         }
         for (std::uint32_t index = 0; index < points; ++index) StoreScalar(raw.data() + index * outputSize, job.outputFormat, values[index]);
         std::uint64_t written = 0;
@@ -462,6 +610,51 @@ BatchResult ExecuteTransformJob(const TransformJob& job) {
                 if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(span.address), raw.data() + written, span.bytes)) return BatchResult::BadPointer;
             }
             written += span.bytes;
+        }
+    }
+    return BatchResult::Done;
+}
+
+BatchResult ExecuteReverbJob(const ReverbJob& job) {
+    std::array<std::byte, MaxPoints * 4> inRaw{};
+    std::array<std::byte, MaxPoints * 4> irRaw{};
+    std::array<double, MaxPoints> acc{};
+    std::array<float, MaxPoints / 2> workspace{};
+    std::array<float, MaxPoints / 2> output{};
+    for (const auto& packet : job.packets) {
+        const std::uint32_t blockSize = packet.blockSize;
+        const std::uint32_t points = packet.points;
+        const std::uint64_t inScalarBytes = ScalarBytes(packet.inputFormat);
+        const std::uint64_t inSlotBytes = static_cast<std::uint64_t>(points) * inScalarBytes;
+        const std::uint64_t blockBytes = static_cast<std::uint64_t>(blockSize) * sizeof(float);
+        for (const auto& target : packet.targets) {
+            const std::uint64_t irScalarBytes = ScalarBytes(target.irFormat);
+            const std::uint64_t irSlotBytes = static_cast<std::uint64_t>(points) * irScalarBytes;
+            std::fill_n(acc.data(), points, 0.0);
+            for (std::uint32_t block = 0; block < target.irLength; ++block) {
+                const std::uint64_t ringOffset = (static_cast<std::uint64_t>(packet.inputStartOffset) + static_cast<std::uint64_t>(block) * inSlotBytes) % packet.inputTotalBytes;
+                if (!GuestCopyIn_nid_no_patch(inRaw.data(), reinterpret_cast<const void*>(packet.inputAddress + ringOffset), inSlotBytes)) return BatchResult::BadPointer;
+                if (!GuestCopyIn_nid_no_patch(irRaw.data(), reinterpret_cast<const void*>(target.irAddress + static_cast<std::uint64_t>(block) * irSlotBytes), irSlotBytes)) return BatchResult::BadPointer;
+                acc[0] += LoadScalar(inRaw.data(), packet.inputFormat) * LoadScalar(irRaw.data(), target.irFormat);
+                acc[1] += LoadScalar(inRaw.data() + inScalarBytes, packet.inputFormat) * LoadScalar(irRaw.data() + irScalarBytes, target.irFormat);
+                for (std::uint32_t bin = 1; bin < blockSize; ++bin) {
+                    const double xr = LoadScalar(inRaw.data() + (2 * bin) * inScalarBytes, packet.inputFormat);
+                    const double xi = LoadScalar(inRaw.data() + (2 * bin + 1) * inScalarBytes, packet.inputFormat);
+                    const double hr = LoadScalar(irRaw.data() + (2 * bin) * irScalarBytes, target.irFormat);
+                    const double hi = LoadScalar(irRaw.data() + (2 * bin + 1) * irScalarBytes, target.irFormat);
+                    acc[2 * bin] += xr * hr - xi * hi;
+                    acc[2 * bin + 1] += xr * hi + xi * hr;
+                }
+            }
+            RealInverseFft(acc.data(), points);
+            if (!GuestCopyIn_nid_no_patch(workspace.data(), reinterpret_cast<const void*>(target.workspaceAddress), blockBytes)) return BatchResult::BadPointer;
+            const double gain = static_cast<double>(target.gain);
+            for (std::uint32_t i = 0; i < blockSize; ++i) {
+                output[i] = static_cast<float>((acc[i] + static_cast<double>(workspace[i])) * gain);
+                workspace[i] = static_cast<float>(acc[blockSize + i]);
+            }
+            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(target.outputAddress), output.data(), blockBytes)) return BatchResult::BadPointer;
+            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(target.workspaceAddress), workspace.data(), blockBytes)) return BatchResult::BadPointer;
         }
     }
     return BatchResult::Done;
@@ -490,15 +683,46 @@ bool JobAccessible(const TransformJob& job, std::vector<std::byte>& scratch) {
     return true;
 }
 
+bool ReverbJobAccessible(const ReverbJob& job, std::vector<std::byte>& scratch) {
+    for (const auto& packet : job.packets) {
+        const std::uint64_t inSlotBytes = static_cast<std::uint64_t>(packet.points) * ScalarBytes(packet.inputFormat);
+        const std::uint64_t blockBytes = static_cast<std::uint64_t>(packet.blockSize) * sizeof(float);
+        std::uint32_t maxBlocks = 0;
+        for (const auto& target : packet.targets) {
+            maxBlocks = std::max(maxBlocks, target.irLength);
+            const std::uint64_t irSlotBytes = static_cast<std::uint64_t>(packet.points) * ScalarBytes(target.irFormat);
+            if (target.irLength > std::numeric_limits<std::uint64_t>::max() / irSlotBytes) return false;
+            const std::uint64_t irTotalBytes = static_cast<std::uint64_t>(target.irLength) * irSlotBytes;
+            if (!GuestAccessible(target.irAddress, irTotalBytes, false, scratch)) return false;
+            if (!GuestAccessible(target.workspaceAddress, blockBytes, false, scratch)) return false;
+            if (!GuestAccessible(target.workspaceAddress, blockBytes, true, scratch)) return false;
+            if (!GuestAccessible(target.outputAddress, blockBytes, true, scratch)) return false;
+        }
+        const std::uint32_t ringSlots = static_cast<std::uint32_t>(packet.inputTotalBytes / inSlotBytes);
+        const std::uint32_t checkBlocks = std::min(maxBlocks, ringSlots);
+        for (std::uint32_t block = 0; block < checkBlocks; ++block) {
+            const std::uint64_t ringOffset = (static_cast<std::uint64_t>(packet.inputStartOffset) + static_cast<std::uint64_t>(block) * inSlotBytes) % packet.inputTotalBytes;
+            if (!GuestAccessible(packet.inputAddress + ringOffset, inSlotBytes, false, scratch)) return false;
+        }
+    }
+    return true;
+}
+
 int SubmitParsedBatch(const ParsedBatch& batch, bool supported, std::uint64_t& completed, AcmBatchId* result) {
     std::vector<std::byte> scratch;
     if (!GuestAccessible(Address(result), sizeof(*result), true, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
     if (supported) {
-        for (const auto& job : batch.transforms) {
-            if (!JobAccessible(job, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
+        for (const auto& job : batch.jobs) {
+            const bool accessible = std::holds_alternative<TransformJob>(job)
+                ? JobAccessible(std::get<TransformJob>(job), scratch)
+                : ReverbJobAccessible(std::get<ReverbJob>(job), scratch);
+            if (!accessible) return SCE_ACM_ERROR_BAD_POINTER;
         }
-        for (const auto& job : batch.transforms) {
-            if (ExecuteTransformJob(job) != BatchResult::Done) return SCE_ACM_ERROR_BAD_POINTER;
+        for (const auto& job : batch.jobs) {
+            const BatchResult status = std::holds_alternative<TransformJob>(job)
+                ? ExecuteTransformJob(std::get<TransformJob>(job))
+                : ExecuteReverbJob(std::get<ReverbJob>(job));
+            if (status != BatchResult::Done) return SCE_ACM_ERROR_BAD_POINTER;
         }
     }
     return PublishBatchId(completed, result);
