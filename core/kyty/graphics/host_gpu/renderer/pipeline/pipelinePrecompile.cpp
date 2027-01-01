@@ -576,12 +576,9 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 					saved_release = {};
 				}
 			} else {
-				next_heap_check    = Clock::now() + std::chrono::seconds(pipeline_pressure ? 2 : 5);
-				bool host_pressure = false;
-#if defined(__GLIBC__)
-				const auto memory = Common::ReadSystemMemory();
-				host_pressure     = memory && memory->available < ManifestAdmission::Reserve(memory->total);
-#endif
+				next_heap_check          = Clock::now() + std::chrono::seconds(pipeline_pressure ? 2 : 5);
+				const auto memory        = Common::ReadSystemMemory();
+				const bool host_pressure = memory && memory->available < ManifestAdmission::Reserve(memory->total);
 				if (host_pressure || vram_pressure || pipeline_pressure) {
 					if (const auto released = ReleaseCachedReadyPipelines(); released != 0) {
 						PrecompileLog("[kyty-heap-trim] released {} prepared pipelines the title has not used yet; they "
@@ -620,12 +617,10 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		if (m_libraries != nullptr) {
 			m_libraries->Tick();
 		}
-#if defined(__GLIBC__)
 		if (const auto memory = Common::ReadSystemMemory()) {
 			const bool has_headroom = !vram_pressure && memory->available > ManifestAdmission::Reserve(memory->total) * 2u;
 			PreRehydrateWarmPipelines(has_headroom);
 		}
-#endif
 		if (Clock::now() - stats_logged >= LogPeriod) {
 			stats_logged = Clock::now();
 			LogStallStats(false);

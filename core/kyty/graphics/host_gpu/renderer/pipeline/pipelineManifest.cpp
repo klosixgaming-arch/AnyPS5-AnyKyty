@@ -418,6 +418,7 @@ struct PipelineCache::ManifestState {
 		ShaderRegistrationInfo registration {};
 	};
 	static constexpr size_t   MaxRegistrationWords          = 512;
+	static constexpr size_t   MaxRegistrationSpirvWords     = 16384;
 	static constexpr size_t   MaxRegistrationQueue          = 512;
 	static constexpr uint32_t MaxRegistrationCompiled       = 256;
 	static constexpr size_t   MaxPendingRegStoreBytes       = 16u * 1024u * 1024u;
@@ -2902,6 +2903,9 @@ void PipelineCache::RunRegistrationPrecompile(uint64_t hash, std::span<const uin
 			bool initiated = false;
 			for (const auto* mod: need_pipeline) {
 				if (stop.stop_requested()) return;
+				if (mod->spirv_words > ManifestState::MaxRegistrationSpirvWords) {
+					continue;
+				}
 				if (!m_graphics.precache_rebuild_vulkan && ComputePipelineOnDisk(m_graphics, *mod)) {
 					continue;
 				}
@@ -2916,6 +2920,10 @@ void PipelineCache::RunRegistrationPrecompile(uint64_t hash, std::span<const uin
 			return;
 		}
 
+		if (foreground_busy()) {
+			note_yield();
+			return;
+		}
 		auto admitted = state.AdmitRegistration(stop, code.size(), false);
 		if (!admitted) {
 			if (!stop.stop_requested()) note_yield();
@@ -2942,7 +2950,7 @@ void PipelineCache::RunRegistrationPrecompile(uint64_t hash, std::span<const uin
 		std::string                      last_reason;
 		const size_t variant_count = std::min(prepared.modules.size(), MaxRegistrationVariants);
 		for (size_t i = 0; i < variant_count && !stop.stop_requested(); ++i) {
-			if (i != 0 && foreground_busy()) {
+			if (foreground_busy()) {
 				yielded = true;
 				break;
 			}
@@ -3064,6 +3072,9 @@ void PipelineCache::RunRegistrationPrecompile(uint64_t hash, std::span<const uin
 		bool initiated_pipeline = false;
 		for (const auto* mod: ready_modules) {
 			if (stop.stop_requested()) return;
+			if (mod->spirv_words > ManifestState::MaxRegistrationSpirvWords) {
+				continue;
+			}
 			if (foreground_busy()) {
 				yielded = true;
 				break;
@@ -3132,6 +3143,10 @@ void PipelineCache::RunRegistrationPrecompile(uint64_t hash, std::span<const uin
 			return;
 		}
 
+		if (foreground_busy()) {
+			note_yield();
+			return;
+		}
 		auto admitted = state.AdmitRegistration(stop, code.size(), false);
 		if (!admitted) {
 			if (!stop.stop_requested()) note_yield();
