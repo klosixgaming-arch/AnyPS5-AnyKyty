@@ -5476,6 +5476,9 @@ void PipelineCache::CompileWorker(const std::stop_token& stop) {
 	};
 	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_ShaderCompile");
+#if defined(ANYPS5_KYTY)
+	PlaceBackgroundCompileThread(false);
+#endif
 	for (;;) {
 		std::unique_ptr<CompileJob> job;
 		{
@@ -5799,8 +5802,11 @@ void PipelineCache::RunChain(ChainJob& job) {
 void PipelineCache::QueueAsyncPipeline(const AsyncPipelineJob& job) {
 	{
 		std::lock_guard lock(m_async_mutex);
-		if (job.compute) {
-			m_async_jobs.push_front(job);
+		if (job.awaited || job.compute) {
+			const auto pos = std::ranges::find_if(m_async_jobs, [](const AsyncPipelineJob& queued) {
+				return !queued.awaited;
+			});
+			m_async_jobs.insert(pos, job);
 		} else {
 			m_async_jobs.push_back(job);
 		}
@@ -6217,6 +6223,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 	};
 	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineRehydrate");
+	PlaceBackgroundCompileThread(false);
 	for (;;) {
 		AsyncPipelineJob job;
 		{
@@ -6328,6 +6335,9 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 	};
 	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineAsync");
+#if defined(ANYPS5_KYTY)
+	PlaceBackgroundCompileThread(false);
+#endif
 	for (;;) {
 		AsyncPipelineJob job;
 		{

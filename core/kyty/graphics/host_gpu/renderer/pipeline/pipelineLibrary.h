@@ -246,6 +246,7 @@ private:
 	std::vector<Optimized>    m_optimized;
 	bool                      m_optimized_stopping = false;
 	size_t                    m_optimized_active = 0;
+	std::atomic<uint32_t>     m_link_active {0};
 	std::atomic<uint64_t>     m_optimized_ready {0};
 	std::vector<std::jthread> m_optimized_workers;
 

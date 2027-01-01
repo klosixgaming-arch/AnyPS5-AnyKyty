@@ -83,13 +83,25 @@ void PlaceBackgroundCompileThread(bool low_priority) {
 	}
 #else
 	static const std::vector<int> cache_cpus = Common::LargestCacheCpus("/sys/devices/system/cpu");
+	static const std::vector<int> e_cpus     = Common::EfficiencyCpus("/sys/devices");
 	cpu_set_t                     allowed;
 	CPU_ZERO(&allowed);
-	if (!cache_cpus.empty() && sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
-		cpu_set_t set = allowed;
-		for (const int cpu: cache_cpus) {
-			if (cpu < CPU_SETSIZE) {
-				CPU_CLR(cpu, &set);
+	if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+		cpu_set_t set;
+		CPU_ZERO(&set);
+		if (!cache_cpus.empty()) {
+			set = allowed;
+			for (const int cpu: cache_cpus) {
+				if (cpu < CPU_SETSIZE) {
+					CPU_CLR(cpu, &set);
+				}
+			}
+		}
+		if (CPU_COUNT(&set) == 0 && !e_cpus.empty()) {
+			for (const int cpu: e_cpus) {
+				if (cpu < CPU_SETSIZE && CPU_ISSET(cpu, &allowed)) {
+					CPU_SET(cpu, &set);
+				}
 			}
 		}
 		if (CPU_COUNT(&set) != 0 && !CPU_EQUAL(&set, &allowed)) {
@@ -530,6 +542,19 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 		m_last_link.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 		m_active.store(true, std::memory_order_relaxed);
 	}
+	struct LinkActiveGuard {
+		PipelineLibraries* owner = nullptr;
+		explicit LinkActiveGuard(PipelineLibraries* libraries): owner(libraries) {
+			if (owner != nullptr) owner->m_link_active.fetch_add(1, std::memory_order_acq_rel);
+		}
+		~LinkActiveGuard() {
+			if (owner != nullptr && owner->m_link_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+				std::lock_guard lock(owner->m_optimized_mutex);
+				owner->m_optimized_available.notify_all();
+			}
+		}
+	};
+	const LinkActiveGuard link_guard {cache_only ? nullptr : this};
 	const auto request = [&](PipelineLibraryPart part) {
 		return Request(part, LibraryPartKey(part, key, stages, layouts.Of(part)), key, stages, native, layouts.Of(part), true,
 		               cache_only ? Origin::CacheOnly : Origin::Link);
@@ -986,7 +1011,10 @@ void PipelineLibraries::OptimizedWorker(const std::stop_token& stop) {
 		OptimizedJob job;
 		{
 			std::unique_lock lock(m_optimized_mutex);
-			m_optimized_available.wait(lock, [&] { return m_optimized_stopping || !m_optimized_jobs.empty(); });
+			m_optimized_available.wait(lock, [&] {
+				return m_optimized_stopping ||
+				       (!m_optimized_jobs.empty() && m_link_active.load(std::memory_order_acquire) == 0);
+			});
 			if (m_optimized_stopping) {
 				return;
 			}
