@@ -41,6 +41,7 @@ public:
 	using HotPageWritten = void (*)(void* context, uint64_t begin, uint64_t end);
 	[[nodiscard]] static bool HotPagesEnabled() noexcept;
 	[[nodiscard]] bool        HasHotPages() const noexcept;
+	[[nodiscard]] bool        HasHotPagesIn(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] uint64_t    HotPromotionCount() const noexcept;
 	void NoteWriteFault(uint64_t vaddr);
 	void CollectHotPageWrites(HotPageWritten written, void* context, uint64_t vaddr = 0, uint64_t size = 0);

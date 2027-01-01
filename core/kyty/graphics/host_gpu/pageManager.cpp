@@ -1498,6 +1498,10 @@ bool PageManager::HasHotPages() const noexcept {
 	return result;
 }
 
+bool PageManager::HasHotPagesIn(uint64_t vaddr, uint64_t size) const noexcept {
+	return m_impl->hot_any.load(std::memory_order_acquire) && m_impl->HasHotPagesInRange(vaddr, size);
+}
+
 uint64_t PageManager::HotPromotionCount() const noexcept {
 	return m_impl->hot_promoted.load(std::memory_order_acquire);
 }

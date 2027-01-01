@@ -1147,7 +1147,7 @@ TextureCache::DccWatchDiag TextureCache::TakeDccWatchDiag() noexcept {
 bool TextureCache::ArmDccMetadataWatch(GuestRange viewed, uint64_t expected_viewed_stamp,
                                        ColorClearWatchAliases& extra_aliases) {
 	extra_aliases = {};
-	if (viewed.size == 0 || !viewed.Valid() || m_page_manager.HasHotPages()) {
+	if (viewed.size == 0 || !viewed.Valid() || m_page_manager.HasHotPagesIn(viewed.address, viewed.size)) {
 		m_dcc_watch_diag.fail_hot.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
@@ -1162,6 +1162,12 @@ bool TextureCache::ArmDccMetadataWatch(GuestRange viewed, uint64_t expected_view
 	if (raw_aliases.empty()) {
 		m_dcc_watch_diag.fail_empty.fetch_add(1, std::memory_order_relaxed);
 		return false;
+	}
+	for (const auto& [alias_addr, alias_size]: raw_aliases) {
+		if (m_page_manager.HasHotPagesIn(alias_addr, alias_size)) {
+			m_dcc_watch_diag.fail_hot.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
 	}
 	if (stamp != expected_viewed_stamp) {
 		m_dcc_watch_diag.fail_stamp.fetch_add(1, std::memory_order_relaxed);
@@ -3205,9 +3211,23 @@ static bool FullyWatched(const Image& image) {
 	       image.track_addr_end == image.info.data.End() && image.untracked_holes.empty();
 }
 
+static bool HasHotPagesInWatched(const PageManager& pages, GuestRange viewed,
+                                 std::span<const GuestRange> aliases) noexcept {
+	if (pages.HasHotPagesIn(viewed.address, viewed.size)) return true;
+	for (const auto& alias: aliases) {
+		if (pages.HasHotPagesIn(alias.address, alias.size)) return true;
+	}
+	return false;
+}
+
+static bool HasHotPagesInWatched(const PageManager& pages, GuestRange viewed,
+                                 const TextureCache::ColorClearWatchAliases& aliases) noexcept {
+	return HasHotPagesInWatched(pages, viewed, std::span<const GuestRange> {aliases.ranges.data(), aliases.count});
+}
+
 static uint64_t TrackedCpuEpoch(BufferCache& buffers, PageManager& pages, GuestRange range) {
 	const auto epoch = buffers.CpuModificationEpoch(range.address, range.size);
-	if (epoch == 0 || pages.HasHotPages() || buffers.IsRegionCpuDirty(range.address, range.size)) return 0;
+	if (epoch == 0 || pages.HasHotPagesIn(range.address, range.size) || buffers.IsRegionCpuDirty(range.address, range.size)) return 0;
 	return epoch;
 }
 
@@ -3361,7 +3381,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		                          m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, viewed.address, viewed.size) &&
 		                          backing_kept() && LibKernel::Memory::BackingEpoch() == mapping;
 		if (base_memo_ok && memo.has_stamps && memo.watched && memo.hot_gen == cur_hot_gen &&
-		    !m_page_manager.HasHotPages() && memo.watch_aliases.size() <= ColorClearWatchAliases::Max) {
+		    !HasHotPagesInWatched(m_page_manager, viewed, memo.watch_aliases) &&
+		    memo.watch_aliases.size() <= ColorClearWatchAliases::Max) {
 			bool aliases_unwritten = true;
 			for (const auto& alias: memo.watch_aliases) {
 				if (!m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, alias.address, alias.size)) {
@@ -3387,7 +3408,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		can_path_a       = false;
 		can_watched_path = false;
 	}
-	const bool watched_fast = can_watched_path && !m_page_manager.HasHotPages() &&
+	const bool watched_fast = can_watched_path &&
+	                          !HasHotPagesInWatched(m_page_manager, viewed, saved_aliases) &&
 	                          m_page_manager.HotPromotionCount() == cur_hot_gen &&
 	                          IsDccMetadataWatched(viewed, saved_aliases);
 	const auto cpu_epoch =
@@ -3650,7 +3672,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		}
 		const bool can_reuse_applied = !settled && !expand && disjoint && has_stamps;
 		const bool applied = can_reuse_applied && memo.applied_clear && FullyWatched(image) &&
-		                     !m_page_manager.HasHotPages() && !image.IsCpuDirty() && !image.IsBufferModified() &&
+		                     !m_page_manager.HasHotPagesIn(image_data.address, image_data.size) && !image.IsCpuDirty() && !image.IsBufferModified() &&
 		                     image.IsGpuModified() &&
 		                     m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size) &&
 		                     memo.key == key && memo.content_version == image.ContentVersion() &&
@@ -3776,7 +3798,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 		return fail(ColorClearFailReason::KeyMiss);
 	}
 	const auto viewed = clear_view.viewed;
-	if (m_page_manager.HasHotPages()) {
+	if (m_page_manager.HasHotPagesIn(viewed.address, viewed.size)) {
 		return fail(ColorClearFailReason::HotPages);
 	}
 	if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
@@ -3913,7 +3935,8 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 	}
 	const bool watched_fast = memo_watched &&
 	                          ColorClearEpochKept(memo_clear_epoch, clear_epoch, viewed) &&
-	                          !m_page_manager.HasHotPages() && m_page_manager.HotPromotionCount() == cur_hot_gen &&
+	                          !HasHotPagesInWatched(m_page_manager, viewed, memo_aliases) &&
+	                          m_page_manager.HotPromotionCount() == cur_hot_gen &&
 	                          IsDccMetadataWatched(viewed, memo_aliases);
 	const bool cpu_fast = !watched_fast && check_sole_cpu && ColorClearEpochKept(memo_clear_epoch, clear_epoch, viewed) &&
 	                      TrackedCpuEpoch(m_buffer_cache, m_page_manager, viewed) == memo_cpu_epoch;
@@ -3939,7 +3962,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 		}
 		return true;
 	}
-	const bool             can_arm = memo_fmt_ok && memo_has_stamps && !m_page_manager.HasHotPages();
+	const bool             can_arm = memo_fmt_ok && memo_has_stamps && !m_page_manager.HasHotPagesIn(viewed.address, viewed.size);
 	ColorClearWatchAliases armed_aliases {};
 	const bool             armed_watch   = can_arm && ArmDccMetadataWatch(viewed, memo_viewed_stamp, armed_aliases);
 	const uint64_t         watch_hot_gen = m_page_manager.HotPromotionCount();
@@ -3981,7 +4004,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 	if (armed_watch && !all_aliases_gpu_clean) {
 		return fail(ColorClearFailReason::GpuOwned);
 	}
-	if (armed_watch && all_aliases_gpu_clean && !m_page_manager.HasHotPages() &&
+	if (armed_watch && all_aliases_gpu_clean && !HasHotPagesInWatched(m_page_manager, viewed, armed_aliases) &&
 	    m_page_manager.HotPromotionCount() == watch_hot_gen &&
 	    ColorClearEpochKept(watch_clear_epoch, m_settled.Epoch(), viewed) &&
 	    IsDccMetadataWatched(viewed, armed_aliases)) {
@@ -5651,16 +5674,17 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc, bool 
 
 bool TextureCache::ConfirmStorageTexture(ImageId id, uint64_t expected_serial, uint32_t expected_version,
                                          vk::ImageView expected_view) {
-	if (expected_view == nullptr || m_page_manager.HasHotPages()) {
+	if (expected_view == nullptr) {
 		return false;
 	}
 	Common::ScopedLock lock {m_lock};
 	auto* const        image = m_slot_images.try_get(id);
 	if (image == nullptr || !image->registered || image->serial != expected_serial || image->depth_id ||
 	    image->is_depth_copy || image->is_stencil_copy || image->binding.needs_rebind || image->info.HasStencil() ||
-	    image->HasPendingHtileClear() || !FullyWatched(*image) || image->IsCpuDirty() || image->IsBufferModified() ||
-	    image->IsPartialBufferModified() || !image->IsGpuModified() || image->backing.image == nullptr ||
-	    image->readback_begin == 0 || ImageVersion(id) != expected_version) {
+	    image->HasPendingHtileClear() || !FullyWatched(*image) ||
+	    m_page_manager.HasHotPagesIn(image->info.data.address, image->info.data.size) || image->IsCpuDirty() ||
+	    image->IsBufferModified() || image->IsPartialBufferModified() || !image->IsGpuModified() ||
+	    image->backing.image == nullptr || image->readback_begin == 0 || ImageVersion(id) != expected_version) {
 		return false;
 	}
 	if (!m_readback_consumers.empty() && m_readback_consumers.contains(ReadbackConsumerKey(image->info))) {
@@ -5701,7 +5725,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
                                            vk::ClearDepthStencilValue clear) {
 	CollectHotPagesOf(id);
 	if (desc.info.HasMetadata() && m_pending_meta_count.load(std::memory_order_acquire) != 0 &&
-	    m_page_manager.HasHotPages()) {
+	    m_page_manager.HasHotPagesIn(desc.info.metadata.range.address, desc.info.metadata.range.size)) {
 		m_scheduler.Context().CollectHotPageWrites(desc.info.metadata.range.address, desc.info.metadata.range.size);
 	}
 	Common::ScopedLock lock {m_lock};
@@ -5803,7 +5827,7 @@ void TextureCache::CollectHotPagesOf(ImageId id) {
 			end   = std::max(end, info.stencil.End());
 		}
 	}
-	if (end > begin) {
+	if (end > begin && m_page_manager.HasHotPagesIn(begin, end - begin)) {
 		m_scheduler.Context().CollectHotPageWrites(begin, end - begin);
 	}
 }
