@@ -80,7 +80,14 @@ struct SystemMemory {
 	uint64_t available;
 };
 
-[[nodiscard]] std::optional<SystemMemory> ReadSystemMemory();
+struct SystemCpuTimes {
+	uint64_t busy;
+	uint64_t total;
+	uint32_t cpus;
+};
+
+[[nodiscard]] std::optional<SystemMemory>   ReadSystemMemory();
+[[nodiscard]] std::optional<SystemCpuTimes> ReadSystemCpuTimes();
 void ReclaimColdGroupFiles(uint64_t target_available);
 
 class HostStatsSampler final {
