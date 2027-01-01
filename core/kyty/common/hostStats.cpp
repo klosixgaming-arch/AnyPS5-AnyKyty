@@ -4,6 +4,7 @@
 #include "common/timer.h"
 
 #include <algorithm>
+#include <bit>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -600,7 +601,9 @@ std::optional<SystemMemory> ReadSystemMemory() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	MEMORYSTATUSEX memory {};
 	memory.dwLength = sizeof(memory);
-	if (GlobalMemoryStatusEx(&memory)) return SystemMemory {memory.ullTotalPhys, memory.ullAvailPhys};
+	if (GlobalMemoryStatusEx(&memory)) {
+		return SystemMemory {memory.ullTotalPhys, std::min(memory.ullAvailPhys, memory.ullAvailPageFile)};
+	}
 #elif defined(__APPLE__)
 	PlatformState state;
 	HostStats stats;
@@ -618,6 +621,32 @@ std::optional<SystemMemory> ReadSystemMemory() {
 	}
 #endif
 	return std::nullopt;
+}
+
+std::optional<SystemCpuTimes> ReadSystemCpuTimes() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	FILETIME idle {};
+	FILETIME kernel {};
+	FILETIME user {};
+	if (GetSystemTimes(&idle, &kernel, &user) == 0) {
+		return std::nullopt;
+	}
+	const auto total     = FileTimeTo100Ns(kernel) + FileTimeTo100Ns(user);
+	const auto idle_time = FileTimeTo100Ns(idle);
+	const auto busy      = total > idle_time ? total - idle_time : uint64_t {0};
+	uint32_t   cpus      = 0;
+	DWORD_PTR  process   = 0;
+	DWORD_PTR  system    = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0 && process != 0) {
+		cpus = static_cast<uint32_t>(std::popcount(static_cast<uint64_t>(process)));
+	}
+	if (cpus == 0) {
+		cpus = std::max(1u, std::thread::hardware_concurrency());
+	}
+	return SystemCpuTimes {busy, total, cpus};
+#else
+	return std::nullopt;
+#endif
 }
 
 void ReclaimColdGroupFiles([[maybe_unused]] uint64_t target_available) {

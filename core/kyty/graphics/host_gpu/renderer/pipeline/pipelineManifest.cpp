@@ -139,6 +139,8 @@ void SpillShaderModules(vk::Device device, SpirvSpill& spill, bool split, Shader
 
 struct ManifestCpuCounters {
 	std::vector<std::pair<uint64_t, uint64_t>> last;
+	uint64_t                                   last_busy  = 0;
+	uint64_t                                   last_total = 0;
 	std::chrono::steady_clock::time_point      read;
 	double                                     busy = 0.0;
 	uint32_t                                   cpus = 0;
@@ -203,6 +205,22 @@ std::optional<ManifestAdmissionSample> ReadAdmissionSample(ManifestCpuCounters& 
 	sample.cpus      = counters.cpus;
 #else
 	sample.process = Common::ReadProcessMemory().rss.value_or(0);
+	if (counters.last_total == 0 || now - counters.read >= std::chrono::seconds(1)) {
+		if (const auto cpu = Common::ReadSystemCpuTimes()) {
+			if (counters.last_total != 0 && cpu->total > counters.last_total) {
+				const auto busy_delta  = cpu->busy > counters.last_busy ? cpu->busy - counters.last_busy : uint64_t {0};
+				const auto total_delta = cpu->total - counters.last_total;
+				counters.busy          = static_cast<double>(busy_delta) / static_cast<double>(total_delta) *
+				                         static_cast<double>(cpu->cpus);
+			}
+			counters.cpus       = cpu->cpus;
+			counters.last_busy  = cpu->busy;
+			counters.last_total = cpu->total;
+			counters.read       = now;
+		}
+	}
+	sample.busy_cpus = counters.busy;
+	sample.cpus      = counters.cpus;
 #endif
 	return sample;
 }
