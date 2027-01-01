@@ -1133,6 +1133,8 @@ bool WriteComputeBinaryFiles(const ComputeBinaryWriteJob& job) {
 	return WriteComputeBinaryIndex(job.path, job.header, job.records);
 }
 
+std::atomic<uint32_t> g_live_pipeline_caches {0};
+
 class ComputeBinaryWriter {
 public:
 	static constexpr size_t   MaxPendingJobs  = 256u;
@@ -1145,7 +1147,8 @@ public:
 	}
 
 	bool Submit(ComputeBinaryWriteJob&& job) {
-		if (!m_alive.load(std::memory_order_acquire)) {
+		if (!m_alive.load(std::memory_order_acquire) ||
+		    g_live_pipeline_caches.load(std::memory_order_acquire) == 0u) {
 			const bool ok = WriteComputeBinaryFiles(job);
 			if (job.lease) job.lease->Finish(ok);
 			return ok;
@@ -1153,8 +1156,8 @@ public:
 		bool enqueue = false;
 		{
 			std::lock_guard lock(m_mutex);
-			if (!m_stopping && m_queue.size() < MaxPendingJobs &&
-			    m_queued_bytes + job.bytes <= MaxPendingBytes) {
+			if (!m_stopping && g_live_pipeline_caches.load(std::memory_order_acquire) != 0u &&
+			    m_queue.size() < MaxPendingJobs && m_queued_bytes + job.bytes <= MaxPendingBytes) {
 				if (!m_worker.joinable()) {
 					m_worker = std::thread([this] { Run(); });
 				}
@@ -1247,8 +1250,6 @@ ComputeBinaryWriter& AsyncComputeBinaryWriter() {
 	static ComputeBinaryWriter writer;
 	return writer;
 }
-
-std::atomic<uint32_t> g_live_pipeline_caches {0};
 
 void FlushComputeBinaryPath(const std::filesystem::path& path) {
 	AsyncComputeBinaryWriter().FlushPath(path);
