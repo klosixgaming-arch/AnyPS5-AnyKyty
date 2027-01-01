@@ -5313,7 +5313,10 @@ bool EmptyBufferServes(const ResourcePlan& program, const ResourceSnapshot& snap
                        const ResourceSpecialization::Buffer& requested,
                        const ResourceSpecialization::Buffer& candidate) {
 	return SharesEmptyBuffers() && index < snapshot.buffers.size() && snapshot.buffers[index].dword_count == 4u &&
-	       snapshot.buffers[index].dwords[2] == 0u && CompatibleEmptyBuffer(program, index, requested, candidate);
+	       snapshot.buffers[index].dwords[2] == 0u &&
+	       (index >= program.info.buffers.size() || !program.info.buffers[index].scalar ||
+	        requested.scalar_empty == candidate.scalar_empty) &&
+	       CompatibleEmptyBuffer(program, index, requested, candidate);
 }
 
 bool SameModuleCode(const ResourcePlan& program, const ResourceSpecialization& requested,
