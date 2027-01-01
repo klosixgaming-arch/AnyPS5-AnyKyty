@@ -236,7 +236,34 @@ public:
 	static constexpr size_t   CPU_DIRTY_CHUNK_PAGES = 16;
 	static constexpr uint64_t CPU_DIRTY_CHUNK_BYTES = TRACKER_PAGE_SIZE * CPU_DIRTY_CHUNK_PAGES;
 	static constexpr size_t   CPU_DIRTY_CHUNKS      = TRACKER_REGION_PAGES / CPU_DIRTY_CHUNK_PAGES;
+	static constexpr size_t   GPU_READY_WORDS       = TRACKER_REGION_PAGES / 64;
 	static_assert(TRACKER_REGION_PAGES % CPU_DIRTY_CHUNK_PAGES == 0);
+	static_assert(TRACKER_REGION_PAGES % 64 == 0);
+
+	[[nodiscard]] bool IsGpuReadyLockFree(uint64_t offset, uint64_t size) const noexcept {
+		if (size == 0) {
+			return true;
+		}
+		const auto [start, end] = GetPageRange(offset, size);
+		if (start >= end || start >= TRACKER_REGION_PAGES) {
+			return true;
+		}
+		const size_t clamped_end = std::min(end, TRACKER_REGION_PAGES);
+		const size_t first_word  = start / 64;
+		const size_t last_word   = (clamped_end - 1) / 64;
+		if (first_word == last_word) {
+			const uint64_t first_mask = ~uint64_t {0} << (start % 64);
+			const uint64_t last_mask =
+			    (clamped_end % 64) == 0 ? ~uint64_t {0} : ((uint64_t {1} << (clamped_end % 64)) - 1);
+			const uint64_t mask = first_mask & last_mask;
+			return (m_gpu_ready_words[first_word].load(std::memory_order_acquire) & mask) == mask;
+		}
+		const uint64_t epoch = m_gpu_clean_epoch.load(std::memory_order_acquire);
+		const bool     all   = !ForEachReadyWord(start, clamped_end, [this](size_t word, uint64_t mask) {
+			return (m_gpu_ready_words[word].load(std::memory_order_acquire) & mask) != mask;
+		});
+		return all && m_gpu_clean_epoch.load(std::memory_order_acquire) == epoch;
+	}
 
 	[[nodiscard]] uint64_t SumPageCpuDirtyEpoch(size_t start, size_t end, std::memory_order order) const noexcept {
 		if (start >= end) return 0;
@@ -592,8 +619,21 @@ public:
 			}
 		}
 		auto&      bits    = GetBits<source>();
+		if constexpr (source == DirtySource::Gpu && enable) {
+			if (bits.All(start, end) && m_gpu_written.All(start, end)) {
+				if (!m_cpu_dirty.Any(start, end)) {
+					SetGpuReadyRange(start, end);
+				} else {
+					for (const auto [first, last]: RegionBits(~m_cpu_dirty, start, end)) {
+						SetGpuReadyRange(first, last);
+					}
+				}
+				return;
+			}
+		}
 		RegionBits changed = enable ? RegionBits(~bits, start, end) : RegionBits(bits, start, end);
 		if constexpr (source == DirtySource::Cpu && enable) {
+			ClearGpuReadyRange(start, end);
 			const size_t deferred_before = deferred != nullptr ? deferred->size() : 0;
 			if (deferred != nullptr) {
 				UpdateProtection<false, false>(changed, deferred);
@@ -615,6 +655,9 @@ public:
 			}
 			return;
 		}
+		if constexpr (source == DirtySource::Gpu && !enable) {
+			ClearGpuReadyRange(start, end);
+		}
 		if constexpr (enable) {
 			bits.SetRange(start, end);
 		} else {
@@ -632,6 +675,15 @@ public:
 				m_gpu_written.SetRange(start, end);
 			}
 			UpdateProtection<enable, true>(changed);
+			if constexpr (enable) {
+				if (!m_cpu_dirty.Any(start, end)) {
+					SetGpuReadyRange(start, end);
+				} else {
+					for (const auto [first, last]: RegionBits(~m_cpu_dirty, start, end)) {
+						SetGpuReadyRange(first, last);
+					}
+				}
+			}
 		}
 	}
 
@@ -639,6 +691,8 @@ public:
 	    KYTY_REQUIRES(lock) {
 		const auto [g_start, g_end] = GetPageRange(gpu_offset, gpu_size);
 		const auto [c_start, c_end] = GetPageRange(cpu_offset, cpu_size);
+		ClearGpuReadyRange(g_start, g_end);
+		ClearGpuReadyRange(c_start, c_end);
 		RegionBits gpu_changed(m_gpu_dirty, g_start, g_end);
 		m_gpu_dirty.UnsetRange(g_start, g_end);
 		m_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -716,6 +770,7 @@ public:
 					UpdateProtection<true, false>(clean, deferred);
 				}
 			} else {
+				ClearGpuReadyRange(start, end);
 				bits.UnsetRange(start, end);
 				m_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
 				s_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -888,6 +943,9 @@ public:
 		}
 		UpdateProtection<true, true>(changed);
 		for (const auto [first, last]: mask) {
+			SetGpuReadyRange(first, last);
+		}
+		for (const auto [first, last]: mask) {
 			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}
 	}
@@ -971,6 +1029,50 @@ public:
 
 private:
 	friend struct BufferCacheTestAccess;
+
+	template <typename Func>
+	static bool ForEachReadyWord(size_t start, size_t end, Func&& func) noexcept {
+		if (start >= end || start >= TRACKER_REGION_PAGES) {
+			return false;
+		}
+		end = std::min(end, TRACKER_REGION_PAGES);
+		const size_t   first_word = start / 64;
+		const size_t   last_word  = (end - 1) / 64;
+		const uint64_t first_mask = ~uint64_t {0} << (start % 64);
+		const uint64_t last_mask  = (end % 64) == 0 ? ~uint64_t {0} : ((uint64_t {1} << (end % 64)) - 1);
+		if (first_word == last_word) {
+			return func(first_word, first_mask & last_mask);
+		}
+		if (func(first_word, first_mask)) {
+			return true;
+		}
+		for (size_t word = first_word + 1; word < last_word; ++word) {
+			if (func(word, ~uint64_t {0})) {
+				return true;
+			}
+		}
+		return func(last_word, last_mask);
+	}
+
+	void SetGpuReadyRange(size_t start, size_t end) noexcept KYTY_REQUIRES(lock) {
+		ForEachReadyWord(start, end, [this](size_t word, uint64_t mask) {
+			const uint64_t cur = m_gpu_ready_words[word].load(std::memory_order_relaxed);
+			if ((cur & mask) != mask) {
+				m_gpu_ready_words[word].store(cur | mask, std::memory_order_release);
+			}
+			return false;
+		});
+	}
+
+	void ClearGpuReadyRange(size_t start, size_t end) noexcept KYTY_REQUIRES(lock) {
+		ForEachReadyWord(start, end, [this](size_t word, uint64_t mask) {
+			const uint64_t cur = m_gpu_ready_words[word].load(std::memory_order_relaxed);
+			if ((cur & mask) != 0) {
+				m_gpu_ready_words[word].store(cur & ~mask, std::memory_order_release);
+			}
+			return false;
+		});
+	}
 
 	void AdvancePageCpuDirtyEpoch(size_t start, size_t end) noexcept {
 		if (start >= end) return;
@@ -1073,6 +1175,7 @@ private:
 	std::atomic<uint64_t>                                  m_cpu_written_epoch {1};
 	std::array<std::atomic<uint64_t>, CPU_WRITE_CONSUMERS> m_cpu_written_consumed {};
 	std::atomic_bool      m_has_gpu_dirty {false};
+	std::array<std::atomic<uint64_t>, GPU_READY_WORDS> m_gpu_ready_words {};
 	std::atomic<uint64_t> m_cpu_dirty_epoch {1};
 	std::atomic<uint64_t> m_gpu_clean_epoch {1};
 	struct BusyPages {
