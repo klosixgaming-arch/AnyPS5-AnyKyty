@@ -19,6 +19,8 @@
 #if defined(ANYPS5_KYTY) && KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <pthread.h>
 #include <sched.h>
+#elif defined(__linux__)
+#include <sched.h>
 #endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -117,6 +119,27 @@ static std::thread::id g_main_thread;
 
 void InitializeThreads() {
 	g_main_thread = std::this_thread::get_id();
+}
+
+uint32_t Thread::AvailableCpuCount() noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	DWORD_PTR process_mask = 0;
+	DWORD_PTR system_mask  = 0;
+	if (::GetProcessAffinityMask(::GetCurrentProcess(), &process_mask, &system_mask) &&
+	    process_mask != 0) {
+		return static_cast<uint32_t>(std::popcount(static_cast<uint64_t>(process_mask)));
+	}
+#elif defined(__linux__)
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+		const int count = CPU_COUNT(&set);
+		if (count > 0) {
+			return static_cast<uint32_t>(count);
+		}
+	}
+#endif
+	return std::thread::hardware_concurrency();
 }
 
 void Thread::RaiseCurrentPriority() {

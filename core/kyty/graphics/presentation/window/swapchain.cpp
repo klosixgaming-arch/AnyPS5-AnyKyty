@@ -97,20 +97,39 @@ public:
 
 	Presenter::Frame* Acquire(vk::Extent2D extent, vk::Format format) {
 		m_mutex.Lock();
+		Presenter::Frame* frame = nullptr;
 		if (m_free.empty()) {
-			auto frame = std::make_unique<Presenter::Frame>();
-			m_free.push_back(frame.get());
-			m_frames.push_back(std::move(frame));
+			auto created = std::make_unique<Presenter::Frame>();
+			frame        = created.get();
+			m_frames.push_back(std::move(created));
+		} else {
+			auto best = m_free.end();
+			for (auto it = m_free.begin(); it != m_free.end(); ++it) {
+				const auto* candidate = *it;
+				if (candidate->image.extent.width == extent.width &&
+				    candidate->image.extent.height == extent.height &&
+				    candidate->image.format == format) {
+					if (best == m_free.end() || candidate->present_tick < (*best)->present_tick) {
+						best = it;
+					}
+				}
+			}
+			if (best == m_free.end()) {
+				best = std::ranges::min_element(m_free, [](const auto* left, const auto* right) {
+					return left->present_tick < right->present_tick;
+				});
+			}
+			if (!m_scheduler.IsFree((*best)->present_tick) && m_frames.size() < 5 &&
+			    !m_window.graphic_ctx.IsLowVramDiscreteGpu()) {
+				auto created = std::make_unique<Presenter::Frame>();
+				frame        = created.get();
+				m_frames.push_back(std::move(created));
+			} else {
+				frame = *best;
+				*best = m_free.back();
+				m_free.pop_back();
+			}
 		}
-		const auto compatible = std::ranges::find_if(m_free, [&](const auto* frame) {
-			return frame->image.extent.width == extent.width &&
-			       frame->image.extent.height == extent.height && frame->image.format == format;
-		});
-		auto*      frame      = compatible == m_free.end() ? m_free.back() : *compatible;
-		if (compatible != m_free.end()) {
-			*compatible = m_free.back();
-		}
-		m_free.pop_back();
 		frame->busy = true;
 		m_mutex.Unlock();
 

@@ -23,6 +23,7 @@ void SleepMicro(uint32_t micros);
 void SleepNano(uint64_t nanos);
 bool IsMainThread();
 int GetThreadIdUnique();
+uint32_t AvailableCpuCount() noexcept;
 
 void RaiseCurrentPriority();
 void LowerCurrentPriority();
