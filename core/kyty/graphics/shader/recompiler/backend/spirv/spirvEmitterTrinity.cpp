@@ -100,7 +100,7 @@ void DefineBvhStack(EmitterState& s) {
 	const auto signature = s.builder.Type(spv::OpTypeFunction, pair, types);
 	s.bvh_stack_function = s.builder.AllocateId();
 	s.builder.AddName(s.bvh_stack_function, "trinity_bvh_stack");
-	s.builder.AddFunction(spv::OpFunction, pair, s.bvh_stack_function, spv::FunctionControlMaskNone, signature);
+	s.builder.AddFunction(spv::OpFunction, pair, s.bvh_stack_function, SharedHelperControl(s), signature);
 	std::vector<uint32_t> args;
 	for (const auto type: types) {
 		args.push_back(s.builder.AllocateId());

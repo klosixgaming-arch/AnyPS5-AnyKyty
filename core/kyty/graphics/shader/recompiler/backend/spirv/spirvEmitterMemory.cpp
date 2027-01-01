@@ -5033,7 +5033,7 @@ void DefineIndirectFormatGeometry(EmitterState& state, uint32_t format_count) {
 	                      "indirect_buffer_format_geometry");
 	state.builder.AddFunction(spv::OpFunction, result_type,
 	                          state.indirect_format_geometry_function,
-	                          spv::FunctionControlMaskNone, function_type);
+	                          SharedHelperControl(state), function_type);
 	state.builder.AddFunction(spv::OpFunctionParameter, type, format);
 	EmitLabel(state, state.builder.AllocateId());
 	std::vector<uint32_t> entries;
@@ -5580,7 +5580,7 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 		                  std::to_string(binding) + "_" + std::to_string(key.data_bits) + "x" +
 		                  std::to_string(key.components) + (key.lane_half != 0u ? "_h1" : "") +
 		                  (key.zero_offset ? "_z0" : "");
-		const auto control = spv::FunctionControlMaskNone;
+		const auto control = SharedHelperControl(state);
 		state.builder.AddName(function, name.c_str());
 		state.builder.AddFunction(spv::OpFunction, result_type, function, control, signature);
 		const auto index = state.builder.AllocateId();

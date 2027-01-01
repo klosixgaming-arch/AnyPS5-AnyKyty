@@ -686,8 +686,19 @@ inline void EmitLabel(EmitterState& state, uint32_t label) {
 uint32_t TypeId(EmitterState& state, IR::Type type);
 
 inline spv::FunctionControlMask SharedHelperControl(const EmitterState& state) {
-	return state.program.inlined_call_entries.empty() ? spv::FunctionControlMaskNone
-	                                                  : spv::FunctionControlDontInlineMask;
+	if (!state.program.inlined_call_entries.empty() || state.program.blocks.size() >= 64u) {
+		return spv::FunctionControlDontInlineMask;
+	}
+	size_t inst_count = 0u;
+	for (const auto* block: state.program.blocks) {
+		if (block != nullptr) {
+			inst_count += block->Instructions().size();
+			if (inst_count >= 4096u) {
+				return spv::FunctionControlDontInlineMask;
+			}
+		}
+	}
+	return spv::FunctionControlMaskNone;
 }
 
 template <spv::Op opcode, IR::Type type, typename... Args>

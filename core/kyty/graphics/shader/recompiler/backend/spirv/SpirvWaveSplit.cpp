@@ -694,6 +694,19 @@ private:
 		                              : divisor >= 6u && divisor < 32u;
 	}
 
+	bool UniformVoteMerge(const Inst& inst) const {
+		if ((inst.op != spv::OpLogicalAnd && inst.op != spv::OpLogicalOr) || Operands(inst) != 2) {
+			return false;
+		}
+		const auto want  = inst.op == spv::OpLogicalAnd ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny;
+		const auto match = [&](uint32_t vote_id, uint32_t pred_id) {
+			if (vote_id >= m_bound || m_def[vote_id] == None) return false;
+			const auto& def = m_insts[m_def[vote_id]];
+			return def.op == want && Operands(def) >= 2 && Word(def, 1) == pred_id;
+		};
+		return match(Word(inst, 0), Word(inst, 1)) || match(Word(inst, 1), Word(inst, 0));
+	}
+
 	bool ValueTypeIsUvec4(uint32_t type) const {
 		if (type >= m_bound || m_def[type] == None) return false;
 		const auto& def = m_insts[m_def[type]];
@@ -963,6 +976,10 @@ private:
 					case spv::OpUDiv:
 					case spv::OpShiftRightLogical:
 						d = d || (!WaveIndexOfLane(inst) && AnyOperandDivergent(inst));
+						break;
+					case spv::OpLogicalAnd:
+					case spv::OpLogicalOr:
+						d = d || (!UniformVoteMerge(inst) && AnyOperandDivergent(inst));
 						break;
 					case spv::OpGroupNonUniformShuffle: d = d || Div(Word(inst, 1)); break;
 					case spv::OpGroupNonUniformBallotBitCount:

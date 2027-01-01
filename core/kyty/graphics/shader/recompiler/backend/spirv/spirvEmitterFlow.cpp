@@ -1079,6 +1079,10 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 		state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
 		                          TypeBool(state), result, ConstantU32(state, spv::ScopeSubgroup),
 		                          predicate);
+		if (state.program.stage == ShaderType::Compute) {
+			return Binary(state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr, TypeBool(state),
+			              result, predicate);
+		}
 		return result;
 	}
 	const auto u32    = TypeU32(state);

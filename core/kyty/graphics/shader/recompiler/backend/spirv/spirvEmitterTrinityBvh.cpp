@@ -101,7 +101,7 @@ struct Bvh8Emitter {
 	                            std::span<const uint32_t> types) {
 		function = s.builder.AllocateId();
 		s.builder.AddName(function, name);
-		s.builder.AddFunction(spv::OpFunction, result, function, spv::FunctionControlMaskNone,
+		s.builder.AddFunction(spv::OpFunction, result, function, SharedHelperControl(s),
 		    s.builder.Type(spv::OpTypeFunction, result, types));
 		std::vector<uint32_t> args;
 		for (auto type: types) {
