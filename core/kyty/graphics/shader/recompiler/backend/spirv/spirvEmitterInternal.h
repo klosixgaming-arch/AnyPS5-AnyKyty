@@ -605,6 +605,8 @@ struct EmitterState {
 	uint32_t                   sampler_variable                      = 0;
 	uint32_t                   sampler_type                          = 0;
 	uint32_t                   sampler_pointer_type                  = 0;
+	std::unordered_map<uint32_t, uint32_t> static_samplers;
+	bool                       static_sampler_cache_active           = false;
 	uint32_t                   main_func                             = 0;
 	uint32_t                   mesh_guest_func                       = 0;
 	uint32_t                   mark_frag_coord_variable              = 0;

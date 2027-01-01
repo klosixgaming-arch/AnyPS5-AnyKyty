@@ -549,12 +549,10 @@ std::vector<uint32_t> AllBlockIds(uint32_t count) {
 	return ids;
 }
 
-std::vector<uint32_t> IntersectSorted(const std::vector<uint32_t>& a,
-                                      const std::vector<uint32_t>& b) {
-	std::vector<uint32_t> ret;
-	ret.reserve(std::min(a.size(), b.size()));
-	std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(ret));
-	return ret;
+void IntersectSortedInto(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b,
+                         std::vector<uint32_t>& out) {
+	out.clear();
+	std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(out));
 }
 
 void SortUnique(std::vector<uint32_t>& values) {
@@ -690,6 +688,10 @@ void ComputeDominatorSets(Graph& graph, const std::vector<uint32_t>& order) {
 		block.dominators = (block.id == graph.entry_block ? std::vector<uint32_t> {block.id} : all);
 	}
 
+	std::vector<uint32_t> next;
+	std::vector<uint32_t> tmp;
+	next.reserve(count);
+	tmp.reserve(count);
 	bool changed = true;
 	while (changed) {
 		changed = false;
@@ -698,19 +700,22 @@ void ComputeDominatorSets(Graph& graph, const std::vector<uint32_t>& order) {
 			if (block.id == graph.entry_block) {
 				continue;
 			}
-			std::vector<uint32_t> next;
+			next.clear();
 			if (block.predecessors.empty()) {
-				next = {block.id};
+				next.push_back(block.id);
 			} else {
-				next = graph.blocks[block.predecessors.front()].dominators;
+				const auto& first = graph.blocks[block.predecessors.front()].dominators;
+				next.assign(first.begin(), first.end());
 				for (uint32_t i = 1; i < block.predecessors.size(); i++) {
-					next = IntersectSorted(next, graph.blocks[block.predecessors[i]].dominators);
+					const auto& other = graph.blocks[block.predecessors[i]].dominators;
+					IntersectSortedInto(next, other, tmp);
+					next.swap(tmp);
 				}
 				InsertSorted(next, block.id);
 			}
 			if (next != block.dominators) {
-				block.dominators = std::move(next);
-				changed          = true;
+				block.dominators.assign(next.begin(), next.end());
+				changed = true;
 			}
 		}
 	}
@@ -803,10 +808,22 @@ std::vector<uint32_t> NaturalLoopBody(const Graph& graph, uint32_t header, uint3
                                       bool* natural) {
 	std::vector<uint32_t> body;
 	std::vector<uint32_t> stack;
+	std::vector<uint8_t>  in_body(graph.blocks.size(), 0);
 	body.reserve(graph.blocks.size());
 	stack.reserve(graph.blocks.size());
-	AddUnique(body, header);
-	AddUnique(body, latch);
+	const auto mark = [&](uint32_t id) {
+		if (id < in_body.size()) {
+			if (in_body[id] != 0) return false;
+			in_body[id] = 1;
+			body.push_back(id);
+			return true;
+		}
+		if (Contains(body, id)) return false;
+		body.push_back(id);
+		return true;
+	};
+	mark(header);
+	mark(latch);
 	if (latch != header) {
 		stack.push_back(latch);
 	}
@@ -821,11 +838,8 @@ std::vector<uint32_t> NaturalLoopBody(const Graph& graph, uint32_t header, uint3
 			if (!graph.Dominates(header, pred)) {
 				*natural = false;
 			}
-			if (!Contains(body, pred)) {
-				body.push_back(pred);
-				if (pred != header) {
-					stack.push_back(pred);
-				}
+			if (mark(pred) && pred != header) {
+				stack.push_back(pred);
 			}
 		}
 	}
@@ -882,13 +896,13 @@ void TarjanFinish(TarjanState& state, uint32_t block_id) {
 		}
 		if (member_block != nullptr) {
 			for (auto pred: member_block->predecessors) {
-				if (!Contains(component.blocks, pred)) {
-					AddUnique(component.entry_blocks, member);
+				if (!std::binary_search(component.blocks.begin(), component.blocks.end(), pred)) {
+					component.entry_blocks.push_back(member);
+					break;
 				}
 			}
 		}
 	}
-	SortUnique(component.entry_blocks);
 	component.irreducible = cyclic && component.entry_blocks.size() > 1u;
 	state.components.push_back(std::move(component));
 }

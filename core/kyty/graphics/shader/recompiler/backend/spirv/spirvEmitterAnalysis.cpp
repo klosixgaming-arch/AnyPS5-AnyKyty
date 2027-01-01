@@ -243,6 +243,23 @@ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t a
 		ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Samplers, sampler,
 		                             "sampler resource index is out of range");
 	}
+	if (array_index == 0u && state.static_sampler_cache_active && !state.builder.InPrologue()) {
+		if (const auto found = state.static_samplers.find(sampler);
+		    found != state.static_samplers.end()) {
+			return found->second;
+		}
+		const auto sampler_id = state.builder.InFunctionPrologue([&] {
+			const auto pointer = DescriptorElementPointer(
+			    state, state.sampler_pointer_type, state.sampler_variable,
+			    ConstantU32(state, sampler), IR::DescriptorBindingKind::Samplers, sampler,
+			    "sampler descriptor array was not emitted");
+			const auto id = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpLoad, state.sampler_type, id, pointer);
+			return id;
+		});
+		state.static_samplers.emplace(sampler, sampler_id);
+		return sampler_id;
+	}
 	const auto pointer = DescriptorElementPointer(
 	    state, state.sampler_pointer_type, state.sampler_variable,
 	    array_index == 0u ? ConstantU32(state, sampler) : array_index,
