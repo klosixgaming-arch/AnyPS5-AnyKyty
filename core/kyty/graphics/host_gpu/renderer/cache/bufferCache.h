@@ -213,6 +213,7 @@ public:
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool CanRetireReplayPage(uint64_t address) const noexcept;
+	void               NoteHotReplayPage(uint64_t address) noexcept;
 	[[nodiscard]] bool TryReadAheadMirrored(uint64_t vaddr, void* data, uint64_t size) const noexcept;
 	struct ReadbackBulkStore {
 		uint64_t begin;
@@ -450,7 +451,10 @@ public:
 	[[nodiscard]] DeviceRelease ReleaseDeviceMemory();
 	[[nodiscard]] GuestMirror* GetGuestMirror() noexcept { return m_guest_mirror.get(); }
 	[[nodiscard]] const GuestHostView* GetGuestHostView() const noexcept { return m_host_view.get(); }
-	void BeginIndirectWrites() noexcept { m_indirect_writes_pending.fetch_add(1, std::memory_order_acq_rel); }
+	void BeginIndirectWrites() noexcept {
+		m_indirect_writes_pending.fetch_add(1, std::memory_order_acq_rel);
+		m_device_address_epoch.fetch_add(1, std::memory_order_release);
+	}
 	void EndIndirectWrites() noexcept { m_indirect_writes_pending.fetch_sub(1, std::memory_order_acq_rel); }
 	[[nodiscard]] bool IndirectWritesPending() const noexcept { return !MayMarkAhead(); }
 	void NoteDeviceAddressUse(BdaWriteTracking tracking = BdaWriteTracking::Unknown) noexcept {
@@ -560,13 +564,21 @@ private:
 	};
 	static constexpr size_t   MaxGuestReadPages     = 512;
 	static constexpr uint64_t GuestReadPageLifetime = 16384;
-	std::vector<GuestReadPage>   m_guest_read_pages;
-	std::unordered_set<uint64_t> m_hot_read_pages;
-	std::vector<uint64_t>        m_pending_proactive_pages;
-	uint64_t                     m_guest_reads = 0;
-	void                         NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end);
-	void                         NoteProactiveWrite(uint64_t vaddr, uint64_t size);
-	void                         RecordProactiveFeedback();
+	static constexpr uint32_t ProactiveRetireLease  = 128;
+	static constexpr size_t   HotReplaySlots        = 256;
+	std::array<std::atomic<uint64_t>, HotReplaySlots> m_hot_replay_slots {};
+	std::atomic<uint32_t>                             m_hot_replay_pending {0};
+	std::vector<GuestReadPage>             m_guest_read_pages;
+	std::unordered_map<uint64_t, uint32_t> m_hot_read_pages;
+	std::vector<uint64_t>                  m_pending_proactive_pages;
+	size_t                                 m_proactive_cursor = 0;
+	uint64_t                               m_guest_reads      = 0;
+	void                                   NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end);
+	void                                   PromoteHotReadPage(uint64_t page);
+	void                                   NoteProactiveWrite(uint64_t vaddr, uint64_t size);
+	void                                   RecordProactiveFeedback();
+	void                                   CompleteProactiveFeedback(std::span<const uint64_t> pages, uint64_t tick,
+	                                                                 uint64_t mapping_epoch, uint64_t bda_epoch);
 	void FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size);
 	void WaitReadbackQueueCopies();
 	void DrainHostCopies();

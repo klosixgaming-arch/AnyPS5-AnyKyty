@@ -102,21 +102,22 @@ struct ReplayStormSlot {
 };
 
 struct ReplayStormTracker {
-    static constexpr std::size_t   Slots          = 256u;
-    static constexpr std::uint64_t Threshold      = 256u;
-    static constexpr std::uint64_t WindowNs       = 50'000'000ull;
-    static constexpr std::uint64_t CooldownNs     = 50'000'000ull;
-    static constexpr std::uint64_t MaxCooldownNs  = 800'000'000ull;
-    static constexpr std::uint64_t BackoffResetNs = 2'000'000'000ull;
-    static constexpr std::uint64_t NeverRetired   = UINT64_MAX;
-    static constexpr std::uint64_t CooldownMask   = 7u;
-    static constexpr std::uint64_t MaxBackoff     = 4u;
+    static constexpr std::size_t   Slots            = 256u;
+    static constexpr std::uint64_t StormNotifyCount = 64u;
+    static constexpr std::uint64_t Threshold        = 256u;
+    static constexpr std::uint64_t WindowNs         = 50'000'000ull;
+    static constexpr std::uint64_t CooldownNs       = 50'000'000ull;
+    static constexpr std::uint64_t MaxCooldownNs    = 800'000'000ull;
+    static constexpr std::uint64_t BackoffResetNs   = 2'000'000'000ull;
+    static constexpr std::uint64_t NeverRetired     = UINT64_MAX;
+    static constexpr std::uint64_t CooldownMask     = 7u;
+    static constexpr std::uint64_t MaxBackoff       = 4u;
     static_assert((CooldownNs << MaxBackoff) == MaxCooldownNs);
 
     alignas(64) ReplayStormSlot slots[Slots];
 
-    template <typename NowNs, typename CanRetire>
-    bool ShouldRetire(std::uint64_t address, NowNs&& now_ns, CanRetire&& can_retire) {
+    template <typename NowNs, typename CanRetire, typename OnStorm>
+    bool ShouldRetire(std::uint64_t address, NowNs&& now_ns, CanRetire&& can_retire, OnStorm&& on_storm) {
         const std::uint64_t page  = address >> 12u;
         auto&               slot  = slots[(page ^ (page >> 8u) ^ (page >> 16u)) & (Slots - 1u)];
         const std::uint64_t prev  = slot.page_and_count.load(std::memory_order_relaxed);
@@ -129,6 +130,13 @@ struct ReplayStormTracker {
             slot.window_ns.store(now_ns(), std::memory_order_relaxed);
             slot.page_and_count.store((page << 12u) | count, std::memory_order_relaxed);
             return false;
+        }
+        if (count == StormNotifyCount) {
+            const std::uint64_t now   = now_ns();
+            const std::uint64_t start = slot.window_ns.load(std::memory_order_relaxed);
+            if (now >= start && now - start <= WindowNs) {
+                on_storm(address);
+            }
         }
         if (count >= Threshold) {
             const std::uint64_t now   = now_ns();
@@ -145,6 +153,7 @@ struct ReplayStormTracker {
             const bool first      = retirement == NeverRetired;
             if (first || (time >= last && time - last >= (CooldownNs << backoff))) {
                 if (!can_retire(address)) {
+                    on_storm(address);
                     slot.page_and_count.store((page << 12u) | (Threshold - 32u), std::memory_order_relaxed);
                     return false;
                 }
@@ -155,10 +164,21 @@ struct ReplayStormTracker {
                     slot.page_and_count.store(page << 12u, std::memory_order_relaxed);
                     return true;
                 }
+            } else if (((count - Threshold) & 31u) == 0u || count == 0xfffu) {
+                on_storm(address);
+                if (count > Threshold) {
+                    count = Threshold;
+                }
             }
         }
         slot.page_and_count.store((page << 12u) | count, std::memory_order_relaxed);
         return false;
+    }
+
+    template <typename NowNs, typename CanRetire>
+    bool ShouldRetire(std::uint64_t address, NowNs&& now_ns, CanRetire&& can_retire) {
+        return ShouldRetire(address, std::forward<NowNs>(now_ns), std::forward<CanRetire>(can_retire),
+                            [](std::uint64_t) {});
     }
 
     template <typename NowNs>
