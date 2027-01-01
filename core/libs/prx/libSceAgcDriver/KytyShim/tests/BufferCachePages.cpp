@@ -2300,9 +2300,17 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 				}
 			}
 			if (err == nullptr) {
-				buffers.FillClearedImage(range_img, fill_size, 0x00000000u);
-				if (!matches(range_img, fill_size, 0x00000000u)) {
-					err = "repeated FillClearedImage lost UniformBackingCache residency";
+				(void)buffers.ObtainRange(range_img, fill_size, false, false);
+				scheduler.Finish();
+				if (buffers.IsRegionCpuDirty(range_img, fill_size)) {
+					err = "ObtainRange did not clear CPU-dirty pages before FillClearedImage hit check";
+				} else {
+					buffers.FillClearedImage(range_img, fill_size, 0x00000000u);
+					if (!matches(range_img, fill_size, 0x00000000u)) {
+						err = "repeated FillClearedImage lost UniformBackingCache residency";
+					} else if (buffers.IsRegionCpuDirty(range_img, fill_size)) {
+						err = "FillClearedImage UniformBackingCache hit redundantly marked pages CPU-dirty";
+					}
 				}
 			}
 			if (err == nullptr) {
@@ -2349,15 +2357,27 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 					if (!matches(range_buf, fill_size, 0x00000000u)) {
 						err = "FillBuffer did not admit repeated fill range";
 					} else {
-						reinterpret_cast<volatile uint32_t*>(range_buf)[0] = 0x12345678u;
-						renderer.CollectHotPageWrites(range_buf, fill_size);
-						if (matches(range_buf, fill_size, 0x00000000u)) {
-							err = "guest CPU write did not invalidate FillBuffer UniformBackingCache entry";
+						(void)buffers.ObtainRange(range_buf, fill_size, false, false);
+						scheduler.Finish();
+						if (buffers.IsRegionCpuDirty(range_buf, fill_size)) {
+							err = "ObtainRange did not clear CPU-dirty pages before FillBuffer hit check";
 						} else {
 							buffers.FillBuffer(range_buf, fill_size, 0x00000000u, false);
-							if (reinterpret_cast<const uint32_t*>(range_buf)[0] != 0u ||
-							    matches(range_buf, fill_size, 0x00000000u)) {
-								err = "CPU-written FillBuffer range was re-admitted instead of staying denied";
+							if (buffers.IsRegionCpuDirty(range_buf, fill_size)) {
+								err = "FillBuffer UniformBackingCache hit redundantly marked pages CPU-dirty";
+							}
+						}
+						if (err == nullptr) {
+							reinterpret_cast<volatile uint32_t*>(range_buf)[0] = 0x12345678u;
+							renderer.CollectHotPageWrites(range_buf, fill_size);
+							if (matches(range_buf, fill_size, 0x00000000u)) {
+								err = "guest CPU write did not invalidate FillBuffer UniformBackingCache entry";
+							} else {
+								buffers.FillBuffer(range_buf, fill_size, 0x00000000u, false);
+								if (reinterpret_cast<const uint32_t*>(range_buf)[0] != 0u ||
+								    matches(range_buf, fill_size, 0x00000000u)) {
+									err = "CPU-written FillBuffer range was re-admitted instead of staying denied";
+								}
 							}
 						}
 					}
