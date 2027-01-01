@@ -155,8 +155,19 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
-	if (program.info.has_bitwise_xor) {
+	if (program.info.has_bitwise_xor || program.info.uses_gds ||
+	    MayWriteThroughDeviceAddresses(program)) {
 		return false;
+	}
+	for (const auto& image: program.info.images) {
+		if (image.written) {
+			return false;
+		}
+	}
+	for (const auto& self_sized: program.info.self_sized_buffers) {
+		if (self_sized.written) {
+			return false;
+		}
 	}
 	auto& cache  = buffer.GetContext().GetTextureCache();
 	bool  clears = false;
@@ -177,7 +188,7 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		const auto& resource = program.info.buffers[i];
 		if (!resource.written || resource.read) {
 			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-			if (cache.IsMeta(descriptor.Base48())) {
+			if (cache.OverlapsSurfaceMeta(descriptor.Base48(), descriptor.GetSize())) {
 				return false;
 			}
 		}
@@ -1442,8 +1453,11 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		return;
 	}
 	const auto& program = input_info.stage.module->info;
-	if (input_info.stage.resources->specialization_reads.empty()) {
-		(void)TryConsumeComputeMetaClear(input_info, buffer);
+	if (input_info.stage.resources->specialization_reads.empty() &&
+	    TryConsumeComputeMetaClear(input_info, buffer)) {
+		FlushDeferredDispatchBarrier();
+		ResetBindings();
+		return;
 	}
 	buffer.EndRendering();
 	Common::SkipLog::Request(0);
