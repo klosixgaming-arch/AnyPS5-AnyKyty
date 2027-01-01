@@ -2223,6 +2223,12 @@ struct MeshLayerSpecialization {
 	}
 };
 
+static bool RetryablePipelineRefusal(vk::Result result) noexcept {
+	return result != vk::Result::eSuccess && result != vk::Result::eErrorDeviceLost &&
+	       result != vk::Result::eErrorOutOfHostMemory && result != vk::Result::eErrorOutOfDeviceMemory &&
+	       result != vk::Result::ePipelineCompileRequired;
+}
+
 static bool FragmentReadsLayer(const ShaderModule* pixel) {
 	return pixel != nullptr &&
 	       std::ranges::any_of(pixel->info.info.inputs, [](const auto& input) {
@@ -2658,8 +2664,26 @@ public:
 		};
 		bool       cache_restored = false;
 		const bool verify         = !lookup && cache && m_graphics.pipeline_cache_lookup_enabled && GraphicsDefects::Drawing();
-		const auto result         = CreateAuditedPipeline(m_graphics, "graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
+		auto       result         = CreateAuditedPipeline(m_graphics, "graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
 		                                                  flags, out, create, verify, &cache_restored);
+		if (!lookup && cache && RetryablePipelineRefusal(result)) {
+			if (out) {
+				MemoryTelemetry::Destroy(m_graphics.device, out);
+				out = nullptr;
+			}
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-pipeline] retrying graphics pipeline without driver cache after {}\n",
+			    vk::to_string(result)));
+			pipeline_info.flags = flags;
+			result              = CreateLoggedGraphicsPipeline(m_graphics.device, nullptr, pipeline_info, out);
+			if (result == vk::Result::eSuccess && m_graphics.fn_get_shader_info && mesh && m_stages[3]) {
+				result = PadMeshPipeline(m_graphics, *m_stages[0], shader_stages[0], nullptr, pipeline_info, out,
+				                         m_key.static_params.mesh_layer_base,
+				                         m_key.static_params.mesh_layer_count);
+			}
+			m_restored = false;
+			return result;
+		}
 		m_restored = cache_restored;
 		if (!lookup && !cache_restored && cache && result == vk::Result::eSuccess) {
 			ShaderTls().driver_cache_written = true;
@@ -2755,7 +2779,8 @@ public:
 				create.flags = flags;
 				return CreateLoggedGraphicsPipeline(m_graphics.device, cache, create, handle, "graphics_library");
 			};
-			bool cache_restored = false;
+			bool cache_restored   = false;
+			bool retried_uncached = false;
 			if (binary) {
 				result = *binary;
 			} else if (lookup && (use_binary || !cache || !m_graphics.pipeline_cache_lookup_enabled)) {
@@ -2764,9 +2789,23 @@ public:
 				const bool verify =
 				    !lookup && cache && m_graphics.pipeline_cache_lookup_enabled && GraphicsDefects::Drawing();
 				result = CreateAuditedPipeline(m_graphics, "graphics_library", key, flags, handle, build, verify, &cache_restored);
-				if (cache_restored) m_restored = true;
+				if (!lookup && cache && RetryablePipelineRefusal(result)) {
+					if (handle) {
+						MemoryTelemetry::Destroy(m_graphics.device, handle);
+						handle = nullptr;
+					}
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "[kyty-gpl] retrying graphics pipeline library {} without driver cache after {}\n",
+					    static_cast<uint32_t>(part), vk::to_string(result)));
+					create.flags     = flags;
+					result           = CreateLoggedGraphicsPipeline(m_graphics.device, nullptr, create, handle, "graphics_library");
+					cache_restored   = false;
+					retried_uncached = true;
+				} else if (cache_restored) {
+					m_restored = true;
+				}
 			}
-			if (!lookup && !binary && !m_restored && cache && result == vk::Result::eSuccess) {
+			if (!lookup && !binary && !m_restored && !retried_uncached && cache && result == vk::Result::eSuccess) {
 				ShaderTls().driver_cache_written = true;
 			}
 		}
@@ -3295,13 +3334,30 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 			bool       cache_restored = false;
 			result = CreateAuditedPipeline(graphics, "compute", module.id, info.flags, pipeline.pipeline, create, verify,
 			                               &cache_restored);
-			if (!lookup && !cache_restored && driver_cache && result == vk::Result::eSuccess) {
+			if (!lookup && driver_cache && RetryablePipelineRefusal(result)) {
+				if (pipeline.pipeline) {
+					MemoryTelemetry::Destroy(graphics.device, pipeline.pipeline);
+					pipeline.pipeline = nullptr;
+				}
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[kyty-pipeline] retrying compute pipeline 0x{:016x} without driver cache after {}\n",
+				    module.info.shader_hash, vk::to_string(result)));
+				info.flags &= ~vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+				result = MemoryTelemetry::Create(graphics.device, nullptr, info, pipeline.pipeline);
+			} else if (!lookup && !cache_restored && driver_cache && result == vk::Result::eSuccess) {
 				ShaderTls().driver_cache_written = true;
 			}
 		}
 #else
 		result = MemoryTelemetry::Create(graphics.device, driver_cache, info, pipeline.pipeline);
-		if (!lookup && driver_cache && result == vk::Result::eSuccess) {
+		if (!lookup && driver_cache && RetryablePipelineRefusal(result)) {
+			if (pipeline.pipeline) {
+				MemoryTelemetry::Destroy(graphics.device, pipeline.pipeline);
+				pipeline.pipeline = nullptr;
+			}
+			info.flags &= ~vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+			result = MemoryTelemetry::Create(graphics.device, nullptr, info, pipeline.pipeline);
+		} else if (!lookup && driver_cache && result == vk::Result::eSuccess) {
 			ShaderTls().driver_cache_written = true;
 		}
 #endif
