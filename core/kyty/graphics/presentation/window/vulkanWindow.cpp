@@ -515,8 +515,20 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 			graphics.memory_priority_ext_enabled = true;
 		}
 	}
-	std::fprintf(stderr, "Vulkan memory priority: priority=%s pageable=false\n",
-	             graphics.memory_priority_ext_enabled ? "true" : "false");
+	vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_memory_feature {};
+	bool pageable_device_local_memory_enabled = false;
+	if (graphics.memory_priority_ext_enabled &&
+	    HasExtension(available_extensions, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME)) {
+		vk::PhysicalDeviceFeatures2 query {.pNext = &pageable_memory_feature};
+		physical_device.getFeatures2(&query);
+		if (pageable_memory_feature.pageableDeviceLocalMemory == VK_TRUE) {
+			add(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+			pageable_device_local_memory_enabled = true;
+		}
+	}
+	std::fprintf(stderr, "Vulkan memory priority: priority=%s pageable=%s\n",
+	             graphics.memory_priority_ext_enabled ? "true" : "false",
+	             pageable_device_local_memory_enabled ? "true" : "false");
 	if (add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
 		vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceExternalMemoryHostPropertiesEXT> host_properties;
 		physical_device.getProperties2(&host_properties.get<vk::PhysicalDeviceProperties2>());
@@ -1070,6 +1082,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		memory_priority_feature.memoryPriority = VK_TRUE;
 		memory_priority_feature.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext = &memory_priority_feature;
+		if (pageable_device_local_memory_enabled) {
+			pageable_memory_feature.pageableDeviceLocalMemory = VK_TRUE;
+			pageable_memory_feature.pNext = const_cast<void*>(device_info.pNext);
+			device_info.pNext = &pageable_memory_feature;
+		}
 	}
 	vk::DeviceDeviceMemoryReportCreateInfoEXT report {};
 	if (report_feature.deviceMemoryReport) {
