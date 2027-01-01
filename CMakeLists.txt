@@ -1374,6 +1374,9 @@ if(BUILD_TESTING)
         add_test(NAME kyty_precache_selection COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_precache_selection.py)
         set_tests_properties(kyty_precache_selection PROPERTIES TIMEOUT 30)
+        add_test(NAME kyty_precache_passes COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_precache_passes.py)
+        set_tests_properties(kyty_precache_passes PROPERTIES TIMEOUT 30)
         add_test(NAME kyty_elf_shader_bindings COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_elf_shader_bindings.py)
         set_tests_properties(kyty_elf_shader_bindings PROPERTIES TIMEOUT 30)

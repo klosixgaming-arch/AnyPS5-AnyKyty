@@ -196,7 +196,16 @@ systemd-run --user --scope -p MemoryMax=32G -p MemorySwapMax=0 -- \
 
 - `28800` is the longest run in seconds. A run that reaches it stops cleanly and writes what it did.
 - `--compute-binaries` also stores the driver's binary for every large compute pipeline, so the game loads it instead of compiling. `--binary-index` records which binaries the run needs, for [housekeeping](#7-keep-the-result).
-- `KYTY_PRECACHE_WORKERS` (default: every free CPU) and `KYTY_PRECACHE_DRIVER_JOBS` (1 to 6 compute compilations at once) cap the work. Lower them if the machine becomes unusable.
+- `--workers N` and `--driver-jobs N` (accepting 1 to 1024; or `KYTY_PRECACHE_WORKERS` and `KYTY_PRECACHE_DRIVER_JOBS`, with `KYTY_PRECACHE_DRIVER_JOBS` clamped to 1 to 6) cap the work. When neither is set, `kyty_precache` defaults to at most 4 simultaneous compute compilations across all vendors, with at most 4 workers on the AMD proprietary driver and `min(half-cores, 6)` workers on other drivers, to avoid memory spikes.
+- `tools/precache/precache driver <work>` runs selective, size-ordered, or time-boxed passes without modifying the stored manifest:
+  - `--stage graphics|compute|all` cooks only graphics stages, only compute shaders, or everything.
+  - `--from-kpm <manifest>` cooks only modules whose code hashes appear in that session manifest (useful after a driver or stamp update).
+  - `--select <hashes>` cooks only modules listed in a 16-hex hash file.
+  - `--max-words <N>` and `--size-order` skip oversized modules or cook smaller shaders first.
+  - `--budget <seconds>` stops cleanly after the given time budget and saves progress for resumption.
+  - Example fast graphics-only pass: `python3 tools/precache/precache --binary $BUILD/precache-tool/kyty_precache driver $WORK --stage graphics`
+  - Example session re-cook: `python3 tools/precache/precache --binary $BUILD/precache-tool/kyty_precache driver $WORK --from-kpm $GAME/_PipelineCache/${STEM}.kpm --compute-binaries`
+  - Example resumable size-tiered pass: `python3 tools/precache/precache --binary $BUILD/precache-tool/kyty_precache driver $WORK --max-words 1600 --size-order --budget 3600 --compute-binaries`
 - On Windows, run `python tools/precache/precook_gui.py --binary <kyty_precache.exe> --work <folder>` instead: it starts the same process in a window with a progress display and a Stop and save button.
 - Do not run a game while it works.
 

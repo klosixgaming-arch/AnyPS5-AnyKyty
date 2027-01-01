@@ -500,7 +500,7 @@ def prepare_compute_input(item, data, root, binary, signatures, decompress, resu
                 command.append('--maintenance8')
             if digest in signatures:
                 recorded = work / 'signatures.kpm'
-                recorded.write_text('# kyty pipeline manifest v1\n' + ''.join(signatures[digest]))
+                recorded.write_text('# kyty pipeline manifest v1\n' + ''.join(signatures[digest]), encoding='utf-8', newline='\n')
                 command.append(recorded)
             status = run_guarded(command, work, log, payload)
         outcomes.append((status, None))
@@ -596,7 +596,7 @@ def prepare(args, binary):
     if recipes:
         raise ValueError(f'{len(recipes)} code records unavailable')
     manifest = cache / (args.store.stem + '.compute.kpm')
-    manifest.write_text('# kyty pipeline manifest v1\n' + ''.join(line + '\n' for line in sorted(modules)))
+    manifest.write_text('# kyty pipeline manifest v1\n' + ''.join(line + '\n' for line in sorted(modules)), encoding='utf-8', newline='\n')
     if dropped:
         print(f'warning: {dropped} prepared compute modules produced no SPIR-V', file=sys.stderr, flush=True)
     summary = f'{len(modules)} modules, recipe status {dict(sorted(counts.items()))}'
@@ -608,7 +608,7 @@ def prepare(args, binary):
     return int(not modules or (selected is not None and counts[65] != 0) or any(k not in (0, 65) for k in counts))
 
 
-def excluded_device(policy_path, cache):
+def excluded_device(policy_path, cache, manifest_dir=None, scan_manifests=True, scan_stores=True):
     policy = json.loads(policy_path.read_text())
     key = policy['device']
     if policy.get('version') != 1 or not re.fullmatch(r'KytyPC2:(?:[0-9a-f]{8}:){3}[0-9a-f]{32}', key):
@@ -618,17 +618,21 @@ def excluded_device(policy_path, cache):
         raise ValueError('invalid program in driver exclusion policy')
     if not denied:
         return None
-    for manifest in cache.glob('*.kpm'):
-        with manifest.open() as rows:
-            for row in rows:
-                if row.startswith('M ') and ' cs ' in row:
-                    match = re.search(r'\bcode=([0-9a-f]{16})\b', row)
-                    if match and match[1] in denied:
-                        return key
+    if scan_manifests:
+        manifest_root = manifest_dir if manifest_dir is not None else cache
+        for manifest in manifest_root.glob('*.kpm'):
+            with manifest.open() as rows:
+                for row in rows:
+                    if row.startswith('M ') and ' cs ' in row:
+                        match = re.search(r'\bcode=([0-9a-f]{16})\b', row)
+                        if match and match[1] in denied:
+                            return key
     header = bytes.fromhex(policy['shader_header'])
     if len(header) not in (26, 34, 37, 50):
         raise ValueError('invalid shader store header in driver exclusion policy')
     decompress = zstd_decoder()
+    if not scan_stores:
+        return None
     for store in cache.glob('*.shaders'):
         with store.open('rb') as stream:
             if stream.read(len(header)) != header:
@@ -649,13 +653,434 @@ def excluded_device(policy_path, cache):
     return None
 
 
+def code_word_counts(path):
+    counts = {}
+    file_size = path.stat().st_size
+    with path.open('rb') as stream:
+        if stream.read(8) != struct.pack('<Q', 0x3145444F4359544B):
+            raise ValueError(f'invalid code store {path}')
+        while header := stream.read(16):
+            if len(header) != 16:
+                raise ValueError(f'truncated code record in {path}')
+            digest, words, compressed = struct.unpack('<QII', header)
+            if not words or not compressed:
+                raise ValueError(f'invalid code record in {path}')
+            if stream.tell() + compressed > file_size:
+                raise ValueError(f'truncated code record payload in {path}')
+            stream.seek(compressed, os.SEEK_CUR)
+            if digest == 0:
+                continue
+            counts[f'{digest:016x}'] = words
+    return counts
+
+
+def manifest_program_hashes(path):
+    hashes = set()
+    with path.open(encoding='utf-8') as stream:
+        if stream.readline().strip() != '# kyty pipeline manifest v1':
+            raise ValueError(f'unsupported pipeline manifest {path}')
+        for line in stream:
+            if line.startswith('M '):
+                hashes.update(re.findall(r'\b(?:code|back)=([0-9a-f]{16})\b', line))
+    return hashes
+
+
+def read_hash_selection(path):
+    selected = set()
+    for raw in path.read_text(encoding='utf-8').splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        for token in line.split():
+            if not re.fullmatch(r'[0-9a-fA-F]{16}', token):
+                raise ValueError(f'invalid program hash {token!r} in {path}')
+            selected.add(token.lower())
+    return selected
+
+
+def filter_manifest(lines, stage='all', max_words=None, size_order=False,
+                    kpm_hashes=None, select_hashes=None, word_counts=None):
+    header = None
+    modules = {}
+    pipelines = []
+    seen_pipelines = set()
+    layouts = {}
+    for raw in lines:
+        line = raw.rstrip('\r\n')
+        if not line:
+            continue
+        if header is None:
+            if line != '# kyty pipeline manifest v1':
+                raise ValueError('unsupported pipeline manifest')
+            header = line
+            continue
+        if line == header:
+            continue
+        if line.startswith('M '):
+            parts = line.split()
+            if len(parts) < 3:
+                raise ValueError(f'invalid module line: {line}')
+            modules.setdefault(parts[1], line)
+        elif line.startswith('P '):
+            if line not in seen_pipelines:
+                seen_pipelines.add(line)
+                pipelines.append(line)
+        elif line.startswith('T '):
+            parts = line.split()
+            if len(parts) < 2:
+                raise ValueError(f'invalid layout line: {line}')
+            layouts.setdefault(parts[1], line)
+    if header is None:
+        raise ValueError('unsupported pipeline manifest')
+
+    kept_modules = []
+    cs_shape_counts = Counter()
+    cs_total = 0
+    for mid, line in modules.items():
+        parts = line.split()
+        mod_stage = parts[2]
+        if stage == 'compute' and mod_stage != 'cs':
+            continue
+        if stage == 'graphics' and mod_stage == 'cs':
+            continue
+        code_match = re.search(r'\bcode=([0-9a-f]{16})\b', line)
+        primary = code_match[1] if code_match else None
+        all_hashes = re.findall(r'\b(?:code|back)=([0-9a-f]{16})\b', line)
+        if kpm_hashes is not None:
+            if not all_hashes or not all(h in kpm_hashes for h in all_hashes):
+                continue
+        if select_hashes is not None:
+            if primary is None or primary not in select_hashes:
+                continue
+        mod_words = None
+        if word_counts is not None and all_hashes:
+            if all(h in word_counts for h in all_hashes):
+                mod_words = sum(word_counts[h] for h in all_hashes)
+        if max_words is not None:
+            if mod_words is None or mod_words > max_words:
+                continue
+        sort_words = mod_words if mod_words is not None else sys.maxsize
+        shape = None
+        if mod_stage == 'cs':
+            threads_match = re.search(r'\bt=([0-9]+,[0-9]+,[0-9]+)\b', line)
+            lds_match = re.search(r'\blds=([0-9]+)\b', line)
+            shape = (threads_match[1] if threads_match else '', int(lds_match[1]) if lds_match else 0)
+            cs_shape_counts[shape] += 1
+            cs_total += 1
+        kept_modules.append((mod_stage, shape, sort_words, mid, primary, line))
+
+    dominant_shapes = {s for s, count in cs_shape_counts.items() if count * 2 > cs_total}
+    ranked_modules = []
+    hash_min_key = {}
+    for mod_stage, shape, sort_words, mid, primary, line in kept_modules:
+        stage_rank = 0 if mod_stage != 'cs' else 1
+        if mod_stage == 'cs':
+            tier = 0 if sort_words <= 512 else (2 if shape in dominant_shapes else 1)
+        else:
+            tier = 0
+        key = (stage_rank, tier, sort_words)
+        ranked_modules.append((key, mid, primary, line))
+        if primary is not None:
+            previous = hash_min_key.get(primary)
+            if previous is None or key < previous:
+                hash_min_key[primary] = key
+
+    kept_ids = {mid for _, mid, _, _ in ranked_modules}
+    if size_order:
+        ranked_modules.sort(key=lambda item: (item[0], item[1]))
+    kept_pipelines = []
+    if stage != 'compute':
+        for line in pipelines:
+            refs = set(re.findall(r'(?:^|\s)(?:v|h|d|p)=([^\s]+)', line))
+            if refs and refs <= kept_ids:
+                kept_pipelines.append(line)
+    kept_layouts = [layouts[key] for key in sorted(layouts)] if stage != 'compute' else []
+    ordered_hashes = ([h for h, _ in sorted(hash_min_key.items(), key=lambda item: (item[1], item[0]))]
+                      if size_order else [])
+    output_lines = [header, *(item[3] for item in ranked_modules), *kept_pipelines, *kept_layouts]
+    manifest_text = '\n'.join(output_lines) + '\n'
+    stats = {
+        'modules_in': len(modules),
+        'modules_out': len(ranked_modules),
+        'pipelines_in': len(pipelines),
+        'pipelines_out': len(kept_pipelines),
+        'layouts_out': len(kept_layouts),
+    }
+    return manifest_text, stats, ordered_hashes
+
+
+def read_manifest_lines(paths):
+    lines = []
+    for path in paths:
+        content = path.read_text(encoding='utf-8').splitlines()
+        if not content or content[0].strip() != '# kyty pipeline manifest v1':
+            raise ValueError(f'unsupported pipeline manifest {path}')
+        lines.extend(content)
+    return lines
+
+
+def filter_manifests(paths, stage='all', max_words=None, size_order=False,
+                     kpm_hashes=None, select_hashes=None, word_counts=None):
+    header = '# kyty pipeline manifest v1'
+    parsed = []
+    cs_shape_counts = Counter()
+    cs_total = 0
+    total_modules_in = 0
+    total_pipelines_in = 0
+    for path in paths:
+        content = path.read_text(encoding='utf-8').splitlines()
+        if not content or content[0].strip() != header:
+            raise ValueError(f'unsupported pipeline manifest {path}')
+        modules = {}
+        pipelines = []
+        seen_pipelines = set()
+        layouts = {}
+        for raw in content[1:]:
+            line = raw.rstrip('\r\n')
+            if not line or line == header:
+                continue
+            if line.startswith('M '):
+                parts = line.split()
+                if len(parts) < 3:
+                    raise ValueError(f'invalid module line: {line}')
+                modules.setdefault(parts[1], line)
+            elif line.startswith('P '):
+                if line not in seen_pipelines:
+                    seen_pipelines.add(line)
+                    pipelines.append(line)
+            elif line.startswith('T '):
+                parts = line.split()
+                if len(parts) < 2:
+                    raise ValueError(f'invalid layout line: {line}')
+                layouts.setdefault(parts[1], line)
+        total_modules_in += len(modules)
+        total_pipelines_in += len(pipelines)
+        kept = []
+        for mid, line in modules.items():
+            parts = line.split()
+            mod_stage = parts[2]
+            if stage == 'compute' and mod_stage != 'cs':
+                continue
+            if stage == 'graphics' and mod_stage == 'cs':
+                continue
+            code_match = re.search(r'\bcode=([0-9a-f]{16})\b', line)
+            primary = code_match[1] if code_match else None
+            all_hashes = re.findall(r'\b(?:code|back)=([0-9a-f]{16})\b', line)
+            if kpm_hashes is not None:
+                if not all_hashes or not all(h in kpm_hashes for h in all_hashes):
+                    continue
+            if select_hashes is not None:
+                if primary is None or primary not in select_hashes:
+                    continue
+            mod_words = None
+            if word_counts is not None and all_hashes:
+                if all(h in word_counts for h in all_hashes):
+                    mod_words = sum(word_counts[h] for h in all_hashes)
+            if max_words is not None:
+                if mod_words is None or mod_words > max_words:
+                    continue
+            sort_words = mod_words if mod_words is not None else sys.maxsize
+            shape = None
+            if mod_stage == 'cs':
+                threads_match = re.search(r'\bt=([0-9]+,[0-9]+,[0-9]+)\b', line)
+                lds_match = re.search(r'\blds=([0-9]+)\b', line)
+                shape = (threads_match[1] if threads_match else '', int(lds_match[1]) if lds_match else 0)
+                cs_shape_counts[shape] += 1
+                cs_total += 1
+            kept.append((mod_stage, shape, sort_words, mid, primary, line))
+        parsed.append((path.name, kept, pipelines, layouts))
+
+    dominant_shapes = {s for s, count in cs_shape_counts.items() if count * 2 > cs_total}
+    hash_min_key = {}
+    filtered_by_name = {}
+    total_modules_out = 0
+    total_pipelines_out = 0
+    total_layouts_out = 0
+    for name, kept, pipelines, layouts in parsed:
+        ranked = []
+        for mod_stage, shape, sort_words, mid, primary, line in kept:
+            stage_rank = 0 if mod_stage != 'cs' else 1
+            if mod_stage == 'cs':
+                tier = 0 if sort_words <= 512 else (2 if shape in dominant_shapes else 1)
+            else:
+                tier = 0
+            key = (stage_rank, tier, sort_words)
+            ranked.append((key, mid, primary, line))
+            if primary is not None:
+                previous = hash_min_key.get(primary)
+                if previous is None or key < previous:
+                    hash_min_key[primary] = key
+        if size_order:
+            ranked.sort(key=lambda item: (item[0], item[1]))
+        file_kept_ids = {mid for _, _, _, mid, _, _ in kept}
+        kept_pipelines = []
+        if stage != 'compute':
+            for line in pipelines:
+                refs = set(re.findall(r'(?:^|\s)(?:v|h|d|p)=([^\s]+)', line))
+                if refs and refs <= file_kept_ids:
+                    kept_pipelines.append(line)
+        kept_layouts = [layouts[key] for key in sorted(layouts)] if stage != 'compute' else []
+        if ranked or kept_pipelines or kept_layouts:
+            out_lines = [header, *(item[3] for item in ranked), *kept_pipelines, *kept_layouts]
+            filtered_by_name[name] = '\n'.join(out_lines) + '\n'
+        total_modules_out += len(ranked)
+        total_pipelines_out += len(kept_pipelines)
+        total_layouts_out += len(kept_layouts)
+    ordered_hashes = ([h for h, _ in sorted(hash_min_key.items(), key=lambda item: (item[1], item[0]))]
+                      if size_order else [])
+    stats = {
+        'modules_in': total_modules_in,
+        'modules_out': total_modules_out,
+        'pipelines_in': total_pipelines_in,
+        'pipelines_out': total_pipelines_out,
+        'layouts_out': total_layouts_out,
+    }
+    return filtered_by_name, stats, ordered_hashes
+
+
+@contextmanager
+def staged_pass_manifest_dir(root, cache_dir, stem, filtered_by_name, ordered_hashes):
+    with tempfile.TemporaryDirectory(dir=root, prefix='.pass-manifests-') as stage_dir:
+        stage_root = Path(stage_dir)
+        for name, text in filtered_by_name.items():
+            (stage_root / name).write_text(text, encoding='utf-8', newline='\n')
+        stage_use = stage_root / f'{stem}.use'
+        if ordered_hashes:
+            stage_use.write_text('# kyty shader use order v1\nS\n' + '\n'.join(ordered_hashes) + '\n',
+                                 encoding='utf-8', newline='\n')
+        else:
+            existing_use = cache_dir / f'{stem}.use'
+            if existing_use.is_file():
+                shutil.copy2(existing_use, stage_use)
+        yield stage_root
+
+
+def detect_driver_cache_inputs(cache_dir, title_override=None, version_override=None):
+    code_files = sorted(cache_dir.glob('*.code'))
+    stem = None
+    if len(code_files) == 1:
+        stem = code_files[0].stem
+    elif len(code_files) > 1:
+        raise ValueError(f'multiple .code files in {cache_dir}')
+    candidate_names = []
+    if stem is not None:
+        for suffix in ('.shared.kpm', '.compute.kpm', '.graphics.kpm', '.kpm'):
+            path = cache_dir / f'{stem}{suffix}'
+            if path.is_file() or os.path.islink(path):
+                candidate_names.append(path)
+    else:
+        compound_suffixes = ('.shared.kpm', '.compute.kpm', '.graphics.kpm')
+        seen = set()
+        stems = set()
+        for suffix in (*compound_suffixes, '.kpm'):
+            found = sorted(p for p in cache_dir.glob(f'*{suffix}') if p.is_file() or os.path.islink(p))
+            for path in found:
+                if suffix == '.kpm' and path.name.endswith(compound_suffixes):
+                    continue
+                if path in seen:
+                    continue
+                seen.add(path)
+                candidate_names.append(path)
+                stems.add(path.name.removesuffix(suffix))
+        if len(stems) > 1:
+            raise ValueError(f'multiple manifest title stems in {cache_dir}: {sorted(stems)}')
+        if stems:
+            stem = next(iter(stems))
+    if stem is None or not candidate_names:
+        raise ValueError(f'no pipeline manifest found in {cache_dir}')
+    if '_' in stem:
+        stem_title, stem_version = stem.rsplit('_', 1)
+    else:
+        stem_title, stem_version = stem, ''
+    title = title_override if title_override is not None else stem_title
+    version = version_override if version_override is not None else stem_version
+    return stem, title, version, candidate_names, code_files[0] if code_files else None
+
+
+def link_rt_stats_input(source, target):
+    if os.name == 'nt':
+        os.link(source, target)
+    else:
+        target.symlink_to(Path('..') / source.name)
+
+
+@contextmanager
+def staged_rt_stats_inputs(cache_dir, manifests, stem, filtering):
+    profile = cache_dir / 'rt-stats'
+    profile.mkdir(exist_ok=True)
+    code_source = cache_dir / f'{stem}.code'
+    if code_source.is_file():
+        code_target = profile / code_source.name
+        try:
+            link_rt_stats_input(code_source, code_target)
+        except FileExistsError:
+            pass
+    if not filtering:
+        for manifest in manifests:
+            if manifest.is_file():
+                try:
+                    link_rt_stats_input(manifest, profile / manifest.name)
+                except FileExistsError:
+                    pass
+        use_source = cache_dir / f'{stem}.use'
+        if use_source.is_file():
+            try:
+                link_rt_stats_input(use_source, profile / use_source.name)
+            except FileExistsError:
+                pass
+    yield profile
+
+
 def driver(args, binary):
     root = args.work.resolve(strict=True)
-    if root.parent != binary.parent or not root.name.startswith(('compute-', 'graphics-')):
-        raise ValueError('expected a private preparation directory')
-    suffix = '.graphics.kpm' if root.name.startswith('graphics-') else '.compute.kpm'
-    manifest, = (root / '_PipelineCache').glob('*' + suffix)
-    title, version = manifest.name.removesuffix(suffix).rsplit('_', 1)
+    cache_dir = root / '_PipelineCache'
+    if not cache_dir.is_dir():
+        raise ValueError(f'expected _PipelineCache directory under {root}')
+    stem, title, version, manifests, code_path = detect_driver_cache_inputs(
+        cache_dir, getattr(args, 'title', None), getattr(args, 'version', None))
+    stage = getattr(args, 'stage', 'all')
+    max_words = getattr(args, 'max_words', None)
+    size_order = getattr(args, 'size_order', False)
+    from_kpm = getattr(args, 'from_kpm', []) or []
+    select_path = getattr(args, 'select', None)
+    budget = getattr(args, 'budget', 28800)
+    cli_workers = getattr(args, 'workers', None)
+    cli_driver_jobs = getattr(args, 'driver_jobs', None)
+    legacy_jobs = getattr(args, 'jobs', None)
+    if cli_workers is not None and not 1 <= cli_workers <= 1024:
+        raise ValueError('--workers must be from 1 to 1024')
+    if cli_driver_jobs is not None and not 1 <= cli_driver_jobs <= 1024:
+        raise ValueError('--driver-jobs must be from 1 to 1024')
+    if not 1 <= budget <= 2147483647:
+        raise ValueError('--budget must be from 1 to 2147483647')
+    if getattr(args, 'title', None) is not None or getattr(args, 'version', None) is not None:
+        expected_stem = f'{title}_{version}' if version else title
+        if expected_stem != stem:
+            raise ValueError(f'--title/--version stem {expected_stem!r} does not match cache stem {stem!r}')
+    filtering = (stage != 'all' or max_words is not None or size_order or bool(from_kpm) or select_path is not None)
+    filtered_by_name = None
+    ordered_hashes = []
+    if filtering:
+        kpm_hashes = set()
+        if from_kpm:
+            for kpm in from_kpm:
+                kpm_hashes.update(manifest_program_hashes(kpm))
+        else:
+            kpm_hashes = None
+        select_hashes = read_hash_selection(select_path) if select_path is not None else None
+        word_counts = None
+        if max_words is not None or size_order:
+            if code_path is None:
+                raise ValueError(f'--max-words and --size-order require a .code store in {cache_dir}')
+            word_counts = code_word_counts(code_path)
+        filtered_by_name, stats, ordered_hashes = filter_manifests(
+            manifests, stage=stage, max_words=max_words, size_order=size_order,
+            kpm_hashes=kpm_hashes, select_hashes=select_hashes, word_counts=word_counts)
+        print(f"precache: pass filter kept {stats['modules_out']}/{stats['modules_in']} modules, "
+              f"{stats['pipelines_out']}/{stats['pipelines_in']} pipelines", flush=True)
+        if stats['modules_out'] == 0:
+            print('precache: no modules match the selected pass filters', file=sys.stderr)
+            return 65
     cache = root / 'driver-cache'
     cache.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(('KYTY_', '__GL_SHADER_DISK_CACHE', 'MESA_SHADER_CACHE'))}
@@ -665,41 +1090,96 @@ def driver(args, binary):
             env[key] = os.environ[key]
     if args.four_job_marker:
         env['KYTY_PRECACHE_FOUR_JOB_MARKER'] = str(args.four_job_marker.resolve())
-    workers = args.jobs + 2
-    env.update(KYTY_PRECACHE_CPUS=str(2 * workers), KYTY_PRECACHE_DRIVER_JOBS=str(args.jobs),
-               __GL_SHADER_DISK_CACHE_PATH=str(cache), MESA_SHADER_CACHE_DIR=str(cache), XDG_CACHE_HOME=str(cache))
-    with gpu_lock(args.gpu_lock), (root / 'driver.log').open('ab') as log:
-        input_dirs = [manifest.parent]
-        if env.get('KYTY_RT_STATS', '0') not in ('', '0') and env.get('KYTY_NATIVE_RT') != '0':
-            profile = manifest.parent / 'rt-stats'
-            profile.mkdir(exist_ok=True)
-            for source in (manifest, manifest.parent / f'{title}_{version}.code'):
-                target = profile / source.name
-                if source.is_file():
-                    try:
-                        if os.name == 'nt':
-                            os.link(source, target)
-                        else:
-                            target.symlink_to(Path('..') / source.name)
-                    except FileExistsError:
-                        pass
-            input_dirs.append(profile)
-        command = [binary, root, title, version, '28800']
-        if args.modules_only:
-            command.append('--modules-only')
-        else:
-            policy = args.denylist or binary.parent / 'driver-deny.json'
-            if args.denylist or policy.exists():
-                for directory in input_dirs:
-                    device = excluded_device(policy, directory)
-                    if device:
-                        command.extend(['--exclude-device', device])
-                        break
-        if os.name == 'nt':
-            with tempfile.TemporaryDirectory(dir=root) as control:
-                env['KYTY_PRECACHE_STOP_MARKER'] = str(Path(control) / 'stop')
+    if legacy_jobs is not None:
+        workers = legacy_jobs + 2
+        env['KYTY_PRECACHE_CPUS'] = str(2 * workers)
+        env['KYTY_PRECACHE_DRIVER_JOBS'] = str(legacy_jobs)
+    else:
+        for key in ('KYTY_PRECACHE_WORKERS', 'KYTY_PRECACHE_DRIVER_JOBS', 'KYTY_PRECACHE_CPUS'):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    env.update(__GL_SHADER_DISK_CACHE_PATH=str(cache), MESA_SHADER_CACHE_DIR=str(cache), XDG_CACHE_HOME=str(cache))
+    lock_path = args.gpu_lock if args.gpu_lock is not None else root / '.gpu.lock'
+    with gpu_lock(lock_path), (root / 'driver.log').open('ab') as log:
+        use_rt_stats = env.get('KYTY_RT_STATS', '0') not in ('', '0') and env.get('KYTY_NATIVE_RT') != '0'
+        @contextmanager
+        def maybe_staged():
+            if filtering:
+                with staged_pass_manifest_dir(root, cache_dir, stem, filtered_by_name, ordered_hashes) as stage_dir:
+                    yield stage_dir
+            else:
+                yield None
+        @contextmanager
+        def maybe_rt_stats():
+            if use_rt_stats:
+                with staged_rt_stats_inputs(cache_dir, manifests, stem, filtering) as profile:
+                    yield profile
+            else:
+                yield None
+        with maybe_staged() as stage_dir, maybe_rt_stats() as profile:
+            if stage_dir is not None:
+                input_dirs = [(cache_dir, stage_dir, True, True)]
+            else:
+                input_dirs = [(cache_dir, cache_dir, True, True)]
+            if profile is not None:
+                input_dirs.append((profile, profile, stage_dir is None, True))
+            command = [binary, root, title, version, str(budget)]
+            if stage_dir is not None:
+                command.extend(['--manifest-dir', stage_dir])
+            if getattr(args, 'expected_device', None):
+                command.extend(['--expected-device', args.expected_device])
+            if args.modules_only:
+                command.append('--modules-only')
+            else:
+                if getattr(args, 'compute_binaries', False):
+                    command.append('--compute-binaries')
+                if getattr(args, 'binary_index', False):
+                    command.append('--binary-index')
+                policy = args.denylist or binary.parent / 'driver-deny.json'
+                if args.denylist or policy.exists():
+                    for store_dir, kpm_dir, scan_manifests, scan_stores in input_dirs:
+                        device = excluded_device(policy, store_dir, manifest_dir=kpm_dir,
+                                                 scan_manifests=scan_manifests, scan_stores=scan_stores)
+                        if device:
+                            command.extend(['--exclude-device', device])
+                            break
+            if cli_workers is not None:
+                command.extend(['--workers', str(cli_workers)])
+            if cli_driver_jobs is not None:
+                command.extend(['--driver-jobs', str(cli_driver_jobs)])
+            existing_stop = os.environ.get('KYTY_PRECACHE_STOP_MARKER')
+            if existing_stop:
+                env['KYTY_PRECACHE_STOP_MARKER'] = existing_stop
                 return run_guarded(command, root, log, env=env)
-        return run_guarded(command, root, log, env=env)
+            if os.name == 'nt':
+                with tempfile.TemporaryDirectory(dir=root) as control:
+                    env['KYTY_PRECACHE_STOP_MARKER'] = str(Path(control) / 'stop')
+                    return run_guarded(command, root, log, env=env)
+            return run_guarded(command, root, log, env=env)
+
+
+def filter_command(args):
+    word_counts = code_word_counts(args.store) if (args.max_words is not None or args.size_order) else None
+    kpm_hashes = set()
+    if args.from_kpm:
+        for kpm in args.from_kpm:
+            kpm_hashes.update(manifest_program_hashes(kpm))
+    else:
+        kpm_hashes = None
+    select_hashes = read_hash_selection(args.select) if args.select is not None else None
+    lines = read_manifest_lines([args.manifest])
+    manifest_text, stats, ordered_hashes = filter_manifest(
+        lines, stage=args.stage, max_words=args.max_words, size_order=args.size_order,
+        kpm_hashes=kpm_hashes, select_hashes=select_hashes, word_counts=word_counts)
+    args.output.write_text(manifest_text, encoding='utf-8', newline='\n')
+    if args.use_order is not None:
+        if not ordered_hashes:
+            ordered_hashes = sorted(set(re.findall(r'\bcode=([0-9a-f]{16})\b', manifest_text)))
+        args.use_order.write_text('# kyty shader use order v1\nS\n' + '\n'.join(ordered_hashes) + '\n',
+                                  encoding='utf-8', newline='\n')
+    print(f"precache: filtered {stats['modules_out']}/{stats['modules_in']} modules, "
+          f"{stats['pipelines_out']}/{stats['pipelines_in']} pipelines")
+    return 0
 
 
 def main():
@@ -754,15 +1234,66 @@ def main():
     graphics.add_argument('output', type=Path, help='new graphics-* directory beside the driver tool')
     graphics.add_argument('--effects', type=Path, action='append', default=[],
                           help='effect state manifest from graphics-precache/effects.py')
+    flt = commands.add_parser('filter', help='filter and sort a pipeline manifest without running the GPU')
+    flt.add_argument('store', type=Path)
+    flt.add_argument('manifest', type=Path)
+    flt.add_argument('--output', type=Path, required=True)
+    flt.add_argument('--use-order', type=Path)
+    flt.add_argument('--stage', choices=('graphics', 'compute', 'all'), default='all')
+    flt.add_argument('--max-words', type=int)
+    flt.add_argument('--size-order', action='store_true')
+    flt.add_argument('--from-kpm', type=Path, action='append', default=[])
+    flt.add_argument('--select', type=Path)
     gpu = commands.add_parser('driver')
     gpu.add_argument('work', type=Path)
     gpu.add_argument('--modules-only', action='store_true')
-    gpu.add_argument('--jobs', type=int, choices=range(1, 7), default=4,
-                     help='maximum simultaneous Vulkan compute calls')
+    gpu.add_argument('--stage', choices=('graphics', 'compute', 'all'), default='all',
+                     help='cook only graphics stages, only compute shaders, or all modules')
+    gpu.add_argument('--max-words', type=int, metavar='N',
+                     help='skip modules whose total guest code size exceeds N words')
+    gpu.add_argument('--size-order', action='store_true',
+                     help='order modules ascending by guest code word count')
+    gpu.add_argument('--from-kpm', type=Path, action='append', default=[], metavar='MANIFEST',
+                     help='cook only modules whose code hashes appear in MANIFEST')
+    gpu.add_argument('--select', type=Path, metavar='HASHES',
+                     help='cook only modules whose code hashes appear in HASHES')
+    gpu.add_argument('--budget', type=int, default=28800, metavar='SECONDS',
+                     help='maximum run duration in seconds before draining and saving')
+    gpu.add_argument('--workers', type=int, metavar='N',
+                     help='manifest worker count passed to kyty_precache')
+    gpu.add_argument('--driver-jobs', type=int, metavar='N',
+                     help='maximum simultaneous compute driver compilations passed to kyty_precache')
+    gpu.add_argument('--jobs', type=int, choices=range(1, 7), default=None,
+                     help='legacy maximum simultaneous Vulkan compute calls')
+    gpu.add_argument('--compute-binaries', action='store_true')
+    gpu.add_argument('--binary-index', action='store_true')
+    gpu.add_argument('--expected-device', metavar='SIGNATURE')
+    gpu.add_argument('--title', metavar='TITLE_ID')
+    gpu.add_argument('--version', metavar='APP_VER')
     gpu.add_argument('--four-job-marker', type=Path)
     gpu.add_argument('--denylist', type=Path)
-    gpu.add_argument('--gpu-lock', type=Path, required=True)
+    gpu.add_argument('--gpu-lock', type=Path)
     args = parser.parse_args()
+    if args.command == 'filter':
+        if args.max_words is not None and args.max_words <= 0:
+            flt.error('--max-words must be positive')
+        try:
+            return filter_command(args)
+        except (OSError, ValueError) as error:
+            flt.error(str(error))
+    if args.command == 'driver':
+        if args.max_words is not None and args.max_words <= 0:
+            gpu.error('--max-words must be positive')
+        if not 1 <= args.budget <= 2147483647:
+            gpu.error('--budget must be from 1 to 2147483647')
+        if args.workers is not None and not 1 <= args.workers <= 1024:
+            gpu.error('--workers must be from 1 to 1024')
+        if args.driver_jobs is not None and not 1 <= args.driver_jobs <= 1024:
+            gpu.error('--driver-jobs must be from 1 to 1024')
+        if args.jobs is not None and (args.workers is not None or args.driver_jobs is not None):
+            gpu.error('do not combine --jobs with --workers or --driver-jobs')
+        if args.modules_only and (getattr(args, 'compute_binaries', False) or getattr(args, 'binary_index', False)):
+            gpu.error('do not combine --modules-only with --compute-binaries or --binary-index')
     if args.command == 'select':
         if args.limit is not None and args.limit <= 0:
             select.error('--limit must be positive')
@@ -787,7 +1318,10 @@ def main():
         elif args.jobs < 1:
             prep.error('--jobs must be positive')
         return prepare(args, binary)
-    return driver(args, binary)
+    try:
+        return driver(args, binary)
+    except (OSError, ValueError) as error:
+        gpu.error(str(error))
 
 
 if __name__ == '__main__':

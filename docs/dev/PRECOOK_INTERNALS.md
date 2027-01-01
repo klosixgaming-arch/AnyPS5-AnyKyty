@@ -160,6 +160,7 @@ Rules that the tests pin down:
 ```
 kyty_precache <work> <title> <version> <seconds> [--modules-only] [--compute-binaries] [--binary-index]
               [--expected-device <signature>] [--exclude-device <KytyPC2:…>] [--compute-key-probe] [--prune-binaries]
+              [--manifest-dir dir] [--workers N] [--driver-jobs N]
 kyty_precache --inventory [--jobs=N] <assets> <new output> [image …]
 kyty_precache --prepare-compute [--functions=<path>] [<signatures>]      (one recipe on stdin)
 ```
@@ -184,7 +185,7 @@ What a good run needs, and why:
 - **The same `DISPLAY`.** `driver-cache-env` unsets it for both.
 - **The driver's index is written on a clean exit.** A killed run loses its added entries.
 - **One 4 GiB limit.** The driver's `.toc` stores 32-bit positions; past 4 GiB of `.bin` nothing is indexed. Move the folder aside before that, and keep the compute binaries (which have their own store) apart from it.
-- **Memory.** Several compilations of large modules run together; set a memory ceiling with a systemd scope and let `KYTY_PRECACHE_WORKERS` and `KYTY_PRECACHE_DRIVER_JOBS` (1 to 6) cap the work.
+- **Memory.** Several compilations of large modules run together; set a memory ceiling with a systemd scope and let `--workers` / `--driver-jobs` (1 to 1024; or `KYTY_PRECACHE_WORKERS` positive, `KYTY_PRECACHE_DRIVER_JOBS` 1 to 6) cap the work; `--manifest-dir dir` reads manifests and `.use` without modifying `_PipelineCache` manifests, and omitting `--gpu-lock` in `precache driver` serializes only runs sharing the same `work` directory.
 
 Reference numbers, one title of about 16,000 shaders and 30,000 modules, one machine with 32 hardware threads, an NVIDIA GPU and a 40 GB memory ceiling: scan 4 to 15 minutes; 4,800 compute modules prepared on the CPU; graphics stage libraries 39,000 (11,700 pre-rasterization, 27,300 fragment); GPU precook 12 minutes for the modules of at most 50,000 SPIR-V words and 45 minutes for the larger ones, with 20,000 compute binaries (46 GB) already in the store; whole store 49 GB.
 

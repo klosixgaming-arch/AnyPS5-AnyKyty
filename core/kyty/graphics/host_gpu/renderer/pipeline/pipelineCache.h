@@ -1312,7 +1312,7 @@ private:
 	void                             QueueGenericSamplerForm(const ManifestModule& form, std::span<const uint32_t> words);
 	void                             AddGenericSamplerForm(ManifestModule sister, std::span<const uint32_t> words);
 	void                             AddDeferredSamplerForms();
-	void                         QueueStoredStageLibraries();
+	void                         QueueStoredStageLibraries(const std::unordered_set<uint64_t>* allowed_graphics_modules = nullptr);
 	void CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed = false,
 	                                uint32_t manifest_index = UINT32_MAX);
 	void PrepareManifestLibraries(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
@@ -1679,6 +1679,8 @@ private:
 	void SaveManifestRecording();
 	void RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module);
 	void SeedRegistrationQueueForTest(uint32_t compiled_count, bool hold_startup);
+	void ResetStageLibraryQueueForTest(bool clear_fragment_keys);
+	[[nodiscard]] size_t PendingRestoreLibraryCountForTest() const;
 	struct ManifestBacklog {
 		uint32_t modules         = 0;
 		uint32_t compute_modules = 0;
@@ -1715,7 +1717,7 @@ private:
 		void operator()(UseOrder* order) const;
 	};
 	std::unique_ptr<UseOrder, UseOrderDeleter> m_use_order;
-	void OpenUseOrder(const std::filesystem::path& path);
+	void OpenUseOrder(const std::filesystem::path& path, bool read_only = false);
 	void NoteUse(Pipeline& pipeline, std::span<const ShaderModule* const> stages);
 	[[nodiscard]] uint32_t    UseRank(uint64_t program_hash) const;
 };

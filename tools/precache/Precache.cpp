@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
 
 #include "common/hostStats.h"
+#include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
@@ -342,15 +343,20 @@ bool IsShaderStoreFile(const std::string& name, const std::string& title) {
 	});
 }
 
-bool HasComputeProbeInputs() {
+bool HasComputeProbeInputs(const std::filesystem::path& manifest_dir = {}) {
 	const auto directory = std::filesystem::path("_PipelineCache");
-	const auto stem = g_title + "_" + g_version;
-	const auto manifest = directory / (stem + ".shared.kpm");
-	const auto code = directory / (stem + ".code");
+	const auto scan_dir  = manifest_dir.empty() ? directory : manifest_dir;
+	const auto stem      = g_title + "_" + g_version;
+	const auto manifest  = scan_dir / (stem + ".shared.kpm");
+	const auto code      = directory / (stem + ".code");
+	const auto use_file  = scan_dir / (stem + ".use");
 	std::error_code error;
-	for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+	for (std::filesystem::directory_iterator it(scan_dir, error), end; !error && it != end; it.increment(error)) {
 		const auto& path = it->path();
-		if (path != manifest && path != code && !IsShaderStoreFile(path.filename().string(), g_title)) return false;
+		if (path != manifest && path != (scan_dir / (stem + ".code")) && path != use_file &&
+		    !IsShaderStoreFile(path.filename().string(), g_title)) {
+			return false;
+		}
 	}
 	if (error || !std::filesystem::is_regular_file(code, error)) return false;
 	std::ifstream input(manifest);
@@ -580,6 +586,19 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 	return 74;
 }
 
+bool ParsePositiveCount(std::string_view text, unsigned& value) {
+	if (text.empty()) return false;
+	unsigned parsed = 0;
+	for (const char ch: text) {
+		if (ch < '0' || ch > '9') return false;
+		parsed = parsed * 10u + static_cast<unsigned>(ch - '0');
+		if (parsed > 1024u) return false;
+	}
+	if (parsed == 0u) return false;
+	value = parsed;
+	return true;
+}
+
 }
 
 int PrepareComputeRecipe(const char* signatures, const char* function_path, bool maintenance8);
@@ -624,16 +643,20 @@ static int PrecacheMain(int argc, char** argv) {
 	if (argc < 4) {
 		std::fprintf(stderr, "usage: kyty_precache <work directory> <title id> <version> [seconds=3600] "
 		                     "[--modules-only] [--exclude-device signature] [--expected-device signature] "
-		                     "[--compute-binaries] [--binary-index] [--compute-key-probe] [--prune-binaries]\n");
+		                     "[--compute-binaries] [--binary-index] [--compute-key-probe] [--prune-binaries] "
+		                     "[--manifest-dir dir] [--workers N] [--driver-jobs N]\n");
 		return 64;
 	}
 	const char* excluded_device = nullptr;
 	const char* expected_device = nullptr;
+	const char* manifest_dir = nullptr;
 	bool modules_only = false;
 	bool compute_binaries = false;
 	bool binary_index = false;
 	bool compute_key_probe = false;
 	bool prune_binaries = false;
+	unsigned cli_workers = 0;
+	unsigned cli_driver_jobs = 0;
 	int limit = 3600;
 	int arg = 4;
 	if (arg < argc && argv[arg][0] != '-') limit = std::atoi(argv[arg++]);
@@ -650,6 +673,31 @@ static int PrecacheMain(int argc, char** argv) {
 		} else if (option == "--prune-binaries") {
 			prune_binaries = true;
 			binary_index = true;
+		} else if (option == "--workers" || option.starts_with("--workers=")) {
+			const std::string_view raw = option.starts_with("--workers=")
+			                                 ? option.substr(10)
+			                                 : (arg + 1 < argc ? std::string_view(argv[++arg]) : std::string_view {});
+			if (!ParsePositiveCount(raw, cli_workers)) {
+				std::fprintf(stderr, "kyty_precache: --workers needs a count from 1 to 1024\n");
+				return 64;
+			}
+		} else if (option == "--driver-jobs" || option.starts_with("--driver-jobs=")) {
+			const std::string_view raw = option.starts_with("--driver-jobs=")
+			                                 ? option.substr(14)
+			                                 : (arg + 1 < argc ? std::string_view(argv[++arg]) : std::string_view {});
+			if (!ParsePositiveCount(raw, cli_driver_jobs)) {
+				std::fprintf(stderr, "kyty_precache: --driver-jobs needs a count from 1 to 1024\n");
+				return 64;
+			}
+		} else if (option == "--manifest-dir" || option.starts_with("--manifest-dir=")) {
+			const char* value = option.starts_with("--manifest-dir=")
+			                        ? argv[arg] + 15
+			                        : (arg + 1 < argc ? argv[++arg] : nullptr);
+			if (value == nullptr || *value == '\0') {
+				std::fprintf(stderr, "kyty_precache: --manifest-dir needs a directory path\n");
+				return 64;
+			}
+			manifest_dir = value;
 		} else if (option == "--exclude-device" && arg + 1 < argc) {
 			excluded_device = argv[++arg];
 		} else if (option == "--expected-device" && arg + 1 < argc) {
@@ -661,6 +709,15 @@ static int PrecacheMain(int argc, char** argv) {
 	}
 	if (limit <= 0 || (modules_only && (compute_binaries || binary_index)) ||
 	    (compute_key_probe && (modules_only || compute_binaries || binary_index))) return 64;
+	std::filesystem::path resolved_manifest_dir;
+	if (manifest_dir != nullptr) {
+		std::error_code dir_ec;
+		resolved_manifest_dir = std::filesystem::absolute(Common::PathFromUtf8(manifest_dir), dir_ec);
+		if (dir_ec || !std::filesystem::is_directory(resolved_manifest_dir, dir_ec)) {
+			std::fprintf(stderr, "kyty_precache: --manifest-dir does not exist: %s\n", manifest_dir);
+			return 64;
+		}
+	}
 	g_title   = argv[2];
 	g_version = argv[3];
 #ifdef _WIN32
@@ -671,7 +728,7 @@ static int PrecacheMain(int argc, char** argv) {
 		std::perror(argv[1]);
 		return 2;
 	}
-	if (compute_key_probe && !HasComputeProbeInputs()) {
+	if (compute_key_probe && !HasComputeProbeInputs(resolved_manifest_dir)) {
 		std::fprintf(stderr, "kyty_precache: key probe requires code and a compute-only manifest in the probe cache\n");
 		return 65;
 	}
@@ -727,6 +784,9 @@ static int PrecacheMain(int argc, char** argv) {
 	}
 	const char* rebuild_vulkan = std::getenv("KYTY_PRECACHE_REBUILD_VULKAN");
 	graphics.precache_rebuild_vulkan = rebuild_vulkan != nullptr && std::string_view(rebuild_vulkan) == "1";
+	if (!resolved_manifest_dir.empty()) {
+		graphics.precache_manifest_dir = resolved_manifest_dir;
+	}
 	if (graphics.precache_rebuild_vulkan) {
 		std::fputs("kyty_precache: populating the explicit Vulkan cache through pipeline creation\n", stderr);
 	}
@@ -747,12 +807,33 @@ static int PrecacheMain(int argc, char** argv) {
 	}
 	KytyShim::ReportNativeRayTracing(graphics);
 	if (compute_key_probe) static_cast<void>(ProbeFloatMinMax(graphics));
+	constexpr unsigned DefaultDriverJobs = 4;
 	const unsigned cpus = UsableCpus();
 	const auto threads = std::min(cpus, std::max(1u, std::thread::hardware_concurrency() / 2));
+	const bool amd_proprietary = graphics.driver_id == vk::DriverId::eAmdProprietary;
+	const unsigned env_workers = EnvCount("KYTY_PRECACHE_WORKERS", 0);
 	const auto* legacy_jobs = std::getenv("KYTY_PRECACHE_DRIVER_JOBS");
-	const unsigned legacy_limit = legacy_jobs ? static_cast<unsigned>(std::clamp(std::atoi(legacy_jobs), 1, 6)) : 0;
-	const unsigned workers = std::min(cpus, EnvCount("KYTY_PRECACHE_WORKERS", legacy_limit ? threads : cpus));
-	g_jobs_limit = legacy_limit ? std::min(workers, legacy_limit) : workers;
+	const unsigned env_jobs = legacy_jobs ? static_cast<unsigned>(std::clamp(std::atoi(legacy_jobs), 1, 6)) : 0;
+	const unsigned requested_driver_jobs = cli_driver_jobs != 0 ? cli_driver_jobs : env_jobs;
+	const unsigned default_other_workers = std::min(threads, DefaultDriverJobs + 2u);
+	const unsigned workers =
+	    cli_workers != 0
+	        ? std::min(cpus, cli_workers)
+	        : (env_workers != 0
+	               ? std::min(cpus, env_workers)
+	               : (amd_proprietary
+	                      ? std::min(cpus, std::max(DefaultDriverJobs, requested_driver_jobs))
+	                      : std::min(cpus, std::max(default_other_workers, requested_driver_jobs))));
+	g_jobs_limit = requested_driver_jobs != 0
+	                   ? std::min(workers, requested_driver_jobs)
+	                   : std::min(workers, DefaultDriverJobs);
+	if (cli_workers == 0 && env_workers == 0 && requested_driver_jobs == 0 &&
+	    (cpus > workers || cpus > g_jobs_limit)) {
+		std::fprintf(stderr,
+		             "kyty_precache: default concurrency cap workers=%u compute_driver_jobs=%u "
+		             "(override with --workers / --driver-jobs)\n",
+		             workers, g_jobs_limit);
+	}
 	g_four_job_marker = std::getenv("KYTY_PRECACHE_FOUR_JOB_MARKER");
 	g_stop_marker     = std::getenv("KYTY_PRECACHE_STOP_MARKER");
 	auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;

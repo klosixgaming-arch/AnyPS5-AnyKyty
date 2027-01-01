@@ -164,6 +164,58 @@ struct PipelineCacheTestAccess {
 		cache.m_async_handoff = true;
 		cache.StartManifestWorkers();
 	}
+	static void QueueStoredGraphicsForManifestFilter(PipelineCache& cache, const ShaderModule& module) {
+		PipelineCache::ProgramKey key {.stage = module.info.stage, .hash = module.info.shader_hash};
+		PipelineCache::Program    program;
+		ShaderModule              copy {};
+		copy.info                           = module.info;
+		copy.info.bindings.generic_graphics = true;
+		copy.id                             = module.id;
+		program.modules.push_back(std::move(copy));
+		cache.LockPrograms();
+		cache.m_program_cache.insert_or_assign(key, std::move(program));
+		cache.UnlockPrograms();
+	}
+	static void ResetForStageLibraryTest(PipelineCache& cache) { cache.ResetStageLibraryQueueForTest(true); }
+	static void ClearStageLibraryQueue(PipelineCache& cache) { cache.ResetStageLibraryQueueForTest(false); }
+	static void SeedRestoreFilterTest(PipelineCache& cache, const ShaderModule& comp_a, const ShaderModule& comp_b,
+	                                  const GraphicsPipelineKey& selected_key,
+	                                  const std::array<const ShaderModule*, 4>& selected_stages,
+	                                  const GraphicsPipelineKey& excluded_key) {
+		cache.CloseManifest();
+		cache.m_restore_jobs.clear();
+		cache.m_stage_library_queued.clear();
+		cache.m_stage_fragment_keys.clear();
+		cache.m_restore_jobs.push_back({.compute = true, .module = &comp_a});
+		cache.m_restore_jobs.push_back({.compute = true, .module = &comp_b});
+		cache.m_restore_jobs.push_back({.key = selected_key, .stages = selected_stages});
+		cache.m_restore_jobs.push_back({.key = excluded_key, .stages = selected_stages});
+		cache.m_stage_fragment_keys.push_back(GraphicsPipelineKey {});
+	}
+	static void OpenManifestNow(PipelineCache& cache) { cache.OpenManifest(); }
+	static bool WaitForRestoreDrain(PipelineCache& cache) {
+		const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (std::chrono::steady_clock::now() < until) {
+			const auto backlog = cache.GetManifestBacklog();
+			if (backlog.pipelines == 0u && backlog.running == 0u) return true;
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return false;
+	}
+	static size_t PendingRestoreLibraryCount(const PipelineCache& cache) {
+		return cache.PendingRestoreLibraryCountForTest();
+	}
+	static void RunQueueStoredStageLibraries(PipelineCache& cache,
+	                                         const std::unordered_set<uint64_t>* allowed_graphics_modules) {
+		cache.QueueStoredStageLibraries(allowed_graphics_modules);
+	}
+	static void QueueStageFragmentKey(PipelineCache& cache) {
+		cache.m_stage_fragment_keys.push_back(GraphicsPipelineKey {});
+	}
+	static uint64_t StageLibrariesBuiltCount(const PipelineCache& cache) {
+		if (cache.m_manifest == nullptr) return 0u;
+		return cache.GetManifestBacklog().pipelines_done;
+	}
 	static void CloseManifest(PipelineCache& cache) { cache.CloseManifest(); }
 	static bool ComputeQueued(PipelineCache& cache, uint64_t id) {
 		std::lock_guard lock(cache.m_async_mutex);
@@ -187,6 +239,9 @@ struct PipelineCacheTestAccess {
 		return cache.WantManifestGraphics(key);
 	}
 	static PipelineCache::ManifestBacklog Backlog(const PipelineCache& cache) { return cache.GetManifestBacklog(); }
+	static void OpenUseOrderFile(PipelineCache& cache, const std::filesystem::path& path, bool read_only) {
+		cache.OpenUseOrder(path, read_only);
+	}
 	static bool UseDriverCache(PipelineCache& cache) {
 		if (!cache.m_graphics.pipeline_cache_lookup_enabled) return false;
 		return cache.m_driver_cache || MemoryTelemetry::Create(cache.m_graphics.device, vk::PipelineCacheCreateInfo {},
@@ -1919,6 +1974,38 @@ void PrecookReleasesSavedPipelines(GraphicContext& graphics) {
 	      "the precook kept pipelines it had already saved");
 }
 
+void OpenUseOrderReadOnlyPreservesFile(GraphicContext& graphics) {
+	namespace fs = std::filesystem;
+	const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto dir   = fs::temp_directory_path() / ("kyty-use-ro-" + std::to_string(nonce));
+	struct DirGuard {
+		fs::path path;
+		~DirGuard() {
+			std::error_code ec;
+			fs::remove_all(path, ec);
+		}
+	} guard {dir};
+	fs::create_directories(dir);
+	const auto use_path = dir / "sample.use";
+	std::string content = "# kyty shader use order v1\n";
+	content.reserve((4u << 20u) + 2048u);
+	content += "S\n";
+	while (content.size() <= (4u << 20u) + 1024u) {
+		content += "0000000000000001\n";
+	}
+	{
+		std::ofstream out(use_path, std::ios::binary | std::ios::trunc);
+		out << content;
+	}
+	NoImageHeap   heap;
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	Access::OpenUseOrderFile(cache, use_path, true);
+	Access::CloseManifest(cache);
+	std::ifstream in(use_path, std::ios::binary);
+	const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	Check(after == content, "OpenUseOrder(read_only=true) modified the .use file");
+}
+
 void SpilledModulesComeBack(GraphicContext& graphics) {
 	Check(SpirvSpill::Open({}) == nullptr, "SpirvSpill::Open accepted an empty directory");
 	static std::atomic<uint64_t> dir_seq {0};
@@ -3279,6 +3366,7 @@ int Run(GraphicContext& graphics) {
 	FirstUseSkipsTheQueue(graphics);
 	PrecookReleasesSavedPipelines(graphics);
 	ReleaseSavedDropsStageLibrariesImmediately(graphics);
+	OpenUseOrderReadOnlyPreservesFile(graphics);
 	SpilledModulesComeBack(graphics);
 	RebuildGraphicsApplicationCache(graphics);
 	{
@@ -3842,6 +3930,151 @@ extern "C" int RunKytyRuntimeDescriptorRoutingTest() {
 		gpu.graphics.physical_device.getProperties2(&properties2);
 		gpu.graphics.subgroup_size = properties11.subgroupSize;
 		CachedRuntimeDescriptorRouting(gpu.graphics);
+		if (g_failures != 0) return 1;
+		std::printf("%s: ok\n", name);
+		return 0;
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "FAILED: %s: %s\n", name, error.what());
+		return 1;
+	}
+}
+
+extern "C" int RunKytyFilteredManifestRestoreTest() {
+	constexpr const char* name = "kyty_shim_filtered_manifest_restore";
+	namespace fs               = std::filesystem;
+	try {
+		const auto prev_cwd = fs::current_path();
+		const auto stamp    = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+		const auto work_dir = fs::temp_directory_path() / ("kyty-filter-restore-" + std::to_string(stamp));
+		const auto cache_dir = work_dir / "_PipelineCache";
+		const auto stage_dir = work_dir / "filtered";
+		struct DirGuard {
+			fs::path prev;
+			fs::path dir;
+			~DirGuard() {
+				std::error_code ec;
+				fs::current_path(prev, ec);
+				fs::remove_all(dir, ec);
+			}
+		} dir_guard {prev_cwd, work_dir};
+		fs::create_directories(work_dir / "app0" / "sce_sys");
+		fs::create_directories(cache_dir);
+		fs::create_directories(stage_dir);
+		{
+			std::ofstream param(work_dir / "app0" / "sce_sys" / "param.json", std::ios::binary | std::ios::trunc);
+			param << "{\"titleId\":\"PPSA00001\",\"appVersion\":\"01.00\"}\n";
+			Require(static_cast<bool>(param), "could not write param.json");
+		}
+		const auto make_compute_mod = [](uint64_t hash) {
+			ManifestModule m {};
+			m.stage     = ShaderType::Compute;
+			m.code_hash = hash;
+			m.input     = ShaderComputeInputInfo {};
+			return m;
+		};
+		const ManifestModule mod_a = make_compute_mod(0x422a000000000001ull);
+		const ManifestModule mod_b = make_compute_mod(0x422b000000000002ull);
+		fs::current_path(work_dir);
+
+		const Common::SoftExitScope soft_exit;
+		Common::InitializeThreads();
+		KytyShim::StartRuntime();
+		Device      device;
+		std::string error;
+		if (!CreateHeadlessVulkan(device.graphics, nullptr, error)) {
+			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr &&
+			                      !error.starts_with("missing required Vulkan device extension ");
+			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", name, required ? "FAILED" : "skipped",
+			             error.c_str());
+			return required ? 1 : 77;
+		}
+		device.graphics.image_heap_layout = ImageHeap::CreateLayout(device.graphics);
+		NoImageHeap heap;
+		{
+			PipelineCache stage_only(device.graphics, &heap, {}, true, 2, 2, PipelineRetention::Keep);
+			Access::ResetForStageLibraryTest(stage_only);
+			GraphicsModules draw(device.graphics);
+			draw.vertex.info.shader_hash = 0x422c000000000003ull;
+			Access::QueueStoredGraphicsForManifestFilter(stage_only, draw.vertex);
+			Access::QueueStageFragmentKey(stage_only);
+			const std::unordered_set<uint64_t> empty_gfx;
+			Access::RunQueueStoredStageLibraries(stage_only, &empty_gfx);
+			Check(Access::PendingRestoreLibraryCount(stage_only) == 0u,
+			      "QueueStoredStageLibraries enqueued stage or null-fragment libraries when 0 graphics modules were selected");
+			if (Access::PipelineLibrariesEnabled(stage_only)) {
+				Access::ClearStageLibraryQueue(stage_only);
+				const std::unordered_set<uint64_t> fresh_gfx {0x9999999999999999ull};
+				Access::RunQueueStoredStageLibraries(stage_only, &fresh_gfx);
+				Check(Access::PendingRestoreLibraryCount(stage_only) >= 1u,
+				      "QueueStoredStageLibraries skipped null-fragment libraries on a fresh graphics selection");
+				Access::ClearStageLibraryQueue(stage_only);
+				Access::RunQueueStoredStageLibraries(stage_only, nullptr);
+				Check(Access::PendingRestoreLibraryCount(stage_only) >= 1u,
+				      "QueueStoredStageLibraries skipped libraries when allowed_graphics_modules was null");
+			}
+			Access::CloseManifest(stage_only);
+		}
+		{
+			struct MeshFlagGuard {
+				bool& flag;
+				bool  saved;
+				~MeshFlagGuard() { flag = saved; }
+			} mesh_guard {device.graphics.mesh_shader_enabled, device.graphics.mesh_shader_enabled};
+			device.graphics.mesh_shader_enabled = false;
+			GraphicsModules draw(device.graphics);
+			draw.key.stage_ids = {draw.vertex.id, 0u, 0u, draw.pixel.id};
+			GraphicsPipelineKey excluded_key = draw.key;
+			excluded_key.static_params.topology = vk::PrimitiveTopology::eLineList;
+			{
+				ManifestModule mesh_mod {};
+				mesh_mod.stage     = ShaderType::Mesh;
+				mesh_mod.code_hash = 0x4220000000000000ull;
+				mesh_mod.input     = ShaderVertexInputInfo {};
+				ManifestModule vs_mod {};
+				vs_mod.stage     = ShaderType::Vertex;
+				vs_mod.code_hash = draw.vertex.info.shader_hash;
+				vs_mod.input     = ShaderVertexInputInfo {};
+				ManifestModule ps_mod {};
+				ps_mod.stage     = ShaderType::Pixel;
+				ps_mod.code_hash = draw.pixel.info.shader_hash;
+				ps_mod.input     = ShaderPixelInputInfo {};
+				PipelineManifest m;
+				m.modules.push_back(mesh_mod);
+				m.modules.push_back(vs_mod);
+				m.modules.push_back(ps_mod);
+				m.modules.push_back(mod_a);
+				ManifestPipeline gfx_pipe {};
+				gfx_pipe.key           = draw.key;
+				gfx_pipe.key.stage_ids = {};
+				gfx_pipe.stages        = {1u, ManifestPipeline::NoStage, ManifestPipeline::NoStage, 2u};
+				m.pipelines.push_back(gfx_pipe);
+				const auto bytes = SaveManifest(m);
+				std::ofstream out(stage_dir / "PPSA00001_01.00.shared.kpm", std::ios::binary | std::ios::trunc);
+				out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+				Require(static_cast<bool>(out), "could not write filtered manifest");
+			}
+			device.graphics.precache_manifest_dir = stage_dir;
+			PipelineCache cache(device.graphics, &heap, {}, true, 2, 2, PipelineRetention::Keep);
+			Module comp_a(device.graphics, SizedComputeShader(721), 0x42200001u);
+			Module comp_b(device.graphics, SizedComputeShader(722), 0x42200002u);
+			comp_a.module.info.shader_hash = mod_a.ProgramHash();
+			comp_b.module.info.shader_hash = mod_b.ProgramHash();
+			Access::SeedRestoreFilterTest(cache, comp_a.module, comp_b.module, draw.key, draw.stages, excluded_key);
+			Access::OpenManifestNow(cache);
+			Check(Access::WaitForRestoreDrain(cache), "filtered restore jobs did not drain before timeout");
+			Access::CloseManifest(cache);
+			device.graphics.precache_manifest_dir.clear();
+			const auto selected_state = Access::RetainedOf(cache, 0u, draw.key);
+			const auto excluded_state = Access::RetainedOf(cache, 0u, excluded_key);
+			Check(std::atomic_ref<bool>(comp_a.module.pipeline_requested).load(std::memory_order_relaxed),
+			      "selected compute module A was not restored under --manifest-dir");
+			Check(!std::atomic_ref<bool>(comp_b.module.pipeline_requested).load(std::memory_order_relaxed),
+			      "excluded compute module B was restored despite --manifest-dir");
+			Check(selected_state.graphics_kept || selected_state.graphics_released,
+			      "selected graphics pipeline was dropped after unsupported-module stage-index remapping");
+			Check(!excluded_state.graphics_kept && !excluded_state.graphics_released,
+			      "excluded graphics pipeline was restored despite --manifest-dir");
+		}
 		if (g_failures != 0) return 1;
 		std::printf("%s: ok\n", name);
 		return 0;
