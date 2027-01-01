@@ -1821,7 +1821,9 @@ int main(int argc, char** argv) {
     }
     cold_driver_cache.Cleanup();
     LibcRunReportFinishExit_nid_no_patch(code);
+#if !defined(_WIN32)
     if (!listing && code == 0) return 0;
+#endif
     std::fflush(stdout);
     std::fflush(stderr);
     std::_Exit(code);
