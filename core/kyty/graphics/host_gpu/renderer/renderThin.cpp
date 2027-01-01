@@ -53,6 +53,7 @@ struct RenderExecutor::BoundBufferSpec {
 	mutable uint64_t         cpu_epoch        = 0;
 	mutable uint64_t         global_cpu_epoch = 0;
 	mutable uint64_t         gpu_epoch        = 0;
+	mutable uint64_t         registration     = 0;
 };
 
 struct RenderExecutor::BoundImageSpec {
@@ -794,23 +795,20 @@ bool RenderExecutor::PrepareThinStageResources(
 	buffers_out.assign(buf_count, vk::DescriptorBufferInfo {nullptr, 0, vk::WholeSize});
 	uniforms_out.assign(uni_count, vk::DescriptorBufferInfo {nullptr, 0, vk::WholeSize});
 	if (!program.info.buffers.empty()) {
-		const auto cur_frame        = m_context.FrameNumber();
-		const auto cur_mapping      = m_context.MappingEpoch();
-		const auto cur_backing      = LibKernel::Memory::BackingEpoch();
-		const auto cur_registration = buffer_cache.RegistrationEpoch();
+		const auto cur_frame   = m_context.FrameNumber();
+		const auto cur_mapping = m_context.MappingEpoch();
+		const auto cur_backing = LibKernel::Memory::BackingEpoch();
 		if (m_compute_buffer_view_gen == 0u || cur_frame != m_compute_buffer_view_frame ||
-		    cur_mapping != m_compute_buffer_view_mapping || cur_backing != m_compute_buffer_view_backing ||
-		    cur_registration != m_compute_buffer_view_registration) {
+		    cur_mapping != m_compute_buffer_view_mapping || cur_backing != m_compute_buffer_view_backing) {
 			if (++m_compute_buffer_view_gen == 0u) {
 				std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
 				          std::array<ComputeBufferView, 2> {});
 				m_compute_buffer_view_way = {};
 				m_compute_buffer_view_gen = 1u;
 			}
-			m_compute_buffer_view_frame        = cur_frame;
-			m_compute_buffer_view_mapping      = cur_mapping;
-			m_compute_buffer_view_backing      = cur_backing;
-			m_compute_buffer_view_registration = cur_registration;
+			m_compute_buffer_view_frame   = cur_frame;
+			m_compute_buffer_view_mapping = cur_mapping;
+			m_compute_buffer_view_backing = cur_backing;
 		}
 	}
 	const BufferCache::ScopedUploadBatch upload_batch(buffer_cache);
@@ -876,7 +874,13 @@ bool RenderExecutor::PrepareThinStageResources(
 						if (m_context.HasReplayedWrites()) {
 							m_context.ApplyReplayedWrites(lookup_addr, lookup_size);
 						}
-						if (mirror != nullptr && !mirror->HasSpoiled() && mirror->Starved() == 0) {
+						auto* const    current_mirror = buffer_cache.MirrorBuffer();
+						const uint64_t cur_reg        = buffer_cache.RegistrationEpoch();
+						if (mirror != nullptr && current_mirror != nullptr && !mirror->HasSpoiled() &&
+						    mirror->Starved() == 0 && entry.view.buffer == current_mirror->Handle() &&
+						    (entry.registration == cur_reg ||
+						     buffer_cache.RangeRegistrationUnchanged(lookup_addr, lookup_size, entry.registration))) {
+							entry.registration            = cur_reg;
 							const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 							bool           cpu_clean      = entry.global_cpu_epoch == cur_global_cpu;
 							if (!cpu_clean && !buffer_cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
@@ -918,20 +922,12 @@ bool RenderExecutor::PrepareThinStageResources(
 				const auto available = std::min<vk::DeviceSize>(max_range, obtained->Size() - aligned_offset);
 				const auto range     = std::min(Common::AlignUp(size + adjustment, vk::DeviceSize {4}), available);
 				view                 = vk::DescriptorBufferInfo {obtained->Handle(), aligned_offset, range};
-				if (buffer_cache.RegistrationEpoch() != m_compute_buffer_view_registration) {
-					if (++m_compute_buffer_view_gen == 0u) {
-						std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
-						          std::array<ComputeBufferView, 2> {});
-						m_compute_buffer_view_way = {};
-						m_compute_buffer_view_gen = 1u;
-					}
-					m_compute_buffer_view_registration = buffer_cache.RegistrationEpoch();
-				}
-				auto* const    current_mirror_buf = buffer_cache.MirrorBuffer();
+				const uint64_t insert_registration = buffer_cache.RegistrationEpoch();
+				auto* const    current_mirror      = buffer_cache.MirrorBuffer();
 				const uint64_t insert_global_cpu  = use_ro_cache ? RegionManager::GlobalCpuModificationEpoch() : 0u;
 				const uint64_t insert_cpu_epoch   = use_ro_cache ? buffer_cache.CpuModificationEpoch(lookup_addr, lookup_size) : 0u;
-				if (use_ro_cache && mirror != nullptr && current_mirror_buf != nullptr &&
-				    view.buffer == current_mirror_buf->Handle() && view.buffer != stream_handle &&
+				if (use_ro_cache && mirror != nullptr && current_mirror != nullptr &&
+				    view.buffer == current_mirror->Handle() && view.buffer != stream_handle &&
 				    insert_cpu_epoch != 0u && !buffer_cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
 					auto&   set = m_compute_buffer_views[compute_set];
 					uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
@@ -956,6 +952,7 @@ bool RenderExecutor::PrepareThinStageResources(
 					    .gpu_epoch        = buffer_cache.GpuWriteGeneration(),
 					    .cpu_epoch        = insert_cpu_epoch,
 					    .global_cpu_epoch = insert_global_cpu,
+					    .registration     = insert_registration,
 					    .generation       = m_compute_buffer_view_gen,
 					    .flags            = flags,
 					    .offset           = buffer_offset,
@@ -1617,23 +1614,20 @@ bool RenderExecutor::ValidateBoundStageResources(
 	const uint64_t gpu_gen_before      = buffer_cache.GpuWriteGeneration();
 	const auto max_range          = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
 	const auto sync_buffer_view_gen = [&] {
-		const auto cur_frame        = m_context.FrameNumber();
-		const auto cur_mapping      = m_context.MappingEpoch();
-		const auto cur_backing      = LibKernel::Memory::BackingEpoch();
-		const auto cur_registration = buffer_cache.RegistrationEpoch();
+		const auto cur_frame   = m_context.FrameNumber();
+		const auto cur_mapping = m_context.MappingEpoch();
+		const auto cur_backing = LibKernel::Memory::BackingEpoch();
 		if (m_compute_buffer_view_gen == 0u || cur_frame != m_compute_buffer_view_frame ||
-		    cur_mapping != m_compute_buffer_view_mapping || cur_backing != m_compute_buffer_view_backing ||
-		    cur_registration != m_compute_buffer_view_registration) {
+		    cur_mapping != m_compute_buffer_view_mapping || cur_backing != m_compute_buffer_view_backing) {
 			if (++m_compute_buffer_view_gen == 0u) {
 				std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
 				          std::array<ComputeBufferView, 2> {});
 				m_compute_buffer_view_way = {};
 				m_compute_buffer_view_gen = 1u;
 			}
-			m_compute_buffer_view_frame        = cur_frame;
-			m_compute_buffer_view_mapping      = cur_mapping;
-			m_compute_buffer_view_backing      = cur_backing;
-			m_compute_buffer_view_registration = cur_registration;
+			m_compute_buffer_view_frame   = cur_frame;
+			m_compute_buffer_view_mapping = cur_mapping;
+			m_compute_buffer_view_backing = cur_backing;
 		}
 	};
 	sync_buffer_view_gen();
@@ -1652,7 +1646,13 @@ bool RenderExecutor::ValidateBoundStageResources(
 					if (m_context.HasReplayedWrites()) {
 						m_context.ApplyReplayedWrites(buf.address, buf.size);
 					}
-					if (!mirror->HasSpoiled() && mirror->Starved() == 0) {
+					mirror_buf             = buffer_cache.MirrorBuffer();
+					const uint64_t cur_reg = buffer_cache.RegistrationEpoch();
+					if (mirror_buf != nullptr && buf.expected.buffer == mirror_buf->Handle() &&
+					    !mirror->HasSpoiled() && mirror->Starved() == 0 &&
+					    (buf.registration == cur_reg ||
+					     buffer_cache.RangeRegistrationUnchanged(buf.address, buf.size, buf.registration))) {
+						buf.registration              = cur_reg;
 						const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 						bool           cpu_clean      = buf.global_cpu_epoch == cur_global_cpu;
 						if (!cpu_clean && !buffer_cache.IsRegionCpuDirty(buf.address, buf.size)) {
@@ -1686,10 +1686,8 @@ bool RenderExecutor::ValidateBoundStageResources(
 				if (actual != buf.expected) {
 					return false;
 				}
-				if (buffer_cache.RegistrationEpoch() != m_compute_buffer_view_registration) {
-					sync_buffer_view_gen();
-					mirror_buf = buffer_cache.MirrorBuffer();
-				}
+				const uint64_t insert_registration = buffer_cache.RegistrationEpoch();
+				mirror_buf                         = buffer_cache.MirrorBuffer();
 				if (!buf.written && mirror != nullptr && mirror_buf != nullptr &&
 				    actual.buffer == mirror_buf->Handle() &&
 				    (!buf.formatted || buffer_cache.NoImageStartsAt(buf.address))) {
@@ -1700,6 +1698,7 @@ bool RenderExecutor::ValidateBoundStageResources(
 						buf.cpu_epoch        = insert_cpu_epoch;
 						buf.global_cpu_epoch = insert_global_cpu;
 						buf.gpu_epoch        = buffer_cache.GpuWriteGeneration();
+						buf.registration     = insert_registration;
 					}
 				}
 			} else if (actual != buf.expected) {

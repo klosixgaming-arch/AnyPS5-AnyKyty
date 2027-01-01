@@ -3114,9 +3114,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	};
 	const auto obtain = [&](TableXpr::HeldBuffer& held, uint64_t address, uint64_t size,
 	                        auto&& prepare, bool allow_stream_in_pass = false) -> std::pair<Buffer*, uint64_t> {
-		const auto* spec = spec_state;
+		const auto*    spec    = spec_state;
+		const uint64_t cur_reg = buffer_cache.RegistrationEpoch();
+		bool           reg_ok  = held.registration == cur_reg;
+		if (!reg_ok && held.buffer != nullptr && address >= held.begin && address + size <= held.end) {
+			reg_ok = buffer_cache.RangeRegistrationUnchanged(held.begin, held.end - held.begin, held.registration);
+			if (reg_ok && spec == nullptr) {
+				held.registration = cur_reg;
+			}
+		}
 		if (held.buffer != nullptr && address >= held.begin && address + size <= held.end &&
-		    held.registration == buffer_cache.RegistrationEpoch() && held.cpu_epoch != 0 &&
+		    reg_ok && held.cpu_epoch != 0 &&
 		    ((spec == nullptr &&
 		      (held.global_cpu_epoch == cur_global_cpu ||
 		       region_still_clean(held.begin, held.end - held.begin, held.global_cpu_epoch))) ||

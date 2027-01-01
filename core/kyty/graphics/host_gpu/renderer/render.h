@@ -863,6 +863,7 @@ private:
 		uint64_t                 gpu_epoch        = 0;
 		uint64_t                 cpu_epoch        = 0;
 		uint64_t                 global_cpu_epoch = 0;
+		uint64_t                 registration     = 0;
 		uint32_t                 generation       = 0;
 		uint32_t                 flags            = 0;
 		uint32_t                 offset           = 0;
@@ -875,7 +876,6 @@ private:
 	uint64_t                                          m_compute_buffer_view_frame        = UINT64_MAX;
 	uint64_t                                          m_compute_buffer_view_mapping      = 0;
 	uint64_t                                          m_compute_buffer_view_backing      = 0;
-	uint64_t                                          m_compute_buffer_view_registration = 0;
 	uint32_t                                          m_compute_buffer_view_gen          = 0;
 	struct DrawStreamRead {
 		uint64_t address = 0;

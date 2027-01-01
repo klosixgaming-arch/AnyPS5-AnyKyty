@@ -117,6 +117,43 @@ public:
 		return region < TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE ? m_region_registrations[region].load(std::memory_order_acquire)
 		                                                           : 0;
 	}
+	[[nodiscard]] uint64_t RangeRegistrationEpoch(uint64_t vaddr, uint64_t size) const {
+		if (size == 0) {
+			return 0;
+		}
+		if (vaddr > UINT64_MAX - (size - 1)) {
+			return RegistrationEpoch();
+		}
+		const auto first = vaddr / TRACKER_REGION_SIZE;
+		const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+		if (last >= TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE) {
+			return RegistrationEpoch();
+		}
+		uint64_t epoch = 0;
+		for (auto region = first; region <= last; ++region) {
+			epoch = std::max(epoch, m_region_registrations[region].load(std::memory_order_acquire));
+		}
+		return epoch;
+	}
+	[[nodiscard]] bool RangeRegistrationUnchanged(uint64_t vaddr, uint64_t size, uint64_t since_epoch) const {
+		if (size == 0) {
+			return true;
+		}
+		if (vaddr > UINT64_MAX - (size - 1)) {
+			return since_epoch >= RegistrationEpoch();
+		}
+		const auto first = vaddr / TRACKER_REGION_SIZE;
+		const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+		if (last >= TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE) {
+			return since_epoch >= RegistrationEpoch();
+		}
+		for (auto region = first; region <= last; ++region) {
+			if (m_region_registrations[region].load(std::memory_order_acquire) > since_epoch) {
+				return false;
+			}
+		}
+		return true;
+	}
 	[[nodiscard]] bool DeferredProtectionPending(uint64_t vaddr) const { return m_memory_tracker.DeferredProtectionPending(vaddr); }
 	enum class WriteFaultOwner : uint8_t { CommandBuffer, CommandSegment, GpuNeighbor, Buffer, Other };
 	WriteFaultOwner        InvalidateFaultedPage(uint64_t vaddr);
