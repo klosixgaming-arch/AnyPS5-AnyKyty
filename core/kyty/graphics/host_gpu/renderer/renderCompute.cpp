@@ -711,21 +711,19 @@ static std::array<uint32_t, 3> MaxWorkGroups(const GraphicContext& graphics) {
 	        std::max(limits.maxComputeWorkGroupCount[2], 1u)};
 }
 
-static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
+static bool BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
                              PreparedBindings& bindings) {
 	if (input.stage.module->info.bindings.descriptor_counts[
 	        static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0) {
-		return;
+		return false;
 	}
-	auto& cache = context.GetBufferCache();
+	auto&      cache  = context.GetBufferCache();
 	const auto groups = MaxWorkGroups(context.GetGraphics());
 	for (uint32_t axis = 0; axis < 3u; ++axis) {
 		input.workgroup_counts[axis] = std::min(input.workgroup_counts[axis], groups[axis]);
 	}
-	auto& storage = cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
-	const auto limit = std::min<uint64_t>(storage.Size(),
-	    context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange);
-	uint64_t size = sizeof(uint32_t);
+	const auto limit = uint64_t {context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange};
+	uint64_t   size  = sizeof(uint32_t);
 	if (std::ranges::find(input.workgroup_counts, 0u) == std::end(input.workgroup_counts)) {
 		size = uint64_t {input.lds_size_dwords} * sizeof(uint32_t);
 		EXIT_IF(size == 0 || size > limit);
@@ -734,26 +732,27 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 			size *= count;
 		}
 	}
-	bindings.shared_memory = {storage.Handle(), 0, size};
+	const auto slice       = cache.TakeLdsPlace(size, input.async_compute);
+	bindings.shared_memory = {slice.buffer, slice.offset, slice.size};
+	return slice.wrapped;
 }
 
-static uint32_t BindIndirectSharedMemory(RenderContext& context, const ShaderComputeInputInfo& input,
-                                         PreparedBindings& bindings) {
+static std::pair<uint32_t, bool> BindIndirectSharedMemory(RenderContext& context, const ShaderComputeInputInfo& input,
+                                                          PreparedBindings& bindings) {
 	if (input.stage.module->info.bindings.descriptor_counts[
-	        static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0) return 0;
-	auto& storage = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::DeviceLocal);
-	const auto limit = std::min<uint64_t>(storage.Size(), context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange);
-	const uint64_t bytes = uint64_t {input.lds_size_dwords} * sizeof(uint32_t);
-	EXIT_IF(bytes == 0 || bytes > limit);
-	bindings.shared_memory = {storage.Handle(), 0, limit};
-	return static_cast<uint32_t>(limit / bytes);
+	        static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0) {
+		return {0u, false};
+	}
+	const uint64_t bytes   = uint64_t {input.lds_size_dwords} * sizeof(uint32_t);
+	const auto     slice   = context.GetBufferCache().TakeIndirectLds(bytes, input.async_compute);
+	bindings.shared_memory = {slice.buffer, slice.offset, slice.size};
+	return {static_cast<uint32_t>(slice.size / bytes), slice.wrapped};
 }
 
-static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
-                             const PreparedBindings&       bindings, bool indirect_writes) {
+static bool HasStorageWrites(const ShaderComputeInputInfo& input_info, bool indirect_writes) {
 	const auto& info   = input_info.stage.module->info.info;
 	const auto& images = info.images;
-	return bindings.shared_memory.buffer != nullptr || info.uses_gds ||
+	return info.uses_gds ||
 	       HasShaderBufferWrites(input_info.stage) || indirect_writes ||
 	       std::ranges::any_of(images, [](const auto& image) {
 		       return image.written &&
@@ -980,7 +979,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		                              input_info.dispatch_threads_num[2]},
 		    .use_thread_dimensions = use_thread_dimensions};
 		RebindImages(bindings, rt_pass == 0 ? &overwrite_dispatch : nullptr);
-		BindSharedMemory(m_context, input_info, bindings);
+		const bool lds_hazard = BindSharedMemory(m_context, input_info, bindings);
 		const uint64_t invocations_x = use_thread_dimensions ? 0u
 		    : uint64_t {input_info.threads_num[0]} * thread_group_x;
 		const ShaderRecompiler::IR::BufferReachDispatch reach_dispatch {
@@ -1009,14 +1008,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
 		                                                              program.shader_hash);
 #endif
-		bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
+		bool has_storage_writes = HasStorageWrites(input_info, indirect_writes);
 		if (rt_pass == 0) {
 			LearnThinDispatch(input_info, pipeline, bindings, cs_regs, mode, has_storage_writes, indirect_writes);
 		} else {
 			NoteThinRefused(Thin::Refusal::Checks, false);
 		}
 		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
-		if (has_storage_writes && !chained) {
+		if (lds_hazard || (has_storage_writes && !chained)) {
 			ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		}
 		if (Config::GraphicsDebugDumpEnabled()) {
@@ -1478,7 +1477,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	RebindImages(bindings);
 	const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) | self_sized_writes;
 	constexpr uint64_t ArgsSize = 3 * sizeof(uint32_t);
-	const auto shared_groups = BindIndirectSharedMemory(m_context, input_info, bindings);
+	const auto [shared_groups, lds_hazard] = BindIndirectSharedMemory(m_context, input_info, bindings);
 	const auto [args_buffer, args_offset] =
 	    m_context.GetBufferCache().ObtainRange(args_addr, ArgsSize, false);
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
@@ -1511,9 +1510,10 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	push.groups_index   = 0;
 	push.limit_index    = LimitIndex;
 	push.shared_groups  = shared_groups;
-	const bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
+	const bool has_storage_writes = HasStorageWrites(input_info, indirect_writes);
 	const bool chained            = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
-	pass.Record(buffer.Handle(), infos, push, program.shader_hash, has_storage_writes && !chained, chained);
+	pass.Record(buffer.Handle(), infos, push, program.shader_hash, lds_hazard || (has_storage_writes && !chained),
+	            chained);
 
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -1666,13 +1666,16 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		}
 		PrepareRayQuery(m_context, input_info.stage, bindings);
 		uint32_t shared_groups = 0;
+		bool     lds_hazard    = false;
 		if (cpu_args) {
 			input_info.workgroup_counts[0] = args.x;
 			input_info.workgroup_counts[1] = args.y;
 			input_info.workgroup_counts[2] = args.z;
-			BindSharedMemory(m_context, input_info, bindings);
+			lds_hazard                     = BindSharedMemory(m_context, input_info, bindings);
 		} else {
-			shared_groups = BindIndirectSharedMemory(m_context, input_info, bindings);
+			const auto indirect_lds = BindIndirectSharedMemory(m_context, input_info, bindings);
+			shared_groups           = indirect_lds.first;
+			lds_hazard              = indirect_lds.second;
 		}
 		if (program.info.uses_image_heap) {
 			m_context.GetImageHeap().Rebind(*this);
@@ -1699,13 +1702,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 				return;
 			}
 		}
-		const bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
+		const bool has_storage_writes = HasStorageWrites(input_info, indirect_writes);
 		const bool will_chain         = m_dispatch_chained && m_deferred_barrier;
 		vk::Buffer dispatch_buffer    = nullptr;
 		uint64_t   dispatch_offset    = 0;
 		const bool args_synced        = RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, args, shared_groups,
 		                                                           program.shader_hash, dispatch_buffer, dispatch_offset,
-		                                                           has_storage_writes && !will_chain, will_chain);
+		                                                           lds_hazard || (has_storage_writes && !will_chain),
+		                                                           will_chain);
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});
 #if defined(ANYPS5_KYTY)
@@ -1719,10 +1723,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			NoteThinRefused(Thin::Refusal::Checks, false);
 		}
 		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
+		if (!args_synced && (lds_hazard || (has_storage_writes && !chained))) {
+			ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		}
 		if (!chained && !args_synced) {
-			if (has_storage_writes) {
-				ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
-			}
 			const vk::MemoryBarrier2 barrier {
 			    .srcStageMask  = vk::PipelineStageFlagBits2::eAllGraphics |
 			                     vk::PipelineStageFlagBits2::eComputeShader |

@@ -182,6 +182,14 @@ public:
 		}
 		EXIT("BufferCache: invalid utility-buffer usage\n");
 	}
+	struct LdsAllocation {
+		vk::Buffer buffer  = nullptr;
+		uint64_t   offset  = 0;
+		uint64_t   size    = 0;
+		bool       wrapped = false;
+	};
+	[[nodiscard]] LdsAllocation TakeLdsPlace(uint64_t size, bool async_compute);
+	[[nodiscard]] LdsAllocation TakeIndirectLds(uint64_t group_bytes, bool async_compute);
 	[[nodiscard]] const Buffer* GetGdsBuffer() const noexcept { return &m_gds_buffer; }
 	[[nodiscard]] const Buffer& GetNullBuffer() const noexcept { return m_null_buffer; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
@@ -1028,6 +1036,13 @@ private:
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
 	StreamBuffer                                      m_device_buffer;
+	struct LdsRing {
+		std::unique_ptr<Buffer> buffer;
+		uint64_t                offset    = 0;
+		bool                    used_full = false;
+	};
+	LdsRing                                           m_lds_ring {};
+	LdsRing                                           m_async_lds_ring {};
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_register_epoch     = 0;
 	std::unique_ptr<StreamBuffer> m_table_upload;
