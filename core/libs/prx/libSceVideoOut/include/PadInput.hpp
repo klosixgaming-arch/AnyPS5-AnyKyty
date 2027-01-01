@@ -51,6 +51,9 @@ private:
         PadOutputState outputState{};
         bool outputPending = false;
         bool rumbleLive = false;
+        bool wireless = false;
+        Pad::RumbleCommand lastRumble{};
+        std::chrono::steady_clock::time_point nextWirelessRumble{};
         std::chrono::steady_clock::time_point nextRumbleRefresh{};
         LightBarPacer lightBar;
         TriggerEffectCache triggerEffect;
