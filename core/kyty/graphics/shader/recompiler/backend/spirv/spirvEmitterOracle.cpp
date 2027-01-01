@@ -322,7 +322,10 @@ uint32_t EmitBvhOracle(ValueEmitContext& ctx, const IR::Inst& inst) {
 		c.drained = LogicalAnd(s, at_again, LogicalNot(s, BitSet(s, before, Active)));
 		c.top     = LogicalOr(s, c.start, c.resume);
 		EmitIfCondition(s, c.start, [&] {
-			auto traced = Binary(s, spv::OpFOrdGreaterThanEqual, b, c.extent, ConstantF32Value(s, 0.0f));
+			const auto tlas   = multi ? picked.tlas : Load(s, wide, s.oracle.tlas);
+			auto       traced = LogicalAnd(
+			    s, Binary(s, spv::OpINotEqual, b, tlas, ConstantU64(s, 0)),
+			    Binary(s, spv::OpFOrdGreaterThanEqual, b, c.extent, ConstantF32Value(s, 0.0f)));
 			for (uint32_t i = 0; i < 6; i++) {
 				traced = LogicalAnd(s, traced, Finite(s, parts[i]));
 			}
@@ -336,8 +339,9 @@ uint32_t EmitBvhOracle(ValueEmitContext& ctx, const IR::Inst& inst) {
 			EmitIfCondition(s, traced, [&] {
 				const auto structure = Unary(s, spv::OpConvertUToAccelerationStructureKHR,
 				                             s.builder.Type(spv::OpTypeAccelerationStructureKHR),
-				                             multi ? picked.tlas : Load(s, wide, s.oracle.tlas));
-				s.builder.AddFunction(spv::OpRayQueryInitializeKHR, lane.query, structure, U32(s, RayFlagNoOpaque),
+				                             tlas);
+				s.builder.AddFunction(spv::OpRayQueryInitializeKHR, lane.query, structure,
+				                      U32(s, RayFlagNoOpaque | RayFlagSkipAABBs),
 				                      U32(s, 0xffu), c.origin, ConstantF32Value(s, 0.0f), c.direction, c.extent);
 			});
 		});

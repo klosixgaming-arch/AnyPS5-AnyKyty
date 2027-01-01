@@ -804,11 +804,14 @@ uint32_t EmitRayQueryInit(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	lane_ok = LogicalAnd(s, lane_ok,
 	                     Binary(s, spv::OpFOrdGreaterThanEqual, b, ray[6], ConstantF32Value(s, 0.0f)));
+	const auto tlas = EmitValueOrDefaultIfCondition(
+	    s, lane_ok, wide, ConstantU64(s, 0),
+	    [&] { return LoadAddressU64(s, AddressPlus(s, chosen, ContextTlas)); });
+	lane_ok = LogicalAnd(s, lane_ok, Binary(s, spv::OpINotEqual, b, tlas, ConstantU64(s, 0)));
 	const auto traversal = Select(s, u, LogicalAnd(s, native, exec), U32(s, TraversalBit), U32(s, 0));
 	Store(s, lane.state, Or(s, traversal, Select(s, u, lane_ok, U32(s, 0), U32(s, DoneBit))));
 	ClearKeys(s, lane);
 	EmitIfCondition(s, lane_ok, [&] {
-		const auto tlas = LoadAddressU64(s, AddressPlus(s, chosen, ContextTlas));
 		Store(s, lane.nodes, LoadAddressU64(s, AddressPlus(s, chosen, ContextInstanceNodes)));
 		Store(s, lane.slots, LoadAddressU64(s, AddressPlus(s, chosen, ContextSlots)));
 		Store(s, lane.base, LoadAddressU64(s, AddressPlus(s, chosen, ContextInstanceBase)));
@@ -1008,8 +1011,13 @@ uint32_t EmitRayQueryValid(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto address = ContextAddress(s);
 	const auto present = Binary(s, spv::OpINotEqual, TypeBool(s), address, ConstantU64(s, 0));
 	return EmitValueOrDefaultIfCondition(s, present, TypeBool(s), ConstantBool(s, false), [&] {
-		return Binary(s, spv::OpINotEqual, TypeBool(s), LoadContext(s, address, ContextValid, TypeU32(s), 4),
-		              ConstantU32(s, 0));
+		const auto valid = Binary(s, spv::OpINotEqual, TypeBool(s),
+		                          LoadContext(s, address, ContextValid, TypeU32(s), 4),
+		                          ConstantU32(s, 0));
+		const auto tlas = Binary(s, spv::OpINotEqual, TypeBool(s),
+		                         LoadContext(s, address, ContextTlas, TypeU64(s), 8),
+		                         ConstantU64(s, 0));
+		return Binary(s, spv::OpLogicalAnd, TypeBool(s), valid, tlas);
 	});
 }
 
@@ -1017,33 +1025,35 @@ void EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst) {
 	ctx.state.NoteBvhPath(BvhPath::Native);
 	auto& s = ctx.state;
 	EmitIfCondition(s, ctx.Arg(inst, 8), [&] {
-		const auto              f = TypeF32(s), b = TypeBool(s), zero = ConstantF32Value(s, 0.0f);
-		std::array<uint32_t, 7> ray {};
-		for (uint32_t i = 0; i < ray.size(); ++i) {
-			ray[i] = Unary(s, spv::OpBitcast, f, ctx.Arg(inst, i));
-		}
-		auto traced = Binary(s, spv::OpFOrdGreaterThanEqual, b, ray[6], zero);
-		for (uint32_t i = 0; i < 6; ++i) {
-			const auto finite = Binary(s, spv::OpFOrdLessThan, b, EmitFAbsValue(s, ray[i]),
-			                           ConstantF32(s, 0x7f800000u));
-			traced            = Binary(s, spv::OpLogicalAnd, b, traced, finite);
-		}
-		for (auto& value: ray) {
-			value = Select(s, f, traced, value, zero);
-		}
-		const auto vector = [&](uint32_t first) {
-			const auto result = s.builder.AllocateId();
-			s.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(s, 3), result,
-			                      ray[first], ray[first + 1], ray[first + 2]);
-			return result;
-		};
-		const auto structure = Unary(s, spv::OpConvertUToAccelerationStructureKHR,
-		                             s.builder.Type(spv::OpTypeAccelerationStructureKHR),
-		                             LoadContext(s, ContextAddress(s), ContextTlas, TypeU64(s), 8));
-		s.builder.AddFunction(spv::OpRayQueryInitializeKHR, RayQuery(s), structure,
-		                      ConstantU32(s, 0),
-		                      Select(s, TypeU32(s), traced, ctx.Arg(inst, 7), ConstantU32(s, 0)),
-		                      vector(0), zero, vector(3), ray[6]);
+		const auto f = TypeF32(s), b = TypeBool(s), zero = ConstantF32Value(s, 0.0f);
+		const auto tlas = LoadContext(s, ContextAddress(s), ContextTlas, TypeU64(s), 8);
+		EmitIfCondition(s, Binary(s, spv::OpINotEqual, b, tlas, ConstantU64(s, 0)), [&] {
+			std::array<uint32_t, 7> ray {};
+			for (uint32_t i = 0; i < ray.size(); ++i) {
+				ray[i] = Unary(s, spv::OpBitcast, f, ctx.Arg(inst, i));
+			}
+			auto traced = Binary(s, spv::OpFOrdGreaterThanEqual, b, ray[6], zero);
+			for (uint32_t i = 0; i < 6; ++i) {
+				const auto finite = Binary(s, spv::OpFOrdLessThan, b, EmitFAbsValue(s, ray[i]),
+				                           ConstantF32(s, 0x7f800000u));
+				traced            = Binary(s, spv::OpLogicalAnd, b, traced, finite);
+			}
+			for (auto& value: ray) {
+				value = Select(s, f, traced, value, zero);
+			}
+			const auto vector = [&](uint32_t first) {
+				const auto result = s.builder.AllocateId();
+				s.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(s, 3), result,
+				                      ray[first], ray[first + 1], ray[first + 2]);
+				return result;
+			};
+			const auto structure = Unary(s, spv::OpConvertUToAccelerationStructureKHR,
+			                             s.builder.Type(spv::OpTypeAccelerationStructureKHR), tlas);
+			s.builder.AddFunction(spv::OpRayQueryInitializeKHR, RayQuery(s), structure,
+			                      ConstantU32(s, RayQueryEmit::RayFlagSkipAABBs),
+			                      Select(s, TypeU32(s), traced, ctx.Arg(inst, 7), ConstantU32(s, 0)),
+			                      vector(0), zero, vector(3), ray[6]);
+		});
 	});
 }
 
