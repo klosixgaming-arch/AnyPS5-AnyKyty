@@ -1678,9 +1678,7 @@ uint32_t QuadShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_
 		                         Binary(state, spv::OpIEqual, boolean, index, ConstantU32(state, k)),
 		                         mate, picked);
 	}
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, result, scope, picked, source);
-	return result;
+	return EmitSubgroupShuffle(state, type, picked, source);
 }
 
 uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
@@ -1728,27 +1726,42 @@ uint32_t ValueEmitContext::FirstLane(uint32_t ballot) {
 	              low_first, high_lane);
 }
 
-uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t lane) {
-	const auto type  = TypeId(state, inst.Arg(index).GetType());
+uint32_t EmitSubgroupShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_t lane) {
 	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
+	if (state.profile.hide_shuffle_chains && state.subgroup_local_invocation_id_variable != 0 &&
+	    (type == TypeU32(state) || type == TypeF32(state))) {
+		const auto u32       = TypeU32(state);
+		const bool is_f32    = type == TypeF32(state);
+		const auto self_lane = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, self_lane,
+		                          state.subgroup_local_invocation_id_variable);
+		const auto raw      = is_f32 ? Unary(state, spv::OpBitcast, u32, value) : value;
+		const auto masked   = Binary(state, spv::OpBitwiseXor, u32, raw, self_lane);
+		const auto shuffled = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, u32, shuffled, scope, masked,
+		                          lane);
+		const auto unmasked = Binary(state, spv::OpBitwiseXor, u32, shuffled, lane);
+		return is_f32 ? Unary(state, spv::OpBitcast, type, unmasked) : unmasked;
+	}
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, result, scope, value, lane);
+	return result;
+}
+
+uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t lane) {
+	const auto type = TypeId(state, inst.Arg(index).GetType());
 	if (other_half == nullptr && quad_read && QuadLanes(state)) {
 		return QuadShuffle(state, type, Arg(inst, index), lane);
 	}
-	const auto low   = state.builder.AllocateId();
 	if (other_half == nullptr) {
-		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, low, scope, Arg(inst, index),
-		                          lane);
-		return low;
+		return EmitSubgroupShuffle(state, type, Arg(inst, index), lane);
 	}
 	const auto physical_lane =
 	    EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31));
-	const auto high          = state.builder.AllocateId();
-	const auto in_high       = state.builder.AllocateId();
-	const auto value         = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, low, scope,
-	                          HalfArg(inst, index, 0), physical_lane);
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, high, scope,
-	                          HalfArg(inst, index, 1), physical_lane);
+	const auto low     = EmitSubgroupShuffle(state, type, HalfArg(inst, index, 0), physical_lane);
+	const auto high    = EmitSubgroupShuffle(state, type, HalfArg(inst, index, 1), physical_lane);
+	const auto in_high = state.builder.AllocateId();
+	const auto value   = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), in_high,
 	                          EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 32)),
 	                          ConstantU32(state, 0));
@@ -1757,18 +1770,14 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 }
 
 uint32_t ValueEmitContext::ShuffleInHalf(const IR::Inst& inst, size_t index, uint32_t lane) {
-	const auto type  = TypeId(state, inst.Arg(index).GetType());
-	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
+	const auto type = TypeId(state, inst.Arg(index).GetType());
 	if (other_half == nullptr && quad_read && QuadLanes(state)) {
 		return QuadShuffle(state, type, Arg(inst, index), lane);
 	}
 	if (other_half != nullptr) {
 		lane = EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31));
 	}
-	const auto value = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, value, scope, Arg(inst, index),
-	                          lane);
-	return value;
+	return EmitSubgroupShuffle(state, type, Arg(inst, index), lane);
 }
 
 uint32_t ValueEmitContext::Result(const IR::Inst& inst) {

@@ -1133,6 +1133,15 @@ namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
 uint32_t EmitAccessLoad(EmitterState& state, uint32_t type, uint32_t pointer, const MemoryResourceAccess& access) {
 	const auto value = state.builder.AllocateId();
+	if (state.profile.atomic_coherent_loads && state.program.stage == ShaderType::Compute &&
+	    (access.memory_access & spv::MemoryAccessVolatileMask) != 0 &&
+	    access.element_bits == 32u && type == TypeU32(state) &&
+	    (access.kind == IR::ResourceKind::Buffer || access.kind == IR::ResourceKind::ScalarBuffer)) {
+		state.builder.AddFunction(spv::OpAtomicLoad, type, value, pointer,
+		                          ConstantU32(state, spv::ScopeDevice),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+		return value;
+	}
 	if (access.physical) {
 		state.builder.AddFunction(spv::OpLoad, type, value, pointer,
 		                          static_cast<uint32_t>(access.memory_access | spv::MemoryAccessAlignedMask),

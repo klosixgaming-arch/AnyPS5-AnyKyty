@@ -813,11 +813,17 @@ uint32_t EmitIdentity(ValueEmitContext&, uint32_t value) {
 void EmitVoid(ValueEmitContext&) {}
 
 void EmitStoreCompletion(EmitterState& state) {
+	const auto semantics = ConstantU32(state, spv::MemorySemanticsReleaseMask |
+	                                              spv::MemorySemanticsUniformMemoryMask |
+	                                              spv::MemorySemanticsImageMemoryMask);
+	if (state.profile.wave_barriers_only && state.program.stage == ShaderType::Compute) {
+		state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice),
+		                          semantics);
+		return;
+	}
 	state.builder.AddFunction(
 	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
-	    ConstantU32(state, spv::ScopeDevice),
-	    ConstantU32(state, spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask |
-	                          spv::MemorySemanticsImageMemoryMask));
+	    ConstantU32(state, spv::ScopeDevice), semantics);
 }
 
 void EmitDataCacheInvalidate(EmitterState& state) {

@@ -1204,6 +1204,7 @@ struct MemoryResourceAccess {
 };
 
 uint32_t EmitAccessLoad(EmitterState& state, uint32_t type, uint32_t pointer, const MemoryResourceAccess& access);
+uint32_t EmitSubgroupShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_t lane);
 void     EmitAccessStore(EmitterState& state, uint32_t pointer, uint32_t value, const MemoryResourceAccess& access);
 void EmitTableMode(EmitterState& state);
 void EmitDispatchThreadExtents(EmitterState& state);

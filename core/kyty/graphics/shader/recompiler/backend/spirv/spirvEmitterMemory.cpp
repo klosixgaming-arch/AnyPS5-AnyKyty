@@ -29,9 +29,15 @@ void EmitLdsLaneSync(EmitterState& state, const IR::MemoryInfo& mem, bool is_wri
 	const bool need_sync = is_write ? state.lds_sync_state != EmitterState::LdsSyncState::Clean
 	                                : state.lds_sync_state == EmitterState::LdsSyncState::Dirty;
 	if (need_sync) {
-		state.builder.AddFunction(
-		    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup), ConstantU32(state, spv::ScopeWorkgroup),
-		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask));
+		const auto semantics = ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask |
+		                                              spv::MemorySemanticsWorkgroupMemoryMask);
+		if (state.profile.wave_barriers_only) {
+			state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeSubgroup),
+			                          semantics);
+		} else {
+			state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
+			                          ConstantU32(state, spv::ScopeWorkgroup), semantics);
+		}
 	}
 	state.lds_sync_state = is_write ? EmitterState::LdsSyncState::Dirty : EmitterState::LdsSyncState::Read;
 }
@@ -45,9 +51,7 @@ uint32_t EmitDsMaskedLaneRead(EmitterState& state, uint32_t source, uint32_t tar
 	if (state.lane_count == 2) {
 		target = Binary(state, spv::OpBitwiseAnd, TypeU32(state), target, ConstantU32(state, 31));
 	}
-	const auto shuffled = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), shuffled,
-	                          ConstantU32(state, spv::ScopeSubgroup), source, target);
+	const auto shuffled = EmitSubgroupShuffle(state, TypeU32(state), source, target);
 	const auto source_exec = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeBool(state), source_exec,
 	                          ConstantU32(state, spv::ScopeSubgroup), exec, target);
@@ -410,12 +414,20 @@ uint32_t EmitBdaPointerLoad(EmitterState& state, uint32_t bda, bool coherent) {
 		state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
 		                          bda);
 	}
-	const auto         value     = state.builder.AllocateId();
+	const auto value = state.builder.AllocateId();
+	const bool polls = coherent && LoadPolls(state);
+	if (state.profile.atomic_coherent_loads && state.program.stage == ShaderType::Compute &&
+	    polls) {
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer,
+		                          ConstantU32(state, spv::ScopeDevice),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+		return value;
+	}
 	constexpr uint32_t alignment = sizeof(uint32_t);
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer,
 	                          spv::MemoryAccessAlignedMask |
-	                              ((coherent && LoadPolls(state)) ? spv::MemoryAccessVolatileMask
-	                                                              : spv::MemoryAccessMaskNone),
+	                              (polls ? spv::MemoryAccessVolatileMask
+	                                     : spv::MemoryAccessMaskNone),
 	                          alignment);
 	return value;
 }
@@ -6800,10 +6812,7 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 		                          ConstantU32(state, semantics), count);
 		return value;
 	});
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), atomic, source_lane);
-	return result;
+	return EmitSubgroupShuffle(state, TypeU32(state), atomic, source_lane);
 }
 
 uint32_t EmitReadConst(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -7266,9 +7275,7 @@ uint32_t EmitPermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto source = Select(state, TypeU32(state), active,
 	                           Binary(state, spv::OpBitwiseOr, TypeU32(state), base,
 	                                  EmitFindUMsb32(state, writers)), lane);
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0), source);
+	const auto result = EmitSubgroupShuffle(state, TypeU32(state), ctx.Arg(inst, 0), source);
 	return Select(state, TypeU32(state), active, result, ConstantU32(state, 0));
 }
 
