@@ -35,6 +35,23 @@ for source in "$tool/Precache.cpp" "$tool/ComputeRecipe.cpp" "$shim/src/Config.c
 done
 cp -p "$build/core/libs/libs/unpatched/libc.prx" "$build/core/libs/libs/unpatched/libkernel.prx" \
     "$build/core/kyty/generated/kytyShaderStoreStamp.h" "$stage/"
+mimalloc_flags=()
+mimalloc_files=()
+for candidate in "$build/core/libs/libs/patched/libmimalloc.so" "$build/3rdparty/mimalloc/libmimalloc.so"; do
+    if [ -f "$candidate" ]; then
+        cp -p "$candidate" "$stage/libmimalloc.so"
+        mimalloc_flags=(-l:libmimalloc.so)
+        mimalloc_files=(libmimalloc.so)
+        if command -v readelf >/dev/null 2>&1; then
+            soname=$(readelf -d "$stage/libmimalloc.so" | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p' | head -n 1)
+            if [ -n "$soname" ] && [ "$soname" != "libmimalloc.so" ]; then
+                cp -p "$stage/libmimalloc.so" "$stage/$soname"
+                mimalloc_files+=("$soname")
+            fi
+        fi
+        break
+    fi
+done
 archives=("$build/core/kyty/libkyty_gpu.a")
 if grep -qx 'KYTY_THIN_LTO:BOOL=OFF' "$build/core/kyty/CMakeCache.txt"; then
     archives+=("$build/core/kyty/libzarchive.a")
@@ -42,8 +59,11 @@ if grep -qx 'KYTY_THIN_LTO:BOOL=OFF' "$build/core/kyty/CMakeCache.txt"; then
         archives+=("$build/core/kyty/3rdparty/$lib")
     done
 fi
-"${CXX:-g++}" -O2 -Wl,--gc-sections -Wl,--no-as-needed -fPIE -pie "${objects[@]}" '-Wl,-rpath,$ORIGIN' -L"$stage" -l:libc.prx "${archives[@]}" -l:libkernel.prx -ldl -lpthread -o "$stage/kyty_precache"
+"${CXX:-g++}" -O2 -Wl,--gc-sections -Wl,--no-as-needed -fPIE -pie "${objects[@]}" '-Wl,-rpath,$ORIGIN' -L"$stage" "${mimalloc_flags[@]}" -l:libc.prx "${archives[@]}" -l:libkernel.prx -ldl -lpthread -o "$stage/kyty_precache"
 mv -fT -- "$stage/libc.prx" "$out/libc.prx"
 mv -fT -- "$stage/libkernel.prx" "$out/libkernel.prx"
 mv -fT -- "$stage/kytyShaderStoreStamp.h" "$out/kytyShaderStoreStamp.h"
+for mf in "${mimalloc_files[@]}"; do
+    mv -fT -- "$stage/$mf" "$out/$mf"
+done
 mv -fT -- "$stage/kyty_precache" "$out/kyty_precache"

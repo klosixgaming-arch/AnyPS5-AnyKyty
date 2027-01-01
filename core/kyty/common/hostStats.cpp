@@ -15,6 +15,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <cstring>
+#include <dlfcn.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <notify.h>
@@ -22,6 +23,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #else
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -582,14 +584,53 @@ ProcessMemory ReadProcessMemory() {
 }
 
 std::optional<HeapTrim> TrimUnusedHeap() {
+	using MiCollectFn = void (*)(bool);
+	static const MiCollectFn mi_collect_fn = []() -> MiCollectFn {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		HMODULE mod = ::GetModuleHandleW(L"mimalloc.dll");
+		return mod != nullptr ? reinterpret_cast<MiCollectFn>(::GetProcAddress(mod, "mi_collect")) : nullptr;
+#else
+		return reinterpret_cast<MiCollectFn>(::dlsym(RTLD_DEFAULT, "mi_collect"));
+#endif
+	}();
+	const auto read_rss = []() -> std::optional<uint64_t> {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		PROCESS_MEMORY_COUNTERS_EX pmc {};
+		pmc.cb = sizeof(pmc);
+		if (::GetProcessMemoryInfo(::GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+		                           sizeof(pmc))) {
+			return static_cast<uint64_t>(pmc.WorkingSetSize);
+		}
+		return std::nullopt;
+#elif defined(__APPLE__)
+		mach_task_basic_info     info {};
+		mach_msg_type_number_t    count = MACH_TASK_BASIC_INFO_COUNT;
+		if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) ==
+		    KERN_SUCCESS) {
+			return static_cast<uint64_t>(info.resident_size);
+		}
+		return std::nullopt;
+#else
+		return Find(ReadProcValues("/proc/self/status"), "VmRSS");
+#endif
+	};
+	if (mi_collect_fn != nullptr) {
+		const auto before = read_rss();
+		mi_collect_fn(true);
+		if (before) {
+			if (const auto after = read_rss(); after && *after < *before) {
+				return HeapTrim {*before - *after, *before, *after};
+			}
+		}
+		return std::nullopt;
+	}
 #if defined(__GLIBC__)
 #if __GLIBC_PREREQ(2, 33)
 	const auto free = mallinfo2().fordblks;
 	if (free < 64u * 1024u * 1024u) return std::nullopt;
-	const auto rss = [] { return Find(ReadProcValues("/proc/self/status"), "VmRSS"); };
-	const auto before = rss();
+	const auto before = read_rss();
 	if (malloc_trim(0) != 0 && before) {
-		if (const auto after = rss()) return HeapTrim {free, *before, *after};
+		if (const auto after = read_rss()) return HeapTrim {free, *before, *after};
 	}
 #endif
 #endif
