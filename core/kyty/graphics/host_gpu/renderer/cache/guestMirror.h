@@ -238,7 +238,7 @@ public:
 	                               const EvictionContext* context = nullptr);
 	void               PickIdleLocal(uint32_t older_than, uint64_t max_bytes, Runs& victims);
 	void               FilterAgeVictims(Runs& victims) const;
-	void               Release(const Runs& runs);
+	void               Release(const Runs& runs, Wait after = {});
 	[[nodiscard]] Wait Submit();
 	void               Flush();
 	void               WaitIdle();
