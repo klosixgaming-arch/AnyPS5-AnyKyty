@@ -777,6 +777,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    supported13.subgroupSizeControl == VK_TRUE &&
 	    bool(subgroup_stages & vk::ShaderStageFlagBits::eCompute) &&
 	    subgroup_control.minSubgroupSize != 0 &&
+	    subgroup_control.maxSubgroupSize >= 32 &&
 	    subgroup_control.maxSubgroupSize >= subgroup_control.minSubgroupSize;
 
 	LOGF("Vulkan subgroup: default=%u min=%u max=%u size_control_stages=0x%08x subgroup_stages=0x%08x size_control=%s "
@@ -1597,6 +1598,7 @@ static void VulkanFindHeadlessDevice(GraphicContext& graphics, const VulkanDevic
 		}
 	}
 	std::string missing_extension;
+	std::string missing_feature;
 	bool        selected_discrete = false;
 	for (const auto& device: devices) {
 		vk::PhysicalDeviceProperties properties {};
@@ -1608,12 +1610,82 @@ static void VulkanFindHeadlessDevice(GraphicContext& graphics, const VulkanDevic
 		                 identity->cache_uuid.size()) != 0)) {
 			continue;
 		}
+		if (properties.apiVersion < VULKAN_TARGET_API_VERSION) {
+			missing_feature = fmt::format("Vulkan {}.{} on {}", VK_VERSION_MAJOR(VULKAN_TARGET_API_VERSION),
+			                              VK_VERSION_MINOR(VULKAN_TARGET_API_VERSION), properties.deviceName.data());
+			continue;
+		}
 		const auto available = DeviceExtensions(device);
 		const auto missing = std::ranges::find_if(required_extensions, [&](const char* name) {
 			return !HasExtension(available, name);
 		});
 		if (missing != required_extensions.end()) {
 			missing_extension = fmt::format("{} on {}", *missing, properties.deviceName.data());
+			continue;
+		}
+		vk::PhysicalDeviceDepthClipEnableFeaturesEXT  clip_enable {};
+		vk::PhysicalDeviceDepthClipControlFeaturesEXT clip_control {.pNext = &clip_enable};
+		vk::PhysicalDeviceRobustness2FeaturesEXT      robustness2 {.pNext = &clip_control};
+		vk::PhysicalDeviceVulkan11Features            features11 {.pNext = &robustness2};
+		vk::PhysicalDeviceVulkan12Features            features12 {.pNext = &features11};
+		vk::PhysicalDeviceVulkan13Features            features13 {.pNext = &features12};
+		vk::PhysicalDeviceFeatures2                   features2 {.pNext = &features13};
+		device.getFeatures2(&features2);
+		const char* missing_feat_name = nullptr;
+		const auto  require_feat      = [&](vk::Bool32 supported, const char* name) {
+			if (missing_feat_name == nullptr && supported != VK_TRUE) {
+				missing_feat_name = name;
+			}
+		};
+		require_feat(clip_control.depthClipControl, "depthClipControl");
+#if !defined(__APPLE__)
+		require_feat(clip_enable.depthClipEnable, "depthClipEnable");
+		require_feat(features2.features.depthClamp, "depthClamp");
+		require_feat(features2.features.depthBounds, "depthBounds");
+#endif
+		require_feat(robustness2.nullDescriptor, "nullDescriptor");
+		require_feat(features11.storageBuffer16BitAccess, "storageBuffer16BitAccess");
+		require_feat(features11.shaderDrawParameters, "shaderDrawParameters");
+		require_feat(features12.samplerMirrorClampToEdge, "samplerMirrorClampToEdge");
+		require_feat(features12.storageBuffer8BitAccess, "storageBuffer8BitAccess");
+		require_feat(features12.timelineSemaphore, "timelineSemaphore");
+		require_feat(features12.shaderOutputLayer, "shaderOutputLayer");
+		require_feat(features12.shaderOutputViewportIndex, "shaderOutputViewportIndex");
+		require_feat(features12.bufferDeviceAddress, "bufferDeviceAddress");
+		require_feat(features12.shaderBufferInt64Atomics, "shaderBufferInt64Atomics");
+		require_feat(features12.shaderSampledImageArrayNonUniformIndexing,
+		             "shaderSampledImageArrayNonUniformIndexing");
+		require_feat(features12.shaderStorageImageArrayNonUniformIndexing,
+		             "shaderStorageImageArrayNonUniformIndexing");
+		require_feat(features12.shaderStorageBufferArrayNonUniformIndexing,
+		             "shaderStorageBufferArrayNonUniformIndexing");
+		require_feat(features12.descriptorBindingSampledImageUpdateAfterBind,
+		             "descriptorBindingSampledImageUpdateAfterBind");
+		require_feat(features12.descriptorBindingUpdateUnusedWhilePending,
+		             "descriptorBindingUpdateUnusedWhilePending");
+		require_feat(features12.descriptorBindingPartiallyBound, "descriptorBindingPartiallyBound");
+		require_feat(features12.uniformBufferStandardLayout, "uniformBufferStandardLayout");
+		require_feat(features13.dynamicRendering, "dynamicRendering");
+		require_feat(features13.synchronization2, "synchronization2");
+		require_feat(features2.features.shaderInt64, "shaderInt64");
+		require_feat(features2.features.vertexPipelineStoresAndAtomics, "vertexPipelineStoresAndAtomics");
+		require_feat(features2.features.dualSrcBlend, "dualSrcBlend");
+		require_feat(features2.features.fragmentStoresAndAtomics, "fragmentStoresAndAtomics");
+		require_feat(features2.features.samplerAnisotropy, "samplerAnisotropy");
+		require_feat(features2.features.robustBufferAccess, "robustBufferAccess");
+		require_feat(features2.features.shaderStorageImageWriteWithoutFormat, "shaderStorageImageWriteWithoutFormat");
+		require_feat(features2.features.shaderImageGatherExtended, "shaderImageGatherExtended");
+		require_feat(features2.features.independentBlend, "independentBlend");
+		require_feat(features2.features.tessellationShader, "tessellationShader");
+		require_feat(features2.features.sampleRateShading, "sampleRateShading");
+		require_feat(features2.features.depthBiasClamp, "depthBiasClamp");
+		require_feat(features2.features.shaderClipDistance, "shaderClipDistance");
+		require_feat(features2.features.shaderCullDistance, "shaderCullDistance");
+		require_feat(features2.features.largePoints, "largePoints");
+		require_feat(features2.features.multiViewport, "multiViewport");
+		require_feat(features2.features.fillModeNonSolid, "fillModeNonSolid");
+		if (missing_feat_name != nullptr) {
+			missing_feature = fmt::format("{} on {}", missing_feat_name, properties.deviceName.data());
 			continue;
 		}
 		const bool is_discrete = properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
@@ -1624,8 +1696,13 @@ static void VulkanFindHeadlessDevice(GraphicContext& graphics, const VulkanDevic
 		if (identity != nullptr) break;
 	}
 	if (graphics.physical_device == nullptr) {
-		error = missing_extension.empty() ? "the emulator's GPU was not found"
-		                                  : "missing required Vulkan device extension " + missing_extension;
+		if (!missing_extension.empty()) {
+			error = "missing required Vulkan device extension " + missing_extension;
+		} else if (!missing_feature.empty()) {
+			error = "missing required Vulkan device feature " + missing_feature;
+		} else {
+			error = "the emulator's GPU was not found";
+		}
 		return;
 	}
 	if (identity != nullptr) {
