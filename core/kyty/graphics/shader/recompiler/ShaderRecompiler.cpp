@@ -54,6 +54,139 @@ constexpr uint32_t EmptyWalkIterations       = 4096;
 constexpr uint32_t EmptyWalkNativeIterations = 65536;
 constexpr uint32_t ComputeLoopIterations     = 1u << 20u;
 
+void ApplyReadOnlyGlcLoads(IR::Program& program) {
+	if (program.has_address_writes || program.scalar_cache_invalidates || program.dispatcher_fallback ||
+	    program.info.uses_gds || IR::HasShaderMemoryWrites(program)) {
+		return;
+	}
+	bool has_coherent = false;
+	for (const auto& mem: program.memory_info) {
+		if (mem.coherent) {
+			has_coherent = true;
+			break;
+		}
+	}
+	if (!has_coherent) return;
+	for (const auto& buf: program.info.buffers) {
+		if (buf.written || buf.atomic) return;
+	}
+	for (const auto& img: program.info.images) {
+		if (img.written || img.atomic) return;
+	}
+	for (const auto& ssb: program.info.self_sized_buffers) {
+		if (ssb.written) return;
+	}
+	const size_t block_count = program.blocks.size();
+	std::unordered_map<const IR::Block*, uint32_t> block_index;
+	block_index.reserve(block_count);
+	for (size_t i = 0; i < block_count; ++i) {
+		if (program.blocks[i] != nullptr) {
+			block_index.emplace(program.blocks[i], static_cast<uint32_t>(i));
+		}
+	}
+	for (const auto* block: program.blocks) {
+		if (block == nullptr) continue;
+		for (const auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (op == IR::ValueOpcode::DataCacheInvalidate || op == IR::ValueOpcode::StoreCompletion) {
+				return;
+			}
+		}
+	}
+	std::vector<uint32_t> disc(block_count, 0u);
+	std::vector<uint32_t> low(block_count, 0u);
+	std::vector<uint8_t>  on_stack(block_count, 0u);
+	std::vector<uint8_t>  in_cycle(block_count, 0u);
+	std::vector<uint32_t> tarjan_stack;
+	tarjan_stack.reserve(block_count);
+	struct Frame {
+		uint32_t block = 0;
+		size_t   next  = 0;
+	};
+	std::vector<Frame> dfs;
+	uint32_t           timer = 0u;
+	for (uint32_t root = 0; root < block_count; ++root) {
+		if (program.blocks[root] == nullptr || disc[root] != 0u) continue;
+		disc[root] = low[root] = ++timer;
+		on_stack[root]         = 1u;
+		tarjan_stack.push_back(root);
+		dfs.push_back({root, 0u});
+		while (!dfs.empty()) {
+			auto&       frame = dfs.back();
+			const auto  u     = frame.block;
+			const auto  succs = program.blocks[u]->ImmSuccessors();
+			if (frame.next < succs.size()) {
+				const auto* succ_ptr = succs[frame.next++];
+				const auto  found    = block_index.find(succ_ptr);
+				if (found == block_index.end()) continue;
+				const uint32_t v = found->second;
+				if (v == u) {
+					in_cycle[u] = 1u;
+				}
+				if (disc[v] == 0u) {
+					disc[v] = low[v] = ++timer;
+					on_stack[v]      = 1u;
+					tarjan_stack.push_back(v);
+					dfs.push_back({v, 0u});
+				} else if (on_stack[v] != 0u) {
+					low[u] = std::min(low[u], disc[v]);
+				}
+			} else {
+				dfs.pop_back();
+				if (low[u] == disc[u]) {
+					size_t begin = tarjan_stack.size();
+					while (begin > 0u) {
+						--begin;
+						const uint32_t w = tarjan_stack[begin];
+						on_stack[w]      = 0u;
+						if (w == u) break;
+					}
+					if (tarjan_stack.size() - begin > 1u) {
+						for (size_t k = begin; k < tarjan_stack.size(); ++k) {
+							in_cycle[tarjan_stack[k]] = 1u;
+						}
+					}
+					tarjan_stack.resize(begin);
+				}
+				if (!dfs.empty()) {
+					const uint32_t parent = dfs.back().block;
+					low[parent]           = std::min(low[parent], low[u]);
+				}
+			}
+		}
+	}
+	std::vector<uint8_t> keep_coherent(program.memory_info.size(), 0u);
+	std::vector<uint8_t> seen_readonly(program.memory_info.size(), 0u);
+	for (size_t i = 0; i < block_count; ++i) {
+		const auto* block = program.blocks[i];
+		if (block == nullptr) continue;
+		const bool cyclic = in_cycle[i] != 0u;
+		for (const auto& inst: *block) {
+			const auto op     = inst.GetOpcode();
+			const auto buf    = IR::BufferAccessOf(op);
+			const auto addr   = IR::AddressOpcodeInfoOf(op).access;
+			const auto img    = IR::ImageOpcodeInfoOf(op).access;
+			if (buf == IR::BufferAccess::None && addr == IR::AddressAccess::None && img == IR::ImageAccess::None) {
+				continue;
+			}
+			const uint32_t idx = inst.Flags<IR::MemoryFlags>().index;
+			if (idx >= program.memory_info.size()) continue;
+			const bool is_read =
+			    (buf == IR::BufferAccess::Read || addr == IR::AddressAccess::Read) && img == IR::ImageAccess::None;
+			if (cyclic || !is_read) {
+				keep_coherent[idx] = 1u;
+			} else {
+				seen_readonly[idx] = 1u;
+			}
+		}
+	}
+	for (size_t idx = 0; idx < program.memory_info.size(); ++idx) {
+		if (seen_readonly[idx] != 0u && keep_coherent[idx] == 0u) {
+			program.memory_info[idx].coherent = false;
+		}
+	}
+}
+
 std::string MakeIrDump(std::string_view cfg, const IR::Program& ir) {
 	std::string dump = "CFG:\n";
 	dump += cfg;
@@ -734,6 +867,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			}
 		}
 	}
+	ApplyReadOnlyGlcLoads(ir);
 	IR::CollectShaderInfo(ir, options.input_info);
 	const auto* workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
 	const auto host_subgroup_size = workgroup != nullptr ? workgroup->host_subgroup_size : options.host_subgroup_size;
