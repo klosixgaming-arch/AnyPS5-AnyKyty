@@ -91,12 +91,82 @@ struct DeferredPhiPatch {
 	std::vector<PhiSlot> slots;
 };
 
-struct StructuredFunctionState {
-	std::unordered_map<const IR::Block*, uint32_t>              block_exit_labels;
-	std::vector<DeferredPhiPatch>                               deferred_phis;
-	std::unordered_map<const IR::Block*, const OutlinedRegion*> region_of;
-	const CallLadder*                                           ladder = nullptr;
+struct LateBoolPhiEdge {
+	const IR::Inst* phi = nullptr;
+	size_t          arg = 0;
 };
+
+struct LateBoolPhiCopyKey {
+	const IR::Inst* phi  = nullptr;
+	size_t          arg  = 0;
+	uint32_t        half = 0;
+
+	bool operator==(const LateBoolPhiCopyKey&) const = default;
+};
+
+struct LateBoolPhiCopyKeyHash {
+	size_t operator()(const LateBoolPhiCopyKey& key) const noexcept {
+		size_t h = std::hash<const IR::Inst*> {}(key.phi);
+		h ^= std::hash<size_t> {}(key.arg) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
+		h ^= std::hash<uint32_t> {}(key.half) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
+		return h;
+	}
+};
+
+struct StructuredFunctionState {
+	std::unordered_map<const IR::Block*, uint32_t>                            block_exit_labels;
+	std::vector<DeferredPhiPatch>                                             deferred_phis;
+	std::unordered_map<const IR::Block*, const OutlinedRegion*>               region_of;
+	const CallLadder*                                                         ladder = nullptr;
+	std::unordered_map<const IR::Block*, std::vector<LateBoolPhiEdge>>        late_bool_phi_edges;
+	std::unordered_map<LateBoolPhiCopyKey, uint32_t, LateBoolPhiCopyKeyHash>  late_bool_phi_copies;
+};
+
+void CollectLateBoolPhiEdges(StructuredFunctionState& structured,
+                             std::span<const IR::Block* const> blocks,
+                             const IR::Block* skip_entry_phis = nullptr) {
+	std::unordered_map<const IR::Block*, size_t> position;
+	position.reserve(blocks.size());
+	for (size_t i = 0; i < blocks.size(); i++) {
+		position.emplace(blocks[i], i);
+	}
+	for (size_t i = 0; i < blocks.size(); i++) {
+		const auto* block = blocks[i];
+		if (block == skip_entry_phis) continue;
+		if (structured.ladder != nullptr && block == structured.ladder->join) continue;
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() != IR::ValueOpcode::Phi) break;
+			if (inst.GetType() != IR::Type::U1) continue;
+			for (size_t arg = 0; arg < inst.NumArgs(); arg++) {
+				const auto* pred = inst.PhiBlock(arg);
+				if (const auto found = position.find(pred);
+				    found != position.end() && found->second >= i) {
+					structured.late_bool_phi_edges[pred].push_back({&inst, arg});
+				}
+			}
+		}
+	}
+}
+
+void EmitLateBoolPhiCopies(ValueEmitContext& ctx, StructuredFunctionState& structured,
+                           const IR::Block* block) {
+	const auto found = structured.late_bool_phi_edges.find(block);
+	if (found == structured.late_bool_phi_edges.end()) return;
+	for (const auto& edge: found->second) {
+		const uint32_t halves =
+		    ctx.state.lane_count == 2u && ctx.state.pair_shared.contains(edge.phi)
+		        ? 1u
+		        : ctx.state.lane_count;
+		for (uint32_t half = 0; half < halves; half++) {
+			auto&      lane  = half == 0 ? ctx : *ctx.other_half;
+			const auto value = lane.Def(edge.phi->Arg(edge.arg));
+			const auto copy  = ctx.state.builder.AllocateId();
+			ctx.state.builder.AddFunction(spv::OpCopyObject, TypeBool(ctx.state), copy, value);
+			structured.late_bool_phi_copies.emplace(LateBoolPhiCopyKey {edge.phi, edge.arg, half},
+			                                        copy);
+		}
+	}
+}
 
 bool HasSpirvType(IR::Type type) {
 	switch (type) {
@@ -1040,8 +1110,15 @@ void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structu
 			if (found == structured.block_exit_labels.end()) {
 				ctx.Fail(*deferred.instruction, "has a predecessor that was not emitted");
 			}
-			ctx.state.builder.PatchDeferredPhi(
-			    deferred.phi, slot, lane.Def(deferred.instruction->Arg(source.arg)), found->second);
+			uint32_t incoming = 0;
+			if (const auto copy = structured.late_bool_phi_copies.find(
+			        {deferred.instruction, source.arg, deferred.half});
+			    copy != structured.late_bool_phi_copies.end()) {
+				incoming = copy->second;
+			} else {
+				incoming = lane.Def(deferred.instruction->Arg(source.arg));
+			}
+			ctx.state.builder.PatchDeferredPhi(deferred.phi, slot, incoming, found->second);
 		}
 	}
 }
@@ -1115,6 +1192,7 @@ void EmitOutlinedFunction(ValueEmitContext& ctx, OutlinedRegion& region) {
 	region.exit->SetDefinition(return_label);
 	state.builder.AddFunction(spv::OpBranch, region.entry->Definition());
 	StructuredFunctionState structured;
+	CollectLateBoolPhiEdges(structured, region_blocks, region.entry);
 	for (const auto* block: program.blocks) {
 		if (!region.blocks.contains(block)) continue;
 		EmitBlock(ctx, block, [&](ValueEmitContext& lane, const IR::Inst& inst) {
@@ -1124,6 +1202,7 @@ void EmitOutlinedFunction(ValueEmitContext& ctx, OutlinedRegion& region) {
 			}
 			EmitStructuredInstruction(lane, structured, inst);
 		});
+		EmitLateBoolPhiCopies(ctx, structured, block);
 		structured.block_exit_labels.emplace(block, state.current_label);
 		EmitStructuredTerminator(ctx, block);
 	}
@@ -1443,6 +1522,16 @@ void EmitStructuredFunction(ValueEmitContext& ctx, std::vector<OutlinedRegion>& 
 		structured.ladder = &*ladder;
 		for (const auto& level: ladder->levels) ladder_regions.insert(level.region);
 	}
+	std::vector<const IR::Block*> direct_blocks;
+	direct_blocks.reserve(program.blocks.size());
+	for (const auto* block: program.blocks) {
+		if (structured.region_of.contains(block)) continue;
+		if (ladder && (ladder->skipped.contains(block) || block == ladder->levels.front().a)) {
+			continue;
+		}
+		direct_blocks.push_back(block);
+	}
+	CollectLateBoolPhiEdges(structured, direct_blocks);
 	ctx.state.builder.AddFunction(spv::OpBranch, program.blocks.front()->Definition());
 	for (size_t index = 0; index < program.blocks.size(); index++) {
 		const auto* block = program.blocks[index];
@@ -1459,6 +1548,7 @@ void EmitStructuredFunction(ValueEmitContext& ctx, std::vector<OutlinedRegion>& 
 		EmitBlock(ctx, block, [&](ValueEmitContext& lane, const IR::Inst& inst) {
 			EmitStructuredInstruction(lane, structured, inst);
 		});
+		EmitLateBoolPhiCopies(ctx, structured, block);
 		structured.block_exit_labels.emplace(block, ctx.state.current_label);
 		EmitStructuredTerminator(ctx, block);
 	}
