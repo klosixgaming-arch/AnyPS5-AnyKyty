@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -58,7 +59,7 @@ void Initialize(GraphicContext& graphics) {
 	if (g_graphics) return;
 	g_graphics = &graphics;
 	if (PerOperation() && !g_history) g_history = std::make_unique<History>();
-	if (!graphics.buffer_marker_enabled || !graphics.allocator) return;
+	if (!graphics.allocator) return;
 	VkBufferCreateInfo buffer_info {};
 	buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	buffer_info.size  = Slots * sizeof(Markers);
@@ -74,7 +75,10 @@ void Initialize(GraphicContext& graphics) {
 	}
 	std::memset(result.pMappedData, 0, buffer_info.size);
 	g_markers.store(static_cast<Markers*>(result.pMappedData));
-	StallSnapshot::Register(&g_buffer, "GPU markers (VK_AMD_buffer_marker)", &Section);
+	StallSnapshot::Register(
+	    &g_buffer,
+	    graphics.buffer_marker_enabled ? "GPU markers (VK_AMD_buffer_marker)" : "GPU markers (vkCmdFillBuffer)",
+	    &Section);
 	if (g_history) {
 		g_sampler = std::jthread([](std::stop_token stop) {
 			while (!stop.stop_requested()) {
@@ -86,11 +90,16 @@ void Initialize(GraphicContext& graphics) {
 }
 
 void Mark(CommandScheduler& scheduler, uint32_t id, bool end) {
-	auto command = scheduler.Current().Handle();
+	auto& current = scheduler.Current();
+	auto  command = current.Handle();
 	if (g_markers.load()) {
 		const auto offset = scheduler.MarkerSlot() * sizeof(Markers) + (end ? offsetof(Markers, completed) : offsetof(Markers, started));
-		command.writeBufferMarkerAMD(end ? vk::PipelineStageFlagBits::eBottomOfPipe : vk::PipelineStageFlagBits::eTopOfPipe,
-		                             g_buffer, offset, id);
+		if (scheduler.Graphics().buffer_marker_enabled) {
+			command.writeBufferMarkerAMD(end ? vk::PipelineStageFlagBits::eBottomOfPipe : vk::PipelineStageFlagBits::eTopOfPipe,
+			                             g_buffer, offset, id);
+		} else if (!current.IsRendering()) {
+			command.fillBuffer(g_buffer, offset, sizeof(uint32_t), id);
+		}
 	}
 	if (scheduler.Graphics().checkpoints_enabled) command.setCheckpointNV((uintptr_t{id} << 1) | uintptr_t{end});
 }
@@ -230,6 +239,35 @@ void History::Report(GraphicContext& graphics, vk::Result result, const char* ca
 				std::fprintf(file, "NV last begun, not finished: %s\n", describeOperation(static_cast<uint32_t>(top >> 1)).c_str());
 			}
 		}
+		if (graphics.device_fault_enabled && graphics.device &&
+		    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT != nullptr) {
+			vk::DeviceFaultCountsEXT counts {};
+			auto fault_result = graphics.device.getFaultInfoEXT(&counts, nullptr);
+			if (fault_result == vk::Result::eSuccess || fault_result == vk::Result::eIncomplete) {
+				std::vector<vk::DeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+				std::vector<vk::DeviceFaultVendorInfoEXT>  vendors(counts.vendorInfoCount);
+				counts.vendorBinarySize = 0;
+				vk::DeviceFaultInfoEXT fault_info {};
+				fault_info.pAddressInfos = addresses.empty() ? nullptr : addresses.data();
+				fault_info.pVendorInfos  = vendors.empty() ? nullptr : vendors.data();
+				fault_result = graphics.device.getFaultInfoEXT(&counts, &fault_info);
+				if (fault_result == vk::Result::eSuccess || fault_result == vk::Result::eIncomplete) {
+					std::fprintf(file, "VK_EXT_device_fault: %.*s\n",
+					             static_cast<int>(VK_MAX_DESCRIPTION_SIZE), fault_info.description.data());
+					for (uint32_t i = 0; i < counts.addressInfoCount && i < addresses.size(); ++i) {
+						std::fprintf(file, "  fault address[%u]: type=%s address=0x%016" PRIx64 " precision=0x%" PRIx64 "\n",
+						             i, vk::to_string(addresses[i].addressType).c_str(),
+						             static_cast<uint64_t>(addresses[i].reportedAddress),
+						             static_cast<uint64_t>(addresses[i].addressPrecision));
+					}
+					for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendors.size(); ++i) {
+						std::fprintf(file, "  fault vendor[%u]: code=0x%016" PRIx64 " data=0x%016" PRIx64 " %.*s\n",
+						             i, vendors[i].vendorFaultCode, vendors[i].vendorFaultData,
+						             static_cast<int>(VK_MAX_DESCRIPTION_SIZE), vendors[i].description.data());
+					}
+				}
+			}
+		}
 		if (std::fclose(file) != 0) std::perror("[kyty] closing device-loss report");
 		else std::fprintf(stderr, "[kyty] device-loss report: %s\n", path.string().c_str());
 	});
@@ -266,8 +304,15 @@ uint32_t SubmissionSlot(const char* name) {
 void MarkSubmission(GraphicContext& graphics, const CommandRecorder& command, uint32_t slot, uint64_t tick) {
 	if (slot >= Slots || !Requested()) return;
 	Initialize(graphics);
-	if (g_markers.load()) command.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eTopOfPipe, g_buffer, slot * sizeof(Markers),
-	                                                  static_cast<uint32_t>(tick));
+	if (g_markers.load()) {
+		const auto offset = slot * sizeof(Markers);
+		const auto value  = static_cast<uint32_t>(tick);
+		if (graphics.buffer_marker_enabled) {
+			command.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eTopOfPipe, g_buffer, offset, value);
+		} else {
+			command.fillBuffer(g_buffer, offset, sizeof(uint32_t), value);
+		}
+	}
 }
 
 std::optional<uint64_t> StartedTick(uint32_t slot, uint64_t reference) {

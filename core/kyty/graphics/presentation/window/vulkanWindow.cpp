@@ -243,8 +243,7 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 			continue;
 		}
 
-		vk::PhysicalDeviceImageViewMinLodFeaturesEXT  min_lod {};
-		vk::PhysicalDeviceDepthClipEnableFeaturesEXT  clip_enable {.pNext = &min_lod};
+		vk::PhysicalDeviceDepthClipEnableFeaturesEXT  clip_enable {};
 		vk::PhysicalDeviceDepthClipControlFeaturesEXT clip_control {.pNext = &clip_enable};
 		vk::PhysicalDeviceRobustness2FeaturesEXT      robustness2 {.pNext = &clip_control};
 		vk::PhysicalDeviceVulkan11Features            features11 {.pNext = &robustness2};
@@ -263,8 +262,6 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 				reject(fmt::format("{} is not supported", name));
 			}
 		};
-
-		check_feature(min_lod.minLod, "image view minLod");
 
 		check_feature(clip_control.depthClipControl, "depthClipControl");
 #if defined(__APPLE__)
@@ -481,10 +478,32 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		graphics.checkpoints_enabled = add(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 		LOGF("Vulkan GPU checkpoints: VK_NV_device_diagnostic_checkpoints %s\n", graphics.checkpoints_enabled ? "true" : "false");
 	}
+	vk::PhysicalDeviceFaultFeaturesEXT fault_feature {};
 	if (GpuBreadcrumbs::Requested()) {
 		graphics.buffer_marker_enabled = add(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
 		LOGF("Vulkan GPU markers: VK_AMD_buffer_marker %s\n", graphics.buffer_marker_enabled ? "true" : "false");
+		if (HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+			vk::PhysicalDeviceFeatures2 query {.pNext = &fault_feature};
+			physical_device.getFeatures2(&query);
+			if (fault_feature.deviceFault == VK_TRUE) {
+				add(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+				fault_feature.deviceFaultVendorBinary = VK_FALSE;
+				graphics.device_fault_enabled         = true;
+			}
+			LOGF("Vulkan GPU device fault: VK_EXT_device_fault %s\n",
+			     graphics.device_fault_enabled ? "true" : "false");
+		}
 	}
+	vk::PhysicalDeviceImageViewMinLodFeaturesEXT image_view_min_lod {};
+	if (HasExtension(available_extensions, VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME)) {
+		vk::PhysicalDeviceFeatures2 query {.pNext = &image_view_min_lod};
+		physical_device.getFeatures2(&query);
+		if (image_view_min_lod.minLod == VK_TRUE) {
+			add(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+			graphics.image_view_min_lod_enabled = true;
+		}
+	}
+	LOGF("Vulkan image view minLod: %s\n", graphics.image_view_min_lod_enabled ? "true" : "false");
 	vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT report_feature {};
 	const char* disable_memory_report = std::getenv("KYTY_DISABLE_DEVICE_MEMORY_REPORT");
 	const bool collect_driver_memory = disable_memory_report == nullptr || std::string_view(disable_memory_report) != "1";
@@ -756,8 +775,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.max_subgroup_size = subgroup_control.maxSubgroupSize;
 	graphics.compute_subgroup_size_control_enabled =
 	    supported13.subgroupSizeControl == VK_TRUE &&
-	    (subgroup_stages & vk::ShaderStageFlagBits::eCompute) &&
-	    subgroup_control.minSubgroupSize <= 64 && subgroup_control.maxSubgroupSize >= 64;
+	    bool(subgroup_stages & vk::ShaderStageFlagBits::eCompute) &&
+	    subgroup_control.minSubgroupSize != 0 &&
+	    subgroup_control.maxSubgroupSize >= subgroup_control.minSubgroupSize;
 
 	LOGF("Vulkan subgroup: default=%u min=%u max=%u size_control_stages=0x%08x subgroup_stages=0x%08x size_control=%s "
 	     "wave64=%s\n",
@@ -990,6 +1010,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!workgroup_layout.workgroupMemoryExplicitLayout) {
 		create.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
 	}
+	if (!graphics.image_view_min_lod_enabled) {
+		create.unlink<vk::PhysicalDeviceImageViewMinLodFeaturesEXT>();
+	}
 #if defined(__APPLE__)
 	create.unlink<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>();
 	create.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
@@ -1064,6 +1087,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		auto& device_info   = create.get<vk::DeviceCreateInfo>();
 		reconvergence.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext   = &reconvergence;
+	}
+	if (graphics.device_fault_enabled) {
+		auto& device_info   = create.get<vk::DeviceCreateInfo>();
+		fault_feature.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext   = &fault_feature;
 	}
 	if (graphics.memory_priority_ext_enabled) {
 		auto& device_info = create.get<vk::DeviceCreateInfo>();
@@ -1242,7 +1270,7 @@ static void VulkanGetExtensions(VulkanExtensions& r) {
 static std::vector<const char*> RequiredDeviceExtensions() {
 	std::vector<const char*> device_extensions = {
 	    VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
-	    VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+	    VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
 	    VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, "VK_KHR_maintenance1"};
 
 #if defined(__APPLE__)
