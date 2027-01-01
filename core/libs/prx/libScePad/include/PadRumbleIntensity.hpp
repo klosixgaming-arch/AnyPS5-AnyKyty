@@ -40,6 +40,21 @@ constexpr RumbleCommand MakeRumbleCommand(std::uint8_t low, std::uint8_t high, u
     return command;
 }
 
+constexpr std::uint16_t QuantizeWirelessRumbleAmplitude(std::uint16_t amplitude) {
+    if (amplitude == 0) return 0;
+    const unsigned bucket = (static_cast<std::uint32_t>(amplitude) + 4095u) >> 12;
+    return static_cast<std::uint16_t>(bucket >= 16u ? 65535u : bucket * 4096u);
+}
+
+constexpr RumbleCommand QuantizeWirelessRumbleCommand(RumbleCommand command) {
+    if (!command.Active()) return RumbleCommand{};
+    return RumbleCommand{
+        QuantizeWirelessRumbleAmplitude(command.low),
+        QuantizeWirelessRumbleAmplitude(command.high),
+        command.durationMs,
+    };
+}
+
 template <class Sink>
 bool SendRumble(Sink&& sink, std::uint8_t low, std::uint8_t high, unsigned percent, std::uint32_t durationMs) {
     const RumbleCommand command = MakeRumbleCommand(low, high, percent, durationMs);

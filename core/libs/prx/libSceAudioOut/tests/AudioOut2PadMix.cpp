@@ -167,6 +167,23 @@ int main() {
     }
 
     {
+        auto out = Silence<frames>();
+        const float monoLeftSpeaker[frames * 2] = {0.5f, 0.0f, -0.25f, 0.0f, 0.125f, 0.0f};
+        Accumulate(AudioOut2Route::PadSpeaker, monoLeftSpeaker, 2, unity, out.data(), frames);
+        AudioOut2FinishPadMix(out.data(), frames);
+        Require(out[0] == 0.5f && out[1] == 0.5f, "mono-left stereo pad speaker mirrors to right channel");
+        Require(out[4] == -0.25f && out[5] == -0.25f, "mono-left stereo pad speaker mirrors negative sample");
+        Require(out[8] == 0.125f && out[9] == 0.125f, "mono-left stereo pad speaker mirrors third frame");
+
+        auto stereoOut = Silence<frames>();
+        const float trueStereoSpeaker[frames * 2] = {0.5f, -0.25f, 0.125f, 0.75f, 0.0f, 0.0f};
+        Accumulate(AudioOut2Route::PadSpeaker, trueStereoSpeaker, 2, unity, stereoOut.data(), frames);
+        AudioOut2FinishPadMix(stereoOut.data(), frames);
+        Require(stereoOut[0] == 0.5f && stereoOut[1] == -0.25f, "true stereo pad speaker keeps right channel");
+        Require(stereoOut[4] == 0.125f && stereoOut[5] == 0.75f, "true stereo pad speaker preserves distinct channels");
+    }
+
+    {
         auto out = Silence<1>();
         const float data[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
         Require(Throws<std::invalid_argument>([&] { AudioOut2AccumulatePadFrame(AudioOut2Route::Main, data, 2, unity, out.data()); }), "a main-mix port is refused");

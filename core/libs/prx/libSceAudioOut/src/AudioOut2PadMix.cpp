@@ -85,10 +85,23 @@ void AudioOut2AccumulatePadFrame(AudioOut2Route route, const float* in, std::uin
 void AudioOut2FinishPadMix(float* out, std::uint32_t frames) {
     if (frames == 0) return;
     if (out == nullptr) throw std::invalid_argument("AudioOut2FinishPadMix: null output buffer");
-    const auto samples = static_cast<std::size_t>(frames) * AUDIO_OUT2_PAD_CHANNELS;
-    for (std::size_t index = 0; index < samples; index++) {
-        const auto sample = std::isfinite(out[index]) ? out[index] : 0.0f;
-        out[index] = std::clamp(sample, -1.0f, 1.0f);
+    float peakLeft = 0.0f;
+    float peakRight = 0.0f;
+    for (std::uint32_t frame = 0; frame < frames; frame++) {
+        float* const slot = out + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS;
+        for (std::uint32_t channel = 0; channel < AUDIO_OUT2_PAD_CHANNELS; channel++) {
+            const auto sample = std::isfinite(slot[channel]) ? slot[channel] : 0.0f;
+            slot[channel] = std::clamp(sample, -1.0f, 1.0f);
+        }
+        peakLeft = std::max(peakLeft, std::fabs(slot[AUDIO_OUT2_PAD_SPEAKER_LEFT]));
+        peakRight = std::max(peakRight, std::fabs(slot[AUDIO_OUT2_PAD_SPEAKER_RIGHT]));
+    }
+    constexpr float silenceThreshold = 1.0f / 65536.0f;
+    if (peakLeft > silenceThreshold && peakRight <= silenceThreshold) {
+        for (std::uint32_t frame = 0; frame < frames; frame++) {
+            float* const slot = out + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS;
+            slot[AUDIO_OUT2_PAD_SPEAKER_RIGHT] = slot[AUDIO_OUT2_PAD_SPEAKER_LEFT];
+        }
     }
 }
 

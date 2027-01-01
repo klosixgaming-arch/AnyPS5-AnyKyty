@@ -209,6 +209,24 @@ void HostVolumeLevelRejectsSignedZeroAndEmpty() {
     }
 }
 
+void WirelessRumbleQuantization() {
+    Require(Pad::QuantizeWirelessRumbleAmplitude(0) == 0, "zero stays zero for immediate stops");
+    Require(Pad::QuantizeWirelessRumbleAmplitude(1) == 4096, "smallest nonzero value maps to first step");
+    Require(Pad::QuantizeWirelessRumbleAmplitude(65535) == 65535, "max amplitude maps to full scale");
+    std::uint16_t prev = 0;
+    unsigned distinct = 0;
+    for (unsigned a = 1; a <= 65535; ++a) {
+        const auto q = Pad::QuantizeWirelessRumbleAmplitude(static_cast<std::uint16_t>(a));
+        Require(q >= prev && q > 0, "quantization is monotonic and preserves nonzero rumble");
+        Require(Pad::QuantizeWirelessRumbleAmplitude(q) == q, "quantization is idempotent");
+        if (q != prev) ++distinct;
+        prev = q;
+    }
+    Require(distinct == 16, "wireless rumble quantizes into 16 nonzero levels");
+    const auto stop = Pad::QuantizeWirelessRumbleCommand(Pad::RumbleCommand{0, 0, 2000});
+    Require(!stop.Active() && stop.durationMs == 0, "inactive command stays a stop");
+}
+
 }
 
 int main() {
@@ -224,5 +242,6 @@ int main() {
     FocusGateSuppressesOnlyWhileUnfocusedWithThePauseOn();
     FocusSequenceResumesWithTheNextPulse();
     HostVolumeLevelRejectsSignedZeroAndEmpty();
+    WirelessRumbleQuantization();
     return 0;
 }

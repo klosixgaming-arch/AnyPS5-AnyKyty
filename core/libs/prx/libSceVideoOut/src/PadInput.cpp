@@ -141,6 +141,24 @@ void PadInput::openAvailableControllers() {
     }
 }
 
+bool isWirelessController(SDL_GameController* controller) {
+    if (controller == nullptr) return false;
+    const char* path = SDL_GameControllerPath(controller);
+    const auto vendor = SDL_GameControllerGetVendor(controller);
+    if (path == nullptr || vendor == 0) return false;
+    const auto product = SDL_GameControllerGetProduct(controller);
+    bool wireless = false;
+    SDL_hid_device_info* devices = SDL_hid_enumerate(vendor, product);
+    for (auto* device = devices; device != nullptr; device = device->next) {
+        if (device->path != nullptr && std::strcmp(device->path, path) == 0) {
+            wireless = device->interface_number == -1;
+            break;
+        }
+    }
+    SDL_hid_free_enumeration(devices);
+    return wireless;
+}
+
 void PadInput::openController(int deviceIndex) {
     if (!SDL_IsGameController(deviceIndex)) return;
     const auto instanceId = SDL_JoystickGetDeviceInstanceID(deviceIndex);
@@ -180,6 +198,9 @@ void PadInput::openController(int deviceIndex) {
     slots[slot].outputState = {};
     slots[slot].outputPending = true;
     slots[slot].rumbleLive = false;
+    slots[slot].wireless = isWirelessController(gc);
+    slots[slot].lastRumble = {};
+    slots[slot].nextWirelessRumble = {};
     slots[slot].nextRumbleRefresh = {};
     slots[slot].lightBar.Reset();
     slots[slot].triggerEffect.Reset();
@@ -361,6 +382,11 @@ void PadInput::closeController(int slot) {
     slots[slot].state = {};
     slots[slot].outputState = {};
     slots[slot].outputPending = false;
+    slots[slot].rumbleLive = false;
+    slots[slot].wireless = false;
+    slots[slot].lastRumble = {};
+    slots[slot].nextWirelessRumble = {};
+    slots[slot].nextRumbleRefresh = {};
     if (slot > 0) {
         PadSetPortConnected_nid_postfix(slot, false);
         UserServiceSetUserConnected_nid_postfix(slot, false);
@@ -410,7 +436,8 @@ void PadInput::applyOutput() {
         const auto large = std::max(slots[slot].outputState.vibrationLarge, slots[slot].outputState.audioVibrationLarge);
         const auto small = std::max(slots[slot].outputState.vibrationSmall, slots[slot].outputState.audioVibrationSmall);
         const unsigned rumblePercent = Pad::RumblePercent();
-        const auto motors = Pad::MakeRumbleCommand(large, small, rumblePercent, 2000);
+        const auto rawMotors = Pad::MakeRumbleCommand(large, small, rumblePercent, 2000);
+        const auto motors = slots[slot].wireless ? Pad::QuantizeWirelessRumbleCommand(rawMotors) : rawMotors;
         const auto triggers = Pad::MakeRumbleCommand(slots[slot].outputState.trigger[0].fallback, slots[slot].outputState.trigger[1].fallback, rumblePercent, 2000);
         const bool rumbling = motors.Active();
         const bool triggerRumble = triggers.Active();
@@ -436,20 +463,47 @@ void PadInput::applyOutput() {
         if (suppressed && slots[slot].rumbleLive) {
             stopRumble(controller);
             slots[slot].rumbleLive = false;
+            slots[slot].lastRumble = {};
+            slots[slot].nextWirelessRumble = {};
         }
         const bool titleActive = suppressed || slots[slot].outputPending || rumbling || triggerRumble;
         if (slots[slot].identify.Tick(now, titleActive, rumblePercent, [controller](std::uint16_t low, std::uint16_t high, std::uint32_t durationMs) {
                 SDL_GameControllerRumble(controller, low, high, durationMs);
             })) continue;
+        const bool wirelessStop = slots[slot].wireless && !rumbling && (slots[slot].rumbleLive || slots[slot].lastRumble.Active());
+        const bool wirelessDeferred = slots[slot].wireless && rumbling && slots[slot].rumbleLive && now < slots[slot].nextWirelessRumble;
         if (!slots[slot].outputPending) {
-            if (effectPending || ((rumbling || (triggerRumble && !isPs5)) && now >= slots[slot].nextRumbleRefresh)) slots[slot].outputPending = true;
+            if (effectPending || wirelessStop || ((rumbling || (triggerRumble && !isPs5)) && now >= slots[slot].nextRumbleRefresh)) slots[slot].outputPending = true;
             else continue;
         }
         if (!suppressed) {
-            slots[slot].outputPending = false;
-            slots[slot].nextRumbleRefresh = now + std::chrono::milliseconds(700);
-            SDL_GameControllerRumble(controller, motors.low, motors.high, motors.durationMs);
-            slots[slot].rumbleLive = rumbling || triggerRumble;
+            if (!slots[slot].wireless) {
+                slots[slot].outputPending = false;
+                slots[slot].nextRumbleRefresh = now + std::chrono::milliseconds(700);
+                SDL_GameControllerRumble(controller, motors.low, motors.high, motors.durationMs);
+                slots[slot].rumbleLive = rumbling || triggerRumble;
+            } else if (!rumbling) {
+                slots[slot].outputPending = false;
+                if (slots[slot].rumbleLive || slots[slot].lastRumble.Active()) {
+                    SDL_GameControllerRumble(controller, 0, 0, 0);
+                }
+                slots[slot].lastRumble = {};
+                slots[slot].nextWirelessRumble = {};
+                slots[slot].nextRumbleRefresh = now + std::chrono::milliseconds(700);
+                slots[slot].rumbleLive = triggerRumble;
+            } else {
+                const bool sameLevel = slots[slot].rumbleLive && motors.low == slots[slot].lastRumble.low && motors.high == slots[slot].lastRumble.high;
+                if (sameLevel && now < slots[slot].nextRumbleRefresh) {
+                    slots[slot].outputPending = false;
+                } else if (!wirelessDeferred) {
+                    slots[slot].outputPending = false;
+                    slots[slot].nextRumbleRefresh = now + std::chrono::milliseconds(700);
+                    slots[slot].nextWirelessRumble = now + std::chrono::milliseconds(100);
+                    slots[slot].lastRumble = motors;
+                    SDL_GameControllerRumble(controller, motors.low, motors.high, motors.durationMs);
+                    slots[slot].rumbleLive = true;
+                }
+            }
         }
         if (slot == 0 && haptics != nullptr) {
             if (hapticsRumbled && !rumbling) hapticsReconfigureAt = (now + DualSenseHaptics::RumbleSettle).time_since_epoch().count();
