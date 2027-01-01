@@ -488,6 +488,9 @@ bool EnsureComputeBinaries(GraphicContext& graphics, PipelineCache& cache, unsig
 	}
 	std::vector<const ShaderModule*> modules;
 	for (const auto* module: PipelineCacheTestAccess::ComputeModules(cache, !probe)) modules.push_back(module);
+	std::ranges::stable_sort(modules, [](const ShaderModule* a, const ShaderModule* b) {
+		return a->spirv_words > b->spirv_words;
+	});
 	const unsigned threads = std::max(1u, std::min(workers, 6u));
 	if (probe) {
 		std::error_code error;

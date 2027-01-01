@@ -2105,14 +2105,27 @@ void PipelineCache::OpenManifest() {
 		AddManifestRecords(all);
 	}
 	const auto restored_rank = [&](const AsyncPipelineJob& job) {
-		if (job.compute) return UseRank(job.module->info.shader_hash);
+		if (job.compute) return job.module != nullptr ? UseRank(job.module->info.shader_hash) : NoRank;
 		uint32_t rank = 0;
 		for (const auto* stage: job.stages) {
 			if (stage != nullptr) rank = std::max(rank, UseRank(stage->info.shader_hash));
 		}
 		return rank;
 	};
-	std::ranges::stable_sort(m_restore_jobs, std::ranges::less {}, restored_rank);
+	const auto restored_words = [](const AsyncPipelineJob& job) {
+		if (job.compute) return job.module != nullptr ? job.module->spirv_words : size_t {0};
+		size_t words = 0;
+		for (const auto* stage: job.stages) {
+			if (stage != nullptr) words += stage->spirv_words;
+		}
+		return words;
+	};
+	std::ranges::stable_sort(m_restore_jobs, [&](const AsyncPipelineJob& a, const AsyncPipelineJob& b) {
+		const auto ra = restored_rank(a);
+		const auto rb = restored_rank(b);
+		if (ra != rb) return ra < rb;
+		return restored_words(a) > restored_words(b);
+	});
 #if defined(ANYPS5_KYTY)
 	ManifestState::PrioritizeRestoredCompute(m_restore_jobs);
 	state.restored_graphics = std::ranges::count_if(
