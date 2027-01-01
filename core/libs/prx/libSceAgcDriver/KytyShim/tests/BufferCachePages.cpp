@@ -2629,6 +2629,48 @@ extern "C" int RunKytyBufferCachePagesTest() {
 								}
 							}
 						}
+						if (err == nullptr) {
+							const uint64_t proactive_page = page + 2 * Page;
+							std::memset(reinterpret_cast<void*>(proactive_page), 0, Page);
+							buffers.FillBuffer(proactive_page, 64u, 0x55aa33ccu, false, true);
+							buffers.CommitWriteTicks();
+							if (!buffers.IsRegionGpuModified(proactive_page, Page)) {
+								err = "proactive test page was not marked GPU-modified before flush";
+							} else {
+								buffers.NoteHotReplayPage(proactive_page + 128u);
+								scheduler.Finish();
+								scheduler.DrainPriorityOperations();
+								if (buffers.IsRegionGpuModified(proactive_page, Page)) {
+									err = "CompleteProactiveFeedback failed to auto-retire hot replay page";
+								} else {
+									uint32_t retired_word = 0;
+									std::memcpy(&retired_word, reinterpret_cast<const void*>(proactive_page),
+									            sizeof(retired_word));
+									if (retired_word != 0x55aa33ccu) {
+										err = "CompleteProactiveFeedback wrote wrong bytes to guest backing";
+									}
+								}
+							}
+							if (err == nullptr) {
+								buffers.FillBuffer(proactive_page, 64u, 0x11223344u, false, true);
+								buffers.CommitWriteTicks();
+								scheduler.Flush();
+								buffers.FillBuffer(proactive_page, 64u, 0x99887766u, false, true);
+								buffers.CommitWriteTicks();
+								scheduler.Finish();
+								scheduler.DrainPriorityOperations();
+								if (buffers.IsRegionGpuModified(proactive_page, Page)) {
+									err = "CompleteProactiveFeedback failed to auto-retire subsequent write on hot page";
+								} else {
+									uint32_t latest_word = 0;
+									std::memcpy(&latest_word, reinterpret_cast<const void*>(proactive_page),
+									            sizeof(latest_word));
+									if (latest_word != 0x99887766u) {
+										err = "CompleteProactiveFeedback published stale GPU bytes after overwrite";
+									}
+								}
+							}
+						}
 						BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page_b, Page, page_b, page_b + Page);
 					}
 				}

@@ -194,6 +194,7 @@ bool                   MayHaveGpuBytesAhead(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool ReplayableGpuRead(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool CanRetireReplayedGpuRead(uint64_t vaddr);
 void                   NoteReplayedGpuRead();
+void                   NoteHotReplayedGpuRead(uint64_t vaddr);
 [[nodiscard]] bool     ReplayableGpuWrite(uint64_t vaddr, uint64_t size);
 void                   PublishReplayedGpuWrite(uint64_t vaddr, uint64_t size);
 void                   AllowReplayAfterReadback(uint8_t load_size);

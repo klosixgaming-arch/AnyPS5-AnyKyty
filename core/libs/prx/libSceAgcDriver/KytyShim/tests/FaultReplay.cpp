@@ -1097,6 +1097,46 @@ void StormRetirement() {
             "a retired page was not watched again after re-protection");
     std::memcpy(g_backing + 64, &Word, sizeof(Word));
     g_storm = nullptr;
+
+    Replay::ReplayStormTracker notify_tracker;
+    std::uint64_t              notify_now   = 1'000'000ull;
+    std::uint64_t              storm_hits   = 0;
+    std::uint64_t              storm_addr   = 0;
+    const auto                 notify_clock = [&] {
+        notify_now += 1000ull;
+        return notify_now;
+    };
+    const auto on_storm = [&](std::uint64_t addr) {
+        ++storm_hits;
+        storm_addr = addr;
+    };
+    constexpr std::uint64_t NotifyPage = 0x330000ull;
+    for (std::uint64_t i = 1; i < Replay::ReplayStormTracker::StormNotifyCount; ++i) {
+        Require(!notify_tracker.ShouldRetire(NotifyPage + 16u, notify_clock, [](std::uint64_t) { return false; }, on_storm),
+                "storm notify retired before threshold");
+    }
+    Require(storm_hits == 0, "on_storm fired before StormNotifyCount");
+    Require(!notify_tracker.ShouldRetire(NotifyPage + 16u, notify_clock, [](std::uint64_t) { return false; }, on_storm),
+            "storm notify retired at StormNotifyCount");
+    Require(storm_hits == 1 && storm_addr == NotifyPage + 16u, "on_storm did not fire at StormNotifyCount");
+    for (std::uint64_t i = Replay::ReplayStormTracker::StormNotifyCount + 1; i <= Replay::ReplayStormTracker::Threshold; ++i) {
+        Require(!notify_tracker.ShouldRetire(NotifyPage + 16u, notify_clock, [](std::uint64_t) { return false; }, on_storm),
+                "blocked page retired when can_retire returned false");
+    }
+    Require(storm_hits == 2, "on_storm did not fire when can_retire blocked retirement");
+    Require(notify_tracker.ShouldRetire(NotifyPage + 16u, notify_clock, [](std::uint64_t) { return true; }, on_storm) == false,
+            "deferred page retired before 32-hit retry");
+    for (std::uint64_t i = 1; i < 31u; ++i) {
+        (void)notify_tracker.ShouldRetire(NotifyPage + 16u, notify_clock, [](std::uint64_t) { return true; }, on_storm);
+    }
+    Require(notify_tracker.ShouldRetire(NotifyPage + 16u, notify_clock, [](std::uint64_t) { return true; }, on_storm),
+            "deferred page did not retire once can_retire turned true");
+    const std::uint64_t before_cooldown = storm_hits;
+    for (std::uint64_t i = 0; i < Replay::ReplayStormTracker::Threshold; ++i) {
+        Require(!notify_tracker.ShouldRetire(NotifyPage + 16u, notify_clock, [](std::uint64_t) { return true; }, on_storm),
+                "page retired during cooldown");
+    }
+    Require(storm_hits >= before_cooldown + 2u, "on_storm did not fire during cooldown storm");
 }
 
 void SlotTableTracking() {

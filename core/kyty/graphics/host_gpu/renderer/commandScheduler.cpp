@@ -642,6 +642,39 @@ void CommandScheduler::DeferHostOperation(Common::UniqueFunction<void>&& operati
 	}
 }
 
+bool CommandScheduler::TryDeferHostOperation(Common::UniqueFunction<void>&& operation,
+                                             bool                           priority) {
+	if (!operation || m_command.IsInvalid()) {
+		return false;
+	}
+	PendingOperation pending {std::move(operation)};
+	Common::UniqueLock lock(m_operation_mutex);
+	if (m_operation_state != OperationState::Open) {
+		return false;
+	}
+	pending.tick = CurrentTick();
+	if (priority) {
+		m_priority_operations.push(std::move(pending));
+		m_priority_enqueued.fetch_add(1, std::memory_order_release);
+		UpdateOldestPriorityTick();
+		const bool notify = m_priority_sleeping;
+		if (notify) {
+			m_priority_sleeping = false;
+		}
+		lock.unlock();
+		if (notify) {
+			m_priority_notifies.fetch_add(1, std::memory_order_relaxed);
+			m_operation_available.notify_one();
+		}
+		return true;
+	}
+	m_pending_operations.push(std::move(pending));
+	if (m_pending_operations.size() == 1) {
+		m_pending_front_tick.store(m_pending_operations.front().tick, std::memory_order_release);
+	}
+	return true;
+}
+
 #if defined(ANYPS5_KYTY)
 static bool EarlyFlipEnabled() {
 	static const bool enabled = [] {

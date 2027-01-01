@@ -227,6 +227,12 @@ void NoteReplayedGpuRead() {
 	Graphics::BufferCache::NoteReplayedRead();
 }
 
+void NoteHotReplayedGpuRead(uint64_t vaddr) {
+	if (auto* resources = LoadGpuResources(); resources != nullptr && IsGpuAddressRange(vaddr, 1)) {
+		resources->GetBufferCache().NoteHotReplayPage(vaddr);
+	}
+}
+
 bool ReplayableGpuWrite(uint64_t vaddr, uint64_t size) {
 	auto* resources = LoadGpuResources();
 	return resources != nullptr && size != 0 && IsGpuAddressRange(vaddr, size) && resources->PrepareReplayedWrite(vaddr, size);

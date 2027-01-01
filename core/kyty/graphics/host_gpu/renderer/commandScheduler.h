@@ -102,6 +102,7 @@ public:
 	void DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
 	                            const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 	void DeferHostOperation(Common::UniqueFunction<void>&& operation, bool priority = false);
+	[[nodiscard]] bool TryDeferHostOperation(Common::UniqueFunction<void>&& operation, bool priority = false);
 	struct ClockBatch {
 		std::vector<uint32_t> blocks;
 		std::vector<uint64_t> refs;
