@@ -337,7 +337,7 @@ uint32_t DefineBvhFunction(EmitterState& s, bool boxes) {
 	const auto signature = s.builder.Type(spv::OpTypeFunction, vec4, vec4, wide, f, vec3, vec3, vec3);
 	const auto function  = s.builder.AllocateId();
 	s.builder.AddName(function, boxes ? "bvh_intersect" : "bvh_triangle");
-	s.builder.AddFunction(spv::OpFunction, vec4, function, spv::FunctionControlMaskNone, signature);
+	s.builder.AddFunction(spv::OpFunction, vec4, function, SharedHelperControl(s), signature);
 	std::array<uint32_t, 6> args;
 	const std::array types {vec4, wide, f, vec3, vec3, vec3};
 	for (uint32_t i = 0; i < args.size(); ++i) {
