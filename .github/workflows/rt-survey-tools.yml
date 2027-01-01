@@ -30,5 +30,8 @@ jobs:
       - name: Test the ray tracing survey
         shell: bash
         run: |
-          python="$(command -v python3 || command -v python)"
-          "$python" tools/tests/test_rt_survey.py
+          if command -v python3 >/dev/null 2>&1; then
+            python3 tools/tests/test_rt_survey.py
+          else
+            python tools/tests/test_rt_survey.py
+          fi

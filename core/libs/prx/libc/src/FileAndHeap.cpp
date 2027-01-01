@@ -1505,6 +1505,10 @@ static bool ReadableForHostTransfer(const void* pointer, std::size_t bytes, bool
     }
 }
 
+extern "C" bool ReadableForHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes) {
+    return ReadableForHostTransfer(pointer, bytes, nullptr);
+}
+
 static std::size_t WriteThroughHostBuffer(const char* buffer, std::size_t bytes, FileStream* stream, std::FILE* native, int previousError) {
     std::vector<char> scratch;
     try {
@@ -1939,6 +1943,9 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
 #endif
     const int nativeError = errno;
     stream->SyncStatus();
+#ifdef __GLIBC__
+    if (result == 0) stream->NotePositioned();
+#endif
     if (result) errno = GuestErrnoFromHost_nid_no_patch(nativeError);
     else stream->SetLowSurrogate(0);
     return result;
@@ -2269,6 +2276,7 @@ static bool ZeroGuestBuffer(void* pointer, std::size_t bytes) {
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nmemb, size_t size) {
+    const int savedErrno = errno;
     if (size != 0 && nmemb > std::numeric_limits<size_t>::max() / size) {
         errno = 12;
         return nullptr;
@@ -2289,12 +2297,12 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
         if (d < oldsize / 2 && d < 16384) {
             const auto address = reinterpret_cast<std::uintptr_t>(ptr);
             if (d != 0 && newsize > UINTPTR_MAX - address) {
-                errno = 14;
-                return nullptr;
+                errno = savedErrno;
+                GuestFault_nid_no_patch(__func__);
             }
             if (!ZeroGuestBuffer(reinterpret_cast<void*>(address + newsize), d)) {
-                errno = 14;
-                return nullptr;
+                errno = savedErrno;
+                GuestFault_nid_no_patch(__func__);
             }
             return ptr;
         }
@@ -2318,19 +2326,19 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
     } allocation{newptr};
     if (newsize > oldsize) {
         if (oldsize != 0 && !CopyGuestRange(newptr, ptr, oldsize)) {
-            errno = 14;
-            return nullptr;
+            errno = savedErrno;
+            GuestFault_nid_no_patch(__func__);
         }
         std::memset(static_cast<char*>(newptr) + oldsize, 0, newsize - oldsize);
     } else {
         if (newsize != 0 && !CopyGuestRange(newptr, ptr, newsize)) {
-            errno = 14;
-            return nullptr;
+            errno = savedErrno;
+            GuestFault_nid_no_patch(__func__);
         }
     }
     if (!ZeroGuestBuffer(ptr, oldsize)) {
-        errno = 14;
-        return nullptr;
+        errno = savedErrno;
+        GuestFault_nid_no_patch(__func__);
     }
     allocation.pointer = nullptr;
     free_nid_postfix(ptr);
