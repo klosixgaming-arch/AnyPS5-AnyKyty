@@ -1439,7 +1439,7 @@ const char* CheckTexturePoolSelection(GraphicContext& graphics) {
 		bool            expect_heap;
 		bool            check_pool_fit;
 	};
-	const bool low_vram = graphics.IsLowVramDiscreteGpu();
+	const bool low_vram = graphics.IsTightVramDiscreteGpu();
 	const Case cases[] {
 	    {64u, 64u, ImageAllocation::Texture, true, false, false},
 	    {512u, 512u, ImageAllocation::HeapTexture, false, true, false},

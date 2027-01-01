@@ -31,7 +31,9 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -487,26 +489,45 @@ bool GraphicContext::CreateAllocator() {
 		if (vmaFindMemoryTypeIndexForImageInfo(allocator, &sample_image, &sample_alloc, &memory_type) == VK_SUCCESS &&
 		    memory_type < physical_device_memory_properties.memoryTypeCount &&
 		    IsLocalMemoryType(memory_type)) {
-			const bool low_vram = IsLowVramDiscreteGpu();
-			VmaPoolCreateInfo pool_info {};
-			pool_info.memoryTypeIndex = memory_type;
-			pool_info.blockSize       = low_vram ? LowVramSmallTexturePoolBlockSize : SmallTexturePoolBlockSize;
-			pool_info.priority        = memory_priority_ext_enabled ? 0.35f : 0.0f;
-			if (vmaCreatePool(allocator, &pool_info, &small_texture_pool) == VK_SUCCESS) {
-				small_texture_pool_memory_type = memory_type;
-			} else {
-				small_texture_pool             = nullptr;
-				small_texture_pool_memory_type = UINT32_MAX;
+			const auto pool_env = [](const char* name) -> std::optional<bool> {
+				const char* value = std::getenv(name);
+				if (value == nullptr || *value == '\0') {
+					return std::nullopt;
+				}
+				if (std::string_view(value) == "0") {
+					return false;
+				}
+				if (std::string_view(value) == "1") {
+					return true;
+				}
+				return std::nullopt;
+			};
+			const bool tight_vram        = IsTightVramDiscreteGpu();
+			const bool enable_small_pool = pool_env("KYTY_VMA_SMALL_TEXTURE_POOL").value_or(!tight_vram);
+			const bool enable_heap_pool  = pool_env("KYTY_VMA_HEAP_TEXTURE_POOL").value_or(true);
+			if (enable_small_pool) {
+				VmaPoolCreateInfo pool_info {};
+				pool_info.memoryTypeIndex = memory_type;
+				pool_info.blockSize       = tight_vram ? LowVramSmallTexturePoolBlockSize : SmallTexturePoolBlockSize;
+				pool_info.priority        = memory_priority_ext_enabled ? 0.35f : 0.0f;
+				if (vmaCreatePool(allocator, &pool_info, &small_texture_pool) == VK_SUCCESS) {
+					small_texture_pool_memory_type = memory_type;
+				} else {
+					small_texture_pool             = nullptr;
+					small_texture_pool_memory_type = UINT32_MAX;
+				}
 			}
-			VmaPoolCreateInfo heap_pool_info {};
-			heap_pool_info.memoryTypeIndex = memory_type;
-			heap_pool_info.blockSize       = low_vram ? LowVramHeapTexturePoolBlockSize : HeapTexturePoolBlockSize;
-			heap_pool_info.priority        = memory_priority_ext_enabled ? 0.2f : 0.0f;
-			if (vmaCreatePool(allocator, &heap_pool_info, &heap_texture_pool) == VK_SUCCESS) {
-				heap_texture_pool_memory_type = memory_type;
-			} else {
-				heap_texture_pool             = nullptr;
-				heap_texture_pool_memory_type = UINT32_MAX;
+			if (enable_heap_pool) {
+				VmaPoolCreateInfo heap_pool_info {};
+				heap_pool_info.memoryTypeIndex = memory_type;
+				heap_pool_info.blockSize       = tight_vram ? LowVramHeapTexturePoolBlockSize : HeapTexturePoolBlockSize;
+				heap_pool_info.priority        = memory_priority_ext_enabled ? 0.2f : 0.0f;
+				if (vmaCreatePool(allocator, &heap_pool_info, &heap_texture_pool) == VK_SUCCESS) {
+					heap_texture_pool_memory_type = memory_type;
+				} else {
+					heap_texture_pool             = nullptr;
+					heap_texture_pool_memory_type = UINT32_MAX;
+				}
 			}
 		}
 	}
@@ -877,7 +898,7 @@ static TexturePoolChoice SelectTexturePool(const GraphicContext& graphics,
 		return {.small_pool = true};
 	}
 	const uint64_t heap_max =
-	    graphics.IsLowVramDiscreteGpu() ? LowVramHeapTexturePoolMaxBytes : HeapTexturePoolMaxBytes;
+	    graphics.IsTightVramDiscreteGpu() ? LowVramHeapTexturePoolMaxBytes : HeapTexturePoolMaxBytes;
 	if (allow_heap && requirements.size > SmallTextureMaxBytes && requirements.size <= heap_max &&
 	    (requirements.memoryTypeBits & (uint32_t {1} << graphics.heap_texture_pool_memory_type)) != 0u) {
 		return {.heap_pool = true};
@@ -994,14 +1015,14 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		select_pools();
 		std::lock_guard lock(g_recycled_mutex);
 		const auto      found =
-		    std::find_if(g_recycled.begin(), g_recycled.end(), [&](const auto& entry) {
+		    std::find_if(g_recycled.rbegin(), g_recycled.rend(), [&](const auto& entry) {
 			    return entry.allocator == allocator &&
 			           SameCreateInfo(entry.create, image_info) &&
 			           entry.allocation_policy == allocation &&
 			           entry.small_pool == wants_small_pool &&
 			           entry.heap_pool == wants_heap_pool;
 		    });
-		if (found != g_recycled.end()) {
+		if (found != g_recycled.rend()) {
 			native_image     = found->image;
 			image.allocation = found->allocation;
 			image.charge     = found->charge;
@@ -1009,7 +1030,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			from_heap_pool   = found->heap_pool;
 			image.charge.Reclassify(category);
 			g_recycled_bytes -= found->charge.bytes;
-			g_recycled.erase(found);
+			g_recycled.erase(std::prev(found.base()));
 			UpdateRecycledAtomicsLocked();
 		}
 	}
@@ -1017,18 +1038,18 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	    g_recycled_spilled_count.load(std::memory_order_acquire) != 0u) {
 		std::lock_guard lock(g_recycled_mutex);
 		const auto      found =
-		    std::find_if(g_recycled_spilled.begin(), g_recycled_spilled.end(), [&](const auto& entry) {
+		    std::find_if(g_recycled_spilled.rbegin(), g_recycled_spilled.rend(), [&](const auto& entry) {
 			    return entry.allocator == spill_allocator &&
 			           SameCreateInfo(entry.create, image_info);
 		    });
-		if (found != g_recycled_spilled.end()) {
+		if (found != g_recycled_spilled.rend()) {
 			native_image     = found->image;
 			image.allocation = found->allocation;
 			image.charge     = found->charge;
 			image.spilled    = true;
 			image.charge.Reclassify(category);
 			g_recycled_spilled_bytes -= found->charge.bytes;
-			g_recycled_spilled.erase(found);
+			g_recycled_spilled.erase(std::prev(found.base()));
 			UpdateSpilledRecycledAtomicsLocked();
 		}
 	}

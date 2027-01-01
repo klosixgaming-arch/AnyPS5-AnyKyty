@@ -246,6 +246,8 @@ The table draws are GPU-driven draws of a shader pair's table programs.
 | `KYTY_COMPARE_WRITE_BACK` | `0` or `1`, empty counts as unset, else stops | on | An image readback writes guest memory only where the GPU result differs from the bytes read when the readback was recorded and the guest bytes still hold that read; `0` writes the image's whole footprint, KytyPS5's behaviour. See [below](#details) | compat | all | AnyKyty |
 | `KYTY_EARLY_FLIP` | `0` or `1`, empty counts as unset, else stops | on | Completes a guest flip once its command buffer is submitted, on a thread of its own; `0` is KytyPS5's behaviour. See [below](#details) | perf | all | `499dfc3f39` |
 | `KYTY_LABELS_AROUND_GPU_WRITES` | `0` or `1`, empty counts as unset, else stops | on | Write supported immediate-value `RELEASE_MEM` labels on GPU-written pages through the GPU mirror. With `0`, drain before writing these labels. See [below](#details) | perf | all | AnyKyty |
+| `KYTY_VMA_SMALL_TEXTURE_POOL` | `0` or `1`; unset uses the VRAM heuristic | off on discrete GPUs with at most 12 GiB local VRAM, on otherwise | Controls the dedicated VMA small-texture pool (up to 128 KiB sampled textures); disabling on 10 to 12 GiB discrete GPUs avoids splitting shared VRAM headroom into extra 16 MiB pool blocks | perf | all | AnyKyty |
+| `KYTY_VMA_HEAP_TEXTURE_POOL` | `0` or `1`; unset leaves it on | on (8 MiB blocks / 4 MiB max texture on discrete GPUs with at most 12 GiB local VRAM) | Controls the dedicated VMA pool for image-heap textures; `0` disables the separate heap-texture pool | perf | all | AnyKyty |
 
 ### Pipelines and shader store
 
