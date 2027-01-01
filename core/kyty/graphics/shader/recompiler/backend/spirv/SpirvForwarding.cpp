@@ -627,7 +627,6 @@ private:
 			case spv::OpAccessChain:
 			case spv::OpInBoundsAccessChain:
 			case spv::OpPtrAccessChain:
-			case spv::OpCopyObject:
 			case spv::OpConvertPtrToU:
 			case spv::OpConvertUToPtr:
 			case spv::OpQuantizeToF16:
