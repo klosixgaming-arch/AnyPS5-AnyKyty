@@ -3258,6 +3258,9 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
       m_large_manifest_workers(large_manifest_workers), m_manifest_workers(manifest_workers), m_retention(retention),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+#if defined(ANYPS5_KYTY)
+	NotePipelineCacheBinaryWriterAcquired();
+#endif
 	if (m_retention == PipelineRetention::ReleaseSaved) {
 		std::error_code error;
 		const auto      directory = shader_store.empty() ? std::filesystem::temp_directory_path(error) : shader_store.parent_path();
@@ -3425,6 +3428,7 @@ PipelineCache::~PipelineCache() {
 		}
 	}
 	LogDriverCompileSummary("session");
+	NotePipelineCacheBinaryWriterReleased();
 	for (const auto& optimized: m_optimized_deferred) {
 		MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
 	}
@@ -3602,6 +3606,9 @@ void PipelineCache::PostDueDriverCache(bool force) {
 void PipelineCache::Save() {
 	m_driver_cache_timer = {};
 	m_store.Finish();
+#if defined(ANYPS5_KYTY)
+	FlushComputeBinarySaves();
+#endif
 	FlushDriverCache();
 }
 

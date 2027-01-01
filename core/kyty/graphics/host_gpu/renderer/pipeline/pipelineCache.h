@@ -1774,6 +1774,9 @@ void                   ClearLastPipelineBinaryHash() noexcept;
 using PipelineBinaryKeyObserver = void (*)(uint64_t key_hash, bool compute);
 void SetPipelineBinaryKeyObserver(PipelineBinaryKeyObserver observer) noexcept;
 [[nodiscard]] std::optional<std::vector<std::string>> ComputeBinaryRecordNames(const std::filesystem::path& index);
+void FlushComputeBinarySaves();
+void NotePipelineCacheBinaryWriterAcquired();
+void NotePipelineCacheBinaryWriterReleased();
 #endif
 bool ConsumeDriverCacheWritten() noexcept;
 void NoteDriverCacheWritten(bool written) noexcept;

@@ -37,14 +37,17 @@
 #include <bit>
 #include <cinttypes>
 #if defined(ANYPS5_KYTY)
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -740,11 +743,14 @@ bool PersistReconciledBinary(const std::filesystem::path& path, const ComputeBin
                              std::span<const ComputeBinaryRecord> records,
                              std::span<const std::vector<uint8_t>> blobs, std::span<const uint8_t> changed, bool shared);
 
+void FlushComputeBinaryPath(const std::filesystem::path& path);
+
 template <class CreateInfo>
 std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::filesystem::path& path,
                                                 const ComputeBinaryHeader& expected, CreateInfo info,
                                                 vk::Pipeline& pipeline, BinaryLookup& lookup, bool allow_empty,
                                                 bool omit_driver_dictionary) {
+	FlushComputeBinaryPath(path);
 	lookup = {};
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
 	if (!file) {
@@ -1108,20 +1114,171 @@ void SeedDriverDictionaryIfNeeded(const GraphicContext& graphics, const ComputeB
 	}
 }
 
+struct ComputeBinaryWriteJob {
+	std::filesystem::path                               path;
+	ComputeBinaryHeader                                 header {};
+	std::vector<ComputeBinaryRecord>                    records;
+	std::vector<std::vector<uint8_t>>                   blobs;
+	uint64_t                                            bytes = 0;
+	std::optional<BinaryCaptureGate<256>::CaptureLease> lease;
+};
+
+bool WriteComputeBinaryFiles(const ComputeBinaryWriteJob& job) {
+	for (size_t i = 0; i < job.records.size(); i++) {
+		if (!WriteComputeBinaryRecord(ComputeBinaryRecordPath(job.path, job.header.device, job.records[i].checksum),
+		                              job.blobs[i])) {
+			return false;
+		}
+	}
+	return WriteComputeBinaryIndex(job.path, job.header, job.records);
+}
+
+class ComputeBinaryWriter {
+public:
+	static constexpr size_t   MaxPendingJobs  = 256u;
+	static constexpr uint64_t MaxPendingBytes = 64ull << 20u;
+
+	ComputeBinaryWriter() { m_alive.store(true, std::memory_order_release); }
+	~ComputeBinaryWriter() {
+		m_alive.store(false, std::memory_order_release);
+		Stop();
+	}
+
+	bool Submit(ComputeBinaryWriteJob&& job) {
+		if (!m_alive.load(std::memory_order_acquire)) {
+			const bool ok = WriteComputeBinaryFiles(job);
+			if (job.lease) job.lease->Finish(ok);
+			return ok;
+		}
+		bool enqueue = false;
+		{
+			std::lock_guard lock(m_mutex);
+			if (!m_stopping && m_queue.size() < MaxPendingJobs &&
+			    m_queued_bytes + job.bytes <= MaxPendingBytes) {
+				if (!m_worker.joinable()) {
+					m_worker = std::thread([this] { Run(); });
+				}
+				m_queued_bytes += job.bytes;
+				m_queue.push_back(std::move(job));
+				m_pending.fetch_add(1u, std::memory_order_release);
+				enqueue = true;
+			}
+		}
+		if (enqueue) {
+			m_cv.notify_one();
+			return true;
+		}
+		const bool ok = WriteComputeBinaryFiles(job);
+		if (job.lease) job.lease->Finish(ok);
+		return ok;
+	}
+
+	void FlushPath(const std::filesystem::path& path) {
+		if (m_pending.load(std::memory_order_acquire) == 0u) return;
+		std::unique_lock lock(m_mutex);
+		m_idle_cv.wait(lock, [&] {
+			if (m_writing && m_active_path == path) return false;
+			for (const auto& item: m_queue) {
+				if (item.path == path) return false;
+			}
+			return true;
+		});
+	}
+
+	void FlushAll() {
+		if (m_pending.load(std::memory_order_acquire) == 0u) return;
+		std::unique_lock lock(m_mutex);
+		m_idle_cv.wait(lock, [&] { return !m_writing && m_queue.empty(); });
+	}
+
+	void Stop() {
+		std::thread thread;
+		{
+			std::lock_guard lock(m_mutex);
+			m_stopping = true;
+			thread     = std::move(m_worker);
+		}
+		m_cv.notify_all();
+		if (thread.joinable()) thread.join();
+		std::lock_guard lock(m_mutex);
+		m_stopping = false;
+	}
+
+private:
+	void Run() {
+		for (;;) {
+			std::optional<ComputeBinaryWriteJob> job;
+			{
+				std::unique_lock lock(m_mutex);
+				m_cv.wait(lock, [&] { return m_stopping || !m_queue.empty(); });
+				if (m_queue.empty()) break;
+				job.emplace(std::move(m_queue.front()));
+				m_queue.pop_front();
+				m_queued_bytes -= job->bytes;
+				m_writing     = true;
+				m_active_path = job->path;
+			}
+			const bool ok = WriteComputeBinaryFiles(*job);
+			if (job->lease) job->lease->Finish(ok);
+			{
+				std::lock_guard lock(m_mutex);
+				m_writing = false;
+				m_active_path.clear();
+				m_pending.fetch_sub(1u, std::memory_order_release);
+			}
+			m_idle_cv.notify_all();
+		}
+	}
+
+	std::mutex                        m_mutex;
+	std::condition_variable           m_cv;
+	std::condition_variable           m_idle_cv;
+	std::deque<ComputeBinaryWriteJob> m_queue;
+	uint64_t                          m_queued_bytes = 0;
+	bool                              m_writing      = false;
+	bool                              m_stopping     = false;
+	std::filesystem::path             m_active_path;
+	std::thread                       m_worker;
+	std::atomic<uint32_t>             m_pending {0};
+	std::atomic<bool>                 m_alive {false};
+};
+
+ComputeBinaryWriter& AsyncComputeBinaryWriter() {
+	static ComputeBinaryWriter writer;
+	return writer;
+}
+
+std::atomic<uint32_t> g_live_pipeline_caches {0};
+
+void FlushComputeBinaryPath(const std::filesystem::path& path) {
+	AsyncComputeBinaryWriter().FlushPath(path);
+}
+
 bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, ComputeBinaryHeader header,
-                       vk::Pipeline pipeline, bool allow_empty) {
+                       vk::Pipeline pipeline, bool allow_empty,
+                       std::optional<BinaryCaptureGate<256>::CaptureLease>& capture_lease) {
 	const vk::PipelineBinaryCreateInfoKHR create {.pipeline = pipeline};
 	vk::PipelineBinaryHandlesInfoKHR      counted {};
 	if (device.createPipelineBinariesKHR(&create, nullptr, &counted) != vk::Result::eSuccess ||
 	    counted.pipelineBinaryCount > MaxComputeBinaryCount) {
+		if (capture_lease) capture_lease->Finish(false);
 		return false;
 	}
-	if (counted.pipelineBinaryCount == 0) return allow_empty && WriteComputeBinaryIndex(path, header, {});
+	if (counted.pipelineBinaryCount == 0) {
+		if (!allow_empty) {
+			if (capture_lease) capture_lease->Finish(false);
+			return false;
+		}
+		ComputeBinaryWriteJob job {.path = path, .header = header, .lease = std::move(capture_lease)};
+		capture_lease.reset();
+		return AsyncComputeBinaryWriter().Submit(std::move(job));
+	}
 	ComputeBinaryHandles             handles(device, counted.pipelineBinaryCount);
 	vk::PipelineBinaryHandlesInfoKHR created {.pipelineBinaryCount = counted.pipelineBinaryCount,
 	                                          .pPipelineBinaries   = handles.handles.data()};
 	if (device.createPipelineBinariesKHR(&create, nullptr, &created) != vk::Result::eSuccess ||
 	    created.pipelineBinaryCount != counted.pipelineBinaryCount) {
+		if (capture_lease) capture_lease->Finish(false);
 		return false;
 	}
 	std::vector<ComputeBinaryRecord>  records(created.pipelineBinaryCount);
@@ -1133,32 +1290,40 @@ bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, Com
 		size_t                              size = 0;
 		if (device.getPipelineBinaryDataKHR(&info, &key, &size, nullptr) != vk::Result::eSuccess || size == 0 ||
 		    size > MaxComputeBinaryBytes - total) {
+			if (capture_lease) capture_lease->Finish(false);
 			return false;
 		}
 		blobs[i].resize(size);
 		if (device.getPipelineBinaryDataKHR(&info, &key, &size, blobs[i].data()) != vk::Result::eSuccess ||
 		    size != blobs[i].size()) {
+			if (capture_lease) capture_lease->Finish(false);
 			return false;
 		}
 		records[i].key      = ComputeBinaryKeyOf(key);
 		records[i].size     = static_cast<uint32_t>(size);
 		records[i].checksum = XXH3_64bits(blobs[i].data(), size);
 		if (!records[i].key.Valid()) {
+			if (capture_lease) capture_lease->Finish(false);
 			return false;
 		}
 		total += size;
 	}
 	header.count = created.pipelineBinaryCount;
 	RememberDriverDictionariesFromBlobs(device, records, blobs, true);
-	for (uint32_t i = 0; i < header.count; i++) {
-		if (!WriteComputeBinaryRecord(ComputeBinaryRecordPath(path, header.device, records[i].checksum), blobs[i])) {
-			return false;
-		}
-	}
-	return WriteComputeBinaryIndex(path, header, records);
+	ComputeBinaryWriteJob job {
+	    .path    = path,
+	    .header  = header,
+	    .records = std::move(records),
+	    .blobs   = std::move(blobs),
+	    .bytes   = total,
+	    .lease   = std::move(capture_lease),
+	};
+	capture_lease.reset();
+	return AsyncComputeBinaryWriter().Submit(std::move(job));
 }
 
 bool PipelineBinaryOnDisk(const std::filesystem::path& path, const ComputeBinaryHeader& expected, bool allow_empty) {
+	FlushComputeBinaryPath(path);
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
 	if (!file) return false;
 	const auto end = static_cast<uint64_t>(file.tellg());
@@ -1852,7 +2017,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		}
 		return std::nullopt;
 	}
-	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty);
+	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty, capture_lease);
 	if (capture_lease) capture_lease->Finish(saved);
 	ShaderTls().pipeline_binary_saved = saved;
 	if (saved) ShaderTls().last_pipeline_binary_hash = header.pipeline.Hash();
@@ -1934,7 +2099,23 @@ void SetPipelineBinaryKeyObserver(PipelineBinaryKeyObserver observer) noexcept {
 	g_binary_key_observer.store(observer, std::memory_order_relaxed);
 }
 
+void FlushComputeBinarySaves() {
+	AsyncComputeBinaryWriter().FlushAll();
+}
+
+void NotePipelineCacheBinaryWriterAcquired() {
+	g_live_pipeline_caches.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+void NotePipelineCacheBinaryWriterReleased() {
+	AsyncComputeBinaryWriter().FlushAll();
+	if (g_live_pipeline_caches.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+		AsyncComputeBinaryWriter().Stop();
+	}
+}
+
 std::optional<std::vector<std::string>> ComputeBinaryRecordNames(const std::filesystem::path& index) {
+	AsyncComputeBinaryWriter().FlushAll();
 	std::ifstream file(BinaryCachePath(index), std::ios::binary | std::ios::ate);
 	if (!file) return std::nullopt;
 	const auto          end = static_cast<uint64_t>(file.tellg());
