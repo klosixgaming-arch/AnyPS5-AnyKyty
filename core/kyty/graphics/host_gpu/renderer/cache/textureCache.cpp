@@ -1508,10 +1508,9 @@ void TextureCache::DeleteImage(ImageId id) {
 	ReleaseDepthFeedbackCopy(id);
 	if (image.depth_id) {
 		std::erase(m_slot_images[image.depth_id].stencil_ids, id);
-	} else {
-		for (const auto association: std::exchange(image.stencil_ids, {})) {
-			FreeImage(association);
-		}
+	}
+	for (const auto association: std::exchange(image.stencil_ids, {})) {
+		FreeImage(association);
 	}
 	m_download_images.erase(id);
 	if (m_download_images.empty()) {
@@ -4163,7 +4162,10 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	bool    taken_over  = false;
 	if (!association) {
 		ForEachImageWithAddress(stencil.address, [&](ImageId id, Image& owner) {
-			if (owner.info.data == stencil && owner.info.extent == depth.info.extent) {
+			if (id != depth_id && !owner.info.IsDepth() && owner.info.bytes_per_block == 1 &&
+			    !owner.binding.is_target &&
+			    (!owner.depth_id || !m_slot_images[owner.depth_id].binding.is_target) &&
+			    owner.info.data == stencil && owner.info.extent == depth.info.extent) {
 				association = id;
 				taken_over  = true;
 			}
