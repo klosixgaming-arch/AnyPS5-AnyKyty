@@ -251,9 +251,9 @@ bool SetLiveGuestProcessCpuset(KernelCpumask mask);
 enum class GuestCpusetTarget { Missing, Root, Process, Other };
 GuestCpusetTarget FindGuestCpuset(std::int64_t id);
 bool GuestThreadIsLive(const PthreadPrivate* thread);
-std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& thread);
-std::unique_lock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread);
-std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread);
+TimedWait::DeferredUniqueLock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& thread);
+TimedWait::DeferredUniqueLock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread);
+TimedWait::DeferredUniqueLock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread);
 extern "C" int ResumeGuestThread_nid_no_patch(PthreadPrivate* thread);
 #ifdef _WIN32
 extern "C" void DeliverPendingException_nid_no_patch(PthreadPrivate* thread);

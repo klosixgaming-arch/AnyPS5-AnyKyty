@@ -316,7 +316,7 @@ int APS5_VABI pthread_getschedparam_nid_postfix(Pthread thread, int* policy, Ker
     return 0;
 }
 
-static std::unique_lock<std::mutex> SchedTarget(int pid, Pthread& thread, const char* function) {
+static TimedWait::DeferredUniqueLock<std::mutex> SchedTarget(int pid, Pthread& thread, const char* function) {
     if (pid == 0) {
         thread = scePthreadSelf();
         return LockLiveGuestThread(thread);

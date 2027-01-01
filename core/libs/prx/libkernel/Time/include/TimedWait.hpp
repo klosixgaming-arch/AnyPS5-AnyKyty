@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
@@ -190,6 +191,61 @@ private:
     std::lock_guard<Mutex> lock;
 };
 
+template <class Mutex>
+class DeferredUniqueLock {
+public:
+    DeferredUniqueLock() = default;
+    explicit DeferredUniqueLock(Mutex& mutex) : hold(true), lock(mutex) {}
+    DeferredUniqueLock(DeferredUniqueLock&& other) noexcept
+        : hold(std::move(other.hold)), lock(std::move(other.lock)) {}
+    DeferredUniqueLock& operator=(DeferredUniqueLock&& other) noexcept {
+        if (this != &other) {
+            unlock();
+            hold = std::move(other.hold);
+            lock = std::move(other.lock);
+        }
+        return *this;
+    }
+    ~DeferredUniqueLock() { unlock(); }
+    DeferredUniqueLock(const DeferredUniqueLock&) = delete;
+    DeferredUniqueLock& operator=(const DeferredUniqueLock&) = delete;
+    [[nodiscard]] bool owns_lock() const noexcept { return lock.owns_lock(); }
+    explicit operator bool() const noexcept { return lock.owns_lock(); }
+    void unlock() {
+        if (lock.owns_lock()) lock.unlock();
+        hold.Release();
+    }
+
+private:
+    struct Hold {
+        Hold() = default;
+        explicit Hold(bool engage) : active(engage) {
+            if (active) HoldDelivery();
+        }
+        Hold(Hold&& other) noexcept : active(std::exchange(other.active, false)) {}
+        Hold& operator=(Hold&& other) noexcept {
+            if (this != &other) {
+                Release();
+                active = std::exchange(other.active, false);
+            }
+            return *this;
+        }
+        ~Hold() { Release(); }
+        Hold(const Hold&) = delete;
+        Hold& operator=(const Hold&) = delete;
+        void Release() {
+            if (std::exchange(active, false)) {
+                ReleaseDelivery();
+                DeliverDeferred();
+            }
+        }
+        bool active = false;
+    };
+
+    Hold hold;
+    std::unique_lock<Mutex> lock;
+};
+
 inline bool DeliveryAllowed() { return TimedWait_DeliveryAllowed_nid_no_patch(); }
 inline bool DeliveryDeferred() { return TimedWait_DeliveryDeferred_nid_no_patch(); }
 
@@ -201,6 +257,12 @@ public:
     DeliverableWait& operator=(const DeliverableWait&) = delete;
 };
 #else
+template <class Mutex>
+using DeferredDeliveryLock = std::lock_guard<Mutex>;
+
+template <class Mutex>
+using DeferredUniqueLock = std::unique_lock<Mutex>;
+
 class DeliverableWait {
 public:
     DeliverableWait() = default;

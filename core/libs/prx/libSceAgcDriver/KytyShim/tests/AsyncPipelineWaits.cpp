@@ -2051,13 +2051,17 @@ void PrecookReleasesSavedPipelines(GraphicContext& graphics) {
 		const auto until = std::chrono::steady_clock::now() + Woken;
 		bool       done  = false;
 		while (!done && std::chrono::steady_clock::now() < until) {
-			done = std::ranges::all_of(modules, [&](const auto& module) {
-				       return settled(Access::RetainedOf(cache, module->module.id, draw.key));
-			       }) &&
-			       [&] {
-				       const auto state = Access::RetainedOf(cache, 0, draw.key);
-				       return state.graphics_kept || state.graphics_released;
-			       }();
+			const bool retained = std::ranges::all_of(modules, [&](const auto& module) {
+				                      return settled(Access::RetainedOf(cache, module->module.id, draw.key));
+			                      }) &&
+			                      [&] {
+				                      const auto state = Access::RetainedOf(cache, 0, draw.key);
+				                      return state.graphics_kept || state.graphics_released;
+			                      }();
+			if (retained) {
+				const auto backlog = Access::Backlog(cache);
+				done               = backlog.pipelines == 0u && backlog.running == 0u;
+			}
 			if (!done) std::this_thread::sleep_for(1ms);
 		}
 		Require(done, std::string("the startup pipelines were not all created (") + mode + ")");

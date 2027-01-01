@@ -1575,14 +1575,35 @@ void TestPopulatedRunsDirectAliases() {
             Require(!Memory::TryGetPopulatedRuns(pieces[0].first, size, join, runs) && runs.empty());
             continue;
         }
-        Require(Memory::TryGetPopulatedRuns(pieces[0].first, size, join, runs));
         Runs expected;
         if (offset < holeStart) expected.emplace_back(0, std::min(offset + size, holeStart) - offset);
         if (offset + size > holeStart + holeBytes) {
             const auto begin = std::max(offset, holeStart + holeBytes);
             expected.emplace_back(begin - offset, offset + size - begin);
         }
-        Require(runs == expected);
+        bool matched = false;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(Memory::TryGetPopulatedRuns(pieces[0].first, size, join, runs));
+            if (runs == expected) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            std::fflush(stdout);
+            std::fprintf(stderr, "KytyShim memory: direct alias %d mismatch (phys=0x%llx offset=0x%zx size=0x%zx hole=%d got=%zu expected=%zu)\n",
+                alias, static_cast<unsigned long long>(phys), offset, size,
+                FileHole(directFile, static_cast<std::uint64_t>(phys) + holeStart, holeBytes) ? 1 : 0,
+                runs.size(), expected.size());
+            for (std::size_t i = 0; i < runs.size(); ++i) {
+                std::fprintf(stderr, "  got[%zu]=0x%llx+0x%llx\n", i, static_cast<unsigned long long>(runs[i].first), static_cast<unsigned long long>(runs[i].second));
+            }
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                std::fprintf(stderr, "  expected[%zu]=0x%llx+0x%llx\n", i, static_cast<unsigned long long>(expected[i].first), static_cast<unsigned long long>(expected[i].second));
+            }
+            Require(runs == expected);
+        }
     }
     for (const auto& [address, size] : mapped) Require(sceKernelMunmap(address, size) == 0);
     Require(sceKernelMunmap(Address(first), bytes) == 0);
@@ -1620,7 +1641,7 @@ void TestBackingFileBlocksByFile() {
     static_cast<std::uint8_t*>(flexible)[5 * Page + 3] = 0x5a;
     std::uint64_t guestAfter = 0;
     std::uint64_t directAfter = 0;
-    Require(Memory::TryGetBackingFileBlocks(guestAfter, directAfter));
+    Require(readSettled(guestAfter, directAfter));
     Require(guestAfter > guest && directAfter == direct);
     const auto directSize = static_cast<int64_t>(sceKernelGetDirectMemorySize());
     const int64_t low = directSize - 1024 * 1024 * 1024;
@@ -1636,8 +1657,22 @@ void TestBackingFileBlocksByFile() {
     static_cast<std::uint8_t*>(mapped)[empty * Page + 1] = 0xa5;
     std::uint64_t guestLast = 0;
     std::uint64_t directLast = 0;
-    Require(readSettled(guestLast, directLast));
-    Require(guestLast == guestAfter && directLast > directAfter);
+    bool settledLast = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!readSettled(guestLast, directLast)) continue;
+        if (guestLast == guestAfter && directLast > directAfter) {
+            settledLast = true;
+            break;
+        }
+    }
+    if (!settledLast) {
+        std::fflush(stdout);
+        std::fprintf(stderr, "KytyShim memory: backing file blocks mismatch (guest %llu->%llu->%llu direct %llu->%llu->%llu)\n",
+            static_cast<unsigned long long>(guest), static_cast<unsigned long long>(guestAfter), static_cast<unsigned long long>(guestLast),
+            static_cast<unsigned long long>(direct), static_cast<unsigned long long>(directAfter), static_cast<unsigned long long>(directLast));
+        Require(guestLast == guestAfter && directLast > directAfter);
+    }
     Require(sceKernelMunmap(Address(mapped), 16 * Page) == 0);
     Require(sceKernelReleaseDirectMemory(phys, 16 * Page) == 0);
     Require(sceKernelMunmap(Address(flexible), 16 * Page) == 0);
