@@ -125,8 +125,9 @@ void KernelEqueuePrivate::Close() {
     if (m_watched.exchange(false)) {
         g_watchedKqueues.fetch_sub(1);
     }
-    m_cond.NotifyAll();
     WakePollers();
+    lock.unlock();
+    m_cond.NotifyAll();
 }
 
 void KernelEqueuePrivate::TriggerExpiredTimers(uint64_t nowNs) {
@@ -229,8 +230,9 @@ void KernelEqueuePrivate::QueueReadyNotes(std::uintptr_t ident) {
     TriggerExpiredTimers(MonotonicNs());
     PollEvents(ident);
     if (m_activations != before) {
-        m_cond.NotifyAll();
         WakePollers();
+        lock.unlock();
+        m_cond.NotifyAll();
     }
 }
 
@@ -809,8 +811,9 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event, bool onlyNew) 
         m_events.push_back(event);
         if (event.triggered) NoteActivated(m_events.back());
     }
-    m_cond.NotifyAll();
     WakePollers();
+    lock.unlock();
+    m_cond.NotifyAll();
     return EQUEUE_OK;
 }
 
@@ -841,8 +844,9 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
         if (filter == EVFILT_USER && !it->queued) m_events.splice(m_events.end(), m_events, it);
         NoteActivated(*it);
     }
-    m_cond.NotifyAll();
     WakePollers();
+    lock.unlock();
+    m_cond.NotifyAll();
     return EQUEUE_OK;
 }
 
@@ -869,25 +873,28 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
     if (it == m_events.end()) {
         return SCE_KERNEL_ERROR_ENOENT;
     }
-    struct Activation {
-        KernelEqueuePrivate& queue;
-        std::list<KernelEqueueEvent>::iterator event;
-        bool wasEnabled;
-        bool wasTriggered;
-        ~Activation() {
-            if (!event->enabled) return;
-            const bool reactivate = !wasEnabled && std::exchange(event->userActiveWhileDisabled, false);
-            if (reactivate || (event->triggered && !(wasEnabled && wasTriggered))) {
-                if (event->event.filter == EVFILT_USER && !event->queued) {
-                    queue.m_events.splice(queue.m_events.end(), queue.m_events, event);
+    {
+        struct Activation {
+            KernelEqueuePrivate& queue;
+            std::list<KernelEqueueEvent>::iterator event;
+            bool wasEnabled;
+            bool wasTriggered;
+            ~Activation() {
+                if (!event->enabled) return;
+                const bool reactivate = !wasEnabled && std::exchange(event->userActiveWhileDisabled, false);
+                if (reactivate || (event->triggered && !(wasEnabled && wasTriggered))) {
+                    if (event->event.filter == EVFILT_USER && !event->queued) {
+                        queue.m_events.splice(queue.m_events.end(), queue.m_events, event);
+                    }
+                    queue.NoteActivated(*event);
                 }
-                queue.NoteActivated(*event);
             }
-        }
-    } activation{*this, it, it->enabled, it->triggered};
-    edit(*it);
-    m_cond.NotifyAll();
+        } activation{*this, it, it->enabled, it->triggered};
+        edit(*it);
+    }
     WakePollers();
+    lock.unlock();
+    m_cond.NotifyAll();
     return EQUEUE_OK;
 }
 

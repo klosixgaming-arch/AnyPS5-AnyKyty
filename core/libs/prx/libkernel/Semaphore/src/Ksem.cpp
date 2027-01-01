@@ -182,9 +182,13 @@ void ReleaseKsemWaiterOnThreadExit(void* raw) {
     if (!ksem) return;
     *context->cleaned = true;
     TimedWait::ReleaseAbandonedWaits();
-    std::lock_guard lock(ksem->lock);
-    --ksem->waiters;
-    if (ksem->count > 0 && ksem->waiters > 0) ksem->available.NotifyOne();
+    bool notify = false;
+    {
+        std::lock_guard lock(ksem->lock);
+        --ksem->waiters;
+        notify = ksem->count > 0 && ksem->waiters > 0;
+    }
+    if (notify) ksem->available.NotifyOne();
 }
 
 int Wait(std::intptr_t id, bool once, const KernelTimespec* abstime) {
@@ -318,12 +322,14 @@ int APS5_VABI ksem_init_nid_postfix(std::intptr_t* idp, unsigned int value) {
 int APS5_VABI ksem_post_nid_postfix(std::intptr_t id) {
     const auto ksem = Find(id);
     if (!ksem) return Fail(GuestEinval);
-    std::lock_guard lock(ksem->lock);
-    if (ksem->dead.load()) return Fail(GuestEinval);
-    if (ksem->count == SemValueMax) return Fail(GuestEoverflow);
-    ++ksem->count;
+    {
+        std::lock_guard lock(ksem->lock);
+        if (ksem->dead.load()) return Fail(GuestEinval);
+        if (ksem->count == SemValueMax) return Fail(GuestEoverflow);
+        ++ksem->count;
+        ksem->changed = Timestamp();
+    }
     ksem->available.NotifyOne();
-    ksem->changed = Timestamp();
     return 0;
 }
 

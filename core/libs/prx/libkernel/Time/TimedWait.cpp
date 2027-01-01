@@ -19,6 +19,10 @@
 #include <system_error>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace TimedWait {
@@ -1100,6 +1104,64 @@ extern "C" bool TimedWait_SingleWaiterConditionWaitSignal_nid_no_patch(void* raw
         const dispatch_time_t deadline = remaining >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, static_cast<std::int64_t>(remaining));
         if (dispatch_semaphore_wait(semaphore, deadline) == 0) return true;
         if (ClockNanos() >= *deadlineNanos) return false;
+    }
+}
+#elif defined(__linux__)
+extern "C" void TimedWait_SingleWaiterConditionInit_nid_no_patch(void* raw) {
+    static_cast<std::atomic<std::uint32_t>*>(raw)->store(0u, std::memory_order_relaxed);
+}
+
+extern "C" void TimedWait_SingleWaiterConditionDestroy_nid_no_patch(void*) {}
+
+extern "C" void TimedWait_SingleWaiterConditionNotifyOne_nid_no_patch(void* raw) {
+    const int savedErrno = errno;
+    auto* state = static_cast<std::atomic<std::uint32_t>*>(raw);
+    if (state->exchange(1u, std::memory_order_acq_rel) == 2u) {
+        syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(state), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+    errno = savedErrno;
+}
+
+extern "C" bool TimedWait_SingleWaiterConditionWaitSignal_nid_no_patch(void* raw, const std::uint64_t* deadlineNanos) {
+    auto* state = static_cast<std::atomic<std::uint32_t>*>(raw);
+    const int savedErrno = errno;
+    struct RestoreErrno {
+        int saved;
+        ~RestoreErrno() { errno = saved; }
+    } restore{savedErrno};
+    DeliveryAllowance allowance;
+    for (;;) {
+        std::uint32_t expected = 1u;
+        if (state->compare_exchange_strong(expected, 0u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+        expected = 0u;
+        if (!state->compare_exchange_strong(expected, 2u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (state->exchange(0u, std::memory_order_acq_rel) == 1u) {
+                return true;
+            }
+        }
+        long result = 0;
+        if (deadlineNanos == nullptr) {
+            result = syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(state), FUTEX_WAIT_PRIVATE, 2u, nullptr, nullptr, 0);
+        } else {
+            const std::uint64_t wait = WaitNanos(*deadlineNanos);
+            const std::uint64_t now = NowNanos();
+            const std::uint64_t host = wait > std::numeric_limits<std::uint64_t>::max() - now ? std::numeric_limits<std::uint64_t>::max() : now + wait;
+            timespec deadline{static_cast<time_t>(host / 1000000000ULL), static_cast<long>(host % 1000000000ULL)};
+            result = syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(state), FUTEX_WAIT_BITSET_PRIVATE, 2u, &deadline, nullptr, FUTEX_BITSET_MATCH_ANY);
+        }
+        const int err = result == 0 ? 0 : errno;
+        if (state->exchange(0u, std::memory_order_acq_rel) == 1u) {
+            return true;
+        }
+        if (result != 0 && err == ETIMEDOUT) {
+            if (ClockNanos() >= *deadlineNanos) return false;
+            continue;
+        }
+        if (result != 0 && err != EAGAIN && err != EINTR) {
+            throw std::system_error(err, std::generic_category(), "TimedWait: cannot wait on a futex");
+        }
     }
 }
 #else

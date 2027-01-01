@@ -243,6 +243,7 @@ constexpr std::size_t kBucketCount = 64;
 
 struct alignas(64) WaiterBucket {
     std::mutex mutex;
+    std::atomic<std::size_t> waiterCount{0};
     std::unordered_map<std::uintptr_t, AddressWaiterQueue> waiters;
 };
 
@@ -269,6 +270,7 @@ void RemoveAddressWaiterOnThreadExit(void* raw) {
         auto& queue = entry->second;
         AddressWaiter* next = queue.front();
         queue.pop_front();
+        context->bucket->waiterCount.fetch_sub(1, std::memory_order_release);
         next->woken = true;
         next->condition.NotifyOne();
         if (queue.empty()) {
@@ -280,6 +282,7 @@ void RemoveAddressWaiterOnThreadExit(void* raw) {
     const auto entry = context->bucket->waiters.find(context->key);
     if (entry == context->bucket->waiters.end()) return;
     entry->second.erase(context->waiter);
+    context->bucket->waiterCount.fetch_sub(1, std::memory_order_release);
     if (!entry->second.empty()) return;
     context->bucket->waiters.erase(entry);
     if (context->condition) std::atomic_ref<std::uint32_t>(context->condition->hasWaiters).store(0);
@@ -303,7 +306,9 @@ template <class TReady>
 std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, bool& woken, bool& didWait) {
     auto& bucket = BucketOf(key);
     std::unique_lock<std::mutex> lock(bucket.mutex);
+    bucket.waiterCount.fetch_add(1, std::memory_order_seq_cst);
     if (ready()) {
+        bucket.waiterCount.fetch_sub(1, std::memory_order_relaxed);
         woken = true;
         didWait = false;
         return std::nullopt;
@@ -332,6 +337,7 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     woken = waiter.woken;
     if (!woken) {
         queue.erase(&waiter);
+        bucket.waiterCount.fetch_sub(1, std::memory_order_release);
         if (queue.empty()) {
             bucket.waiters.erase(key);
         }
@@ -476,6 +482,7 @@ std::int32_t WakeWaiters(WaiterBucket& bucket, std::uintptr_t key, std::int32_t 
     for (; !queue.empty() && (woken < count || (wakesAtLeastOne && woken == 0)); ++woken) {
         AddressWaiter* waiter = queue.front();
         queue.pop_front();
+        bucket.waiterCount.fetch_sub(1, std::memory_order_release);
         waiter->woken = true;
         waiter->condition.NotifyOne();
     }
@@ -486,9 +493,12 @@ std::int32_t WakeWaiters(WaiterBucket& bucket, std::uintptr_t key, std::int32_t 
 }
 
 std::int32_t WakeAddress(std::uintptr_t key, std::int32_t count, bool wakesAtLeastOne) {
+    auto& bucket = BucketOf(key);
+    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0) {
+        return 0;
+    }
     std::int32_t woken = 0;
     DeferringDelivery([&] {
-        auto& bucket = BucketOf(key);
         std::lock_guard<std::mutex> lock(bucket.mutex);
         woken = WakeWaiters(bucket, key, count, wakesAtLeastOne);
     });
@@ -618,6 +628,9 @@ int UmtxNwakePrivate(void* object, std::uint64_t value) {
 
 void WakeSemaphoreLocked(std::uintptr_t key, UserSemaphore* semaphore) {
     auto& bucket = BucketOf(key);
+    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(bucket.mutex);
     const auto entry = bucket.waiters.find(key);
     if (entry == bucket.waiters.end()) {
@@ -629,6 +642,7 @@ void WakeSemaphoreLocked(std::uintptr_t key, UserSemaphore* semaphore) {
     }
     AddressWaiter* waiter = queue.front();
     queue.pop_front();
+    bucket.waiterCount.fetch_sub(1, std::memory_order_release);
     waiter->woken = true;
     waiter->condition.NotifyOne();
     if (queue.empty()) {
@@ -717,8 +731,11 @@ int Sem2Wake(UserSemaphore2* semaphore) {
         return GUEST_EFAULT;
     }
     const auto key = reinterpret_cast<std::uintptr_t>(semaphore);
+    auto& bucket = BucketOf(key);
+    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0) {
+        return 0;
+    }
     DeferringDelivery([&] {
-        auto& bucket = BucketOf(key);
         std::lock_guard<std::mutex> lock(bucket.mutex);
         const auto entry = bucket.waiters.find(key);
         if (entry == bucket.waiters.end()) {
@@ -730,6 +747,7 @@ int Sem2Wake(UserSemaphore2* semaphore) {
         }
         AddressWaiter* waiter = queue.front();
         queue.pop_front();
+        bucket.waiterCount.fetch_sub(1, std::memory_order_release);
         waiter->woken = true;
         waiter->condition.NotifyOne();
         if (queue.empty()) {
@@ -762,9 +780,12 @@ int MutexWake2(void* object, std::uint64_t value) {
         NotImplemented_nid_no_patch("_umtx_op MUTEX_WAKE2 on a robust priority mutex");
     }
     const auto key = reinterpret_cast<std::uintptr_t>(object);
+    auto& bucket = BucketOf(key);
+    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0) {
+        return 0;
+    }
     int error = 0;
     DeferringDelivery([&] {
-        auto& bucket = BucketOf(key);
         std::lock_guard<std::mutex> lock(bucket.mutex);
         const auto entry = bucket.waiters.find(key);
         if (entry == bucket.waiters.end()) {
@@ -786,6 +807,7 @@ int MutexWake2(void* object, std::uint64_t value) {
         }
         AddressWaiter* waiter = queue.front();
         queue.pop_front();
+        bucket.waiterCount.fetch_sub(1, std::memory_order_release);
         waiter->woken = true;
         waiter->condition.NotifyOne();
         if (queue.empty()) {
@@ -1037,6 +1059,7 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
     std::optional<std::chrono::nanoseconds> waited;
     DeferringDelivery([&] {
         std::unique_lock<std::mutex> lock(bucket.mutex);
+        bucket.waiterCount.fetch_add(1, std::memory_order_seq_cst);
         std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(1);
         auto& queue = bucket.waiters[key];
         queue.push_back(&waiter);
@@ -1064,6 +1087,7 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
         if (!woken) {
             auto& current = bucket.waiters[key];
             current.erase(&waiter);
+            bucket.waiterCount.fetch_sub(1, std::memory_order_release);
             if (current.empty()) {
                 bucket.waiters.erase(key);
                 std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(0);
@@ -1074,6 +1098,7 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
                 auto& current = entry->second;
                 AddressWaiter* next = current.front();
                 current.pop_front();
+                bucket.waiterCount.fetch_sub(1, std::memory_order_release);
                 next->woken = true;
                 next->condition.NotifyOne();
                 if (current.empty()) {
@@ -1099,8 +1124,12 @@ int ConditionWake(UserCondition* condition, bool all) {
         return error;
     }
     const auto key = reinterpret_cast<std::uintptr_t>(condition);
+    auto& bucket = BucketOf(key);
+    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0 &&
+        std::atomic_ref<std::uint32_t>(condition->hasWaiters).load(std::memory_order_acquire) == 0) {
+        return 0;
+    }
     DeferringDelivery([&] {
-        auto& bucket = BucketOf(key);
         std::lock_guard<std::mutex> lock(bucket.mutex);
         const auto entry = bucket.waiters.find(key);
         if (entry == bucket.waiters.end()) {
@@ -1111,6 +1140,7 @@ int ConditionWake(UserCondition* condition, bool all) {
         do {
             AddressWaiter* waiter = queue.front();
             queue.pop_front();
+            bucket.waiterCount.fetch_sub(1, std::memory_order_release);
             waiter->woken = true;
             waiter->condition.NotifyOne();
         } while (all && !queue.empty());
