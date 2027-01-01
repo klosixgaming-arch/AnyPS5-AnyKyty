@@ -1094,6 +1094,11 @@ void EmitOutlinedFunction(ValueEmitContext& ctx, OutlinedRegion& region) {
 	EmitLabel(state, state.builder.AllocateId());
 	EmitFunctionEntryValues(state, false);
 	EmitMemoryBindings(state);
+	if (state.program.table_mode) {
+		state.builder.BeginFunctionPrologue();
+	}
+	state.static_samplers.clear();
+	state.static_sampler_cache_active = true;
 	std::vector<const IR::Block*> region_blocks;
 	for (const auto* block: program.blocks) {
 		if (region.blocks.contains(block)) region_blocks.push_back(block);
@@ -1178,6 +1183,8 @@ void EmitOutlinedFunction(ValueEmitContext& ctx, OutlinedRegion& region) {
 		state.builder.AddFunction(spv::OpReturnValue, composite);
 	}
 	state.builder.AddFunction(spv::OpFunctionEnd);
+	state.static_samplers.clear();
+	state.static_sampler_cache_active = false;
 	PatchStructuredPhis(ctx, structured);
 	region.entry->SetDefinition(main_entry);
 	region.exit->SetDefinition(main_exit);
@@ -2213,6 +2220,8 @@ void EmitProgram(EmitterState& state) {
 	EmitTessellationPrologue(state);
 	EmitTableMode(state);
 	EmitMemoryBindings(state);
+	state.static_samplers.clear();
+	state.static_sampler_cache_active = true;
 	if (regions.empty()) {
 		EmitImageHeapBindings(state, program.blocks);
 	} else {
@@ -2232,6 +2241,8 @@ void EmitProgram(EmitterState& state) {
 		EmitStructuredFunction(ctx, regions);
 	}
 	state.builder.AddFunction(spv::OpFunctionEnd);
+	state.static_samplers.clear();
+	state.static_sampler_cache_active = false;
 	ClearImageHeapBindings(state);
 	state.current_block = nullptr;
 	if (state.program.stage == ShaderType::Mesh) {

@@ -533,17 +533,19 @@ Value ResolveInvariantPhi(const ResourcePlan& program, Value value) {
 	if (root == nullptr || root->GetOpcode() != ValueOpcode::Phi) {
 		return value;
 	}
-	Value                           invariant;
-	std::vector<Value>              pending {value};
-	std::unordered_set<const Inst*> visited;
+	Value                    invariant;
+	std::vector<Value>       pending {value};
+	std::vector<const Inst*> visited;
+	visited.reserve(8);
 	while (!pending.empty()) {
 		const auto current = pending.back().Resolve();
 		pending.pop_back();
 		const auto* inst = current.TryInstruction();
 		if (inst != nullptr && inst->GetOpcode() == ValueOpcode::Phi) {
-			if (!visited.insert(inst).second) {
+			if (std::ranges::find(visited, inst) != visited.end()) {
 				continue;
 			}
+			visited.push_back(inst);
 			for (size_t index = 0; index < inst->NumArgs(); index++) {
 				pending.push_back(inst->Arg(index));
 			}
