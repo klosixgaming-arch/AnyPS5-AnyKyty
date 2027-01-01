@@ -8000,16 +8000,15 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 				break;
 			}
 			auto owner = m_slot_images.try_get(id);
-			if (owner == nullptr || !owner->registered || owner->depth_id || !owner->stencil_ids.empty() ||
-			    owner->usage.video_out || owner->binding.is_bound || owner->binding.is_target) {
+			if (owner == nullptr || !owner->registered) {
 				continue;
 			}
-			if (owner->heap_refs.load(std::memory_order_relaxed) != 0u || owner->table_pins != 0) {
+			if (owner->depth_id || !owner->stencil_ids.empty() || owner->usage.video_out ||
+			    owner->binding.is_bound || owner->binding.is_target ||
+			    owner->heap_refs.load(std::memory_order_relaxed) != 0u || owner->table_pins != 0 ||
+			    (owner->usage.render_target && owner->info.extent.width <= 1024 &&
+			     owner->info.extent.height <= 1024)) {
 				TouchImage(*owner);
-				continue;
-			}
-			if (owner->usage.render_target && owner->info.extent.width <= 1024 &&
-			    owner->info.extent.height <= 1024) {
 				continue;
 			}
 			if (owner->IsGpuModified() &&
