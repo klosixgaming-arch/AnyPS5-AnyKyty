@@ -1,10 +1,12 @@
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
 #include "SceTypes.hpp"
 #include "SceShaders.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgc/Kyty/include/ShaderRegisters.hpp"
 #include "prx/libSceAgc/Misc/include/ShaderFusion.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
@@ -42,11 +44,19 @@ int get_fused_shader_size(SizeAlign* dst, const Shader* front, const Shader* bac
     NotImplemented(dst == nullptr, fn, "dst == nullptr");
     NotImplemented(front == nullptr, fn, "front == nullptr");
     NotImplemented(back == nullptr, fn, "back == nullptr");
-    if (!valid_halves(front, back)) {
+    Shader front_header{};
+    Shader back_header{};
+    if (!GuestCopyIn_nid_no_patch(&front_header, front, sizeof(front_header)) ||
+        !GuestCopyIn_nid_no_patch(&back_header, back, sizeof(back_header))) {
+        APS5_INVALID_ARG_EX;
+    }
+    if (!valid_halves(&front_header, &back_header)) {
         return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     }
-    dst->m_size = static_cast<std::uint64_t>(back->num_sh_registers) * sizeof(ShaderRegister);
-    dst->m_align = 4;
+    const SizeAlign answer{static_cast<std::uint64_t>(back_header.num_sh_registers) * sizeof(ShaderRegister), 4};
+    const GuestArena::HostWrite guard(dst, sizeof(answer));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(dst, sizeof(answer))) APS5_INVALID_ARG_EX;
+    if (!GuestCopyOut_nid_no_patch(dst, &answer, sizeof(answer))) APS5_INVALID_ARG_EX;
     return OK;
 }
 
@@ -143,11 +153,22 @@ int APS5_VABI sceAgcGetFusedShaderSize_0080(SizeAlign* dst, const Shader* front,
 
 int APS5_VABI sceAgcGetFusedShaderSize(SizeAlign* dst, const Shader* front, const Shader* back) {
     if (front == nullptr || back == nullptr) APS5_INVALID_ARG_EX;
-    if (!valid_halves(front, back)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
+    Shader front_header{};
+    Shader back_header{};
+    if (!GuestCopyIn_nid_no_patch(&front_header, front, sizeof(front_header)) ||
+        !GuestCopyIn_nid_no_patch(&back_header, back, sizeof(back_header))) {
+        APS5_INVALID_ARG_EX;
+    }
+    if (!valid_halves(&front_header, &back_header)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     if (dst == nullptr) APS5_INVALID_ARG_EX;
-    dst->m_size = std::uint64_t{back->num_sh_registers} * sizeof(ShaderRegister);
+    const std::uint64_t size = std::uint64_t{back_header.num_sh_registers} * sizeof(ShaderRegister);
     const std::uint32_t align = 4;
-    std::memcpy(&dst->m_align, &align, sizeof(align));
+    const GuestArena::HostWrite guard(dst, offsetof(SizeAlign, m_align) + sizeof(align));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(dst, offsetof(SizeAlign, m_align) + sizeof(align))) APS5_INVALID_ARG_EX;
+    std::array<unsigned char, offsetof(SizeAlign, m_align) + sizeof(align)> staged{};
+    std::memcpy(staged.data() + offsetof(SizeAlign, m_size), &size, sizeof(size));
+    std::memcpy(staged.data() + offsetof(SizeAlign, m_align), &align, sizeof(align));
+    if (!GuestCopyOut_nid_no_patch(dst, staged.data(), staged.size())) APS5_INVALID_ARG_EX;
     return OK;
 }
 

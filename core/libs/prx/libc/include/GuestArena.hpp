@@ -66,6 +66,9 @@ enum class PageTrackOrigin : std::uint8_t { None = 0, Commit, Recommit, Protect,
 inline constexpr std::size_t PageTrackOrigins = static_cast<std::size_t>(PageTrackOrigin::Count);
 inline constexpr std::size_t PageTrackOriginFields = 5;
 
+enum class CollectEvidence : std::uint8_t { Stored, Untouched, Unknown };
+using CollectEvidenceHook = void (*)(std::uintptr_t begin, std::uintptr_t end, CollectEvidence evidence);
+
 #ifndef _WIN32
 using SharedBackingResolver = bool (*)(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset);
 using SharedBackingWriter = bool (*)(std::uintptr_t address, const void* source, std::size_t bytes);
@@ -143,6 +146,7 @@ void GuestArenaSetArmResident_nid_no_patch(bool on);
 void GuestArenaCompareResidentWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaComparedPages_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count);
 void GuestArenaTakeUnreportedPages_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count);
+void GuestArenaSetCollectEvidenceHook_nid_no_patch(CollectEvidenceHook hook);
 void GuestArenaKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context);
 void GuestArenaForgetKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch();

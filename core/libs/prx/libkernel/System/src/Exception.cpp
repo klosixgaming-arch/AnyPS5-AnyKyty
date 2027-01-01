@@ -3,6 +3,7 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPageTrack.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -27,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 #ifdef _WIN32
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <string_view>
@@ -365,6 +367,8 @@ struct QueuedDelivery {
     std::atomic<bool> posted{false};
     std::atomic<bool> closed{false};
     std::atomic<int> references{1};
+    QueuedDelivery* next = nullptr;
+    CONTEXT context{};
 
     QueuedDelivery(GuestExceptionHandler handlerValue, int signumValue, Pthread threadValue)
         : handler(handlerValue), signum(signumValue), thread(threadValue) {
@@ -376,8 +380,16 @@ struct QueuedDelivery {
     }
 };
 
+constinit std::atomic<QueuedDelivery*> retiredDeliveries{nullptr};
+
 void ReleaseQueued(QueuedDelivery* queued) {
-    if (queued != nullptr && queued->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete queued;
+    if (queued == nullptr || queued->references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    queued->next = retiredDeliveries.load(std::memory_order_relaxed);
+    while (!retiredDeliveries.compare_exchange_weak(queued->next, queued, std::memory_order_release, std::memory_order_relaxed)) {}
+}
+
+void FreeRetiredDeliveries() {
+    for (auto* queued = retiredDeliveries.exchange(nullptr, std::memory_order_acquire); queued != nullptr;) delete std::exchange(queued, queued->next);
 }
 
 void SettleQueued(QueuedDelivery* queued) {
@@ -487,13 +499,19 @@ void PublishImageSlot(std::size_t slot, const ImageKinds::Entry& entry) {
 }
 
 CodeKind CachedKind(DWORD64 base) {
-    if (base == 0) return CodeKind::Guest;
     auto& images = Images();
     const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
     for (std::size_t index = 0; index < count; ++index) {
         if (const auto entry = ReadImageSlot(index); entry.base == base) return entry.kind;
     }
     return CodeKind::Unknown;
+}
+
+CodeKind CachedCodeKind(DWORD64 rip, DWORD64& image) {
+    image = ImageBase(rip);
+    if (image != 0) return CachedKind(image);
+    const bool guest = GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(rip), 1) || GuestAllocations::GuestAllocationsTryContains_nid_no_patch(rip);
+    return guest ? CodeKind::Guest : CodeKind::Host;
 }
 
 DWORD64 ExecutableBase() {
@@ -544,8 +562,7 @@ CodeKind ClassifyImage(DWORD64 base) {
 }
 
 CodeKind RunningCode(DWORD64 rip, DWORD64& base) {
-    base = ImageBase(rip);
-    auto kind = CachedKind(base);
+    auto kind = CachedCodeKind(rip, base);
     if (kind == CodeKind::Unknown && ImageKindsFull()) kind = CodeKind::Host;
     return kind;
 }
@@ -646,14 +663,34 @@ bool InGuestImage(DWORD64 address) {
     return false;
 }
 
+bool InMappedGuestRange(DWORD64 address) {
+    return GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), 1) || GuestAllocations::GuestAllocationsTryContains_nid_no_patch(address);
+}
+
+bool InRegion(const MEMORY_BASIC_INFORMATION& region, DWORD64 address) {
+    return address - reinterpret_cast<DWORD64>(region.BaseAddress) < region.RegionSize;
+}
+
+bool InMappedGuestCode(DWORD64 address, MEMORY_BASIC_INFORMATION& region) {
+    constexpr DWORD executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (!InMappedGuestRange(address)) return false;
+    if (!InRegion(region, address) && VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) != sizeof(region)) {
+        region = {};
+        return false;
+    }
+    return region.State == MEM_COMMIT && region.Type != MEM_IMAGE && (region.Protect & executable) != 0;
+}
+
 bool ScanForGuestReturn(DWORD64 stack, DWORD64& at) {
     constexpr DWORD64 ScanBytes = 4096;
     MEMORY_BASIC_INFORMATION info{};
     if (VirtualQuery(reinterpret_cast<const void*>(stack), &info, sizeof(info)) != sizeof(info)) return false;
     const auto end = std::min(stack + ScanBytes, reinterpret_cast<DWORD64>(info.BaseAddress) + info.RegionSize);
+    MEMORY_BASIC_INFORMATION region{};
     for (; stack + sizeof(DWORD64) <= end; stack += sizeof(DWORD64)) {
         const auto value = *reinterpret_cast<const DWORD64*>(stack);
-        if (!InGuestImage(value) || !ReturnSite(value)) continue;
+        if (!InGuestImage(value) && (InRegion(info, value) || !InMappedGuestCode(value, region))) continue;
+        if (!ReturnSite(value)) continue;
         at = value;
         return true;
     }
@@ -662,16 +699,17 @@ bool ScanForGuestReturn(DWORD64 stack, DWORD64& at) {
 
 bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
     for (int depth = 0; depth < 64; ++depth) {
-        const auto image = ImageBase(context.Rip);
-        const auto kind = CachedKind(image);
+        DWORD64 image = 0;
+        const auto kind = CachedCodeKind(context.Rip, image);
         if (kind == CodeKind::Guest) {
             at = context.Rip;
             return depth != 0 && ReturnSite(at);
         }
-        if (kind == CodeKind::Unknown && image != 0) unknown = image;
-        if (image == 0 || kind != CodeKind::Host) return false;
+        if (kind == CodeKind::Unknown) unknown = image;
+        if (kind != CodeKind::Host) return false;
         const auto rsp = context.Rsp;
         if (!StackWritable(rsp, rsp + sizeof(DWORD64))) return false;
+        if (image == 0) return ScanForGuestReturn(rsp, at);
         if (const auto* function = ImageFunction(image, context.Rip)) {
             if (PushesMachineFrame(image, function)) return false;
             void* handlerData = nullptr;
@@ -769,11 +807,11 @@ QueuedDelivery* ClaimReturnBreak(ReturnBreak& entry, QueuedDelivery* queued) {
     return queued;
 }
 
-[[noreturn]] void ReturnBreakEntry(Delivery* stored) {
-    CONTEXT context = stored->context;
-    const auto handler = stored->handler;
-    const int signum = stored->signum;
-    delete stored;
+[[noreturn]] void ReturnBreakEntry(QueuedDelivery* queued) {
+    CONTEXT context = queued->context;
+    const auto handler = queued->handler;
+    const int signum = queued->signum;
+    ReleaseQueued(queued);
     DeliverRaise(handler, signum, context);
     Aps5RedirectedExit(&context, nullptr, RtlRestoreContext);
 }
@@ -818,12 +856,14 @@ LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     ClearReturnBreak(*context);
     if (queued == nullptr) return EXCEPTION_CONTINUE_EXECUTION;
     if (context->Rip == at && !queued->taken.exchange(true, std::memory_order_acq_rel)) {
-        auto* stored = new Delivery{queued->handler, queued->signum, *context, {}, 0};
-        stored->context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
-        stored->context.Dr0 = stored->context.Dr1 = stored->context.Dr2 = stored->context.Dr3 = stored->context.Dr6 = stored->context.Dr7 = 0;
+        auto& stored = queued->context;
+        std::memcpy(&stored, context, sizeof(CONTEXT));
+        stored.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+        stored.Dr0 = stored.Dr1 = stored.Dr2 = stored.Dr3 = stored.Dr6 = stored.Dr7 = 0;
         context->Rsp = ((context->Rsp - RedZone - 64) & ~static_cast<DWORD64>(15)) - 8;
         context->Rip = reinterpret_cast<DWORD64>(&ReturnBreakEntry);
-        context->Rcx = reinterpret_cast<DWORD64>(stored);
+        context->Rcx = reinterpret_cast<DWORD64>(queued);
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
     ReleaseQueued(queued);
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -900,6 +940,7 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
+    FreeRetiredDeliveries();
     UnwindGuard::Set(nullptr);
     const auto contextDeadline = std::chrono::steady_clock::now() + RetryLimit;
     if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
@@ -1058,7 +1099,7 @@ bool RaiseOn(Pthread thread, GuestExceptionHandler handler, int signum) {
     UnwindGuard::Set(nullptr);
     static_cast<void>(InstallReturnBreaks());
     static_cast<void>(RestoringContext(0));
-    static_cast<void>(ExecutableBase());
+    static_cast<void>(ClassifyImage(ExecutableBase()));
     static_cast<void>(Images());
     QueuedDelivery* queued = nullptr;
     ReturnArm arm;
@@ -2322,6 +2363,200 @@ asm(".text\n"
     "    xorl %edx, %edx\n"
     "    jmp *%r8\n");
 #endif
+
+#ifdef _WIN32
+namespace {
+
+void CALLBACK ParkApc(ULONG_PTR) {
+    ParkCurrentGuestThread_nid_no_patch();
+}
+
+CodeKind FrozenCode(HANDLE native, DWORD64& image) {
+    CONTEXT context{};
+    context.ContextFlags = CONTEXT_CONTROL;
+    if (!GetThreadContext(native, &context) || RestoringContext(context.Rip)) return CodeKind::Host;
+    return RunningCode(context.Rip, image);
+}
+
+}
+#elif defined(__linux__)
+namespace {
+
+constexpr int ParkSignal = SIGUSR2;
+constexpr std::size_t GuestRangeCapacity = 256;
+
+struct GuestRanges {
+    std::array<std::atomic<std::uintptr_t>, GuestRangeCapacity> begins{};
+    std::array<std::atomic<std::uintptr_t>, GuestRangeCapacity> ends{};
+    std::atomic<std::size_t> count{0};
+    std::atomic<std::uint32_t> version{0};
+    std::mutex refresh;
+};
+
+GuestRanges& Ranges() {
+    static GuestRanges ranges;
+    return ranges;
+}
+
+struct RangeSearch {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found;
+    bool mainSeen = false;
+};
+
+int CollectGuestRanges(dl_phdr_info* info, std::size_t, void* data) {
+    auto& search = *static_cast<RangeSearch*>(data);
+    constexpr std::string_view guestSuffix = ".guest.prx";
+    const std::string_view name = info->dlpi_name != nullptr ? info->dlpi_name : "";
+    const bool main = !search.mainSeen;
+    search.mainSeen = true;
+    if (!main && (name.size() < guestSuffix.size() || name.substr(name.size() - guestSuffix.size()) != guestSuffix)) return 0;
+    for (int index = 0; index < info->dlpi_phnum; ++index) {
+        const auto& header = info->dlpi_phdr[index];
+        if (header.p_type != PT_LOAD || (header.p_flags & PF_X) == 0 || header.p_memsz == 0) continue;
+        const std::uintptr_t begin = info->dlpi_addr + header.p_vaddr;
+        search.found.emplace_back(begin, begin + header.p_memsz);
+    }
+    return 0;
+}
+
+void RefreshGuestRanges() {
+    RangeSearch search;
+    auto& ranges = Ranges();
+    std::lock_guard lock(ranges.refresh);
+    dl_iterate_phdr(CollectGuestRanges, &search);
+    if (search.found.size() > GuestRangeCapacity)
+        throw std::length_error("pthread_suspend_np: more than 256 executable guest segments are loaded");
+    const std::size_t count = search.found.size();
+    ranges.version.fetch_add(1, std::memory_order_acq_rel);
+    for (std::size_t index = 0; index < count; ++index) {
+        ranges.begins[index].store(search.found[index].first, std::memory_order_relaxed);
+        ranges.ends[index].store(search.found[index].second, std::memory_order_relaxed);
+    }
+    ranges.count.store(count, std::memory_order_relaxed);
+    ranges.version.fetch_add(1, std::memory_order_release);
+}
+
+bool InGuestRange(std::uintptr_t address) {
+    auto& ranges = Ranges();
+    const std::uint32_t before = ranges.version.load(std::memory_order_acquire);
+    if ((before & 1) != 0) return false;
+    bool found = false;
+    const std::size_t count = ranges.count.load(std::memory_order_relaxed);
+    for (std::size_t index = 0; index < count && !found; ++index)
+        found = address >= ranges.begins[index].load(std::memory_order_relaxed) && address < ranges.ends[index].load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return found && ranges.version.load(std::memory_order_relaxed) == before;
+}
+
+void ParkOnSignal(int, siginfo_t*, void* context) {
+    const int saved = errno;
+    const auto address = static_cast<std::uintptr_t>(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]);
+    if (InGuestRange(address) || GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), 1) || GuestAllocations::GuestAllocationsTryContains_nid_no_patch(address) || TimedWait::InSuspendSafeWait())
+        ParkCurrentGuestThread_nid_no_patch();
+    errno = saved;
+}
+
+void InstallParkSignal() {
+    static const bool installed = [] {
+        static_cast<void>(Ranges());
+        static_cast<void>(GuestArena::GuestArenaAvailable_nid_postfix());
+        struct sigaction action{};
+        action.sa_sigaction = ParkOnSignal;
+        action.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigfillset(&action.sa_mask);
+        for (const int fault : {SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP}) sigdelset(&action.sa_mask, fault);
+        if (sigaction(ParkSignal, &action, nullptr) != 0)
+            throw std::system_error(errno, std::generic_category(), "pthread_suspend_np: cannot install the host signal handler");
+        return true;
+    }();
+    static_cast<void>(installed);
+}
+
+}
+
+void UnblockGuestThreadPark() {
+    sigset_t park;
+    sigemptyset(&park);
+    sigaddset(&park, ParkSignal);
+    pthread_sigmask(SIG_UNBLOCK, &park, nullptr);
+}
+#endif
+
+bool RequestGuestThreadPark(PthreadPrivate* thread) {
+#ifdef _WIN32
+    constexpr std::uint64_t RetryNanos = 1000000;
+    constexpr unsigned YieldsPerSleep = 256;
+    const auto native = static_cast<HANDLE>(thread->nativeHandle);
+    bool queued = false;
+    unsigned attempts = 0;
+    while (thread->parked.load(std::memory_order_acquire) == 0 && thread->suspended.load(std::memory_order_seq_cst)) {
+        if (SuspendThread(native) == static_cast<DWORD>(-1)) {
+            constexpr DWORD ExitWaitMillis = 1000;
+            const DWORD error = GetLastError();
+            if (WaitForSingleObject(native, ExitWaitMillis) == WAIT_OBJECT_0) return false;
+            throw std::system_error(static_cast<int>(error), std::system_category(), "pthread_suspend_np: cannot suspend the target thread");
+        }
+        if (thread->_finished.load(std::memory_order_acquire) || Exited(native)) {
+            ResumeThread(native);
+            return false;
+        }
+        DWORD64 image = 0;
+        const auto running = FrozenCode(native, image);
+        if (running == CodeKind::Guest && !HoldsSuspendAllSlot(thread)) {
+            const auto live = LockLiveGuestThread(thread);
+            if (live.owns_lock() && thread->parked.load(std::memory_order_seq_cst) == 0 && thread->suspended.load(std::memory_order_seq_cst)) {
+                thread->parked.store(1, std::memory_order_seq_cst);
+                thread->osParked.store(true, std::memory_order_seq_cst);
+                return true;
+            }
+            ResumeThread(native);
+            return live.owns_lock();
+        }
+        if (!queued && thread->waitCount.load(std::memory_order_seq_cst) > 0) queued = QueueUserAPC(ParkApc, native, 0) != 0;
+        ResumeThread(native);
+        if (running == CodeKind::Unknown) {
+            static_cast<void>(ClassifyImage(image));
+            continue;
+        }
+        if (++attempts % YieldsPerSleep == 0) TimedWait::SleepNanos(RetryNanos);
+        else SwitchToThread();
+        ParkCurrentGuestThread_nid_no_patch();
+    }
+#elif defined(__linux__)
+    constexpr std::uint64_t RetryNanos = 1000000;
+    constexpr unsigned YieldsPerSleep = 256;
+    constexpr std::uint64_t ResendNanos = 20000;
+    InstallParkSignal();
+    RefreshGuestRanges();
+    for (unsigned attempts = 1;; ++attempts) {
+        {
+            const auto live = LockLiveGuestThread(thread);
+            if (!live.owns_lock()) return false;
+            if (thread->parked.load(std::memory_order_acquire) != 0 || !thread->suspended.load(std::memory_order_seq_cst)) return true;
+            const int result = pthread_kill(thread->hostThread, ParkSignal);
+            if (result == ESRCH) return false;
+            if (result != 0) throw std::system_error(result, std::generic_category(), "pthread_suspend_np: cannot signal the target thread");
+        }
+        TimedWait::SleepNanos(attempts % YieldsPerSleep == 0 ? RetryNanos : ResendNanos);
+        if (attempts % YieldsPerSleep == 0) RefreshGuestRanges();
+        ParkCurrentGuestThread_nid_no_patch();
+    }
+#else
+    static_cast<void>(thread);
+    NotImplemented_nid_no_patch("pthread_suspend_np of a running thread");
+#endif
+    return true;
+}
+
+void ReleaseGuestThreadPark(PthreadPrivate* thread) {
+#ifdef _WIN32
+    if (!thread->osParked.exchange(false, std::memory_order_seq_cst)) return;
+    thread->parked.store(0, std::memory_order_release);
+    ResumeThread(static_cast<HANDLE>(thread->nativeHandle));
+#else
+    static_cast<void>(thread);
+#endif
+}
 
 void InstallSiginfoFaultDelivery(int guest, void (*dispatcher)(int)) {
 #if defined(_WIN32) || defined(__linux__)

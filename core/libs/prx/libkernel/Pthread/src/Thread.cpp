@@ -58,6 +58,7 @@
 #endif
 
 #ifdef __linux__
+#include <linux/futex.h>
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
 static std::atomic<std::thread::id> initialThreadId {std::this_thread::get_id()};
@@ -631,7 +632,7 @@ static CpuClockRegistry& CpuClocks() {
 static bool GuestThreadEnded(const PthreadPrivate* thread) {
     if (thread->_finished.load(std::memory_order_acquire)) return true;
 #ifdef _WIN32
-    return thread->hostAdopted && WaitForSingleObject(static_cast<HANDLE>(thread->nativeHandle), 0) == WAIT_OBJECT_0;
+    return thread->started.load(std::memory_order_acquire) && thread->hostAdopted && WaitForSingleObject(static_cast<HANDLE>(thread->nativeHandle), 0) == WAIT_OBJECT_0;
 #else
     return false;
 #endif
@@ -872,23 +873,79 @@ bool GuestThreadIsLive(const PthreadPrivate* thread) {
     return LockLiveGuestThread(thread).owns_lock();
 }
 
+static void WaitParkWord(std::atomic<std::uint32_t>& word, std::uint32_t observed) {
+#ifdef __linux__
+    ::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAIT_PRIVATE, observed, nullptr, nullptr, 0);
+#else
+    word.wait(observed, std::memory_order_acquire);
+#endif
+}
+
+static void WakeParkWord(std::atomic<std::uint32_t>& word) {
+#ifdef __linux__
+    ::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+#else
+    word.notify_all();
+#endif
+}
+
+static std::atomic<PthreadPrivate*> suspendAllHolder{nullptr};
+
+bool HoldsSuspendAllSlot(const PthreadPrivate* thread) {
+    return thread != nullptr && suspendAllHolder.load(std::memory_order_seq_cst) == thread;
+}
+
+static void AcquireSuspendAllSlot(PthreadPrivate* self) {
+    constexpr std::uint64_t PollNanos = 1000000;
+    for (PthreadPrivate* expected = nullptr; !suspendAllHolder.compare_exchange_strong(expected, self, std::memory_order_seq_cst); expected = nullptr) {
+        TimedWait::SleepNanos(PollNanos);
+        ParkCurrentGuestThread_nid_no_patch();
+    }
+}
+
+struct SuspendAllSlot {
+    explicit SuspendAllSlot(PthreadPrivate* self) { AcquireSuspendAllSlot(self); }
+    ~SuspendAllSlot() { suspendAllHolder.store(nullptr, std::memory_order_seq_cst); }
+    SuspendAllSlot(const SuspendAllSlot&) = delete;
+    SuspendAllSlot& operator=(const SuspendAllSlot&) = delete;
+};
+
+static void ReleaseParkedThread(PthreadPrivate* thread) {
+    thread->suspended.store(false, std::memory_order_seq_cst);
+    thread->parkEpoch.fetch_add(1, std::memory_order_acq_rel);
+    WakeParkWord(thread->parkEpoch);
+    ReleaseGuestThreadPark(thread);
+}
+
+extern "C" void ParkCurrentGuestThread_nid_no_patch() {
+    PthreadPrivate* self = CurrentGuestState().current;
+    if (self == nullptr || HoldsSuspendAllSlot(self)) return;
+    for (;;) {
+        const std::uint32_t epoch = self->parkEpoch.load(std::memory_order_acquire);
+        if (!self->suspended.load(std::memory_order_seq_cst)) break;
+        self->parked.store(1, std::memory_order_release);
+        WakeParkWord(self->parked);
+        WaitParkWord(self->parkEpoch, epoch);
+        self->parked.store(0, std::memory_order_seq_cst);
+    }
+}
+
 extern "C" int ResumeGuestThread_nid_no_patch(PthreadPrivate* thread) {
     constexpr int GuestEsrch = 3;
     const auto live = LockLiveGuestThread(thread);
     if (!live.owns_lock()) return GuestEsrch;
-    thread->suspended.store(false, std::memory_order_release);
-    thread->suspended.notify_all();
+    ReleaseParkedThread(thread);
     return 0;
 }
 
 extern "C" void ResumeAllGuestThreads_nid_no_patch() {
-    const auto* self = CurrentGuestState().current;
+    PthreadPrivate* self = scePthreadSelf();
+    const SuspendAllSlot slot(self);
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (thread == self) continue;
-        thread->suspended.store(false, std::memory_order_release);
-        thread->suspended.notify_all();
+        ReleaseParkedThread(thread);
     }
 }
 
@@ -1305,7 +1362,8 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     GuestGsSet_nid_no_patch(args->gsBase);
 #endif
     args.reset();
-    self->suspended.wait(true, std::memory_order_acquire);
+    self->started.store(true, std::memory_order_seq_cst);
+    ParkCurrentGuestThread_nid_no_patch();
 #ifdef _WIN32
     DeliverPendingException_nid_no_patch(self);
 #else
@@ -1315,6 +1373,7 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     pthread_sigmask(SIG_SETMASK, &hostMask, nullptr);
 #else
     pthread_sigmask(SIG_SETMASK, &signalMask, nullptr);
+    UnblockGuestThreadPark();
 #endif
 #endif
     finishThread(self, Aps5CallGuestEntry_nid_no_patch(entry, arg));
@@ -1360,6 +1419,112 @@ void ReleaseGuestThread(PthreadPrivate* thread) {
     if (thread != nullptr) ReleaseThread(thread);
 }
 #endif
+
+struct SuspendMark {
+    bool referenced = false;
+    bool started = false;
+    bool request = false;
+    std::uint32_t epoch = 0;
+};
+
+static bool HostAdoptedThread(const PthreadPrivate* thread) {
+#ifdef _WIN32
+    return thread->hostAdopted;
+#else
+    return thread->_adopted;
+#endif
+}
+
+static void NoteGuestThreadStarted(PthreadPrivate* thread, SuspendMark& mark) {
+    mark.started = true;
+    auto references = thread->references.load(std::memory_order_relaxed);
+    while (!thread->_adopted && !mark.referenced && references != 0)
+        mark.referenced = thread->references.compare_exchange_weak(references, references + 1, std::memory_order_acq_rel, std::memory_order_relaxed);
+    mark.request = mark.referenced || thread->_adopted;
+}
+
+static bool MarkGuestThreadSuspended(PthreadPrivate* thread, SuspendMark& mark) {
+    mark.epoch = thread->parkEpoch.load(std::memory_order_acquire);
+    thread->suspended.store(true, std::memory_order_seq_cst);
+    if (thread->parked.load(std::memory_order_seq_cst) != 0) return false;
+    if (thread->started.load(std::memory_order_seq_cst)) NoteGuestThreadStarted(thread, mark);
+    return true;
+}
+
+static bool WaitGuestThreadParked(PthreadPrivate* thread, SuspendMark mark) {
+    constexpr std::uint64_t PollNanos = 1000000;
+    std::unique_ptr<PthreadPrivate, decltype(&ReleaseThread)> reference(mark.referenced ? thread : nullptr, &ReleaseThread);
+    for (;;) {
+        if (mark.request) {
+            mark.request = false;
+            try {
+                if (!RequestGuestThreadPark(thread)) return false;
+            } catch (...) {
+                const auto live = LockLiveGuestThread(thread);
+                if (live.owns_lock() && thread->parkEpoch.load(std::memory_order_acquire) == mark.epoch) ReleaseParkedThread(thread);
+                throw;
+            }
+        }
+        {
+            const auto live = LockLiveGuestThread(thread);
+            if (!live.owns_lock()) return false;
+            if (thread->parked.load(std::memory_order_acquire) != 0 || !thread->suspended.load(std::memory_order_acquire)) return true;
+            if (!mark.started && thread->started.load(std::memory_order_seq_cst) && HostAdoptedThread(thread)) {
+                NoteGuestThreadStarted(thread, mark);
+                if (mark.referenced) reference.reset(thread);
+            }
+        }
+        if (mark.request) continue;
+        TimedWait::SleepNanos(PollNanos);
+        ParkCurrentGuestThread_nid_no_patch();
+    }
+}
+
+extern "C" int SuspendGuestThread_nid_no_patch(PthreadPrivate* thread) {
+    constexpr int GuestEsrch = 3;
+    constexpr int GuestEdeadlk = 11;
+    if (thread == CurrentGuestState().current) return GuestEdeadlk;
+    SuspendMark mark;
+    {
+        const auto live = LockLiveGuestThread(thread);
+        if (!live.owns_lock()) return GuestEsrch;
+        if (!MarkGuestThreadSuspended(thread, mark)) return 0;
+    }
+    static_cast<void>(WaitGuestThreadParked(thread, mark));
+    return 0;
+}
+
+extern "C" void SuspendAllGuestThreads_nid_no_patch() {
+    PthreadPrivate* self = scePthreadSelf();
+    const SuspendAllSlot slot(self);
+    auto& registry = CpuClocks();
+    {
+        std::lock_guard lock(registry.lock);
+        for (const auto& [id, thread] : registry.threads) {
+            if (thread != self && !thread->_finished.load(std::memory_order_acquire)) thread->suspended.store(true, std::memory_order_seq_cst);
+        }
+    }
+    std::vector<int> exited;
+    for (;;) {
+        PthreadPrivate* pending = nullptr;
+        int pendingId = 0;
+        SuspendMark mark;
+        {
+            std::lock_guard lock(registry.lock);
+            for (const auto& [id, thread] : registry.threads) {
+                if (thread == self || thread->_finished.load(std::memory_order_acquire)) continue;
+                if (std::find(exited.begin(), exited.end(), id) != exited.end()) continue;
+                if (MarkGuestThreadSuspended(thread, mark)) {
+                    pending = thread;
+                    pendingId = id;
+                    break;
+                }
+            }
+        }
+        if (pending == nullptr) return;
+        if (!WaitGuestThreadParked(pending, mark)) exited.push_back(pendingId);
+    }
+}
 
 class GuestThreadReference {
 public:
@@ -1636,7 +1801,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     }
     if (name) p->name = std::move(nameCopy);
     p->createdSuspended = attributes && attributes->_createSuspended;
-    p->suspended.store(p->createdSuspended, std::memory_order_relaxed);
+    if (p->createdSuspended) p->suspended.store(true, std::memory_order_seq_cst);
     p->pendingException.store(0, std::memory_order_relaxed);
     std::promise<bool> start;
     auto args = std::make_unique<ThreadArgs>(ThreadArgs{entry, arg, p.get()});
@@ -1753,12 +1918,43 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     return SCE_OK;
 }
 
+struct JoinWaitExit {
+    Pthread thread;
+    std::unique_lock<std::mutex>* lock;
+};
+
+static void ReleaseJoinWaitOnThreadExit(void* raw) {
+    auto* context = static_cast<JoinWaitExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
+    const std::lock_guard lock(context->thread->_join_mtx);
+    context->thread->_joining = false;
+}
+
+static const auto ReleaseJoinTargetOnThreadExit = [](void* argument) APS5_VABI {
+    static_cast<GuestThreadReference*>(argument)->Reset();
+};
+
+class JoinTargetGuard {
+public:
+    explicit JoinTargetGuard(GuestThreadReference& target) : target(target) {
+        __pthread_cleanup_push_imp_nid_postfix(ReleaseJoinTargetOnThreadExit, &target, &handler);
+    }
+    ~JoinTargetGuard() { __pthread_cleanup_pop_imp_nid_postfix(0); }
+    JoinTargetGuard(const JoinTargetGuard&) = delete;
+    JoinTargetGuard& operator=(const JoinTargetGuard&) = delete;
+
+private:
+    GuestThreadReference& target;
+    CleanupHandler handler{};
+};
+
 int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const KernelTimespec* abstime) {
     if (!thread) return SCE_KERNEL_ERROR_EINVAL;
     GuestThreadReference reference;
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     if (!reference.Retain(thread)) return SCE_KERNEL_ERROR_ESRCH;
+    JoinTargetGuard targetGuard(reference);
     if (thread == CurrentGuestState().current) return SCE_KERNEL_ERROR_EDEADLK;
     if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
     if (thread->_joined.load(std::memory_order_acquire)) return SCE_KERNEL_ERROR_ESRCH;
@@ -1770,6 +1966,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     }
     registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
+    std::optional<TimedWait::DeliveryDeferral> joinDelivery;
     {
         std::unique_lock lock(thread->_join_mtx);
         if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
@@ -1777,6 +1974,9 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
         if (thread->_joining) return SCE_KERNEL_ERROR_EOPNOTSUPP;
         thread->_joining = true;
         registered.unlock();
+        JoinWaitExit exitContext{thread, &lock};
+        TimedWait::ThreadExitCleanup exitCleanup;
+        exitCleanup.Register(ReleaseJoinWaitOnThreadExit, &exitContext);
         while (!thread->_finished.load()) {
             std::optional<std::uint64_t> deadline;
             if (abstime != nullptr) {
@@ -1799,15 +1999,22 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
             }
             if (ThreadCancel::Requested()) {
                 thread->_joining = false;
+                exitCleanup.Unregister();
                 lock.unlock();
                 reference.Reset();
                 ThreadCancel::Check();
                 lock.lock();
                 thread->_joining = true;
+                exitCleanup.Register(ReleaseJoinWaitOnThreadExit, &exitContext);
             }
         }
         thread->_joining = false;
-        if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
+        joinDelivery.emplace();
+        if (thread->_joined.exchange(true, std::memory_order_acq_rel)) {
+            joinDelivery.reset();
+            TimedWait::DeliverDeferred();
+            return SCE_KERNEL_ERROR_ESRCH;
+        }
     }
 #ifdef _WIN32
     thread->_collected_cv.notify_all();
@@ -1821,6 +2028,8 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     void* const returned = thread->_retval;
     const bool stored = !retval || GuestCopyOut_nid_no_patch(retval, &returned, sizeof(returned));
     RetainJoinedThread(thread);
+    joinDelivery.reset();
+    TimedWait::DeliverDeferred();
     return stored ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
@@ -1904,7 +2113,9 @@ Pthread APS5_VABI scePthreadSelf() {
         adopted->references.store(1, std::memory_order_relaxed);
         TimedWait::BindThreadWaitState(&adopted->waitCount, &adopted->queuedDeliveries);
         SetStackFromHost(adopted.get());
-        CurrentGuestState().current = adopted.release();
+        auto* published = adopted.release();
+        CurrentGuestState().current = published;
+        published->started.store(true, std::memory_order_seq_cst);
     }
 #else
     if (!CurrentGuestState().current) {
@@ -1923,6 +2134,10 @@ Pthread APS5_VABI scePthreadSelf() {
 #endif
         SetStackFromHost(adoptedThread.get());
         CurrentGuestState().current = adoptedThread.get();
+#ifdef __linux__
+        UnblockGuestThreadPark();
+#endif
+        adoptedThread->started.store(true, std::memory_order_seq_cst);
     }
 #endif
     return CurrentGuestState().current;
@@ -1967,7 +2182,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
             std::lock_guard lock(thread->cancelLock);
             if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) return SCE_OK;
             thread->cancelWait->NotifyAll();
-            if (thread == CurrentGuestState().current) return SCE_OK;
+            if (thread == CurrentGuestState().current || thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
         }
         scePthreadYield();
     }
@@ -1981,7 +2196,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
             else thread->cancelWait->NotifyAll();
         }
         TimedWait::DeliverDeferred();
-        if (done || thread == CurrentGuestState().current) return SCE_OK;
+        if (done || thread == CurrentGuestState().current || thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
         scePthreadYield();
     }
 #endif

@@ -24,7 +24,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <algorithm>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1578,7 +1577,7 @@ void RecipeEnvironmentTest() {
 #else
     Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "Linux ANYPS5 names are case sensitive");
 #endif
-    for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE"}) {
+    for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE", "ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_pad_player_2_serial"}) {
         Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named variable was allowed: ") + name);
     }
 #ifdef _WIN32
@@ -1662,8 +1661,10 @@ void RecipeSerializeTest() {
     Require(Contains(input, "\"recording\": \"anyps5-pad.txt\",\n    \"recordingTruncated\": true") && Contains(input, "\"scriptLoopMs\": 500") && Contains(input, "\"live\": true"),
             "the input settings are missing: " + input);
     Require(Contains(input, "\"script\": \"[redacted]\"") && !Contains(input, "alice"), "an input file name is filtered like any value: " + input);
-    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}, {"KYTY_API_TOKEN", "hidden"}};
-    Require(!Contains(RunReport::SerializeRecipe(recipe, host), "hidden"), "a secret variable value reached the recipe");
+    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}, {"KYTY_API_TOKEN", "hidden"}, {"ANYPS5_PAD_PLAYER_1_SERIAL", "10a2b3c4d5e6"}};
+    const auto filtered = RunReport::SerializeRecipe(recipe, host);
+    Require(!Contains(filtered, "hidden"), "a secret variable value reached the recipe");
+    Require(!Contains(filtered, "10a2b3c4d5e6") && !Contains(filtered, "ANYPS5_PAD_PLAYER_1_SERIAL"), "a controller serial variable reached the recipe");
 }
 
 void InputSetupTest() {

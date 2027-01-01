@@ -27,7 +27,7 @@ template <typename Function>
 bool fails(Function function) {
     try {
         function();
-    } catch (const std::runtime_error&) {
+    } catch (const std::exception&) {
         return true;
     }
     return false;
@@ -124,6 +124,11 @@ void testGeometryFusion() {
 
     SizeAlign size{};
     check(sceAgcGetFusedShaderSize_0080(&size, &front.shader, &back.shader) == 0 && size.m_size == 8 * sizeof(ShaderRegister) && size.m_align == 4, "the fused shader size is not the back half's register array");
+    size = {};
+    check(sceAgcGetFusedShaderSize(&size, &front.shader, &back.shader) == 0 && size.m_size == 8 * sizeof(ShaderRegister) && size.m_align == 4, "the unversioned fused shader size is not the back half's register array");
+    auto* badSize = reinterpret_cast<SizeAlign*>(static_cast<std::uintptr_t>(1));
+    check(fails([&] { sceAgcGetFusedShaderSize_0080(badSize, &front.shader, &back.shader); }), "sceAgcGetFusedShaderSize_0080 did not reject an unwritable output pointer");
+    check(fails([&] { sceAgcGetFusedShaderSize(badSize, &front.shader, &back.shader); }), "sceAgcGetFusedShaderSize did not reject an unwritable output pointer");
 }
 
 void testHullFusion() {
