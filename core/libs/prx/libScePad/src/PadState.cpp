@@ -780,6 +780,8 @@ void Pad::SetLightBar(int port, bool valid, std::uint8_t r, std::uint8_t g, std:
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
     auto& output = slots[port].output;
+    if (output.lightBarValid == valid &&
+        (!valid || (output.lightBar[0] == r && output.lightBar[1] == g && output.lightBar[2] == b))) return;
     output.lightBarValid = valid;
     output.lightBar[0] = r;
     output.lightBar[1] = g;
