@@ -28,7 +28,8 @@ void Forget(vk::Semaphore semaphore);
 [[nodiscard]] std::string Describe(vk::Semaphore semaphore);
 [[nodiscard]] bool        Timeline(vk::Semaphore semaphore);
 
-void NoteOperation(uint64_t tick, const char* kind, uint32_t queue, uint64_t submit_id) noexcept;
+void NoteOperation(uint64_t tick, const char* kind, uint32_t queue, uint64_t submit_id,
+                   const char* detail = nullptr) noexcept;
 
 struct CompileWait {
 	const char* what    = nullptr;

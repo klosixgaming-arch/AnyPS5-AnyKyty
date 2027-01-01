@@ -298,6 +298,16 @@ int main(int argc, char** argv) {
 	}
 	Check(Snapshot::ActiveThreadWaits().empty(), "160 short-lived worker threads cleanly reclaim slots");
 
+	Snapshot::NoteOperation(50, "callback", 2, 100, "SubmitFlipCallback");
+	for (uint64_t i = 0; i < 2100; ++i) {
+		Snapshot::NoteOperation(51, "draw", 0, 101 + i);
+	}
+	const auto cb_report = Snapshot::Write(graphics, 52, 50, "[kyty] callback ring verdict");
+	const auto cb_text   = Read(cb_report);
+	Check(cb_text.find("== the last guest callbacks, last first\n") != std::string::npos &&
+	          cb_text.find("tick 50 SubmitFlipCallback queue 2 submission 100\n") != std::string::npos,
+	      "dedicated callback ring retains named callbacks past operation ring wrap");
+
 	std::filesystem::remove_all(directory);
 	if (g_failures != 0) return 1;
 	std::printf("kyty_shim_stall_snapshot: ok\n");
