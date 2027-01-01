@@ -53,7 +53,21 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 	auto* resources = LoadGpuResources();
 	if (resources == nullptr) return;
-	Graphics::ForEachGpuUnmap(vaddr, size, [resources](uint64_t start, uint64_t bytes) { resources->UnmapMemory(start, bytes); });
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	Graphics::ForEachGpuUnmap(vaddr, size, [&](uint64_t start, uint64_t bytes) { ranges.emplace_back(start, bytes); });
+	if (!ranges.empty()) resources->UnmapMemoryRanges(ranges);
+}
+
+static void UnmapGpuRanges(const std::pair<uint64_t, uint64_t>* raw, std::size_t count) {
+	auto* resources = LoadGpuResources();
+	if (resources == nullptr || raw == nullptr || count == 0) return;
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	ranges.reserve(count);
+	for (std::size_t index = 0; index < count; ++index) {
+		Graphics::ForEachGpuUnmap(raw[index].first, raw[index].second,
+		                          [&](uint64_t start, uint64_t bytes) { ranges.emplace_back(start, bytes); });
+	}
+	if (!ranges.empty()) resources->UnmapMemoryRanges(ranges);
 }
 
 bool TryPrepareHostWrite(uint64_t vaddr, uint64_t size) {
@@ -554,7 +568,7 @@ void InstallGpuResources(Graphics::RenderContext* resources) {
 	if (resources != nullptr && LoadGpuResources() != nullptr) Shim::Fail("KytyShim memory: InstallGpuResources called twice\n");
 	if (resources == nullptr) Shim::SetGpuRangeHooks(nullptr, nullptr);
 	g_gpu_resources.store(resources, std::memory_order_release);
-	if (resources != nullptr && !Shim::SetGpuRangeHooks(&MapGpuRange, &UnmapGpuRange, &AdmitGpuRange, &CancelGpuAdmission)) {
+	if (resources != nullptr && !Shim::SetGpuRangeHooks(&MapGpuRange, &UnmapGpuRange, &AdmitGpuRange, &CancelGpuAdmission, &UnmapGpuRanges)) {
 		g_gpu_resources.store(nullptr, std::memory_order_release);
 		Shim::RefuseGpuMappings();
 	}
