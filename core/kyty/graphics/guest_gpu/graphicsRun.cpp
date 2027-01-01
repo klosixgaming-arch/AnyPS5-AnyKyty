@@ -3705,7 +3705,6 @@ bool GuestGpu::Process(Submission& submission) {
 			cp.PrepareCpuFlip(submission.flip_request_id);
 			break;
 		case SubmissionType::SuspendPoint:
-			cp.RunGarbageCollector();
 			cp.EmitHostCommand([this, ready = m_suspend_point_ready] {
 				m_renderer.GetCommandScheduler().DeferHostOperation([ready] { ready->release(); },
 				                                                    true);
@@ -3717,6 +3716,10 @@ bool GuestGpu::Process(Submission& submission) {
 					                                                    true);
 				});
 			}
+			cp.BufferFlush(true);
+			cp.RunGarbageCollector();
+#else
+			cp.RunGarbageCollector();
 #endif
 			cp.BufferFlush();
 			m_batch_open = false;
