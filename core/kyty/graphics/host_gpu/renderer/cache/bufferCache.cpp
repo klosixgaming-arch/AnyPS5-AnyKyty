@@ -2355,6 +2355,9 @@ BufferCache::ReadAheadSpan BufferCache::ReadAheadRange(uint64_t vaddr, uint64_t 
 		return latest;
 	};
 	std::lock_guard readback_lock(m_readback_state_mutex);
+	if (InFlightReadbackTick(faulting_begin, faulting_end) != 0) {
+		return {vaddr, size};
+	}
 	const auto needed = latest_write(faulting_begin, faulting_end);
 	const auto current = m_scheduler.CurrentTick();
 	if (needed == 0 || needed >= current) {
@@ -2364,7 +2367,8 @@ BufferCache::ReadAheadSpan BufferCache::ReadAheadRange(uint64_t vaddr, uint64_t 
 	auto end    = faulting_end;
 	auto cursor = faulting_end;
 	while (cursor + TRACKER_PAGE_SIZE <= limit &&
-	       !m_texture_cache.IsRegionGpuModified(cursor, TRACKER_PAGE_SIZE)) {
+	       !m_texture_cache.IsRegionGpuModified(cursor, TRACKER_PAGE_SIZE) &&
+	       InFlightReadbackTick(cursor, cursor + TRACKER_PAGE_SIZE) == 0) {
 		if (!m_gpu_modified_ranges.Intersects(cursor, TRACKER_PAGE_SIZE)) {
 			cursor += TRACKER_PAGE_SIZE;
 			continue;
@@ -2380,7 +2384,8 @@ BufferCache::ReadAheadSpan BufferCache::ReadAheadRange(uint64_t vaddr, uint64_t 
 	while (begin >= floor + TRACKER_PAGE_SIZE) {
 		const auto page = begin - TRACKER_PAGE_SIZE;
 		if (m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ||
-		    !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+		    !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) ||
+		    InFlightReadbackTick(page, begin) != 0) {
 			break;
 		}
 		const auto tick = latest_write(page, begin);
