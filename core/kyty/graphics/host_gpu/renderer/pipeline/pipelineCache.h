@@ -688,6 +688,7 @@ public:
 	void CancelCompileWaitsForShutdown();
 	void CancelCompileWaitsOn(std::stop_token stop);
 	[[nodiscard]] bool WaitForManifestCompletion(std::chrono::milliseconds timeout) const;
+	[[nodiscard]] bool ManifestStartupLoading() const;
 
 	struct Pipeline {
 		vk::PipelineLayout      pipeline_layout       = nullptr;
@@ -1653,7 +1654,6 @@ private:
 	bool WantManifestCompute(uint64_t module_id);
 	std::optional<bool> TakeQueuedManifestCompute(uint64_t module_id);
 	void CompleteQueuedManifestCompute(bool counted, bool compiled);
-	[[nodiscard]] bool ManifestStartupLoading() const;
 	bool LoadStartupComputeNow(const ShaderModule& module);
 	void NoteStartupFirstUseLoad();
 	std::pair<uint32_t, uint32_t> AddManifestRecords(PipelineManifest& loaded,

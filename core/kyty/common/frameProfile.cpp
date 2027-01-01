@@ -313,8 +313,8 @@ struct State {
 	uint64_t                       rotate_bytes = RotateBytes;
 	uint64_t                       start_tsc  = 0;
 	uint64_t                       start_ns   = 0;
-	std::string                    path;
-	std::string                    directory;
+	std::filesystem::path          path;
+	std::filesystem::path          directory;
 	std::string                    meta;
 	std::thread                    writer;
 };
@@ -326,6 +326,23 @@ thread_local ThreadKind   t_kind       = ThreadKind::Other;
 thread_local ThreadState* t_state      = nullptr;
 thread_local uint64_t     t_full_epoch = UINT64_MAX;
 thread_local bool         t_dead       = false;
+
+std::FILE* OpenPath(const std::filesystem::path& path, const char* mode) {
+#if defined(_WIN32)
+	std::wstring wide_mode;
+	for (const char* cursor = mode; *cursor != '\0'; ++cursor) {
+		wide_mode.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*cursor)));
+	}
+	return _wfopen(path.c_str(), wide_mode.c_str());
+#else
+	return std::fopen(path.c_str(), mode);
+#endif
+}
+
+std::string PathUtf8(const std::filesystem::path& path) {
+	const auto utf8 = path.u8string();
+	return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+}
 
 void Bump(std::atomic<uint64_t>& value, uint64_t delta) noexcept {
 	value.store(value.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
@@ -717,19 +734,20 @@ private:
 	void Rotate() {
 		if (m_state.file == nullptr || m_state.file_bytes < m_state.rotate_bytes || SteadyNs() < m_rotate_after_ns) return;
 		std::fclose(m_state.file);
-		const auto      previous = std::filesystem::path(m_state.path).replace_extension(".1.jsonl");
+		auto            previous = m_state.path;
+		previous.replace_extension(".1.jsonl");
 		std::error_code error;
 		std::filesystem::rename(m_state.path, previous, error);
 		if (error) {
-			m_state.file      = std::fopen(m_state.path.c_str(), "ab");
+			m_state.file      = OpenPath(m_state.path, "ab");
 			m_rotate_after_ns = SteadyNs() + 1'000'000'000u;
 			if (m_state.file != nullptr) std::setvbuf(m_state.file, nullptr, _IOFBF, 1u << 20u);
 			return;
 		}
-		m_state.file       = std::fopen(m_state.path.c_str(), "wb");
+		m_state.file       = OpenPath(m_state.path, "wb");
 		m_state.file_bytes = 0;
 		if (m_state.file == nullptr) {
-			m_state.file = std::fopen(previous.string().c_str(), "ab");
+			m_state.file = OpenPath(previous, "ab");
 			return;
 		}
 		std::setvbuf(m_state.file, nullptr, _IOFBF, 1u << 20u);
@@ -1347,16 +1365,18 @@ uint64_t CurrentShader() noexcept {
 
 namespace {
 
-bool StartAt(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms, uint64_t rotate_bytes) {
+bool StartAt(const std::filesystem::path& directory, uint32_t gpu_every, uint32_t partial_ms, uint64_t rotate_bytes) {
 	std::scoped_lock lock(g_start_mutex);
 	if (g_state.load(std::memory_order_relaxed) != nullptr) return false;
 	std::error_code error;
 	std::filesystem::create_directories(directory, error);
-	const auto path = (std::filesystem::path(directory) / "frames.jsonl").string();
-	std::filesystem::remove(std::filesystem::path(path).replace_extension(".1.jsonl"), error);
-	auto* file = std::fopen(path.c_str(), "wb");
+	const auto path = directory / "frames.jsonl";
+	auto       prev = path;
+	prev.replace_extension(".1.jsonl");
+	std::filesystem::remove(prev, error);
+	auto* file = OpenPath(path, "wb");
 	if (file == nullptr) {
-		std::fprintf(stderr, "[kyty-frame-profile] off: cannot write %s\n", path.c_str());
+		std::fprintf(stderr, "[kyty-frame-profile] off: cannot write %s\n", PathUtf8(path).c_str());
 		return false;
 	}
 	std::setvbuf(file, nullptr, _IOFBF, 1u << 20u);
@@ -1383,8 +1403,8 @@ bool StartAt(const std::string& directory, uint32_t gpu_every, uint32_t partial_
 	std::fprintf(stderr,
 	             "[kyty-frame-profile] on: one line per flip in %s, GPU busy time on every frame and per operation on %s, "
 	             "partial lines every %u ms; flame.svg and report.md are rewritten in %s every 30 s and at exit\n",
-		             path.c_str(), gpu_every != 0 ? fmt::format("one frame in {}", gpu_every).c_str() : "no frame",
-		             state->partial_ms, directory.c_str());
+	             PathUtf8(path).c_str(), gpu_every != 0 ? fmt::format("one frame in {}", gpu_every).c_str() : "no frame",
+	             state->partial_ms, PathUtf8(directory).c_str());
 	return true;
 }
 
@@ -1397,7 +1417,9 @@ uint32_t NumberFrom(const char* name, uint32_t fallback) {
 }
 
 bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms) {
-	return StartAt(directory, gpu_every, partial_ms, RotateBytes);
+	return StartAt(std::filesystem::path(reinterpret_cast<const char8_t*>(directory.data()),
+	                                     reinterpret_cast<const char8_t*>(directory.data() + directory.size())),
+	               gpu_every, partial_ms, RotateBytes);
 }
 
 void Configure() {
@@ -1428,10 +1450,10 @@ void Configure() {
 		}
 		const auto folder = NewRunFolder(root, std::time(nullptr));
 		if (folder.empty()) {
-			std::fprintf(stderr, "[kyty-frame-profile] off: cannot create a run folder in %s\n", root.string().c_str());
+			std::fprintf(stderr, "[kyty-frame-profile] off: cannot create a run folder in %s\n", PathUtf8(root).c_str());
 			return;
 		}
-		StartAt(folder.string(), every, 2000, AutomaticRotateBytes);
+		StartAt(folder, every, 2000, AutomaticRotateBytes);
 	});
 }
 

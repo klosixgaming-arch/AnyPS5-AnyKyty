@@ -195,7 +195,11 @@ void History::Report(GraphicContext& graphics, vk::Result result, const char* ca
 		const std::filesystem::path dir(StallSnapshot::Directory());
 		std::filesystem::create_directories(dir, error);
 		const auto path = dir / fmt::format("device-lost-{}-tick{}.txt", std::chrono::system_clock::now().time_since_epoch().count(), tick);
-		auto* file = std::fopen(path.string().c_str(), "w");
+#if defined(_WIN32)
+		auto* file = _wfopen(path.c_str(), L"w");
+#else
+		auto* file = std::fopen(path.c_str(), "w");
+#endif
 		if (!file) {
 			std::perror("[kyty] opening device-loss report");
 			return;

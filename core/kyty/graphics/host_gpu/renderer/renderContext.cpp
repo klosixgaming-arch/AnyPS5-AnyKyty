@@ -153,7 +153,6 @@ bool RenderContext::ShutdownGpu(bool closing_process) {
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 		const auto defer = [this](const char* reason) {
 			m_pipeline_cache.FlushManifestRecording();
-			m_pipeline_cache.Save();
 			std::fprintf(stderr, "[kyty] GPU shutdown: %s did not drain within the 2 s shutdown budget; leaving the GPU running until process exit\n",
 			             reason);
 			std::fflush(stderr);
@@ -194,7 +193,7 @@ bool RenderContext::ShutdownGpu(bool closing_process) {
 	m_render_executor.ReportThin();
 	m_pipeline_cache.FlushManifestRecording();
 	m_pipeline_cache.FlushDriverCache();
-	if (closing_process) m_pipeline_cache.Save();
+	if (closing_process && !m_pipeline_cache.ManifestStartupLoading()) m_pipeline_cache.Save();
 	return true;
 }
 

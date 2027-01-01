@@ -1,11 +1,13 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <limits>
 #include <optional>
@@ -1027,6 +1029,34 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         });
         hdrProbe.Poll(window.Handle());
         const auto extensions = windowExtensions(window.Handle());
+#ifdef _WIN32
+        struct AttachPump {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool done = false;
+            std::thread worker;
+            explicit AttachPump(bool active) {
+                if (!active) return;
+                worker = Libc::StartHostThread([this] {
+                    for (;;) {
+                        {
+                            std::unique_lock lock(mutex);
+                            if (cv.wait_for(lock, std::chrono::milliseconds(50), [this] { return done; })) return;
+                        }
+                        OnMainThread([] { SDL_PumpEvents(); });
+                    }
+                });
+            }
+            ~AttachPump() {
+                {
+                    std::lock_guard lock(mutex);
+                    done = true;
+                }
+                cv.notify_all();
+                if (worker.joinable()) worker.join();
+            }
+        } attachPump(window.Handle() != nullptr);
+#endif
         AgcDriverAttachWindow_nid_postfix({window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr, &idle, nullptr, [] {
             return AgcDriver::FrameTiming::Clock::now() - lastMainFlip < std::chrono::milliseconds(300);
         }});

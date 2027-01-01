@@ -625,11 +625,16 @@ std::string Write(GraphicContext& graphics, uint64_t awaited, uint64_t reached, 
 	if (!have_time || std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local_time) == 0) {
 		std::snprintf(stamp, sizeof(stamp), "00000000-000000");
 	}
-	const auto path = (std::filesystem::path(Directory()) /
-	                   ("stall-" + std::string(stamp) + "-tick" + std::to_string(awaited) + ".txt"))
-	                      .string();
-	auto* file = std::fopen(path.c_str(), "w");
+	const auto file_path = std::filesystem::path(Directory()) /
+	                       ("stall-" + std::string(stamp) + "-tick" + std::to_string(awaited) + ".txt");
+#if defined(_WIN32)
+	auto* file = _wfopen(file_path.c_str(), L"w");
+#else
+	auto* file = std::fopen(file_path.c_str(), "w");
+#endif
 	if (file == nullptr) return {};
+	const auto utf8_path = file_path.u8string();
+	const std::string path(reinterpret_cast<const char*>(utf8_path.data()), utf8_path.size());
 	std::fprintf(file, "%s\nprocess %lld, %s, tick %" PRIu64 " awaited, the GPU is at %" PRIu64 "\n", verdict.c_str(), pid, stamp,
 	             awaited, reached);
 	{

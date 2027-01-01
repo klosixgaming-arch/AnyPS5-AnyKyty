@@ -602,7 +602,11 @@ bool Live(const std::filesystem::path& folder) {
 bool WriteAtomic(const std::filesystem::path& path, const std::string& text) {
 	auto temporary = path;
 	temporary += ".tmp";
-	std::FILE* file = std::fopen(temporary.string().c_str(), "wb");
+#if defined(_WIN32)
+	std::FILE* file = _wfopen(temporary.c_str(), L"wb");
+#else
+	std::FILE* file = std::fopen(temporary.c_str(), "wb");
+#endif
 	if (file == nullptr) return false;
 	const bool written = std::fwrite(text.data(), 1, text.size(), file) == text.size();
 	const bool closed  = std::fclose(file) == 0;

@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -112,6 +113,33 @@ const char* Read(const char* variable, std::string& applied) {
     return value;
 }
 
+std::optional<std::filesystem::path> ReadPath(const char* variable, std::string& applied) {
+#ifdef _WIN32
+    std::wstring wideName;
+    for (const char* cursor = variable; *cursor != '\0'; ++cursor) {
+        wideName.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*cursor)));
+    }
+    const DWORD needed = GetEnvironmentVariableW(wideName.c_str(), nullptr, 0);
+    if (needed == 0) return std::nullopt;
+    std::wstring wideValue(needed, L'\0');
+    const DWORD written = GetEnvironmentVariableW(wideName.c_str(), wideValue.data(), needed);
+    if (written == 0 || written >= needed) return std::nullopt;
+    wideValue.resize(written);
+    if (wideValue.empty()) return std::nullopt;
+    std::filesystem::path parsed(wideValue);
+    const auto utf8 = parsed.u8string();
+    applied += applied.empty() ? "" : " ";
+    applied += variable;
+    applied += '=';
+    applied.append(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+    return parsed;
+#else
+    const char* value = Read(variable, applied);
+    if (value == nullptr) return std::nullopt;
+    return std::filesystem::path(value);
+#endif
+}
+
 template <typename Integer>
 bool ParseInteger(std::string_view text, Integer& out) {
     Integer value = 0;
@@ -181,7 +209,7 @@ Options OptionsFromEnvironment(std::string& applied) {
         EXIT("KytyShim: %s\n", error.what());
     }
     for (const auto& path : Paths) {
-        if (const char* value = Read(path.variable, applied)) options.*path.field = std::filesystem::path(value);
+        if (auto value = ReadPath(path.variable, applied)) options.*path.field = std::move(*value);
     }
     if (const char* value = Read("ANYPS5_GPU", applied)) options.gpu_name = value;
     if (const char* value = Read("KYTY_DLSS_PRESET", applied); value != nullptr) {
