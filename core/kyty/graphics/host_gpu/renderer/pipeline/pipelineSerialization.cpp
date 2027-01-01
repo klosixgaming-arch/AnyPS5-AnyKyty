@@ -1254,6 +1254,17 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 	return kept;
 }
 
+static bool DecodeStoredTableSpirv(std::span<const uint8_t> frame_bytes, uint64_t checksum, bool plain,
+                                   std::vector<uint32_t>& spirv) {
+	DecodedStoreRecord decoded;
+	if (!DecodeStoreRecord(frame_bytes, decoded) || decoded.kind != StoreRecordKind::TableModule ||
+	    decoded.checksum != checksum) {
+		return false;
+	}
+	spirv = std::move(plain ? decoded.plain_spirv : decoded.spirv);
+	return !spirv.empty();
+}
+
 static uint32_t StoredRayTracingMode(const ShaderModule& module) {
 	return RayTracingModuleMode(module.bvh, module.info.stage, RayTracing::NativeTraversals() && !module.guest_traversal,
 	                            Config::RayTracingEmulation(), Config::RayTracingOracle());
@@ -1336,9 +1347,30 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 			}
 			const std::array<const ShaderModule*, 1> stages {&module};
 			if (!SampledDescriptorBudgetFits(stages)) return false;
+			module.spirv_words = static_cast<uint32_t>(spirv.size());
+			if (m_store_file != nullptr) {
+				const auto size = static_cast<uint32_t>(frame_bytes.size());
+				module.stored   = std::make_shared<StoredSpirv>(m_store_file, offset, size, decoded.checksum, false,
+				                                                &DecodeStoredTableSpirv, SplitDescriptorSets(m_graphics));
+				if (!plain_spirv.empty()) {
+					auto plain             = std::make_shared<ShaderModule>();
+					plain->id              = module.id ^ PlainModuleIdXor;
+					plain->bvh_paths       = module.bvh_paths;
+					plain->info            = module.info;
+					plain->specialization  = module.specialization;
+					plain->function_code   = module.function_code;
+					plain->vertex_formats  = module.vertex_formats;
+					plain->rect_parameters = module.rect_parameters;
+					plain->spirv_words     = static_cast<uint32_t>(plain_spirv.size());
+					plain->stored          = std::make_shared<StoredSpirv>(
+					    m_store_file, offset, size, decoded.checksum, true, &DecodeStoredTableSpirv,
+					    SplitDescriptorSets(m_graphics));
+					module.plain = std::move(plain);
+				}
+				return true;
+			}
 			module.module = CompileStageSPV(spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 			if (module.module == nullptr) return false;
-			module.spirv_words = static_cast<uint32_t>(spirv.size());
 			if (!plain_spirv.empty()) {
 				module.plain = MakePlainModule(module, plain_spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 				if (module.plain == nullptr) {
