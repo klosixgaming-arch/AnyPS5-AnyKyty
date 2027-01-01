@@ -615,6 +615,17 @@ void OptimizationAdmission() {
 	admission.Finish(*replacement);
 	Check(admission.Admit(now + 92s, Words, true, caller, now).has_value(), "finishing the optimization releases its bytes");
 	Check(!admission.AdmitOptimization(now + 92s, Words), "the optimizer sees the required pipeline's reservation");
+
+	ManifestAdmission playing(4, nullptr);
+	playing.SetPlaying(true);
+	playing.Sample(now, {.total = 44 * ManifestAdmission::GiB, .available = 36 * ManifestAdmission::GiB, .process = ManifestAdmission::GiB, .busy_cpus = 0.0, .cpus = 16});
+	const auto fg = playing.AdmitForeground(now, Words, true, caller, now);
+	Check(fg.has_value(), "foreground job starts during gameplay");
+	Check(!playing.AdmitOptimization(now, Words) && playing.LastRefusal() == ManifestAdmission::Refusal::Limit,
+	      "optimizer yields while a foreground compile runs during gameplay");
+	playing.Finish(*fg);
+	Check(playing.AdmitOptimization(now + 1s, Words).has_value(),
+	      "optimizer resumes once the foreground compile finishes");
 }
 
 void CpuAdmission() {

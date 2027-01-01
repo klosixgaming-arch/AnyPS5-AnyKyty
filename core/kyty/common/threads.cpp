@@ -296,17 +296,29 @@ void Thread::KeepCurrentOnLargestCache() {
 
 void Thread::KeepCurrentOffLargestCache() {
 	static const std::vector<int> cache_cpus = LargestCacheCpus(WindowsCaches());
+	static const std::vector<int> e_cpus     = EfficiencyCpus(WindowsCores());
 	GROUP_AFFINITY                current {};
-	if (cache_cpus.empty() || !::GetThreadGroupAffinity(::GetCurrentThread(), &current)) {
+	if (!::GetThreadGroupAffinity(::GetCurrentThread(), &current)) {
 		return;
 	}
-	KAFFINITY cache_mask = 0;
-	for (const int cpu: cache_cpus) {
-		if (cpu / 64 == current.Group) {
-			cache_mask |= KAFFINITY {1} << static_cast<uint32_t>(cpu % 64);
+	KAFFINITY mask = 0;
+	if (!cache_cpus.empty()) {
+		KAFFINITY cache_mask = 0;
+		for (const int cpu: cache_cpus) {
+			if (cpu / 64 == current.Group) {
+				cache_mask |= KAFFINITY {1} << static_cast<uint32_t>(cpu % 64);
+			}
 		}
+		mask = current.Mask & ~cache_mask;
 	}
-	const KAFFINITY mask = current.Mask & ~cache_mask;
+	if (mask == 0 && !e_cpus.empty()) {
+		for (const int cpu: e_cpus) {
+			if (cpu / 64 == current.Group) {
+				mask |= KAFFINITY {1} << static_cast<uint32_t>(cpu % 64);
+			}
+		}
+		mask &= current.Mask;
+	}
 	if (mask != 0 && mask != current.Mask) {
 		GROUP_AFFINITY wanted {};
 		wanted.Group = current.Group;

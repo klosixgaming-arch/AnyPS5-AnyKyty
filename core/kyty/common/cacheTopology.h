@@ -8,6 +8,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Common {
@@ -180,6 +181,75 @@ inline std::vector<int> OneCpuPerCore(const std::vector<CoreRecord>& cores, cons
 		result.push_back(picks[index].cpu);
 	}
 	return result;
+}
+
+inline std::vector<int> EfficiencyCpus(const std::vector<CoreRecord>& cores) {
+	uint32_t min_eff = ~uint32_t {0};
+	uint32_t max_eff = 0;
+	for (const auto& core: cores) {
+		if (core.cpus.empty()) continue;
+		min_eff = std::min(min_eff, core.efficiency);
+		max_eff = std::max(max_eff, core.efficiency);
+	}
+	if (min_eff >= max_eff) return {};
+	std::vector<int> cpus;
+	for (const auto& core: cores) {
+		if (core.efficiency < max_eff) {
+			cpus.insert(cpus.end(), core.cpus.begin(), core.cpus.end());
+		}
+	}
+	std::sort(cpus.begin(), cpus.end());
+	cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+	return cpus;
+}
+
+inline std::vector<int> EfficiencyCpus(const std::filesystem::path& sys_devices_root) {
+	const auto read = [](const std::filesystem::path& path) {
+		std::ifstream file(path);
+		std::string   text;
+		std::getline(file, text);
+		return text;
+	};
+	std::error_code error;
+	const auto      atom_path = sys_devices_root / "cpu_atom" / "cpus";
+	if (std::filesystem::exists(atom_path, error)) {
+		auto cpus = ParseCpuList(read(atom_path));
+		if (!cpus.empty()) {
+			std::sort(cpus.begin(), cpus.end());
+			cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+			return cpus;
+		}
+	}
+	const auto cpu_root = sys_devices_root / "system" / "cpu";
+	if (!std::filesystem::exists(cpu_root, error)) return {};
+	std::vector<std::pair<int, uint64_t>> capacities;
+	uint64_t                              min_cap = ~uint64_t {0};
+	uint64_t                              max_cap = 0;
+	for (const auto& entry: std::filesystem::directory_iterator(cpu_root, error)) {
+		const auto name = entry.path().filename().string();
+		if (name.size() < 4 || name.compare(0, 3, "cpu") != 0 ||
+		    !std::all_of(name.begin() + 3, name.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+			continue;
+		}
+		const auto cap_path = entry.path() / "cpu_capacity";
+		if (!std::filesystem::exists(cap_path, error)) continue;
+		const auto text = read(cap_path);
+		char*      end  = nullptr;
+		const auto cap  = static_cast<uint64_t>(std::strtoull(text.c_str(), &end, 10));
+		if (end == text.c_str() || cap == 0) continue;
+		const int cpu = std::atoi(name.c_str() + 3);
+		capacities.emplace_back(cpu, cap);
+		min_cap = std::min(min_cap, cap);
+		max_cap = std::max(max_cap, cap);
+	}
+	if (min_cap >= max_cap) return {};
+	std::vector<int> cpus;
+	for (const auto& [cpu, cap]: capacities) {
+		if (cap < max_cap) cpus.push_back(cpu);
+	}
+	std::sort(cpus.begin(), cpus.end());
+	cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+	return cpus;
 }
 
 }

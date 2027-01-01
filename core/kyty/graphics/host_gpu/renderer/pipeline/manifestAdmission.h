@@ -173,6 +173,10 @@ public:
 	}
 
 	[[nodiscard]] std::optional<uint64_t> AdmitOptimization(Clock::time_point now, size_t words) {
+		if (!m_closed && m_playing && m_foreground_jobs != 0) {
+			m_refusal = Refusal::Limit;
+			return std::nullopt;
+		}
 		if (!m_closed && m_sampled && static_cast<int64_t>(Estimate(words, true)) > Room()) {
 			m_refusal = Refusal::Memory;
 			return std::nullopt;

@@ -140,6 +140,38 @@ void OneCpuPerCore() {
     Require(Common::OneCpuPerCore(SmtCores(0, 8, 0), Range(0, 15), 0).empty(), "nothing to place");
 }
 
+void EfficiencyFallback() {
+    Require(Common::EfficiencyCpus(SmtCores(0, 8, 0)).empty(), "homogeneous cores: no efficiency-core subset");
+    Require(Common::EfficiencyCpus(std::vector<Common::CoreRecord>{}).empty(), "empty core list: no efficiency cores");
+
+    auto hybrid = SmtCores(0, 8, 1);
+    for (int cpu = 16; cpu < 24; ++cpu) hybrid.push_back({0, std::vector<int>{cpu}});
+    Require(Common::EfficiencyCpus(hybrid) == Range(16, 23), "hybrid Intel: efficiency cores returned");
+
+    auto three_tier = SmtCores(0, 6, 2);
+    for (int cpu = 12; cpu < 20; ++cpu) three_tier.push_back({1, std::vector<int>{cpu}});
+    for (int cpu = 20; cpu < 22; ++cpu) three_tier.push_back({0, std::vector<int>{cpu}});
+    Require(Common::EfficiencyCpus(three_tier) == Range(12, 21), "three-tier hybrid: all non-P cores returned");
+
+    auto atom_root = Fresh("atom");
+    Write(atom_root / "cpu_atom" / "cpus", "16-23\n");
+    Require(Common::EfficiencyCpus(atom_root) == Range(16, 23), "Linux cpu_atom sysfs: efficiency cores returned");
+
+    auto cap_root = Fresh("cap");
+    for (int cpu = 0; cpu < 4; ++cpu) Write(cap_root / "system" / "cpu" / ("cpu" + std::to_string(cpu)) / "cpu_capacity", "512");
+    for (int cpu = 4; cpu < 8; ++cpu) Write(cap_root / "system" / "cpu" / ("cpu" + std::to_string(cpu)) / "cpu_capacity", "1024");
+    Require(Common::EfficiencyCpus(cap_root) == Range(0, 3), "Linux cpu_capacity: little cores returned");
+
+    auto same_root = Fresh("cap_same");
+    for (int cpu = 0; cpu < 8; ++cpu) Write(same_root / "system" / "cpu" / ("cpu" + std::to_string(cpu)) / "cpu_capacity", "1024");
+    Require(Common::EfficiencyCpus(same_root).empty(), "Linux equal cpu_capacity: no placement");
+    Require(Common::EfficiencyCpus(same_root / "missing").empty(), "Linux missing sysfs: no placement");
+
+    for (const char* name : {"atom", "cap", "cap_same"}) {
+        std::filesystem::remove_all(std::filesystem::temp_directory_path() / ("kyty_cache_topology_" + std::to_string(::getpid()) + "_" + name));
+    }
+}
+
 }
 
 int main() {
@@ -179,6 +211,7 @@ int main() {
     }
     WindowsRecords();
     OneCpuPerCore();
+    EfficiencyFallback();
     std::puts("kyty_shim_cache_topology: ok");
     return 0;
 }
