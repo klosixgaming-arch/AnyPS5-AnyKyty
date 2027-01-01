@@ -1,3 +1,4 @@
+#include "../src/Faults.hpp"
 #include "TestVulkanDevice.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
@@ -2258,6 +2259,123 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 		}
 		watch.UnmapMemory(rangeA, StrictWatch::MinSize);
 		watch.UnmapMemory(rangeB, StrictWatch::MinSize);
+	}
+	if (failures == 0) {
+		auto&          uniform   = renderer.GetUniformBacking();
+		const uint64_t fill_size = 64 * 1024;
+		const uint64_t total     = 2 * fill_size;
+		int64_t        phys      = -1;
+		void*          mapped    = nullptr;
+		const char*    err       = nullptr;
+		if (sceKernelAllocateDirectMemory(0, static_cast<int64_t>(sceKernelGetDirectMemorySize()), total, fill_size, 0,
+		                                  &phys) != 0) {
+			err = "could not allocate direct memory for UniformBackingCache test";
+		} else if (sceKernelMapDirectMemory(&mapped, total, CpuReadWrite, 0, phys, 0) != 0 || mapped == nullptr) {
+			sceKernelReleaseDirectMemory(phys, total);
+			phys = -1;
+			err  = "could not map direct memory for UniformBackingCache test";
+		}
+		if (err == nullptr) {
+			const uint64_t range_img = reinterpret_cast<uint64_t>(mapped);
+			const uint64_t range_buf = range_img + fill_size;
+			KytyShim::InstallFaultChain();
+			Libs::LibKernel::Memory::InstallGpuResources(&renderer);
+			if (!renderer.MapMemory(range_img, fill_size) || !renderer.MapMemory(range_buf, fill_size)) {
+				err = "could not map ranges for UniformBackingCache test";
+			}
+			const auto matches = [&](uint64_t address, uint64_t size, uint32_t value) {
+				return uniform.Matches(address, size, value, Libs::LibKernel::Memory::BackingEpoch(),
+				                       Libs::LibKernel::Memory::ProtectionEpoch(), renderer.MappingEpoch());
+			};
+			if (err == nullptr) {
+				std::memset(reinterpret_cast<void*>(range_img), 0xaa, fill_size);
+				buffers.FillClearedImage(range_img, fill_size, 0x00000000u);
+				const auto* words = reinterpret_cast<const uint32_t*>(range_img);
+				if (words[0] != 0u || words[fill_size / 4 - 1] != 0u) {
+					err = "FillClearedImage did not write cleared value to backing";
+				} else if (!matches(range_img, fill_size, 0x00000000u)) {
+					err = "FillClearedImage did not register range in UniformBackingCache";
+				} else if (matches(range_img, fill_size, 0x11223344u)) {
+					err = "UniformBackingCache matched a different fill value";
+				}
+			}
+			if (err == nullptr) {
+				buffers.FillClearedImage(range_img, fill_size, 0x00000000u);
+				if (!matches(range_img, fill_size, 0x00000000u)) {
+					err = "repeated FillClearedImage lost UniformBackingCache residency";
+				}
+			}
+			if (err == nullptr) {
+				buffers.FillClearedImage(range_img, fill_size, 0x3f800000u);
+				const auto* words = reinterpret_cast<const uint32_t*>(range_img);
+				if (words[0] != 0x3f800000u || words[fill_size / 4 - 1] != 0x3f800000u ||
+				    !matches(range_img, fill_size, 0x3f800000u)) {
+					err = "FillClearedImage with new value did not update backing or cache";
+				}
+			}
+			if (err == nullptr) {
+				const uint32_t marker = 0xdeadbeefu;
+				if (!Libs::LibKernel::Memory::TryWriteBacking(range_img + Page, &marker, sizeof(marker))) {
+					err = "TryWriteBacking failed during UniformBackingCache invalidation test";
+				} else if (matches(range_img, fill_size, 0x3f800000u)) {
+					err = "TryWriteBacking / NoteEmulatorWrite did not invalidate UniformBackingCache";
+				} else {
+					buffers.FillClearedImage(range_img, fill_size, 0x3f800000u);
+					const auto* words = reinterpret_cast<const uint32_t*>(range_img);
+					if (words[Page / 4] != 0x3f800000u) {
+						err = "FillClearedImage after backing modification did not restore fill value";
+					}
+				}
+			}
+			if (err == nullptr) {
+				reinterpret_cast<volatile uint32_t*>(range_img)[2 * Page / 4] = 0xcafebabeu;
+				renderer.CollectHotPageWrites(range_img, fill_size);
+				if (matches(range_img, fill_size, 0x3f800000u)) {
+					err = "guest CPU write did not invalidate UniformBackingCache";
+				} else {
+					buffers.FillClearedImage(range_img, fill_size, 0x3f800000u);
+					if (reinterpret_cast<const uint32_t*>(range_img)[2 * Page / 4] != 0x3f800000u) {
+						err = "FillClearedImage after guest write did not overwrite modified dword";
+					}
+				}
+			}
+			if (err == nullptr) {
+				std::memset(reinterpret_cast<void*>(range_buf), 0x55, fill_size);
+				buffers.FillBuffer(range_buf, fill_size, 0x00000000u, false);
+				if (matches(range_buf, fill_size, 0x00000000u)) {
+					err = "FillBuffer admitted range on first fill instead of requiring repeat";
+				} else {
+					buffers.FillBuffer(range_buf, fill_size, 0x00000000u, false);
+					if (!matches(range_buf, fill_size, 0x00000000u)) {
+						err = "FillBuffer did not admit repeated fill range";
+					} else {
+						reinterpret_cast<volatile uint32_t*>(range_buf)[0] = 0x12345678u;
+						renderer.CollectHotPageWrites(range_buf, fill_size);
+						if (matches(range_buf, fill_size, 0x00000000u)) {
+							err = "guest CPU write did not invalidate FillBuffer UniformBackingCache entry";
+						} else {
+							buffers.FillBuffer(range_buf, fill_size, 0x00000000u, false);
+							if (reinterpret_cast<const uint32_t*>(range_buf)[0] != 0u ||
+							    matches(range_buf, fill_size, 0x00000000u)) {
+								err = "CPU-written FillBuffer range was re-admitted instead of staying denied";
+							}
+						}
+					}
+				}
+			}
+			renderer.UnmapMemory(range_img, fill_size);
+			renderer.UnmapMemory(range_buf, fill_size);
+			if (err == nullptr && (matches(range_img, fill_size, 0x3f800000u) || uniform.ActiveCount() != 0)) {
+				err = "UnmapMemory did not clear UniformBackingCache entries";
+			}
+			Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+			KytyShim::RemoveFaultChain();
+			(void)sceKernelMunmap(range_img, total);
+			(void)sceKernelReleaseDirectMemory(phys, total);
+		}
+		if (err != nullptr) {
+			failures += Report(err);
+		}
 	}
 	if (failures == 0) {
 		const auto  page = BlockAt(address, 2) + 9 * Page;

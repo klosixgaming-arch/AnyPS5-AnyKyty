@@ -279,7 +279,9 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		const auto owner   = m_buffer_cache.InvalidateFaultedPage(fault_vaddr);
 		const bool texture = m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_strict_watch.InvalidateMemory(fault_vaddr, fault_size);
-		if (!GuestGpu::IsGpuThread() && !GuestGpu::IsCommandProcessorThread()) {
+		const bool from_emulator = GuestGpu::IsGpuThread() || GuestGpu::IsCommandProcessorThread();
+		m_uniform_backing.InvalidateMemory(fault_vaddr, fault_size, from_emulator);
+		if (!from_emulator) {
 			m_page_manager.NoteWriteFault(fault_vaddr);
 			BufferCache::CountWriteFault(owner, texture);
 		}
@@ -305,10 +307,12 @@ bool RenderContext::PrepareReplayedWrite(uint64_t vaddr, uint64_t size) noexcept
 	}
 	(void)m_texture_cache.InvalidateMemory(vaddr, size);
 	m_strict_watch.InvalidateMemory(vaddr, size);
+	m_uniform_backing.InvalidateMemory(vaddr, size);
 	return true;
 }
 
 void RenderContext::PublishReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
+	m_uniform_backing.InvalidateMemory(vaddr, size);
 	BufferCache::NoteReplayedWrite();
 	QueueReplayedWrite(vaddr, size);
 }
@@ -509,6 +513,7 @@ void RenderContext::ApplyReplayedWrites() {
 	for (const auto& [begin, end]: invalidations) {
 		if (m_texture_cache.InvalidateMemory(begin, end - begin)) rt_invalidated = true;
 		m_strict_watch.InvalidateMemory(begin, end - begin);
+		m_uniform_backing.InvalidateMemory(begin, end - begin);
 	}
 	if (rt_invalidated) m_render_executor.InvalidateRenderTargetMemo();
 }
@@ -570,6 +575,7 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 		for (const auto& [begin, range_end]: invalidations) {
 			if (m_texture_cache.InvalidateMemory(begin, range_end - begin)) rt_invalidated = true;
 			m_strict_watch.InvalidateMemory(begin, range_end - begin);
+			m_uniform_backing.InvalidateMemory(begin, range_end - begin);
 		}
 		if (rt_invalidated) m_render_executor.InvalidateRenderTargetMemo();
 	}
@@ -613,6 +619,7 @@ void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uin
 	if (early) {
 		for (const auto& [range_begin, range_end]: merged) {
 			m_strict_watch.InvalidateMemory(range_begin, range_end - range_begin);
+			m_uniform_backing.InvalidateMemory(range_begin, range_end - range_begin);
 			if (m_texture_cache.MayHoldRegisteredPages(range_begin, range_end - range_begin)) {
 				invalidations.emplace_back(range_begin, range_end);
 			}
@@ -622,6 +629,7 @@ void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uin
 		for (const auto& [range_begin, range_end]: merged) {
 			if (m_texture_cache.InvalidateMemory(range_begin, range_end - range_begin)) rt_invalidated = true;
 			m_strict_watch.InvalidateMemory(range_begin, range_end - range_begin);
+			m_uniform_backing.InvalidateMemory(range_begin, range_end - range_begin);
 		}
 		if (rt_invalidated) m_render_executor.InvalidateRenderTargetMemo();
 	}
@@ -660,6 +668,7 @@ void RenderContext::CollectHotPageWrites(uint64_t vaddr, uint64_t size) {
 		    self.m_buffer_cache.InvalidateMemory(begin, end - begin, true);
 		    self.m_texture_cache.InvalidateMemory(begin, end - begin);
 		    self.m_strict_watch.InvalidateMemory(begin, end - begin);
+		    self.m_uniform_backing.InvalidateMemory(begin, end - begin);
 	    },
 	    this, vaddr, size);
 }
@@ -742,6 +751,7 @@ void RenderContext::NoteCompletionWrite(uint64_t vaddr, uint64_t size, bool note
 	m_buffer_cache.InvalidateUnlessGpuModified(vaddr, size, gpu_pages);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_strict_watch.InvalidateMemory(vaddr, size);
+	m_uniform_backing.InvalidateMemory(vaddr, size, true);
 	m_bda_generation.fetch_add(1, std::memory_order_release);
 	AdvancePassSyncEpoch();
 	const bool avoid_blocking = CommandScheduler::InDeferredOperation() && !GuestGpu::IsGpuThread() &&
@@ -860,6 +870,7 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_strict_watch.InvalidateMemory(vaddr, size);
+	m_uniform_backing.InvalidateMemory(vaddr, size);
 	return true;
 }
 
@@ -874,6 +885,7 @@ bool RenderContext::InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size) {
 	m_buffer_cache.InvalidateMemoryForWrite(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_strict_watch.InvalidateMemory(vaddr, size);
+	m_uniform_backing.InvalidateMemory(vaddr, size);
 	return true;
 }
 
@@ -1029,6 +1041,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
 		m_strict_watch.UnmapMemory(vaddr, size);
+		m_uniform_backing.UnmapMemory(vaddr, size);
 		m_occlusion_queries.OnUnmap(vaddr, size);
 		if (size != 0 && vaddr <= UINT64_MAX - size) {
 			m_guest_bvh_memory.erase(m_guest_bvh_memory.lower_bound(vaddr), m_guest_bvh_memory.lower_bound(vaddr + size));

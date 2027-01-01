@@ -3668,12 +3668,64 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		(void)m_texture_cache.ClearMeta({vaddr, size});
 	}
 	if (!force_gpu && !IsRegionGpuModified(vaddr, size)) {
+		if (const auto tick = m_texture_cache.WriteBackTick(vaddr, size); tick != 0) {
+			m_scheduler.Wait(tick);
+			m_scheduler.WaitPriorityOperations(tick);
+		}
+		m_texture_cache.ProtectPendingImageWriteBacks(vaddr, size);
 		InvalidateMemory(vaddr, size);
 		m_texture_cache.InvalidateMemory(vaddr, size);
+		if (m_resources != nullptr && size >= UniformBackingCache::MinSize) {
+			m_scheduler.Context().CollectHotPageWrites(vaddr, size);
+			if (m_resources->GetUniformBacking().Matches(vaddr, size, value,
+			                                             LibKernel::Memory::BackingEpoch(),
+			                                             LibKernel::Memory::ProtectionEpoch(),
+			                                             m_resources->MappingEpoch())) {
+				m_texture_cache.NoteMetaFill(vaddr, size, value, true);
+				return;
+			}
+		}
 		DrainHostCopies();
-		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
-		std::fill(destination, destination + size / sizeof(uint32_t), value);
+		uint64_t backing_epoch    = 0;
+		uint64_t protection_epoch = 0;
+		uint64_t mapping_epoch    = 0;
+		if (m_resources != nullptr) {
+			backing_epoch    = LibKernel::Memory::BackingEpoch();
+			protection_epoch = LibKernel::Memory::ProtectionEpoch();
+			mapping_epoch    = m_resources->MappingEpoch();
+		}
+		const void* backing = Libs::LibKernel::Memory::FindBackingPointer(vaddr, size);
+		uint64_t    token   = 0;
+		if (backing != nullptr && m_resources != nullptr && size >= UniformBackingCache::MinSize &&
+		    LibKernel::Memory::IsGpuResourcesInstalled(m_resources) &&
+		    LibKernel::Memory::HasUnaliasedBacking(vaddr, size) &&
+		    m_resources->GetUniformBacking().ShouldTrackBuffer(vaddr, size, value)) {
+			token = m_resources->GetUniformBacking().BeginFill(vaddr, size, false, backing_epoch, protection_epoch,
+			                                                   mapping_epoch);
+		} else if (m_resources != nullptr) {
+			m_resources->GetUniformBacking().InvalidateMemory(vaddr, size, true);
+		}
+		auto* const   target = backing != nullptr ? const_cast<uint8_t*>(static_cast<const uint8_t*>(backing))
+		                                          : reinterpret_cast<uint8_t*>(vaddr);
+		const uint8_t byte   = static_cast<uint8_t>(value);
+		if (value == static_cast<uint32_t>(byte) * 0x01010101u) {
+			std::memset(target, byte, size);
+		} else {
+			std::fill_n(reinterpret_cast<uint32_t*>(target), size / sizeof(uint32_t), value);
+		}
+		if (token != 0) {
+			m_resources->GetUniformBacking().SetSelfNote(token, true);
+		}
 		LibKernel::Memory::NoteEmulatorWrite(vaddr, size);
+		if (token != 0) {
+			m_resources->GetUniformBacking().SetSelfNote(token, false);
+			m_scheduler.Context().CollectHotPageWrites(vaddr, size);
+			const bool epochs_ok = LibKernel::Memory::BackingEpoch() == backing_epoch &&
+			                       LibKernel::Memory::ProtectionEpoch() == protection_epoch &&
+			                       m_resources->MappingEpoch() == mapping_epoch;
+			m_resources->GetUniformBacking().FinishFill(token, vaddr, size, value, backing_epoch, protection_epoch,
+			                                            mapping_epoch, epochs_ok);
+		}
 		m_texture_cache.NoteMetaFill(vaddr, size, value, true);
 		return;
 	}
@@ -3719,9 +3771,36 @@ void BufferCache::FillClearedImage(uint64_t vaddr, uint64_t size, uint32_t value
 	m_texture_cache.ProtectPendingImageWriteBacks(vaddr, size);
 	InvalidateMemory(vaddr, size);
 	ForgetColorMetadataChecks(vaddr, size);
+	if (m_resources != nullptr && size >= UniformBackingCache::MinSize) {
+		m_scheduler.Context().CollectHotPageWrites(vaddr, size);
+		if (m_resources->GetUniformBacking().Matches(vaddr, size, value,
+		                                             LibKernel::Memory::BackingEpoch(),
+		                                             LibKernel::Memory::ProtectionEpoch(),
+		                                             m_resources->MappingEpoch())) {
+			m_texture_cache.NoteMetaFill(vaddr, size, value, true);
+			return;
+		}
+	}
 	DrainHostCopies();
+	uint64_t backing_epoch    = 0;
+	uint64_t protection_epoch = 0;
+	uint64_t mapping_epoch    = 0;
+	if (m_resources != nullptr) {
+		backing_epoch    = LibKernel::Memory::BackingEpoch();
+		protection_epoch = LibKernel::Memory::ProtectionEpoch();
+		mapping_epoch    = m_resources->MappingEpoch();
+	}
 	if (const void* backing = Libs::LibKernel::Memory::FindBackingPointer(vaddr, size);
 	    backing != nullptr) {
+		uint64_t token = 0;
+		if (m_resources != nullptr && size >= UniformBackingCache::MinSize &&
+		    LibKernel::Memory::IsGpuResourcesInstalled(m_resources) &&
+		    LibKernel::Memory::HasUnaliasedBacking(vaddr, size)) {
+			token = m_resources->GetUniformBacking().BeginFill(vaddr, size, true, backing_epoch, protection_epoch,
+			                                                   mapping_epoch);
+		} else if (m_resources != nullptr) {
+			m_resources->GetUniformBacking().InvalidateMemory(vaddr, size, true);
+		}
 		auto*         target = const_cast<uint8_t*>(static_cast<const uint8_t*>(backing));
 		const uint8_t byte   = static_cast<uint8_t>(value);
 		if (value == static_cast<uint32_t>(byte) * 0x01010101u) {
@@ -3729,9 +3808,24 @@ void BufferCache::FillClearedImage(uint64_t vaddr, uint64_t size, uint32_t value
 		} else {
 			std::fill_n(reinterpret_cast<uint32_t*>(target), size / sizeof(uint32_t), value);
 		}
+		if (token != 0) {
+			m_resources->GetUniformBacking().SetSelfNote(token, true);
+		}
 		LibKernel::Memory::NoteEmulatorWrite(vaddr, size);
+		if (token != 0) {
+			m_resources->GetUniformBacking().SetSelfNote(token, false);
+			m_scheduler.Context().CollectHotPageWrites(vaddr, size);
+			const bool epochs_ok = LibKernel::Memory::BackingEpoch() == backing_epoch &&
+			                       LibKernel::Memory::ProtectionEpoch() == protection_epoch &&
+			                       m_resources->MappingEpoch() == mapping_epoch;
+			m_resources->GetUniformBacking().FinishFill(token, vaddr, size, value, backing_epoch, protection_epoch,
+			                                            mapping_epoch, epochs_ok);
+		}
 		m_texture_cache.NoteMetaFill(vaddr, size, value, true);
 		return;
+	}
+	if (m_resources != nullptr) {
+		m_resources->GetUniformBacking().InvalidateMemory(vaddr, size, true);
 	}
 	constexpr uint64_t                                ChunkBytes = 16u * 1024u;
 	std::array<uint32_t, ChunkBytes / sizeof(uint32_t)> block;
@@ -3761,6 +3855,9 @@ bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t
 	InvalidateMemory(destination, size);
 	m_texture_cache.InvalidateMemory(destination, size);
 	DrainHostCopies();
+	if (m_resources != nullptr) {
+		m_resources->GetUniformBacking().InvalidateMemory(destination, size, true);
+	}
 	auto*      target = reinterpret_cast<uint8_t*>(destination);
 	const auto first  = std::min(size, from);
 	std::memcpy(target, reinterpret_cast<const void*>(source), first);
@@ -3801,6 +3898,9 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	if (!force_gpu && src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
 		DrainHostCopies();
+		if (m_resources != nullptr) {
+			m_resources->GetUniformBacking().InvalidateMemory(dst_vaddr, size, true);
+		}
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
 		LibKernel::Memory::NoteEmulatorWrite(dst_vaddr, size);
@@ -4639,6 +4739,9 @@ void BufferCache::CompleteGpuLabel(const GpuLabelToken& token) {
 		const void* backing = LibKernel::Memory::FindBackingPointer(token.address, token.size);
 		if (backing == nullptr) {
 			return;
+		}
+		if (m_resources != nullptr) {
+			m_resources->GetUniformBacking().InvalidateMemory(token.address, token.size, true);
 		}
 		void* dst = const_cast<void*>(backing);
 		if (token.size == sizeof(uint32_t) && (reinterpret_cast<uintptr_t>(dst) & 3u) == 0) {
@@ -6668,6 +6771,9 @@ void BufferCache::ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept 
 }
 
 void BufferCache::UnmarkGpuModified(uint64_t vaddr, uint64_t size) {
+	if (m_resources != nullptr) {
+		m_resources->GetUniformBacking().InvalidateMemory(vaddr, size, true);
+	}
 	InvalidateAheadMirror(vaddr, size);
 	if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
 		InvalidateKnownGpuWrites(vaddr, size);
@@ -6678,6 +6784,9 @@ void BufferCache::UnmarkGpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::HandOverGpuToCpu(uint64_t cpu_vaddr, uint64_t cpu_size, uint64_t gpu_begin, uint64_t gpu_end) {
+	if (m_resources != nullptr && gpu_end > gpu_begin) {
+		m_resources->GetUniformBacking().InvalidateMemory(gpu_begin, gpu_end - gpu_begin, true);
+	}
 	InvalidateAheadMirror(gpu_begin, gpu_end - gpu_begin);
 	if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
 		InvalidateKnownGpuWrites(gpu_begin, gpu_end - gpu_begin);

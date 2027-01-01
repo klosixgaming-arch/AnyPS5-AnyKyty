@@ -81,24 +81,37 @@ void NoteGameFree(uint64_t vaddr, uint64_t size) {
 
 void DropHotReadsBacking(uint64_t, uint64_t) {}
 
+void PrepareEmulatorWrite(uint64_t vaddr, uint64_t size) noexcept {
+	if (auto* resources = LoadGpuResources(); resources != nullptr) {
+		resources->GetUniformBacking().InvalidateMemory(vaddr, size, true);
+	}
+}
+
 void NoteEmulatorWrite(uint64_t vaddr, uint64_t size) {
 	if (auto* resources = LoadGpuResources(); resources != nullptr) {
 		resources->GetBufferCache().NoteHostWrite(vaddr, size);
 		resources->GetTextureCache().NoteMetadataWrite(vaddr, size);
 		resources->GetStrictWatch().InvalidateMemory(vaddr, size);
+		resources->GetUniformBacking().InvalidateMemory(vaddr, size, true);
 	}
 	Graphics::Scout::NoteHostWriteIfOn(vaddr, size);
 }
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	PrepareEmulatorWrite(vaddr, size);
 	const bool written = Shim::TryWriteBackedRuns(vaddr, data, size);
 	if (written) NoteEmulatorWrite(vaddr, size);
 	return written;
 }
 
 bool TryWriteBackingQwords(uint64_t vaddr, const uint64_t* values, uint32_t count, uint64_t stride) {
+	uint64_t span = 0;
+	if (count != 0 && !(count > 1u && stride > (UINT64_MAX - sizeof(uint64_t)) / uint64_t {count - 1u})) {
+		span = uint64_t {count - 1u} * stride + sizeof(uint64_t);
+		PrepareEmulatorWrite(vaddr, span);
+	}
 	const bool written = Shim::TryWriteBackedQwords(vaddr, values, count, stride);
-	if (written && count != 0) NoteEmulatorWrite(vaddr, uint64_t {count - 1u} * stride + sizeof(uint64_t));
+	if (written && span != 0) NoteEmulatorWrite(vaddr, span);
 	return written;
 }
 
@@ -526,6 +539,10 @@ bool WalkerGuestReadLineNonBlocking(uint64_t address, uint32_t& value, const uin
 
 }
 #endif
+
+bool IsGpuResourcesInstalled(const Graphics::RenderContext* resources) noexcept {
+	return resources != nullptr && LoadGpuResources() == resources;
+}
 
 void InstallGpuResources(Graphics::RenderContext* resources) {
 	if (resources != nullptr && LoadGpuResources() != nullptr) Shim::Fail("KytyShim memory: InstallGpuResources called twice\n");

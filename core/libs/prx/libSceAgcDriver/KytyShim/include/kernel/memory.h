@@ -237,6 +237,7 @@ bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t siz
 bool                   IsBackingReadable(uint64_t vaddr, uint64_t size);
 bool                   IsBackingOrZeroReadable(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t BackingEpoch() noexcept;
+[[nodiscard]] uint64_t ProtectionEpoch() noexcept;
 [[nodiscard]] uint64_t GuestDiscardEpoch() noexcept;
 [[nodiscard]] uint64_t GuestUnaccountedDiscardEpoch() noexcept;
 enum class BackingShare : uint8_t { Sole, Aliased, Private, Unmapped };
@@ -254,7 +255,9 @@ enum class BackingShare : uint8_t { Sole, Aliased, Private, Unmapped };
 bool                   TryPrepareHostWrite(uint64_t vaddr, uint64_t size);
 bool                   TryPrepareHostOverwrite(uint64_t vaddr, uint64_t size);
 bool                   TryPrepareHostImageWrite(uint64_t vaddr, uint64_t size);
+void                   PrepareEmulatorWrite(uint64_t vaddr, uint64_t size) noexcept;
 void                   NoteEmulatorWrite(uint64_t vaddr, uint64_t size);
+[[nodiscard]] bool     IsGpuResourcesInstalled(const Graphics::RenderContext* resources) noexcept;
 inline bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size) { return TryReadBacking(vaddr, data, size); }
 inline bool TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t size) {
 	return TryReadGpuCleanBacking(vaddr, data, size);

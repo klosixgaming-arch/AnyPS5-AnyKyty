@@ -564,6 +564,7 @@ void ForgetProbes([[maybe_unused]] uint64_t start, [[maybe_unused]] uint64_t siz
 }
 
 std::atomic<uint64_t> g_backing_epoch {0};
+std::atomic<uint64_t> g_protection_epoch {0};
 constexpr uint64_t BackingChangeHistory = 4096;
 std::mutex g_backing_changes_mutex;
 std::array<std::pair<uint64_t, uint64_t>, BackingChangeHistory> g_backing_changes {};
@@ -1239,6 +1240,9 @@ void OnProtectionChange(std::uintptr_t address, std::size_t bytes, int protectio
 	}
 	Pages().StoreExecutable(address, address + bytes, protection >= 0 && (protection & 0x04) != 0);
 	ForgetProbes(address, bytes);
+	if (protection >= 0 && bytes != 0) {
+		g_protection_epoch.fetch_add(1, std::memory_order_release);
+	}
 }
 
 void EnableViewOnce() {
@@ -1846,6 +1850,10 @@ bool IsBackingOrZeroReadable(uint64_t vaddr, uint64_t size) {
 
 uint64_t BackingEpoch() noexcept {
 	return g_backing_epoch.load(std::memory_order_acquire);
+}
+
+uint64_t ProtectionEpoch() noexcept {
+	return g_protection_epoch.load(std::memory_order_acquire);
 }
 
 uint64_t GuestDiscardEpoch() noexcept {
