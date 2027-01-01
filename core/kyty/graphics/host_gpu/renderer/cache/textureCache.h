@@ -173,7 +173,7 @@ public:
 		TouchImage(image);
 		return image;
 	}
-	void MarkGpuWritten(ImageId id);
+	bool MarkGpuWritten(ImageId id);
 	void CollectHotPagesOf(ImageId id);
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -744,7 +744,7 @@ private:
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
 	void CommitGpuWrite(Image& image, bool preserve_buffer_modified = false);
-	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
+	bool ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) KYTY_REQUIRES(m_lock);
 	bool ClearImageRect(CommandBuffer& command, ImageId id, vk::Format format, uint32_t level,
 	                    uint32_t layer, vk::Rect2D rect, const vk::ClearValue& clear) KYTY_REQUIRES(m_lock);
@@ -752,7 +752,7 @@ private:
 		uint32_t first, count;
 		vk::ClearValue clear;
 	};
-	void ClearImageLayers(CommandBuffer& command, ImageId id, vk::Format format,
+	bool ClearImageLayers(CommandBuffer& command, ImageId id, vk::Format format,
 	                      const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs,
 	                      bool preserve_clear_content = false) KYTY_REQUIRES(m_lock);
 	vk::Rect2D BeginColorRendering(Image& image, vk::Format format, uint32_t level,

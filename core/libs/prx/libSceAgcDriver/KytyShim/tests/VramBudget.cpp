@@ -337,9 +337,17 @@ struct VramBudgetTestAccess {
 		const auto pinned = CreateImage(cache, info);
 		info.data.address += info.data.size;
 		const auto written = CreateImage(cache, info);
+		info.data.address += info.data.size;
+		const auto buf_only = CreateImage(cache, info);
+		info.data.address += info.data.size;
+		const auto buf_cpu_dirty = CreateImage(cache, info);
 		{
 			Common::ScopedLock lock {cache.m_lock};
 			cache.m_slot_images[pinned].table_pins++;
+			cache.m_slot_images[buf_only].RefreshComplete();
+			cache.m_slot_images[buf_only].MarkBufferModified();
+			cache.m_slot_images[buf_cpu_dirty].MarkBufferModified();
+			cache.m_slot_images[buf_cpu_dirty].MarkCpuDirty();
 		}
 		MarkMixedOwnership(cache, written);
 		const auto now = std::chrono::steady_clock::now();
@@ -358,11 +366,18 @@ struct VramBudgetTestAccess {
 		bool passed = false;
 		{
 			Common::ScopedLock lock {cache.m_lock};
+			const auto* buf_only_img = cache.m_slot_images.try_get(buf_only);
+			const auto* pinned_img   = cache.m_slot_images.try_get(pinned);
+			const auto* written_img  = cache.m_slot_images.try_get(written);
+			const auto* recent_img   = cache.m_slot_images.try_get(recent);
 			passed = retained_below_pressure && cache.m_slot_images.try_get(cold) == nullptr &&
-			         cache.m_slot_images[pinned].registered && cache.m_slot_images[written].registered &&
-			         cache.m_slot_images[recent].registered;
+			         cache.m_slot_images.try_get(buf_cpu_dirty) == nullptr &&
+			         buf_only_img != nullptr && buf_only_img->registered &&
+			         pinned_img != nullptr && pinned_img->registered &&
+			         written_img != nullptr && written_img->registered &&
+			         recent_img != nullptr && recent_img->registered;
 			cache.m_slot_images[pinned].table_pins--;
-			for (const auto id: {cold, pinned, written, recent}) {
+			for (const auto id: {cold, pinned, written, buf_only, buf_cpu_dirty, recent}) {
 				if (cache.m_slot_images.try_get(id) != nullptr) cache.FreeImage(id);
 			}
 		}

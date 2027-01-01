@@ -983,6 +983,143 @@ const char* ProbeStaleCpuDirtyImageAllowsLabelCoalescing(GraphicContext& graphic
 	return failure;
 }
 
+const char* ProbeStaleBufferModifiedCpuDirtyImageAllowsLabelCoalescing(GraphicContext& graphics) {
+	constexpr uint64_t Page      = 0x4000;
+	constexpr uint64_t ImageSize = Page;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 4 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for stale buffer-modified image label test");
+	const auto base       = reinterpret_cast<uint64_t>(guest);
+	const auto image_addr = base + Page;
+	const auto label_addr = image_addr + 0x40u;
+	const auto write_addr = image_addr + 0x100u;
+	const auto defer_addr = image_addr + 0x200u;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 4 * Page); }};
+
+	const std::vector<uint8_t> zeros(4 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	TextureCache::ImageDesc desc {};
+	desc.info.data            = {image_addr, ImageSize};
+	desc.info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+	desc.info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+	desc.info.type            = Prospero::ImageType::kColor2D;
+	desc.info.extent          = vk::Extent3D {64u, 64u, 1u};
+	desc.info.resources       = {.levels = 1u, .layers = 1u};
+	desc.info.pitch           = 64u;
+	desc.info.bytes_per_block = 4u;
+	desc.info.tile_mode       = Prospero::TileMode::kLinear;
+	desc.info.UpdateSize();
+	desc.view_info.format     = vk::Format::eR8G8B8A8Unorm;
+	desc.view_info.type       = vk::ImageViewType::e2D;
+	desc.type                 = TextureCache::BindingType::Texture;
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 4 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		auto& textures = renderer.GetTextureCache();
+		ImageId img_id {};
+		bool buf_only_active   = false;
+		bool buf_dirty_active  = true;
+		gpu.SendCommandSync([&] {
+			img_id = textures.FindImage(desc);
+			textures.UpdateImage(img_id);
+			textures.InvalidateMemoryFromGPU(image_addr, ImageSize, TextureCache::BufferWrite::Binding);
+			buf_only_active = textures.HasActiveOrGpuWrittenImages(label_addr, sizeof(uint32_t));
+			(void)textures.InvalidateMemory(image_addr, ImageSize);
+			buf_dirty_active = textures.HasActiveOrGpuWrittenImages(label_addr, sizeof(uint32_t));
+		});
+		if (!buf_only_active) {
+			failure = "buffer-modified non-CPU-dirty image was not protected by HasActiveOrGpuWrittenImages";
+		} else if (buf_dirty_active) {
+			failure = "stale CPU-dirty buffer-modified non-GPU-modified image remained marked active";
+		}
+
+		uint64_t tick_before = 0;
+		uint64_t tick_after  = 0;
+		if (failure == nullptr) {
+			gpu.SendCommandSync([&] { tick_before = renderer.GetCommandScheduler().CurrentTick(); });
+			std::vector<uint32_t> cmd;
+			for (uint32_t v = 1u; v <= 4u; ++v) {
+				AppendReleaseMem32(cmd, label_addr, v);
+				AppendWaitRegMem32Equal(cmd, label_addr, v);
+				AppendWriteData32(cmd, write_addr, 0x2000u + v);
+			}
+			gpu.Submit(cmd);
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] { tick_after = renderer.GetCommandScheduler().CurrentTick(); });
+			if (tick_after - tick_before > 2u) {
+				failure = "stale CPU-dirty buffer-modified image forced extra flushes across RELEASE_MEM/WAIT_REG_MEM";
+			}
+			if (failure == nullptr && FinishAndReadWord(renderer, label_addr) != 4u) {
+				failure = "label_addr did not observe final RELEASE_MEM value 4";
+			} else if (failure == nullptr && FinishAndReadWord(renderer, write_addr) != 0x2004u) {
+				failure = "write_addr did not observe final WRITE_DATA value 0x2004";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_defer;
+			AppendReleaseMem32(cmd_defer, label_addr, 9u);
+			AppendWaitRegMem32Equal(cmd_defer, label_addr, 9u);
+			AppendWriteData32(cmd_defer, defer_addr, 0x55667788u);
+			gpu.Submit(cmd_defer);
+			gpu.WaitForIdle();
+			bool refreshed_clean = false;
+			gpu.SendCommandSync([&] {
+				textures.RefreshImages({&img_id, 1});
+				refreshed_clean = textures.HasActiveOrGpuWrittenImages(defer_addr, sizeof(uint32_t));
+			});
+			if (ReadBackingWord(defer_addr, "could not read deferred image write backing") != 0x55667788u) {
+				failure = "RefreshImages did not settle pending deferred WRITE_DATA on buffer-modified stale image";
+			} else if (!refreshed_clean) {
+				failure = "RefreshImages did not restore active state on refreshed buffer-modified stale image";
+			}
+		}
+
+		if (failure == nullptr) {
+			gpu.SendCommandSync([&] {
+				textures.InvalidateMemoryFromGPU(image_addr, ImageSize, TextureCache::BufferWrite::Binding);
+				(void)textures.InvalidateMemory(image_addr, ImageSize);
+			});
+			std::vector<uint32_t> cmd_clear_defer;
+			AppendReleaseMem32(cmd_clear_defer, label_addr, 12u);
+			AppendWaitRegMem32Equal(cmd_clear_defer, label_addr, 12u);
+			AppendWriteData32(cmd_clear_defer, defer_addr, 0x778899aau);
+			gpu.Submit(cmd_clear_defer);
+			gpu.WaitForIdle();
+			bool     cleared_ok     = false;
+			bool     clear_kept_gpu = false;
+			uint32_t settled_before = 0;
+			gpu.SendCommandSync([&] {
+				auto& scheduler = renderer.GetCommandScheduler();
+				cleared_ok      = textures.ClearImageFromBuffer(scheduler.Current(), image_addr, ImageSize, 0u);
+				settled_before  = ReadBackingWord(defer_addr, "could not read deferred clear settle backing");
+				scheduler.Finish();
+				scheduler.DrainPriorityOperations();
+				clear_kept_gpu = textures.HasGpuWrittenImages(defer_addr, sizeof(uint32_t)) &&
+				                 textures.IsSampledImageCurrent(img_id, desc);
+			});
+			if (!cleared_ok) {
+				failure = "ClearImageFromBuffer did not clear stale buffer-modified image";
+			} else if (settled_before != 0x778899aau) {
+				failure = "ClearImageFromBuffer did not settle pending deferred WRITE_DATA before clearing";
+			} else if (!clear_kept_gpu) {
+				failure = "ClearImageFromBuffer did not retain clean GPU-modified state after settling deferred write";
+			}
+		}
+	}
+	return failure;
+}
+
 const char* ProbeDeferredWriteAroundGpuSiblingSkipsReadback(GraphicContext& graphics) {
 	constexpr uint64_t Page         = 0x4000;
 	constexpr uint64_t MapSize      = StrictWatch::MinSize + 2 * Page;
@@ -2460,6 +2597,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeStaleCpuDirtyImageAllowsLabelCoalescing(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeStaleBufferModifiedCpuDirtyImageAllowsLabelCoalescing(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}
