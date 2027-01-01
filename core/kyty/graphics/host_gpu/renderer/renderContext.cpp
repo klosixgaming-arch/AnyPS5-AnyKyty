@@ -1433,9 +1433,22 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			word = user_data[index];
 			return true;
 		};
+		const auto& flat       = stage->resources->flattened_srt;
+		const bool  flat_known = stage->resources->flattened_srt_known && stage->resources->gpu_flat_loads.empty();
+		const auto  window_base_of = [&](uint32_t reg, uint64_t& base) {
+			if ((reg & ShaderRecompiler::IR::ShaderInfo::DmaWindow::FlattenedSrtBit) != 0u) {
+				const uint32_t slot = reg & ~ShaderRecompiler::IR::ShaderInfo::DmaWindow::FlattenedSrtBit;
+				if (!flat_known || slot + 1u >= flat.size()) {
+					return false;
+				}
+				base = flat[slot] | (static_cast<uint64_t>(flat[slot + 1u]) << 32u);
+				return true;
+			}
+			return base_of(reg, base);
+		};
 		for (const auto& window: program.info.dma_windows) {
 			uint64_t base = 0;
-			if (!base_of(window.base_register, base)) {
+			if (!window_base_of(window.base_register, base)) {
 				return failed(BdaFullSyncReason::MissingUserData);
 			}
 			const auto before = static_cast<uint64_t>(-window.first) + (bind_spans ? 8u : 4u);
@@ -2023,13 +2036,25 @@ void RenderContext::PrepareShaderBda(std::span<const ShaderStageRuntime* const> 
 		if (program.info.dma_windows.empty()) {
 			return false;
 		}
-		const auto& user = stage->resources->user_data;
+		const auto& user       = stage->resources->user_data;
+		const auto& flat       = stage->resources->flattened_srt;
+		const bool  flat_known = stage->resources->flattened_srt_known && stage->resources->gpu_flat_loads.empty();
 		for (const auto& window: program.info.dma_windows) {
-			const auto index = uint64_t {window.base_register} - program.user_data_base;
-			if (window.base_register < program.user_data_base || index + 1u >= user.size()) {
-				return false;
+			uint64_t base = 0;
+			if ((window.base_register & ShaderRecompiler::IR::ShaderInfo::DmaWindow::FlattenedSrtBit) != 0u) {
+				const uint32_t slot =
+				    window.base_register & ~ShaderRecompiler::IR::ShaderInfo::DmaWindow::FlattenedSrtBit;
+				if (!flat_known || slot + 1u >= flat.size()) {
+					return false;
+				}
+				base = flat[slot] | (uint64_t {flat[slot + 1u]} << 32u);
+			} else {
+				const auto index = uint64_t {window.base_register} - program.user_data_base;
+				if (window.base_register < program.user_data_base || index + 1u >= user.size()) {
+					return false;
+				}
+				base = user[index] | (uint64_t {user[index + 1u]} << 32u);
 			}
-			const auto base = user[index] | (uint64_t {user[index + 1u]} << 32u);
 			const auto before = static_cast<uint64_t>(-window.first) + 8u;
 			if (base < before || base > UINT64_MAX - window.last) {
 				return false;

@@ -101,6 +101,7 @@ struct ResourceSnapshot {
 	UniformFill                 uniform_fill;
 	std::vector<ProvenImageOverwrite> image_overwrites;
 	mutable std::vector<GpuFlatLoad> gpu_flat_loads;
+	mutable bool                     flattened_srt_known = true;
 };
 
 }
