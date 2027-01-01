@@ -255,7 +255,7 @@ void UpdateSpilledRecycledAtomicsLocked() {
 }
 
 bool DestroyRecycledImages(VmaAllocator allocator, VmaAllocator spill_allocator, bool forget_allocators = false) {
-	bool freed = false;
+	std::vector<RecycledImage> to_destroy;
 	{
 		std::lock_guard lock(g_recycled_mutex);
 		if (allocator != nullptr) {
@@ -263,10 +263,8 @@ bool DestroyRecycledImages(VmaAllocator allocator, VmaAllocator spill_allocator,
 			for (size_t read = 0; read < g_recycled.size(); ++read) {
 				auto& entry = g_recycled[read];
 				if (entry.allocator == allocator) {
-					vmaDestroyImage(entry.allocator, entry.image, entry.allocation);
 					g_recycled_bytes -= entry.charge.bytes;
-					entry.charge.Release();
-					freed = true;
+					to_destroy.push_back(std::move(entry));
 				} else {
 					if (write != read) {
 						g_recycled[write] = std::move(entry);
@@ -284,10 +282,8 @@ bool DestroyRecycledImages(VmaAllocator allocator, VmaAllocator spill_allocator,
 			for (size_t read = 0; read < g_recycled_spilled.size(); ++read) {
 				auto& entry = g_recycled_spilled[read];
 				if (entry.allocator == spill_allocator) {
-					vmaDestroyImage(entry.allocator, entry.image, entry.allocation);
 					g_recycled_spilled_bytes -= entry.charge.bytes;
-					entry.charge.Release();
-					freed = true;
+					to_destroy.push_back(std::move(entry));
 				} else {
 					if (write != read) {
 						g_recycled_spilled[write] = std::move(entry);
@@ -309,8 +305,12 @@ bool DestroyRecycledImages(VmaAllocator allocator, VmaAllocator spill_allocator,
 			}
 		}
 	}
+	for (auto& entry: to_destroy) {
+		vmaDestroyImage(entry.allocator, entry.image, entry.allocation);
+		entry.charge.Release();
+	}
 	const bool drained = Graveyard().Flush();
-	return freed || drained;
+	return !to_destroy.empty() || drained;
 }
 
 void TrimIdleRecycledImages(VmaAllocator allocator, uint32_t frame, uint32_t max_idle) {
@@ -1089,10 +1089,13 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			result = static_cast<vk::Result>(main_result);
 		}
 		if (result != vk::Result::eSuccess) {
-			DestroyRecycledImages(allocator, spill_allocator);
-			main_retry_result =
-			    vmaCreateImage(allocator, create, &alloc_info, &native_image, &image.allocation, &info);
-			result = static_cast<vk::Result>(main_retry_result);
+			if (DestroyRecycledImages(allocator, nullptr)) {
+				main_retry_result =
+				    vmaCreateImage(allocator, create, &alloc_info, &native_image, &image.allocation, &info);
+				result = static_cast<vk::Result>(main_retry_result);
+			} else {
+				main_retry_result = main_result;
+			}
 		}
 		if (result != vk::Result::eSuccess && spill_allocator != nullptr) {
 			host_fallback_types = NonDeviceLocalMemoryTypes();
