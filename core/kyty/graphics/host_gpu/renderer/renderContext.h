@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/uniformBackingCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
@@ -96,7 +97,8 @@ public:
 	PipelineCache&      GetPipelineCache() { return m_pipeline_cache; }
 	DescriptorHeap&     GetDescriptorHeap() { return m_descriptor_heap; }
 	ImageHeap&          GetImageHeap() { return m_image_heap; }
-	StrictWatch&        GetStrictWatch() { return m_strict_watch; }
+	StrictWatch&         GetStrictWatch() { return m_strict_watch; }
+	UniformBackingCache& GetUniformBacking() { return m_uniform_backing; }
 	SamplerCache&       GetSamplerCache() { return m_sampler_cache; }
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
 	TextureCache&       GetTextureCache() { return m_texture_cache; }
@@ -271,6 +273,7 @@ private:
 	PipelineCache&                   m_pipeline_cache;
 	std::atomic<uint8_t>      m_first_guest_commands {0};
 	StrictWatch               m_strict_watch {m_page_manager};
+	UniformBackingCache       m_uniform_backing {m_page_manager};
 	IndirectWriteTables       m_indirect_write_tables {*this};
 	OcclusionQueries          m_occlusion_queries {*this};
 	LodStatsCounter           m_lod_stats {*this};
