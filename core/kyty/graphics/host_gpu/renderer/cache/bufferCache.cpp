@@ -3029,7 +3029,14 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
-		    m_sync_copies.emplace_back(total_size, m_storage->Offset(address), bytes);
+		    const uint64_t dst_offset = m_storage->Offset(address);
+		    if (!m_sync_copies.empty() &&
+		        m_sync_copies.back().dstOffset + m_sync_copies.back().size == dst_offset &&
+		        m_sync_copies.back().srcOffset + m_sync_copies.back().size == total_size) {
+			    m_sync_copies.back().size += bytes;
+		    } else {
+			    m_sync_copies.emplace_back(total_size, dst_offset, bytes);
+		    }
 		    total_size += bytes;
 		    NoteUpload(address, bytes);
 	    },
@@ -3078,7 +3085,15 @@ void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t
 	m_memory_tracker.ForEachUploadRanges(
 	    ranges,
 	    [&](size_t index, uint64_t address, uint64_t bytes) noexcept {
-		    m_span_copies[index].emplace_back(m_span_sizes[index], m_storage->Offset(address), bytes);
+		    auto&          list       = m_span_copies[index];
+		    const uint64_t dst_offset = m_storage->Offset(address);
+		    if (!list.empty() &&
+		        list.back().dstOffset + list.back().size == dst_offset &&
+		        list.back().srcOffset + list.back().size == m_span_sizes[index]) {
+			    list.back().size += bytes;
+		    } else {
+			    list.emplace_back(m_span_sizes[index], dst_offset, bytes);
+		    }
 		    m_span_sizes[index] += bytes;
 		    NoteUpload(address, bytes);
 	    },

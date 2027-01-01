@@ -837,28 +837,26 @@ private:
 	uint32_t Context(Value mask) {
 		mask = mask.Resolve();
 		if (m_masks.size() > 8u) {
-			if (m_mask_index.empty()) {
+			if (m_mask_index.Empty()) {
 				for (uint32_t i = 0; i < m_masks.size(); ++i) {
-					if (const auto* inst = m_masks[i].TryInstruction()) m_mask_index.emplace(inst, i);
+					if (const auto* inst = m_masks[i].TryInstruction()) m_mask_index.TryEmplace(inst, i);
 				}
 			}
 			if (const auto* inst = mask.TryInstruction()) {
-				const auto it = m_mask_index.find(inst);
-				if (it == m_mask_index.end()) {
-					const auto id = static_cast<uint32_t>(m_masks.size());
+				const auto [slot, inserted] = m_mask_index.TryEmplace(inst, static_cast<uint32_t>(m_masks.size()));
+				if (inserted) {
 					m_masks.push_back(mask);
-					m_mask_index.emplace(inst, id);
-					return id;
+					return *slot;
 				}
-				if (m_masks[it->second] == mask) return it->second;
+				if (m_masks[*slot] == mask) return *slot;
 			}
 		}
 		const auto found = std::ranges::find(m_masks, mask);
 		if (found != m_masks.end()) return static_cast<uint32_t>(found - m_masks.begin());
 		const auto id = static_cast<uint32_t>(m_masks.size());
 		m_masks.push_back(mask);
-		if (!m_mask_index.empty()) {
-			if (const auto* inst = mask.TryInstruction()) m_mask_index.emplace(inst, id);
+		if (!m_mask_index.Empty()) {
+			if (const auto* inst = mask.TryInstruction()) m_mask_index.TryEmplace(inst, id);
 		}
 		return id;
 	}
@@ -885,10 +883,66 @@ private:
 	void SkipGpuControlLoad(const Xbyak::RegExp& address, uint32_t flat_slot, uint32_t state);
 	void EmitStrict(const Node& node);
 
+	template <typename Mapped, size_t InlineCap = 16>
+	class InstMap {
+	public:
+		[[nodiscard]] bool Empty() const noexcept { return m_count == 0; }
+		std::pair<Mapped*, bool> TryEmplace(const Inst* inst, Mapped value = {}) {
+			if ((m_count + 1u) * 2u > Capacity()) Grow();
+			const auto [slot, found] = Find(inst);
+			if (!found) {
+				Data()[slot] = {inst, std::move(value)};
+				m_count++;
+			}
+			return {&Data()[slot].value, !found};
+		}
+
+	private:
+		struct Slot {
+			const Inst* inst  = nullptr;
+			Mapped      value {};
+		};
+		[[nodiscard]] Slot*       Data() { return m_overflow.empty() ? m_inline.data() : m_overflow.data(); }
+		[[nodiscard]] const Slot* Data() const { return m_overflow.empty() ? m_inline.data() : m_overflow.data(); }
+		[[nodiscard]] size_t      Capacity() const { return m_overflow.empty() ? m_inline.size() : m_overflow.size(); }
+		static size_t             Hash(const Inst* inst) noexcept {
+			auto h = (reinterpret_cast<uintptr_t>(inst) >> 4u) * 0x9e3779b97f4a7c15ull;
+			return static_cast<size_t>(h ^ (h >> 32u));
+		}
+		[[nodiscard]] std::pair<size_t, bool> Find(const Inst* inst) const {
+			const auto  mask  = Capacity() - 1u;
+			const auto* slots = Data();
+			for (auto slot = Hash(inst) & mask;; slot = (slot + 1u) & mask) {
+				if (slots[slot].inst == nullptr) return {slot, false};
+				if (slots[slot].inst == inst) return {slot, true};
+			}
+		}
+		void Grow() {
+			const size_t      old_cap = Capacity();
+			const size_t      new_cap = old_cap * 2u;
+			std::vector<Slot> next(new_cap);
+			const size_t      mask = new_cap - 1u;
+			const Slot*       old  = Data();
+			for (size_t i = 0; i < old_cap; ++i) {
+				if (old[i].inst == nullptr) continue;
+				for (auto slot = Hash(old[i].inst) & mask;; slot = (slot + 1u) & mask) {
+					if (next[slot].inst == nullptr) {
+						next[slot] = std::move(old[i]);
+						break;
+					}
+				}
+			}
+			m_overflow = std::move(next);
+		}
+		std::array<Slot, InlineCap> m_inline {};
+		std::vector<Slot>           m_overflow;
+		size_t                      m_count = 0;
+	};
+
 	ResourcePlan&                                     m_plan;
 	Xbyak::CodeGenerator&                             m_code;
 	std::vector<Value>                                m_masks {Value {}};
-	std::unordered_map<const Inst*, uint32_t>         m_mask_index;
+	InstMap<uint32_t, 16>                             m_mask_index;
 	std::deque<Node>                                  m_nodes;
 	class Memo {
 	public:
@@ -968,7 +1022,7 @@ private:
 		EXIT("missing SRT base slot\n");
 	}
 	Memo                                              m_memo;
-	std::unordered_map<const Inst*, Value>            m_invariant_phis;
+	InstMap<Value, 16>                                m_invariant_phis;
 	std::vector<Value>                                m_outputs;
 	std::vector<std::vector<uint32_t>>                m_output_gates;
 	std::vector<BaseSlot>                             m_bases;
@@ -1083,21 +1137,21 @@ void WalkerCompiler::FindFlatOnlyNodes(std::span<const Operand> conditions,
 		}
 	}
 	for (const auto& operand: outputs) use(operand);
-	std::vector<const Inst*>        mask_list;
-	std::unordered_set<const Inst*> mask_set;
+	std::vector<const Inst*> mask_list;
+	bool                     mask_sorted = false;
 	if (m_masks.size() > 1u) {
 		mask_list.reserve(m_masks.size() - 1u);
 		for (size_t i = 1; i < m_masks.size(); ++i) {
 			if (const auto* inst = m_masks[i].Resolve().TryInstruction()) mask_list.push_back(inst);
 		}
 		if (mask_list.size() > 8u) {
-			mask_set.reserve(mask_list.size());
-			for (const auto* inst: mask_list) mask_set.insert(inst);
+			std::ranges::sort(mask_list);
+			mask_sorted = true;
 		}
 	}
 	const auto is_mask = [&](const Inst* inst) -> bool {
 		if (mask_list.empty()) return false;
-		if (!mask_set.empty()) return mask_set.contains(inst);
+		if (mask_sorted) return std::ranges::binary_search(mask_list, inst);
 		return std::ranges::find(mask_list, inst) != mask_list.end();
 	};
 	for (uint32_t slot = 0; slot < reads.size(); ++slot) {
@@ -1279,9 +1333,9 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 		case ValueOpcode::GetShaderBase: return {{Kind::ShaderBase}};
 		case ValueOpcode::Phi:
 			if (!m_plan.control_phi_predecessors.contains(inst)) {
-				const auto [invariant, inserted] = m_invariant_phis.try_emplace(inst);
-				if (inserted) invariant->second = ResolveInvariantPhi(m_plan, value);
-				return invariant->second.IsEmpty() ? Ref {} : Evaluate(invariant->second, context);
+				const auto [invariant, inserted] = m_invariant_phis.TryEmplace(inst);
+				if (inserted) *invariant = ResolveInvariantPhi(m_plan, value);
+				return invariant->IsEmpty() ? Ref {} : Evaluate(*invariant, context);
 			}
 			break;
 		default: break;

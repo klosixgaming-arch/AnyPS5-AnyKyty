@@ -143,15 +143,15 @@ public:
 	void CopyMip(Image& source, uint32_t mip, uint32_t layer);
 
 	[[nodiscard]] static uint64_t CpuDirtyEpoch() noexcept {
-		return s_cpu_dirty_epoch.load(std::memory_order_relaxed);
+		return s_cpu_dirty_epoch.load(std::memory_order_acquire);
 	}
 
 	void MarkCpuDirty() {
-		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
 		if (m_gpu_modified) m_gpu_overwritten_by_cpu = true;
 		m_cpu_dirty       = true;
 		m_maybe_cpu_dirty = false;
 		DropPartialDirty();
+		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
 		HeapChanged();
 	}
 
@@ -168,7 +168,7 @@ public:
 			m_dirty_ranges.clear();
 		}
 		AddRange(m_dirty_ranges, begin, end);
-		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
+		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
 		HeapChanged();
 	}
 	[[nodiscard]] bool IsPartiallyCpuDirty() const noexcept { return m_cpu_dirty && m_partial_dirty; }
@@ -202,7 +202,7 @@ public:
 		if (!IsCpuDirty()) {
 			m_maybe_cpu_hash  = HashGuestEdges();
 			m_maybe_cpu_dirty = true;
-			s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
+			s_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
 			HeapChanged();
 		}
 	}
@@ -269,9 +269,9 @@ public:
 		return (m_buffer_modified_mips & mask) != 0u;
 	}
 	void               MarkBufferModified() noexcept {
-		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
 		m_buffer_modified      = true;
 		m_buffer_modified_mips = AllBufferModifiedMips();
+		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
 		HeapChanged();
 	}
 	void ClearBufferModifiedMip(uint32_t level) noexcept {
@@ -360,7 +360,7 @@ public:
 		NotifyDccClearWatched();
 	}
 	void LayoutChanged(bool notify_heap, bool layout_only = false) const {
-		state_epoch.fetch_add(1u, std::memory_order_relaxed);
+		state_epoch.fetch_add(1u, std::memory_order_release);
 		if (version != nullptr) {
 			change_journal.Push(version_index);
 			version->fetch_add(1u, std::memory_order_release);
@@ -374,7 +374,7 @@ public:
 	}
 	void StateChanged() const noexcept {
 		ContentChanged();
-		state_epoch.fetch_add(1u, std::memory_order_relaxed);
+		state_epoch.fetch_add(1u, std::memory_order_release);
 		if (version != nullptr) {
 			change_journal.Push(version_index);
 			version->fetch_add(1u, std::memory_order_release);
@@ -422,7 +422,7 @@ public:
 	static inline std::atomic<uint64_t> dcc_watched_change_epoch {0};
 	static inline std::atomic<uint64_t> gpu_cleared_epoch {0};
 	static inline ImageChangeJournal    change_journal;
-	[[nodiscard]] static uint64_t       StateEpoch() noexcept { return state_epoch.load(std::memory_order_relaxed); }
+	[[nodiscard]] static uint64_t       StateEpoch() noexcept { return state_epoch.load(std::memory_order_acquire); }
 	void HeapChanged() const {
 		ContentChanged();
 		LayoutChanged(true);

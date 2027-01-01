@@ -1126,22 +1126,33 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 		}
 
 		if (cmd_offset >= Pm4::SH_NUM) {
-			EXIT("unsupported indirect SH register offset 0x%08" PRIx32 " (raw 0x%08" PRIx32
-			     "), value = 0x%08" PRIx32 "\n",
-			     cmd_offset, raw_cmd_offset, value);
+#if defined(ANYPS5_KYTY)
+			Common::HackNotice::Report("damaged indirect SH register offset skipped", "sh_indirect", 0, cmd_offset);
+#else
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+				LOGF("skipping unsupported indirect SH register offset 0x%08" PRIx32 " (raw 0x%08" PRIx32
+				     "), value = 0x%08" PRIx32 "\n",
+				     cmd_offset, raw_cmd_offset, value);
+			}
+#endif
+			continue;
 		}
 
 		auto pfunc = g_hw_sh_indirect_func[cmd_offset];
 
 		if (pfunc == nullptr) {
-			LOGF("unknown indirect SH register: index=%" PRIu32 "/%" PRIu32 ", regs=0x%016" PRIx64
-			     ", offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "\n",
-			     i, indirect_num_dw, indirect_address, cmd_offset, value);
-			for (uint32_t j = 0; j < indirect_num_dw && j < 16; j++) {
-				LOGF("\t sh_indirect[%" PRIu32 "] offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "\n",
-				     j, registers.RawOffset(j), registers.Value(j));
+#if defined(ANYPS5_KYTY)
+			Common::HackNotice::Report("unknown indirect SH register skipped", "sh_indirect", 0, cmd_offset);
+#else
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+				LOGF("skipping unknown indirect SH register: index=%" PRIu32 "/%" PRIu32 ", regs=0x%016" PRIx64
+				     ", offset=0x%08" PRIx32 ", value=0x%08" PRIx32 "\n",
+				     i, indirect_num_dw, indirect_address, cmd_offset, value);
 			}
-			EXIT("unknown sh reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
+#endif
+			continue;
 		}
 
 		pfunc(cp, cmd_offset, value);
@@ -1510,7 +1521,18 @@ static uint32_t CpOpWaitRegMemSized(CommandProcessor& cp, uint32_t cmd_id, const
 	auto  ref  = CpOpWaitRegMemReadValue<T>(buffer + 3u);
 	auto  mask = CpOpWaitRegMemReadValue<T>(buffer + 3u + value_dw);
 
-	EXIT_NOT_IMPLEMENTED((ctrl & 0x10u) == 0);
+	if ((ctrl & 0x10u) == 0) {
+#if defined(ANYPS5_KYTY)
+		Common::HackNotice::Report("PM4 WAIT_REG_MEM hardware register wait skipped", "wait_reg_mem", 0, buffer[1]);
+#else
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+			LOGF("skipping PM4 WAIT_REG_MEM hardware register wait: ctrl=0x%08" PRIx32 " reg=0x%08" PRIx32 "\n",
+			     ctrl, buffer[1]);
+		}
+#endif
+		return payload_dw;
+	}
 
 	cp.WaitRegMem(ctrl & 0x7u, addr, ref, mask, CpOpWaitRegMemWaitOp<T>(ctrl));
 
