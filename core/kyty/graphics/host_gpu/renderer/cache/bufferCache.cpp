@@ -7649,7 +7649,7 @@ void BufferCache::EvictOldBlocks() {
 	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
-	const auto evict_victims = [this](GuestMirror::Runs& victims) -> uint64_t {
+	const auto evict_victims = [this](GuestMirror::Runs& victims, bool async_clean = false) -> uint64_t {
 		if (victims.empty()) return 0;
 		DrainHostCopies();
 		if (m_tracks_bda_uses) {
@@ -7659,7 +7659,7 @@ void BufferCache::EvictOldBlocks() {
 		}
 		KeepRefaultedBlocks(victims);
 		if (victims.empty()) return 0;
-		EvictBlocks(victims, true);
+		EvictBlocks(victims, true, async_clean);
 		m_guest_mirror_evictions++;
 		return victims.size();
 	};
@@ -7676,7 +7676,7 @@ void BufferCache::EvictOldBlocks() {
 		    m_guest_mirror->PickVictims(over, older_than, m_victims, &context);
 		    return m_victims;
 	    },
-	    evict_victims);
+	    [&](GuestMirror::Runs& victims) { return evict_victims(victims, false); });
 	if (!m_mirror_pacer.Pressured() && now - m_last_idle_evict_ns >= MirrorEviction::IdleCheckNs) {
 		m_last_idle_evict_ns = now;
 		if (m_guest_mirror->BoundBytes() > (uint64_t {128} << 20u)) {
@@ -7684,7 +7684,7 @@ void BufferCache::EvictOldBlocks() {
 			const auto cutoff = stamp > MirrorEviction::IdleLocalMs ? stamp - MirrorEviction::IdleLocalMs : 0u;
 			if (cutoff != 0u) {
 				m_guest_mirror->PickIdleLocal(cutoff, MirrorEviction::IdleMaxBytes, m_victims);
-				(void)evict_victims(m_victims);
+				(void)evict_victims(m_victims, true);
 			}
 		}
 	}
@@ -7700,14 +7700,55 @@ void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {
 	m_guest_mirror->WaitIdle();
 }
 
-void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
+void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction, bool async_clean) {
 	KYTY_FRAME_STAGE(Evict);
 	if (runs.empty()) {
 		return;
 	}
+	bool any_gpu_modified = false;
 	for (const auto& [begin, end]: runs) {
 		if (m_memory_tracker.IsRegionGpuModified(begin, end - begin)) {
+			any_gpu_modified = true;
 			(void)DownloadMemory<true>(begin, end - begin);
+		}
+	}
+	if (async_clean && !any_gpu_modified && m_scheduler.Active() && m_scheduler.Recording()) {
+		bool clean = true;
+		for (const auto& slot: m_readback_slots) {
+			const auto publication = slot.publication.Current();
+			if (slot.busy.load(std::memory_order_acquire) ||
+			    (publication != nullptr && !publication->copied.load(std::memory_order_acquire))) {
+				clean = false;
+				break;
+			}
+		}
+		if (clean) {
+			std::lock_guard readback_lock(m_readback_state_mutex);
+			for (const auto& [begin, end]: runs) {
+				if (m_gpu_modified_ranges.Intersects(begin, end - begin)) {
+					clean = false;
+					break;
+				}
+			}
+		}
+		if (clean) {
+			for (const auto& [begin, end]: runs) {
+				if (m_scheduler.HasPendingGuestOperations(begin, end - begin)) {
+					clean = false;
+					break;
+				}
+			}
+		}
+		if (clean) {
+			m_scheduler.EndRendering();
+			m_scheduler.Flush();
+			const auto        wait_tick = m_scheduler.CurrentTick() - 1;
+			GuestMirror::Wait after {};
+			if (wait_tick != 0 && !m_scheduler.IsFree(wait_tick)) {
+				after = {.semaphore = m_scheduler.GetMasterSemaphore().Handle(), .value = wait_tick};
+			}
+			ForgetBlocks(runs, age_eviction, after);
+			return;
 		}
 	}
 	const auto tick = m_scheduler.CurrentTick();
@@ -7717,7 +7758,7 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) 
 	ForgetBlocks(runs, age_eviction);
 }
 
-void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
+void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction, GuestMirror::Wait after) {
 	if (runs.empty()) return;
 	for (const auto& [begin, end]: runs) {
 		{
@@ -7742,7 +7783,7 @@ void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction)
 		}
 	}
 	m_registration_epoch.store(epoch, std::memory_order_release);
-	m_guest_mirror->Release(runs);
+	m_guest_mirror->Release(runs, after);
 	for (const auto& [begin, end]: runs) {
 		m_gpu_write_epochs.NoteWrite(begin, end - begin);
 	}

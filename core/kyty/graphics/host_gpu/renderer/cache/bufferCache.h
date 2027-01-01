@@ -484,8 +484,9 @@ private:
 	[[nodiscard]] bool     Holds(uint64_t vaddr, uint64_t size) const noexcept { return m_guest_mirror->Owned(vaddr, size); }
 	[[nodiscard]] uint64_t Frame() const noexcept;
 	void                   EvictOldBlocks();
-	void                   EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
-	void                   ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
+	void                   EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction = false, bool async_clean = false);
+	void                   ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction = false,
+	                                    GuestMirror::Wait after = {});
 	void                   RelieveGuestMirror();
 	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason, bool allow_host = false);
 	uint64_t               GiveBackBlocks(uint64_t bytes, uint32_t older_than, const char* what, const char* reason,

@@ -924,7 +924,7 @@ void GuestMirror::FilterAgeVictims(Runs& victims) const {
 	victims.swap(cold);
 }
 
-void GuestMirror::Release(const Runs& runs) {
+void GuestMirror::Release(const Runs& runs, Wait after) {
 	if (m_size == 0 || runs.empty()) return;
 	Flush();
 	std::vector<Run> blocks;
@@ -966,7 +966,7 @@ void GuestMirror::Release(const Runs& runs) {
 		}
 	}
 	for (const auto& [begin, end]: runs) Disown(begin, end);
-	if (!blocks.empty()) Post({.kind = Kind::Unbind, .runs = std::move(blocks)});
+	if (!blocks.empty()) Post({.kind = Kind::Unbind, .runs = std::move(blocks), .after = after});
 }
 
 void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh) {
@@ -1334,7 +1334,8 @@ GuestMirror::Grant GuestMirror::Recover(uint64_t wanted, const Command& command)
 		Common::UniqueLock lock(m_mutex);
 		m_changed.wait_for(lock.Native(), std::chrono::nanoseconds(StarvePollNs), [this]() KYTY_REQUIRES(m_mutex) {
 			return m_closed.load(std::memory_order_acquire) ||
-			       std::any_of(m_commands.begin(), m_commands.end(), [](const Command& queued) { return queued.kind == Kind::Unbind; });
+			       std::any_of(m_commands.begin(), m_commands.end(),
+			                   [](const Command& queued) { return queued.kind == Kind::Unbind && !queued.after.semaphore; });
 		});
 	}
 	const auto waited = Now() - since;
@@ -1370,11 +1371,20 @@ uint64_t GuestMirror::RunQueuedUnbinds() {
 		Common::ScopedLock lock(m_mutex);
 		for (auto queued = m_commands.begin(); queued != m_commands.end();) {
 			if (queued->kind == Kind::Unbind) {
-				unbinds.push_back(std::move(*queued));
-				queued = m_commands.erase(queued);
-			} else {
-				++queued;
+				bool ready = !queued->after.semaphore;
+				if (!ready) {
+					uint64_t completed = 0;
+					ready              = m_graphics.device.getSemaphoreCounterValue(queued->after.semaphore, &completed) ==
+					                         vk::Result::eSuccess &&
+					                     completed >= queued->after.value;
+				}
+				if (ready) {
+					unbinds.push_back(std::move(*queued));
+					queued = m_commands.erase(queued);
+					continue;
+				}
 			}
+			++queued;
 		}
 	}
 	if (unbinds.empty()) return 0;
