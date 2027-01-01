@@ -712,7 +712,7 @@ static void RetireGuestThreadCpu(CpuClockRegistry& registry, PthreadPrivate* thr
 
 PthreadPrivate::PthreadPrivate(const PthreadAttrPrivate* attr) : _finished(false), _retval(nullptr), _detached(false), _adopted(false), _handleStorage(nullptr), _joined(false) {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     const auto* parent = CurrentGuestState().current;
     if (attr && attr->_affinityExplicit) {
         const KernelCpumask clipped = attr->_affinity & registry.processAffinity;
@@ -740,9 +740,9 @@ PthreadPrivate::PthreadPrivate(const PthreadAttrPrivate* attr) : _finished(false
     registry.threads.emplace(cpuClockThread, this);
 }
 
-std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& thread) {
+TimedWait::DeferredUniqueLock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& thread) {
     auto& registry = CpuClocks();
-    std::unique_lock lock(registry.lock);
+    TimedWait::DeferredUniqueLock lock(registry.lock);
     for (const auto& [id, candidate] : registry.threads) {
         if (!candidate->initialThread.load(std::memory_order_acquire) || GuestThreadEnded(candidate)) continue;
         thread = candidate;
@@ -754,7 +754,7 @@ std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& t
 #ifdef __APPLE__
 extern "C" void MarkInitialPthread_nid_no_patch() {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     initialThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     for (const auto& [id, candidate] : registry.threads) candidate->initialThread.store(false, std::memory_order_release);
 }
@@ -762,7 +762,7 @@ extern "C" void MarkInitialPthread_nid_no_patch() {
 
 PthreadPrivate::~PthreadPrivate() {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     RetireGuestThreadCpu(registry, this);
     registry.threads.erase(cpuClockThread);
 }
@@ -780,7 +780,7 @@ static void BindHostCpuClock(PthreadPrivate* self) {
     (void)self;
 #elif defined(__APPLE__)
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     self->hostMachThread = pthread_mach_thread_np(pthread_self());
     self->hostCpuClockBound = true;
 #else
@@ -789,7 +789,7 @@ static void BindHostCpuClock(PthreadPrivate* self) {
     if (error != 0)
         throw std::system_error(error, std::generic_category(), "Querying the guest thread CPU clock");
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     self->hostCpuClock = clock;
     self->hostCpuClockBound = true;
 #endif
@@ -801,7 +801,7 @@ int GuestThreadCpuClockId(const PthreadPrivate* thread) {
 
 bool SetLiveGuestThreadsAffinity(KernelCpumask mask) {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     const KernelCpumask clipped = mask & registry.processAffinity;
     if (clipped == 0) return false;
     for (const auto& [id, thread] : registry.threads) {
@@ -815,7 +815,7 @@ bool SetLiveGuestThreadsAffinity(KernelCpumask mask) {
 
 bool SetLiveGuestProcessCpuset(KernelCpumask mask) {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (GuestThreadEnded(thread)) continue;
         if (thread->explicitAffinity.load(std::memory_order_relaxed)) {
@@ -836,7 +836,7 @@ bool SetLiveGuestProcessCpuset(KernelCpumask mask) {
 
 KernelCpumask LiveGuestThreadsAffinity() {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     KernelCpumask mask = 0;
     for (const auto& [id, thread] : registry.threads) {
         if (!GuestThreadEnded(thread)) mask |= thread->affinity.load(std::memory_order_relaxed);
@@ -846,13 +846,13 @@ KernelCpumask LiveGuestThreadsAffinity() {
 
 KernelCpumask GuestProcessCpusetAffinity() {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     return registry.processAffinity;
 }
 
-std::unique_lock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread) {
+TimedWait::DeferredUniqueLock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread) {
     auto& registry = CpuClocks();
-    std::unique_lock lock(registry.lock);
+    TimedWait::DeferredUniqueLock lock(registry.lock);
     for (const auto& [id, live] : registry.threads) {
         if (live != thread || GuestThreadEnded(live)) continue;
         return lock;
@@ -860,9 +860,9 @@ std::unique_lock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread) {
     return {};
 }
 
-std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread) {
+TimedWait::DeferredUniqueLock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread) {
     auto& registry = CpuClocks();
-    std::unique_lock lock(registry.lock);
+    TimedWait::DeferredUniqueLock lock(registry.lock);
     for (const auto& [id, registered] : registry.threads) {
         if (registered == thread) return lock;
     }
@@ -942,7 +942,7 @@ extern "C" void ResumeAllGuestThreads_nid_no_patch() {
     PthreadPrivate* self = scePthreadSelf();
     const SuspendAllSlot slot(self);
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (thread == self) continue;
         ReleaseParkedThread(thread);
@@ -951,7 +951,7 @@ extern "C" void ResumeAllGuestThreads_nid_no_patch() {
 
 bool GetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask& mask) {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (thread->tid != tid || GuestThreadEnded(thread)) continue;
         mask = thread->affinity.load(std::memory_order_relaxed);
@@ -962,7 +962,7 @@ bool GetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask& ma
 
 bool GetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int& policy, int& priority) {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (thread->tid != tid || GuestThreadEnded(thread)) continue;
         policy = thread->schedPolicy.load(std::memory_order_relaxed);
@@ -974,7 +974,7 @@ bool GetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int& policy, int& pr
 
 bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int priority) {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (thread->tid != tid || GuestThreadEnded(thread)) continue;
         thread->schedPolicy.store(policy, std::memory_order_relaxed);
@@ -988,7 +988,7 @@ bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int prio
 int SetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask mask) {
     constexpr int GuestEsrch = 3, GuestEdeadlk = 11;
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (thread->tid != tid || GuestThreadEnded(thread)) continue;
         const KernelCpumask clipped = mask & registry.processAffinity;
@@ -1002,7 +1002,7 @@ int SetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask mask
 
 bool LiveGuestThreadExists(std::int64_t tid) {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (!GuestThreadEnded(thread) && thread->tid == tid) return true;
     }
@@ -1011,7 +1011,7 @@ bool LiveGuestThreadExists(std::int64_t tid) {
 
 extern "C" bool LiveGuestThreadName_nid_no_patch(std::int64_t tid, char* name, std::size_t capacity) {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (GuestThreadEnded(thread) || thread->tid != tid) continue;
         if (capacity == 0) return true;
@@ -1027,7 +1027,7 @@ extern "C" bool LiveGuestThreadName_nid_no_patch(std::int64_t tid, char* name, s
 std::vector<LiveGuestThreadName> LiveGuestThreadNames() {
     scePthreadSelf();
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     std::vector<LiveGuestThreadName> threads;
     for (const auto& [id, thread] : registry.threads) {
         if (GuestThreadEnded(thread)) continue;
@@ -1039,7 +1039,7 @@ std::vector<LiveGuestThreadName> LiveGuestThreadNames() {
 
 bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     const auto found = registry.threads.find(cpuClockThread);
     if (found == registry.threads.end())
         return false;
@@ -1076,7 +1076,7 @@ bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
 bool GuestProcessCpuTimes_nid_no_patch(std::uint64_t* userNanos, std::uint64_t* systemNanos) {
     if (userNanos == nullptr || systemNanos == nullptr) return false;
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     for (const auto& entry : registry.threads) {
         auto* thread = entry.second;
         if (!thread->cpuClockRetired && GuestThreadEnded(thread)) {
@@ -1177,7 +1177,7 @@ static void finishThread(PthreadPrivate* self, void* retval) {
     ThreadLifecycle::ReleaseRobustUmutexes();
     {
         auto& registry = CpuClocks();
-        std::lock_guard lock(registry.lock);
+        TimedWait::DeferredDeliveryLock lock(registry.lock);
         RetireGuestThreadCpu(registry, self);
     }
     {
@@ -1499,7 +1499,7 @@ extern "C" void SuspendAllGuestThreads_nid_no_patch() {
     const SuspendAllSlot slot(self);
     auto& registry = CpuClocks();
     {
-        std::lock_guard lock(registry.lock);
+        TimedWait::DeferredDeliveryLock lock(registry.lock);
         for (const auto& [id, thread] : registry.threads) {
             if (thread != self && !thread->_finished.load(std::memory_order_acquire)) thread->suspended.store(true, std::memory_order_seq_cst);
         }
@@ -1510,7 +1510,7 @@ extern "C" void SuspendAllGuestThreads_nid_no_patch() {
         int pendingId = 0;
         SuspendMark mark;
         {
-            std::lock_guard lock(registry.lock);
+            TimedWait::DeferredDeliveryLock lock(registry.lock);
             for (const auto& [id, thread] : registry.threads) {
                 if (thread == self || thread->_finished.load(std::memory_order_acquire)) continue;
                 if (std::find(exited.begin(), exited.end(), id) != exited.end()) continue;
@@ -1968,6 +1968,10 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     std::optional<TimedWait::DeliveryDeferral> joinDelivery;
     {
+        struct DeliverAfterJoinLock {
+            ~DeliverAfterJoinLock() { TimedWait::DeliverDeferred(); }
+        } deliverAfterJoinLock;
+        const TimedWait::DeliveryDeferral joinLockDeferral;
         std::unique_lock lock(thread->_join_mtx);
         if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
         if (thread->_joined.load(std::memory_order_acquire)) return SCE_KERNEL_ERROR_ESRCH;
@@ -2314,7 +2318,7 @@ int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
 int APS5_VABI scePthreadSetaffinity(Pthread thread, KernelCpumask mask) {
     if (!thread || mask == 0) return SCE_KERNEL_ERROR_EINVAL;
     auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
+    TimedWait::DeferredDeliveryLock lock(registry.lock);
     bool found = false;
     for (const auto& [id, registered] : registry.threads) {
         if (registered == thread) {

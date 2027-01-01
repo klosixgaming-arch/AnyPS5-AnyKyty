@@ -1591,7 +1591,6 @@ bool ArmReturn(const mcontext_t& host, const PthreadPrivate* self) {
         const bool validChain = nextFp == 0 ||
             ((nextFp & (sizeof(std::uintptr_t) - 1)) == 0 && nextFp > fp &&
              nextFp <= stackHigh - 2 * sizeof(std::uintptr_t));
-        if (!validChain) break;
         walkedFrame = true;
         const auto returnSlot = fp + sizeof(std::uintptr_t);
         const auto returnIp = *reinterpret_cast<const std::uintptr_t*>(returnSlot);
@@ -1600,7 +1599,7 @@ bool ArmReturn(const mcontext_t& host, const PthreadPrivate* self) {
             return true;
         }
         if (returnIp >= stackLow && returnIp < stackHigh) {
-            if (nextFp <= fp) break;
+            if (!validChain || nextFp <= fp) break;
             fp = nextFp;
             continue;
         }
@@ -1609,7 +1608,7 @@ bool ArmReturn(const mcontext_t& host, const PthreadPrivate* self) {
             target = returnIp;
             break;
         }
-        if (nextFp <= fp) break;
+        if (!validChain || nextFp <= fp) break;
         fp = nextFp;
     }
     if (slotAddress == 0 && !walkedFrame && (rsp & (sizeof(std::uintptr_t) - 1)) == 0 && rsp <= stackHigh - sizeof(std::uintptr_t)) {
@@ -1818,8 +1817,10 @@ bool ReturnSiteInSegment(std::uintptr_t at, std::uintptr_t segmentStart) {
     const auto* code = reinterpret_cast<const std::uint8_t*>(at);
     const auto callModrm = [](std::uint8_t modrm) { return (modrm & 0x38u) == 0x10u; };
     if (available >= 5 && code[-5] == 0xe8u) return true;
-    if (available >= 2 && code[-2] == 0xffu && callModrm(code[-1]) && (code[-1] & 0xc0u) == 0xc0u) return true;
+    if (available >= 2 && code[-2] == 0xffu && callModrm(code[-1]) &&
+        ((code[-1] & 0xc0u) == 0xc0u || ((code[-1] & 0xc0u) == 0x00u && (code[-1] & 0x07u) != 4u && (code[-1] & 0x07u) != 5u))) return true;
     if (available >= 3 && code[-3] == 0xffu && callModrm(code[-2])) return true;
+    if (available >= 4 && code[-4] == 0xffu && callModrm(code[-3])) return true;
     if (available >= 6 && code[-6] == 0xffu && callModrm(code[-5])) return true;
     return available >= 7 && code[-7] == 0xffu && callModrm(code[-6]);
 }
