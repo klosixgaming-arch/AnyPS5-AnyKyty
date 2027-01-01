@@ -27,15 +27,23 @@ inline constexpr uint32_t FragmentDescriptorSet         = 2;
 class StoreFile {
 public:
 	[[nodiscard]] static std::shared_ptr<const StoreFile> Open(const std::filesystem::path& path);
-	StoreFile() = default;
+#if defined(_WIN32)
+	explicit StoreFile(void* handle): m_handle(handle) {}
+#else
+	explicit StoreFile(int fd): m_fd(fd) {}
+#endif
+	~StoreFile();
 	StoreFile(const StoreFile&)            = delete;
 	StoreFile& operator=(const StoreFile&) = delete;
 
 	[[nodiscard]] bool Read(uint64_t offset, std::span<uint8_t> bytes) const;
 
 private:
-	mutable std::mutex   m_mutex;
-	mutable Common::File m_file;
+#if defined(_WIN32)
+	void* m_handle = nullptr;
+#else
+	int   m_fd     = -1;
+#endif
 };
 
 class StoredSpirv;
@@ -59,7 +67,6 @@ public:
 private:
 #if defined(_WIN32)
 	void*                 m_handle = nullptr;
-	mutable std::mutex    m_io_mutex;
 #else
 	int                   m_fd = -1;
 #endif

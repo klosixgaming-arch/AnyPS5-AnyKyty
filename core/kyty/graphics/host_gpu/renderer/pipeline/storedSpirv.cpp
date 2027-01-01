@@ -9,10 +9,7 @@
 #include <xxhash.h>
 #include <zstd.h>
 
-#if defined(__linux__)
-#include <fcntl.h>
-#include <unistd.h>
-#elif defined(_WIN32)
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -20,6 +17,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -268,19 +269,87 @@ vk::ShaderModule CompileStageSPV(std::span<const uint32_t> code, vk::Device devi
 	return CompileSPV(fragment.empty() ? active : std::span<const uint32_t>(fragment), device);
 }
 
+namespace {
+
+#if defined(_WIN32)
+bool OverlappedIo(void* raw_handle, uint64_t offset, void* data, size_t size, bool write) {
+	if (size == 0u) return true;
+	const auto handle = static_cast<HANDLE>(raw_handle);
+	if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return false;
+	const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	if (event == nullptr) return false;
+	struct EventGuard {
+		HANDLE h;
+		~EventGuard() { CloseHandle(h); }
+	} guard {event};
+	auto* bytes = static_cast<uint8_t*>(data);
+	for (size_t done = 0; done < size;) {
+		const uint64_t pos   = offset + done;
+		const DWORD    chunk = static_cast<DWORD>(std::min<size_t>(size - done, 0x40000000u));
+		OVERLAPPED     ov {};
+		ov.Offset     = static_cast<DWORD>(pos & 0xffffffffu);
+		ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
+		ov.hEvent     = event;
+		DWORD transferred = 0;
+		const BOOL ok = write ? WriteFile(handle, bytes + done, chunk, &transferred, &ov)
+		                      : ReadFile(handle, bytes + done, chunk, &transferred, &ov);
+		if (!ok) {
+			if (GetLastError() != ERROR_IO_PENDING) return false;
+			if (!GetOverlappedResult(handle, &ov, &transferred, TRUE)) return false;
+		}
+		if (transferred == 0) return false;
+		done += static_cast<size_t>(transferred);
+	}
+	return true;
+}
+#endif
+
+}
+
+#if defined(_WIN32)
 std::shared_ptr<const StoreFile> StoreFile::Open(const std::filesystem::path& path) {
-	auto file = std::make_shared<StoreFile>();
-	if (!file->m_file.Open(path, Common::File::Mode::Read) || file->m_file.IsInvalid()) return nullptr;
-	return file;
+	const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ,
+	                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+	                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) return nullptr;
+	return std::make_shared<StoreFile>(static_cast<void*>(handle));
+}
+
+StoreFile::~StoreFile() {
+	if (m_handle != nullptr && m_handle != INVALID_HANDLE_VALUE) {
+		CloseHandle(static_cast<HANDLE>(m_handle));
+		m_handle = nullptr;
+	}
 }
 
 bool StoreFile::Read(uint64_t offset, std::span<uint8_t> bytes) const {
-	std::scoped_lock lock(m_mutex);
-	uint32_t read = 0;
-	if (bytes.size() > UINT32_MAX || !m_file.Seek(offset)) return false;
-	m_file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
-	return read == bytes.size();
+	return OverlappedIo(m_handle, offset, bytes.data(), bytes.size(), false);
 }
+#else
+std::shared_ptr<const StoreFile> StoreFile::Open(const std::filesystem::path& path) {
+	const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return nullptr;
+	return std::make_shared<StoreFile>(fd);
+}
+
+StoreFile::~StoreFile() {
+	if (m_fd >= 0) {
+		close(m_fd);
+		m_fd = -1;
+	}
+}
+
+bool StoreFile::Read(uint64_t offset, std::span<uint8_t> bytes) const {
+	if (m_fd < 0) return false;
+	for (size_t done = 0; done < bytes.size();) {
+		const auto read = pread(m_fd, bytes.data() + done, bytes.size() - done, static_cast<off_t>(offset + done));
+		if (read < 0 && errno == EINTR) continue;
+		if (read <= 0) return false;
+		done += static_cast<size_t>(read);
+	}
+	return true;
+}
+#endif
 
 namespace {
 
@@ -332,6 +401,7 @@ std::shared_ptr<StoredSpirv> SpirvSpill::Keep(std::span<const uint32_t> spirv, b
 	const auto offset   = m_end.fetch_add(reserved, std::memory_order_relaxed);
 	for (size_t done = 0; done < size;) {
 		const auto written = pwrite(m_fd, frame.data() + done, size - done, static_cast<off_t>(offset + done));
+		if (written < 0 && errno == EINTR) continue;
 		if (written <= 0) return nullptr;
 		done += static_cast<size_t>(written);
 	}
@@ -345,6 +415,7 @@ std::shared_ptr<StoredSpirv> SpirvSpill::Keep(std::span<const uint32_t> spirv, b
 bool SpirvSpill::Read(uint64_t offset, std::span<uint8_t> bytes) const {
 	for (size_t done = 0; done < bytes.size();) {
 		const auto read = pread(m_fd, bytes.data() + done, bytes.size() - done, static_cast<off_t>(offset + done));
+		if (read < 0 && errno == EINTR) continue;
 		if (read <= 0) return false;
 		done += static_cast<size_t>(read);
 	}
@@ -366,7 +437,8 @@ std::shared_ptr<SpirvSpill> SpirvSpill::Open(const std::filesystem::path& direct
 		const auto tick = static_cast<uint64_t>(GetTickCount64());
 		const auto path = directory / fmt::format("kyty-spirv-spill-{}-{}-{}.tmp", pid, tick, id);
 		const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-		                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+		                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED,
+		                                  nullptr);
 		if (handle != INVALID_HANDLE_VALUE) {
 			return std::make_shared<SpirvSpill>(static_cast<void*>(handle));
 		}
@@ -395,43 +467,15 @@ std::shared_ptr<StoredSpirv> SpirvSpill::Keep(std::span<const uint32_t> spirv, b
 	if (ZSTD_isError(size) || size > UINT32_MAX) return nullptr;
 	const auto reserved = (size + SpillAlignment - 1) / SpillAlignment * SpillAlignment;
 	const auto offset   = m_end.fetch_add(reserved, std::memory_order_relaxed);
-	{
-		std::scoped_lock lock(m_io_mutex);
-		const auto       handle = static_cast<HANDLE>(m_handle);
-		for (size_t done = 0; done < size;) {
-			const uint64_t pos   = offset + done;
-			const DWORD    chunk = static_cast<DWORD>(std::min<size_t>(size - done, 0x40000000u));
-			OVERLAPPED     ov {};
-			ov.Offset     = static_cast<DWORD>(pos & 0xffffffffu);
-			ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
-			DWORD written = 0;
-			if (!WriteFile(handle, frame.data() + done, chunk, &written, &ov) || written == 0) {
-				return nullptr;
-			}
-			done += static_cast<size_t>(written);
-		}
+	if (!OverlappedIo(m_handle, offset, frame.data(), size, true)) {
+		return nullptr;
 	}
 	return std::make_shared<StoredSpirv>(shared_from_this(), offset, static_cast<uint32_t>(size),
 	                                     XXH3_64bits(frame.data(), size), &DecodeSpilled, split);
 }
 
 bool SpirvSpill::Read(uint64_t offset, std::span<uint8_t> bytes) const {
-	if (m_handle == nullptr || m_handle == INVALID_HANDLE_VALUE) return false;
-	std::scoped_lock lock(m_io_mutex);
-	const auto       handle = static_cast<HANDLE>(m_handle);
-	for (size_t done = 0; done < bytes.size();) {
-		const uint64_t pos   = offset + done;
-		const DWORD    chunk = static_cast<DWORD>(std::min<size_t>(bytes.size() - done, 0x40000000u));
-		OVERLAPPED     ov {};
-		ov.Offset     = static_cast<DWORD>(pos & 0xffffffffu);
-		ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
-		DWORD read    = 0;
-		if (!ReadFile(handle, bytes.data() + done, chunk, &read, &ov) || read == 0) {
-			return false;
-		}
-		done += static_cast<size_t>(read);
-	}
-	return true;
+	return OverlappedIo(m_handle, offset, bytes.data(), bytes.size(), false);
 }
 #else
 std::shared_ptr<SpirvSpill> SpirvSpill::Open(const std::filesystem::path&) {
