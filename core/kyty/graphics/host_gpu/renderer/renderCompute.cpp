@@ -579,7 +579,9 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			FlushDeferredDispatchBarrier();
 			const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
 			                                       view.base_layer, 1};
-			cache.ClearImage(command, binding.image_id, view.format, range, clear);
+			if (!cache.ClearImage(command, binding.image_id, view.format, range, clear)) {
+				return false;
+			}
 		} else {
 			FlushDeferredDispatchBarrier();
 			const vk::Rect2D rect {{static_cast<int32_t>(off_x), static_cast<int32_t>(off_y)},
@@ -589,7 +591,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 				return false;
 			}
 		}
-		cache.TrackImageDownload(binding.image_id, image);
+		cache.TrackImageDownload(binding.image_id, cache.GetImage(binding.image_id));
 		return true;
 	}
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Image) {
@@ -633,8 +635,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		                                       1, view.base_layer, view.layer_count};
 		vk::ClearValue clear {};
 		clear.depthStencil = vk::ClearDepthStencilValue {0.0f, fill.value};
-		cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
-		return true;
+		return cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
 	}
 	ShaderBufferResource descriptor;
 	uint32_t             packed_clear = 0;

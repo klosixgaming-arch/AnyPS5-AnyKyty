@@ -3338,7 +3338,9 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	}
 
 	auto& cache = m_context.GetTextureCache();
-	cache.MarkGpuWritten(dst.image_id);
+	if (!cache.MarkGpuWritten(dst.image_id)) {
+		return true;
+	}
 	auto& source      = cache.GetImage(src.image_id);
 	auto& destination = cache.GetImage(dst.image_id);
 	destination.Resolve(source,
