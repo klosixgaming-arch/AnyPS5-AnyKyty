@@ -5014,10 +5014,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 	const auto  cur_frame        = m_context.FrameNumber();
 	const auto  cur_mapping      = m_context.MappingEpoch();
 	const auto  cur_backing      = LibKernel::Memory::BackingEpoch();
-	uint64_t    cur_registration = cache.RegistrationEpoch();
 	const auto  stream_handle    = cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
 	auto* const mirror           = cache.GetGuestMirror();
-	auto*       current_mirror   = cache.MirrorBuffer();
 	if (m_compute_buffer_view_gen == 0u || cur_frame != m_compute_buffer_view_frame ||
 	    cur_mapping != m_compute_buffer_view_mapping || cur_backing != m_compute_buffer_view_backing) {
 		if (++m_compute_buffer_view_gen == 0u) {
@@ -5098,11 +5096,13 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 						if (m_context.HasReplayedWrites()) {
 							m_context.ApplyReplayedWrites(lookup_addr, lookup_size);
 						}
+						auto* const    current_mirror = cache.MirrorBuffer();
+						const uint64_t cur_reg        = cache.RegistrationEpoch();
 						if (mirror != nullptr && current_mirror != nullptr && !mirror->HasSpoiled() &&
 						    mirror->Starved() == 0 && entry.view.buffer == current_mirror->Handle() &&
-						    (entry.registration == cur_registration ||
+						    (entry.registration == cur_reg ||
 						     cache.RangeRegistrationUnchanged(lookup_addr, lookup_size, entry.registration))) {
-							entry.registration            = cur_registration;
+							entry.registration            = cur_reg;
 							const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 							bool           cpu_clean      = entry.global_cpu_epoch == cur_global_cpu;
 							if (!cpu_clean && !cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
@@ -5144,8 +5144,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				}
 				prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
 				                                             use_proven_writes, reach);
-				cur_registration               = cache.RegistrationEpoch();
-				current_mirror                 = cache.MirrorBuffer();
+				const uint64_t insert_registration = cache.RegistrationEpoch();
+				auto* const    current_mirror      = cache.MirrorBuffer();
 				if (use_ro_cache && mirror != nullptr && current_mirror != nullptr &&
 				    prepared.buffers[index].buffer == current_mirror->Handle() &&
 				    prepared.buffers[index].buffer != stream_handle) {
@@ -5175,7 +5175,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 						    .gpu_epoch        = cache.GpuWriteGeneration(),
 						    .cpu_epoch        = insert_cpu_epoch,
 						    .global_cpu_epoch = insert_global_cpu,
-						    .registration     = cur_registration,
+						    .registration     = insert_registration,
 						    .generation       = m_compute_buffer_view_gen,
 						    .flags            = flags,
 						    .offset           = buffer_offset,

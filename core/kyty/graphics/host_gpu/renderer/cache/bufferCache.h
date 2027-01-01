@@ -121,11 +121,17 @@ public:
 		if (size == 0) {
 			return 0;
 		}
+		if (vaddr > UINT64_MAX - (size - 1)) {
+			return RegistrationEpoch();
+		}
 		const auto first = vaddr / TRACKER_REGION_SIZE;
 		const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
-		uint64_t   epoch = 0;
+		if (last >= TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE) {
+			return RegistrationEpoch();
+		}
+		uint64_t epoch = 0;
 		for (auto region = first; region <= last; ++region) {
-			epoch = std::max(epoch, RegionRegistrationEpoch(region * TRACKER_REGION_SIZE));
+			epoch = std::max(epoch, m_region_registrations[region].load(std::memory_order_acquire));
 		}
 		return epoch;
 	}
@@ -133,10 +139,16 @@ public:
 		if (size == 0) {
 			return true;
 		}
+		if (vaddr > UINT64_MAX - (size - 1)) {
+			return since_epoch >= RegistrationEpoch();
+		}
 		const auto first = vaddr / TRACKER_REGION_SIZE;
 		const auto last  = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+		if (last >= TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE) {
+			return since_epoch >= RegistrationEpoch();
+		}
 		for (auto region = first; region <= last; ++region) {
-			if (RegionRegistrationEpoch(region * TRACKER_REGION_SIZE) > since_epoch) {
+			if (m_region_registrations[region].load(std::memory_order_acquire) > since_epoch) {
 				return false;
 			}
 		}
