@@ -1123,7 +1123,7 @@ void TextureCache::NoteSettledMetadata(GuestRange range) {
 
 void TextureCache::ForgetSettledMetadata(uint64_t vaddr, uint64_t size, bool force) {
 	if (m_settled.Forget(vaddr, size, force)) {
-		m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+		m_meta_epoch.fetch_add(1, std::memory_order_release);
 	}
 }
 
@@ -1523,7 +1523,7 @@ void TextureCache::DeleteImage(ImageId id) {
 		if (metadata != m_surface_metas.end() && metadata->second.owner == id) {
 			m_surface_metas.erase(metadata);
 			UpdateSurfaceMetaBoundsLocked();
-			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+			m_meta_epoch.fetch_add(1, std::memory_order_release);
 		}
 	}
 	UnregisterImage(id);
@@ -2491,7 +2491,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, const Imag
 			meta->second.owner = replacement_id;
 			SyncPendingHtileClear(replacement, meta->second);
 			UpdateSurfaceMetaBoundsLocked();
-			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+			m_meta_epoch.fetch_add(1, std::memory_order_release);
 		}
 	}
 	if (cached.depth_id || cached.backing.samples != 1 || replacement.backing.samples != 1 ||
@@ -3304,7 +3304,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			if (erased || (meta_changed && !m_surface_metas.empty())) {
 				UpdateSurfaceMetaBoundsLocked();
 			}
-			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+			m_meta_epoch.fetch_add(1, std::memory_order_release);
 		}
 		if (range.size == 0 || view.level_count != 1) {
 			return;
@@ -4390,7 +4390,7 @@ void TextureCache::ParkImage(ImageId id) {
 			}
 			m_surface_metas.erase(meta);
 			UpdateSurfaceMetaBoundsLocked();
-			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+			m_meta_epoch.fetch_add(1, std::memory_order_release);
 		}
 	}
 	UnregisterImage(id);
@@ -5765,7 +5765,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 		metadata->second.clear_value = clear;
 		UpdateSurfaceMetaBoundsLocked();
 		SyncPendingHtileClear(image, metadata->second);
-		m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+		m_meta_epoch.fetch_add(1, std::memory_order_release);
 	} else {
 		image.pending_htile_clear.store(false, std::memory_order_release);
 		if (metadata_changed && !m_surface_metas.empty()) {
@@ -7335,7 +7335,7 @@ bool TextureCache::ClearMeta(GuestRange written) {
 	SyncPendingHtileClear(owner, *meta);
 	++owner.write_count;
 	owner.HeapChanged();
-	m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+	m_meta_epoch.fetch_add(1, std::memory_order_release);
 	return true;
 }
 
@@ -7371,7 +7371,7 @@ bool TextureCache::ConsumeHtileClear(ImageId id, const ImageViewInfo& view) {
 				mask.reset(layer);
 			}
 			SyncPendingHtileClear(image, *meta);
-			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+			m_meta_epoch.fetch_add(1, std::memory_order_release);
 			return true;
 		}
 	}
@@ -7425,7 +7425,7 @@ void TextureCache::MaterializeHtileClear(ImageId id, uint32_t first_layer, uint3
 	}
 	if (cleared) {
 		SyncPendingHtileClear(*cur_image, *meta);
-		m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+		m_meta_epoch.fetch_add(1, std::memory_order_release);
 	}
 }
 
@@ -7867,7 +7867,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	}
 	DisarmDccMetadataWatch(address, size, true);
 	DropPendingMetaClears(address, size);
-	m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+	m_meta_epoch.fetch_add(1, std::memory_order_release);
 	Common::SmallVector<ImageId, 16> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
 	for (const auto id: deleted_images) {

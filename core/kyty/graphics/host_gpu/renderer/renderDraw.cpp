@@ -841,9 +841,11 @@ struct RenderExecutor::RenderTargetMemo {
 
 	bool pending = false;
 	bool                                                           valid                = false;
-	uint64_t                                                       tick                 = 0;
-	uint64_t                                                       image_set_epoch      = 0;
-	uint64_t                                                       gpu_write_generation = 0;
+	uint64_t                                                       tick                     = 0;
+	uint64_t                                                       image_set_epoch          = 0;
+	uint64_t                                                       gpu_write_generation     = 0;
+	uint64_t                                                       verified_images_epoch    = 0;
+	uint64_t                                                       verified_cpu_dirty_epoch = 0;
 	std::array<MetadataEpoch, RENDER_COLOR_ATTACHMENTS_MAX + 1>    metadata {};
 	uint32_t                                                       metadata_count = 0;
 	std::array<ImageLookupState, RENDER_COLOR_ATTACHMENTS_MAX + 2> images {};
@@ -901,12 +903,18 @@ void RenderExecutor::CaptureRenderTargetKey(const HW::Context& hw, uint32_t mrt_
 }
 
 bool RenderExecutor::RenderTargetMemoCurrent() {
-	const auto& memo  = *m_render_target_memo;
-	auto&       cache = m_context.GetTextureCache();
+	auto& memo  = *m_render_target_memo;
+	auto& cache = m_context.GetTextureCache();
 	if (memo.tick != m_context.GetCommandScheduler().CurrentTick() ||
 	    memo.image_set_epoch != cache.ImageSetEpoch() ||
 	    memo.gpu_write_generation != m_context.GetBufferCache().GpuWriteGeneration()) {
 		return false;
+	}
+	const uint64_t cur_images_epoch    = cache.ImagesEpoch();
+	const uint64_t cur_cpu_dirty_epoch = RegionManager::CpuDirtyEpoch();
+	if (cur_images_epoch == memo.verified_images_epoch &&
+	    (memo.metadata_count == 0 || cur_cpu_dirty_epoch == memo.verified_cpu_dirty_epoch)) {
+		return true;
 	}
 	for (uint32_t i = 0; i < memo.image_count; i++) {
 		const auto& state = memo.images[i];
@@ -924,6 +932,8 @@ bool RenderExecutor::RenderTargetMemoCurrent() {
 			return false;
 		}
 	}
+	memo.verified_images_epoch    = cur_images_epoch;
+	memo.verified_cpu_dirty_epoch = cur_cpu_dirty_epoch;
 	return true;
 }
 
@@ -978,10 +988,12 @@ void RenderExecutor::StoreRenderTargetMemo(const RenderColorInfo* colors, uint32
 	if (depth.depth_clear_enable || depth.load_clear_aspects || depth.stencil_clear_enable) {
 		return;
 	}
-	auto& cache             = m_context.GetTextureCache();
-	auto& buffers           = m_context.GetBufferCache();
-	memo.metadata_count     = 0;
-	memo.image_count        = 0;
+	auto&          cache                  = m_context.GetTextureCache();
+	auto&          buffers                = m_context.GetBufferCache();
+	const uint64_t snap_images_epoch      = cache.ImagesEpoch();
+	const uint64_t snap_cpu_dirty_epoch   = RegionManager::CpuDirtyEpoch();
+	memo.metadata_count                   = 0;
+	memo.image_count                      = 0;
 	const auto add_metadata = [&](const ImageInfo& info) {
 		if (info.metadata.kind == ImageMetadataKind::None || info.metadata.range.Empty()) {
 			return true;
@@ -1014,10 +1026,12 @@ void RenderExecutor::StoreRenderTargetMemo(const RenderColorInfo* colors, uint32
 	memo.draw_targets.color_count = color_count;
 	memo.draw_targets.depth       = depth;
 	memo.depth_view               = depth_view;
-	memo.tick                 = m_context.GetCommandScheduler().CurrentTick();
-	memo.image_set_epoch      = cache.ImageSetEpoch();
-	memo.gpu_write_generation = buffers.GpuWriteGeneration();
-	memo.valid                = true;
+	memo.tick                     = m_context.GetCommandScheduler().CurrentTick();
+	memo.image_set_epoch          = cache.ImageSetEpoch();
+	memo.gpu_write_generation     = buffers.GpuWriteGeneration();
+	memo.verified_images_epoch    = snap_images_epoch;
+	memo.verified_cpu_dirty_epoch = snap_cpu_dirty_epoch;
+	memo.valid                    = true;
 }
 
 static void ResetDrawRenderState(DrawRenderState& state, bool tessellation_stages) {

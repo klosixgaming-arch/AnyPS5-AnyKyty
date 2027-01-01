@@ -214,6 +214,10 @@ public:
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 	}
 
+	static void BumpCpuDirtyEpoch() noexcept {
+		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
+	}
+
 	[[nodiscard]] static uint64_t CpuDirtyEpoch() {
 		TrackerTrace::Call trace(TrackerTrace::Op::CpuDirtyEpoch);
 		const auto result = s_cpu_dirty_epoch.load(std::memory_order_acquire);

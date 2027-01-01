@@ -45,7 +45,20 @@ struct RenderState {
 	uint32_t                                                   num_layers            = 1;
 	uint32_t                                                   num_color_attachments = 0;
 
-	bool operator==(const RenderState&) const = default;
+	bool operator==(const RenderState& other) const {
+		if (width != other.width || height != other.height || num_layers != other.num_layers ||
+		    num_color_attachments != other.num_color_attachments ||
+		    !(depth_stencil_attachment == other.depth_stencil_attachment)) {
+			return false;
+		}
+		const uint32_t count = std::min<uint32_t>(num_color_attachments, RENDER_COLOR_ATTACHMENTS_MAX);
+		for (uint32_t i = 0; i < count; i++) {
+			if (!(color_attachments[i] == other.color_attachments[i])) {
+				return false;
+			}
+		}
+		return true;
+	}
 };
 
 [[nodiscard]] inline constexpr uint32_t render_sample_count(uint32_t encoded_samples) {

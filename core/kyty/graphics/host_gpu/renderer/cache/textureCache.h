@@ -233,7 +233,7 @@ public:
 	[[nodiscard]] uint64_t MemoryBudget() const noexcept { return m_memory_budget; }
 	[[nodiscard]] bool     CriticalPressure() const noexcept { return m_critical_pressure; }
 	[[nodiscard]] uint64_t ImagesEpoch() const {
-		return Image::StateEpoch() + m_image_set_epoch + m_meta_epoch.load(std::memory_order_relaxed) +
+		return Image::StateEpoch() + m_image_set_epoch + m_meta_epoch.load(std::memory_order_acquire) +
 		       Image::CpuDirtyEpoch();
 	}
 	std::atomic<uint64_t> m_meta_epoch {0};
