@@ -49,6 +49,7 @@ const char* GuestWriteWatchUnavailableReason_nid_postfix();
 void GuestWriteWatchRegister_nid_postfix(const void* pointer, std::size_t bytes);
 bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t bytes, bool keepAliases = false);
 bool GuestWriteWatchAlias_nid_postfix(const void* first, const void* second, std::size_t bytes);
+void GuestWriteWatchHandOverWrites_nid_postfix(std::uintptr_t address, std::size_t bytes);
 bool GuestWriteWatchCovers_nid_postfix(std::uintptr_t address, std::size_t bytes);
 bool GuestWriteWatchOverlaps_nid_postfix(std::uintptr_t address, std::size_t bytes);
 bool GuestWriteWatchBeginPublication_nid_no_patch(std::uintptr_t address, std::size_t bytes);
@@ -94,6 +95,7 @@ void GuestWriteWatchSetGpuFaultHandler_nid_no_patch(GpuFaultHandler handler);
 #endif
 void GuestWriteWatchRearmReadTraps_nid_postfix();
 std::uint64_t GuestWriteWatchReadTrapGeneration_nid_postfix();
+std::uint64_t GuestWriteWatchReadTrapChanges_nid_postfix();
 bool GuestWriteWatchAwaitsReadTrap_nid_postfix(std::uint64_t thread);
 bool GuestWriteWatchBeginUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestWriteWatchEndUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);

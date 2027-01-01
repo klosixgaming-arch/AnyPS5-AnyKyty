@@ -16,6 +16,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `ANYPS5_NID_PATCHER` | path | `core/libs/nid/tests/test_symbol_versions.py` |  | path of the `nid_patcher` executable the NID symbol-version test runs; read after a `nid_patcher` argument and before `NID_PATCHER` and the build directory |
 | `ANYPS5_POSIX_SPAWN_ROLE` | string | `core/libs/tests/GuestPosixSpawn.cpp` |  | role of the test's own copy spawned as a `posix_spawn` child, which exits or sleeps on it and otherwise fails |
 | `ANYPS5_SUBTITLES` | string | `core/libs/prx/libSceUserService/Export.cpp` | unset | the player's subtitles game preset returned by sceUserServiceGetGamePresets: unset or empty leaves it at 0 (not specified), `on` reports 2 (show subtitles), `off` reports 1 (hide them), in any letter case; any other value throws |
+| `ANYPS5_TEST_LARGE_FILE_DIRECTORY` | path | `core/libs/tests/GuestFileVector.cpp` |  | existing directory in which the `guest_file_vector_large_*` tests create their file, up to 2,176 MiB of real data on Windows, where the volume must support sparse files (NTFS does, exFAT does not); unset or empty uses the current directory, and a directory that is missing or not writable fails the test |
 | `ANYPS5_USER_NAME` | string | `core/libs/prx/libSceUserService/UserService.hpp` | Player | user name returned by sceUserServiceGetUserName, at most 16 bytes |
 | `ANYPS5_TEST_QUOTED_ARGV0` | presence | `core/libs/tests/GuestLoadExecHost.cpp` |  | makes the load-exec test's first argument one with quotes, a backslash and non-ASCII text |
 | `ANYPS5_DEBUG_NIDS` | string | `core/libs/prx/libc/src/DebugNidBreakpoints.cpp` |  | comma-separated NIDs (11 base64 characters, as `ComputeNid` prints them) read once; malformed entries are reported with their text and skipped; the table holds 256 NIDs. Only the table is built: nothing pauses or reads commands yet |
@@ -90,6 +91,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 |------|------|--------|---------|-------------|
 | `ANYPS5_AUDIO_IN_DEVICE` | string | `core/libs/prx/libSceAudioIn/Export.cpp` | default | exact SDL capture-device name; unset, empty or `default` selects SDL's default; missing, duplicate or unopenable selected devices make AudioIn open return `0x8026010F`; read each time a port opens |
 | `ANYPS5_TEST_AUDIO_IN_OPEN_STALL_MS` | integer | `core/libs/prx/libSceAudioIn/Export.cpp` | 0 | test only: delays the SDL capture open by 0 to 10000 milliseconds so `guest_audio_in_open_stall` can check the 3 s fallback. Read on each open. Only decimal digits are accepted. Unset, empty, malformed and out-of-range values leave the delay at zero. |
+| `ANYPS5_TEST_AUDIO_IN_OPEN_THROW` | presence | `core/libs/prx/libSceAudioIn/Export.cpp` |  | test only: makes the SDL capture open throw `std::bad_alloc`, so the test can check that the reserved port slot is released. Read on each open. |
 
 ### libSceAudioOut
 

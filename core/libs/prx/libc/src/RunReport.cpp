@@ -677,7 +677,7 @@ bool RecipeVariableAllowed(std::string_view name) {
     const std::string_view matchingName = name;
 #endif
     if (!matchingName.starts_with("ANYPS5_") && !matchingName.starts_with("KYTY_")) return false;
-    for (const char* secret : {"TOKEN", "KEY", "PASSWORD", "PASSCODE", "SECRET", "CREDENTIAL", "COOKIE", "AUTH", "SESSION", "LOGIN"}) {
+    for (const char* secret : {"TOKEN", "KEY", "PASSWORD", "PASSCODE", "SECRET", "CREDENTIAL", "COOKIE", "AUTH", "SESSION", "LOGIN", "SERIAL"}) {
         if (upper.find(secret) != std::string::npos) return false;
     }
     return true;

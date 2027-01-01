@@ -1,4 +1,5 @@
 #include "prx/libSceFios2/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1918,6 +1920,65 @@ static std::string Resolve(std::int32_t flag, const std::string& path, std::size
     return result;
 }
 
+static void CheckOverlayReads() {
+    const std::string root = "fios2-overlay-" + std::to_string(std::random_device{}());
+    const std::string base = root + "/base";
+    const std::string low = root + "/low";
+    const std::string high = root + "/high";
+    const std::string file = base + "/state";
+    REQUIRE(std::filesystem::create_directory(root));
+    for (const auto& path : {base, low, high}) REQUIRE(std::filesystem::create_directory(path));
+    std::ofstream(file) << "base";
+    std::ofstream(low + "/state") << "low";
+    const auto checkRead = [](const std::string& path, const std::string& expected) {
+        char data[8]{};
+        const auto count = sceFiosFileReadSync(nullptr, path.c_str(), data, sizeof(data), 0);
+        REQUIRE(count == static_cast<SceFiosSize>(expected.size()) && std::string(data, expected.size()) == expected);
+    };
+    const auto check = [&](const std::string& source, const std::string& expected) {
+        REQUIRE(Resolve(0, file) == source + "/state");
+        checkRead(file, expected);
+        const int fd = sceKernelOpen(file.c_str(), 0, 0);
+        REQUIRE(fd >= 0);
+        char original[8]{};
+        REQUIRE(sceKernelRead(fd, original, sizeof(original)) == 4 && std::memcmp(original, "base", 4) == 0);
+        REQUIRE(sceKernelClose(fd) == 0);
+    };
+    check(base, "base");
+    for (bool highFirst : {false, true}) {
+        const auto first = highFirst ? AddOverlay(1, 2, base, high) : AddOverlay(1, 7, base, low);
+        if (highFirst) check(base, "base");
+        else check(low, "low");
+        const auto second = highFirst ? AddOverlay(1, 7, base, low) : AddOverlay(1, 2, base, high);
+        check(low, "low");
+        std::ofstream(high + "/state") << "high";
+        check(high, "high");
+        REQUIRE(std::filesystem::remove(high + "/state"));
+        check(low, "low");
+        REQUIRE(sceFiosOverlayRemove(highFirst ? second : first) == SCE_FIOS_OK);
+        check(base, "base");
+        std::ofstream(high + "/state") << "high";
+        check(high, "high");
+        REQUIRE(sceFiosOverlayRemove(highFirst ? first : second) == SCE_FIOS_OK);
+        check(base, "base");
+        REQUIRE(std::filesystem::remove(high + "/state"));
+    }
+    const auto relativeDestination = AddOverlay(1, 1, ".", low);
+    REQUIRE(Resolve(0, "state") == low + "/state");
+    REQUIRE(Resolve(0, ".") == low);
+    REQUIRE(Resolve(0, "/state") == "/state");
+    checkRead("./state", "low");
+    REQUIRE(sceFiosOverlayRemove(relativeDestination) == SCE_FIOS_OK);
+
+    const auto relativeSource = AddOverlay(0, 1, "/relative", "./");
+    REQUIRE(Resolve(0, "/relative") == ".");
+    REQUIRE(sceFiosDirectoryExistsSync(nullptr, "/relative"));
+    REQUIRE(Resolve(0, "/relative/" + file) == file);
+    checkRead("/relative/" + file, "base");
+    REQUIRE(sceFiosOverlayRemove(relativeSource) == SCE_FIOS_OK);
+    std::filesystem::remove_all(root);
+}
+
 static void CheckOverlayResolve(const std::string& directory) {
     const std::string base = directory + "/ovlbase";
     const std::string source = directory + "/ovlsrc";
@@ -2317,6 +2378,7 @@ int main(int argc, char** argv) {
     CheckAsyncPositionedVectors(directory.generic_string(), file);
     CheckFileHandles(directory.generic_string());
     CheckDirectories(directory.generic_string());
+    CheckOverlayReads();
     CheckOverlayResolve(directory.generic_string());
     CheckOverlayUpdates(directory.generic_string());
     CheckOverlayPathOperations(directory.generic_string());
