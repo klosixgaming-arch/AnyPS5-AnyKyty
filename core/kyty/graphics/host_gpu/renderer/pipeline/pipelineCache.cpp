@@ -2826,13 +2826,23 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				if (specialized && !runtime_buffers && !runtime_samplers &&
 				    refreshed.specialization.buffers.size() > refreshed.resource_plan->info.buffers.size() &&
 				    ShaderRecompiler::IR::HasIndirectBuffers(*refreshed.resource_plan)) {
+					const size_t extra_buffers =
+					    refreshed.specialization.buffers.size() - refreshed.resource_plan->info.buffers.size();
+					const bool prefer_proactive =
+					    extra_buffers >= 16u &&
+					    (m_graphics.subgroup_size == 0 || m_graphics.ComputeHostSubgroupSize() >= 32u);
 					const auto prepared = m_program_cache.find(WithRuntimeBuffers(entry->first));
-					if (prepared != m_program_cache.end() && !prepared->second.modules.empty())
-						return route_runtime_buffers();
+					if (prefer_proactive ||
+					    (prepared != m_program_cache.end() && !prepared->second.modules.empty())) {
+						if (const auto* served = route_runtime_buffers()) {
+							return served;
+						}
+						entry = m_program_cache.find(m_lookup_key);
+					}
 				}
 			}
-			if (specialized && !refreshed.failed_variants.empty() &&
-			    refreshed.Failed(refreshed.specialization, push_data_cursor)) {
+			if (entry != m_program_cache.end() && specialized && !entry->second.failed_variants.empty() &&
+			    entry->second.Failed(entry->second.specialization, push_data_cursor)) {
 				ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
 				Common::SkipLog::Fail(Common::SkipLog::Cause::FailedVariant, params.hash);
 				return nullptr;
@@ -3072,6 +3082,19 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (failed) return skip_failure(*entry->second.resource_plan);
 		}
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			if (!runtime_buffers && !runtime_samplers &&
+			    entry->second.specialization.buffers.size() >=
+			        entry->second.resource_plan->info.buffers.size() + 16u &&
+			    ShaderRecompiler::IR::HasIndirectBuffers(*entry->second.resource_plan) &&
+			    (m_graphics.subgroup_size == 0 || m_graphics.ComputeHostSubgroupSize() >= 32u)) {
+				if (const auto* served = route_runtime_buffers()) {
+					return served;
+				}
+				entry = m_program_cache.find(m_lookup_key);
+				if (entry == m_program_cache.end()) {
+					return nullptr;
+				}
+			}
 			if (const auto* prepared =
 			        RestoreLinkedModule(entry->first, entry->second, options, params.code, push_data_cursor)) {
 				return bind(*prepared);
