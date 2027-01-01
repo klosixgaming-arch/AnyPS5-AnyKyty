@@ -54,8 +54,9 @@ public:
 	static constexpr uint32_t PageBits        = 14;
 	static constexpr size_t   MaxBindsPerCall = 256;
 
-	static constexpr std::array<uint64_t, 10> DefaultSizes {864 * GiB, 832 * GiB, 800 * GiB, 768 * GiB, 704 * GiB,
-	                                                        640 * GiB, 512 * GiB, 256 * GiB, 128 * GiB, 64 * GiB};
+	static constexpr std::array<uint64_t, 12> DefaultSizes {864 * GiB, 832 * GiB, 800 * GiB, 768 * GiB, 704 * GiB,
+	                                                        640 * GiB, 512 * GiB, 256 * GiB, 128 * GiB, 64 * GiB,
+	                                                        2 * GiB,   1 * GiB};
 
 	struct ProbeResult {
 		uint64_t    size = 0;

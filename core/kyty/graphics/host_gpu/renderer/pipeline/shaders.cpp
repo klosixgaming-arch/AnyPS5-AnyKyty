@@ -3206,8 +3206,8 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
 	comp_shader_stage_info.module = module_use.Get();
 	comp_shader_stage_info.pName  = "main";
-	const auto wave_size = module.info.wave_size;
-	if (graphics.compute_subgroup_size_control_enabled &&
+	const auto wave_size = std::min(module.info.wave_size, graphics.ComputeHostSubgroupSize());
+	if (graphics.compute_subgroup_size_control_enabled && wave_size >= 32u &&
 	    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {
 		comp_subgroup_size.requiredSubgroupSize = wave_size;
 		comp_shader_stage_info.pNext            = &comp_subgroup_size;

@@ -69,6 +69,8 @@ struct GraphicContext {
 	bool                               present_fences_enabled                = false;
 	bool                               checkpoints_enabled                   = false;
 	bool                               buffer_marker_enabled                 = false;
+	bool                               device_fault_enabled                  = false;
+	bool                               image_view_min_lod_enabled            = false;
 	bool                               unified_image_layouts_enabled         = false;
 	bool                               maintenance4_enabled                  = false;
 	bool                               maintenance8_enabled                  = false;
@@ -229,11 +231,20 @@ struct GraphicContext {
 	}
 
 	[[nodiscard]] bool SupportsComputeWave64() const noexcept {
-		return subgroup_size == 64u || compute_subgroup_size_control_enabled;
+		return subgroup_size == 64u ||
+		       (compute_subgroup_size_control_enabled && min_subgroup_size <= 64u &&
+		        max_subgroup_size >= 64u);
 	}
 
 	[[nodiscard]] uint32_t ComputeHostSubgroupSize() const noexcept {
-		return SupportsComputeWave64() ? 64u : subgroup_size;
+		if (SupportsComputeWave64()) {
+			return 64u;
+		}
+		if (compute_subgroup_size_control_enabled && min_subgroup_size <= 32u &&
+		    max_subgroup_size >= 32u) {
+			return 32u;
+		}
+		return subgroup_size;
 	}
 
 	[[nodiscard]] vk::DeviceSize StorageMinAlignment() const {

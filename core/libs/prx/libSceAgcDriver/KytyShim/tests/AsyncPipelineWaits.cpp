@@ -4446,7 +4446,8 @@ extern "C" int RunKytyAsyncPipelineSigtermTest() {
 		std::string error;
 		if (!CreateHeadlessVulkan(device->graphics, nullptr, error)) {
 			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr &&
-			                      !error.starts_with("missing required Vulkan device extension ");
+			                      !error.starts_with("missing required Vulkan device extension ") &&
+			                      !error.starts_with("missing required Vulkan device feature ");
 			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", SigtermName, required ? "FAILED" : "skipped",
 			             error.c_str());
 			return required ? 1 : 77;
@@ -4474,7 +4475,8 @@ extern "C" int RunKytyAsyncPipelineWaitsTest() {
 			std::string error;
 			if (!CreateHeadlessVulkan(device.graphics, nullptr, error)) {
 				const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr &&
-				                      !error.starts_with("missing required Vulkan device extension ");
+				                      !error.starts_with("missing required Vulkan device extension ") &&
+				                      !error.starts_with("missing required Vulkan device feature ");
 				std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", Name, required ? "FAILED" : "skipped",
 				             error.c_str());
 				return required ? 1 : 77;
@@ -4603,7 +4605,8 @@ extern "C" int RunKytyFilteredManifestRestoreTest() {
 		std::string error;
 		if (!CreateHeadlessVulkan(device.graphics, nullptr, error)) {
 			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr &&
-			                      !error.starts_with("missing required Vulkan device extension ");
+			                      !error.starts_with("missing required Vulkan device extension ") &&
+			                      !error.starts_with("missing required Vulkan device feature ");
 			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", name, required ? "FAILED" : "skipped",
 			             error.c_str());
 			return required ? 1 : 77;
@@ -4789,7 +4792,8 @@ extern "C" int RunKytyMirroredComputeManifestTest() {
 		std::string error;
 		if (!CreateHeadlessVulkan(device.graphics, nullptr, error)) {
 			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr &&
-			                      !error.starts_with("missing required Vulkan device extension ");
+			                      !error.starts_with("missing required Vulkan device extension ") &&
+			                      !error.starts_with("missing required Vulkan device feature ");
 			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", name, required ? "FAILED" : "skipped",
 			             error.c_str());
 			return required ? 1 : 77;
