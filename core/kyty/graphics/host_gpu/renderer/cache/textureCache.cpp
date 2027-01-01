@@ -2790,15 +2790,22 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			}
 			return {merged_id};
 		}
-		EXIT("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
-		     " requested=%ux%u "
-		     "cached=%ux%u requested_size=0x%016" PRIx64 " cached_size=0x%016" PRIx64
-		     " type=%u/%u tile=%u/%u\n",
-		     requested.data.address, requested.resources.levels, requested.resources.layers,
-		     cached.info.resources.levels, cached.info.resources.layers, requested.data.size,
-		     cached.info.data.size, static_cast<uint32_t>(requested.type),
-		     static_cast<uint32_t>(cached.info.type), static_cast<uint32_t>(requested.tile_mode),
-		     static_cast<uint32_t>(cached.info.tile_mode));
+		static std::atomic<uint32_t> unresolvable_overlap_logs {0};
+		if (unresolvable_overlap_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+			LOGF("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
+			     " requested=%ux%u "
+			     "cached=%ux%u requested_size=0x%016" PRIx64 " cached_size=0x%016" PRIx64
+			     " type=%u/%u tile=%u/%u\n",
+			     requested.data.address, requested.resources.levels, requested.resources.layers,
+			     cached.info.resources.levels, cached.info.resources.layers, requested.data.size,
+			     cached.info.data.size, static_cast<uint32_t>(requested.type),
+			     static_cast<uint32_t>(cached.info.type), static_cast<uint32_t>(requested.tile_mode),
+			     static_cast<uint32_t>(cached.info.tile_mode));
+		}
+		if (safe_to_delete) {
+			FreeImage(cached_id);
+		}
+		return {merged_id};
 	}
 
 	const int32_t requested_mip = requested.MipOf(cached.info);
@@ -6636,7 +6643,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	MaterializeHtileClear(id);
 	const auto range = image.info.data;
 	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
+	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4), false);
 	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
 		return false;
 	}
@@ -7280,7 +7287,8 @@ TextureCache::MetaSlices TextureCache::FindMetaSlices(GuestRange written) {
 	}
 	--found;
 	const auto* owner = m_slot_images.try_get(found->second.owner);
-	if (owner == nullptr || owner->info.metadata.kind != ImageMetadataKind::Htile) {
+	if (owner == nullptr || !owner->registered || owner->info.metadata.kind != ImageMetadataKind::Htile ||
+	    !owner->info.IsDepth() || owner->depth_id) {
 		return {};
 	}
 	const auto range = owner->info.metadata.range;
@@ -7436,8 +7444,15 @@ bool TextureCache::CoversMeta(uint64_t address, uint64_t size) {
 	}
 	Common::ScopedLock lock {m_lock};
 	const auto slices = FindMetaSlices(written);
-	return slices.meta != nullptr &&
-	       written.End() <= m_slot_images[slices.meta->owner].info.metadata.range.End();
+	if (slices.meta == nullptr) {
+		return false;
+	}
+	const auto& owner  = m_slot_images[slices.meta->owner];
+	const auto  range  = owner.info.metadata.range;
+	const auto  layers = owner.info.resources.layers;
+	const auto  stride = layers == 0 ? 0 : range.size / layers;
+	return stride != 0 && (written.address - range.address) % stride == 0 &&
+	       written.End() <= range.End();
 }
 
 bool TextureCache::OverlapsSurfaceMetaLocked(uint64_t address, uint64_t size) const {

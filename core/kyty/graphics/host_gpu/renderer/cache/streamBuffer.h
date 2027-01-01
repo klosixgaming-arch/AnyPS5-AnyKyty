@@ -142,7 +142,8 @@ public:
 	[[nodiscard]] bool                          WouldWrap(uint64_t size, uint64_t alignment = 0) const;
 	void                                        ExtendWatch(uint64_t lap, uint64_t offset, uint64_t size, uint64_t tick);
 	[[nodiscard]] uint64_t                      LastMappedSize() const noexcept { return m_mapped_size; }
-	[[nodiscard]] Download                      MapDownload(uint64_t size, uint64_t alignment);
+	[[nodiscard]] Download                      MapDownload(uint64_t size, uint64_t alignment,
+	                                                        bool allow_wait = true);
 	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0);
 	[[nodiscard]] std::optional<uint64_t> TryCopy(const void* source, uint64_t size, uint64_t alignment = 0) {
 		return Copy(source, size, alignment);
