@@ -85,7 +85,6 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	auto* ptr     = manager.get();
 	m_region_storage.push_back(std::move(manager));
 	m_regions.Store(index, ptr, std::memory_order_release);
-	RegionManager::BumpCpuDirtyEpoch();
 	return ptr;
 }
 
