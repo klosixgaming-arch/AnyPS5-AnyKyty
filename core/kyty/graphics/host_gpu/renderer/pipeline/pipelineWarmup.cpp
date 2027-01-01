@@ -331,31 +331,66 @@ void PipelineCache::WarmUpNativePipelines() {
 			if (variant.module->plain) modules.try_emplace(variant.module->plain->id, variant.module->plain.get());
 		}
 	}
-	const auto count = m_native_graphics_pipelines.size();
-	const GuestClockHold clock_hold;
+	struct NativeWarmJob {
+		const GraphicsPipelineKey*         key    = nullptr;
+		Pipeline*                          cached = nullptr;
+		std::array<const ShaderModule*, 4> stages {};
+		size_t                             words  = 0;
+	};
+	std::vector<NativeWarmJob> jobs;
+	jobs.reserve(m_native_graphics_pipelines.size());
 	for (auto& [key, cached]: m_native_graphics_pipelines) {
 		std::array<const ShaderModule*, 4> stages {};
+		size_t                             words = 0;
 		for (size_t i = 0; i < stages.size(); ++i) {
 			const auto found = modules.find(key.stage_ids[i]);
-			if (found != modules.end()) stages[i] = found->second;
+			if (found != modules.end()) {
+				stages[i] = found->second;
+				if (stages[i] != nullptr) words += stages[i]->spirv_words;
+			}
 		}
 		if (!ValidNativeGraphicsStages(key, stages) || !SampledDescriptorBudgetFits(stages)) continue;
+		jobs.push_back({.key = &key, .cached = &cached, .stages = stages, .words = words});
+	}
+	std::ranges::stable_sort(jobs, [](const NativeWarmJob& a, const NativeWarmJob& b) { return a.words > b.words; });
+	const auto count = m_native_graphics_pipelines.size();
+	const GuestClockHold clock_hold;
+	const auto run = [&](const NativeWarmJob& job) {
 		Pipeline pipeline;
 		pipeline.native_bindings = true;
 		const auto started = std::chrono::steady_clock::now();
 #if defined(ANYPS5_KYTY)
-		CreateGraphicsPipelineLayout(m_graphics, pipeline, key, stages);
-		const auto result = CreateGraphicsPipelineWhole(m_graphics, pipeline, key, stages, m_driver_cache, {}, pipeline.pipeline);
+		CreateGraphicsPipelineLayout(m_graphics, pipeline, *job.key, job.stages);
+		const auto result =
+		    CreateGraphicsPipelineWhole(m_graphics, pipeline, *job.key, job.stages, m_driver_cache, {}, pipeline.pipeline);
 		if (result != vk::Result::eSuccess || pipeline.pipeline == nullptr || pipeline.pipeline_layout == nullptr) {
 			DestroyPreparedPipeline(pipeline);
-			continue;
+			return;
 		}
 #else
-		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		CreatePipelineInternal(m_graphics, pipeline, *job.key, job.stages, m_driver_cache);
 #endif
-		cached = pipeline;
+		*job.cached = pipeline;
 		NoteCreatedPipeline(started);
+	};
+#if defined(ANYPS5_KYTY)
+	const auto         threads = WarmUpThreads(jobs.size());
+	std::atomic_size_t next    = 0;
+	const auto         work    = [&] {
+		for (auto i = next.fetch_add(1, std::memory_order_relaxed); i < jobs.size();
+		     i = next.fetch_add(1, std::memory_order_relaxed)) {
+			run(jobs[i]);
+		}
+	};
+	std::vector<std::jthread> helpers;
+	for (size_t thread = 1; thread < threads; ++thread) {
+		helpers.emplace_back(work);
 	}
+	work();
+	helpers.clear();
+#else
+	Common::ParallelFor(jobs.size(), [&](size_t i) { run(jobs[i]); });
+#endif
 	std::erase_if(m_native_graphics_pipelines, [](const auto& entry) { return entry.second.pipeline == nullptr; });
 	Log::WriteToConsoleAndLog(fmt::format("Shader cache: restored {} of {} native graphics pipelines\n",
 	                                     m_native_graphics_pipelines.size(), count));
