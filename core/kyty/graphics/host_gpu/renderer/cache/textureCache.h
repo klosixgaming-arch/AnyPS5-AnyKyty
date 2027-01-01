@@ -305,10 +305,18 @@ public:
 	[[nodiscard]] uint64_t ColorClearEpoch() const noexcept { return m_settled.Epoch(); }
 	[[nodiscard]] bool ColorClearSettled(const ImageDesc&      desc,
 	                                     const ColorClearView* precomputed_view = nullptr);
+	[[nodiscard]] bool ColorClearMemoHolds(GuestRange range, uint64_t& memo, uint64_t epoch) const {
+		if (memo == epoch) return true;
+		return m_settled.UnchangedSince(memo, range.address, range.size);
+	}
 	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc, uint64_t& memo,
 	                                     const ColorClearView* precomputed_view = nullptr) {
 		const auto epoch = m_settled.Epoch();
 		if (memo == epoch) return true;
+		if (memo != 0 && !desc.info.metadata.range.Empty() &&
+		    m_settled.UnchangedSince(memo, desc.info.metadata.range.address, desc.info.metadata.range.size)) {
+			return true;
+		}
 		const bool settled = ColorClearSettled(desc, precomputed_view);
 		if (settled && m_settled.Epoch() == epoch) memo = epoch;
 		return settled;

@@ -129,6 +129,32 @@ public:
 		return true;
 	}
 
+	[[nodiscard]] bool UnchangedSince(uint64_t& memo, uint64_t address, uint64_t size) const {
+		if (memo == 0u || size == 0u) {
+			return false;
+		}
+		if (m_epoch.load(std::memory_order_acquire) == memo) {
+			return true;
+		}
+		std::scoped_lock lock {m_lock};
+		const uint64_t   cur = m_epoch.load(std::memory_order_acquire);
+		if (memo == cur) {
+			return true;
+		}
+		if (memo > cur || cur - memo > ForgetHistory) {
+			return false;
+		}
+		const uint64_t end = address + size;
+		for (uint64_t e = memo + 1u; e <= cur; ++e) {
+			const auto [addr, sz] = m_forget_history[e % ForgetHistory];
+			if (sz == 0u || (addr < end && address < addr + sz)) {
+				return false;
+			}
+		}
+		memo = cur;
+		return true;
+	}
+
 	template <typename Fn>
 	[[nodiscard]] bool ForEachForgetSince(uint64_t since, Fn&& fn) const {
 		std::scoped_lock lock {m_lock};

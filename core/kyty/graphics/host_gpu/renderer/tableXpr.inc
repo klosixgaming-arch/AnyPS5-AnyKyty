@@ -1258,7 +1258,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		const auto color_clear_epoch = textures.ColorClearEpoch();
 		bool       all_held          = true;
 		bool       needs_touch       = false;
-		for (const auto& dep: set.images) {
+		for (auto& dep: set.images) {
 			auto* image = textures.m_slot_images.try_get(dep.id);
 			if (image == nullptr || image->serial != dep.serial || !image->registered) return false;
 			const bool is_depth = dep.desc.info.IsDepth() || image->info.IsDepth();
@@ -1272,7 +1272,8 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 			                                                         dep.desc.view_info.layer_count))
 			                          : (dep.desc.info.metadata.kind != ImageMetadataKind::Dcc &&
 			                             dep.desc.info.metadata.kind != ImageMetadataKind::Cmask) ||
-			                                dep.clear_memo == color_clear_epoch);
+			                                textures.ColorClearMemoHolds(dep.desc.info.metadata.range, dep.clear_memo,
+			                                                             color_clear_epoch));
 			if (!dep.proven || !meta_ok || TableValidity(*image) != dep.validity ||
 			    (moved && textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
 			                                          set.resolution_epoch))) {
@@ -1324,7 +1325,8 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		                                                         dep.desc.view_info.layer_count))
 		                          : (dep.desc.info.metadata.kind != ImageMetadataKind::Dcc &&
 		                             dep.desc.info.metadata.kind != ImageMetadataKind::Cmask) ||
-		                                dep.clear_memo == textures.ColorClearEpoch());
+		                                textures.ColorClearMemoHolds(dep.desc.info.metadata.range, dep.clear_memo,
+		                                                             textures.ColorClearEpoch()));
 		const bool held = !full && dep.proven && meta_ok && TableValidity(*image) == dep.validity &&
 		                  (!moved || !textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
 		                                                          set.resolution_epoch));
