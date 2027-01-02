@@ -276,7 +276,7 @@ bool OverlappedIo(void* raw_handle, uint64_t offset, void* data, size_t size, bo
 	if (size == 0u) return true;
 	const auto handle = static_cast<HANDLE>(raw_handle);
 	if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return false;
-	const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	if (event == nullptr) return false;
 	struct EventGuard {
 		HANDLE h;
@@ -284,6 +284,7 @@ bool OverlappedIo(void* raw_handle, uint64_t offset, void* data, size_t size, bo
 	} guard {event};
 	auto* bytes = static_cast<uint8_t*>(data);
 	for (size_t done = 0; done < size;) {
+		if (done != 0 && !ResetEvent(event)) return false;
 		const uint64_t pos   = offset + done;
 		const DWORD    chunk = static_cast<DWORD>(std::min<size_t>(size - done, 0x40000000u));
 		OVERLAPPED     ov {};
@@ -291,12 +292,10 @@ bool OverlappedIo(void* raw_handle, uint64_t offset, void* data, size_t size, bo
 		ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
 		ov.hEvent     = event;
 		DWORD transferred = 0;
-		const BOOL ok = write ? WriteFile(handle, bytes + done, chunk, &transferred, &ov)
-		                      : ReadFile(handle, bytes + done, chunk, &transferred, &ov);
-		if (!ok) {
-			if (GetLastError() != ERROR_IO_PENDING) return false;
-			if (!GetOverlappedResult(handle, &ov, &transferred, TRUE)) return false;
-		}
+		const BOOL ok = write ? WriteFile(handle, bytes + done, chunk, nullptr, &ov)
+		                      : ReadFile(handle, bytes + done, chunk, nullptr, &ov);
+		if (!ok && GetLastError() != ERROR_IO_PENDING) return false;
+		if (!GetOverlappedResult(handle, &ov, &transferred, TRUE)) return false;
 		if (transferred == 0) return false;
 		done += static_cast<size_t>(transferred);
 	}
