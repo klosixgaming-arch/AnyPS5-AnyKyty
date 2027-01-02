@@ -676,16 +676,20 @@ bool IsBoundedDescriptorTable(const ResourcePlan& program,
 	       table != nullptr && (table->dword_count == 4u || indirect.table_scalar);
 }
 
+constexpr uint32_t MaxSelectorScanProbes = 262144u;
+constexpr uint64_t MaxSelectorScanBytes  = 16ull << 20u;
+
 bool CanReadIndexedSelector(const ShaderBufferResource& material, uint32_t offset) {
 	if (material.Type() != 0u || material.SwizzleEnabled() || material.AddTid() ||
 	    material.OutOfBounds() != 0u) return false;
 	if (material.Format() == Prospero::BufferFormat::kInvalid || material.NumRecords() == 0u ||
 	    offset >= material.Stride()) return true;
+	const uint64_t scan_bytes = uint64_t {material.NumRecords() - 1u} * material.Stride() + offset + 4u;
 	return material.Base48() != 0u &&
 	       ((material.Base48() | material.Stride() | offset) & 3u) == 0u &&
-	       material.NumRecords() <= MaxIndirectDescriptorProbes &&
-	       uint64_t {material.NumRecords() - 1u} * material.Stride() + offset + 4u <=
-	           uint64_t {UINT32_MAX} + 1u;
+	       material.NumRecords() <= MaxSelectorScanProbes &&
+	       scan_bytes <= MaxSelectorScanBytes &&
+	       scan_bytes <= uint64_t {UINT32_MAX} + 1u;
 }
 
 bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
@@ -850,9 +854,10 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 			size = material.GetSize();
 		}
 		if (!WalkedValue(program, indirect.selector_first, first) ||
-		    !EvaluateIndirectCount(program, indirect, runtime, count) || count > MaxIndirectDescriptorProbes)
+		    !EvaluateIndirectCount(program, indirect, runtime, count) || count > MaxSelectorScanProbes)
 			return false;
 		const auto step = selector->stride != 0u ? selector->stride : material.Stride();
+		if (count != 0u && uint64_t {count - 1u} * step + 4u > MaxSelectorScanBytes) return false;
 		if (selector->stride == 0u &&
 		    (material.Type() != 0u || material.SwizzleEnabled() || material.AddTid() ||
 		     material.OutOfBounds() != 0u || uint64_t {selector->offset} + 4u > step ||
@@ -924,7 +929,8 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		const auto available = material.GetSize() > first ? material.GetSize() - first : 0u;
 		const auto count = std::min(domain_count,
 		    available < 4u ? 0u : (available - 4u) / selector->stride + 1u);
-		if (count > MaxIndirectDescriptorProbes ||
+		if (count > MaxSelectorScanProbes ||
+		    (count != 0u && uint64_t {count - 1u} * selector->stride + 4u > MaxSelectorScanBytes) ||
 		    !read_keys(material.Base48(), material.GetSize(), first, selector->stride, count)) return false;
 		if (count < domain_count) keys.push_back(0u);
 	}
@@ -938,6 +944,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		std::ranges::sort(keys);
 		keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 	}
+	if (keys.size() > MaxIndirectDescriptorProbes) return false;
 	return true;
 }
 
@@ -1530,6 +1537,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const auto selected_keys = byte_keys ? std::span<const uint32_t>(byte_offsets)
 	                                    : std::span<const uint32_t>(keys);
 	const auto key_count = sources.empty() ? selected_keys.size() : sources.size();
+	if (key_count > MaxIndirectDescriptorProbes) {
+		return false;
+	}
 	if (fixed_keys != 0u && key_count > fixed_keys) {
 		MaterializationTls().fixed_form_overflow = true;
 		return false;
@@ -8100,6 +8110,7 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 		aligned->uniform_fill         = snapshot.uniform_fill;
 		aligned->image_overwrites     = snapshot.image_overwrites;
 		aligned->gpu_flat_loads       = snapshot.gpu_flat_loads;
+		aligned->flattened_srt_known  = snapshot.flattened_srt_known && snapshot.gpu_flat_loads.empty();
 	}
 	return true;
 }

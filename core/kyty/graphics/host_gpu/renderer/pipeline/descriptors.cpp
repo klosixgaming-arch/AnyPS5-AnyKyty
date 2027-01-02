@@ -5223,7 +5223,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 			    prepared.flattened_srt.range,
 			    m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxUniformBufferRange);
 		}
-		prepared.flattened_srt_known = snapshot.gpu_flat_loads.empty();
+		prepared.flattened_srt_known = snapshot.flattened_srt_known && snapshot.gpu_flat_loads.empty();
+		snapshot.flattened_srt_known = prepared.flattened_srt_known;
 		if (!snapshot.gpu_flat_loads.empty()) {
 			CopyGpuFlatLoads(m_context, prepared.flattened_srt, snapshot.gpu_flat_loads,
 			                 ShaderPipelineStages(NativeShaderStage(program.stage)));

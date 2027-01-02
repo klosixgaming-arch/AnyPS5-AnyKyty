@@ -5174,6 +5174,33 @@ private:
 		return RegIndex(high->Arg(0).ScalarRegister()) == reg + 1u;
 	}
 
+	static bool DmaBasePair(const Inst& handle, uint32_t& reg) {
+		if (UserDataBasePair(handle, reg)) {
+			return true;
+		}
+		if (handle.GetOpcode() != ValueOpcode::GetAddressResource || handle.NumArgs() != 2u) {
+			return false;
+		}
+		const auto* low  = handle.Arg(0).Resolve().TryInstruction();
+		const auto* high = handle.Arg(1).Resolve().TryInstruction();
+		if (low == nullptr || high == nullptr || low->GetOpcode() != ValueOpcode::ReadConst ||
+		    high->GetOpcode() != ValueOpcode::ReadConst || low->NumArgs() != 2u || high->NumArgs() != 2u) {
+			return false;
+		}
+		const auto low_slot  = low->Arg(1).Resolve();
+		const auto high_slot = high->Arg(1).Resolve();
+		if (!low_slot.IsImmediate() || low_slot.GetType() != Type::U32 ||
+		    !high_slot.IsImmediate() || high_slot.GetType() != Type::U32) {
+			return false;
+		}
+		const uint32_t slot = low_slot.U32();
+		if ((slot & ShaderInfo::DmaWindow::FlattenedSrtBit) != 0u || high_slot.U32() != slot + 1u) {
+			return false;
+		}
+		reg = ShaderInfo::DmaWindow::FlattenedSrtBit | slot;
+		return true;
+	}
+
 	bool NoteDmaWindow(const Inst& inst, const MemoryInfo& memory) {
 		const bool write = AddressOpcodeInfoOf(inst.GetOpcode()).access == AddressAccess::Write;
 		auto& windows = write ? m_write_windows : m_info.dma_windows;
@@ -5182,7 +5209,7 @@ private:
 		const auto* handle = inst.Arg(0).Resolve().TryInstruction();
 		uint32_t    reg    = 0;
 		if (memory.address_is_full || inst.NumArgs() < 2u || handle == nullptr ||
-		    !UserDataBasePair(*handle, reg)) {
+		    !DmaBasePair(*handle, reg)) {
 			if (!write) {
 				NoteUnbounded(InReach(m_decoded.record_reach.read_pcs, inst.Flags<MemoryFlags>().pc) ||
 				              InBvhReach(inst.Flags<MemoryFlags>().pc) || NoteHitDerivedRead(inst, memory));

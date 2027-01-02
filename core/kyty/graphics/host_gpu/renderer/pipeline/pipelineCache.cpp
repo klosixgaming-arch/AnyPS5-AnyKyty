@@ -1185,6 +1185,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 #endif
 	for (auto& snapshot: resources) {
 		snapshot.gpu_flat_loads.clear();
+		snapshot.flattened_srt_known = true;
 	}
 	if (m_flat_loads.empty()) {
 		return;
@@ -1244,6 +1245,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 		if (gpu_copies && (header || (checked_clean_gpu &&
 		                              Libs::LibKernel::Memory::HasGpuWrittenBytes(load.address, bytes)))) {
 			append_gpu_flat(resources[load.stage].gpu_flat_loads, load.address, load.slot, load.count);
+			resources[load.stage].flattened_srt_known = false;
 #if defined(ANYPS5_KYTY)
 			if (load.deferred) m_deferred_gpu_words += load.count;
 #endif
@@ -1272,6 +1274,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 		if (!around) {
 			if (gpu_copies && page.owned) {
 				append_gpu_flat(resources[load.stage].gpu_flat_loads, load.address, load.slot, load.count);
+				resources[load.stage].flattened_srt_known = false;
 #if defined(ANYPS5_KYTY)
 				if (load.deferred) m_deferred_gpu_words += load.count;
 #endif
@@ -2502,6 +2505,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				if (ok) {
 					PartitionDeferredFlatSlots(module, program.resources, cpu_reads,
 					                           program.resources.gpu_flat_loads);
+					program.resources.flattened_srt_known = program.resources.gpu_flat_loads.empty();
 					ReadDeferredCpuSlots(cpu_reads, program.resources.flattened_srt);
 				} else {
 					ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
@@ -2516,6 +2520,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (ok) {
 			PartitionDeferredFlatSlots(module, program.resources, cpu_reads,
 			                           program.resources.gpu_flat_loads);
+			program.resources.flattened_srt_known = program.resources.gpu_flat_loads.empty();
 			ReadDeferredCpuSlots(cpu_reads, program.resources.flattened_srt);
 		} else {
 			ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
@@ -2593,6 +2598,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		std::vector<std::pair<uint64_t, uint32_t>> cpu_reads;
 		PartitionDeferredFlatSlots(module, entry->second.resources, cpu_reads,
 		                           entry->second.resources.gpu_flat_loads);
+		entry->second.resources.flattened_srt_known = entry->second.resources.gpu_flat_loads.empty();
 		if (!cpu_reads.empty()) {
 			auto& flat = entry->second.resources.flattened_srt;
 			if (t_execute_unlocked) {
