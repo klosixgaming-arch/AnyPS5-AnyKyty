@@ -151,7 +151,8 @@ void WriteOperations(std::FILE* file, uint64_t reached, uint64_t now) {
 	for (const auto& slot: g_callbacks) {
 		for (int attempt = 0; attempt < 8; ++attempt) {
 			const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
-			if (s1 == 0 || (s1 & 1u) != 0) continue;
+			if (s1 == 0) break;
+			if ((s1 & 1u) != 0) continue;
 			const uint64_t order     = slot.order.load(std::memory_order_relaxed);
 			const uint64_t tick      = slot.tick.load(std::memory_order_relaxed);
 			const char*    name      = slot.name.load(std::memory_order_relaxed);
@@ -540,24 +541,28 @@ void NoteOperation(uint64_t tick, const char* kind, uint32_t queue, uint64_t sub
                    const char* detail) noexcept {
 	if (!Enabled()) return;
 	const uint64_t now       = SteadyNs();
-	const uint64_t op_index  = g_operation_next.fetch_add(1, std::memory_order_acq_rel);
-	auto&          operation = g_operations[op_index % Operations];
+	auto&          operation = g_operations[g_operation_next.load(std::memory_order_relaxed) % Operations];
 	operation.tick.store(tick, std::memory_order_relaxed);
 	operation.kind.store(kind, std::memory_order_relaxed);
 	operation.queue.store(queue, std::memory_order_relaxed);
 	operation.submit_id.store(submit_id, std::memory_order_relaxed);
 	operation.ns.store(now, std::memory_order_relaxed);
+	g_operation_next.fetch_add(1, std::memory_order_release);
 	if (detail != nullptr || (kind != nullptr && std::strcmp(kind, "callback") == 0)) {
 		const uint64_t cb_index = g_callback_next.fetch_add(1, std::memory_order_relaxed);
 		auto&          slot     = g_callbacks[cb_index % Callbacks];
-		slot.seq.fetch_add(1, std::memory_order_acq_rel);
+		uint64_t       seq      = slot.seq.load(std::memory_order_relaxed) & ~uint64_t {1};
+		while (!slot.seq.compare_exchange_weak(seq, seq + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			seq &= ~uint64_t {1};
+		}
+		std::atomic_thread_fence(std::memory_order_release);
 		slot.order.store(cb_index + 1, std::memory_order_relaxed);
 		slot.tick.store(tick, std::memory_order_relaxed);
 		slot.name.store(detail != nullptr ? detail : kind, std::memory_order_relaxed);
 		slot.queue.store(queue, std::memory_order_relaxed);
 		slot.submit_id.store(submit_id, std::memory_order_relaxed);
 		slot.ns.store(now, std::memory_order_relaxed);
-		slot.seq.fetch_add(1, std::memory_order_release);
+		slot.seq.store(seq + 2, std::memory_order_release);
 	}
 }
 
