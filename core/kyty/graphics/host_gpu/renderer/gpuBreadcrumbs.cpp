@@ -192,10 +192,16 @@ void History::Report(GraphicContext& graphics, vk::Result result, const char* ca
 	if (result != vk::Result::eErrorDeviceLost || !PerOperation() || !StallSnapshot::Enabled()) return;
 	std::call_once(lost, [&] {
 		std::error_code error;
-		const std::filesystem::path dir(StallSnapshot::Directory());
+		const auto& dir_utf8 = StallSnapshot::Directory();
+		const std::filesystem::path dir(reinterpret_cast<const char8_t*>(dir_utf8.data()),
+		                                reinterpret_cast<const char8_t*>(dir_utf8.data() + dir_utf8.size()));
 		std::filesystem::create_directories(dir, error);
 		const auto path = dir / fmt::format("device-lost-{}-tick{}.txt", std::chrono::system_clock::now().time_since_epoch().count(), tick);
-		auto* file = std::fopen(path.string().c_str(), "w");
+#if defined(_WIN32)
+		auto* file = _wfopen(path.c_str(), L"w");
+#else
+		auto* file = std::fopen(path.c_str(), "w");
+#endif
 		if (!file) {
 			std::perror("[kyty] opening device-loss report");
 			return;

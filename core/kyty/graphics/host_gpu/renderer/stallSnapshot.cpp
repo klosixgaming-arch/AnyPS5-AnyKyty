@@ -21,7 +21,14 @@
 #include <vector>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <process.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -435,8 +442,19 @@ bool Enabled() {
 
 const std::string& Directory() {
 	static const std::string directory = [] {
+#if defined(_WIN32)
+		const DWORD needed = GetEnvironmentVariableW(L"KYTY_HANG_SNAPSHOT_DIR", nullptr, 0);
+		if (needed == 0) return std::string();
+		std::wstring wide_value(needed, L' ');
+		const DWORD written = GetEnvironmentVariableW(L"KYTY_HANG_SNAPSHOT_DIR", wide_value.data(), needed);
+		if (written == 0 || written >= needed) return std::string();
+		wide_value.resize(written);
+		const auto utf8 = std::filesystem::path(wide_value).u8string();
+		return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+#else
 		const char* value = std::getenv("KYTY_HANG_SNAPSHOT_DIR");
 		return value != nullptr ? std::string(value) : std::string();
+#endif
 	}();
 	return directory;
 }
@@ -610,7 +628,10 @@ bool Stuck(Holder holder, uint32_t periods, const CompileWait& compiling) noexce
 std::string Write(GraphicContext& graphics, uint64_t awaited, uint64_t reached, const std::string& verdict) {
 	if (!Enabled()) return {};
 	std::error_code error;
-	std::filesystem::create_directories(Directory(), error);
+	const auto& dir_utf8 = Directory();
+	const std::filesystem::path dir_path(reinterpret_cast<const char8_t*>(dir_utf8.data()),
+	                                     reinterpret_cast<const char8_t*>(dir_utf8.data() + dir_utf8.size()));
+	std::filesystem::create_directories(dir_path, error);
 	const auto now  = SteadyNs();
 	const auto wall = std::time(nullptr);
 	char       stamp[32] {};
@@ -625,11 +646,16 @@ std::string Write(GraphicContext& graphics, uint64_t awaited, uint64_t reached, 
 	if (!have_time || std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local_time) == 0) {
 		std::snprintf(stamp, sizeof(stamp), "00000000-000000");
 	}
-	const auto path = (std::filesystem::path(Directory()) /
-	                   ("stall-" + std::string(stamp) + "-tick" + std::to_string(awaited) + ".txt"))
-	                      .string();
-	auto* file = std::fopen(path.c_str(), "w");
+	const auto file_path = dir_path /
+	                       ("stall-" + std::string(stamp) + "-tick" + std::to_string(awaited) + ".txt");
+#if defined(_WIN32)
+	auto* file = _wfopen(file_path.c_str(), L"w");
+#else
+	auto* file = std::fopen(file_path.c_str(), "w");
+#endif
 	if (file == nullptr) return {};
+	const auto utf8_path = file_path.u8string();
+	const std::string path(reinterpret_cast<const char*>(utf8_path.data()), utf8_path.size());
 	std::fprintf(file, "%s\nprocess %lld, %s, tick %" PRIu64 " awaited, the GPU is at %" PRIu64 "\n", verdict.c_str(), pid, stamp,
 	             awaited, reached);
 	{

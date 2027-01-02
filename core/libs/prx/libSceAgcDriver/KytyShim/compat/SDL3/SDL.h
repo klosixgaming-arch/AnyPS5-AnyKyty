@@ -14,7 +14,8 @@ static inline const char* SDL_GetBasePath() {
 		const auto   length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
 		if (length == 0 || length >= path.size()) return std::string();
 		path.resize(length);
-		return std::filesystem::path(path).parent_path().string() + "/";
+		const auto utf8 = std::filesystem::path(path).parent_path().u8string();
+		return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()) + "/";
 #else
 		std::error_code ec;
 		const auto      exe = std::filesystem::read_symlink("/proc/self/exe", ec);
