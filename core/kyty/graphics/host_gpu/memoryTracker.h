@@ -872,6 +872,9 @@ private:
 	bool TakeWrittenOrHandOver(uint64_t vaddr, uint64_t size, RangeFunc& range_func) {
 		bool written = false;
 		Iterate<create>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			if (manager->IsGpuReadyLockFree(offset, bytes)) {
+				return;
+			}
 			Common::ScopedLock lock(manager->lock);
 			if (manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
 				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
