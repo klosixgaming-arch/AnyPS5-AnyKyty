@@ -5348,7 +5348,8 @@ bool EmptyBuffersServe(const ResourcePlan& program, const ResourceSnapshot& snap
 	bool served = false;
 	for (uint32_t i = 0; i < requested.buffers.size(); i++) {
 		if (requested.buffers[i] == candidate.buffers[i]) continue;
-		if (!EmptyBufferServes(program, snapshot, i, requested.buffers[i], candidate.buffers[i])) return false;
+		if (!requested.buffers[i].scalar_empty ||
+		    !EmptyBufferServes(program, snapshot, i, requested.buffers[i], candidate.buffers[i])) return false;
 		served = true;
 	}
 	return served;

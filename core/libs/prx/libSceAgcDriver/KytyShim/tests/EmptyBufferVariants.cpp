@@ -194,6 +194,8 @@ void RawSlot(bool sharing) {
 	      "raw: precook can cover a marked empty vector slot with the bound variant");
 	Check(!IR::EmptyBuffersServe(scalar.plan, zero.snapshot, mixed, bound.specialization),
 	      "raw: an empty scalar slot never takes a non-empty scalar module");
+	Check(!IR::EmptyBuffersServe(program.plan, zero.snapshot, bound.specialization, loaded_mixed),
+	      "raw: an unmarked runtime-stride key never clones a zero-stride OOB module");
 	Check(!IR::PopulatedBuffersCoverEmptySpecialization(program.plan, bound.specialization, mixed),
 	      "raw: precook retains a bound variant even with an empty variant available");
 	Check(!IR::PopulatedBuffersCoverEmptySpecialization(program.plan, loaded_mixed, bound.specialization),
