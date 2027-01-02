@@ -61,9 +61,11 @@ void ApplyReadOnlyGlcLoads(IR::Program& program) {
 	}
 	bool has_coherent = false;
 	for (const auto& mem: program.memory_info) {
+		if (mem.kind == IR::ResourceKind::Gds) {
+			return;
+		}
 		if (mem.coherent) {
 			has_coherent = true;
-			break;
 		}
 	}
 	if (!has_coherent) return;
