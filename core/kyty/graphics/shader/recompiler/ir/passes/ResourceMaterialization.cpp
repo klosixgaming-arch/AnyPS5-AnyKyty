@@ -338,6 +338,7 @@ std::atomic<bool> g_stable_indirect_layouts {false};
 std::atomic<uint32_t> g_runtime_image_table_limit {0};
 std::atomic<bool> g_host_r8_srgb_views {true};
 std::atomic<bool> g_host_r8g8_srgb_views {true};
+std::atomic<bool> g_host_bc5_storage_write {true};
 
 bool SpecializationFail(std::string_view message) {
 	uint64_t hash = 14695981039346656037ull;
@@ -2362,10 +2363,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		const auto raw_sint_format = RawSignedStorageFormat(base, format);
 		const bool raw_sint_storage = raw_sint_format != Prospero::BufferFormat::kInvalid;
 		const bool bc5_storage =
+		    g_host_bc5_storage_write.load(std::memory_order_relaxed) &&
 		    storage && Bc5StorageWriteSupported(base, format) &&
-		    (image.dimension == Decoder::ImageDimension::Dim2D ||
-		     image.dimension == Decoder::ImageDimension::Dim2DArray) &&
-		    !image.cube;
+		    image.dimension == Decoder::ImageDimension::Dim2D && !image.cube;
 		image.bc5_storage_write = bc5_storage;
 		if (raw_sint_storage && raw_sint_format != Prospero::BufferFormat::k32UInt)
 			image.conversion_format = format;
@@ -6705,7 +6705,7 @@ bool ComputeImageViewable(const ResourcePlan& plan, uint32_t index) {
 
 bool ComputeImageViewHeapable(const ResourcePlan& plan, uint32_t index, const ResourceSpecialization::Image& view) {
 	const auto& image = plan.info.images[index];
-	if (view.fmask || view.conversion_format != Prospero::BufferFormat::kInvalid) return false;
+	if (view.fmask || view.bc5_storage_write || view.conversion_format != Prospero::BufferFormat::kInvalid) return false;
 	if (image.resource_class == ImageResourceClass::Storage)
 		return !view.cube && view.dimension == image.dimension && view.mip_count <= ImageBankMipViews &&
 		       (view.numeric_class == Prospero::TextureNumericClass::Uint ||
@@ -7048,6 +7048,10 @@ uint32_t ComputeHeapKind(const ImageResource& root, DescriptorValue& value) {
 void SetHostSrgbViews(bool r8, bool r8g8) {
 	g_host_r8_srgb_views.store(r8, std::memory_order_relaxed);
 	g_host_r8g8_srgb_views.store(r8g8, std::memory_order_relaxed);
+}
+
+void SetHostBc5StorageWrite(bool supported) {
+	g_host_bc5_storage_write.store(supported, std::memory_order_relaxed);
 }
 
 ImageResource ImageTableHeapProfile(const ImageResource& root, bool skip_degamma) {

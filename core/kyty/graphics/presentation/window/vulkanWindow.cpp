@@ -787,6 +787,25 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.r8_srgb_views   = graphics.SamplesFiltered(vk::Format::eR8Srgb);
 	graphics.r8g8_srgb_views = graphics.SamplesFiltered(vk::Format::eR8G8Srgb);
 	ShaderRecompiler::IR::SetHostSrgbViews(graphics.r8_srgb_views, graphics.r8g8_srgb_views);
+	const bool bc5_storage_supported = [&] {
+		if (!graphics.supports_block_texel_view) return false;
+		if (!(graphics.GetFormatProperties(vk::Format::eR32G32B32A32Uint).optimalTilingFeatures &
+		      vk::FormatFeatureFlagBits::eStorageImage)) {
+			return false;
+		}
+		constexpr auto base_usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
+		                            vk::ImageUsageFlagBits::eSampled;
+		constexpr auto flags = vk::ImageCreateFlagBits::eMutableFormat |
+		                       vk::ImageCreateFlagBits::eBlockTexelViewCompatible |
+		                       vk::ImageCreateFlagBits::eExtendedUsage;
+		return graphics.GetImageFormatProperties(vk::Format::eBc5UnormBlock, vk::ImageType::e2D,
+		                                         vk::ImageTiling::eOptimal, base_usage, flags, nullptr) ==
+		           vk::Result::eSuccess &&
+		       graphics.GetImageFormatProperties(vk::Format::eBc5SnormBlock, vk::ImageType::e2D,
+		                                         vk::ImageTiling::eOptimal, base_usage, flags, nullptr) ==
+		           vk::Result::eSuccess;
+	}();
+	ShaderRecompiler::IR::SetHostBc5StorageWrite(bc5_storage_supported);
 	constexpr auto blended_target = vk::FormatFeatureFlagBits::eColorAttachment |
 	                                vk::FormatFeatureFlagBits::eColorAttachmentBlend;
 	graphics.r4g4b4a4_render_targets =
@@ -1691,6 +1710,16 @@ static bool CreateHeadlessVulkanImpl(GraphicContext& graphics, const VulkanDevic
 	}
 
 	graphics.physical_device.getMemoryProperties(&graphics.physical_device_memory_properties);
+	const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info {
+	    .format = vk::Format::eBc1RgbaUnormBlock,
+	    .type   = vk::ImageType::e2D,
+	    .tiling = vk::ImageTiling::eOptimal,
+	    .usage  = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
+	              vk::ImageUsageFlagBits::eSampled,
+	    .flags  = vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eBlockTexelViewCompatible,
+	};
+	graphics.supports_block_texel_view =
+	    graphics.physical_device.getImageFormatProperties2(block_texel_view_info).result == vk::Result::eSuccess;
 	graphics.device = VulkanCreateDevice(graphics, std::move(required_extensions), instance, profile);
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphics.device);
 	MemoryTelemetry::CountShaderModules();
