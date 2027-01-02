@@ -3441,7 +3441,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				memo.gpu_epoch = gpu_gen;
 				return;
 			}
-			if (memo.applied_clear && FullyWatched(image) && !image.IsCpuDirty() && !image.IsBufferModified() &&
+			if (memo.applied_clear && FullyWatched(image) &&
+			    !m_page_manager.HasHotPagesIn(image_data.address, image_data.size) &&
+			    !image.IsCpuDirty() && !image.IsBufferModified() &&
 			    image.IsGpuModified() && memo.content_version == image.ContentVersion() &&
 			    m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size)) {
 				memo.gpu_epoch = gpu_gen;
@@ -3865,6 +3867,8 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 			                                  found->image_stamp, viewed, image_data, mapping) ||
 			           LibKernel::Memory::BackingEpoch() != mapping) {
 				lock_fail = ColorClearFailReason::Backing;
+			} else if (!found->settled && m_page_manager.HasHotPagesIn(image_data.address, image_data.size)) {
+				lock_fail = ColorClearFailReason::HotPages;
 			} else if (!found->settled && (!found->applied_clear || !image->registered ||
 			                               !FullyWatched(*image) || image->IsCpuDirty())) {
 				lock_fail = ColorClearFailReason::NotApplied;
@@ -3911,8 +3915,9 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 					if (memo_watched) {
 						image->dcc_clear_watched.store(true, std::memory_order_seq_cst);
 						if (!found->settled &&
-						    (!image->registered || !FullyWatched(*image) || image->IsCpuDirty() ||
-						     image->IsBufferModified() || !image->IsGpuModified() ||
+						    (!image->registered || !FullyWatched(*image) ||
+						     m_page_manager.HasHotPagesIn(image->info.data.address, image->info.data.size) ||
+						     image->IsCpuDirty() || image->IsBufferModified() || !image->IsGpuModified() ||
 						     found->content_version != image->ContentVersion())) {
 							lock_fail = ColorClearFailReason::VerDiff;
 						}
@@ -4021,8 +4026,9 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 			    memo.has_stamps && memo.viewed_stamp == memo_viewed_stamp) {
 				image->dcc_clear_watched.store(true, std::memory_order_seq_cst);
 				const bool image_still_ok =
-				    memo.settled || (image->registered && FullyWatched(*image) && !image->IsCpuDirty() &&
-				                     !image->IsBufferModified() && image->IsGpuModified() &&
+				    memo.settled || (image->registered && FullyWatched(*image) &&
+				                     !m_page_manager.HasHotPagesIn(image->info.data.address, image->info.data.size) &&
+				                     !image->IsCpuDirty() && !image->IsBufferModified() && image->IsGpuModified() &&
 				                     memo.content_version == image->ContentVersion());
 				if (image_still_ok) {
 					memo.watched     = true;
