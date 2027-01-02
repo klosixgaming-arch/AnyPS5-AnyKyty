@@ -202,8 +202,10 @@ inline uint32_t PickContext(EmitterState& s, uint32_t has_context, uint32_t cont
 	const auto matches = [&](uint32_t entry_address) {
 		const auto valid = Binary(s, spv::OpINotEqual, TypeBool(s), LoadAddressU32(s, AddressPlus(s, entry_address, ContextValid)),
 		                          U32(s, 0));
+		const auto has_tlas = Binary(s, spv::OpINotEqual, TypeBool(s),
+		                             LoadAddressU64(s, AddressPlus(s, entry_address, ContextTlas)), ConstantU64(s, 0));
 		const auto same = Equal(s, LoadAddressU64(s, AddressPlus(s, entry_address, ContextHeader)), header);
-		return LogicalAnd(s, valid, same);
+		return LogicalAnd(s, LogicalAnd(s, valid, has_tlas), same);
 	};
 	return EmitValueOrDefaultIfCondition(s, has_context, wide, ConstantU64(s, 0), [&] {
 		auto pick = ConstantU64(s, 0);

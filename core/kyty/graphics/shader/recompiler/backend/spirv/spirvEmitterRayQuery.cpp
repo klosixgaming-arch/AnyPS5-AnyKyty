@@ -757,8 +757,10 @@ uint32_t EmitRayQueryInit(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto matches = [&](uint32_t entry_address) {
 		const auto valid = Binary(s, spv::OpINotEqual, b,
 		                          LoadAddressU32(s, AddressPlus(s, entry_address, ContextValid)), U32(s, 0));
+		const auto has_tlas = Binary(s, spv::OpINotEqual, b,
+		                             LoadAddressU64(s, AddressPlus(s, entry_address, ContextTlas)), ConstantU64(s, 0));
 		const auto same = Equal(s, LoadAddressU64(s, AddressPlus(s, entry_address, ContextHeader)), header);
-		return LogicalAnd(s, valid, same);
+		return LogicalAnd(s, LogicalAnd(s, valid, has_tlas), same);
 	};
 	const auto sources = static_cast<uint32_t>(1 + s.program.info.ray_query_extra_sources.size());
 	auto       chosen  = context;

@@ -167,7 +167,9 @@ void InitializeOracleVariables(EmitterState& s) {
 	const auto context = LoadMirrorMetadata64(s, BufferCache::RT_CONTEXT_OFFSET);
 	const auto present = Binary(s, spv::OpINotEqual, b, context, ConstantU64(s, 0));
 	const auto valid   = EmitValueOrDefaultIfCondition(s, present, b, ConstantBool(s, false), [&] {
-		return Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, context, ContextValid)), U32(s, 0));
+		const auto has_valid = Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, context, ContextValid)), U32(s, 0));
+		const auto has_tlas  = Binary(s, spv::OpINotEqual, b, LoadAddressU64(s, AddressPlus(s, context, ContextTlas)), ConstantU64(s, 0));
+		return LogicalAnd(s, has_valid, has_tlas);
 	});
 	Store(s, s.oracle.valid, Select(s, u, valid, U32(s, 1), U32(s, 0)));
 	Store(s, s.oracle.context, context);
@@ -197,7 +199,9 @@ void InitializeOracleVariables(EmitterState& s) {
 		Store(s, extra.root, U32(s, None));
 		for (const auto variable: {extra.first, extra.tlas, extra.nodes, extra.slots}) Store(s, variable, ConstantU64(s, 0));
 		EmitIfCondition(s, present, [&] {
-			const auto usable = Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, entry, ContextValid)), U32(s, 0));
+			const auto has_valid = Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, entry, ContextValid)), U32(s, 0));
+			const auto has_tlas  = Binary(s, spv::OpINotEqual, b, LoadAddressU64(s, AddressPlus(s, entry, ContextTlas)), ConstantU64(s, 0));
+			const auto usable    = LogicalAnd(s, has_valid, has_tlas);
 			EmitIfCondition(s, usable, [&] {
 				const auto root = LoadAddressU32(s, AddressPlus(s, entry, ContextRoot));
 				Store(s, extra.valid, U32(s, 1));
