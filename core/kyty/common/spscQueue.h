@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/threads.h"
 
 #include <algorithm>
 #include <atomic>
@@ -31,9 +32,16 @@ inline void SpinPause() noexcept {
 
 inline std::chrono::nanoseconds SpinBudget() noexcept {
 	static const auto budget = [] {
-		uint64_t micros = 150;
 		if (const char* value = std::getenv("KYTY_GPU_SPIN_US"); value != nullptr) {
-			micros = std::strtoull(value, nullptr, 10);
+			const uint64_t micros = std::strtoull(value, nullptr, 10);
+			return std::chrono::nanoseconds(micros * 1000u);
+		}
+		const uint32_t cpus = Thread::AvailableCpuCount();
+		uint64_t micros = 150;
+		if (cpus != 0 && cpus <= 4) {
+			micros = 0;
+		} else if (cpus != 0 && cpus <= 8) {
+			micros = 50;
 		}
 		return std::chrono::nanoseconds(micros * 1000u);
 	}();
