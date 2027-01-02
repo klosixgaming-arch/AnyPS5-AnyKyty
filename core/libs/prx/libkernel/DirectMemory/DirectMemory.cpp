@@ -3519,15 +3519,30 @@ static void RecordStackPart(const StackPart& part, int prot) {
     RecordProtection(reinterpret_cast<const void*>(part.inside), insideBytes, prot);
 }
 
+struct LastProtectMapping {
+    std::uint64_t mapGeneration = 0;
+    std::uintptr_t base = 0;
+    std::size_t size = 0;
+    int maxNativeProt = 0;
+    bool valid = false;
+};
+
+static LastProtectMapping g_lastProtectMapping;
+
 static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& ranges, const GuestAllocations::Spans& unreadableStacks, std::uintptr_t requested, int prot, bool requireMappedStart, PoolCommitment commitment, bool refuseFlexible, const std::function<void()>& updateWhileRegistryHeld) {
     const auto nativeProtection = LinuxProtFromSce(prot);
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     GuestAllocations::Spans spans;
     std::size_t registeredSpans = 0;
     GuestAllocations::Spans unchanged;
+    std::uint64_t mapGen = 0;
+    bool updateCache = false;
+    LastProtectMapping candidateCache{};
     do {
         spans.clear();
         unchanged.clear();
+        updateCache = false;
+        mapGen = GuestAllocations::GuestAllocationsMapGeneration_nid_postfix();
         for (std::size_t index = 0; index < ranges.size(); ++index) {
             const auto [address, rangeEnd] = ranges[index];
             std::uintptr_t first = 0;
@@ -3536,7 +3551,22 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
             auto bytes = static_cast<std::size_t>(end - first);
             const void* pointer = reinterpret_cast<const void*>(first);
             if (refuseFlexible && HoldsFlexiblePage(mutation, first, rangeEnd)) return SCE_KERNEL_ERROR_ENOTSUP;
+            const bool cacheHit = g_lastProtectMapping.valid &&
+                g_lastProtectMapping.mapGeneration == mapGen &&
+                first >= g_lastProtectMapping.base &&
+                end <= g_lastProtectMapping.base + g_lastProtectMapping.size &&
+                (nativeProtection & ~g_lastProtectMapping.maxNativeProt) == 0;
+            if (cacheHit) {
+                const bool kept = commitment == PoolCommitment::None && KeepsHostRights(mutation, pointer, bytes, prot);
+                (kept ? unchanged : spans).emplace_back(first, bytes);
+                continue;
+            }
+            bool cacheable = ranges.size() == 1 && unreadableStacks.empty();
+            int maxAllowedProt = PROT_READ | PROT_WRITE | PROT_EXEC;
+            std::uintptr_t queryBase = first;
+            std::uintptr_t queryEnd = end;
 #ifdef _WIN32
+            std::size_t queryCount = 0;
             for (auto cursor = first; cursor < end;) {
                 MEMORY_BASIC_INFORMATION view{};
                 if (VirtualQuery(reinterpret_cast<const void*>(cursor), &view, sizeof(view)) != sizeof(view)) {
@@ -3544,31 +3574,74 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
                     throw std::runtime_error("Cannot query guest memory protection range");
                 }
                 if (view.Type == MEM_IMAGE) {
+                    cacheable = false;
                     if (view.AllocationBase == GetModuleHandleW(nullptr)) mutation.RegisterMainImage();
                     else if (IsGuestModuleImage(view.AllocationBase)) mutation.RegisterImage(view.AllocationBase);
                     else if (cursor == first) throw std::invalid_argument("Memory protection of a foreign image is not supported");
+                } else if (view.Type == MEM_MAPPED) {
+                    const int mappedRights = PosixRightsFromWin(view.AllocationProtect);
+                    maxAllowedProt &= mappedRights;
+                    if ((nativeProtection & ~mappedRights) != 0)
+                        throw std::system_error(EACCES, std::generic_category(), "mprotect above the maximum protection of a mapped view");
+                } else if (view.Type != MEM_PRIVATE) {
+                    cacheable = false;
                 }
-                if (view.Type == MEM_MAPPED && (nativeProtection & ~PosixRightsFromWin(view.AllocationProtect)) != 0)
-                    throw std::system_error(EACCES, std::generic_category(), "mprotect above the maximum protection of a mapped view");
-                cursor = reinterpret_cast<std::uintptr_t>(view.BaseAddress) + view.RegionSize;
+                const auto viewBase = reinterpret_cast<std::uintptr_t>(view.BaseAddress);
+                const auto viewEnd = viewBase + view.RegionSize;
+                if (queryCount == 0) {
+                    queryBase = viewBase;
+                    queryEnd = viewEnd;
+                } else {
+                    cacheable = false;
+                }
+                ++queryCount;
+                cursor = viewEnd;
             }
 #else
             mutation.RegisterMainImage();
             GuestImageSearch search{.start = first, .end = end, .requested = requested, .pageSize = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE))};
             dl_iterate_phdr(FindImagesOverlapping, &search);
+            if (!search.images.empty()) cacheable = false;
             for (const auto& image : search.images) {
                 if (image.guestModule) mutation.RegisterImage(reinterpret_cast<const void*>(image.base));
                 else if (image.containsStart) throw std::invalid_argument("Memory protection of a foreign image is not supported");
             }
+            const auto origPointer = pointer;
+            const auto origBytes = bytes;
             mutation.TrimToRegistered(PS5_PAGE_SIZE, pointer, bytes);
+            if (pointer != origPointer || bytes != origBytes) cacheable = false;
 #endif
             bool startMapped = false;
+            std::size_t spanCount = 0;
+            std::uintptr_t onlyBase = 0;
+            std::size_t onlyBytes = 0;
             mutation.ForRegistered(pointer, bytes, [&](const void* span, std::size_t spanBytes) {
                 startMapped = startMapped || span == pointer;
+                ++spanCount;
+                onlyBase = reinterpret_cast<std::uintptr_t>(span);
+                onlyBytes = spanBytes;
                 const bool kept = commitment == PoolCommitment::None && KeepsHostRights(mutation, span, spanBytes, prot);
                 (kept ? unchanged : spans).emplace_back(reinterpret_cast<std::uintptr_t>(span), spanBytes);
             });
             if (requireMappedStart && index == 0 && !startMapped) return SCE_KERNEL_ERROR_EINVAL;
+            if (cacheable && spanCount == 1 && onlyBase == first && onlyBytes == bytes) {
+                std::uintptr_t cacheLow = first;
+                std::uintptr_t cacheHigh = end;
+                if (const auto range = mutation.Lookup(first); range != nullptr) {
+                    const auto regLow = static_cast<std::uintptr_t>(range->address);
+                    const auto regHigh = regLow + range->bytes;
+                    if (regLow <= first && regHigh >= end) {
+                        cacheLow = std::max(regLow, queryBase);
+                        cacheHigh = std::min(regHigh, queryEnd);
+                        if (cacheLow > first || cacheHigh < end) {
+                            cacheLow = first;
+                            cacheHigh = end;
+                        }
+                    }
+                }
+                candidateCache = {mapGen, cacheLow, static_cast<std::size_t>(cacheHigh - cacheLow), maxAllowedProt, true};
+                updateCache = true;
+            }
         }
         registeredSpans = spans.size();
         spans.insert(spans.end(), unreadableStacks.begin(), unreadableStacks.end());
@@ -3588,6 +3661,7 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
             });
             RecordProtection(span, spanBytes, prot);
         } catch (...) {
+            g_lastProtectMapping.valid = false;
             ForgetNativeProtection(span, spanBytes);
             throw;
         }
@@ -3601,6 +3675,12 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
     for (const auto& [spanAddress, spanBytes] : unchanged) {
         RecordProtection(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
         NoteKeptRights(reinterpret_cast<const void*>(spanAddress), spanBytes, prot);
+    }
+    if (updateCache) {
+        candidateCache.mapGeneration = mapGen + (!spans.empty() ? 1u : 0u);
+        g_lastProtectMapping = candidateCache;
+    } else if (!spans.empty() && g_lastProtectMapping.valid && g_lastProtectMapping.mapGeneration == mapGen) {
+        g_lastProtectMapping.mapGeneration = mapGen + 1u;
     }
     if (updateWhileRegistryHeld && !ranges.empty()) updateWhileRegistryHeld();
     return 0;
