@@ -3053,6 +3053,25 @@ void refusesRestoreFromClobberedRbp() {
     require(sites.empty(), "clobbered rbp refusal must not emit framing sites");
 }
 
+void refusesNegativeFrameMoveToRsp() {
+    std::vector<std::uint8_t> fn{
+        0x55,
+        0x48, 0x8d, 0x6c, 0x24, 0x10,
+        0x48, 0x89, 0x7d, 0xe8,
+        0x48, 0x89, 0xec,
+        0x50,
+        0xc3,
+    };
+    const auto input = image({fn});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+    require(report.RedZoneFunctions == 1 && report.Framed == 0 && report.Relocated == 0 &&
+            report.NotRelocated.at("frees stack its caller allocated") == 1,
+            "negative lea rbp frame restored via mov rsp, rbp must refuse framing");
+    require(sites.empty(), "negative frame mov rsp, rbp refusal must not emit framing sites");
+}
+
 int main() {
     try {
         framesRedZoneLeaf();
@@ -3202,6 +3221,7 @@ int main() {
         framesAltEncodingRbpPrologue();
         relocatesLeaFramePointerSetupAndRestore();
         refusesRestoreFromClobberedRbp();
+        refusesNegativeFrameMoveToRsp();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

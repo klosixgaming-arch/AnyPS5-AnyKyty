@@ -793,6 +793,10 @@ std::optional<TrampolineSite> relocateLeaf(
                     refusal = "rsp restored from rbp without a frame";
                     return std::nullopt;
                 }
+                if (*frame < 0) {
+                    refusal = "frees stack its caller allocated";
+                    return std::nullopt;
+                }
                 depth = *frame;
                 pushed = depth == 0 ? 0 : -1;
             } else if (lea && lea->Destination == kRegRsp && lea->Base == kRegRbp) {
