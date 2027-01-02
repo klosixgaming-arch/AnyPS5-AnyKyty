@@ -816,7 +816,8 @@ void EmitStoreCompletion(EmitterState& state) {
 	const auto semantics = ConstantU32(state, spv::MemorySemanticsReleaseMask |
 	                                              spv::MemorySemanticsUniformMemoryMask |
 	                                              spv::MemorySemanticsImageMemoryMask);
-	if (state.profile.wave_barriers_only && state.program.stage == ShaderType::Compute) {
+	if (state.profile.wave_barriers_only && state.program.stage == ShaderType::Compute &&
+	    state.split_hints == nullptr) {
 		state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice),
 		                          semantics);
 		return;
