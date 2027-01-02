@@ -114,10 +114,29 @@ public:
 					}
 				}
 			}
-			if (best == m_free.end()) {
-				best = std::ranges::min_element(m_free, [](const auto* left, const auto* right) {
-					return left->present_tick < right->present_tick;
-				});
+			if (best == m_free.end() || !m_scheduler.IsFree((*best)->present_tick)) {
+				auto idle = m_free.end();
+				for (auto it = m_free.begin(); it != m_free.end(); ++it) {
+					const auto* candidate = *it;
+					if (!m_scheduler.IsFree(candidate->present_tick)) continue;
+					if (idle == m_free.end()) {
+						idle = it;
+						continue;
+					}
+					const bool cand_blank = candidate->image.image == nullptr;
+					const bool idle_blank = (*idle)->image.image == nullptr;
+					if ((cand_blank && !idle_blank) ||
+					    (cand_blank == idle_blank && candidate->present_tick < (*idle)->present_tick)) {
+						idle = it;
+					}
+				}
+				if (idle != m_free.end()) {
+					best = idle;
+				} else if (best == m_free.end()) {
+					best = std::ranges::min_element(m_free, [](const auto* left, const auto* right) {
+						return left->present_tick < right->present_tick;
+					});
+				}
 			}
 			if (!m_scheduler.IsFree((*best)->present_tick) && m_frames.size() < 5 &&
 			    !m_window.graphic_ctx.IsLowVramDiscreteGpu()) {
