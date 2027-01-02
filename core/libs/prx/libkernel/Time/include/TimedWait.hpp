@@ -580,6 +580,8 @@ private:
 
 #ifdef __APPLE__
     dispatch_semaphore_t semaphore;
+#elif defined(__linux__)
+    std::atomic<std::uint32_t> semaphore{0};
 #else
     sem_t semaphore;
 #endif

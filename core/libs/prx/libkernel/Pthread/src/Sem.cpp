@@ -125,8 +125,10 @@ int APS5_VABI scePthreadSemDestroy(PthreadSem* sem) {
         return SCE_KERNEL_ERROR_EFAULT;
     }
     errno = savedErrno;
-    std::lock_guard semLock(owner->_mutex);
-    owner->_destroyed = true;
+    {
+        std::lock_guard semLock(owner->_mutex);
+        owner->_destroyed = true;
+    }
     owner->_cv.NotifyAll();
     semRegistry.erase(it);
     return 0;
@@ -137,12 +139,14 @@ int APS5_VABI scePthreadSemPost(PthreadSem* sem) {
     if (resolved.error != 0)
         return resolved.error;
     const auto& owner = resolved.owner;
-    std::lock_guard lock(owner->_mutex);
-    if (owner->_destroyed)
-        return invalidSem();
-    if (owner->_count == sceSemValueMax)
-        return SCE_KERNEL_ERROR_EOVERFLOW;
-    ++owner->_count;
+    {
+        std::lock_guard lock(owner->_mutex);
+        if (owner->_destroyed)
+            return invalidSem();
+        if (owner->_count == sceSemValueMax)
+            return SCE_KERNEL_ERROR_EOVERFLOW;
+        ++owner->_count;
+    }
     owner->_cv.NotifyOne();
     return 0;
 }
