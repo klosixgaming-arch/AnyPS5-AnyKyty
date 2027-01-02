@@ -129,6 +129,7 @@ void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, boo
 
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	const auto operations = graphics.subgroup_supported_operations;
+	const bool amd_proprietary = graphics.driver_id == vk::DriverId::eAmdProprietary;
 	return {.maintenance8           = graphics.maintenance8_enabled,
 	        .float_min_max          = ProbeFloatMinMax(graphics),
 	        .device_clock_period_ps = graphics.device_clock_period_ps,
@@ -154,7 +155,10 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .maximal_reconvergence = graphics.maximal_reconvergence_enabled,
 	        .maximal_reconvergence_with_ray_query = graphics.maximal_reconvergence_with_ray_query_enabled,
 	        .subgroup_extended_types = graphics.subgroup_extended_types_enabled,
-	        .select_guarded_loads    = SelectGuardedLoadsEnabled()};
+	        .select_guarded_loads    = SelectGuardedLoadsEnabled(),
+	        .wave_barriers_only      = amd_proprietary,
+	        .atomic_coherent_loads   = amd_proprietary,
+	        .hide_shuffle_chains     = amd_proprietary};
 }
 
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp) {

@@ -49,6 +49,9 @@ struct Profile {
 	bool maximal_reconvergence_with_ray_query = true;
 	bool subgroup_extended_types = false;
 	bool select_guarded_loads = false;
+	bool wave_barriers_only = false;
+	bool atomic_coherent_loads = false;
+	bool hide_shuffle_chains = false;
 };
 
 inline constexpr Profile DefaultProfile {};
