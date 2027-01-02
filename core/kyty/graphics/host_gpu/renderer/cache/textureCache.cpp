@@ -2859,6 +2859,105 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id, Imag
 	return expanded_id;
 }
 
+bool TextureCache::NeedsLocalTargetPromotion(const ImageDesc& desc, bool speculative,
+                                             const Image& image) const noexcept {
+	return m_graphics.pageable_device_local_memory_enabled && !speculative &&
+	       desc.Allocation() == ImageAllocation::PreferDevice && !image.depth_id &&
+	       !image.is_depth_copy && !image.is_stencil_copy && image.stencil_ids.empty() &&
+	       !image.binding.is_target && image.backing.spilled && !image.backing.charge.local &&
+	       image.backing.allocation_policy != ImageAllocation::PreferDevice &&
+	       image.info.metadata.compression == VideoOutCompression::Uncompressed &&
+	       (!image.IsGpuModified() || RefreshesAsCopySource(image) ||
+	        (!image.IsBufferModified() && !image.IsCpuDirty()));
+}
+
+ImageId TextureCache::PromoteSpilledTarget(ImageId source_id) {
+	auto& source = m_slot_images[source_id];
+	if (!source.IsGpuModified()) {
+		if (source.binding.is_bound || source.binding.is_target) {
+			source.binding.needs_rebind = true;
+			source.StateChanged();
+		}
+		const ImageInfo info                 = source.info;
+		const auto      saved_usage          = source.usage;
+		const auto      saved_color_meta     = source.color_metadata_base;
+		const bool      buffer_modified      = source.IsBufferModified();
+		FreeImage(source_id);
+		const auto promoted_id = InsertImage(info, ImageAllocation::PreferDevice);
+		auto&      promoted    = m_slot_images[promoted_id];
+		promoted.usage               = saved_usage;
+		promoted.color_metadata_base = saved_color_meta;
+		if (buffer_modified ||
+		    m_buffer_cache.HasGpuDirtyBytes(promoted.info.data.address, promoted.info.data.size)) {
+			promoted.MarkBufferModified();
+		}
+		promoted.StateChanged();
+		return promoted_id;
+	}
+	const uint64_t serial = source.serial;
+	RefreshCopySource(source_id);
+	auto* current = m_slot_images.try_get(source_id);
+	if (current == nullptr || current->serial != serial || !current->registered) {
+		return {};
+	}
+	if (!current->IsGpuModified()) {
+		if (current->binding.is_bound || current->binding.is_target) {
+			current->binding.needs_rebind = true;
+			current->StateChanged();
+		}
+		const ImageInfo info             = current->info;
+		const auto      saved_usage      = current->usage;
+		const auto      saved_color_meta = current->color_metadata_base;
+		const bool      buffer_modified  = current->IsBufferModified();
+		FreeImage(source_id);
+		const auto promoted_id = InsertImage(info, ImageAllocation::PreferDevice);
+		auto&      promoted    = m_slot_images[promoted_id];
+		promoted.usage               = saved_usage;
+		promoted.color_metadata_base = saved_color_meta;
+		if (buffer_modified ||
+		    m_buffer_cache.HasGpuDirtyBytes(promoted.info.data.address, promoted.info.data.size)) {
+			promoted.MarkBufferModified();
+		}
+		promoted.StateChanged();
+		return promoted_id;
+	}
+	const ImageInfo info             = current->info;
+	const auto      saved_usage      = current->usage;
+	const auto      saved_color_meta = current->color_metadata_base;
+	const bool      dcc_clear_only   = !current->HasGpuContent();
+	const auto      promoted_id      = InsertImage(info, ImageAllocation::PreferDevice);
+	auto&           promoted         = m_slot_images[promoted_id];
+	auto&           src              = m_slot_images[source_id];
+	if (promoted.backing.spilled && !promoted.backing.charge.local) {
+		src.backing.allocation_policy = ImageAllocation::PreferDevice;
+		FreeImage(promoted_id);
+		return source_id;
+	}
+	if (src.binding.is_bound || src.binding.is_target) {
+		src.binding.needs_rebind = true;
+		src.StateChanged();
+	}
+	promoted.usage               = saved_usage;
+	promoted.color_metadata_base = saved_color_meta;
+	promoted.StateChanged();
+	CopyImage(promoted_id, source_id);
+	if (dcc_clear_only) {
+		m_slot_images[promoted_id].MarkDccClearOnly();
+	}
+	if (m_slot_images[source_id].info.metadata.kind == ImageMetadataKind::Htile) {
+		const auto meta = m_surface_metas.find(info.metadata.range.address);
+		if (meta != m_surface_metas.end() && meta->second.owner == source_id) {
+			m_slot_images[source_id].pending_htile_clear.store(false, std::memory_order_release);
+			meta->second.owner = promoted_id;
+			SyncPendingHtileClear(m_slot_images[promoted_id], meta->second);
+			UpdateSurfaceMetaBoundsLocked();
+			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	FreeImage(source_id);
+	return promoted_id;
+}
+
 bool TextureCache::CanDownload(const Image& image) const {
 	const auto& info = image.info;
 	if (info.samples != 1 || image.backing.samples != 1 || info.resources.layers == 0 ||
@@ -5011,11 +5110,13 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 		    (exact.epoch == m_image_set_epoch ||
 		     ImageEpochInRegionUnlocked(desc.info.data.address, desc.info.data.size) <=
 		         exact.epoch)) {
-			exact.epoch              = m_image_set_epoch;
-			auto& image              = m_slot_images[exact.id];
-			image.tick_accessed_last = m_gc_tick;
-			TouchImage(image);
-			result = exact.id;
+			auto& image = m_slot_images[exact.id];
+			if (!NeedsLocalTargetPromotion(desc, speculative, image)) {
+				exact.epoch              = m_image_set_epoch;
+				image.tick_accessed_last = m_gc_tick;
+				TouchImage(image);
+				result = exact.id;
+			}
 		}
 	}
 	if (result) {
@@ -5173,6 +5274,9 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 					result = {};
 				}
 			}
+		}
+		if (result && NeedsLocalTargetPromotion(desc, speculative, m_slot_images[result])) {
+			result = PromoteSpilledTarget(result);
 		}
 		if (result && same_backing && desc.type != BindingType::VideoOut) {
 			auto& exact = (*m_exact_lookups)[ExactLookupSlot(desc.info)];

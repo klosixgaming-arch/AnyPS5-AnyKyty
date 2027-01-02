@@ -729,6 +729,9 @@ private:
 	                                                ImageId cached) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source, ImageAllocation allocation)
 	    KYTY_REQUIRES(m_lock);
+	[[nodiscard]] bool          NeedsLocalTargetPromotion(const ImageDesc& desc, bool speculative,
+	                                                      const Image& image) const noexcept;
+	[[nodiscard]] ImageId       PromoteSpilledTarget(ImageId source) KYTY_REQUIRES(m_lock);
 	void                        RefreshImage(ImageId id, bool discard_contents = false,
 	                                         uint32_t view_base_level = 0, uint32_t view_level_count = 0);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,

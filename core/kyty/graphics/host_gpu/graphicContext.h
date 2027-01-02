@@ -57,6 +57,7 @@ struct GraphicContext {
 	std::unique_ptr<DriverMemoryReport> driver_memory_report;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               memory_priority_ext_enabled           = false;
+	bool                               pageable_device_local_memory_enabled  = false;
 	bool                               external_memory_host_enabled          = false;
 	bool                               external_memory_dma_buf_enabled       = false;
 	uint64_t                           host_pointer_alignment                = 0;
@@ -253,6 +254,7 @@ struct GraphicContext {
 	}
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
+	[[nodiscard]] uint32_t DeviceLocalMemoryTypes() const;
 	[[nodiscard]] uint32_t NonDeviceLocalMemoryTypes() const;
 
 	struct HeapUsage {
@@ -339,7 +341,8 @@ inline bool GraphicContext::ImageCountsAgainstLocalBudget(const VulkanImage& ima
 		return true;
 	}
 #if defined(_WIN32)
-	if (image.spilled && physical_device_properties.vendorID == 0x10de &&
+	if (image.spilled && !pageable_device_local_memory_enabled &&
+	    physical_device_properties.vendorID == 0x10de &&
 	    physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
 		return true;
 	}
