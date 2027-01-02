@@ -720,15 +720,18 @@ void ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,
 	const bool uint_resource    = resource.numeric_class == Prospero::TextureNumericClass::Uint;
 	const bool raw_sint_storage = uint_resource &&
 	    ShaderRecompiler::IR::RawSignedStorageFormat(resource, format) != Prospero::BufferFormat::kInvalid;
+	const bool bc5_storage = uint_resource && resource.bc5_storage_write &&
+	    ShaderRecompiler::IR::Bc5StorageWriteSupported(resource, format);
 	const auto numeric_class =
 	    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
 	const bool format_ok = resource.atomic
 	    ? uint_resource && (ShaderRecompiler::IR::NarrowImageAtomic(resource)
 	                            ? format == resource.conversion_format
 	                            : Prospero::IsSupportedAtomicImageFormat(format, resource.atomic64))
-	    : raw_sint_storage || (numeric_class != Prospero::TextureNumericClass::Unsupported &&
-	                           numeric_class != Prospero::TextureNumericClass::Sint &&
-	                           uint_resource == (numeric_class == Prospero::TextureNumericClass::Uint));
+	    : raw_sint_storage || bc5_storage ||
+	          (numeric_class != Prospero::TextureNumericClass::Unsupported &&
+	           numeric_class != Prospero::TextureNumericClass::Sint &&
+	           uint_resource == (numeric_class == Prospero::TextureNumericClass::Uint));
 	if (resource_ok && descriptor_ok && encoding_ok && format_ok && size != 0) {
 		return;
 	}
@@ -772,6 +775,7 @@ static vk::Format StorageViewFormat(const ShaderRecompiler::IR::ImageResource& r
                                     Prospero::BufferFormat format, vk::Format pixel_format) {
 	if (resource.atomic64) return vk::Format::eR64Uint;
 	if (resource.atomic) return vk::Format::eR32Uint;
+	if (resource.bc5_storage_write) return vk::Format::eR32G32B32A32Uint;
 	const auto raw_sint_format = ShaderRecompiler::IR::RawSignedStorageFormat(resource, format);
 	if (raw_sint_format != Prospero::BufferFormat::kInvalid) return VulkanFormat(raw_sint_format);
 	return SrgbUnormViewFormat(pixel_format);
@@ -1162,7 +1166,8 @@ RenderExecutor::MakeTextureDescKey(const ShaderRecompiler::IR::ImageResource&   
 	    (static_cast<uint32_t>(resource.depth_compare) << 3u) |
 	    (static_cast<uint32_t>(resource.cube) << 4u) | (static_cast<uint32_t>(resource.r128) << 5u) |
 	    (static_cast<uint32_t>(resource.heap) << 6u) | (static_cast<uint32_t>(resource.skip_degamma) << 7u) |
-	    (static_cast<uint32_t>(resource.atomic64) << 8u);
+	    (static_cast<uint32_t>(resource.atomic64) << 8u) |
+	    (static_cast<uint32_t>(resource.bc5_storage_write) << 9u);
 	return key;
 }
 

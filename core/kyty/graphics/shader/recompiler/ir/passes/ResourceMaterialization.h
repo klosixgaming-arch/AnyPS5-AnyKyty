@@ -49,6 +49,7 @@ struct ResourceSpecialization {
 		bool                          skip_degamma               = false;
 		bool                          fmask                      = false;
 		bool                          heap                       = false;
+		bool                          bc5_storage_write          = false;
 		bool                          operator==(const Image&) const = default;
 	};
 
@@ -276,6 +277,7 @@ bool     BoundedTableDropsImage(const ImageResource& root, const DescriptorValue
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value);
 uint32_t ComputeHeapKind(const ImageResource& root, DescriptorValue& value);
 void     SetHostSrgbViews(bool r8, bool r8g8);
+void     SetHostBc5StorageWrite(bool supported);
 ImageResource ImageTableHeapProfile(const ImageResource& root, bool skip_degamma);
 uint32_t ImageTableHeapKind(const ImageResource& profile, DescriptorValue& value);
 bool ImageTableHeapExemplar(const ImageResource& profile, const DescriptorValue& value);

@@ -33,6 +33,7 @@ constexpr bool StoredPipelineKeyLayout(uint32_t version) {
 			       offsetof(PipelineStaticParameters, color_srcblend) == 54 &&
 			       offsetof(PipelineStaticParameters, blend_enable) == 110;
 		case 2:
+		case 3:
 			return sizeof(PipelineRenderingState) == 44 && sizeof(PipelineVertexInputState) == 322 &&
 #if defined(ANYPS5_KYTY)
 			       sizeof(PipelineStaticParameters) == 130 && sizeof(GraphicsPipelineKey) == 528 &&
