@@ -258,11 +258,15 @@ public:
 			const uint64_t mask = first_mask & last_mask;
 			return (m_gpu_ready_words[first_word].load(std::memory_order_acquire) & mask) == mask;
 		}
-		const uint64_t epoch = m_gpu_clean_epoch.load(std::memory_order_acquire);
-		const bool     all   = !ForEachReadyWord(start, clamped_end, [this](size_t word, uint64_t mask) {
+		const uint64_t epoch = m_gpu_ready_clear_epoch.load(std::memory_order_acquire);
+		if ((epoch & 1u) != 0) {
+			return false;
+		}
+		const bool all = !ForEachReadyWord(start, clamped_end, [this](size_t word, uint64_t mask) {
 			return (m_gpu_ready_words[word].load(std::memory_order_acquire) & mask) != mask;
 		});
-		return all && m_gpu_clean_epoch.load(std::memory_order_acquire) == epoch;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		return all && m_gpu_ready_clear_epoch.load(std::memory_order_relaxed) == epoch;
 	}
 
 	[[nodiscard]] uint64_t SumPageCpuDirtyEpoch(size_t start, size_t end, std::memory_order order) const noexcept {
@@ -1065,13 +1069,21 @@ private:
 	}
 
 	void ClearGpuReadyRange(size_t start, size_t end) noexcept KYTY_REQUIRES(lock) {
-		ForEachReadyWord(start, end, [this](size_t word, uint64_t mask) {
+		bool cleared = false;
+		ForEachReadyWord(start, end, [this, &cleared](size_t word, uint64_t mask) {
 			const uint64_t cur = m_gpu_ready_words[word].load(std::memory_order_relaxed);
 			if ((cur & mask) != 0) {
+				if (!cleared) {
+					m_gpu_ready_clear_epoch.fetch_add(1, std::memory_order_acq_rel);
+					cleared = true;
+				}
 				m_gpu_ready_words[word].store(cur & ~mask, std::memory_order_release);
 			}
 			return false;
 		});
+		if (cleared) {
+			m_gpu_ready_clear_epoch.fetch_add(1, std::memory_order_release);
+		}
 	}
 
 	void AdvancePageCpuDirtyEpoch(size_t start, size_t end) noexcept {
@@ -1176,6 +1188,7 @@ private:
 	std::array<std::atomic<uint64_t>, CPU_WRITE_CONSUMERS> m_cpu_written_consumed {};
 	std::atomic_bool      m_has_gpu_dirty {false};
 	std::array<std::atomic<uint64_t>, GPU_READY_WORDS> m_gpu_ready_words {};
+	std::atomic<uint64_t> m_gpu_ready_clear_epoch {0};
 	std::atomic<uint64_t> m_cpu_dirty_epoch {1};
 	std::atomic<uint64_t> m_gpu_clean_epoch {1};
 	struct BusyPages {
