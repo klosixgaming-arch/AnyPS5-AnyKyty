@@ -797,6 +797,18 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	return CreateImage(image_info, image, ImageAllocation::PreferDevice);
 }
 
+uint32_t GraphicContext::DeviceLocalMemoryTypes() const {
+	uint32_t types = 0;
+	for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; ++type) {
+		const auto heap = physical_device_memory_properties.memoryTypes[type].heapIndex;
+		if (physical_device_memory_properties.memoryHeaps[heap].flags &
+		    vk::MemoryHeapFlagBits::eDeviceLocal) {
+			types |= uint32_t {1} << type;
+		}
+	}
+	return types;
+}
+
 uint32_t GraphicContext::NonDeviceLocalMemoryTypes() const {
 	uint32_t types = 0;
 	for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; ++type) {
@@ -1095,71 +1107,94 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			result = static_cast<vk::Result>(main_retry_result);
 		}
 		if (result != vk::Result::eSuccess && spill_allocator != nullptr) {
-			host_fallback_types = NonDeviceLocalMemoryTypes();
-			VmaAllocationCreateInfo spill_info {};
-			spill_info.flags          = VMA_ALLOCATION_CREATE_STRATEGY_MIN_TIME_BIT;
-			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-			spill_info.memoryTypeBits = host_fallback_types;
-			spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
-			if (host_fallback_types != 0) {
-				host_fallback_result =
-				    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
-				result = static_cast<vk::Result>(host_fallback_result);
-			}
-			if (host_fallback_types == 0 || result == vk::Result::eErrorFeatureNotPresent) {
-				if (result == vk::Result::eErrorFeatureNotPresent) {
-					static std::atomic<uint32_t> optimal_fallback_reported {0};
-					if (optimal_fallback_reported.fetch_add(1, std::memory_order_relaxed) < 4) {
-						LOGF("Vulkan memory: optimal image %ux%u cannot use host memory; spilling without "
-						     "type filter\n",
-						     image_info.extent.width, image_info.extent.height);
-					}
+			if (pageable_device_local_memory_enabled && prefer_device_target) {
+				const uint32_t local_types = DeviceLocalMemoryTypes();
+				if (local_types != 0) {
+					VmaAllocationCreateInfo local_spill_info {};
+					local_spill_info.flags          = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+					local_spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+					local_spill_info.memoryTypeBits = local_types;
+					local_spill_info.priority       = memory_priority_ext_enabled ? main_priority : 0.0f;
+					local_fallback_types            = local_types;
+					local_fallback_result =
+					    vmaCreateImage(spill_allocator, create, &local_spill_info, &native_image,
+					                   &image.allocation, &info);
+					result = static_cast<vk::Result>(local_fallback_result);
 				}
-				spill_info.memoryTypeBits = 0;
-				unrestricted_fallback_result =
-				    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
-				result = static_cast<vk::Result>(unrestricted_fallback_result);
 			}
+			if (result != vk::Result::eSuccess) {
+				host_fallback_types = NonDeviceLocalMemoryTypes();
+				VmaAllocationCreateInfo spill_info {};
+				spill_info.flags          = VMA_ALLOCATION_CREATE_STRATEGY_MIN_TIME_BIT;
+				spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+				spill_info.memoryTypeBits = host_fallback_types;
+				spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
+				if (host_fallback_types != 0) {
+					host_fallback_result =
+					    vmaCreateImage(spill_allocator, create, &spill_info, &native_image,
+					                   &image.allocation, &info);
+					result = static_cast<vk::Result>(host_fallback_result);
+				}
+				if (host_fallback_types == 0 || result == vk::Result::eErrorFeatureNotPresent) {
+					if (result == vk::Result::eErrorFeatureNotPresent) {
+						static std::atomic<uint32_t> optimal_fallback_reported {0};
+						if (optimal_fallback_reported.fetch_add(1, std::memory_order_relaxed) < 4) {
+							LOGF("Vulkan memory: optimal image %ux%u cannot use host memory; "
+							     "spilling without type filter\n",
+							     image_info.extent.width, image_info.extent.height);
+						}
+					}
+					spill_info.memoryTypeBits = 0;
+					unrestricted_fallback_result =
+					    vmaCreateImage(spill_allocator, create, &spill_info, &native_image,
+					                   &image.allocation, &info);
+					result = static_cast<vk::Result>(unrestricted_fallback_result);
+				}
 #if defined(_WIN32)
-			if ((depth_attachment || (image_info.usage & vk::ImageUsageFlagBits::eSampled)) &&
-			    main_retry_result == VK_ERROR_OUT_OF_DEVICE_MEMORY && host_fallback_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
-				static std::mutex local_spill_mutex;
-				std::scoped_lock lock(local_spill_mutex);
-				const auto plan = LocalImageSpillTypes(*this, image_info);
-				local_fallback_types = texture || depth_attachment ? plan.types : 0;
-				local_reuse_types = plan.reuse_types;
-				local_fallback_headroom = plan.headroom;
-				local_fallback_growth = plan.growth;
-				local_required = plan.required;
-				local_reuse_slack = plan.reuse_slack;
-				const bool reuse = local_fallback_types == 0;
-				if (!reuse || local_reuse_types != 0) {
-					spill_info.flags = reuse ? VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT
-					                         : VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
-					spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-					spill_info.memoryTypeBits = reuse ? local_reuse_types : local_fallback_types;
-					spill_info.priority = memory_priority_ext_enabled ? main_priority : 0.0f;
-					const auto local_result =
-					    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
-					(reuse ? local_reuse_result : local_fallback_result) = local_result;
-					result = static_cast<vk::Result>(local_result);
-					if (result == vk::Result::eSuccess) {
-						static std::atomic<uint32_t> texture_reported {0};
-						static std::atomic<uint32_t> image_reported {0};
-						auto& reported = texture ? texture_reported : image_reported;
-						if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
-							std::fprintf(stderr,
-							             "[kyty-image-alloc] local fallback succeeded type=%u bytes=%" PRIu64
-							             " headroom=%" PRIu64 " growth=%" PRIu64
-							             " mode=%s reuse_slack=%" PRIu64 " allocation=%u extent=%ux%u\n",
-							             info.memoryType, uint64_t {info.size}, plan.headroom, plan.growth,
-							             reuse ? "reuse" : "growth", plan.reuse_slack, static_cast<unsigned>(allocation),
-							             create->extent.width, create->extent.height);
+				if ((depth_attachment || (image_info.usage & vk::ImageUsageFlagBits::eSampled)) &&
+				    main_retry_result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+				    host_fallback_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+					static std::mutex local_spill_mutex;
+					std::scoped_lock  lock(local_spill_mutex);
+					const auto        plan = LocalImageSpillTypes(*this, image_info);
+					local_fallback_types   = texture || depth_attachment ? plan.types : 0;
+					local_reuse_types      = plan.reuse_types;
+					local_fallback_headroom = plan.headroom;
+					local_fallback_growth   = plan.growth;
+					local_required          = plan.required;
+					local_reuse_slack       = plan.reuse_slack;
+					const bool reuse        = local_fallback_types == 0;
+					if (!reuse || local_reuse_types != 0) {
+						spill_info.flags = reuse ? VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT
+						                         : VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+						spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+						spill_info.memoryTypeBits = reuse ? local_reuse_types : local_fallback_types;
+						spill_info.priority       = memory_priority_ext_enabled ? main_priority : 0.0f;
+						const auto local_result =
+						    vmaCreateImage(spill_allocator, create, &spill_info, &native_image,
+						                   &image.allocation, &info);
+						(reuse ? local_reuse_result : local_fallback_result) = local_result;
+						result = static_cast<vk::Result>(local_result);
+						if (result == vk::Result::eSuccess) {
+							static std::atomic<uint32_t> texture_reported {0};
+							static std::atomic<uint32_t> image_reported {0};
+							auto&                        reported = texture ? texture_reported : image_reported;
+							if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+								std::fprintf(stderr,
+								             "[kyty-image-alloc] local fallback succeeded type=%u "
+								             "bytes=%" PRIu64 " headroom=%" PRIu64 " growth=%" PRIu64
+								             " mode=%s reuse_slack=%" PRIu64 " allocation=%u "
+								             "extent=%ux%u\n",
+								             info.memoryType, uint64_t {info.size}, plan.headroom,
+								             plan.growth, reuse ? "reuse" : "growth",
+								             plan.reuse_slack, static_cast<unsigned>(allocation),
+								             create->extent.width, create->extent.height);
+							}
 						}
 					}
 				}
-			}
 #endif
+			}
 			if (result == vk::Result::eSuccess) {
 				image.spilled = true;
 				static std::atomic<uint32_t> reported {0};

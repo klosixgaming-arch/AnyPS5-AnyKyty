@@ -515,8 +515,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 			graphics.memory_priority_ext_enabled = true;
 		}
 	}
-	std::fprintf(stderr, "Vulkan memory priority: priority=%s pageable=false\n",
-	             graphics.memory_priority_ext_enabled ? "true" : "false");
+	vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_memory_feature {};
+	graphics.pageable_device_local_memory_enabled = false;
 	if (add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
 		vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceExternalMemoryHostPropertiesEXT> host_properties;
 		physical_device.getProperties2(&host_properties.get<vk::PhysicalDeviceProperties2>());
@@ -733,6 +733,37 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.subgroup_supported_stages     = properties11.subgroupSupportedStages;
 	graphics.subgroup_supported_operations = properties11.subgroupSupportedOperations;
 	graphics.physical_device_properties = properties2.properties;
+	const char* pageable_mode = "auto";
+	bool        want_pageable = graphics.IsLowVramDiscreteGpu();
+	if (const char* env = std::getenv("KYTY_VULKAN_PAGEABLE_MEMORY"); env != nullptr && env[0] != '\0') {
+		std::string lower(env);
+		for (char& ch : lower) {
+			if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+		}
+		if (lower == "1" || lower == "on" || lower == "true") {
+			pageable_mode = "on";
+			want_pageable = true;
+		} else if (lower == "0" || lower == "off" || lower == "false") {
+			pageable_mode = "off";
+			want_pageable = false;
+		} else if (lower != "auto") {
+			std::fprintf(stderr, "[kyty] invalid KYTY_VULKAN_PAGEABLE_MEMORY=%s (expected auto, 0, or 1); using auto\n",
+			             env);
+		}
+	}
+	if (want_pageable && graphics.memory_priority_ext_enabled &&
+	    HasExtension(available_extensions, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME)) {
+		vk::PhysicalDeviceFeatures2 query {.pNext = &pageable_memory_feature};
+		physical_device.getFeatures2(&query);
+		if (pageable_memory_feature.pageableDeviceLocalMemory == VK_TRUE) {
+			add(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+			graphics.pageable_device_local_memory_enabled = true;
+		}
+	}
+	std::fprintf(stderr, "Vulkan memory priority: priority=%s pageable=%s (mode=%s)\n",
+	             graphics.memory_priority_ext_enabled ? "true" : "false",
+	             graphics.pageable_device_local_memory_enabled ? "true" : "false",
+	             pageable_mode);
 	graphics.driver_id                  = driver_properties.driverID;
 	graphics.maximal_reconvergence_with_ray_query_enabled = graphics.driver_id != vk::DriverId::eAmdProprietary;
 	graphics.shader_float16_rte_enabled =
@@ -1070,6 +1101,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		memory_priority_feature.memoryPriority = VK_TRUE;
 		memory_priority_feature.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext = &memory_priority_feature;
+		if (graphics.pageable_device_local_memory_enabled) {
+			pageable_memory_feature.pageableDeviceLocalMemory = VK_TRUE;
+			pageable_memory_feature.pNext = const_cast<void*>(device_info.pNext);
+			device_info.pNext = &pageable_memory_feature;
+		}
 	}
 	vk::DeviceDeviceMemoryReportCreateInfoEXT report {};
 	if (report_feature.deviceMemoryReport) {

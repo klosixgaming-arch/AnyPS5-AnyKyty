@@ -1029,6 +1029,37 @@ const char* CheckGuestEviction(GraphicContext& graphics, RenderContext& renderer
 	    (can_spill && (!backing.spilled || backing.charge.local))) {
 		return "expanded heap texture lost its allocation policy under pressure";
 	}
+	{
+		TextureCache::ImageDesc promote_desc {};
+		promote_desc.info                  = info;
+		promote_desc.info.data.address     = address + 7u * info.data.size;
+		promote_desc.info.resources.layers = 1;
+		promote_desc.info.UpdateSize();
+		promote_desc.type                  = TextureCache::BindingType::Storage;
+		promote_desc.view_info.format      = promote_desc.info.pixel_format;
+		promote_desc.view_info.usage       = vk::ImageUsageFlagBits::eStorage;
+		const auto spilled_id              = textures.FindImage(promote_desc);
+		if (!textures.FindTexture(spilled_id, promote_desc)) {
+			return "could not bind storage texture before render-target promotion check";
+		}
+		const bool was_spilled = textures.GetImage(spilled_id).backing.spilled &&
+		                         !textures.GetImage(spilled_id).backing.charge.local;
+		const bool saved_pageable = graphics.pageable_device_local_memory_enabled;
+		graphics.pageable_device_local_memory_enabled = true;
+		promote_desc.type            = TextureCache::BindingType::RenderTarget;
+		promote_desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+		const auto promoted_id       = textures.FindImage(promote_desc);
+		const auto stable_id         = textures.FindImage(promote_desc);
+		graphics.pageable_device_local_memory_enabled = saved_pageable;
+		const auto& promoted_backing = textures.GetImage(promoted_id).backing;
+		if (was_spilled &&
+		    (promoted_id == spilled_id || stable_id != promoted_id ||
+		     VramBudgetTestAccess::IsImageRegistered(textures, spilled_id) ||
+		     promoted_backing.allocation_policy != ImageAllocation::PreferDevice ||
+		     (promoted_backing.spilled && !promoted_backing.charge.local))) {
+			return "spilled storage image was not promoted to device-local memory when bound as a color target";
+		}
+	}
 
 	textures.EvictUnread(unread, VramBudgetTestAccess::Serial(textures, unread));
 	textures.EvictUnread(unread_mixed, VramBudgetTestAccess::Serial(textures, unread_mixed));
@@ -1084,6 +1115,25 @@ bool CheckLocalMemoryTarget() {
 	       GraphicContext::TextureSpillThreshold(10 * GiB) == 5 * GiB &&
 	       GraphicContext::TextureSpillThreshold(12 * GiB) == 9 * GiB &&
 	       GraphicContext::TextureSpillThreshold(28 * GiB) == 21 * GiB;
+}
+
+bool CheckPageableLocalBudgetAccounting() {
+	GraphicContext probe {};
+	probe.physical_device_properties.vendorID   = 0x10de;
+	probe.physical_device_properties.deviceType = vk::PhysicalDeviceType::eDiscreteGpu;
+	VulkanImage spilled {};
+	spilled.spilled      = true;
+	spilled.charge.local = false;
+	VulkanImage spilled_local {};
+	spilled_local.spilled      = true;
+	spilled_local.charge.local = true;
+#if defined(_WIN32)
+	probe.pageable_device_local_memory_enabled = false;
+	if (!probe.ImageCountsAgainstLocalBudget(spilled)) return false;
+#endif
+	probe.pageable_device_local_memory_enabled = true;
+	return !probe.ImageCountsAgainstLocalBudget(spilled) &&
+	       probe.ImageCountsAgainstLocalBudget(spilled_local);
 }
 
 PFN_vkGetPhysicalDeviceMemoryProperties2 g_spill_test_properties = nullptr;
@@ -1346,6 +1396,9 @@ const char* CheckBufferReleaseRetry(GraphicContext& graphics, CommandScheduler& 
 
 const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool acceleration_storage, bool spill_content) {
 	if (!CheckLocalMemoryTarget()) return "incorrect pressure target for shared device memory";
+	if (!CheckPageableLocalBudgetAccounting()) {
+		return "pageable device-local memory did not update spilled local budget accounting";
+	}
 	if (graphics.memory_budget_ext_enabled && graphics.GetLocalMemoryUsage().budget == 0) {
 		return "the driver reported an empty device-local memory budget";
 	}
@@ -1615,6 +1668,22 @@ extern "C" int RunKytyDepthAttachmentSpillTest() {
 	if (created) graphics.DeleteImage(image);
 	if (!spilled_local) {
 		std::fprintf(stderr, "%s: FAILED: a depth attachment could not use the bounded local fallback\n", Name);
+		return 1;
+	}
+	const vk::ImageCreateInfo color_info {
+	    .imageType = vk::ImageType::e2D, .format = vk::Format::eR8G8B8A8Unorm, .extent = {256, 256, 1},
+	    .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+	    .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+	    .sharingMode = vk::SharingMode::eExclusive, .initialLayout = vk::ImageLayout::eUndefined};
+	const bool saved_pageable = graphics.pageable_device_local_memory_enabled;
+	graphics.pageable_device_local_memory_enabled = true;
+	VulkanImage color_image {};
+	const bool  color_created = graphics.CreateImage(color_info, color_image, ImageAllocation::PreferDevice);
+	const bool  color_local   = color_created && color_image.spilled && color_image.charge.local;
+	if (color_created) graphics.DeleteImage(color_image);
+	graphics.pageable_device_local_memory_enabled = saved_pageable;
+	if (!color_local) {
+		std::fprintf(stderr, "%s: FAILED: a pageable color target did not stay in device-local memory\n", Name);
 		return 1;
 	}
 	std::printf("%s: ok\n", Name);
