@@ -247,6 +247,11 @@ struct alignas(64) WaiterBucket {
     std::unordered_map<std::uintptr_t, AddressWaiterQueue> waiters;
 };
 
+bool BucketHasWaiters(const WaiterBucket& bucket) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return bucket.waiterCount.load(std::memory_order_acquire) != 0;
+}
+
 std::array<WaiterBucket, kBucketCount> g_buckets;
 
 WaiterBucket& BucketOf(std::uintptr_t address) {
@@ -494,7 +499,7 @@ std::int32_t WakeWaiters(WaiterBucket& bucket, std::uintptr_t key, std::int32_t 
 
 std::int32_t WakeAddress(std::uintptr_t key, std::int32_t count, bool wakesAtLeastOne) {
     auto& bucket = BucketOf(key);
-    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0) {
+    if (!BucketHasWaiters(bucket)) {
         return 0;
     }
     std::int32_t woken = 0;
@@ -628,7 +633,7 @@ int UmtxNwakePrivate(void* object, std::uint64_t value) {
 
 void WakeSemaphoreLocked(std::uintptr_t key, UserSemaphore* semaphore) {
     auto& bucket = BucketOf(key);
-    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0) {
+    if (!BucketHasWaiters(bucket)) {
         return;
     }
     std::lock_guard<std::mutex> lock(bucket.mutex);
@@ -732,7 +737,7 @@ int Sem2Wake(UserSemaphore2* semaphore) {
     }
     const auto key = reinterpret_cast<std::uintptr_t>(semaphore);
     auto& bucket = BucketOf(key);
-    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0) {
+    if (!BucketHasWaiters(bucket)) {
         return 0;
     }
     DeferringDelivery([&] {
@@ -781,7 +786,7 @@ int MutexWake2(void* object, std::uint64_t value) {
     }
     const auto key = reinterpret_cast<std::uintptr_t>(object);
     auto& bucket = BucketOf(key);
-    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0) {
+    if (!BucketHasWaiters(bucket)) {
         return 0;
     }
     int error = 0;
@@ -1125,7 +1130,7 @@ int ConditionWake(UserCondition* condition, bool all) {
     }
     const auto key = reinterpret_cast<std::uintptr_t>(condition);
     auto& bucket = BucketOf(key);
-    if (bucket.waiterCount.load(std::memory_order_seq_cst) == 0 &&
+    if (!BucketHasWaiters(bucket) &&
         std::atomic_ref<std::uint32_t>(condition->hasWaiters).load(std::memory_order_acquire) == 0) {
         return 0;
     }
