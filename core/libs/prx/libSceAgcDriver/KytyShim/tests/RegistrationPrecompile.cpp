@@ -311,6 +311,9 @@ void RunTests(GraphicContext& graphics) {
 	for (uint32_t i = 0; i < 24; ++i) {
 		burst.push_back(std::make_unique<ComputeFixture>(11u + i, 64, 1, 1, 2, true));
 	}
+	ComputeFixture cs_fatal(1, 64, 1, 1, 2, true);
+	ComputeFixture cs_big(300, 64, 1, 1, 2, true);
+	ComputeFixture cs_small(6, 64, 1, 1, 2, true);
 
 	{
 		const fs::path cache_dir = fs::path("_PipelineCache");
@@ -457,8 +460,7 @@ void RunTests(GraphicContext& graphics) {
 	{
 		std::error_code ec;
 		fs::remove_all("_PipelineCache", ec);
-		PipelineCache  cache(graphics, &heap, {}, true, 2, 2);
-		ComputeFixture cs_fatal(1, 64, 1, 1, 2, true);
+		PipelineCache cache(graphics, &heap, {}, true, 2, 2);
 		cs_fatal.code                 = {0xc0000000u, 0xbf810000u};
 		const uint64_t addr           = reinterpret_cast<uintptr_t>(cs_fatal.code.data());
 		cs_fatal.sh_regs[3]           = {0x20cu, static_cast<uint32_t>(addr >> 8u)};
@@ -487,8 +489,6 @@ void RunTests(GraphicContext& graphics) {
 		bool          memory_paused = false;
 		Check(cache.WaitForStartupManifest(100ms, done, total, memory_paused), "startup released before ordering test");
 		Check(cache.WaitForRegistrationPrecompile(5s), "queue drained before ordering test");
-		ComputeFixture cs_big(300, 64, 1, 1, 2, true);
-		ComputeFixture cs_small(6, 64, 1, 1, 2, true);
 		const uint64_t big_hash   = XXH3_64bits(cs_big.code.data(), cs_big.code.size() * sizeof(uint32_t));
 		const uint64_t small_hash = XXH3_64bits(cs_small.code.data(), cs_small.code.size() * sizeof(uint32_t));
 		PipelineCacheTestAccess::SeedRegistrationQueue(cache, 255u, true);

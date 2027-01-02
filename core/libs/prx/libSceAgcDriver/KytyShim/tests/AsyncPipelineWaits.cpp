@@ -3155,17 +3155,17 @@ void ReadyNonBlockingSkipsLibraryLinkOnMiss() {
 		}
 	} restore_create;
 
-	RenderContext     render(graphics, {});
-	auto&             cache     = render.GetPipelineCache();
-	auto&             scheduler = render.GetCommandScheduler();
-	HW::Context       hw_ctx;
-	HW::ClipControl   clip {};
-	clip.dx_clip_space      = true;
-	hw_ctx.SetClipControl(clip);
-	HW::UserConfig    hw_ucfg;
-	HW::Shader        hw_sh;
-	scheduler.Begin(hw_ctx, hw_ucfg, hw_sh);
 	const GraphicsModules draw(graphics);
+	RenderContext         render(graphics, {});
+	auto&                 cache     = render.GetPipelineCache();
+	auto&                 scheduler = render.GetCommandScheduler();
+	HW::Context           hw_ctx;
+	HW::ClipControl       clip {};
+	clip.dx_clip_space = true;
+	hw_ctx.SetClipControl(clip);
+	HW::UserConfig        hw_ucfg;
+	HW::Shader            hw_sh;
+	scheduler.Begin(hw_ctx, hw_ucfg, hw_sh);
 
 	DrawRenderState state {};
 	state.vertex_info[0].stage.module    = &draw.vertex;
@@ -3297,18 +3297,18 @@ void AsyncNativeGraphicsSkipsLibraries() {
 		}
 	} restore_create;
 
-	RenderContext     render(graphics, {});
-	auto&             cache     = render.GetPipelineCache();
-	auto&             scheduler = render.GetCommandScheduler();
+	const GraphicsModules draw(graphics);
+	RenderContext         render(graphics, {});
+	auto&                 cache     = render.GetPipelineCache();
+	auto&                 scheduler = render.GetCommandScheduler();
 	Require(Access::AsyncWorkersRunning(cache), "the pipeline cache started no async workers for native test");
-	HW::Context       hw_ctx;
-	HW::ClipControl   clip {};
+	HW::Context           hw_ctx;
+	HW::ClipControl       clip {};
 	clip.dx_clip_space = true;
 	hw_ctx.SetClipControl(clip);
-	HW::UserConfig    hw_ucfg;
-	HW::Shader        hw_sh;
+	HW::UserConfig        hw_ucfg;
+	HW::Shader            hw_sh;
 	scheduler.Begin(hw_ctx, hw_ucfg, hw_sh);
-	const GraphicsModules draw(graphics);
 
 	DrawRenderState state {};
 	state.vertex_info[0].stage.module = &draw.vertex;
