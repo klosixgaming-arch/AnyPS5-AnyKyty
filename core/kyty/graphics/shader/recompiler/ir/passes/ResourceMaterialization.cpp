@@ -5313,7 +5313,10 @@ bool EmptyBufferServes(const ResourcePlan& program, const ResourceSnapshot& snap
                        const ResourceSpecialization::Buffer& requested,
                        const ResourceSpecialization::Buffer& candidate) {
 	return SharesEmptyBuffers() && index < snapshot.buffers.size() && snapshot.buffers[index].dword_count == 4u &&
-	       snapshot.buffers[index].dwords[2] == 0u && CompatibleEmptyBuffer(program, index, requested, candidate);
+	       snapshot.buffers[index].dwords[2] == 0u &&
+	       (index >= program.info.buffers.size() || !program.info.buffers[index].scalar ||
+	        requested.scalar_empty == candidate.scalar_empty) &&
+	       CompatibleEmptyBuffer(program, index, requested, candidate);
 }
 
 bool SameModuleCode(const ResourcePlan& program, const ResourceSpecialization& requested,
@@ -5345,7 +5348,8 @@ bool EmptyBuffersServe(const ResourcePlan& program, const ResourceSnapshot& snap
 	bool served = false;
 	for (uint32_t i = 0; i < requested.buffers.size(); i++) {
 		if (requested.buffers[i] == candidate.buffers[i]) continue;
-		if (!EmptyBufferServes(program, snapshot, i, requested.buffers[i], candidate.buffers[i])) return false;
+		if (!requested.buffers[i].scalar_empty ||
+		    !EmptyBufferServes(program, snapshot, i, requested.buffers[i], candidate.buffers[i])) return false;
 		served = true;
 	}
 	return served;

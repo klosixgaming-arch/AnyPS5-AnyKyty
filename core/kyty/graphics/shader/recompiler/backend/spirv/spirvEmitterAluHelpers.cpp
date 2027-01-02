@@ -466,11 +466,6 @@ uint32_t EmitFPMedTri32(ValueEmitContext& ctx, IR::Value a_val, IR::Value b_val,
 	const auto a     = ctx.Def(a_val);
 	const auto b     = ctx.Def(b_val);
 	const auto c     = ctx.Def(c_val);
-	if (state.profile.relaxed_float) {
-		const auto lo = EmitMinMaxF32Value(state, a, b, false, true);
-		const auto hi = EmitMinMaxF32Value(state, a, b, true, true);
-		return EmitGlsl<GLSLstd450NClamp, IR::Type::F32>(state, c, lo, hi);
-	}
 	if (state.profile.float_min_max != FloatMinMax::Cascade) {
 		const std::array<IR::Value, 3> vals {a_val, b_val, c_val};
 		const std::array<uint32_t, 3>  ids {a, b, c};
@@ -512,6 +507,13 @@ uint32_t EmitFPMedTri32(ValueEmitContext& ctx, IR::Value a_val, IR::Value b_val,
 			const auto     clamped_lo = EmitMinMaxF32Value(state, ids[x_idx], lo_id, true, true);
 			return EmitMinMaxF32Value(state, clamped_lo, hi_id, false, true);
 		}
+	}
+	if (state.profile.relaxed_float) {
+		const auto max_ab    = EmitMinMaxF32Value(state, a, b, true, true);
+		const auto max_bc    = EmitMinMaxF32Value(state, b, c, true, true);
+		const auto max_ac    = EmitMinMaxF32Value(state, a, c, true, true);
+		const auto min_ab_bc = EmitMinMaxF32Value(state, max_ab, max_bc, false, true);
+		return EmitMinMaxF32Value(state, min_ab_bc, max_ac, false, true);
 	}
 	const auto below = [&](uint32_t lhs, uint32_t rhs) {
 		return Binary(state, spv::OpSLessThan, TypeBool(state), lhs, rhs);
