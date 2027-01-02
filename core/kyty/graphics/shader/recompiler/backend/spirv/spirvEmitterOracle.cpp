@@ -167,7 +167,9 @@ void InitializeOracleVariables(EmitterState& s) {
 	const auto context = LoadMirrorMetadata64(s, BufferCache::RT_CONTEXT_OFFSET);
 	const auto present = Binary(s, spv::OpINotEqual, b, context, ConstantU64(s, 0));
 	const auto valid   = EmitValueOrDefaultIfCondition(s, present, b, ConstantBool(s, false), [&] {
-		return Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, context, ContextValid)), U32(s, 0));
+		const auto has_valid = Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, context, ContextValid)), U32(s, 0));
+		const auto has_tlas  = Binary(s, spv::OpINotEqual, b, LoadAddressU64(s, AddressPlus(s, context, ContextTlas)), ConstantU64(s, 0));
+		return LogicalAnd(s, has_valid, has_tlas);
 	});
 	Store(s, s.oracle.valid, Select(s, u, valid, U32(s, 1), U32(s, 0)));
 	Store(s, s.oracle.context, context);
@@ -197,7 +199,9 @@ void InitializeOracleVariables(EmitterState& s) {
 		Store(s, extra.root, U32(s, None));
 		for (const auto variable: {extra.first, extra.tlas, extra.nodes, extra.slots}) Store(s, variable, ConstantU64(s, 0));
 		EmitIfCondition(s, present, [&] {
-			const auto usable = Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, entry, ContextValid)), U32(s, 0));
+			const auto has_valid = Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, entry, ContextValid)), U32(s, 0));
+			const auto has_tlas  = Binary(s, spv::OpINotEqual, b, LoadAddressU64(s, AddressPlus(s, entry, ContextTlas)), ConstantU64(s, 0));
+			const auto usable    = LogicalAnd(s, has_valid, has_tlas);
 			EmitIfCondition(s, usable, [&] {
 				const auto root = LoadAddressU32(s, AddressPlus(s, entry, ContextRoot));
 				Store(s, extra.valid, U32(s, 1));
@@ -322,7 +326,10 @@ uint32_t EmitBvhOracle(ValueEmitContext& ctx, const IR::Inst& inst) {
 		c.drained = LogicalAnd(s, at_again, LogicalNot(s, BitSet(s, before, Active)));
 		c.top     = LogicalOr(s, c.start, c.resume);
 		EmitIfCondition(s, c.start, [&] {
-			auto traced = Binary(s, spv::OpFOrdGreaterThanEqual, b, c.extent, ConstantF32Value(s, 0.0f));
+			const auto tlas   = multi ? picked.tlas : Load(s, wide, s.oracle.tlas);
+			auto       traced = LogicalAnd(
+			    s, Binary(s, spv::OpINotEqual, b, tlas, ConstantU64(s, 0)),
+			    Binary(s, spv::OpFOrdGreaterThanEqual, b, c.extent, ConstantF32Value(s, 0.0f)));
 			for (uint32_t i = 0; i < 6; i++) {
 				traced = LogicalAnd(s, traced, Finite(s, parts[i]));
 			}
@@ -336,8 +343,9 @@ uint32_t EmitBvhOracle(ValueEmitContext& ctx, const IR::Inst& inst) {
 			EmitIfCondition(s, traced, [&] {
 				const auto structure = Unary(s, spv::OpConvertUToAccelerationStructureKHR,
 				                             s.builder.Type(spv::OpTypeAccelerationStructureKHR),
-				                             multi ? picked.tlas : Load(s, wide, s.oracle.tlas));
-				s.builder.AddFunction(spv::OpRayQueryInitializeKHR, lane.query, structure, U32(s, RayFlagNoOpaque),
+				                             tlas);
+				s.builder.AddFunction(spv::OpRayQueryInitializeKHR, lane.query, structure,
+				                      U32(s, RayFlagNoOpaque | RayFlagSkipAABBs),
 				                      U32(s, 0xffu), c.origin, ConstantF32Value(s, 0.0f), c.direction, c.extent);
 			});
 		});
