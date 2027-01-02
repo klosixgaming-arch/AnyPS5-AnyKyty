@@ -599,6 +599,11 @@ bool Live(const std::filesystem::path& folder) {
 	return age.count() < static_cast<int64_t>(LiveSeconds);
 }
 
+std::string PathUtf8(const std::filesystem::path& path) {
+	const auto utf8 = path.u8string();
+	return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+}
+
 bool WriteAtomic(const std::filesystem::path& path, const std::string& text) {
 	auto temporary = path;
 	temporary += ".tmp";
@@ -905,7 +910,7 @@ std::string Digest::Report(std::string_view run) const {
 
 bool Digest::Write(const std::filesystem::path& directory) const {
 	if (Empty()) return false;
-	const auto run = directory.filename().string();
+	const auto run = PathUtf8(directory.filename());
 	bool       ok  = WriteAtomic(directory / "flame.svg", Svg(run));
 	ok             = WriteAtomic(directory / "frames.folded", Folded()) && ok;
 	ok             = WriteAtomic(directory / "report.md", Report(run)) && ok;
@@ -957,9 +962,9 @@ size_t PruneRuns(const std::filesystem::path& root, uint32_t keep, uint64_t max_
 	std::error_code                    error;
 	for (std::filesystem::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
 		std::error_code kind_error;
-		if (it->is_directory(kind_error) && Matches(it->path().filename().string())) runs.push_back(it->path());
+		if (it->is_directory(kind_error) && Matches(PathUtf8(it->path().filename()))) runs.push_back(it->path());
 	}
-	std::ranges::sort(runs, [](const auto& a, const auto& b) { return a.filename().string() > b.filename().string(); });
+	std::ranges::sort(runs, [](const auto& a, const auto& b) { return PathUtf8(a.filename()) > PathUtf8(b.filename()); });
 	size_t removed = 0;
 	const auto drop = [&](const std::filesystem::path& folder) {
 		if (Live(folder)) return false;

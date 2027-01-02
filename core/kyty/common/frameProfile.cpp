@@ -344,6 +344,35 @@ std::string PathUtf8(const std::filesystem::path& path) {
 	return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
 }
 
+std::filesystem::path PathFromUtf8OrNative(const std::string& text) {
+	try {
+		return std::filesystem::path(reinterpret_cast<const char8_t*>(text.data()),
+		                             reinterpret_cast<const char8_t*>(text.data() + text.size()));
+	} catch (const std::filesystem::filesystem_error&) {
+		return std::filesystem::path(text);
+	}
+}
+
+std::optional<std::string> ReadEnvUtf8(const char* name) {
+#if defined(_WIN32)
+	std::wstring wide_name;
+	for (const char* cursor = name; *cursor != ' '; ++cursor) {
+		wide_name.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*cursor)));
+	}
+	const DWORD needed = GetEnvironmentVariableW(wide_name.c_str(), nullptr, 0);
+	if (needed == 0) return std::nullopt;
+	std::wstring wide_value(needed, L' ');
+	const DWORD written = GetEnvironmentVariableW(wide_name.c_str(), wide_value.data(), needed);
+	if (written == 0 || written >= needed) return std::nullopt;
+	wide_value.resize(written);
+	return PathUtf8(std::filesystem::path(wide_value));
+#else
+	const char* value = std::getenv(name);
+	if (value == nullptr) return std::nullopt;
+	return std::string(value);
+#endif
+}
+
 void Bump(std::atomic<uint64_t>& value, uint64_t delta) noexcept {
 	value.store(value.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
 }
@@ -1417,9 +1446,7 @@ uint32_t NumberFrom(const char* name, uint32_t fallback) {
 }
 
 bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms) {
-	return StartAt(std::filesystem::path(reinterpret_cast<const char8_t*>(directory.data()),
-	                                     reinterpret_cast<const char8_t*>(directory.data() + directory.size())),
-	               gpu_every, partial_ms, RotateBytes);
+	return StartAt(PathFromUtf8OrNative(directory), gpu_every, partial_ms, RotateBytes);
 }
 
 void Configure() {
@@ -1430,9 +1457,11 @@ void Configure() {
 		if (g_state.load(std::memory_order_acquire) != nullptr) {
 			return;
 		}
-		const auto target = ParseTarget(std::getenv("KYTY_FRAME_PROFILE"));
+		const auto env_value = ReadEnvUtf8("KYTY_FRAME_PROFILE");
+		const auto target    = ParseTarget(env_value ? env_value->c_str() : nullptr);
 		if (!target.on) {
-			std::fprintf(stderr, "[kyty-frame-profile] off: KYTY_FRAME_PROFILE=%s\n", std::getenv("KYTY_FRAME_PROFILE"));
+			std::fprintf(stderr, "[kyty-frame-profile] off: KYTY_FRAME_PROFILE=%s\n",
+			             env_value ? env_value->c_str() : "");
 			return;
 		}
 		const auto every = NumberFrom("KYTY_FRAME_PROFILE_GPU_EVERY", 30);
