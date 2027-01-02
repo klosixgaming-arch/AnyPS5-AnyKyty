@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +31,7 @@ namespace Libs::Graphics::StallSnapshot {
 namespace {
 
 constexpr size_t Operations = 2048;
+constexpr size_t Callbacks  = 256;
 
 struct Operation {
 	std::atomic<uint64_t>    tick {0};
@@ -37,6 +39,25 @@ struct Operation {
 	std::atomic<uint32_t>    queue {0};
 	std::atomic<uint64_t>    submit_id {0};
 	std::atomic<uint64_t>    ns {0};
+};
+
+struct CallbackRecord {
+	std::atomic<uint64_t>    seq {0};
+	std::atomic<uint64_t>    order {0};
+	std::atomic<uint64_t>    tick {0};
+	std::atomic<const char*> name {nullptr};
+	std::atomic<uint32_t>    queue {0};
+	std::atomic<uint64_t>    submit_id {0};
+	std::atomic<uint64_t>    ns {0};
+};
+
+struct CallbackSnapshot {
+	uint64_t    order     = 0;
+	uint64_t    tick      = 0;
+	const char* name      = nullptr;
+	uint32_t    queue     = 0;
+	uint64_t    submit_id = 0;
+	uint64_t    ns        = 0;
 };
 
 struct Entry {
@@ -55,8 +76,10 @@ std::mutex                       g_sections_mutex;
 std::vector<Entry>               g_sections;
 std::mutex                       g_names_mutex;
 std::vector<Named>               g_names;
-std::array<Operation, Operations> g_operations;
-std::atomic<uint64_t>            g_operation_next {0};
+std::array<Operation, Operations>      g_operations;
+std::atomic<uint64_t>                  g_operation_next {0};
+std::array<CallbackRecord, Callbacks>  g_callbacks;
+std::atomic<uint64_t>                  g_callback_next {0};
 
 struct Compile {
 	const void* key   = nullptr;
@@ -122,6 +145,38 @@ void WriteOperations(std::FILE* file, uint64_t reached, uint64_t now) {
 		             Ago(now, operation.ns.load(std::memory_order_relaxed)), operation.tick.load(std::memory_order_relaxed),
 		             kind != nullptr ? kind : "?", operation.queue.load(std::memory_order_relaxed),
 		             operation.submit_id.load(std::memory_order_relaxed));
+	}
+	std::vector<CallbackSnapshot> callbacks;
+	callbacks.reserve(Callbacks);
+	for (const auto& slot: g_callbacks) {
+		for (int attempt = 0; attempt < 8; ++attempt) {
+			const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+			if (s1 == 0) break;
+			if ((s1 & 1u) != 0) continue;
+			const uint64_t order     = slot.order.load(std::memory_order_relaxed);
+			const uint64_t tick      = slot.tick.load(std::memory_order_relaxed);
+			const char*    name      = slot.name.load(std::memory_order_relaxed);
+			const uint32_t queue     = slot.queue.load(std::memory_order_relaxed);
+			const uint64_t submit_id = slot.submit_id.load(std::memory_order_relaxed);
+			const uint64_t ns        = slot.ns.load(std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			const uint64_t s2 = slot.seq.load(std::memory_order_acquire);
+			if (s1 != s2) continue;
+			if (order != 0) {
+				callbacks.push_back({order, tick, name, queue, submit_id, ns});
+			}
+			break;
+		}
+	}
+	std::stable_sort(callbacks.begin(), callbacks.end(), [](const CallbackSnapshot& a, const CallbackSnapshot& b) {
+		return a.order > b.order;
+	});
+	std::fprintf(file, "\n== the last guest callbacks, last first\n");
+	const size_t shown = std::min<size_t>(callbacks.size(), 48);
+	for (size_t i = 0; i < shown; ++i) {
+		const auto& cb = callbacks[i];
+		std::fprintf(file, "%.3f s ago tick %" PRIu64 " %s queue %u submission %" PRIu64 "\n",
+		             Ago(now, cb.ns), cb.tick, cb.name != nullptr ? cb.name : "callback", cb.queue, cb.submit_id);
 	}
 }
 
@@ -482,15 +537,33 @@ bool Timeline(vk::Semaphore semaphore) {
 	return std::ranges::any_of(g_names, [handle](const Named& named) { return named.handle == handle && named.timeline; });
 }
 
-void NoteOperation(uint64_t tick, const char* kind, uint32_t queue, uint64_t submit_id) noexcept {
+void NoteOperation(uint64_t tick, const char* kind, uint32_t queue, uint64_t submit_id,
+                   const char* detail) noexcept {
 	if (!Enabled()) return;
-	auto& operation = g_operations[g_operation_next.load(std::memory_order_relaxed) % Operations];
+	const uint64_t now       = SteadyNs();
+	auto&          operation = g_operations[g_operation_next.load(std::memory_order_relaxed) % Operations];
 	operation.tick.store(tick, std::memory_order_relaxed);
 	operation.kind.store(kind, std::memory_order_relaxed);
 	operation.queue.store(queue, std::memory_order_relaxed);
 	operation.submit_id.store(submit_id, std::memory_order_relaxed);
-	operation.ns.store(SteadyNs(), std::memory_order_relaxed);
+	operation.ns.store(now, std::memory_order_relaxed);
 	g_operation_next.fetch_add(1, std::memory_order_release);
+	if (detail != nullptr || (kind != nullptr && std::strcmp(kind, "callback") == 0)) {
+		const uint64_t cb_index = g_callback_next.fetch_add(1, std::memory_order_relaxed);
+		auto&          slot     = g_callbacks[cb_index % Callbacks];
+		uint64_t       seq      = slot.seq.load(std::memory_order_relaxed) & ~uint64_t {1};
+		while (!slot.seq.compare_exchange_weak(seq, seq + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			seq &= ~uint64_t {1};
+		}
+		std::atomic_thread_fence(std::memory_order_release);
+		slot.order.store(cb_index + 1, std::memory_order_relaxed);
+		slot.tick.store(tick, std::memory_order_relaxed);
+		slot.name.store(detail != nullptr ? detail : kind, std::memory_order_relaxed);
+		slot.queue.store(queue, std::memory_order_relaxed);
+		slot.submit_id.store(submit_id, std::memory_order_relaxed);
+		slot.ns.store(now, std::memory_order_relaxed);
+		slot.seq.store(seq + 2, std::memory_order_release);
+	}
 }
 
 const char* WaitKindName(WaitKind kind) noexcept {

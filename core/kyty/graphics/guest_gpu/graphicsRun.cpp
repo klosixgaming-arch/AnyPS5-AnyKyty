@@ -1499,7 +1499,7 @@ uint64_t CommandProcessor::EmitCallback(GpuCallback&& callback, const GpuGuestWr
                                         GuestMemoryEffects effects, CallbackMode mode,
                                         std::source_location origin) {
 	auto operation        = MakeOperation(GpuOperationKind::Callback);
-	if (GpuBreadcrumbs::PerOperation()) operation.callback_name = origin.function_name();
+	if (GpuBreadcrumbs::Requested()) operation.callback_name = origin.function_name();
 	operation.callback    = std::move(callback);
 	operation.guest_write = write;
 	operation.memory_effects = effects;
@@ -1621,7 +1621,8 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	if (operation.kind == GpuOperationKind::Callback &&
 	    operation.callback_mode == CallbackMode::LabelDeferred) {
 		StallSnapshot::NoteOperation(GetScheduler().CurrentTick(), OperationName(operation.kind),
-		                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
+		                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id,
+		                             operation.callback ? operation.callback_name : nullptr);
 		if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 		if (GetScheduler().NeedsBegin()) BindState(operation.state);
 		if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
@@ -1654,7 +1655,10 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	}
 	m_renderer.GetBufferCache().PaceGuestMirror();
 	StallSnapshot::NoteOperation(GetScheduler().CurrentTick(), OperationName(operation.kind),
-	                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
+	                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id,
+	                             operation.kind == GpuOperationKind::Callback && operation.callback
+	                                 ? operation.callback_name
+	                                 : nullptr);
 	if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 	BindState(operation.state);
 	if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
