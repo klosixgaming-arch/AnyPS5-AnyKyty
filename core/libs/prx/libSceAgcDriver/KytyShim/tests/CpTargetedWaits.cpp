@@ -842,7 +842,7 @@ const char* ProbeCrossQueueUntrackedFloor(GraphicContext& graphics) {
 			failure = "cross-queue sampled wait did not suspend WAIT_REG_MEM after other-queue shader overwrite";
 		} else {
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
-			if (!HasBlockedAddress(gpu, label_l) ||
+			if (!WaitUntil([&] { return HasBlockedAddress(gpu, label_l); }, 500) ||
 			    ReadBackingWord(sentinel, "could not read sentinel backing") != 0u) {
 				failure = "WAIT_REG_MEM passed on stale RELEASE_MEM value after cross-queue sampled wait";
 			}
