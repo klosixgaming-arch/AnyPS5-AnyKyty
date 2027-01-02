@@ -2994,6 +2994,84 @@ void refusesGuardingSixteenBitBranchTargets() {
     }
 }
 
+void framesAltEncodingRbpPrologue() {
+    std::vector<std::uint8_t> fn{0x55, 0x48, 0x8b, 0xec, 0x41, 0x57, 0x53};
+    append(fn, StoreBelowPushes);
+    append(fn, LoadBelowPushes);
+    append(fn, Exit);
+    const auto input = image({fn});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.RedZoneFunctions == 1 && report.Framed == 1 && report.Exits == 1, "48 8b ec frame-pointer prologue was not framed");
+    require(sites.size() == 2 && displacements.empty(), "48 8b ec prologue should frame in place with entry and exit sites");
+}
+
+void relocatesLeaFramePointerSetupAndRestore() {
+    std::vector<std::uint8_t> fn{
+        0x55,
+        0x53,
+        0x48, 0x8d, 0x6c, 0x24, 0x08,
+        0x48, 0x89, 0x7d, 0xe8,
+        0x48, 0x8b, 0x45, 0xe8,
+        0x48, 0x8d, 0x65, 0xf8,
+        0x5b,
+        0x5d,
+        0xc3,
+    };
+    const auto input = image({fn});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+    require(report.RedZoneFunctions == 1 && report.Relocated == 1, "lea rbp/rsp frame-pointer leaf was not relocated");
+    require(sites.size() == 1, "relocated leaf should emit one trampoline site");
+    const std::vector<std::uint8_t> expectedSetup{0x48, 0x8d, 0xac, 0x24, 0x98, 0x00, 0x00, 0x00};
+    require(std::search(sites[0].Body.begin(), sites[0].Body.end(), expectedSetup.begin(), expectedSetup.end()) != sites[0].Body.end(),
+            "lea rbp, [rsp + 8] was not shifted by +144 in relocated stub");
+    const std::vector<std::uint8_t> expectedRestore{0x48, 0x8d, 0xa5, 0x68, 0xff, 0xff, 0xff};
+    require(std::search(sites[0].Body.begin(), sites[0].Body.end(), expectedRestore.begin(), expectedRestore.end()) != sites[0].Body.end(),
+            "lea rsp, [rbp - 8] was not shifted by -144 in relocated stub");
+}
+
+void refusesRestoreFromClobberedRbp() {
+    std::vector<std::uint8_t> fn{
+        0x55,
+        0x48, 0x89, 0xe5,
+        0x48, 0x89, 0x7d, 0xe8,
+        0x48, 0x89, 0xc5,
+        0x48, 0x8d, 0x65, 0x00,
+        0x5d,
+        0xc3,
+    };
+    const auto input = image({fn});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+    require(report.RedZoneFunctions == 1 && report.Framed == 0 && report.Relocated == 0 &&
+            report.NotRelocated.at("rsp restored from rbp without a frame") == 1,
+            "clobbered rbp before lea rsp, [rbp] must refuse framing");
+    require(sites.empty(), "clobbered rbp refusal must not emit framing sites");
+}
+
+void refusesNegativeFrameMoveToRsp() {
+    std::vector<std::uint8_t> fn{
+        0x55,
+        0x48, 0x8d, 0x6c, 0x24, 0x10,
+        0x48, 0x89, 0x7d, 0xe8,
+        0x48, 0x89, 0xec,
+        0x50,
+        0xc3,
+    };
+    const auto input = image({fn});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+    require(report.RedZoneFunctions == 1 && report.Framed == 0 && report.Relocated == 0 &&
+            report.NotRelocated.at("frees stack its caller allocated") == 1,
+            "negative lea rbp frame restored via mov rsp, rbp must refuse framing");
+    require(sites.empty(), "negative frame mov rsp, rbp refusal must not emit framing sites");
+}
+
 int main() {
     try {
         framesRedZoneLeaf();
@@ -3140,6 +3218,10 @@ int main() {
         refusesHighByteImmediateWriteToIndex();
         refusesRipRelativeIndirectJumpWidening();
         refusesGuardingSixteenBitBranchTargets();
+        framesAltEncodingRbpPrologue();
+        relocatesLeaFramePointerSetupAndRestore();
+        refusesRestoreFromClobberedRbp();
+        refusesNegativeFrameMoveToRsp();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

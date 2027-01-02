@@ -559,6 +559,67 @@ std::optional<RegisterMove> quadRegisterMove(const std::uint8_t* code, const Ins
     return info.Opcode == 0x89 ? RegisterMove{rm, reg} : RegisterMove{reg, rm};
 }
 
+struct RegisterLea {
+    std::uint8_t Destination;
+    std::uint8_t Base;
+    std::int64_t Displacement;
+};
+
+std::optional<RegisterLea> leaFromRegister(const std::uint8_t* code, const Insn& insn) {
+    const auto& info = insn.Info;
+    if (info.IsTwoByteOpcode || info.Opcode != 0x8d || code[info.OpcodeOffset] != 0x8d) return std::nullopt;
+    if (!info.HasModRm || info.ModRmOffset == 0 || info.ModRmOffset >= insn.Length) return std::nullopt;
+    if ((info.RexPrefix & 8) == 0 || info.SegmentPrefix != 0) return std::nullopt;
+    if (std::any_of(code, code + info.OpcodeOffset, [](std::uint8_t b) { return b == 0x67; })) return std::nullopt;
+    const auto mod = static_cast<std::uint8_t>(info.ModRmByte >> 6);
+    if (mod == 3) return std::nullopt;
+    const auto dst = static_cast<std::uint8_t>(((info.ModRmByte >> 3) & 7) | ((info.RexPrefix & 4) != 0 ? 8 : 0));
+    const auto rm = static_cast<std::uint8_t>(info.ModRmByte & 7);
+    const bool x = (info.RexPrefix & 2) != 0;
+    const bool b = (info.RexPrefix & 1) != 0;
+    std::size_t at = info.ModRmOffset + 1;
+    std::uint8_t base = 0;
+    if (rm == 4) {
+        if (at >= insn.Length) return std::nullopt;
+        const auto sib = code[at++];
+        if (((sib >> 3) & 7) != 4 || x) return std::nullopt;
+        const auto sibBase = static_cast<std::uint8_t>(sib & 7);
+        if (mod == 0 && sibBase == 5) return std::nullopt;
+        base = static_cast<std::uint8_t>(sibBase | (b ? 8 : 0));
+    } else {
+        if (mod == 0 && rm == 5) return std::nullopt;
+        base = static_cast<std::uint8_t>(rm | (b ? 8 : 0));
+    }
+    std::int64_t disp = 0;
+    if (mod == 1) {
+        if (at + 1 > insn.Length) return std::nullopt;
+        disp = static_cast<std::int8_t>(code[at]);
+    } else if (mod == 2) {
+        if (at + 4 > insn.Length) return std::nullopt;
+        std::int32_t value = 0;
+        std::memcpy(&value, code + at, 4);
+        disp = value;
+    }
+    return RegisterLea{dst, base, disp};
+}
+
+bool modifiesRbp(const std::uint8_t* code, const Insn& insn) {
+    const auto& info = insn.Info;
+    if (!info.IsTwoByteOpcode && info.Opcode == 0x5d && !info.HasModRm && (info.RexPrefix & 1) == 0) return true;
+    if (!namesRegister(code, insn, kRegRbp)) return false;
+    if (!info.IsTwoByteOpcode && info.HasModRm) {
+        const auto op = info.Opcode;
+        const auto mod = static_cast<std::uint8_t>(info.ModRmByte >> 6);
+        const auto reg = static_cast<std::uint8_t>((info.ModRmByte >> 3) & 7);
+        const auto rm = static_cast<std::uint8_t>((info.ModRmByte & 7) | ((info.RexPrefix & 1) != 0 ? 8 : 0));
+        if (op == 0x38 || op == 0x39 || op == 0x3a || op == 0x3b || op == 0x84 || op == 0x85) return false;
+        if ((op == 0x80 || op == 0x81 || op == 0x83) && reg == 7) return false;
+        if ((op == 0xf6 || op == 0xf7) && (reg == 0 || reg == 1)) return false;
+        if ((op == 0x88 || op == 0x89) && (mod != 3 || rm != kRegRbp)) return false;
+    }
+    return true;
+}
+
 bool isPadding(const Insn& insn) {
     const auto& info = insn.Info;
     if (info.IsTwoByteOpcode) return info.Opcode == 0x1f || info.Opcode == 0x0b;
@@ -689,8 +750,11 @@ std::optional<TrampolineSite> relocateLeaf(
             auto frame = frameAt[k];
             auto pushed = pushedAt[k];
             const auto use = memoryUse(code, insn);
-            if (use.RspBased && (use.Indexed || use.RspDisp >= 0)) upperOperands.emplace_back(use.RspDisp - depth, use.Indexed);
-            if (use.RbpBased && frame && (use.RbpIndexed || use.RbpDisp - *frame >= -depth)) upperOperands.emplace_back(use.RbpDisp - *frame, use.RbpIndexed);
+            const auto lea = leaFromRegister(code, insn);
+            const bool leaFrameSetup = lea && lea->Destination == kRegRbp && lea->Base == kRegRsp;
+            const bool leaFrameRestore = lea && lea->Destination == kRegRsp && lea->Base == kRegRbp;
+            if (use.RspBased && !leaFrameSetup && (use.Indexed || use.RspDisp >= 0)) upperOperands.emplace_back(use.RspDisp - depth, use.Indexed);
+            if (use.RbpBased && !leaFrameRestore && frame && (use.RbpIndexed || use.RbpDisp - *frame >= -depth)) upperOperands.emplace_back(use.RbpDisp - *frame, use.RbpIndexed);
             const auto reg = static_cast<std::uint8_t>((info.ModRmByte >> 3) & 7);
             const bool push = pushOpcode(insn);
             const bool pop = !info.IsTwoByteOpcode ? ((info.Opcode >= 0x58 && info.Opcode <= 0x5f) || info.Opcode == 0x9d || (info.Opcode == 0x8f && info.HasModRm && reg == 0)) : (info.Opcode == 0xa1 || info.Opcode == 0xa9);
@@ -712,6 +776,7 @@ std::optional<TrampolineSite> relocateLeaf(
                 if (pop) poppedSlots.insert(-depth);
                 depth += push ? 8 : -8;
                 if (pushed != -1) pushed = push ? pushed + 8 : pushed >= 8 ? pushed - 8 : -1;
+                if (pop && modifiesRbp(code, insn)) frame.reset();
             } else if (const auto adjustment = rspAdjustment(code, insn)) {
                 depth -= *adjustment;
                 if (depth < 0) {
@@ -721,12 +786,30 @@ std::optional<TrampolineSite> relocateLeaf(
                 if (pushed > depth) pushed = -1;
             } else if (move && move->Destination == kRegRbp && move->Source == kRegRsp) {
                 frame = depth;
+            } else if (lea && lea->Destination == kRegRbp && lea->Base == kRegRsp) {
+                frame = depth - lea->Displacement;
             } else if (move && move->Destination == kRegRsp && move->Source == kRegRbp) {
                 if (!frame) {
                     refusal = "rsp restored from rbp without a frame";
                     return std::nullopt;
                 }
+                if (*frame < 0) {
+                    refusal = "frees stack its caller allocated";
+                    return std::nullopt;
+                }
                 depth = *frame;
+                pushed = depth == 0 ? 0 : -1;
+            } else if (lea && lea->Destination == kRegRsp && lea->Base == kRegRbp) {
+                if (!frame) {
+                    refusal = "rsp restored from rbp without a frame";
+                    return std::nullopt;
+                }
+                const auto nextDepth = *frame - lea->Displacement;
+                if (nextDepth < 0) {
+                    refusal = "frees stack its caller allocated";
+                    return std::nullopt;
+                }
+                depth = nextDepth;
                 pushed = depth == 0 ? 0 : -1;
             } else if (move && move->Destination == kRegRsp && move->Source != kRegRsp) {
                 rspFromRegister = true;
@@ -739,6 +822,8 @@ std::optional<TrampolineSite> relocateLeaf(
                 depth = *frame - 8;
                 frame.reset();
                 pushed = depth == 0 ? 0 : -1;
+            } else if (frame && modifiesRbp(code, insn)) {
+                frame.reset();
             }
             deepest = std::max(deepest, depth);
             const auto flow = info.FlowKind;
@@ -927,6 +1012,18 @@ std::optional<TrampolineSite> relocateLeaf(
                     out.insert(out.end(), lea.begin(), lea.end());
                     continue;
                 }
+            }
+            if (const auto lea = leaFromRegister(code, insn);
+                lea && lea->Destination == kRegRsp && lea->Base == kRegRbp) {
+                const auto shifted = lea->Displacement - shift;
+                if (shifted < std::numeric_limits<std::int32_t>::min() ||
+                    shifted > std::numeric_limits<std::int32_t>::max()) {
+                    refusal = "rsp operand that cannot move";
+                    return std::nullopt;
+                }
+                const auto bytes = leaWithDisplacement(kRegRsp, kRegRbp, static_cast<std::int32_t>(shifted));
+                out.insert(out.end(), bytes.begin(), bytes.end());
+                continue;
             }
             const bool hasAddrSizeOverride = std::any_of(code, code + info.OpcodeOffset, [](std::uint8_t b) { return b == 0x67; });
             const bool leaIntoRsp = !info.IsTwoByteOpcode && info.Opcode == 0x8d && use.RspBased && !use.Indexed && use.RspDisp == 0 && !hasAddrSizeOverride && (info.RexPrefix & 8) != 0 && ((info.ModRmByte >> 3) & 7) == kRegRsp && (info.RexPrefix & 4) == 0;
@@ -1471,7 +1568,9 @@ void frameSegment(
         const auto at = [&](const std::size_t k) { return seg.data() + body[k].Offset; };
         if (body.empty()) continue;
         const bool tooShort = body.size() < 3;
-        const bool rbpPrologue = !tooShort && body[0].Length == 1 && at(0)[0] == 0x55 && body[1].Length == 3 && std::memcmp(at(1), "\x48\x89\xe5", 3) == 0;
+        const auto prologueMove = !tooShort ? quadRegisterMove(at(1), body[1]) : std::nullopt;
+        const bool rbpPrologue = !tooShort && body[0].Length == 1 && at(0)[0] == 0x55 && body[1].Length == 3 &&
+            prologueMove && prologueMove->Destination == kRegRbp && prologueMove->Source == kRegRsp;
         std::vector<std::uint8_t> pushed;
         std::size_t p = rbpPrologue ? 2 : 0;
         while (p < body.size())
@@ -1482,9 +1581,16 @@ void frameSegment(
         std::optional<std::int64_t> frameBytes;
         if (rbpPrologue) frameBytes = 8 * static_cast<std::int64_t>(pushed.size());
         for (std::size_t k = 0; !rbpPrologue && k < body.size(); ++k) {
-            const auto move = quadRegisterMove(at(k), body[k]);
-            if (!move || move->Destination != kRegRbp || move->Source != kRegRsp) continue;
             std::int64_t bytes = 0;
+            if (const auto move = quadRegisterMove(at(k), body[k]);
+                move && move->Destination == kRegRbp && move->Source == kRegRsp) {
+                bytes = 0;
+            } else if (const auto lea = leaFromRegister(at(k), body[k]);
+                       lea && lea->Destination == kRegRbp && lea->Base == kRegRsp && lea->Displacement >= 0) {
+                bytes = lea->Displacement;
+            } else {
+                continue;
+            }
             auto next = k + 1;
             for (; next < body.size() && pushedRegister(at(next), body[next]); ++next) bytes += 8;
             if (next < body.size())
