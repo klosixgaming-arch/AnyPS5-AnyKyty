@@ -260,9 +260,11 @@ void ConfigureGpuStageThread(GpuStageThread stage) {
 		return value != nullptr && value[0] != '\0';
 	}();
 	if (!listed) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (Common::Thread::PinCurrentToOwnCore(static_cast<uint32_t>(stage), static_cast<uint32_t>(cpus.size()))) {
 			return;
 		}
+#endif
 		Common::Thread::KeepCurrentOnLargestCache();
 		return;
 	}

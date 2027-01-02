@@ -37,10 +37,10 @@ bool LogicalCpuExists(int logical_cpu);
 
 #if defined(ANYPS5_KYTY)
 void KeepCurrentOnLargestCache();
-bool PinCurrentToOwnCore(uint32_t index, uint32_t count);
 #endif
 
 #if defined(ANYPS5_KYTY) && KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+bool PinCurrentToOwnCore(uint32_t index, uint32_t count);
 void KeepCurrentOffLargestCache();
 #endif
 
